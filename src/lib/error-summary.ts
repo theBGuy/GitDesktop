@@ -1142,16 +1142,15 @@ const PULL_DECISION_STALE_MARKER = "PULL_DECISION_STALE";
  *  than a retry — shared so the direct and stash-retry paths cannot drift. */
 export const PULL_DECISION_STALE_MESSAGE = "The branch moved — pull again.";
 
-/** Whether `e` is a decided pull refused because the branch moved underneath it.
- *  Reads the raw message: Rust prefixes the marker onto an ordinary `command`
- *  error rather than giving it a kind of its own. */
+/** Whether `e` is a decided pull refused because the branch moved underneath it:
+ *  an ordinary `command` error whose message STARTS with the marker and a colon.
+ *  Anchored: git's conflict report can quote a commit subject naming it. */
 export function isStalePullDecision(e: unknown): boolean {
-  const message = isAppError(e)
-    ? (e.message ?? "")
-    : e instanceof Error
-      ? e.message
-      : String(e);
-  return message.includes(PULL_DECISION_STALE_MARKER);
+  return (
+    isAppError(e) &&
+    e.kind === "command" &&
+    e.message.startsWith(`${PULL_DECISION_STALE_MARKER}:`)
+  );
 }
 
 /** Lines that echo a commit subject behind a real diagnostic prefix: the op word

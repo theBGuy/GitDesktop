@@ -1,4 +1,5 @@
 import { invoke } from "@/lib/tauri/invoke";
+import type { RebasePin } from "../types";
 
 export const gitFetch = (repoPath: string) =>
   invoke<void>("git_fetch", { repoPath });
@@ -61,8 +62,17 @@ export const gitPullAutostash = (repoPath: string, mode: PullMode = "ffOnly") =>
 export const gitMergeAutostash = (repoPath: string, branch: string) =>
   invoke<AutostashOutcome>("git_merge_autostash", { repoPath, branch });
 
-export const gitRebaseAutostash = (repoPath: string, branch: string) =>
-  invoke<AutostashOutcome>("git_rebase_autostash", { repoPath, branch });
+// The key is always sent, as `gitRebase` sends it.
+export const gitRebaseAutostash = (
+  repoPath: string,
+  branch: string,
+  pin?: RebasePin,
+) =>
+  invoke<AutostashOutcome>("git_rebase_autostash", {
+    repoPath,
+    branch,
+    pin: pin ?? null,
+  });
 
 export const gitRebaseOntoAutostash = (
   repoPath: string,

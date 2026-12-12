@@ -30,6 +30,7 @@ import type {
   BranchAncestry,
   BranchHead,
   BranchMergePreview,
+  RebasePin,
 } from "@/lib/git/types";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
@@ -93,11 +94,14 @@ const answer = (status: string): BranchMergePreview => ({
   status: status as BranchMergePreview["status"],
 });
 const ancestryWire = (s: string) => JSON.parse(s) as BranchAncestry;
+// Every "unrelated" answer carries the pin of the HEAD the tests start on.
+const PIN_JSON = `{"headBranch":"main","headTip":"${"a".repeat(40)}","ontoTip":"${"b".repeat(40)}"}`;
+const PIN = JSON.parse(PIN_JSON) as RebasePin;
 const A_UNRELATED_12 = ancestryWire(
-  '{"status":"unrelated","replayCount":12,"shallow":false}',
+  `{"status":"unrelated","replayCount":12,"shallow":false,"pin":${PIN_JSON}}`,
 );
 const A_UNRELATED_SHALLOW = ancestryWire(
-  '{"status":"unrelated","replayCount":12,"shallow":true}',
+  `{"status":"unrelated","replayCount":12,"shallow":true,"pin":${PIN_JSON}}`,
 );
 const A_RELATED = ancestryWire('{"status":"related"}');
 const A_UNKNOWN = ancestryWire('{"status":"unknown"}');
@@ -173,6 +177,8 @@ function Harness({ initial }: { initial: PickerMode }) {
 const calls = () => vi.mocked(gitMergePreview).mock.calls.length;
 /** Shared-history reads (Rebase). */
 const aCalls = () => vi.mocked(gitMergeAncestry).mock.calls.length;
+/** Status reads. */
+const sCalls = () => vi.mocked(gitStatus).mock.calls.length;
 // Outside buttons sit behind the modal, so they're clicked through fireEvent.
 const harness = (name: string) =>
   fireEvent.click(screen.getByRole("button", { name, hidden: true }));
@@ -932,6 +938,12 @@ describe("Rebase mode", () => {
     await waitFor(() => expect(onRun).toHaveBeenCalledTimes(1));
     expect(aCalls()).toBe(2);
     expect(useConfirm.getState().request).toBeNull();
+    // A related run sends no pin: the call carries three arguments only.
+    expect(onRun.mock.calls[0]).toEqual([
+      "rebase",
+      "alien",
+      { noFf: false, strategy: "none" },
+    ]);
   });
 
   it("joins a read in flight rather than starting one", async () => {
@@ -979,10 +991,12 @@ describe("Rebase mode", () => {
     await asked();
     act(() => useConfirm.getState().answer(true));
     await waitFor(() => expect(onRun).toHaveBeenCalledTimes(1));
-    expect(onRun).toHaveBeenCalledWith("rebase", "alien", {
-      noFf: false,
-      strategy: "none",
-    });
+    expect(onRun).toHaveBeenCalledWith(
+      "rebase",
+      "alien",
+      { noFf: false, strategy: "none" },
+      PIN,
+    );
   });
 
   it("refuses to close the picker under a pending ask", async () => {
@@ -1013,7 +1027,10 @@ describe("Rebase mode", () => {
   });
 
   it.each([
-    ["absent", ancestryWire('{"status":"unrelated","shallow":false}')],
+    [
+      "absent",
+      ancestryWire(`{"status":"unrelated","shallow":false,"pin":${PIN_JSON}}`),
+    ],
     ["0", { ...A_UNRELATED_12, replayCount: 0 }],
   ])("a count that is %s toasts and runs nothing", async (_, verdict) => {
     const error = vi.spyOn(toast, "error");
@@ -1041,6 +1058,121 @@ describe("Rebase mode", () => {
     act(() => useConfirm.getState().answer(true));
     await waitFor(() => expect(info).toHaveBeenCalledWith(HEAD_MOVED));
     expect(onRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["branch", { ...PIN, headBranch: "dev" }],
+    ["commit", { ...PIN, headTip: "c".repeat(40) }],
+  ])(
+    "refuses a pin whose %s differs from the HEAD it pressed under",
+    async (_, pin) => {
+      const info = vi.spyOn(toast, "info");
+      const { user } = await settledOnRebase(A_RELATED);
+      ancestry = async () => ({ ...A_UNRELATED_12, pin });
+      const statusReads = sCalls();
+      await user.click(action("Rebase"));
+      await waitFor(() => expect(info).toHaveBeenCalledWith(HEAD_MOVED));
+      // The refusal re-reads status, so the dialog relabels before the poll.
+      await waitFor(() => expect(sCalls()).toBe(statusReads + 1));
+      expect(aCalls()).toBe(2);
+      expect(useConfirm.getState().request).toBeNull();
+      expect(onRun).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses a detached pin against a press-time HEAD on a branch", async () => {
+    const info = vi.spyOn(toast, "info");
+    const { user } = await settledOnRebase(A_RELATED);
+    expect(head.name).toBe("main");
+    ancestry = async () => ({
+      ...A_UNRELATED_12,
+      pin: { ...PIN, headBranch: null },
+    });
+    await user.click(action("Rebase"));
+    await waitFor(() => expect(info).toHaveBeenCalledWith(HEAD_MOVED));
+    expect(useConfirm.getState().request).toBeNull();
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
+  it("refuses a branch pin against a detached press-time HEAD", async () => {
+    head = {
+      name: null,
+      oid: "a".repeat(40),
+      detached: true,
+      upstream: null,
+    } as unknown as BranchHead;
+    const info = vi.spyOn(toast, "info");
+    const { user } = await settledOnRebase(A_RELATED);
+    expect(PIN.headBranch).toBe("main");
+    expect(PIN.headTip).toBe(head.oid);
+    ancestry = async () => A_UNRELATED_12;
+    await user.click(action("Rebase"));
+    await waitFor(() => expect(info).toHaveBeenCalledWith(HEAD_MOVED));
+    expect(useConfirm.getState().request).toBeNull();
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
+  it("an unrelated answer whose pin has no headBranch key toasts and asks nothing", async () => {
+    const error = vi.spyOn(toast, "error");
+    const keyless = ancestryWire(
+      `{"status":"unrelated","replayCount":12,"shallow":false,"pin":{"headTip":"${"a".repeat(40)}","ontoTip":"${"b".repeat(40)}"}}`,
+    );
+    expect(keyless.pin).not.toHaveProperty("headBranch");
+    const { user } = await settledOnRebase(A_RELATED);
+    ancestry = async () => keyless;
+    await user.click(action("Rebase"));
+    await waitFor(() => expect(error).toHaveBeenCalledWith(CHECK_FAILED));
+    expect(useConfirm.getState().request).toBeNull();
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "absent",
+      ancestryWire('{"status":"unrelated","replayCount":12,"shallow":false}'),
+    ],
+    [
+      "malformed",
+      ancestryWire(
+        `{"status":"unrelated","replayCount":12,"shallow":false,"pin":{"headBranch":"main","headTip":"","ontoTip":"${"b".repeat(40)}"}}`,
+      ),
+    ],
+  ])(
+    "an unrelated answer with a pin %s toasts and asks nothing",
+    async (_, verdict) => {
+      const error = vi.spyOn(toast, "error");
+      const { user } = await settledOnRebase(A_RELATED);
+      ancestry = async () => verdict;
+      await user.click(action("Rebase"));
+      await waitFor(() => expect(error).toHaveBeenCalledWith(CHECK_FAILED));
+      expect(aCalls()).toBe(2);
+      expect(useConfirm.getState().request).toBeNull();
+      expect(onRun).not.toHaveBeenCalled();
+    },
+  );
+
+  it("asks on a detached HEAD and forwards its pin", async () => {
+    head = {
+      name: null,
+      oid: "e".repeat(64),
+      detached: true,
+      upstream: null,
+    } as unknown as BranchHead;
+    const detachedPin = ancestryWire(
+      `{"status":"unrelated","replayCount":12,"shallow":false,"pin":{"headBranch":null,"headTip":"${"e".repeat(64)}","ontoTip":"${"b".repeat(64)}"}}`,
+    );
+    const { user } = await settledOnRebase(A_RELATED);
+    ancestry = async () => detachedPin;
+    await user.click(action("Rebase"));
+    await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() => expect(onRun).toHaveBeenCalledTimes(1));
+    expect(onRun).toHaveBeenCalledWith(
+      "rebase",
+      "alien",
+      { noFf: false, strategy: "none" },
+      { headBranch: null, headTip: "e".repeat(64), ontoTip: "b".repeat(64) },
+    );
   });
 
   it.each([

@@ -182,23 +182,37 @@ async fn git_path_exists(repo: &str, name: &str) -> bool {
 /// (measured, git 2.51.1; same call as `git::stats`). `None` for anything that
 /// isn't a repo: [`op_state`] reads it as "no operation", while a caller about to
 /// move a ref ([`op_state_strict`]) refuses on it.
-async fn absolute_git_dir(repo: &str) -> Option<std::path::PathBuf> {
+pub(crate) async fn absolute_git_dir(repo: &str) -> Option<std::path::PathBuf> {
+    absolute_git_dir_strict(repo).await.ok()
+}
+
+/// [`absolute_git_dir`] for a caller that refuses when it can't answer: the runner's
+/// error as it came, and an empty answer (or the test fault) as `InvalidArgument`.
+async fn absolute_git_dir_strict(repo: &str) -> AppResult<std::path::PathBuf> {
     #[cfg(test)]
-    if GIT_DIR_PROBE_FAULT.try_with(|_| ()).is_ok() {
-        return None;
-    }
-    let out = run_git(
-        Some(repo),
-        &["rev-parse", "--absolute-git-dir"],
-        DEFAULT_TIMEOUT,
-    )
-    .await
-    .ok()?;
-    let raw = out.stdout_lossy();
+    let faulted = GIT_DIR_PROBE_FAULT.try_with(|_| ()).is_ok();
+    #[cfg(not(test))]
+    let faulted = false;
+    let raw = if faulted {
+        String::new()
+    } else {
+        run_git(
+            Some(repo),
+            &["rev-parse", "--absolute-git-dir"],
+            DEFAULT_TIMEOUT,
+        )
+        .await?
+        .stdout_lossy()
+    };
     // Line endings ONLY: a trailing space can be part of the directory name, and
     // `trim()` would strip it into a path that does not exist.
     let dir = raw.trim_end_matches(['\r', '\n']);
-    (!dir.is_empty()).then(|| std::path::PathBuf::from(dir))
+    if dir.is_empty() {
+        return Err(AppError::InvalidArgument(
+            "couldn't resolve the git dir".into(),
+        ));
+    }
+    Ok(std::path::PathBuf::from(dir))
 }
 
 // Test-only fault: a task scoped to it reads every git-dir probe as failed, the one
@@ -287,19 +301,220 @@ fn last_rebase_instruction(done: &str) -> Option<(&str, Option<&str>)> {
 /// For an edit line, git writes `rebase-merge/amend` only once its pick succeeds;
 /// a failed edit pick is in `done` but lacks it. Failed folds also write `amend`,
 /// which `empty_fold_stop` relies on.
+///
+/// A merge line maps to `Merge` by its verb alone, whether or not `MERGE_HEAD` exists
+/// (the step holds it when its merge conflicted). The rebase commands conclude the
+/// step's own stop as the rebase intends: `rebase --continue` keeps the original
+/// merge's author when the line names an original commit (`-C` or `-c`), and its date
+/// unless the rebase runs with `--reset-author-date` or `--ignore-date`. A resolution
+/// equal to HEAD, which git's continue would not commit, is recorded by [`op_continue`]
+/// first: with the original author when the step's own merge is proven and the line
+/// names an original commit, otherwise under the current user. `rebase --abort`
+/// restores the branch. [`op_state_at`] narrows that to `Other` when `MERGE_HEAD` is
+/// provably another merge.
 fn rebase_stop_kind(git_dir: &Path) -> Option<RebaseStop> {
     if !rebase_in_progress(git_dir) {
         return None;
     }
-    let done = std::fs::read_to_string(git_dir.join("rebase-merge/done")).unwrap_or_default();
-    Some(match last_rebase_instruction(&done).map(|(verb, _)| verb) {
+    let done = read_rebase_done(git_dir).unwrap_or_default();
+    Some(rebase_stop_kind_of(git_dir, &done))
+}
+
+/// [`rebase_stop_kind`] over `done` text already read, for a rebase in progress. Only an
+/// edit line reads the filesystem, for `rebase-merge/amend`.
+fn rebase_stop_kind_of(git_dir: &Path, done: &str) -> RebaseStop {
+    match last_rebase_instruction(done).map(|(verb, _)| verb) {
         Some("edit" | "e") if git_dir.join("rebase-merge/amend").exists() => RebaseStop::Edit,
         Some("edit" | "e") => RebaseStop::Pick,
         Some(v) if is_fold(v) || matches!(v, "pick" | "p" | "reword" | "r") => RebaseStop::Pick,
         Some("exec" | "x") => RebaseStop::Exec,
         Some("break" | "b") => RebaseStop::Break,
+        Some("merge" | "m") => RebaseStop::Merge,
         _ => RebaseStop::Other,
-    })
+    }
+}
+
+/// `rebase-merge/done`, decoded lossily: a subject byte that is not UTF-8 (a commit
+/// encoding git copies as is) must not hide the verbs and ids, which are ASCII; an
+/// operand a lossy decode changed holds U+FFFD and reads as doubt, and U+FFFD is no
+/// whitespace. `None` when the file can't be read.
+fn read_rebase_done(git_dir: &Path) -> Option<String> {
+    read_rebase_done_strict(git_dir).ok().flatten()
+}
+
+/// [`read_rebase_done`] with its failures told apart: `Ok(None)` when the file does not
+/// exist, any other read error returned.
+fn read_rebase_done_strict(git_dir: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read(git_dir.join("rebase-merge/done")) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whose merge the pending `MERGE_HEAD` is, read against the rebase's last done line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergeHeadOwner {
+    /// Every operand resolves from files and every `MERGE_HEAD` id is among them.
+    Own,
+    /// Every operand resolves and `MERGE_HEAD` holds an id that none resolves to.
+    Foreign,
+    /// Anything unread, empty or unresolved.
+    Doubt,
+}
+
+/// git's merge drops an operand that is an ancestor of HEAD or of another operand and
+/// never adds one, so the step's own `MERGE_HEAD` can name fewer commits than the line
+/// (measured on git 2.51.1 and 2.47.3). The verb outlives the step's own `MERGE_HEAD`
+/// (a plain commit concludes the step and leaves the line), so a merge started after it
+/// would otherwise read as the step.
+fn merge_head_owner(git_dir: &Path) -> MergeHeadOwner {
+    let Ok(merge_head) = std::fs::read_to_string(git_dir.join("MERGE_HEAD")) else {
+        return MergeHeadOwner::Doubt;
+    };
+    let Some(done) = read_rebase_done(git_dir) else {
+        return MergeHeadOwner::Doubt;
+    };
+    let Some(line) = done.lines().rfind(|l| !l.trim().is_empty()) else {
+        return MergeHeadOwner::Doubt;
+    };
+    let operands = merge_line_operands(line);
+    let heads: std::collections::BTreeSet<String> = merge_head
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if operands.is_empty() || heads.is_empty() {
+        return MergeHeadOwner::Doubt;
+    }
+    let mut resolved = std::collections::BTreeSet::new();
+    for operand in operands {
+        let Some(id) = resolve_merge_operand(git_dir, operand) else {
+            return MergeHeadOwner::Doubt;
+        };
+        resolved.insert(id);
+    }
+    if heads.is_subset(&resolved) {
+        MergeHeadOwner::Own
+    } else {
+        MergeHeadOwner::Foreign
+    }
+}
+
+/// Whether the pending `MERGE_HEAD` is provably NOT the one the rebase's last done
+/// merge line wrote ([`merge_head_owner`]). Any doubt answers `false`: the step's own
+/// stop is the common case, and reading the step's own stop as a hand-started merge
+/// re-authors or drops the recreated merge.
+fn merge_head_is_foreign(git_dir: &Path) -> bool {
+    merge_head_owner(git_dir) == MergeHeadOwner::Foreign
+}
+
+/// The original commit a done `merge` line names with `-C <id>` or `-c <id>`, when
+/// `<id>` is 4 to 64 hex digits; `None` for a line that names none.
+fn merge_line_original(line: &str) -> Option<&str> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let mut tokens = line
+        .split([' ', '\t', '\n'])
+        .filter(|t| !t.is_empty())
+        .skip(1);
+    if !matches!(tokens.next(), Some("-C" | "-c")) {
+        return None;
+    }
+    tokens
+        .next()
+        .filter(|id| (4..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The operands of a done `merge` line: the tokens after the verb, skipping `-C` or
+/// `-c` with its argument. A CR before the line end is dropped. As in git's operand
+/// loop, tokens are separated by ASCII space, tab and newline only (a label keeps any
+/// other whitespace, such as U+3000). Only a token that is exactly `#` ends the operands
+/// here; git also ends them at a `#` followed by other whitespace, and where the two
+/// differ the leftover token fails the label alphabet and reads as doubt.
+fn merge_line_operands(line: &str) -> Vec<&str> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let mut tokens = line
+        .split([' ', '\t', '\n'])
+        .filter(|t| !t.is_empty())
+        .skip(1)
+        .peekable();
+    if matches!(tokens.peek(), Some(&("-C" | "-c"))) {
+        tokens.next();
+        tokens.next();
+    }
+    tokens.take_while(|t| *t != "#").collect()
+}
+
+/// Whether a merge operand may be joined under `refs/rewritten`: it is spelled in the
+/// alphabet of the labels git generates, ASCII alphanumerics, `-` and non-ASCII
+/// characters (git's label sanitizer turns any other ASCII character into at most one
+/// dash), so it is one name in that directory, never a path. The done file is
+/// user-editable: a hand-written label outside that alphabet reads as doubt, and so
+/// does an empty operand or one with a leading `-`. On Windows a file name that is a
+/// device name opens the device whatever its extension (measured on Windows 10 19045),
+/// and a read of CON blocks while a console is attached, so such an operand is refused.
+/// An operand holding U+FFFD is refused too: the done file is decoded lossily, and a
+/// lossy token must never resolve to a real label whose name holds that character.
+fn merge_operand_is_safe(operand: &str) -> bool {
+    !operand.is_empty()
+        && !operand.starts_with('-')
+        && operand
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || !c.is_ascii())
+        && !operand.contains('\u{fffd}')
+        && !(cfg!(windows) && is_windows_device_name(operand))
+}
+
+/// Whether a file name is a Windows device name: its part before the first `.`, with
+/// trailing spaces dropped, is a reserved name in any case. COM and LPT take a digit
+/// or a superscript one, two or three. COM0 and LPT0 are refused though Windows 10
+/// 19045 does not map them (measured), since a refusal costs only doubt.
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    let mut rest = port.into_iter().flat_map(str::chars);
+    matches!(
+        (rest.next(), rest.next()),
+        (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+    )
+}
+
+/// A merge operand's commit id, read from its label file, the per-worktree
+/// `refs/rewritten/<operand>`, only (git resolves a label there before any ref). A full
+/// hex operand with no label is no proof of its commit: git peels a tag's id to its
+/// commit and reads 40 hex digits as a prefix in a SHA-256 repository. Only a safe
+/// operand ([`merge_operand_is_safe`]) is joined onto a path. The entry is read only
+/// when its own stat (not following it) shows a regular file of at most 66 bytes, a
+/// 64-hex id and its line ending, as git writes a label; the stat and the read are two
+/// lookups.
+fn resolve_merge_operand(git_dir: &Path, operand: &str) -> Option<String> {
+    if !merge_operand_is_safe(operand) {
+        return None;
+    }
+    let full_hex = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let label = git_dir.join("refs/rewritten").join(operand);
+    match std::fs::symlink_metadata(&label) {
+        Ok(meta) if meta.is_file() && meta.len() <= 66 => {
+            let content = std::fs::read_to_string(&label).ok()?;
+            let id = content.trim();
+            full_hex(id).then(|| id.to_ascii_lowercase())
+        }
+        _ => None,
+    }
 }
 
 /// Which verb a pending `.git/sequencer` is replaying: `Some(true)` for revert,
@@ -367,10 +582,14 @@ pub(crate) fn op_state_at(git_dir: &Path) -> RepoOpState {
     let exists = |name: &str| git_dir.join(name).exists();
 
     let rebasing = exists("rebase-merge") || exists("rebase-apply");
-    let rebase_stop = if rebasing {
-        rebase_stop_kind(git_dir)
-    } else {
-        None
+    let merging = exists("MERGE_HEAD");
+    // Both flags stay set at a merge step (the undo gates read `merging`); the stop kind
+    // alone tells the banner whether the rebase or the merge concludes it.
+    let rebase_stop = match rebasing.then(|| rebase_stop_kind(git_dir)).flatten() {
+        Some(RebaseStop::Merge) if merging && merge_head_is_foreign(git_dir) => {
+            Some(RebaseStop::Other)
+        }
+        stop => stop,
     };
     let edit_paused = rebase_stop == Some(RebaseStop::Edit);
     let cherry_head = exists("CHERRY_PICK_HEAD");
@@ -384,7 +603,7 @@ pub(crate) fn op_state_at(git_dir: &Path) -> RepoOpState {
         sequencer_reverting(git_dir)
     };
     RepoOpState {
-        merging: exists("MERGE_HEAD"),
+        merging,
         rebasing,
         cherry_picking: cherry_head || sequencer == Some(false),
         reverting: revert_head || sequencer == Some(true),
@@ -1048,7 +1267,10 @@ pub async fn git_op_continue(
 
 /// Testable core of [`git_op_continue`] — takes a plain `&AppState` so real-repo
 /// tokio tests can drive it. Same `bool` contract. One working-tree hold covers
-/// continuation, recovery/skip, classification, and journal close.
+/// continuation, recovery/skip, classification, and journal close. At a rebase's merge
+/// step whose resolved index equals HEAD the merge is recorded first
+/// ([`merge_step_record_args`], which names the reads that refuse); such a read's error
+/// returns before any commit or continue runs.
 pub(crate) async fn op_continue(state: &AppState, repo_path: &str, op: &str) -> AppResult<bool> {
     validate_op(op)?;
     let args: Vec<&str> = match op {
@@ -1067,11 +1289,25 @@ pub(crate) async fn op_continue(state: &AppState, repo_path: &str, op: &str) -> 
     )
     .await?;
     let git_dir = if op == "rebase" {
-        absolute_git_dir(repo_path).await
+        Some(absolute_git_dir_strict(repo_path).await?)
     } else {
         None
     };
     let continue_timeout = op_continue_timeout(op, git_dir.as_deref());
+    let record = match git_dir.as_deref() {
+        Some(dir) => merge_step_record_args(repo_path, dir).await?,
+        None => None,
+    };
+    if let Some(record) = record {
+        // A failed record runs no continue, which would drop the merge.
+        let record: Vec<&str> = record.iter().map(String::as_str).collect();
+        let out = run_git_raw_index_retry(repo_path, &record, DEFAULT_TIMEOUT).await?;
+        if out.code != 0 {
+            return Err(
+                classify_failure(repo_path, op, &[], out.code, out.full_failure_text()).await,
+            );
+        }
+    }
     // Raw: a `--continue` refused over unresolved paths reports `<path>: needs
     // merge` on STDOUT with stderr empty (measured, git 2.51.1), which a
     // stderr-only error renders as "git exited with code 1".
@@ -1149,6 +1385,103 @@ pub(crate) async fn op_continue(state: &AppState, repo_path: &str, op: &str) -> 
         _ => {}
     }
     Ok(true)
+}
+
+/// The commit that records a rebase's merge step before `rebase --continue`, or `None` to
+/// leave the stop to git: git's continue commits nothing when the index equals HEAD,
+/// which drops the recreated merge and its side commits. Only that state records. These
+/// reads return their error when they cannot answer: the caller's git dir, the done
+/// file's first read, `MERGE_HEAD`'s presence, the unmerged list and both probes. A
+/// missing done file is nothing to record, and the reads that decide whose merge it is
+/// answer doubt ([`merge_head_owner`]). A step proven its own whose line names an
+/// original commit keeps its author and author date (`-C`; pre-commit and commit-msg
+/// skipped as git's continue skips them, and prepare-commit-msg gets the commit as its
+/// source) and its message cleaned up with `--cleanup=strip`, which matches git's
+/// continue under the default `commit.cleanup` (under `whitespace` or `verbatim` git
+/// keeps comment-character lines, and under `verbatim` the whitespace strip removes, all
+/// of which this drops; under `scissors` git keeps those lines only above a scissors line
+/// and cuts from it on, where this keeps the text below); any other is committed as the
+/// merge arm commits, under the current user and with the hooks git's continue skips. Not
+/// mirrored: a rebase's `--gpg-sign` and date options (this commit follows
+/// `commit.gpgSign`, and with `-C` keeps the original author date). The unstaged read
+/// answers by content, so a file whose conversion changes only its size (line endings, a
+/// clean filter) reads clean: the merge is recorded and git's continue refuses until it
+/// is staged. That read may rewrite the index's stat data and run the clean filter.
+/// Lock-free runners only: the caller holds the tree.
+async fn merge_step_record_args(repo: &str, git_dir: &Path) -> AppResult<Option<Vec<String>>> {
+    if !rebase_in_progress(git_dir) {
+        return Ok(None);
+    }
+    // One read: the stop kind and the original below both come from this content.
+    let Some(done) = read_rebase_done_strict(git_dir)? else {
+        return Ok(None);
+    };
+    if rebase_stop_kind_of(git_dir, &done) != RebaseStop::Merge
+        || !git_dir.join("MERGE_HEAD").try_exists()?
+    {
+        return Ok(None);
+    }
+    // A provably other merge reads `Other` at the banner, which concludes it as a merge.
+    let owner = merge_head_owner(git_dir);
+    if owner == MergeHeadOwner::Foreign || has_unmerged(repo).await? {
+        return Ok(None);
+    }
+    // With an unstaged change git's continue refuses and commits nothing, as it should. A
+    // stat-only change reads as clean, as git's own check reads it after its index refresh
+    // (`diff.autoRefreshIndex=false` would leave it reading dirty); a submodule off its
+    // gitlink reads as clean because git's check ignores submodules, as
+    // `--ignore-submodules` does here. Both probes take the working-tree budget: the
+    // unstaged read stats, and may filter, the whole tree.
+    for probe in [
+        &["diff-index", "--cached", "--quiet", "HEAD", "--"][..],
+        &[
+            "-c",
+            "diff.autoRefreshIndex=true",
+            "diff",
+            "--no-ext-diff",
+            "--quiet",
+            "--ignore-submodules",
+        ],
+    ] {
+        let out = run_git_raw(Some(repo), probe, WORKTREE_OP_TIMEOUT).await;
+        if !record_probe_answer(out)? {
+            return Ok(None);
+        }
+    }
+    let original = (owner == MergeHeadOwner::Own)
+        .then(|| done.lines().rfind(|l| !l.trim().is_empty()))
+        .flatten()
+        .and_then(merge_line_original)
+        .map(str::to_string);
+    Ok(Some(match original {
+        // `--cleanup=strip` honours `core.commentChar`, as git's continue does.
+        Some(id) => [
+            "commit",
+            "--no-verify",
+            "-C",
+            id.as_str(),
+            "--cleanup=strip",
+        ]
+        .map(String::from)
+        .to_vec(),
+        None => ["commit", "--no-edit", "--cleanup=strip"]
+            .map(String::from)
+            .to_vec(),
+    }))
+}
+
+/// One probe's answer for [`merge_step_record_args`]: exit 0 yes, exit 1 no, and any
+/// other exit or a failed run unanswered, returned as the error.
+fn record_probe_answer(outcome: AppResult<crate::git::runner::GitOutput>) -> AppResult<bool> {
+    let out = outcome?;
+    match out.code {
+        0 => Ok(true),
+        1 => Ok(false),
+        code => Err(AppError::Git {
+            code,
+            stderr: out.full_failure_text(),
+        }),
+    }
 }
 
 /// Discards selected 1-based lines from an untracked (new) file by deleting them
@@ -4048,7 +4381,7 @@ pub(crate) async fn git_merge_core(
             ignored_guard::target_commit(&repo_path, &rev, DEFAULT_TIMEOUT, "Merge").await?
         {
             // A subtree merge writes where the ignored-file check can't follow.
-            if merge_config_names_subtree(&repo_path, false)
+            if merge_config_names_subtree(&repo_path)
                 .await
                 .map_err(|e| ignored_guard::check_failed("Merge", e))?
             {
@@ -4160,6 +4493,143 @@ pub struct BranchAncestry {
     /// "unrelated", and only when the read answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shallow: Option<bool>,
+    /// What a confirmed rebase onto this branch rests on. Sent with every "unrelated"
+    /// answer and with no other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin: Option<RebasePin>,
+}
+
+/// What a confirmed Rebase rested on: HEAD's branch (`None` when HEAD was detached at
+/// `head_tip`), HEAD's commit and the picked branch's commit, each a full object id.
+/// The run re-reads all three under the working-tree lock and refuses on a difference.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebasePin {
+    pub head_branch: Option<String>,
+    pub head_tip: String,
+    pub onto_tip: String,
+}
+
+impl RebasePin {
+    /// The pin with both ids in the form the re-reads print, refusing a malformed one.
+    pub(crate) fn normalized(self) -> AppResult<Self> {
+        Ok(RebasePin {
+            head_branch: self.head_branch,
+            head_tip: crate::git::branches::full_object_id(&self.head_tip)?,
+            onto_tip: crate::git::branches::full_object_id(&self.onto_tip)?,
+        })
+    }
+}
+
+/// The marker of a pinned rebase's refusal: `AppError::Command("REBASE_PIN_STALE:<reason>")`,
+/// `<reason>` one of `head`, `onto-moved` or `onto-missing`. The frontend owns the words.
+pub(crate) const REBASE_PIN_STALE: &str = "REBASE_PIN_STALE";
+
+fn rebase_pin_stale(reason: &str) -> AppError {
+    AppError::Command(format!("{REBASE_PIN_STALE}:{reason}"))
+}
+
+/// What a picked branch names, read as the ancestry verdict reads it: a pick not starting
+/// `refs/` is the object id the exact ref `refs/heads/<name>` holds, unpeeled, since a rev
+/// lookup would take a same-named tag, or a `refs/heads/refs/heads/<name>` branch, for a
+/// deleted branch; a `refs/` pick is peeled to a commit.
+/// `Ok(None)` when it names no commit; `Err` when the read itself failed.
+pub(crate) async fn picked_commit(repo_path: &str, branch: &str) -> AppResult<Option<String>> {
+    if !branch.starts_with("refs/") {
+        return crate::git::branches::exact_branch_tip(repo_path, branch).await;
+    }
+    let branch_rev = crate::git::branches::branch_first_rev(repo_path, branch).await;
+    let out = run_git_raw(
+        Some(repo_path),
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{branch_rev}^{{commit}}"),
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    match out.code {
+        0 => Ok(Some(out.stdout_lossy().trim().to_string())),
+        1 => Ok(None),
+        code => Err(AppError::Git {
+            code,
+            stderr: out.full_failure_text(),
+        }),
+    }
+}
+
+/// `Ok(())` while HEAD's branch, HEAD's commit and the picked branch still read as `pin`
+/// says; the `REBASE_PIN_STALE` refusal on a difference; any other `Err` is a failed read.
+/// A HEAD read that exits non-zero (an unborn branch, an unreadable commit) refuses `head`,
+/// and so does a pinned branch name holding U+FFFD: names that differ only in bytes that
+/// are not UTF-8 read as the same text, so the name read cannot prove the branch.
+pub(crate) async fn check_rebase_pin(
+    repo_path: &str,
+    branch: &str,
+    pin: &RebasePin,
+) -> AppResult<()> {
+    if pin
+        .head_branch
+        .as_deref()
+        .is_some_and(|name| name.contains('\u{fffd}'))
+    {
+        return Err(rebase_pin_stale("head"));
+    }
+    if crate::git::branches::current_branch_name(repo_path).await? != pin.head_branch {
+        return Err(rebase_pin_stale("head"));
+    }
+    let head_read = run_git_raw(
+        Some(repo_path),
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    if head_read.code != 0 || head_read.stdout_lossy().trim() != pin.head_tip {
+        return Err(rebase_pin_stale("head"));
+    }
+    match picked_commit(repo_path, branch).await? {
+        None => Err(rebase_pin_stale("onto-missing")),
+        Some(commit) if commit != pin.onto_tip => Err(rebase_pin_stale("onto-moved")),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Whether the two pinned commits share no commit: `merge-base` exit 1 is `true`, exit 0
+/// `false`, and any other exit is that read's own failure, so no rebase runs on a pair
+/// whose relation was not read.
+pub(crate) async fn pinned_pair_is_unrelated(
+    repo_path: &str,
+    head_tip: &str,
+    onto_tip: &str,
+) -> AppResult<bool> {
+    let out = run_git_raw(
+        Some(repo_path),
+        &["merge-base", head_tip, onto_tip],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    match out.code {
+        0 => Ok(false),
+        1 => Ok(true),
+        code => Err(AppError::Git {
+            code,
+            stderr: out.full_failure_text(),
+        }),
+    }
+}
+
+/// The flag a pinned rebase of two unrelated commits passes: the confirmed pull's. The
+/// replay count and this flag read `rebase.rebaseMerges` at different times, so the replay
+/// recreates merges when the count included them unless the setting, or whether it can be
+/// read, changes between the two reads.
+pub(crate) async fn pinned_replay_flag(repo_path: &str) -> &'static str {
+    if rebase_merges_off(repo_path).await {
+        crate::git::pull_guard::NO_REPLAY_MERGES_FLAG
+    } else {
+        crate::git::pull_guard::REPLAY_MERGES_FLAG
+    }
 }
 
 /// Whether HEAD and `branch` share a commit, read in order: an unborn HEAD is "unborn"
@@ -4168,7 +4638,9 @@ pub struct BranchAncestry {
 /// other ref stands in for a deleted branch); then `merge-base` on the commit that read
 /// printed: exit 0 is "related", exit 1 "unrelated", and any other outcome "unknown".
 /// The count and the merge-base both read the HEAD commit resolved once, so a checkout
-/// between them cannot mix two HEADs.
+/// between them cannot mix two HEADs. "unrelated" also needs HEAD's branch read, and a
+/// failed read answers "unknown". That read follows the merge-base, so the pin's branch
+/// can be later than its tip; the dialog's compare and the run's check re-verify it.
 #[tauri::command]
 pub async fn git_merge_ancestry(repo_path: String, branch: String) -> AppResult<BranchAncestry> {
     validate_branch_arg(&branch)?;
@@ -4176,6 +4648,7 @@ pub async fn git_merge_ancestry(repo_path: String, branch: String) -> AppResult<
         status: status.to_string(),
         replay_count: None,
         shallow: None,
+        pin: None,
     };
     // `--verify`: an unborn HEAD beside a file named `HEAD` would otherwise be read as
     // that path.
@@ -4190,32 +4663,10 @@ pub async fn git_merge_ancestry(repo_path: String, branch: String) -> AppResult<
         Ok(None) => return Ok(answer("unborn")),
         Err(_) => return Ok(answer("unknown")),
     };
-    // A bare pick names a branch, so it is read by exact ref name: a rev lookup would take
-    // a same-named tag, or a `refs/heads/refs/heads/<name>` branch, for a deleted branch.
-    let pick_sha = if branch.starts_with("refs/") {
-        let branch_rev = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
-        match run_git_raw(
-            Some(&repo_path),
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{branch_rev}^{{commit}}"),
-            ],
-            DEFAULT_TIMEOUT,
-        )
-        .await
-        {
-            Ok(out) if out.code == 0 => out.stdout_lossy().trim().to_string(),
-            Ok(out) if out.code == 1 => return Ok(answer("missing")),
-            _ => return Ok(answer("unknown")),
-        }
-    } else {
-        match crate::git::branches::exact_branch_tip(&repo_path, &branch).await {
-            Ok(Some(sha)) => sha,
-            Ok(None) => return Ok(answer("missing")),
-            Err(_) => return Ok(answer("unknown")),
-        }
+    let pick_sha = match picked_commit(&repo_path, &branch).await {
+        Ok(Some(sha)) => sha,
+        Ok(None) => return Ok(answer("missing")),
+        Err(_) => return Ok(answer("unknown")),
     };
     let base = run_git_raw(
         Some(&repo_path),
@@ -4225,11 +4676,23 @@ pub async fn git_merge_ancestry(repo_path: String, branch: String) -> AppResult<
     .await;
     Ok(match base.map(|out| out.code) {
         Ok(0) => answer("related"),
-        Ok(1) => BranchAncestry {
-            status: "unrelated".to_string(),
-            replay_count: replay_count(&repo_path, &head_sha).await,
-            shallow: is_shallow_repository(&repo_path).await,
-        },
+        Ok(1) => {
+            // Read here only: a related pair pays nothing more.
+            let Ok(head_branch) = crate::git::branches::current_branch_name(&repo_path).await
+            else {
+                return Ok(answer("unknown"));
+            };
+            BranchAncestry {
+                status: "unrelated".to_string(),
+                replay_count: replay_count(&repo_path, &head_sha).await,
+                shallow: is_shallow_repository(&repo_path).await,
+                pin: Some(RebasePin {
+                    head_branch,
+                    head_tip: head_sha,
+                    onto_tip: pick_sha,
+                }),
+            }
+        }
         _ => answer("unknown"),
     })
 }
@@ -4336,34 +4799,74 @@ pub async fn git_merge_preview(
 
 /// Rebases the current branch onto another. Conflicts leave the rebase in
 /// progress — the changes panel's conflict banner takes it from there
-/// (continue or abort).
+/// (continue or abort). With a `pin` (a confirmed rebase onto an unrelated branch) the
+/// run first re-reads what the confirm rested on, refusing with nothing changed on a
+/// difference, then rebases onto the pinned commit, never the name.
 #[tauri::command]
 pub async fn git_rebase(
     state: State<'_, AppState>,
     repo_path: String,
     branch: String,
+    pin: Option<RebasePin>,
 ) -> AppResult<()> {
-    git_rebase_core(&state, repo_path, branch).await
+    git_rebase_core(&state, repo_path, branch, pin).await
 }
 
 pub(crate) async fn git_rebase_core(
     state: &AppState,
     repo_path: String,
     branch: String,
+    pin: Option<RebasePin>,
 ) -> AppResult<()> {
     validate_branch_arg(&branch)?;
+    let pin = pin.map(RebasePin::normalized).transpose()?;
     let domain = state.working_tree_lock(&repo_path).await;
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a rebase").await?;
-    let rev = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
-    let already_unmerged = unmerged_paths(&repo_path).await;
+    let already_unmerged;
     // Raw: a conflicted rebase splits its report — `could not apply` plus the
     // resolve hints on stderr, the `CONFLICT (…` file list on stdout.
-    let out = run_git_raw_index_retry(
-        &repo_path,
-        &["-c", "core.editor=true", "rebase", &rev],
-        WORKTREE_OP_TIMEOUT,
-    )
-    .await?;
+    let out = match pin {
+        None => {
+            let rev = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
+            already_unmerged = unmerged_paths(&repo_path).await;
+            run_git_raw_index_retry(
+                &repo_path,
+                &["-c", "core.editor=true", "rebase", &rev],
+                WORKTREE_OP_TIMEOUT,
+            )
+            .await?
+        }
+        Some(pin) => {
+            check_rebase_pin(&repo_path, &branch, &pin).await?;
+            let unrelated =
+                pinned_pair_is_unrelated(&repo_path, &pin.head_tip, &pin.onto_tip).await?;
+            let flag = if unrelated {
+                Some(pinned_replay_flag(&repo_path).await)
+            } else {
+                None
+            };
+            let onto_tip = pin.onto_tip;
+            already_unmerged = unmerged_paths(&repo_path).await;
+            match flag {
+                Some(flag) => {
+                    run_git_raw_index_retry(
+                        &repo_path,
+                        &["-c", "core.editor=true", "rebase", flag, &onto_tip],
+                        WORKTREE_OP_TIMEOUT,
+                    )
+                    .await?
+                }
+                None => {
+                    run_git_raw_index_retry(
+                        &repo_path,
+                        &["-c", "core.editor=true", "rebase", &onto_tip],
+                        WORKTREE_OP_TIMEOUT,
+                    )
+                    .await?
+                }
+            }
+        }
+    };
     if out.code != 0 {
         return Err(classify_failure(
             &repo_path,
@@ -5076,24 +5579,37 @@ async fn finalize_branch(
     if is_current {
         // `branch` is the main repo's current branch — fast-forward its working
         // tree to the merged commit.
-        match ignored_guard::fast_forward_relation(repo_path, &tip_now, new_sha, DEFAULT_TIMEOUT)
-            .await?
+        let advances = match ignored_guard::fast_forward_relation(
+            repo_path,
+            &tip_now,
+            new_sha,
+            DEFAULT_TIMEOUT,
+        )
+        .await?
         {
-            ignored_guard::FastForward::Advances => {}
-            ignored_guard::FastForward::UpToDate => return Ok(()),
+            ignored_guard::FastForward::Advances => true,
+            ignored_guard::FastForward::UpToDate
+                if ignored_guard::up_to_date_is_settled(repo_path).await =>
+            {
+                return Ok(())
+            }
+            // Nothing incoming to check: git's merge answers the blocked or unread checkout.
+            ignored_guard::FastForward::UpToDate => false,
             ignored_guard::FastForward::Diverged => return Err(AppError::Command(moved(branch))),
-        }
-        if merge_config_names_subtree(repo_path, false)
-            .await
-            .map_err(|e| ignored_guard::check_failed("Fast-forward", e))?
-        {
-            return Err(ignored_guard::subtree_refusal("Fast-forward"));
-        }
-        let paths = ignored_files_in_the_way(repo_path, new_sha, DEFAULT_TIMEOUT)
-            .await
-            .map_err(|e| ignored_guard::check_failed("Fast-forward", e))?;
-        if !paths.is_empty() {
-            return Err(ignored_guard::finalize_refusal(branch, None, &paths));
+        };
+        if advances {
+            if merge_config_names_subtree(repo_path)
+                .await
+                .map_err(|e| ignored_guard::check_failed("Fast-forward", e))?
+            {
+                return Err(ignored_guard::subtree_refusal("Fast-forward"));
+            }
+            let paths = ignored_files_in_the_way(repo_path, new_sha, DEFAULT_TIMEOUT)
+                .await
+                .map_err(|e| ignored_guard::check_failed("Fast-forward", e))?;
+            if !paths.is_empty() {
+                return Err(ignored_guard::finalize_refusal(branch, None, &paths));
+            }
         }
         if !fence_admits(fence, repo_path, branch, new_sha).await? {
             return Ok(());
@@ -5202,28 +5718,39 @@ async fn finalize_branch(
             return Err(AppError::Command(moved(branch)));
         }
         // Read before the merge: a never-fast-forward strategy overrides `--ff-only`.
-        match ignored_guard::fast_forward_relation(&worktree, "HEAD", new_sha, DEFAULT_TIMEOUT)
-            .await?
-        {
-            ignored_guard::FastForward::Advances => {}
-            ignored_guard::FastForward::UpToDate => return Ok(()),
-            ignored_guard::FastForward::Diverged => return Err(AppError::Command(moved(branch))),
-        }
-        if merge_config_names_subtree(&worktree, false)
-            .await
-            .map_err(|e| ignored_guard::check_failed("Fast-forward", e))?
-        {
-            return Err(ignored_guard::subtree_refusal("Fast-forward"));
-        }
-        let paths = ignored_files_in_the_way(&worktree, new_sha, DEFAULT_TIMEOUT)
-            .await
-            .map_err(|e| ignored_guard::check_failed("Fast-forward", e))?;
-        if !paths.is_empty() {
-            return Err(ignored_guard::finalize_refusal(
-                branch,
-                Some(&worktree),
-                &paths,
-            ));
+        let advances =
+            match ignored_guard::fast_forward_relation(&worktree, "HEAD", new_sha, DEFAULT_TIMEOUT)
+                .await?
+            {
+                ignored_guard::FastForward::Advances => true,
+                ignored_guard::FastForward::UpToDate
+                    if ignored_guard::up_to_date_is_settled(&worktree).await =>
+                {
+                    return Ok(())
+                }
+                // Nothing incoming to check: git's merge answers the blocked or unread holder.
+                ignored_guard::FastForward::UpToDate => false,
+                ignored_guard::FastForward::Diverged => {
+                    return Err(AppError::Command(moved(branch)))
+                }
+            };
+        if advances {
+            if merge_config_names_subtree(&worktree)
+                .await
+                .map_err(|e| ignored_guard::check_failed("Fast-forward", e))?
+            {
+                return Err(ignored_guard::subtree_refusal("Fast-forward"));
+            }
+            let paths = ignored_files_in_the_way(&worktree, new_sha, DEFAULT_TIMEOUT)
+                .await
+                .map_err(|e| ignored_guard::check_failed("Fast-forward", e))?;
+            if !paths.is_empty() {
+                return Err(ignored_guard::finalize_refusal(
+                    branch,
+                    Some(&worktree),
+                    &paths,
+                ));
+            }
         }
         if !fence_admits(fence, repo_path, branch, new_sha).await? {
             return Ok(());
@@ -10642,20 +11169,17 @@ pub(crate) fn names_subtree(value: &str) -> bool {
 }
 
 /// Whether a merge in `dir` would run under a configured subtree strategy or option:
-/// `pull.twohead`, HEAD's mergeoptions, and `pull.octopus` when several heads merge. A
-/// failed read is an error, since the ignored-file check cannot follow a subtree shift.
-pub(crate) async fn merge_config_names_subtree(dir: &str, several_heads: bool) -> AppResult<bool> {
-    let mut keys = vec!["pull.twohead"];
-    if several_heads {
-        keys.push("pull.octopus");
-    }
-    for key in keys {
-        if config_value_read(dir, key)
-            .await?
-            .is_some_and(|value| names_subtree(&value))
-        {
-            return Ok(true);
-        }
+/// `pull.twohead` or HEAD's mergeoptions. `pull.octopus` is not read: the subtree strategy merges
+/// exactly two heads, so git fails a merge of more before merging, with HEAD and the index as
+/// they were. When a later strategy of a list takes the heads, that merge runs under the check
+/// `ignored_guard::refuse_ignored_before_bare_pull` makes of each head the app's fetch recorded.
+/// A failed read is an error, since the ignored-file check cannot follow a subtree shift.
+pub(crate) async fn merge_config_names_subtree(dir: &str) -> AppResult<bool> {
+    if config_value_read(dir, "pull.twohead")
+        .await?
+        .is_some_and(|value| names_subtree(&value))
+    {
+        return Ok(true);
     }
     Ok(merge_options_read(dir)
         .await?
@@ -16055,6 +16579,8 @@ mod tests {
             ("x", RebaseStop::Exec),
             ("break", RebaseStop::Break),
             ("b", RebaseStop::Break),
+            ("merge", RebaseStop::Merge),
+            ("m", RebaseStop::Merge),
             ("edit", RebaseStop::Pick),
             ("e", RebaseStop::Pick),
             ("label", RebaseStop::Other),
@@ -16087,6 +16613,7 @@ mod tests {
             (Some(RebaseStop::Pick), Some("pick")),
             (Some(RebaseStop::Exec), Some("exec")),
             (Some(RebaseStop::Break), Some("break")),
+            (Some(RebaseStop::Merge), Some("merge")),
             (Some(RebaseStop::Other), Some("other")),
         ] {
             let value = serde_json::to_value(RepoOpState {
@@ -16101,6 +16628,1413 @@ mod tests {
             assert!(value.get("rebaseStop").is_some());
             assert_eq!(value["rebaseStop"], serde_json::to_value(wire).unwrap());
             assert!(value.get("rebase_stop").is_none());
+        }
+    }
+
+    /// The original merge's author and author date (`%an|%at`), which a rebase that
+    /// recreates it keeps.
+    const ORIG_MERGE_AUTHOR: &str = "Orig|1577934245";
+
+    /// A rebase stopped at its own conflicting merge step (git 2.51.1 and 2.47.3
+    /// measured). `repo` and `work` name the checkout that rebases: the main one, or a
+    /// linked worktree.
+    struct MergeStepStop {
+        _dirs: Vec<tempfile::TempDir>,
+        common_dir: std::path::PathBuf,
+        repo: String,
+        work: std::path::PathBuf,
+        git_dir: std::path::PathBuf,
+        head_ref: String,
+        pre: String,
+        label: String,
+    }
+
+    /// Splits a done line on ASCII space and tab, as git separates a line's words.
+    fn todo_words(line: &str) -> Vec<&str> {
+        line.split([' ', '\t']).filter(|w| !w.is_empty()).collect()
+    }
+
+    /// The last non-blank done line, split into tokens.
+    fn last_done_tokens(git_dir: &std::path::Path) -> Vec<String> {
+        let done = std::fs::read_to_string(git_dir.join("rebase-merge/done")).unwrap();
+        let line = done.lines().rfind(|l| !l.trim().is_empty()).unwrap();
+        todo_words(line).into_iter().map(str::to_string).collect()
+    }
+
+    fn read_trimmed(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap().trim().to_string()
+    }
+
+    /// `main` merges `side` as an original merge authored by Orig on 2020-01-02 (both
+    /// sides edit f.txt), then `rebase --rebase-merges=rebase-cousins` onto `tgt`
+    /// recreates that merge, which conflicts. `hand2` edits f.txt from the base too.
+    /// With `linked`, the main checkout detaches and a linked worktree of `main` rebases.
+    /// git 2.51.1 labels the step after the side branch (`side`); git 2.47.3 labels it
+    /// after the merge's subject (`ORIG-MERGE`), which names no branch.
+    async fn merge_step_stop(marker: &str, linked: bool) -> MergeStepStop {
+        merge_step_stop_named(marker, linked, "side", "ORIG MERGE").await
+    }
+
+    /// [`merge_step_stop`] with the side branch named `side` and the original merge's
+    /// subject `subject`.
+    async fn merge_step_stop_named(
+        marker: &str,
+        linked: bool,
+        side: &str,
+        subject: &str,
+    ) -> MergeStepStop {
+        merge_step_stop_built(marker, linked, side, subject, false).await
+    }
+
+    /// [`merge_step_stop_named`], with `gitlink`: `tgt` also records a gitlink at `sub`
+    /// naming c0, which the rebase checks out as an empty directory.
+    async fn merge_step_stop_built(
+        marker: &str,
+        linked: bool,
+        side: &str,
+        subject: &str,
+        gitlink: bool,
+    ) -> MergeStepStop {
+        let (dir, repo) = setup_repo(marker).await;
+        let main = git(&repo, &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let head_ref = git(&repo, &["symbolic-ref", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        commit_file(&repo, dir.path(), "f.txt", "base\n", "c0").await;
+        git(&repo, &["branch", "tgt"]).await;
+        git(&repo, &["branch", "hand2"]).await;
+        git(&repo, &["switch", "-c", side]).await;
+        std::fs::write(dir.path().join("s.txt"), "s\n").unwrap();
+        commit_file(&repo, dir.path(), "f.txt", "side\n", "s1").await;
+        git(&repo, &["switch", &main]).await;
+        commit_file(&repo, dir.path(), "f.txt", "main\n", "c1").await;
+        let orig = run_git_raw(
+            Some(&repo),
+            &["merge", "--no-ff", side, "-m", subject],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_ne!(orig.code, 0, "premise: the original merge conflicts");
+        std::fs::write(dir.path().join("f.txt"), "resolved\n").unwrap();
+        git(&repo, &["add", "f.txt"]).await;
+        git(
+            &repo,
+            &[
+                "commit",
+                "--no-edit",
+                "--author=Orig <orig@example.invalid>",
+                "--date=2020-01-02T03:04:05Z",
+            ],
+        )
+        .await;
+        let orig_merge = rev(&repo, "HEAD").await;
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%an|%at", &orig_merge])
+                .await
+                .trim(),
+            ORIG_MERGE_AUTHOR,
+            "premise: the original merge's author and date"
+        );
+        commit_file(&repo, dir.path(), "c2.txt", "c2\n", "c2").await;
+        git(&repo, &["switch", "tgt"]).await;
+        commit_file(&repo, dir.path(), "t.txt", "t\n", "t1").await;
+        if gitlink {
+            let c0 = rev(&repo, "HEAD~1").await;
+            let cacheinfo = ["160000,", c0.as_str(), ",sub"].concat();
+            git(&repo, &["update-index", "--add", "--cacheinfo", &cacheinfo]).await;
+            git(&repo, &["commit", "-q", "-m", "t-sub"]).await;
+        }
+        let tgt = rev(&repo, "HEAD").await;
+        git(&repo, &["switch", "hand2"]).await;
+        commit_file(&repo, dir.path(), "f.txt", "hand\n", "h2").await;
+        let common_dir = dir.path().join(".git");
+        let mut dirs = vec![dir];
+        let (repo, work) = if linked {
+            git(&repo, &["switch", "--detach", "tgt"]).await;
+            let wt_dir = tempfile::Builder::new()
+                .prefix(&format!("gd-rewrite-{marker}-wt-"))
+                .tempdir()
+                .expect("create temp dir");
+            let work = wt_dir.path().join("wt");
+            let wt = work.to_string_lossy().into_owned();
+            git(&repo, &["worktree", "add", "-q", &wt, &main]).await;
+            dirs.push(wt_dir);
+            (wt, work)
+        } else {
+            git(&repo, &["switch", &main]).await;
+            let work = dirs[0].path().to_path_buf();
+            (repo, work)
+        };
+        let pre = rev(&repo, "HEAD").await;
+
+        let out = run_git_raw(
+            Some(&repo),
+            &["rebase", "--rebase-merges=rebase-cousins", &tgt],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_ne!(out.code, 0, "premise: the recreated merge conflicts");
+        let git_dir = absolute_git_dir(&repo).await.unwrap();
+        assert!(git_dir.join("MERGE_HEAD").exists(), "premise: MERGE_HEAD");
+        assert!(
+            git_dir.join("rebase-merge").exists(),
+            "premise: rebase-merge"
+        );
+        let tokens = last_done_tokens(&git_dir);
+        assert_eq!(tokens[0], "merge", "premise: stopped at the merge step");
+        assert_eq!(tokens[1], "-C", "premise: {tokens:?}");
+        let label = tokens[3].clone();
+        let rewritten = read_trimmed(&git_dir.join("refs/rewritten").join(&label));
+        assert_eq!(
+            read_trimmed(&git_dir.join("MERGE_HEAD")),
+            rewritten,
+            "premise: MERGE_HEAD is the step's own operand"
+        );
+        // Exit 1 means no branch has the label's name (git 2.47.3's subject label).
+        let label_branch = ["refs/heads/", label.as_str()].concat();
+        let branch = run_git_raw(
+            Some(&repo),
+            &["rev-parse", "--verify", "--quiet", &label_branch],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(branch.code, 0 | 1),
+            "premise: rev-parse answers for {label_branch:?}, exit {}",
+            branch.code
+        );
+        if branch.code == 0 {
+            assert_ne!(
+                branch.stdout_lossy().trim(),
+                rewritten,
+                "premise: the side was rewritten, so the branch the label names is another commit"
+            );
+        }
+        MergeStepStop {
+            _dirs: dirs,
+            common_dir,
+            repo,
+            work,
+            git_dir,
+            head_ref,
+            pre,
+            label,
+        }
+    }
+
+    /// Rewrites the operand of the last done line (the token after `merge -C <id>`).
+    fn rewrite_step_operand(git_dir: &std::path::Path, operand: &str) {
+        let path = git_dir.join("rebase-merge/done");
+        let done = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<String> = done.lines().map(str::to_string).collect();
+        let last = lines.iter().rposition(|l| !l.trim().is_empty()).unwrap();
+        let mut tokens = todo_words(&lines[last]);
+        tokens[3] = operand;
+        lines[last] = tokens.join(" ");
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        assert_eq!(last_done_tokens(git_dir)[3], operand, "premise: rewritten");
+    }
+
+    #[tokio::test]
+    async fn a_rebase_stopped_at_its_own_merge_step_reports_the_merge_stop() {
+        let stop = merge_step_stop("merge-step-own", false).await;
+        let state = op_state_at(&stop.git_dir);
+        assert!(state.merging);
+        assert!(state.rebasing);
+        assert_eq!(state.rebase_stop, Some(RebaseStop::Merge));
+        assert!(!state.edit_paused);
+
+        std::fs::write(stop.work.join("f.txt"), "resolved\n").unwrap();
+        git(&stop.repo, &["add", "f.txt"]).await;
+        let (continued, spawned) =
+            spawn_logged(op_continue(&AppState::default(), &stop.repo, "rebase")).await;
+        continued.unwrap();
+        // The resolution changes the index, so git's own continue records the merge.
+        assert!(
+            spawned
+                .iter()
+                .any(|argv| argv == &["-c", "core.editor=true", "rebase", "--continue"]),
+            "{spawned:?}"
+        );
+        assert!(
+            !spawned
+                .iter()
+                .any(|argv| argv.first().is_some_and(|a| a == "commit")),
+            "{spawned:?}"
+        );
+        let merge = git(&stop.repo, &["rev-list", "--merges", "-n1", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let parents = git(&stop.repo, &["rev-list", "--parents", "-n1", &merge]).await;
+        assert_eq!(parents.split_whitespace().count(), 3, "{parents:?}");
+        assert_eq!(
+            git(&stop.repo, &["log", "-1", "--format=%an|%at", &merge])
+                .await
+                .trim(),
+            ORIG_MERGE_AUTHOR
+        );
+        assert!(!stop.git_dir.join("rebase-merge").exists());
+        assert!(!stop.git_dir.join("MERGE_HEAD").exists());
+    }
+
+    #[tokio::test]
+    async fn aborting_a_rebase_stopped_at_its_own_merge_step_restores_the_branch() {
+        let stop = merge_step_stop("merge-step-abort", false).await;
+        op_abort(&AppState::default(), &stop.repo, "rebase")
+            .await
+            .unwrap();
+        assert_eq!(
+            git(&stop.repo, &["symbolic-ref", "HEAD"]).await.trim(),
+            stop.head_ref
+        );
+        assert_eq!(rev(&stop.repo, &stop.head_ref).await, stop.pre);
+        assert!(!stop.git_dir.join("MERGE_HEAD").exists());
+        assert!(!stop.git_dir.join("rebase-merge").exists());
+    }
+
+    /// Resolves the merge step to HEAD (the current side of f.txt, the side's s.txt
+    /// dropped), asserts that the index equals HEAD with nothing unmerged and returns the
+    /// rewritten side commit (`MERGE_HEAD`).
+    async fn resolve_merge_step_to_head(stop: &MergeStepStop) -> String {
+        git(&stop.repo, &["checkout", "--ours", "--", "f.txt"]).await;
+        git(&stop.repo, &["add", "f.txt"]).await;
+        git(&stop.repo, &["rm", "-q", "-f", "--", "s.txt"]).await;
+        assert!(
+            stop.git_dir.join("MERGE_HEAD").exists(),
+            "premise: MERGE_HEAD"
+        );
+        assert!(
+            !has_unmerged(&stop.repo).await.unwrap(),
+            "premise: nothing unmerged"
+        );
+        let same = run_git_raw(
+            Some(&stop.repo),
+            &["diff-index", "--cached", "--quiet", "HEAD", "--"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(same.code, 0, "premise: the index equals HEAD");
+        read_trimmed(&stop.git_dir.join("MERGE_HEAD"))
+    }
+
+    /// After a continue that kept the recreated merge: one merge in the rebased range
+    /// with two parents, the rewritten side commit an ancestor of HEAD, and no rebase or
+    /// `MERGE_HEAD` left. Returns the merge's id.
+    async fn assert_merge_step_kept(stop: &MergeStepStop, side: &str) -> String {
+        assert_eq!(
+            git(
+                &stop.repo,
+                &["rev-list", "--merges", "--count", "tgt..HEAD"]
+            )
+            .await
+            .trim(),
+            "1"
+        );
+        let merge = git(&stop.repo, &["rev-list", "--merges", "-n1", "tgt..HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let parents = git(&stop.repo, &["rev-list", "--parents", "-n1", &merge]).await;
+        assert_eq!(parents.split_whitespace().count(), 3, "{parents:?}");
+        let ancestor = run_git_raw(
+            Some(&stop.repo),
+            &["merge-base", "--is-ancestor", side, "HEAD"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ancestor.code, 0,
+            "the rewritten side commit stays on the branch"
+        );
+        assert!(!stop.git_dir.join("rebase-merge").exists());
+        assert!(!stop.git_dir.join("MERGE_HEAD").exists());
+        merge
+    }
+
+    async fn author_of(repo: &str, commit: &str) -> String {
+        git(repo, &["log", "-1", "--format=%an|%at", commit])
+            .await
+            .trim()
+            .to_string()
+    }
+
+    /// git's continue commits nothing when the index equals HEAD, so the app records the
+    /// step's own merge first, with the original message and author the line names.
+    #[tokio::test]
+    async fn continuing_a_merge_step_resolved_to_head_keeps_the_merge() {
+        let stop = merge_step_stop("merge-step-head", false).await;
+        let side = resolve_merge_step_to_head(&stop).await;
+        assert_eq!(merge_head_owner(&stop.git_dir), MergeHeadOwner::Own);
+        op_continue(&AppState::default(), &stop.repo, "rebase")
+            .await
+            .unwrap();
+        let merge = assert_merge_step_kept(&stop, &side).await;
+        assert_eq!(author_of(&stop.repo, &merge).await, ORIG_MERGE_AUTHOR);
+        assert_eq!(
+            rev(&stop.repo, "HEAD^1").await,
+            merge,
+            "c2 sits on the merge"
+        );
+        assert_eq!(
+            git(&stop.repo, &["log", "-1", "--format=%s", "HEAD"])
+                .await
+                .trim(),
+            "c2"
+        );
+    }
+
+    /// A tracked file rewritten with the same bytes and a later mtime differs from the
+    /// index only in stat data: git's continue refreshes the index and then commits
+    /// nothing, so the app still records the merge first.
+    #[tokio::test]
+    async fn continuing_a_merge_step_resolved_to_head_with_a_stat_only_change_keeps_the_merge() {
+        let stop = merge_step_stop("merge-step-head-stat", false).await;
+        let side = resolve_merge_step_to_head(&stop).await;
+        // With this off, a `git diff` that does not pin it reads a stat-only change as dirty.
+        git(&stop.repo, &["config", "diff.autoRefreshIndex", "false"]).await;
+        let path = stop.work.join("t.txt");
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let stat = run_git_raw(
+            Some(&stop.repo),
+            &["diff-files", "--quiet"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stat.code, 1, "premise: the stat read sees t.txt as changed");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "premise: same bytes");
+        op_continue(&AppState::default(), &stop.repo, "rebase")
+            .await
+            .unwrap();
+        let merge = assert_merge_step_kept(&stop, &side).await;
+        assert_eq!(author_of(&stop.repo, &merge).await, ORIG_MERGE_AUTHOR);
+    }
+
+    /// With the merge line last (the remaining todo emptied after the stop), git's
+    /// continue would also leave `MERGE_HEAD` behind.
+    #[tokio::test]
+    async fn continuing_a_last_merge_step_resolved_to_head_keeps_the_merge() {
+        let stop = merge_step_stop("merge-step-head-last", false).await;
+        let todo = stop.git_dir.join("rebase-merge/git-rebase-todo");
+        let remaining: Vec<String> = std::fs::read_to_string(&todo)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(remaining.len(), 1, "premise: only c2 is left {remaining:?}");
+        assert!(remaining[0].starts_with("pick "), "premise: {remaining:?}");
+        std::fs::write(&todo, "").unwrap();
+        let side = resolve_merge_step_to_head(&stop).await;
+        op_continue(&AppState::default(), &stop.repo, "rebase")
+            .await
+            .unwrap();
+        let merge = assert_merge_step_kept(&stop, &side).await;
+        assert_eq!(rev(&stop.repo, "HEAD").await, merge);
+        assert_eq!(author_of(&stop.repo, &merge).await, ORIG_MERGE_AUTHOR);
+    }
+
+    /// A done line that names no original commit records the merge under the current
+    /// user, as the merge arm commits.
+    #[tokio::test]
+    async fn continuing_a_merge_step_without_an_original_resolved_to_head_keeps_the_merge() {
+        let stop = merge_step_stop("merge-step-head-noc", false).await;
+        let path = stop.git_dir.join("rebase-merge/done");
+        let done = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<String> = done.lines().map(str::to_string).collect();
+        let last = lines.iter().rposition(|l| !l.trim().is_empty()).unwrap();
+        let mut tokens = todo_words(&lines[last]);
+        assert_eq!(tokens[1], "-C", "premise: {tokens:?}");
+        tokens.drain(1..3);
+        lines[last] = tokens.join(" ");
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        assert_eq!(
+            merge_line_original(&lines[last]),
+            None,
+            "premise: {lines:?}"
+        );
+        let side = resolve_merge_step_to_head(&stop).await;
+        assert_eq!(merge_head_owner(&stop.git_dir), MergeHeadOwner::Own);
+        op_continue(&AppState::default(), &stop.repo, "rebase")
+            .await
+            .unwrap();
+        let merge = assert_merge_step_kept(&stop, &side).await;
+        let author = author_of(&stop.repo, &merge).await;
+        assert!(author.starts_with("t|"), "{author:?}");
+    }
+
+    /// An operand that no longer resolves is doubt: the merge is still recorded, under the
+    /// current user, as the merge arm records it.
+    #[tokio::test]
+    async fn continuing_a_merge_step_in_doubt_resolved_to_head_keeps_the_merge() {
+        let stop = merge_step_stop("merge-step-head-doubt", false).await;
+        std::fs::remove_file(stop.git_dir.join("refs/rewritten").join(&stop.label)).unwrap();
+        let side = resolve_merge_step_to_head(&stop).await;
+        assert_eq!(merge_head_owner(&stop.git_dir), MergeHeadOwner::Doubt);
+        op_continue(&AppState::default(), &stop.repo, "rebase")
+            .await
+            .unwrap();
+        let merge = assert_merge_step_kept(&stop, &side).await;
+        let author = author_of(&stop.repo, &merge).await;
+        assert!(author.starts_with("t|"), "{author:?}");
+    }
+
+    /// With an unstaged change git's continue refuses; the app records nothing first.
+    #[tokio::test]
+    async fn continuing_a_merge_step_resolved_to_head_with_an_unstaged_edit_records_nothing() {
+        let stop = merge_step_stop("merge-step-head-dirty", false).await;
+        resolve_merge_step_to_head(&stop).await;
+        std::fs::write(stop.work.join("t.txt"), "dirty\n").unwrap();
+        let err = op_continue(&AppState::default(), &stop.repo, "rebase").await;
+        assert!(err.is_err(), "{err:?}");
+        assert_eq!(
+            git(
+                &stop.repo,
+                &["rev-list", "--merges", "--count", "tgt..HEAD"]
+            )
+            .await
+            .trim(),
+            "0"
+        );
+        assert!(stop.git_dir.join("MERGE_HEAD").exists());
+        assert!(stop.git_dir.join("rebase-merge").exists());
+    }
+
+    #[test]
+    fn a_record_probe_answers_yes_no_or_unanswered() {
+        let out = |code| {
+            Ok(crate::git::runner::GitOutput {
+                stdout: Vec::new(),
+                stderr: "fatal: bad object HEAD".to_string(),
+                code,
+            })
+        };
+        assert!(matches!(record_probe_answer(out(0)), Ok(true)));
+        assert!(matches!(record_probe_answer(out(1)), Ok(false)));
+        match record_probe_answer(out(128)) {
+            Err(AppError::Git { code: 128, stderr }) => {
+                assert_eq!(stderr, "fatal: bad object HEAD")
+            }
+            other => panic!("expected the probe's failure, got {other:?}"),
+        }
+        assert!(matches!(
+            record_probe_answer(Err(AppError::Timeout(30))),
+            Err(AppError::Timeout(30))
+        ));
+    }
+
+    /// A probe that cannot answer is returned as the error: neither the record nor the
+    /// continue runs, so the stop stays as it was.
+    #[tokio::test]
+    async fn an_unanswered_merge_step_probe_runs_no_commit_and_no_continue() {
+        let stop = merge_step_stop("merge-step-head-unanswered", false).await;
+        resolve_merge_step_to_head(&stop).await;
+        // HEAD names an object the repository lacks, so the index probe cannot answer.
+        std::fs::write(stop.git_dir.join("HEAD"), "1".repeat(40) + "\n").unwrap();
+        let probe = run_git_raw(
+            Some(&stop.repo),
+            &["diff-index", "--cached", "--quiet", "HEAD", "--"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe.code, 128, "premise: {}", probe.full_failure_text());
+        let (failed, spawned) =
+            spawn_logged(op_continue(&AppState::default(), &stop.repo, "rebase")).await;
+        assert!(
+            matches!(failed, Err(AppError::Git { code: 128, .. })),
+            "{failed:?}"
+        );
+        assert!(
+            !spawned
+                .iter()
+                .any(|argv| argv.first().is_some_and(|a| a == "commit")),
+            "{spawned:?}"
+        );
+        assert!(
+            !spawned
+                .iter()
+                .any(|argv| argv.iter().any(|a| a == "--continue")),
+            "{spawned:?}"
+        );
+        assert!(stop.git_dir.join("MERGE_HEAD").exists());
+        assert!(stop.git_dir.join("rebase-merge").exists());
+    }
+
+    /// A merge stop resolved to HEAD whose continue was refused: nothing was committed or
+    /// continued, `MERGE_HEAD` stays and HEAD is still `head`.
+    async fn assert_refused_merge_step_untouched(
+        stop: &MergeStepStop,
+        spawned: &[Vec<String>],
+        head: &str,
+    ) {
+        assert!(
+            !spawned
+                .iter()
+                .any(|argv| argv.first().is_some_and(|a| a == "commit")),
+            "{spawned:?}"
+        );
+        assert!(
+            !spawned
+                .iter()
+                .any(|argv| argv.ends_with(&["rebase".to_string(), "--continue".to_string()])),
+            "{spawned:?}"
+        );
+        assert!(stop.git_dir.join("MERGE_HEAD").exists());
+        assert_eq!(rev(&stop.repo, "HEAD").await, head);
+    }
+
+    /// A git dir that can't be resolved refuses the continue before anything runs.
+    #[tokio::test]
+    async fn a_merge_step_continue_refuses_when_the_git_dir_cannot_be_resolved() {
+        let stop = merge_step_stop("merge-step-head-gitdir", false).await;
+        resolve_merge_step_to_head(&stop).await;
+        let head = rev(&stop.repo, "HEAD").await;
+        let (failed, spawned) = spawn_logged(with_git_dir_probe_fault(op_continue(
+            &AppState::default(),
+            &stop.repo,
+            "rebase",
+        )))
+        .await;
+        assert!(
+            matches!(&failed, Err(AppError::InvalidArgument(m)) if m == "couldn't resolve the git dir"),
+            "{failed:?}"
+        );
+        assert_refused_merge_step_untouched(&stop, &spawned, &head).await;
+    }
+
+    /// A done file that exists but can't be read (a directory of its name) refuses the
+    /// continue; only a missing one is nothing to record.
+    #[tokio::test]
+    async fn a_merge_step_continue_refuses_when_the_done_file_cannot_be_read() {
+        let stop = merge_step_stop("merge-step-head-done", false).await;
+        resolve_merge_step_to_head(&stop).await;
+        let head = rev(&stop.repo, "HEAD").await;
+        let done = stop.git_dir.join("rebase-merge/done");
+        std::fs::rename(&done, stop.git_dir.join("rebase-merge/done.aside")).unwrap();
+        std::fs::create_dir(&done).unwrap();
+        let read = std::fs::read(&done).unwrap_err();
+        assert_ne!(
+            read.kind(),
+            std::io::ErrorKind::NotFound,
+            "premise: {read:?}"
+        );
+        let (failed, spawned) =
+            spawn_logged(op_continue(&AppState::default(), &stop.repo, "rebase")).await;
+        assert!(matches!(failed, Err(AppError::Io(_))), "{failed:?}");
+        assert_refused_merge_step_untouched(&stop, &spawned, &head).await;
+    }
+
+    /// The record strips the message of the commit the done line names; git's continue
+    /// records the same bytes for that message under the default `commit.cleanup`
+    /// (measured outside the suite, git 2.51.1).
+    #[tokio::test]
+    async fn continuing_a_merge_step_resolved_to_head_strips_the_named_merge_s_message() {
+        let stop = merge_step_stop("merge-step-head-msg", false).await;
+        let orig = last_done_tokens(&stop.git_dir)[2].clone();
+        let msg = stop.git_dir.join("orig-msg");
+        std::fs::write(&msg, "ORIG MERGE\n\n#123 a hash line\ntrailing space   \n").unwrap();
+        let tree = [orig.as_str(), "^{tree}"].concat();
+        let first = [orig.as_str(), "^1"].concat();
+        let second = [orig.as_str(), "^2"].concat();
+        let msg_arg = msg.to_string_lossy().into_owned();
+        let args = [
+            "commit-tree",
+            &tree,
+            "-p",
+            &first,
+            "-p",
+            &second,
+            "-F",
+            &msg_arg,
+        ];
+        let original = git(&stop.repo, &args).await.trim().to_string();
+        let path = stop.git_dir.join("rebase-merge/done");
+        let done = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, done.replace(&orig, &original)).unwrap();
+        assert_eq!(last_done_tokens(&stop.git_dir)[2], original, "premise");
+        let side = resolve_merge_step_to_head(&stop).await;
+        assert_eq!(merge_head_owner(&stop.git_dir), MergeHeadOwner::Own);
+        op_continue(&AppState::default(), &stop.repo, "rebase")
+            .await
+            .unwrap();
+        let merge = assert_merge_step_kept(&stop, &side).await;
+        let object = run_git_raw(
+            Some(&stop.repo),
+            &["cat-file", "commit", &merge],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        let object = String::from_utf8(object.stdout).unwrap();
+        let body = object.split_once("\n\n").unwrap().1;
+        assert_eq!(body, "ORIG MERGE\n\ntrailing space\n");
+    }
+
+    /// A record that fails runs no continue, which would drop the merge; once the cause
+    /// is gone, Continue records it.
+    #[tokio::test]
+    async fn a_failed_merge_step_record_runs_no_continue() {
+        let stop = merge_step_stop("merge-step-head-fail", false).await;
+        let side = resolve_merge_step_to_head(&stop).await;
+        // `--no-verify` skips pre-commit and commit-msg, not this hook.
+        write_hook(&stop.repo, "prepare-commit-msg", "exit 1");
+        let (failed, spawned) =
+            spawn_logged(op_continue(&AppState::default(), &stop.repo, "rebase")).await;
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            spawned
+                .iter()
+                .any(|argv| argv.first().is_some_and(|a| a == "commit")),
+            "{spawned:?}"
+        );
+        assert!(
+            !spawned
+                .iter()
+                .any(|argv| argv.iter().any(|a| a == "--continue")),
+            "{spawned:?}"
+        );
+        assert_eq!(
+            git(
+                &stop.repo,
+                &["rev-list", "--merges", "--count", "tgt..HEAD"]
+            )
+            .await
+            .trim(),
+            "0"
+        );
+        assert!(stop.git_dir.join("MERGE_HEAD").exists());
+        assert!(stop.git_dir.join("rebase-merge").exists());
+
+        std::fs::remove_file(stop.git_dir.join("hooks/prepare-commit-msg")).unwrap();
+        op_continue(&AppState::default(), &stop.repo, "rebase")
+            .await
+            .unwrap();
+        let merge = assert_merge_step_kept(&stop, &side).await;
+        assert_eq!(author_of(&stop.repo, &merge).await, ORIG_MERGE_AUTHOR);
+    }
+
+    #[test]
+    fn merge_line_original_reads_a_hex_id_after_c() {
+        let id40 = "0123456789abcdef0123456789abcdef01234567";
+        let id64 = "a".repeat(64);
+        let upper = id40.to_ascii_uppercase();
+        let cases: [(String, Option<&str>); 15] = [
+            (format!("merge -C {id40} side # s"), Some(id40)),
+            (format!("merge -c {id40} side"), Some(id40)),
+            (format!("merge -C {id64} side"), Some(id64.as_str())),
+            ("merge -C abcd side".to_string(), Some("abcd")),
+            ("merge side # s".to_string(), None),
+            ("merge -C abc side".to_string(), None),
+            (format!("merge -C {id64}f side"), None),
+            ("merge -C 0123456789abcdeg side".to_string(), None),
+            (format!("merge -C {id40}\r"), Some(id40)),
+            (format!("merge -C{id40} side"), None),
+            (format!("merge -X {id40} side"), None),
+            (format!("merge\t-C\t{id40}\tside"), Some(id40)),
+            (format!("merge -C {upper} side"), Some(upper.as_str())),
+            ("merge -C".to_string(), None),
+            (format!("m -C {id40} side"), Some(id40)),
+        ];
+        for (line, want) in &cases {
+            assert_eq!(merge_line_original(line), *want, "{line:?}");
+        }
+    }
+
+    /// A merge step already concluded by a plain commit leaves its line in `done` but no
+    /// `MERGE_HEAD`: Continue records nothing of its own.
+    #[tokio::test]
+    async fn continuing_a_merge_step_concluded_by_a_commit_records_nothing() {
+        let stop = merge_step_stop("merge-step-concluded", false).await;
+        let side = resolve_merge_step_to_head(&stop).await;
+        git(&stop.repo, &["commit", "-q", "--no-edit"]).await;
+        assert!(!stop.git_dir.join("MERGE_HEAD").exists(), "premise");
+        assert_eq!(
+            rebase_stop_kind(&stop.git_dir),
+            Some(RebaseStop::Merge),
+            "premise"
+        );
+        let same = run_git_raw(
+            Some(&stop.repo),
+            &["diff-index", "--cached", "--quiet", "HEAD", "--"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(same.code, 0, "premise: the index equals HEAD");
+        let (continued, spawned) =
+            spawn_logged(op_continue(&AppState::default(), &stop.repo, "rebase")).await;
+        continued.unwrap();
+        assert!(
+            !spawned
+                .iter()
+                .any(|argv| argv.first().is_some_and(|a| a == "commit")),
+            "{spawned:?}"
+        );
+        assert_merge_step_kept(&stop, &side).await;
+    }
+
+    #[tokio::test]
+    async fn continuing_a_merge_step_resolved_to_head_in_a_linked_worktree_keeps_the_merge() {
+        let stop = merge_step_stop("merge-step-head-wt", true).await;
+        let side = resolve_merge_step_to_head(&stop).await;
+        assert_eq!(merge_head_owner(&stop.git_dir), MergeHeadOwner::Own);
+        op_continue(&AppState::default(), &stop.repo, "rebase")
+            .await
+            .unwrap();
+        let merge = assert_merge_step_kept(&stop, &side).await;
+        assert_eq!(author_of(&stop.repo, &merge).await, ORIG_MERGE_AUTHOR);
+    }
+
+    /// A gitlink whose checkout sits at another commit is no unstaged change to git's
+    /// continue, which ignores submodules and would commit nothing: the merge is recorded.
+    #[tokio::test]
+    async fn continuing_a_merge_step_resolved_to_head_with_a_moved_submodule_keeps_the_merge() {
+        let stop =
+            merge_step_stop_built("merge-step-head-sub", false, "side", "ORIG MERGE", true).await;
+        let side = resolve_merge_step_to_head(&stop).await;
+        let sub = stop.work.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let nested = sub.to_string_lossy().into_owned();
+        git(&nested, &["init", "-q"]).await;
+        git(&nested, &["config", "user.name", "n"]).await;
+        git(&nested, &["config", "user.email", "n@example.invalid"]).await;
+        std::fs::write(sub.join("n.txt"), "n\n").unwrap();
+        git(&nested, &["add", "n.txt"]).await;
+        git(&nested, &["commit", "-q", "-m", "n1"]).await;
+        let files = run_git_raw(
+            Some(&stop.repo),
+            &["diff-files", "--quiet"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(files.code, 1, "premise: the gitlink reads as changed");
+        op_continue(&AppState::default(), &stop.repo, "rebase")
+            .await
+            .unwrap();
+        let merge = assert_merge_step_kept(&stop, &side).await;
+        assert_eq!(author_of(&stop.repo, &merge).await, ORIG_MERGE_AUTHOR);
+    }
+
+    /// A subject byte that is not UTF-8 leaves the verbs and the operand readable.
+    #[test]
+    fn a_done_file_that_is_not_utf8_keeps_its_stop_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path();
+        let merge = git_dir.join("rebase-merge");
+        std::fs::create_dir(&merge).unwrap();
+        let pick = b"pick 0123456789abcdef0123456789abcdef01234567 # caf\xe9 subject\n".to_vec();
+        let id = "a".repeat(40);
+        let mut done = pick.clone();
+        done.extend_from_slice(format!("merge -C {} side # caf", "e".repeat(40)).as_bytes());
+        done.extend_from_slice(b"\xe9\n");
+        std::fs::write(merge.join("done"), &done).unwrap();
+        assert!(std::str::from_utf8(&done).is_err(), "premise: not UTF-8");
+        assert_eq!(rebase_stop_kind(git_dir), Some(RebaseStop::Merge));
+
+        let labels = git_dir.join("refs/rewritten");
+        std::fs::create_dir_all(&labels).unwrap();
+        std::fs::write(labels.join("side"), format!("{id}\n")).unwrap();
+        std::fs::write(git_dir.join("MERGE_HEAD"), format!("{id}\n")).unwrap();
+        assert_eq!(op_state_at(git_dir).rebase_stop, Some(RebaseStop::Merge));
+        assert_eq!(merge_head_owner(git_dir), MergeHeadOwner::Own);
+        std::fs::write(git_dir.join("MERGE_HEAD"), format!("{}\n", "b".repeat(40))).unwrap();
+        assert_eq!(op_state_at(git_dir).rebase_stop, Some(RebaseStop::Other));
+
+        let mut edit = pick;
+        edit.extend_from_slice(b"edit 0123456789abcdef0123456789abcdef01234567 # caf\xe9\n");
+        std::fs::write(merge.join("done"), &edit).unwrap();
+        std::fs::write(merge.join("amend"), "oid\n").unwrap();
+        assert_eq!(rebase_stop_kind(git_dir), Some(RebaseStop::Edit));
+    }
+
+    /// A lossily decoded operand never resolves to a label whose name holds U+FFFD.
+    #[test]
+    fn a_lossily_decoded_operand_reads_as_doubt() {
+        assert!(!merge_operand_is_safe("caf\u{fffd}"));
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path();
+        std::fs::create_dir(git_dir.join("rebase-merge")).unwrap();
+        let id = "a".repeat(40);
+        let labels = git_dir.join("refs/rewritten");
+        std::fs::create_dir_all(&labels).unwrap();
+        std::fs::write(labels.join("caf\u{fffd}"), format!("{id}\n")).unwrap();
+        std::fs::write(git_dir.join("MERGE_HEAD"), format!("{id}\n")).unwrap();
+        let mut done = format!("merge -C {} caf", "e".repeat(40)).into_bytes();
+        done.extend_from_slice(b"\xe9 # x\n");
+        std::fs::write(git_dir.join("rebase-merge/done"), &done).unwrap();
+        assert_eq!(merge_head_owner(git_dir), MergeHeadOwner::Doubt);
+        assert_eq!(op_state_at(git_dir).rebase_stop, Some(RebaseStop::Merge));
+    }
+
+    /// The own stop concluded by a plain commit, which leaves its done line, then a merge
+    /// of `hand2` that conflicts, so `MERGE_HEAD` is not the step's label.
+    async fn later_merge_stop(marker: &str, linked: bool) -> MergeStepStop {
+        later_merge_stop_of(merge_step_stop(marker, linked).await).await
+    }
+
+    /// [`later_merge_stop`] from a given own stop.
+    async fn later_merge_stop_of(stop: MergeStepStop) -> MergeStepStop {
+        std::fs::write(stop.work.join("f.txt"), "resolved\n").unwrap();
+        git(&stop.repo, &["add", "f.txt"]).await;
+        git(&stop.repo, &["commit", "--no-edit"]).await;
+        assert!(
+            !stop.git_dir.join("MERGE_HEAD").exists(),
+            "premise: the commit concluded the step"
+        );
+        assert_eq!(
+            last_done_tokens(&stop.git_dir)[0],
+            "merge",
+            "premise: the done line outlives the step"
+        );
+
+        let out = run_git_raw(
+            Some(&stop.repo),
+            &["merge", "--no-overwrite-ignore", "--no-edit", "hand2"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_ne!(out.code, 0, "premise: the later merge conflicts");
+        let rewritten = read_trimmed(&stop.git_dir.join("refs/rewritten").join(&stop.label));
+        let merge_head = read_trimmed(&stop.git_dir.join("MERGE_HEAD"));
+        assert_ne!(merge_head, rewritten, "premise: another MERGE_HEAD");
+        stop
+    }
+
+    /// A plain commit concludes the step and leaves its done line; a merge the user
+    /// starts after that is not the step, so the stop reads as `Other`.
+    #[tokio::test]
+    async fn a_merge_started_after_the_merge_step_was_concluded_reports_other() {
+        let stop = later_merge_stop("merge-step-later", false).await;
+        let state = op_state_at(&stop.git_dir);
+        assert!(state.merging);
+        assert!(state.rebasing);
+        assert_eq!(state.rebase_stop, Some(RebaseStop::Other));
+    }
+
+    /// The labels of a rebase in a linked worktree live under that worktree's own admin
+    /// dir, which is where the operand is resolved.
+    #[tokio::test]
+    async fn a_later_merge_in_a_linked_worktree_reports_other() {
+        let stop = later_merge_stop("merge-step-linked", true).await;
+        assert!(
+            stop.git_dir.join("commondir").is_file(),
+            "premise: the rebase runs in a linked worktree's admin dir"
+        );
+        assert!(
+            stop.git_dir
+                .join("refs/rewritten")
+                .join(&stop.label)
+                .is_file(),
+            "premise: the label sits under the worktree's own admin dir"
+        );
+        assert!(
+            !stop.common_dir.join("refs/rewritten").exists(),
+            "premise: the common dir holds no labels"
+        );
+        let state = op_state_at(&stop.git_dir);
+        assert!(state.merging);
+        assert!(state.rebasing);
+        assert_eq!(state.rebase_stop, Some(RebaseStop::Other));
+    }
+
+    /// A side branch and a merge subject that hold U+3000 give a label that holds it
+    /// (git 2.51.1 takes it from the branch, 2.47.3 from the subject); git separates a
+    /// todo line's words on ASCII space and tab only, so the label is one operand.
+    #[tokio::test]
+    async fn a_later_merge_after_a_label_holding_an_ideographic_space_reports_other() {
+        let side = "side\u{3000}two";
+        let subject = "ORIG\u{3000}MERGE";
+        let own = merge_step_stop_named("merge-step-ideographic", false, side, subject).await;
+        let stop = later_merge_stop_of(own).await;
+        let tokens = last_done_tokens(&stop.git_dir);
+        assert!(
+            tokens[3].contains('\u{3000}') && tokens[3] == stop.label,
+            "premise: one operand holds U+3000, got {tokens:?}"
+        );
+        let entry =
+            std::fs::symlink_metadata(stop.git_dir.join("refs/rewritten").join(&stop.label));
+        assert!(
+            entry.is_ok_and(|m| m.is_file()),
+            "premise: the label is a regular file under the admin dir"
+        );
+        let state = op_state_at(&stop.git_dir);
+        assert!(state.merging);
+        assert!(state.rebasing);
+        assert_eq!(state.rebase_stop, Some(RebaseStop::Other));
+    }
+
+    /// Removes the step's label file from a [`later_merge_stop`] state, where it resolves
+    /// to an id other than `MERGE_HEAD`'s, and returns its path and that id.
+    fn take_label(stop: &MergeStepStop) -> (std::path::PathBuf, String) {
+        assert_eq!(
+            op_state_at(&stop.git_dir).rebase_stop,
+            Some(RebaseStop::Other),
+            "premise: the label resolves to another id"
+        );
+        let label = stop.git_dir.join("refs/rewritten").join(&stop.label);
+        let id = read_trimmed(&label);
+        std::fs::remove_file(&label).unwrap();
+        (label, id)
+    }
+
+    #[tokio::test]
+    async fn a_directory_in_place_of_the_label_stays_merge() {
+        let stop = later_merge_stop("merge-step-label-dir", false).await;
+        let (label, _) = take_label(&stop);
+        std::fs::create_dir(&label).unwrap();
+        assert!(label.is_dir(), "premise: a directory");
+        assert_eq!(
+            op_state_at(&stop.git_dir).rebase_stop,
+            Some(RebaseStop::Merge)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_label_padded_past_one_id_stays_merge() {
+        let stop = later_merge_stop("merge-step-label-padded", false).await;
+        let (label, id) = take_label(&stop);
+        std::fs::write(&label, id.clone() + &"\n".repeat(4096)).unwrap();
+        assert_eq!(read_trimmed(&label), id, "premise: the same id, padded");
+        assert!(
+            std::fs::metadata(&label).unwrap().len() > 66,
+            "premise: longer than an id and its line ending"
+        );
+        assert_eq!(
+            op_state_at(&stop.git_dir).rebase_stop,
+            Some(RebaseStop::Merge)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_in_place_of_the_label_stays_merge() {
+        let stop = later_merge_stop("merge-step-label-link", false).await;
+        let (label, id) = take_label(&stop);
+        std::fs::write(stop.git_dir.join("label-target"), id.clone() + "\n").unwrap();
+        // A relative target keeps the link short whatever the temp root.
+        std::os::unix::fs::symlink("../../label-target", &label).unwrap();
+        assert_eq!(read_trimmed(&label), id, "premise: the link reads the id");
+        let meta = std::fs::symlink_metadata(&label).unwrap();
+        assert!(
+            meta.file_type().is_symlink() && meta.len() <= 66,
+            "premise: a link no longer than 66 bytes, got {}",
+            meta.len()
+        );
+        assert_eq!(
+            op_state_at(&stop.git_dir).rebase_stop,
+            Some(RebaseStop::Merge)
+        );
+    }
+
+    /// A [`later_merge_stop`] state with the done line's operand rewritten to the label's
+    /// own full id, which differs from `MERGE_HEAD`; returns that id.
+    fn operand_as_full_id(stop: &MergeStepStop) -> String {
+        let id = read_trimmed(&stop.git_dir.join("refs/rewritten").join(&stop.label));
+        assert_eq!(id.len(), 40, "premise: a full id, got {id:?}");
+        assert_ne!(
+            id,
+            read_trimmed(&stop.git_dir.join("MERGE_HEAD")),
+            "premise: the id differs from MERGE_HEAD"
+        );
+        rewrite_step_operand(&stop.git_dir, &id);
+        id
+    }
+
+    /// A full id with no label of that name is no proof of its commit (git peels a tag's
+    /// id and reads 40 hex digits as a prefix in a SHA-256 repository), so it is doubt.
+    #[tokio::test]
+    async fn a_full_id_operand_with_no_label_stays_merge() {
+        let stop = later_merge_stop("merge-step-id-bare", false).await;
+        let id = operand_as_full_id(&stop);
+        assert!(
+            std::fs::symlink_metadata(stop.git_dir.join("refs/rewritten").join(&id))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "premise: no refs/rewritten entry"
+        );
+        let state = op_state_at(&stop.git_dir);
+        assert!(state.merging);
+        assert_eq!(state.rebase_stop, Some(RebaseStop::Merge));
+    }
+
+    #[tokio::test]
+    async fn a_merge_step_operand_with_no_rewritten_label_stays_merge() {
+        let stop = merge_step_stop("merge-step-nolabel", false).await;
+        rewrite_step_operand(&stop.git_dir, "no-such-label");
+        assert!(
+            !stop.git_dir.join("refs/rewritten/no-such-label").exists(),
+            "premise: no refs/rewritten entry"
+        );
+        assert_eq!(
+            op_state_at(&stop.git_dir).rebase_stop,
+            Some(RebaseStop::Merge)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_merge_step_operand_that_escapes_refs_rewritten_stays_merge() {
+        let stop = merge_step_stop("merge-step-escape", false).await;
+        rewrite_step_operand(&stop.git_dir, "../../HEAD");
+        let naive = read_trimmed(&stop.git_dir.join("refs/rewritten").join("../../HEAD"));
+        assert!(
+            naive.len() == 40 && naive.bytes().all(|b| b.is_ascii_hexdigit()),
+            "premise: a naive join reads the detached HEAD's id, got {naive:?}"
+        );
+        assert_ne!(
+            naive,
+            read_trimmed(&stop.git_dir.join("MERGE_HEAD")),
+            "premise: that id differs from MERGE_HEAD"
+        );
+        assert_eq!(
+            op_state_at(&stop.git_dir).rebase_stop,
+            Some(RebaseStop::Merge)
+        );
+    }
+
+    /// The recreated octopus merge step [`octopus_step_stop`] stops at.
+    #[derive(Clone, Copy, PartialEq)]
+    enum OctopusStep {
+        /// `side1`, `side2` and `side3`; the target holds side1's change, so side1's only
+        /// commit goes empty on replay and its label sits at `onto`.
+        ThreeOneUpstream,
+        /// `side2` and `side3`, neither of them on the target.
+        Two,
+    }
+
+    /// `topic` merges its side branches in one octopus merge whose last head conflicts
+    /// (side3 and topic edit c.txt differently), concluded by hand; the target branch
+    /// gains a commit, and `rebase -r` onto it from `topic` stops at the recreated merge
+    /// (git 2.51.1 and 2.47.3 measured). Returns the repo's dir and its git dir.
+    async fn octopus_step_stop(
+        marker: &str,
+        step: OctopusStep,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        let (dir, repo) = setup_repo(marker).await;
+        let target = git(&repo, &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let path = dir.path();
+        std::fs::write(path.join("base.txt"), "base\n").unwrap();
+        std::fs::write(path.join("c.txt"), "c0\n").unwrap();
+        std::fs::write(path.join("s1.txt"), "s0\n").unwrap();
+        commit_file(&repo, path, "s2.txt", "m0\n", "c0").await;
+        for branch in ["side1", "side2", "side3", "topic"] {
+            git(&repo, &["branch", branch]).await;
+        }
+        for (branch, file, content) in [
+            ("side1", "s1.txt", "s0\ns1\n"),
+            ("side2", "s2.txt", "m0\nm1\n"),
+            ("side3", "c.txt", "c-side3\n"),
+            ("topic", "c.txt", "c-topic\n"),
+        ] {
+            git(&repo, &["switch", branch]).await;
+            commit_file(&repo, path, file, content, branch).await;
+        }
+        let mut merge = vec!["merge"];
+        merge.extend(match step {
+            OctopusStep::ThreeOneUpstream => ["side1", "side2", "side3"].as_slice(),
+            OctopusStep::Two => ["side2", "side3"].as_slice(),
+        });
+        let orig = run_git_raw(Some(&repo), &merge, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(
+            orig.code, 0,
+            "premise: the original octopus merge conflicts"
+        );
+        std::fs::write(path.join("c.txt"), "c-resolved\n").unwrap();
+        git(&repo, &["add", "c.txt"]).await;
+        git(&repo, &["commit", "--no-edit"]).await;
+
+        git(&repo, &["switch", &target]).await;
+        if step == OctopusStep::ThreeOneUpstream {
+            std::fs::write(path.join("s1.txt"), "s0\ns1\n").unwrap();
+        }
+        commit_file(&repo, path, "base.txt", "base\nmore\n", "u1").await;
+        let onto = rev(&repo, "HEAD").await;
+        git(&repo, &["switch", "topic"]).await;
+        let out = run_git_raw(Some(&repo), &["rebase", "-r", &onto], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(
+            out.code, 0,
+            "premise: the recreated octopus merge conflicts"
+        );
+        let git_dir = absolute_git_dir(&repo).await.unwrap();
+        assert!(git_dir.join("MERGE_HEAD").exists(), "premise: MERGE_HEAD");
+        assert!(
+            git_dir.join("rebase-merge").exists(),
+            "premise: rebase-merge"
+        );
+        (dir, git_dir)
+    }
+
+    /// The operands of the last done merge line: its words after `-C` and its id, up to
+    /// a bare `#`.
+    fn step_operands(git_dir: &std::path::Path) -> Vec<String> {
+        let tokens = last_done_tokens(git_dir);
+        assert_eq!(tokens[..2], ["merge", "-C"], "premise: {tokens:?}");
+        tokens[3..]
+            .iter()
+            .take_while(|t| t.as_str() != "#")
+            .cloned()
+            .collect()
+    }
+
+    /// Each operand's label id; premise: each label is a regular file under the admin
+    /// dir's `refs/rewritten`.
+    fn step_label_ids(git_dir: &std::path::Path, operands: &[String]) -> Vec<String> {
+        operands
+            .iter()
+            .map(|operand| {
+                let label = git_dir.join("refs/rewritten").join(operand);
+                assert!(
+                    std::fs::symlink_metadata(&label).is_ok_and(|m| m.is_file()),
+                    "premise: {operand:?} has a label file"
+                );
+                read_trimmed(&label)
+            })
+            .collect()
+    }
+
+    fn merge_head_ids(git_dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(git_dir.join("MERGE_HEAD"))
+            .unwrap()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// git's merge drops a head that is an ancestor of HEAD, so the step's own
+    /// `MERGE_HEAD` names fewer commits than its line; that stop is still the step's.
+    #[tokio::test]
+    async fn an_octopus_step_whose_merge_dropped_a_head_reports_the_merge_stop() {
+        let (_dir, git_dir) =
+            octopus_step_stop("octopus-dropped", OctopusStep::ThreeOneUpstream).await;
+        let operands = step_operands(&git_dir);
+        assert_eq!(
+            operands.len(),
+            3,
+            "premise: three operands, got {operands:?}"
+        );
+        let labels = step_label_ids(&git_dir, &operands);
+        let heads = merge_head_ids(&git_dir);
+        assert_eq!(
+            heads.len(),
+            2,
+            "premise: MERGE_HEAD holds two ids, got {heads:?}"
+        );
+        assert!(
+            heads.iter().all(|h| labels.contains(h)),
+            "premise: MERGE_HEAD {heads:?} holds label ids only, labels {labels:?}"
+        );
+        let dropped: Vec<&String> = labels.iter().filter(|l| !heads.contains(l)).collect();
+        let onto = read_trimmed(&git_dir.join("refs/rewritten/onto"));
+        assert_eq!(dropped, [&onto], "premise: the dropped label sits at onto");
+        assert_eq!(op_state_at(&git_dir).rebase_stop, Some(RebaseStop::Merge));
+    }
+
+    #[tokio::test]
+    async fn an_octopus_step_that_kept_every_head_reports_the_merge_stop() {
+        let (_dir, git_dir) = octopus_step_stop("octopus-kept", OctopusStep::Two).await;
+        let operands = step_operands(&git_dir);
+        assert_eq!(operands.len(), 2, "premise: two operands, got {operands:?}");
+        let mut labels = step_label_ids(&git_dir, &operands);
+        let mut heads = merge_head_ids(&git_dir);
+        assert_eq!(
+            heads.len(),
+            2,
+            "premise: MERGE_HEAD holds two ids, got {heads:?}"
+        );
+        labels.sort();
+        heads.sort();
+        assert_eq!(heads, labels, "premise: MERGE_HEAD holds the label ids");
+        assert_eq!(op_state_at(&git_dir).rebase_stop, Some(RebaseStop::Merge));
+    }
+
+    /// A git dir whose last done line is `merge -C <id> a b c`, holding a label file for
+    /// each letter of `labels` and `MERGE_HEAD` with one id per letter of `heads`; a
+    /// letter's id is that letter 40 times, so `d` names a fourth commit.
+    fn merge_head_is_foreign_with(labels: &str, heads: &str) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path();
+        let id = |letter: char| letter.to_string().repeat(40);
+        std::fs::create_dir_all(git_dir.join("rebase-merge")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs/rewritten")).unwrap();
+        let line = ["merge -C ", id('e').as_str(), " a b c # octopus\n"].concat();
+        let done = "pick 1234567 one\n".to_string() + &line;
+        std::fs::write(git_dir.join("rebase-merge/done"), done).unwrap();
+        for letter in labels.chars() {
+            let label = git_dir.join("refs/rewritten").join(letter.to_string());
+            std::fs::write(label, id(letter) + "\n").unwrap();
+        }
+        let merge_head: String = heads.chars().map(|l| id(l) + "\n").collect();
+        std::fs::write(git_dir.join("MERGE_HEAD"), merge_head).unwrap();
+        merge_head_is_foreign(git_dir)
+    }
+
+    /// File level: `MERGE_HEAD` is foreign only when it holds an id no operand resolves
+    /// to, and only when every operand resolves.
+    #[test]
+    fn merge_head_is_foreign_only_with_an_id_outside_the_operands() {
+        for (labels, heads, foreign) in [
+            ("abc", "bc", false),
+            ("abc", "abc", false),
+            ("abc", "bd", true),
+            ("abc", "d", true),
+            ("bc", "d", false),
+        ] {
+            let got = merge_head_is_foreign_with(labels, heads);
+            assert_eq!(got, foreign, "labels {labels}, MERGE_HEAD {heads}");
+        }
+    }
+
+    /// Pure: no operand here is joined onto a path or opened. The empty and leading-dash
+    /// clauses each have a line only they refuse; every later refused line is outside
+    /// the labels' alphabet and refused by that clause alone.
+    #[test]
+    fn merge_operand_is_safe_keeps_an_operand_inside_refs_rewritten() {
+        for (operand, safe) in [
+            ("side", true),
+            ("side-2", true),
+            ("rev-0a1b2c3", true),
+            ("side\u{3000}two", true),
+            ("side\u{a0}two", true),
+            ("side\u{85}two", true),
+            ("", false),
+            ("-C", false),
+            ("..", false),
+            ("a/b", false),
+            ("a\\b", false),
+            ("C:abs", false),
+            ("a\x07b", false),
+            ("a.b", false),
+            ("side.", false),
+            ("side~1", false),
+            ("a_b", false),
+            ("a b", false),
+            ("x.lock", false),
+            ("#x", false),
+        ] {
+            assert_eq!(merge_operand_is_safe(operand), safe, "{operand:?}");
+        }
+    }
+
+    /// Pure: these are device names on Windows, so the test never opens one. Each refused
+    /// line is in the labels' alphabet, so only the device clause refuses it.
+    #[cfg(windows)]
+    #[test]
+    fn merge_operand_is_safe_refuses_a_windows_device_name() {
+        for (operand, safe) in [
+            ("CON", false),
+            ("con", false),
+            ("Aux", false),
+            ("PRN", false),
+            ("nUl", false),
+            ("COM1", false),
+            ("com9", false),
+            ("Lpt1", false),
+            ("LPT9", false),
+            ("COM0", false),
+            ("lpt0", false),
+            ("COM\u{b9}", false),
+            ("COM\u{b2}", false),
+            ("LPT\u{b3}", false),
+            ("CONX", true),
+            ("console", true),
+            ("COM10", true),
+            ("LPT", true),
+            ("null", true),
+            ("con-fix", true),
+        ] {
+            assert_eq!(merge_operand_is_safe(operand), safe, "{operand:?}");
+        }
+    }
+
+    /// Pure: a device name's stem is its part before the first `.`, trailing spaces
+    /// dropped, whatever follows it.
+    #[test]
+    fn is_windows_device_name_reads_the_stem_before_any_extension() {
+        for (name, device) in [
+            ("con.txt", true),
+            ("NUL.lock", true),
+            ("aux.tar.gz", true),
+            ("CON.", true),
+            ("CON ", true),
+            ("con .txt", true),
+            ("CONIN$", true),
+            ("conout$", true),
+            ("console.txt", false),
+            ("con-fix.txt", false),
+        ] {
+            assert_eq!(is_windows_device_name(name), device, "{name:?}");
+        }
+    }
+
+    /// Pure: off Windows a device-like label is an ordinary file name.
+    #[cfg(not(windows))]
+    #[test]
+    fn merge_operand_is_safe_keeps_device_like_names_off_windows() {
+        for operand in ["CON", "nul", "COM1", "LPT9"] {
+            assert!(merge_operand_is_safe(operand), "{operand:?}");
+        }
+    }
+
+    #[test]
+    fn merge_line_operands_reads_the_labels_a_merge_line_names() {
+        let id = "66b226bd99edca64be287d51b9ca32606a77da1d";
+        let ideographic = "side\u{3000}two".to_string();
+        let no_break = "side\u{a0}two".to_string();
+        for (line, expected) in [
+            (
+                format!("merge -C {id} {ideographic} # ORIG MERGE"),
+                vec![ideographic.as_str()],
+            ),
+            (
+                format!("merge -C {id} {no_break} # ORIG MERGE"),
+                vec![no_break.as_str()],
+            ),
+            (format!("merge -C {id} side #x"), vec!["side", "#x"]),
+            (
+                format!("merge -C {id} side #x tail"),
+                vec!["side", "#x", "tail"],
+            ),
+            (format!("merge -C {id} side # x"), vec!["side"]),
+            (format!("merge -C {id} side # ORIG MERGE"), vec!["side"]),
+            (format!("merge -c {id} side # ORIG MERGE"), vec!["side"]),
+            ("merge side".to_string(), vec!["side"]),
+            (format!("m -C {id} side"), vec!["side"]),
+            (
+                format!("merge -C {id} side1 side2 onto # octopus"),
+                vec!["side1", "side2", "onto"],
+            ),
+            (format!("merge -C {id} side  \t \r"), vec!["side"]),
+            ("merge # side".to_string(), vec![]),
+        ] {
+            assert_eq!(merge_line_operands(&line), expected, "{line:?}");
         }
     }
 
@@ -20945,7 +22879,7 @@ mod tests {
         commit_file(&repo, dir.path(), "a.txt", "mine\n", "base edit").await;
 
         let state = AppState::default();
-        let err = git_rebase_core(&state, repo.clone(), "feature".into())
+        let err = git_rebase_core(&state, repo.clone(), "feature".into(), None)
             .await
             .unwrap_err();
         assert_both_streams(&err, "rebase", "ould not apply");
@@ -20988,7 +22922,7 @@ mod tests {
 
         let state = AppState::default();
         assert!(
-            git_rebase_core(&state, repo.clone(), "feature".into())
+            git_rebase_core(&state, repo.clone(), "feature".into(), None)
                 .await
                 .is_err(),
             "the rebase must conflict for --continue to have something to refuse"
@@ -21179,7 +23113,7 @@ mod tests {
         let rebase = {
             let state = state.clone();
             let repo = repo.clone();
-            tokio::spawn(async move { git_rebase_core(&state, repo, "feature".into()).await })
+            tokio::spawn(async move { git_rebase_core(&state, repo, "feature".into(), None).await })
         };
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let merge = run_git_raw(
@@ -21242,7 +23176,7 @@ mod tests {
         let rebase = {
             let state = state.clone();
             let repo = repo.clone();
-            tokio::spawn(async move { git_rebase_core(&state, repo, "target".into()).await })
+            tokio::spawn(async move { git_rebase_core(&state, repo, "target".into(), None).await })
         };
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         git(&repo, &["branch", "target", &branch_tip]).await;
@@ -21636,23 +23570,94 @@ mod tests {
                 status: status.to_string(),
                 replay_count: None,
                 shallow: None,
+                pin: None,
             };
             assert_eq!(
                 serde_json::to_string(&answer).unwrap(),
                 format!(r#"{{"status":"{status}"}}"#)
             );
         }
-        let unrelated = BranchAncestry {
-            status: "unrelated".to_string(),
-            replay_count: Some(4),
-            shallow: Some(false),
-        };
-        let text = serde_json::to_string(&unrelated).unwrap();
+        let head = "a".repeat(40);
+        let onto = "b".repeat(40);
+        for (head_branch, branch_wire) in [(Some("main"), r#""main""#), (None, "null")] {
+            let unrelated = BranchAncestry {
+                status: "unrelated".to_string(),
+                replay_count: Some(4),
+                shallow: Some(false),
+                pin: Some(RebasePin {
+                    head_branch: head_branch.map(str::to_string),
+                    head_tip: head.clone(),
+                    onto_tip: onto.clone(),
+                }),
+            };
+            let text = serde_json::to_string(&unrelated).unwrap();
+            assert_eq!(
+                text,
+                format!(
+                    r#"{{"status":"unrelated","replayCount":4,"shallow":false,"pin":{{"headBranch":{branch_wire},"headTip":"{head}","ontoTip":"{onto}"}}}}"#
+                )
+            );
+            for key in ["replay_count", "head_branch", "head_tip", "onto_tip"] {
+                assert!(!text.contains(key), "{text}");
+            }
+        }
+    }
+
+    /// The pin both ways: the command argument a frontend sends, and the verdict's key.
+    #[test]
+    fn rebase_pin_wire_shape_is_pinned() {
+        let head = "a".repeat(40);
+        let onto = "b".repeat(40);
+        let parse = |json: String| serde_json::from_str::<Option<RebasePin>>(&json).unwrap();
         assert_eq!(
-            text,
-            r#"{"status":"unrelated","replayCount":4,"shallow":false}"#
+            parse(format!(
+                r#"{{"headBranch":"main","headTip":"{head}","ontoTip":"{onto}"}}"#
+            )),
+            Some(RebasePin {
+                head_branch: Some("main".into()),
+                head_tip: head.clone(),
+                onto_tip: onto.clone(),
+            })
         );
-        assert!(!text.contains("replay_count"), "{text}");
+        let detached = RebasePin {
+            head_branch: None,
+            head_tip: head.clone(),
+            onto_tip: onto.clone(),
+        };
+        assert_eq!(
+            parse(format!(
+                r#"{{"headBranch":null,"headTip":"{head}","ontoTip":"{onto}"}}"#
+            )),
+            Some(detached.clone())
+        );
+        assert_eq!(parse("null".into()), None);
+        // An object without `headBranch` reads as detached; the run's branch check then
+        // refuses a HEAD that is on a branch.
+        assert_eq!(
+            parse(format!(r#"{{"headTip":"{head}","ontoTip":"{onto}"}}"#)),
+            Some(detached.clone())
+        );
+
+        let named = RebasePin {
+            head_branch: Some("main".into()),
+            ..detached.clone()
+        };
+        for (pin, wire) in [
+            (
+                named,
+                format!(r#"{{"headBranch":"main","headTip":"{head}","ontoTip":"{onto}"}}"#),
+            ),
+            (
+                detached,
+                format!(r#"{{"headBranch":null,"headTip":"{head}","ontoTip":"{onto}"}}"#),
+            ),
+        ] {
+            let text = serde_json::to_string(&pin).unwrap();
+            assert_eq!(text, wire);
+            for key in ["head_branch", "head_tip", "onto_tip"] {
+                assert!(!text.contains(key), "{text}");
+            }
+        }
     }
 
     /// A shallow clone whose shared commit lies past its boundary reads as unrelated;
@@ -21754,25 +23759,601 @@ mod tests {
         let alien = rev(&repo, "refs/heads/alien").await;
         git(&repo, &["update-ref", "refs/remotes/origin/x", &alien]).await;
         git(&repo, &["remote", "add", "origin", "../nowhere-origin"]).await;
+        let head = rev(&repo, "HEAD").await;
+        let unrelated = format!(
+            r#"{{"status":"unrelated","replayCount":3,"shallow":false,"pin":{{"headBranch":"{main}","headTip":"{head}","ontoTip":"{alien}"}}}}"#
+        );
 
         let cases = [
-            (
-                "alien",
-                r#"{"status":"unrelated","replayCount":3,"shallow":false}"#,
-            ),
-            (
-                "refs/remotes/origin/x",
-                r#"{"status":"unrelated","replayCount":3,"shallow":false}"#,
-            ),
-            ("origin/x", r#"{"status":"missing"}"#),
-            ("side", r#"{"status":"related"}"#),
-            ("nosuch", r#"{"status":"missing"}"#),
+            ("alien", unrelated.clone()),
+            ("refs/remotes/origin/x", unrelated),
+            ("origin/x", r#"{"status":"missing"}"#.to_string()),
+            ("side", r#"{"status":"related"}"#.to_string()),
+            ("nosuch", r#"{"status":"missing"}"#.to_string()),
         ];
         for (branch, wire) in cases {
             let answer = git_merge_ancestry(repo.clone(), branch.into())
                 .await
                 .unwrap();
             assert_eq!(serde_json::to_string(&answer).unwrap(), wire, "{branch}");
+        }
+
+        // A detached HEAD's pin names no branch and carries the commit HEAD is at.
+        git(&repo, &["checkout", "-q", "--detach"]).await;
+        assert_eq!(rev(&repo, "HEAD").await, head);
+        let answer = git_merge_ancestry(repo.clone(), "alien".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_string(&answer).unwrap(),
+            format!(
+                r#"{{"status":"unrelated","replayCount":3,"shallow":false,"pin":{{"headBranch":null,"headTip":"{head}","ontoTip":"{alien}"}}}}"#
+            )
+        );
+    }
+
+    // --- A confirmed rebase's pin. ---
+
+    /// What a refused rebase must leave as it was: every ref, HEAD, the index, the working
+    /// tree and the stash list.
+    async fn repo_snapshot(repo: &str) -> String {
+        let mut parts = Vec::new();
+        for args in [
+            &["for-each-ref", "--format=%(refname) %(objectname)"][..],
+            &["ls-files", "--stage"],
+            &["status", "--porcelain=v1", "--untracked-files=all"],
+            &["diff"],
+            &["stash", "list"],
+            &["symbolic-ref", "-q", "HEAD"],
+            &["rev-parse", "HEAD"],
+        ] {
+            let out = run_git_raw(Some(repo), args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+            parts.push(format!("{}: {}", out.code, out.stdout_lossy()));
+        }
+        parts.join("\n")
+    }
+
+    fn rebase_dir_left(dir: &std::path::Path) -> bool {
+        dir.join(".git/rebase-merge").exists() || dir.join(".git/rebase-apply").exists()
+    }
+
+    async fn verdict_pin(repo: &str) -> RebasePin {
+        git_merge_ancestry(repo.to_string(), "alien".into())
+            .await
+            .unwrap()
+            .pin
+            .expect("an unrelated verdict carries its pin")
+    }
+
+    async fn rebase_alien(repo: &str, pin: Option<RebasePin>) -> AppResult<()> {
+        rebase_pick(repo, "alien", pin).await
+    }
+
+    async fn rebase_pick(repo: &str, branch: &str, pin: Option<RebasePin>) -> AppResult<()> {
+        git_rebase_core(&AppState::default(), repo.to_string(), branch.into(), pin).await
+    }
+
+    async fn ancestor_exit(repo: &str, ancestor: &str, descendant: &str) -> i32 {
+        run_git_raw(
+            Some(repo),
+            &["merge-base", "--is-ancestor", ancestor, descendant],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap()
+        .code
+    }
+
+    async fn rev_count(repo: &str, args: &[&str]) -> usize {
+        let mut argv = vec!["rev-list", "--count"];
+        argv.extend_from_slice(args);
+        git(repo, &argv).await.trim().parse().unwrap()
+    }
+
+    fn assert_pin_stale(result: AppResult<()>, reason: &str) {
+        match result {
+            Err(AppError::Command(message)) => {
+                assert_eq!(message, format!("{REBASE_PIN_STALE}:{reason}"))
+            }
+            other => panic!("expected the {reason} refusal, got {other:?}"),
+        }
+    }
+
+    /// Runs `fut` under a [`crate::git::runner::GIT_SPAWN_LOG`] scope and returns its
+    /// output with every argv it spawned.
+    async fn spawn_logged<T>(fut: impl std::future::Future<Output = T>) -> (T, Vec<Vec<String>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = seen.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            sink.lock()
+                .unwrap()
+                .push(args.iter().map(|a| a.to_string()).collect());
+        });
+        let out = crate::git::runner::GIT_SPAWN_LOG.scope(hook, fut).await;
+        let log = seen.lock().unwrap().clone();
+        (out, log)
+    }
+
+    /// At least one logged argv holds an element `rebase`, at any position, and every such
+    /// argv is exactly `want` and names the picked branch in neither of `names`.
+    fn assert_rebase_argv(spawned: &[Vec<String>], want: &[&str], names: [&str; 2]) {
+        let runs: Vec<&Vec<String>> = spawned
+            .iter()
+            .filter(|argv| argv.iter().any(|a| a == "rebase"))
+            .collect();
+        assert!(!runs.is_empty(), "{spawned:?}");
+        for argv in runs {
+            assert_eq!(argv.as_slice(), want, "{spawned:?}");
+            assert!(
+                !argv.iter().any(|a| names.contains(&a.as_str())),
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// Another branch checked out at the pinned commit is another HEAD.
+    #[tokio::test]
+    async fn a_pinned_rebase_refuses_another_branch_at_the_same_commit() {
+        let (dir, repo, main) = unrelated_repo("pin-other-branch").await;
+        let pin = verdict_pin(&repo).await;
+        git(&repo, &["switch", "-qc", "other"]).await;
+        let before = repo_snapshot(&repo).await;
+
+        let pinned = rebase_alien(&repo, Some(pin)).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(!rebase_dir_left(dir.path()));
+        assert_pin_stale(pinned, "head");
+
+        let main_tip = rev(&repo, &main).await;
+        assert_eq!(ancestor_exit(&repo, "refs/heads/alien", "HEAD").await, 1);
+        rebase_alien(&repo, None).await.unwrap();
+        assert_eq!(
+            ancestor_exit(&repo, "refs/heads/alien", "refs/heads/other").await,
+            0
+        );
+        assert_eq!(rev(&repo, &main).await, main_tip);
+    }
+
+    /// A HEAD detached at the pinned commit is not the pinned branch.
+    #[tokio::test]
+    async fn a_pinned_rebase_refuses_a_detached_head_at_the_same_commit() {
+        let (dir, repo, main) = unrelated_repo("pin-detached").await;
+        let pin = verdict_pin(&repo).await;
+        git(&repo, &["checkout", "-q", "--detach"]).await;
+        let before = repo_snapshot(&repo).await;
+
+        let pinned = rebase_alien(&repo, Some(pin)).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(!rebase_dir_left(dir.path()));
+        assert_pin_stale(pinned, "head");
+
+        let main_tip = rev(&repo, &main).await;
+        assert_eq!(ancestor_exit(&repo, "refs/heads/alien", "HEAD").await, 1);
+        rebase_alien(&repo, None).await.unwrap();
+        assert_eq!(ancestor_exit(&repo, "refs/heads/alien", "HEAD").await, 0);
+        assert_eq!(rev(&repo, &main).await, main_tip);
+    }
+
+    /// A pin taken on a detached HEAD does not stand for a branch at the same commit.
+    #[tokio::test]
+    async fn a_detached_pin_refuses_a_head_on_a_branch() {
+        let (dir, repo, main) = unrelated_repo("pin-branch-for-detached").await;
+        let pin = RebasePin {
+            head_branch: None,
+            ..verdict_pin(&repo).await
+        };
+        let before = repo_snapshot(&repo).await;
+
+        let pinned = rebase_alien(&repo, Some(pin)).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(!rebase_dir_left(dir.path()));
+        assert_pin_stale(pinned, "head");
+
+        assert_eq!(ancestor_exit(&repo, "refs/heads/alien", "HEAD").await, 1);
+        rebase_alien(&repo, None).await.unwrap();
+        assert_eq!(ancestor_exit(&repo, "refs/heads/alien", &main).await, 0);
+    }
+
+    /// A pin on a branch whose name holds U+FFFD refuses `head` with nothing changed: the
+    /// name read cannot tell that branch from one whose name differs in bytes that are not
+    /// UTF-8.
+    #[tokio::test]
+    async fn a_pin_on_a_branch_named_with_a_replacement_character_refuses_head() {
+        let (_dir, repo, _main) = unrelated_repo("pin-replacement-char").await;
+        let name = "lossy\u{fffd}";
+        git(&repo, &["switch", "-qc", name]).await;
+        let pin = verdict_pin(&repo).await;
+        assert_eq!(pin.head_branch.as_deref(), Some(name), "premise: {pin:?}");
+        assert_eq!(
+            rev(&repo, "HEAD").await,
+            pin.head_tip,
+            "premise: nothing moved"
+        );
+        assert_pin_stale(check_rebase_pin(&repo, "alien", &pin).await, "head");
+    }
+
+    /// A commit on the pinned branch after the confirm moves HEAD.
+    #[tokio::test]
+    async fn a_pinned_rebase_refuses_a_moved_head() {
+        let (dir, repo, main) = unrelated_repo("pin-head-moved").await;
+        let pin = verdict_pin(&repo).await;
+        commit_file(&repo, dir.path(), "later.txt", "l\n", "later").await;
+        let before = repo_snapshot(&repo).await;
+
+        let pinned = rebase_alien(&repo, Some(pin)).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(!rebase_dir_left(dir.path()));
+        assert_pin_stale(pinned, "head");
+
+        assert_eq!(ancestor_exit(&repo, "refs/heads/alien", "HEAD").await, 1);
+        rebase_alien(&repo, None).await.unwrap();
+        assert_eq!(ancestor_exit(&repo, "refs/heads/alien", &main).await, 0);
+    }
+
+    /// A target moved after the confirm refuses; unpinned, the run takes the new tip.
+    #[tokio::test]
+    async fn a_pinned_rebase_refuses_a_moved_target() {
+        let (dir, repo, main) = unrelated_repo("pin-onto-moved").await;
+        git(&repo, &["switch", "-qc", "moved", "alien"]).await;
+        commit_file(&repo, dir.path(), "moved.txt", "m\n", "moved").await;
+        git(&repo, &["switch", "-q", &main]).await;
+        let pin = verdict_pin(&repo).await;
+        let moved = rev(&repo, "refs/heads/moved").await;
+        git(&repo, &["branch", "-f", "alien", &moved]).await;
+        let before = repo_snapshot(&repo).await;
+
+        let pinned = rebase_alien(&repo, Some(pin)).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(!rebase_dir_left(dir.path()));
+        assert_pin_stale(pinned, "onto-moved");
+
+        assert_eq!(ancestor_exit(&repo, &moved, "HEAD").await, 1);
+        rebase_alien(&repo, None).await.unwrap();
+        assert_eq!(ancestor_exit(&repo, &moved, "HEAD").await, 0);
+    }
+
+    /// A deleted target refuses as missing; unpinned, git refuses on its own.
+    #[tokio::test]
+    async fn a_pinned_rebase_refuses_a_deleted_target() {
+        let (dir, repo, _main) = unrelated_repo("pin-onto-deleted").await;
+        let pin = verdict_pin(&repo).await;
+        git(&repo, &["branch", "-D", "alien"]).await;
+        let before = repo_snapshot(&repo).await;
+
+        let pinned = rebase_alien(&repo, Some(pin)).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(!rebase_dir_left(dir.path()));
+        assert_pin_stale(pinned, "onto-missing");
+
+        let unpinned = rebase_alien(&repo, None).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(!rebase_dir_left(dir.path()));
+        let text = format!(
+            "{:?}",
+            unpinned.expect_err("git refuses a missing upstream")
+        );
+        assert!(!text.contains(REBASE_PIN_STALE), "{text}");
+        assert!(text.contains("invalid upstream"), "{text}");
+    }
+
+    /// A tag left under the deleted target's name does not stand in for the branch.
+    #[tokio::test]
+    async fn a_pinned_rebase_refuses_a_target_replaced_by_a_tag() {
+        let (dir, repo, _main) = unrelated_repo("pin-onto-tag").await;
+        let pin = verdict_pin(&repo).await;
+        let old = pin.onto_tip.clone();
+        git(&repo, &["branch", "-D", "alien"]).await;
+        git(&repo, &["tag", "alien", &old]).await;
+        let before = repo_snapshot(&repo).await;
+
+        let pinned = rebase_alien(&repo, Some(pin)).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(!rebase_dir_left(dir.path()));
+        assert_pin_stale(pinned, "onto-missing");
+
+        assert_eq!(ancestor_exit(&repo, &old, "HEAD").await, 1);
+        rebase_alien(&repo, None).await.unwrap();
+        assert_eq!(ancestor_exit(&repo, &old, "HEAD").await, 0);
+    }
+
+    /// A pin that still reads true runs onto the pinned commit, on a branch.
+    #[tokio::test]
+    async fn a_matching_pin_rebases_the_branch() {
+        let (_dir, repo, main) = unrelated_repo("pin-matching").await;
+        let pin = verdict_pin(&repo).await;
+        let onto = pin.onto_tip.clone();
+        rebase_alien(&repo, Some(pin)).await.unwrap();
+        assert_eq!(ancestor_exit(&repo, &onto, "HEAD").await, 0);
+        assert_eq!(
+            git(&repo, &["symbolic-ref", "--short", "HEAD"])
+                .await
+                .trim(),
+            main
+        );
+    }
+
+    /// A detached pin that still reads true runs, and HEAD stays detached.
+    #[tokio::test]
+    async fn a_matching_detached_pin_rebases_the_detached_head() {
+        let (_dir, repo, main) = unrelated_repo("pin-matching-detached").await;
+        let main_tip = rev(&repo, &main).await;
+        git(&repo, &["checkout", "-q", "--detach"]).await;
+        let pin = verdict_pin(&repo).await;
+        assert_eq!(pin.head_branch, None);
+        let onto = pin.onto_tip.clone();
+        rebase_alien(&repo, Some(pin)).await.unwrap();
+        assert_eq!(ancestor_exit(&repo, &onto, "HEAD").await, 0);
+        let attached = run_git_raw(
+            Some(&repo),
+            &["symbolic-ref", "-q", "HEAD"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(attached.code, 1);
+        assert_eq!(rev(&repo, &main).await, main_tip);
+    }
+
+    /// `unrelated_repo` whose default branch holds a `--no-ff` merge of a side branch,
+    /// with `rebase.rebaseMerges` set to `value` (unset for `None`).
+    async fn merge_holding_unrelated_repo(
+        marker: &str,
+        value: Option<&str>,
+    ) -> (tempfile::TempDir, String) {
+        let (dir, repo, main) = unrelated_repo(marker).await;
+        git(&repo, &["switch", "-qc", "side"]).await;
+        commit_file(&repo, dir.path(), "side.txt", "s\n", "side").await;
+        git(&repo, &["switch", "-q", &main]).await;
+        commit_file(&repo, dir.path(), "main.txt", "m\n", "main").await;
+        git(
+            &repo,
+            &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+        )
+        .await;
+        if let Some(value) = value {
+            git(&repo, &["config", "rebase.rebaseMerges", value]).await;
+        }
+        (dir, repo)
+    }
+
+    /// A confirmed rebase under `rebase.rebaseMerges` = `value` runs `rebase flag <onto id>`
+    /// and lands with `replays` commits over the target, `merges` of them merges; the same
+    /// unpinned call in a twin repo is a no-op exactly when `flagless_noop`.
+    async fn pinned_rebase_follows_rebase_merges(
+        marker: &str,
+        value: Option<&str>,
+        flag: &str,
+        replays: usize,
+        merges: usize,
+        flagless_noop: bool,
+    ) {
+        let (_dir, repo) = merge_holding_unrelated_repo(&format!("{marker}-flag"), value).await;
+        let answer = git_merge_ancestry(repo.clone(), "alien".into())
+            .await
+            .unwrap();
+        assert_eq!(answer.replay_count, Some(replays));
+        let pin = answer.pin.expect("an unrelated verdict carries its pin");
+        let onto = pin.onto_tip.clone();
+        let (result, spawned) = spawn_logged(rebase_alien(&repo, Some(pin))).await;
+        result.unwrap();
+        assert_eq!(ancestor_exit(&repo, &onto, "HEAD").await, 0);
+        let range = format!("{onto}..HEAD");
+        assert_eq!(rev_count(&repo, &[&range]).await, replays);
+        assert_eq!(rev_count(&repo, &["--merges", &range]).await, merges);
+
+        // A flagless rebase reads `rebase.rebaseMerges` from git 2.41; an older one treats
+        // every value as unset, which only the unset and false rows expect.
+        let as_unset = matches!(value, None | Some("false"));
+        let what = "a flagless rebase.rebaseMerges";
+        if as_unset || crate::git::remote::git_at_least(marker, (2, 41), what).await {
+            let (_twin_dir, twin) =
+                merge_holding_unrelated_repo(&format!("{marker}-none"), value).await;
+            let twin_onto = rev(&twin, "refs/heads/alien").await;
+            let twin_head = rev(&twin, "HEAD").await;
+            rebase_alien(&twin, None).await.unwrap();
+            if flagless_noop {
+                assert_eq!(rev(&twin, "HEAD").await, twin_head);
+                assert_eq!(ancestor_exit(&twin, &twin_onto, "HEAD").await, 1);
+            } else {
+                assert_eq!(ancestor_exit(&twin, &twin_onto, "HEAD").await, 0);
+                let range = format!("{twin_onto}..HEAD");
+                assert_eq!(rev_count(&twin, &[&range]).await, replays);
+                assert_eq!(rev_count(&twin, &["--merges", &range]).await, merges);
+            }
+        }
+
+        assert_rebase_argv(
+            &spawned,
+            &["-c", "core.editor=true", "rebase", flag, &onto],
+            ["alien", "refs/heads/alien"],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pinned_rebase_with_rebase_merges_unset_drops_the_merge() {
+        pinned_rebase_follows_rebase_merges(
+            "pin-rm-unset",
+            None,
+            crate::git::pull_guard::NO_REPLAY_MERGES_FLAG,
+            3,
+            0,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_pinned_rebase_with_rebase_merges_false_drops_the_merge() {
+        pinned_rebase_follows_rebase_merges(
+            "pin-rm-false",
+            Some("false"),
+            crate::git::pull_guard::NO_REPLAY_MERGES_FLAG,
+            3,
+            0,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_pinned_rebase_with_rebase_merges_true_recreates_the_merge() {
+        pinned_rebase_follows_rebase_merges(
+            "pin-rm-true",
+            Some("true"),
+            crate::git::pull_guard::REPLAY_MERGES_FLAG,
+            4,
+            1,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_pinned_rebase_with_rebase_cousins_recreates_the_merge() {
+        pinned_rebase_follows_rebase_merges(
+            "pin-rm-cousins",
+            Some("rebase-cousins"),
+            crate::git::pull_guard::REPLAY_MERGES_FLAG,
+            4,
+            1,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_pinned_rebase_with_no_rebase_cousins_recreates_the_merge() {
+        pinned_rebase_follows_rebase_merges(
+            "pin-rm-no-cousins",
+            Some("no-rebase-cousins"),
+            crate::git::pull_guard::REPLAY_MERGES_FLAG,
+            4,
+            1,
+            true,
+        )
+        .await;
+    }
+
+    /// A pinned pair that shares a commit runs flagless by commit id: under
+    /// `rebase.rebaseMerges=true` the recreated merge's side keeps its fork below the
+    /// target, which the cousins flag would have moved onto it.
+    #[tokio::test]
+    async fn a_related_pinned_pair_rebases_without_the_flag() {
+        let (dir, repo) = setup_repo("pin-related").await;
+        let main = head_branch(&repo).await;
+        git(&repo, &["config", "rebase.rebaseMerges", "true"]).await;
+        commit_file(&repo, dir.path(), "r1.txt", "1\n", "r1").await;
+        git(&repo, &["switch", "-qc", "tgt"]).await;
+        commit_file(&repo, dir.path(), "tgt.txt", "t\n", "tgt").await;
+        git(&repo, &["switch", "-qc", "side", &format!("{main}~1")]).await;
+        commit_file(&repo, dir.path(), "side.txt", "s\n", "side").await;
+        git(&repo, &["switch", "-q", &main]).await;
+        commit_file(&repo, dir.path(), "r2.txt", "2\n", "r2").await;
+        git(
+            &repo,
+            &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+        )
+        .await;
+        let pin = RebasePin {
+            head_branch: Some(main.clone()),
+            head_tip: rev(&repo, "HEAD").await,
+            onto_tip: rev(&repo, "refs/heads/tgt").await,
+        };
+        let onto = pin.onto_tip.clone();
+        assert_eq!(ancestor_exit(&repo, &onto, "HEAD").await, 1);
+        let relation = run_git_raw(
+            Some(&repo),
+            &["merge-base", &pin.head_tip, &pin.onto_tip],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(relation.code, 0);
+
+        let (result, spawned) = spawn_logged(rebase_pick(&repo, "tgt", Some(pin))).await;
+        result.unwrap();
+        assert_eq!(ancestor_exit(&repo, &onto, "HEAD").await, 0);
+        // The merge shape rests on git reading `rebase.rebaseMerges`, which it does from 2.41.
+        let what = "a flagless rebase.rebaseMerges";
+        if crate::git::remote::git_at_least("pin-related", (2, 41), what).await {
+            let parents = git(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]).await;
+            assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+            assert_eq!(ancestor_exit(&repo, &onto, "HEAD^2").await, 1);
+        }
+        assert_rebase_argv(
+            &spawned,
+            &["-c", "core.editor=true", "rebase", &onto],
+            ["tgt", "refs/heads/tgt"],
+        );
+    }
+
+    /// A pin whose onto id is not a full commit id is refused before anything is read or
+    /// changed.
+    #[tokio::test]
+    async fn a_pin_with_a_short_onto_id_is_an_invalid_argument() {
+        let (_dir, repo, _main) = unrelated_repo("pin-short-onto").await;
+        let mut pin = verdict_pin(&repo).await;
+        pin.onto_tip.truncate(7);
+        let before = repo_snapshot(&repo).await;
+
+        let (result, spawned) = spawn_logged(rebase_alien(&repo, Some(pin))).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(spawned.is_empty(), "{spawned:?}");
+        assert!(
+            matches!(result, Err(AppError::InvalidArgument(_))),
+            "{result:?}"
+        );
+    }
+
+    /// A pinned pair whose relation cannot be read returns that read's failure and runs
+    /// no rebase.
+    #[tokio::test]
+    async fn a_pinned_rebase_returns_a_failed_relation_read() {
+        let (dir, repo, _main) = unrelated_repo("pin-relation-fails").await;
+        commit_file(&repo, dir.path(), "second.txt", "2\n", "second").await;
+        let pin = verdict_pin(&repo).await;
+        let parent = rev(&repo, "HEAD~1").await;
+        let loose = dir
+            .path()
+            .join(".git/objects")
+            .join(&parent[..2])
+            .join(&parent[2..]);
+        assert!(loose.is_file(), "{}", loose.display());
+        // Renamed out, not deleted: object files are read-only on Windows. Under `.git`,
+        // status does not see it.
+        std::fs::rename(&loose, dir.path().join(".git/parent.object")).unwrap();
+        let head_read = run_git_raw(
+            Some(&repo),
+            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head_read.code, 0);
+        let relation = run_git_raw(
+            Some(&repo),
+            &["merge-base", &pin.head_tip, &pin.onto_tip],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert!(!matches!(relation.code, 0 | 1), "{}", relation.code);
+        let before = repo_snapshot(&repo).await;
+
+        let (result, spawned) = spawn_logged(rebase_alien(&repo, Some(pin))).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(!rebase_dir_left(dir.path()));
+        assert!(
+            !spawned
+                .iter()
+                .any(|argv| argv.iter().any(|a| a == "rebase")),
+            "{spawned:?}"
+        );
+        match result {
+            Err(AppError::Git { code, .. }) => assert_eq!(code, relation.code),
+            other => panic!("expected the relation read's failure, got {other:?}"),
         }
     }
 
@@ -22307,42 +24888,29 @@ mod tests {
         assert_eq!(out.code, 0, "{key}");
     }
 
-    /// Each key the read names: `pull.twohead`, HEAD's mergeoptions, and `pull.octopus`
-    /// only when several heads merge.
+    /// Each key the read names: `pull.twohead` and HEAD's mergeoptions. `pull.octopus`
+    /// naming subtree alone answers no.
     #[tokio::test]
     async fn merge_config_names_subtree_reads_each_key() {
         let (_dir, repo) = subtree_config_repo().await;
-        assert!(
-            !merge_config_names_subtree(&repo, true).await.unwrap(),
-            "unset"
-        );
+        assert!(!merge_config_names_subtree(&repo).await.unwrap(), "unset");
         set_config(&repo, "pull.octopus", "subtree").await;
         assert!(
-            !merge_config_names_subtree(&repo, false).await.unwrap(),
-            "one head: pull.octopus unread"
-        );
-        assert!(
-            merge_config_names_subtree(&repo, true).await.unwrap(),
-            "several heads"
+            !merge_config_names_subtree(&repo).await.unwrap(),
+            "pull.octopus unread"
         );
         let (_dir, repo) = subtree_config_repo().await;
         set_config(&repo, "pull.twohead", "ort subtree").await;
-        assert!(
-            merge_config_names_subtree(&repo, false).await.unwrap(),
-            "twohead"
-        );
+        assert!(merge_config_names_subtree(&repo).await.unwrap(), "twohead");
         let (_dir, repo) = subtree_config_repo().await;
         set_config(&repo, "pull.twohead", "ours").await;
         set_config(&repo, "branch.main.mergeoptions", "-Xsubtree=vendor").await;
         assert!(
-            merge_config_names_subtree(&repo, false).await.unwrap(),
+            merge_config_names_subtree(&repo).await.unwrap(),
             "mergeoptions"
         );
         set_config(&repo, "branch.main.mergeoptions", "--no-ff").await;
-        assert!(
-            !merge_config_names_subtree(&repo, false).await.unwrap(),
-            "ours"
-        );
+        assert!(!merge_config_names_subtree(&repo).await.unwrap(), "ours");
     }
 
     /// A config git cannot read is an error, never a "no".
@@ -22353,13 +24921,8 @@ mod tests {
         let mut text = std::fs::read_to_string(&config).unwrap();
         text.push_str("[broken\n");
         std::fs::write(&config, text).unwrap();
-        for several in [false, true] {
-            let read = merge_config_names_subtree(&repo, several).await;
-            assert!(
-                matches!(read, Err(AppError::Git { .. })),
-                "{several}: {read:?}"
-            );
-        }
+        let read = merge_config_names_subtree(&repo).await;
+        assert!(matches!(read, Err(AppError::Git { .. })), "{read:?}");
     }
 
     async fn pick_merge(
@@ -22674,12 +25237,17 @@ mod tests {
     /// Clause (3)'s table: (fn, runner, the budget's argument or `None` for the last, the
     /// budgets its calls of that runner pass in call order). A closure's `timeout` is the
     /// budget `recover_empty_folds` hands it, its own `continue_timeout`.
-    const REBASE_RUNS: [(&str, &str, Option<usize>, &[&str]); 8] = [
+    const REBASE_RUNS: [(&str, &str, Option<usize>, &[&str]); 9] = [
         (
             "op_continue",
             "run_git_raw_index_retry",
             None,
-            &["continue_timeout", "timeout", "DEFAULT_TIMEOUT"],
+            &[
+                "DEFAULT_TIMEOUT",
+                "continue_timeout",
+                "timeout",
+                "DEFAULT_TIMEOUT",
+            ],
         ),
         (
             "op_continue",
@@ -22722,6 +25290,12 @@ mod tests {
             "run",
             None,
             &["DEFAULT_TIMEOUT", "continue_timeout"],
+        ),
+        (
+            "merge_step_record_args",
+            "run_git_raw",
+            None,
+            &["WORKTREE_OP_TIMEOUT"],
         ),
     ];
 
@@ -23172,13 +25746,23 @@ mod tests {
         let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         assert_eq!(
             rebase_budget_violations("ops.rs", &ops),
-            (vec![], names(&["git_rebase_core", "rebase_onto"]))
+            (
+                vec![],
+                names(&[
+                    "git_rebase_core",
+                    "git_rebase_core",
+                    "git_rebase_core",
+                    "rebase_onto"
+                ])
+            )
         );
         assert_eq!(
             rebase_budget_violations("autostash.rs", &autostash),
             (
                 vec![],
                 names(&[
+                    "git_rebase_autostash_core",
+                    "git_rebase_autostash_core",
                     "git_rebase_autostash_core",
                     "git_rebase_onto_autostash_core"
                 ])
@@ -23209,17 +25793,32 @@ mod tests {
             (
                 &autostash,
                 "autostash.rs",
-                "\"rebase\", &rev],\n        WORKTREE_OP_TIMEOUT,",
-                "\"rebase\", &rev],\n        DEFAULT_TIMEOUT,",
+                "\"rebase\", &rev],\n                WORKTREE_OP_TIMEOUT,",
+                "\"rebase\", &rev],\n                DEFAULT_TIMEOUT,",
                 "git_rebase_autostash_core: a rebase run on `DEFAULT_TIMEOUT`",
+            ),
+            (
+                &autostash,
+                "autostash.rs",
+                "\"rebase\", flag, &onto_tip],\n                WORKTREE_OP_TIMEOUT,",
+                "\"rebase\", flag, &onto_tip],\n                DEFAULT_TIMEOUT,",
+                "git_rebase_autostash_core: a rebase run on `DEFAULT_TIMEOUT`",
+            ),
+            (
+                &ops,
+                "ops.rs",
+                "\"rebase\", &onto_tip],\n                        WORKTREE_OP_TIMEOUT,",
+                "\"rebase\", &onto_tip],\n                        DEFAULT_TIMEOUT,",
+                "git_rebase_core: a rebase run on `DEFAULT_TIMEOUT`",
             ),
             (
                 &ops,
                 "ops.rs",
                 "&args, continue_timeout).await?",
                 "&args, DEFAULT_TIMEOUT).await?",
-                "op_continue: `run_git_raw_index_retry` budgets [DEFAULT_TIMEOUT, timeout, \
-                 DEFAULT_TIMEOUT], expected [continue_timeout, timeout, DEFAULT_TIMEOUT]",
+                "op_continue: `run_git_raw_index_retry` budgets [DEFAULT_TIMEOUT, \
+                 DEFAULT_TIMEOUT, timeout, DEFAULT_TIMEOUT], expected [DEFAULT_TIMEOUT, \
+                 continue_timeout, timeout, DEFAULT_TIMEOUT]",
             ),
             (
                 &ops,
@@ -23236,6 +25835,14 @@ mod tests {
                 "DEFAULT_TIMEOUT).await",
                 "op_abort: `run_git_mutating_raw` budgets [DEFAULT_TIMEOUT], expected \
                  [op_abort_timeout(op)]",
+            ),
+            (
+                &ops,
+                "ops.rs",
+                "probe, WORKTREE_OP_TIMEOUT).await",
+                "probe, DEFAULT_TIMEOUT).await",
+                "merge_step_record_args: `run_git_raw` budgets [DEFAULT_TIMEOUT], expected \
+                 [WORKTREE_OP_TIMEOUT]",
             ),
         ];
         for (text, file, site, respelled, violation) in controls {
@@ -25542,7 +28149,7 @@ mod tests {
         git(&repo, &["switch", "-c", "topic"]).await;
         commit_file(&repo, dir.path(), "t.txt", "t\n", "topic work").await;
         let state = AppState::default();
-        git_rebase_core(&state, repo.clone(), "feature".into())
+        git_rebase_core(&state, repo.clone(), "feature".into(), None)
             .await
             .unwrap();
         let plain = rev(&repo, "HEAD~1").await;
@@ -33681,6 +36288,161 @@ mod tests {
                 "held={held}: no merge commit"
             );
         }
+    }
+
+    /// Equal tips under `pull.twohead=subtree` are up to date on both arms: nothing is
+    /// refused and nothing moves.
+    async fn finalize_equal_tips_row(held: bool) {
+        use crate::git::ops::subtree_shift_fixtures::{shift_repo, Shift};
+        let row = format!("held={held}");
+        let mut f = shift_repo(&[("pull.twohead", "subtree")], Shift::Pkg, false).await;
+        let (repo, current) = if held {
+            (f.hold_main_in_worktree().await, "HEAD")
+        } else {
+            (f.repo.clone(), "main")
+        };
+        let head = f.rev("HEAD").await;
+        let into = (repo.as_str(), "main", head.as_str(), current);
+        let result = finalize_into(into, Some(&head), None).await;
+        f.assert_intact(&row, &result).await;
+        result.unwrap_or_else(|e| panic!("{row}: {e}"));
+    }
+
+    #[tokio::test]
+    async fn finalize_equal_tips_under_a_subtree_setting_is_a_no_op_f1_current() {
+        finalize_equal_tips_row(false).await;
+    }
+
+    #[tokio::test]
+    async fn finalize_equal_tips_under_a_subtree_setting_is_a_no_op_f2_held() {
+        finalize_equal_tips_row(true).await;
+    }
+
+    /// Equal tips in an idle checkout return without running the merge, on the current
+    /// arm or in the holder: an ORIG_HEAD planted beforehand survives, where git's
+    /// up-to-date merge rewrites it.
+    async fn finalize_idle_equal_tips_row(held: bool) {
+        use crate::git::ignored_guard::tests::{
+            assert_up_to_date_merge_rewrites_orig_head, plant_orig_head, run,
+        };
+        use crate::git::ops::subtree_shift_fixtures::{shift_repo, Shift};
+        let row = format!("held={held}");
+        assert_up_to_date_merge_rewrites_orig_head(false).await;
+        let mut f = shift_repo(&[], Shift::Pkg, false).await;
+        let (repo, current) = if held {
+            (f.hold_main_in_worktree().await, "HEAD")
+        } else {
+            (f.repo.clone(), "main")
+        };
+        let (head, other) = (f.rev("HEAD").await, f.rev("incoming").await);
+        plant_orig_head(&f.repo, &other).await;
+        let into = (repo.as_str(), "main", head.as_str(), current);
+        let result = finalize_into(into, Some(&head), None).await;
+        let orig_head = run(&f.repo, &["rev-parse", "ORIG_HEAD"]).await;
+        assert_eq!(orig_head, other, "{row}: {result:?}");
+        assert_eq!(f.rev("HEAD").await, head, "{row}");
+        result.unwrap_or_else(|e| panic!("{row}: {e}"));
+    }
+
+    #[tokio::test]
+    async fn finalize_idle_equal_tips_run_no_merge_current() {
+        finalize_idle_equal_tips_row(false).await;
+    }
+
+    #[tokio::test]
+    async fn finalize_idle_equal_tips_run_no_merge_held() {
+        finalize_idle_equal_tips_row(true).await;
+    }
+
+    /// The ancestor fixture with a conflicted merge in the checkout holding `local`
+    /// (`f.repo`), returned with the main checkout, `local`'s tip and a strict ancestor
+    /// of that tip.
+    async fn unfinished_merge_fixture(
+        held: bool,
+    ) -> (
+        crate::git::ignored_guard::tests::Fixture,
+        String,
+        String,
+        String,
+    ) {
+        use crate::git::ignored_guard::tests::{run, Fixture, Shape};
+        let mut f = Fixture::new(Shape::IgnoredFile, false).await;
+        f.remove_ignored();
+        let repo = f.repo.clone();
+        run(&repo, &["merge", "-q", "--ff-only", "incoming"]).await;
+        if held {
+            let holder = f.dir.path().join("holder").to_string_lossy().into_owned();
+            run(&repo, &["switch", "--detach", "-q"]).await;
+            run(&repo, &["worktree", "add", "-q", &holder, "local"]).await;
+            f.repo = holder;
+        }
+        let w = f.repo.clone();
+        run(&w, &["switch", "-q", "-c", "clash", &f.head]).await;
+        std::fs::write(Path::new(&w).join("tracked.txt"), "clash\n").unwrap();
+        run(&w, &["commit", "-qam", "clash"]).await;
+        run(&w, &["switch", "-q", "local"]).await;
+        std::fs::write(Path::new(&w).join("tracked.txt"), "local\n").unwrap();
+        run(&w, &["commit", "-qam", "local"]).await;
+        let merge = run_git_raw(Some(&w), &["merge", "clash"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(merge.code, 1, "a conflicted merge");
+        let tip = run(&w, &["rev-parse", "HEAD"]).await;
+        let ancestor = f.target.clone();
+        (f, repo, tip, ancestor)
+    }
+
+    /// An up-to-date pair, strictly behind or equal, whose checkout holds an unfinished
+    /// merge: the fast-forward runs and git refuses; current arm with git's error, the
+    /// holder arm in its own sentence carrying git's line. Nothing moves.
+    async fn finalize_unfinished_merge_row(held: bool, equal: bool) {
+        use crate::git::ignored_guard::tests::run;
+        let row = format!("held={held} equal={equal}");
+        let (f, repo, tip, ancestor) = unfinished_merge_fixture(held).await;
+        let new_sha = if equal { tip.clone() } else { ancestor };
+        let current = if held { "HEAD" } else { "local" };
+        let into = (repo.as_str(), "local", new_sha.as_str(), current);
+        let result = finalize_into(into, Some(&tip), None).await;
+        let merge_head = ["rev-parse", "-q", "--verify", "MERGE_HEAD"];
+        let marker = run_git_raw(Some(&f.repo), &merge_head, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(marker.code, 0, "{row}: the merge stays: {result:?}");
+        assert_eq!(run(&f.repo, &["rev-parse", "HEAD"]).await, tip, "{row}");
+        assert_eq!(run(&repo, &["rev-parse", "refs/heads/local"]).await, tip);
+        let line = "Merging is not possible because you have unmerged files";
+        match result {
+            Err(AppError::Git { code, stderr }) if !held => {
+                assert_eq!(code, 128, "{row}: {stderr}");
+                assert!(stderr.contains(line), "{row}: {stderr}");
+            }
+            Err(AppError::Command(message)) if held => {
+                let lead = "couldn't fast-forward it there";
+                assert!(message.contains(lead), "{row}: {message}");
+                assert!(message.contains(line), "{row}: {message}");
+            }
+            other => panic!("{row}: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn finalize_up_to_date_with_an_unfinished_merge_is_gits_refusal_f3_current() {
+        finalize_unfinished_merge_row(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn finalize_up_to_date_with_an_unfinished_merge_is_gits_refusal_f3_held() {
+        finalize_unfinished_merge_row(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn finalize_up_to_date_with_an_unfinished_merge_is_gits_refusal_f4_current() {
+        finalize_unfinished_merge_row(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn finalize_up_to_date_with_an_unfinished_merge_is_gits_refusal_f4_held() {
+        finalize_unfinished_merge_row(true, true).await;
     }
 
     async fn assert_finalize_ignored_guard_sensitivity(held: bool) {

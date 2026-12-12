@@ -1786,8 +1786,9 @@ appears for this, because the stash GitDesktop makes leaves ignored files where 
 
 When your Git settings choose a subtree merge (\`pull.twohead\`, or a subtree strategy or
 option in the branch's merge options), GitDesktop can't tell which files that merge would
-write. Every pull, merge and update then stops with your branch and files unchanged; run
-it with Git in a terminal if you still want the subtree merge.
+write. Every pull, merge and update of a checked-out branch that has changes to bring in
+then stops with your branch and files unchanged; run it with Git in a terminal if you
+still want the subtree merge.
 
 ## Branches with no shared history
 

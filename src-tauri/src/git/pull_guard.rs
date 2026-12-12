@@ -106,10 +106,12 @@ pub(crate) const PULL_DECISION_STALE: &str = "PULL_DECISION_STALE";
 pub(crate) struct PullTarget {
     /// Short branch name (`main`).
     branch: String,
-    /// Full tracking ref (`refs/remotes/origin/main`), or a local `refs/heads/…`
-    /// when the upstream is another local branch. On an untracked target it is the first
-    /// `branch.<b>.merge` entry as configured, compared as text and never handed to git as
-    /// a rev: it resolves as the LOCAL branch when one shares the name.
+    /// Full tracking ref (`refs/remotes/origin/main`), or a local `refs/heads/…` when the
+    /// upstream is another local branch. On an untracked target it is the first
+    /// `branch.<b>.merge` entry as configured, an empty one as `HEAD`
+    /// ([`record_entries`]), compared as text and never handed to git as a rev: it
+    /// resolves as the LOCAL branch when one shares the name, and `HEAD` as the local
+    /// HEAD.
     upstream_ref: String,
     /// Short upstream name (`origin/main`) — what the user is shown. A URL-valued remote
     /// shows as `<name> on <masked url>` ([`upstream_display`]).
@@ -239,11 +241,11 @@ fn rebase_argv<'a>(
 /// (builtin/rebase.c), and only `rebase-cousins` moves commits that do not descend from
 /// the base onto the new tip too; onto an unrelated upstream that is every commit, so
 /// any other mode leaves the recreated history beside the upstream instead of on it.
-const REPLAY_MERGES_FLAG: &str = "--rebase-merges=rebase-cousins";
+pub(crate) const REPLAY_MERGES_FLAG: &str = "--rebase-merges=rebase-cousins";
 
 /// The confirmed replay's flag when it recreates no merges: the command line holds git to
 /// the verdict the decided run read at its start, whatever `rebase.rebaseMerges` reads later.
-const NO_REPLAY_MERGES_FLAG: &str = "--no-rebase-merges";
+pub(crate) const NO_REPLAY_MERGES_FLAG: &str = "--no-rebase-merges";
 
 /// The autostash flag a PLAIN (non-compound) pull carries, mirroring what bare
 /// `git pull` would have done — all four arms measured on git 2.51.1:
@@ -297,7 +299,7 @@ pub(crate) async fn refuse_invalid_autostash_keys(repo: &str) -> AppResult<()> {
 /// `pull.twohead`, and the ignored-file check can't follow where they write. The four
 /// rebase cores call it and nothing else does.
 pub(crate) async fn refuse_subtree_rebase_pull(repo: &str) -> AppResult<()> {
-    match crate::git::ops::merge_config_names_subtree(repo, false).await {
+    match crate::git::ops::merge_config_names_subtree(repo).await {
         Ok(true) => Err(ignored_guard::subtree_rebase_refusal()),
         Ok(false) => Ok(()),
         Err(e) => Err(ignored_guard::check_failed("Pull", e)),
@@ -606,16 +608,18 @@ pub(crate) async fn ensure_examined_current(repo: &str, examined: &Examined) -> 
 /// The guarded pull's target, or `None` when the guard stands down and bare
 /// `git pull --rebase` runs unchanged.
 ///
-/// A tree mid-op stands down deliberately: pull refuses it outright ("Pulling is
-/// not possible because you have unmerged files"), while `rebase --onto` answers
-/// "cannot rebase: You have unstaged changes" — a message the frontend's
-/// dirty-tree classifier would offer to stash-recover, which corrupts a resolve in
-/// progress (measured, git 2.51.1). Detached HEAD and a branch with no merge entry
-/// stand down, since git refuses those pulls in its own words. A branch whose
-/// configured tracking ref is gone is still tracked ([`upstream_of`]): git's pull
-/// fetches into that ref and rebases, so the guard probes it like any other. A merge
-/// entry with no tracking destination, its remote configured or a URL, is an untracked
-/// target ([`untracked_target`]): git's pull fetches it by name and rebases onto what it
+/// A tree mid-op stands down deliberately: pull refuses it outright ("Pulling is not
+/// possible because you have unmerged files"), while `rebase --onto` answers "cannot
+/// rebase: You have unstaged changes" — a message the frontend's dirty-tree classifier
+/// would offer to stash-recover, which corrupts a resolve in progress (measured, git
+/// 2.51.1). Detached HEAD and a branch with no merge entry stand down, since git refuses
+/// those pulls in its own words. An explicitly empty first entry is an entry: git
+/// resolves no upstream for the branch, and its fetch takes the remote's HEAD for the
+/// entry, so the branch is an untracked target. A branch whose configured tracking ref
+/// is gone is still tracked ([`upstream_of`]): git's pull fetches into that ref and
+/// rebases, so the guard probes it like any other. A merge entry with no tracking
+/// destination, its remote configured or a URL, is an untracked target
+/// ([`untracked_target`]): git's pull fetches it by name and rebases onto what it
 /// marked, so the guard probes it too, from the fetched records alone.
 pub(crate) async fn resolve(repo: &str) -> AppResult<Option<PullTarget>> {
     if mid_op(repo).await {
@@ -638,15 +642,18 @@ pub(crate) async fn resolve(repo: &str) -> AppResult<Option<PullTarget>> {
     }
 }
 
-/// The untracked target: `branch.<b>.merge` has an entry and `branch.<b>.remote` names a
-/// configured remote or is URL-valued ([`untracked_remote`]). The remote value is decided
-/// from [`remote_records`], never by a read that puts it on argv. Any failed read, or a
-/// value that is neither, answers `None`.
+/// The untracked target: `branch.<b>.merge` has an entry, the first one in the view
+/// [`probe`] attributes its records over ([`record_entries`]), so an empty first entry is
+/// the entry `HEAD` (git's fetch takes the remote's HEAD for it), and `branch.<b>.remote`
+/// names a configured remote or is URL-valued ([`untracked_remote`]). The remote value is
+/// decided from [`remote_records`], never by a read that puts it on argv. Any failed
+/// read, or a value that is neither, answers `None`.
 async fn untracked_target(repo: &str, branch: String) -> Option<PullTarget> {
     let remote = branch_remote(repo, &branch).await?;
     let records = remote_records(repo).await?;
     let url_valued = untracked_remote(&remote, &records, cfg!(windows))?;
-    let entry = merge_entries(repo, &branch).await.into_iter().next()?;
+    let listing = merge_listing(repo, &branch).await;
+    let entry = record_entries(listing.as_deref()).into_iter().next()?;
     let short = entry.strip_prefix("refs/heads/").unwrap_or(&entry);
     let upstream = upstream_display(&remote, url_valued, short);
     Some(PullTarget {
@@ -974,9 +981,11 @@ fn for_merge_records(fetch_head: &str) -> Vec<(&str, &str)> {
 /// Whether the probe's own fetch marked two or more merge heads, which bare
 /// `git pull --rebase` dies on ([`SEVERAL_MERGE_HEADS_REFUSAL`]): git counts these same
 /// records, so a duplicated, respelled or unfetchable `branch.<b>.merge` entry writes one
-/// and git still rebases. The records must be [`several_attributed`], since a fetch that
-/// is not this pull's (another process's, between the fetch and this read) writes the
-/// same file. Trusted only when a record names `new_tip`.
+/// and git still rebases, except an empty entry: git writes an advertised HEAD's record
+/// once per empty entry, so two of them, or one after a literal `HEAD` entry, write two.
+/// The records must be [`several_attributed`], since a fetch that is not this pull's
+/// (another process's, between the fetch and this read) writes the same file. Trusted
+/// only when a record names `new_tip`.
 fn several_merge_heads(fetch_head: &str, new_tip: &str, merge_entries: &[String]) -> bool {
     let records = for_merge_records(fetch_head);
     several_attributed(&records, merge_entries)
@@ -985,15 +994,17 @@ fn several_merge_heads(fetch_head: &str, new_tip: &str, merge_entries: &[String]
             .any(|(sha, _)| sha.eq_ignore_ascii_case(new_tip))
 }
 
-/// Whether every record is one [`attribute`] gives to a merge entry and two or more
-/// distinct leads matched: git's count of merge heads, read from this branch's entries.
+/// Whether every record is one [`attribute`] gives to a merge entry and two or more heads
+/// matched: git's count of merge heads, read from this branch's entries. A lead counts
+/// once, and each record with none (a bare-URL record, the remote's HEAD) counts on its
+/// own, since git writes that record once per empty entry.
 fn several_attributed(records: &[(&str, &str)], merge_entries: &[String]) -> bool {
     let mut leads: Vec<&str> = Vec::new();
     for (_, description) in records {
         let Some((lead, _)) = attribute(description, merge_entries) else {
             return false;
         };
-        if !leads.contains(&lead) {
+        if lead.is_empty() || !leads.contains(&lead) {
             leads.push(lead);
         }
     }
@@ -1075,9 +1086,15 @@ fn sole_attributed_head<'a>(fetch_head: &'a str, entries: &[String]) -> Option<(
     attribute(description, entries).map(|(_, name)| (sha, name))
 }
 
+/// Whether [`attribute`] gives `description` to the first merge entry, the one
+/// `HEAD@{upstream}` and the tracking tip stand for.
+fn claimed_by_first_entry(description: &str, entries: &[String]) -> bool {
+    attribute(description, entries.get(..1).unwrap_or_default()).is_some()
+}
+
 /// What [`probe`] rebases onto after its fetch: the tracking ref's tip, a fetched record
-/// git's pull merges while the tip is gone, a stand-down where git refuses by itself, or
-/// a refusal.
+/// git's pull merges in its place (the tip gone, or the record a later merge entry's),
+/// a stand-down that leaves the answer to git's own pull, or a refusal.
 #[derive(Debug, PartialEq, Eq)]
 enum MergeHead<'a> {
     Tip(String),
@@ -1094,23 +1111,57 @@ enum Refused {
     Unproven,
 }
 
-/// The `FETCH_HEAD` [`merge_head`] decides over: none for a local upstream, which fetches
-/// nothing, and unread when the probe's read failed.
+/// The `FETCH_HEAD` [`merge_head`] decides over: none for a local upstream, for which the
+/// probe makes no fetch (git's own pull of `.` does fetch) and which is decided by its tip
+/// and its RAW merge list ([`local_upstream_records`]), since [`record_entries`] renames
+/// an empty entry and lists nothing for a listing that is not UTF-8; records read,
+/// attributed over [`record_entries`]; and unread when the probe's read failed.
 #[derive(Debug, Clone, Copy)]
 enum Records<'a> {
-    Local,
+    Local { later_differs: bool },
     Unread,
     Read(&'a str),
 }
 
-/// [`probe`]'s decision table over its own fetch's records and the tracking tip read
-/// after it. While the tip resolves it is the head (a record is attributed by name
-/// alone, so the tip is the fresher identity), unless every record is attributed to two
-/// or more heads, which git refuses. With the tip gone a sole attributed record is the
-/// head, and every other state refuses, since nothing else identifies what bare pull
-/// would replay onto: except zero records and a gone local upstream, where git refuses
-/// ("no such ref was fetched"). In the no-prune arm (`Other`) zero records stands down
-/// whatever the tip says, since a stale tip would hide git's refusal.
+/// [`probe`]'s decision table over its own fetch's records and the tracking tip read after
+/// it. While the tip resolves it is the head, since a record is attributed by name alone
+/// and the tip is the first merge entry's fresher identity, except where the records show
+/// git merges something else: every record attributed to two or more heads, one at the
+/// tip, refuses as git does; a sole record that a later entry claims and the first does
+/// not is the head, as when the first entry's branch is gone from a remote whose stale tip
+/// nothing pruned; and records attributed to two or more heads, none of them the first
+/// entry's, refuse as git does, with no record at the tip. The entries the records are
+/// attributed over read an explicitly empty entry as `HEAD`, as git's fetch does (its
+/// record's description is the URL alone), so an empty later entry is a head of its own
+/// when the remote advertises HEAD, and each bare-URL record counts as a head of its own,
+/// since git writes one per empty entry. A record the first entry claims keeps the tip.
+/// With the tip gone a sole attributed record is the head, and every other state refuses,
+/// since nothing else identifies what bare pull would replay onto, except those that stand
+/// down: zero records, where git refuses ("no such ref was fetched"), and a gone local
+/// upstream at any entry count. Outside the Heads scope (below) one gone entry gets that
+/// same refusal from git, and an unread or empty entry list (a failed read lists nothing)
+/// leaves the decision to git. In the no-prune arm (`Other`) zero records stands down
+/// whatever the tip says, since a stale tip would hide git's refusal. A local upstream
+/// with a later merge entry that differs from the first, byte for byte, stands down
+/// whatever its tip (the entries are compared raw, so an explicitly empty entry, which git
+/// reads as HEAD of `.`, and one that is not UTF-8 both count; git lists a non-empty entry
+/// that repeats an earlier one once, so repeats of the first answer as one entry; a failed
+/// read of the list keeps the tip), since git matches those entries against local refs
+/// itself, refusing two distinct heads and rebasing onto a single one, unless its `scope`
+/// is [`FetchScope::Heads`]: a `.` fetch refspec whose destination can cover `refs/heads/`
+/// or names no `refs/` path, or an unread remote listing. Git's own fetch may then
+/// force-update a local branch before git decides, and where that branch holds commits the
+/// refspec's source lacks (the checked-out branch included) those commits leave it; the
+/// identity wildcard moves no ref, and without the force marker git rejects an update that
+/// would drop commits unless `fetch.showForcedUpdates` is false. Because standing down
+/// would hand git that fetch, the tip stays the head for the whole class while it resolves
+/// (though [`probe`] stands down, and git's own fetch runs, where it shares the branch's
+/// history but has no readable fork point: a recorded limit); under such a refspec the tip
+/// is the ref the refspec maps the first merge entry onto, which need not be a merge
+/// entry's branch. With that tip gone a Heads local upstream stands down at any entry
+/// count, one entry included, and git's own fetch then runs before git refuses or rebases,
+/// so it may take commits off a local branch (a recorded limit), a refusal for a gone
+/// entry included.
 fn merge_head<'a>(
     scope: FetchScope,
     records: Records<'a>,
@@ -1118,7 +1169,10 @@ fn merge_head<'a>(
     tip: Option<String>,
 ) -> MergeHead<'a> {
     let text = match records {
-        Records::Local => return tip.map_or(MergeHead::StandDown, MergeHead::Tip),
+        Records::Local {
+            later_differs: true,
+        } if scope != FetchScope::Heads => return MergeHead::StandDown,
+        Records::Local { .. } => return tip.map_or(MergeHead::StandDown, MergeHead::Tip),
         Records::Unread => {
             return tip.map_or(MergeHead::Refuse(Refused::Unproven), MergeHead::Tip);
         }
@@ -1131,7 +1185,18 @@ fn merge_head<'a>(
         (_, Some(tip)) if several_merge_heads(text, &tip, entries) => {
             MergeHead::Refuse(Refused::Several)
         }
-        (_, Some(tip)) => MergeHead::Tip(tip),
+        (_, Some(tip)) => {
+            let first_claims_none = !fetched
+                .iter()
+                .any(|(_, description)| claimed_by_first_entry(description, entries));
+            match sole_attributed_head(text, entries) {
+                Some((sha, name)) if first_claims_none => MergeHead::Fetched { sha, name },
+                _ if first_claims_none && several_attributed(&fetched, entries) => {
+                    MergeHead::Refuse(Refused::Several)
+                }
+                _ => MergeHead::Tip(tip),
+            }
+        }
         (1, None) => match sole_attributed_head(text, entries) {
             Some((sha, name)) => MergeHead::Fetched { sha, name },
             None => MergeHead::Refuse(Refused::Unproven),
@@ -1141,18 +1206,72 @@ fn merge_head<'a>(
     }
 }
 
-/// `branch.<branch>.merge`'s entries in order; none when git answers none or the read
-/// fails, which proves no refusal.
-async fn merge_entries(repo: &str, branch: &str) -> Vec<String> {
+/// `git config -z --get-all branch.<branch>.merge`'s stdout bytes when git answers 0;
+/// `None` for any other answer or a failed run, which proves no refusal. Its views are
+/// [`record_entries`] (the fetched records' entries and the untracked target's) and a
+/// local upstream's raw compare ([`local_upstream_records`]).
+async fn merge_listing(repo: &str, branch: &str) -> Option<Vec<u8>> {
     let key = format!("branch.{branch}.merge");
-    match read_git(repo, &["config", "-z", "--get-all", &key]).await {
-        Some((0, listing)) => listing
-            .split('\0')
-            .filter(|entry| !entry.is_empty())
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
+    let out = run_git_raw(
+        Some(repo),
+        &["config", "-z", "--get-all", &key],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    (out.code == 0).then_some(out.stdout)
+}
+
+/// A decode of a [`merge_listing`] that drops empty entries, the tests' reference for
+/// [`record_entries`]: the entries of a listing that is UTF-8 as a whole
+/// ([`strict_text`]), empties dropped; none for any other listing.
+#[cfg(test)]
+fn decoded_entries(listing: Option<&[u8]>) -> Vec<String> {
+    let Some(text) = listing.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
+        return Vec::new();
+    };
+    text.split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The view of a [`merge_listing`] that [`probe`] attributes its fetched records over
+/// and [`untracked_target`] takes its first entry from: the entries of a listing that is
+/// UTF-8 as a whole, in order, an explicitly empty entry read as `HEAD`, since git's
+/// fetch fetches the remote's HEAD for it and writes that record with the URL alone
+/// (measured, git 2.51.1); a value-less key lists as the same bare NUL, but git refuses
+/// it before any fetch; none for any other listing or a failed read.
+fn record_entries(listing: Option<&[u8]>) -> Vec<String> {
+    let Some(text) = listing.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
+        return Vec::new();
+    };
+    if text.is_empty() {
+        return Vec::new();
     }
+    let body = text.strip_suffix('\0').unwrap_or(text);
+    body.split('\0')
+        .map(|entry| if entry.is_empty() { "HEAD" } else { entry }.to_string())
+        .collect()
+}
+
+/// A local upstream's [`Records`] over its [`merge_listing`]: whether a later entry
+/// differs from the first ([`raw_entries_differ`]). A failed read, which is also how git
+/// answers a key with no entry (it exits 1), differs in nothing, so the tip is kept.
+fn local_upstream_records(listing: Option<&[u8]>) -> Records<'static> {
+    Records::Local {
+        later_differs: listing.is_some_and(raw_entries_differ),
+    }
+}
+
+/// Whether a later entry of a [`merge_listing`] differs from the first, compared as bytes:
+/// git ends every entry with a NUL and prints an empty entry, which it reads as HEAD of
+/// `.`, and a value-less key alike as a bare NUL (measured, git 2.51.1).
+fn raw_entries_differ(listing: &[u8]) -> bool {
+    let body = listing.strip_suffix(b"\0").unwrap_or(listing);
+    let mut entries = body.split(|byte| *byte == 0);
+    let first = entries.next();
+    entries.any(|entry| Some(entry) != first)
 }
 
 /// At most this many distinct commits are checked against their own `.gitmodules` per
@@ -1292,13 +1411,8 @@ async fn range_proves_a_submodule_change(repo: &str, head_sha: &str, upstream: &
         return false;
     };
     let candidates = gitlink_candidates(&scan);
-    let mut commits: Vec<&str> = Vec::new();
-    for (commit, _) in &candidates {
-        if !commits.contains(commit) {
-            commits.push(commit);
-        }
-    }
-    for commit in commits.into_iter().take(GITLINK_PROOF_COMMITS) {
+    for group in proof_groups(&candidates) {
+        let commit = group[0].0;
         let listing = read_git(
             repo,
             &[
@@ -1311,14 +1425,25 @@ async fn range_proves_a_submodule_change(repo: &str, head_sha: &str, upstream: &
             ],
         )
         .await;
-        if candidates
+        if group
             .iter()
-            .any(|(c, path)| *c == commit && gitmodules_maps(listing.as_ref(), path))
+            .any(|(_, path)| gitmodules_maps(listing.as_ref(), path))
         {
             return true;
         }
     }
     false
+}
+
+/// The candidates as one run per commit, the first [`GITLINK_PROOF_COMMITS`] runs only.
+/// A commit's pairs are adjacent ([`gitlink_candidates`] pushes one record's pairs
+/// together) and the walk lists a commit once, so each run is one distinct commit.
+fn proof_groups<'s, 'a>(
+    candidates: &'s [(&'a str, &'a str)],
+) -> impl Iterator<Item = &'s [(&'a str, &'a str)]> {
+    candidates
+        .chunk_by(|a, b| a.0 == b.0)
+        .take(GITLINK_PROOF_COMMITS)
 }
 
 /// git's pull rebase base for `fork_point` (builtin/pull.c): the new tip when
@@ -1409,8 +1534,15 @@ async fn pull_refuses_submodule_changes(
     {
         return false;
     }
-    // A local upstream and an untracked target have no fork point for git's pull to read
-    // (an untracked target's `upstream_ref` would name the local branch).
+    // git's pull reads its fork point before its own fetch, so the guard's fork point is
+    // git's for every local upstream. Under a `[remote "."]` refspec that writes
+    // `refs/heads/`, git's merge head (and HEAD, when the checked-out branch is the
+    // destination) are taken after that fetch: `native`, used here too, may then differ
+    // from git's range (a refspec that writes neither HEAD nor the upstream's ref leaves
+    // them equal), and for a checked-out destination its empty range never proves git's
+    // refusal.
+    // An untracked target has no fork point for git's pull to read (its `upstream_ref`
+    // would name the local branch).
     let fall_through = if target.remote == "." || !target.tracked {
         native.to_string()
     } else {
@@ -1550,23 +1682,41 @@ fn related_base(read: MergeBase) -> AppResult<Option<String>> {
     }
 }
 
-/// Phase A: read the fork point, fetch, then compute the verdict. Touches nothing the
-/// user owns — no stash, no ref of theirs — so a would-drop refusal leaves the tree
-/// exactly as it found it. `None` stands the guard down: the branch was switched since
-/// `resolve` saw it, a fetch refspec can write into `refs/heads/` ([`FetchScope::Heads`]),
-/// HEAD fails to rev-parse, or, with a merge base, the fork-point read finds none or
-/// answers neither way. It also stands down where git refuses by itself, so git's own
-/// refusal reaches the user: [`merge_head`] finds no for-merge record, or a gone local
-/// upstream. Where git refuses after a fetch the app already made, it refuses with git's
-/// own line instead of a second fetch: two or more merge heads ([`several_merge_heads`])
-/// and a range git scans that records a configured submodule change
-/// ([`pull_refuses_submodule_changes`]). With the tracking ref gone, one fetched record a
-/// merge entry claims ([`attribute`]) is the head, and the plan and any refusal name
-/// `<remote>/<its name>`; any other record set there, or an unread `FETCH_HEAD`, refuses
-/// with [`COMMITS_AT_RISK_UNREAD`]. A merge-base read that answers neither 0 nor 1
-/// refuses ([`related_base`]). With no merge base, a fork point gives a promptless plan,
-/// and an absent or unreadable one the count [`replay_refusal`] names; nothing to replay
-/// stands down. A switch or a moved tip DURING the fetch errors instead (see the two-read
+/// Phase A: read the fork point, fetch, then compute the verdict. Touches nothing the user
+/// owns — no stash, no ref of theirs — so a would-drop refusal leaves the tree exactly as
+/// it found it. `None` stands the guard down: the branch was switched since `resolve` saw
+/// it, a fetch refspec of a remote other than `.` can write into `refs/heads/`
+/// ([`FetchScope::Heads`]), HEAD fails to rev-parse, or, with a merge base, the fork-point
+/// read finds none or answers neither way. It also stands down where git refuses by
+/// itself, so git's own refusal reaches the user: [`merge_head`] finds no for-merge
+/// record, or, outside the Heads scope (below), a gone local upstream with at most one
+/// distinct merge entry read. A local upstream with a later merge entry that differs from
+/// the first stands down too, before any plan or question, since git counts the heads
+/// those entries name and decides itself whether to refuse or rebase, unless the `.`
+/// remote's fetch scope is Heads: a `.` fetch refspec whose destination can cover
+/// `refs/heads/` or names no `refs/` path, or an unread remote listing. Git's own fetch
+/// may then force-update a local branch before git decides, and where that branch holds
+/// commits the refspec's source lacks (the checked-out branch included) those commits
+/// leave it; the identity wildcard moves no ref, and without the force marker git rejects
+/// an update that would drop commits unless `fetch.showForcedUpdates` is false. Because
+/// standing down would hand git that fetch, the tip's plan stands for the whole class
+/// while the tip resolves; one that shares the branch's history but has no readable fork
+/// point stands down as above and git's fetch runs (a recorded limit). With the tip gone a
+/// Heads local upstream stands down at any entry count, one entry included, and git's own
+/// fetch then runs before git refuses or rebases, so it may take commits off a local
+/// branch (a recorded limit), a refusal for a gone entry included. Where git refuses after
+/// a fetch the app already made, it refuses with git's own line instead of a second fetch:
+/// two or more merge heads, either with one at the tracking tip ([`several_merge_heads`])
+/// or with none of them the first merge entry's ([`several_attributed`]), and a range git
+/// scans that records a configured submodule change ([`pull_refuses_submodule_changes`]).
+/// One fetched record a merge entry claims ([`attribute`]) is the head with the tracking
+/// ref gone, and also while it resolves when a later entry claims the record and the first
+/// does not; the plan and any refusal then name `<remote>/<its name>`. With the tracking
+/// ref gone any other record set, or an unread `FETCH_HEAD`, refuses with
+/// [`COMMITS_AT_RISK_UNREAD`]. A merge-base read that answers neither 0 nor 1 refuses
+/// ([`related_base`]). With no merge base, a fork point gives a promptless plan, and an
+/// absent or unreadable one the count [`replay_refusal`] names; nothing to replay stands
+/// down. A switch or a moved tip DURING the fetch errors instead (see the two-read
 /// paragraph below). An untracked target reads no fork point and no tip, as git's pull
 /// reads none without a tracking ref: its records alone decide, so a related head stands
 /// down.
@@ -1630,12 +1780,11 @@ pub(crate) async fn probe(
     // adopt (a fetch free to move checked-out refs invalidates the pinned tips), so
     // those remotes stand down BEFORE the fetch. Any other destination outside
     // `refs/remotes/` fetches with `--no-prune`, since a prune would delete real local refs.
-    let scope = if target.remote == "." {
-        FetchScope::Tracking
-    } else {
-        fetch_scope(repo, target.remote.as_str()).await
-    };
-    if scope == FetchScope::Heads {
+    // The local upstream fetches nothing here and its scope reaches only [`merge_head`]:
+    // under Heads git's own fetch may force-update a local branch and take commits off it,
+    // and standing down would hand git that fetch.
+    let scope = fetch_scope(repo, target.remote.as_str()).await;
+    if scope == FetchScope::Heads && target.remote != "." {
         return Ok(None);
     }
     let prune = if scope == FetchScope::Other {
@@ -1704,17 +1853,17 @@ pub(crate) async fn probe(
         None
     };
     // Only this fetch's own records prove anything; a local upstream fetches nothing,
-    // so it reads none.
-    let (fetch_head, entries) = if target.remote == "." {
-        (None, Vec::new())
+    // so it reads none, and its merge entries alone tell whether git counts the heads.
+    // Every view of the merge list comes from this ONE listing read (one spawn).
+    let listing = merge_listing(repo, &target.branch).await;
+    let entries = record_entries(listing.as_deref());
+    let fetch_head = if target.remote == "." {
+        None
     } else {
-        (
-            Some(read_fetch_head(repo).await.ok()),
-            merge_entries(repo, &target.branch).await,
-        )
+        Some(read_fetch_head(repo).await.ok())
     };
     let records = match &fetch_head {
-        None => Records::Local,
+        None => local_upstream_records(listing.as_deref()),
         Some(None) => Records::Unread,
         Some(Some(text)) => Records::Read(text),
     };
@@ -1938,6 +2087,13 @@ async fn fetch_scope(repo: &str, remote: &str) -> FetchScope {
     fetch_scope_of(remote_records(repo).await.as_deref(), remote)
 }
 
+/// Whether [`fetch_scope`] classes `remote` as [`FetchScope::Heads`], for fixtures
+/// outside this module.
+#[cfg(test)]
+pub(crate) async fn fetch_scope_is_heads(repo: &str, remote: &str) -> bool {
+    fetch_scope(repo, remote).await == FetchScope::Heads
+}
+
 /// The guard's own fetch, with the local half's inputs read under the SAME network
 /// hold — the one-snapshot invariant [`probe`] documents, for the modes that need no
 /// fork-point verdict. `None` when that snapshot is incomplete: an upstream branch
@@ -2035,6 +2191,22 @@ async fn read_fetch_head(repo: &str) -> AppResult<String> {
         std::path::Path::new(repo).join(rel)
     };
     Ok(String::from_utf8_lossy(&std::fs::read(path)?).into_owned())
+}
+
+/// The commit `FETCH_HEAD`'s for-merge record names (the file keeps what the last fetch
+/// that wrote it left, so it is a failed bare pull's only when no fetch has written it
+/// since), when that file holds exactly one for-merge record and that record peels to the
+/// commit `upstream_ref` peels to; `None` for zero or several records, an unread file, a
+/// record or ref that is no commit, or another commit. Both sides are peeled: a record of
+/// an annotated tag holds the tag object's id, never its commit's.
+pub(crate) async fn sole_fetched_upstream(repo: &str, upstream_ref: &str) -> Option<String> {
+    let text = read_fetch_head(repo).await.ok()?;
+    let [sha] = for_merge_shas(&text)[..] else {
+        return None;
+    };
+    let fetched = rev_parse(repo, sha).await?;
+    let upstream = rev_parse(repo, upstream_ref).await?;
+    fetched.eq_ignore_ascii_case(&upstream).then_some(fetched)
 }
 
 /// Refuse unless HEAD is still the branch the network phase ran against — the branch
@@ -2146,7 +2318,7 @@ pub(crate) async fn merge_pinned(state: &AppState, repo: &str, plain: &PlainPull
     let domain = state.working_tree_lock(repo).await;
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a pull").await?;
     ensure_branch_current(repo, &plain.target.branch).await?;
-    match ignored_guard::pull_can_merge(repo, &plain.pinned.new_tip, plain.ff_only, false).await? {
+    match ignored_guard::pull_can_merge(repo, &plain.pinned.new_tip, plain.ff_only).await? {
         ignored_guard::PullMerge::Check => {
             let paths = ignored_files_in_the_way(repo, &plain.pinned.new_tip, WORKTREE_OP_TIMEOUT)
                 .await
@@ -2249,7 +2421,7 @@ pub(crate) async fn merge_pinned_autostash(
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a pull").await?;
     crate::git::ops::refuse_mid_op(repo).await?;
     ensure_branch_current(repo, &plain.target.branch).await?;
-    match ignored_guard::pull_can_merge(repo, &plain.pinned.new_tip, plain.ff_only, false).await? {
+    match ignored_guard::pull_can_merge(repo, &plain.pinned.new_tip, plain.ff_only).await? {
         ignored_guard::PullMerge::Check => {
             let paths = ignored_files_in_the_way(repo, &plain.pinned.new_tip, WORKTREE_OP_TIMEOUT)
                 .await
@@ -2333,7 +2505,7 @@ pub(crate) async fn fallback_pull(
     let Some(remote) = branch_remote(repo, &branch).await else {
         return Ok(Fallback::Legacy);
     };
-    if remote != "." && fetch_scope(repo, &remote).await == FetchScope::Heads {
+    if fetch_scope(repo, &remote).await == FetchScope::Heads {
         return Ok(Fallback::Legacy);
     }
     let ff = if ff_only {
@@ -2470,7 +2642,7 @@ async fn merge_fetched(
     recurse: bool,
 ) -> AppResult<AutostashOutcome> {
     let sha = plain.pinned.new_tip.as_str();
-    match ignored_guard::pull_can_merge(repo, sha, plain.ff_only, false).await? {
+    match ignored_guard::pull_can_merge(repo, sha, plain.ff_only).await? {
         ignored_guard::PullMerge::Check => {
             let paths = ignored_files_in_the_way(repo, sha, WORKTREE_OP_TIMEOUT)
                 .await
@@ -3203,6 +3375,24 @@ mod tests {
             "another remote's"
         );
         assert_eq!(scope(""), FetchScope::Tracking, "no entry");
+        let dot = "remote...fetch\n+refs/heads/side:refs/heads/main\0";
+        let records = parse_remote_records(0, dot).expect("read");
+        assert_eq!(records.len(), 1, "one record");
+        assert_eq!(
+            records[0].remote, ".",
+            "the remote between the first and last dot"
+        );
+        assert_eq!(
+            fetch_scope_of(Some(&records), "."),
+            FetchScope::Heads,
+            "a local section's heads refspec"
+        );
+        let stock_records = parse_remote_records(0, stock).expect("read");
+        assert_eq!(
+            fetch_scope_of(Some(&stock_records), "."),
+            FetchScope::Tracking,
+            "origin's record is not the local section's"
+        );
         assert_eq!(
             fetch_scope_of(None, "origin"),
             FetchScope::Heads,
@@ -3269,12 +3459,22 @@ mod tests {
         assert_eq!(fetch_scope(&repo, "origin").await, FetchScope::Heads);
     }
 
-    /// `probe`'s decision table (Contracts, section 2), every cell for both scopes: the
-    /// tracking tip stays the head wherever it resolves unless git refuses several heads,
-    /// a sole attributed record of any kind is the head once it is gone, and every other
-    /// tip-gone state refuses, except zero records and a gone local upstream.
+    /// `probe`'s decision table, every cell for the Tracking and Other scopes, and the
+    /// local-upstream cells for Heads. Where the tracking tip resolves it stays the head
+    /// unless the records show git merges something else: several attributed heads with
+    /// one at the tip refuse, a sole record a later entry claims and the first does not
+    /// is the head, and several attributed heads none of which the first entry claims
+    /// refuse. A record the first entry claims, through any expansion of a short entry,
+    /// keeps the tip. Where the tip is gone a sole attributed record of any kind is the
+    /// head, and every other state refuses, except zero records and a gone local
+    /// upstream. A local upstream is decided by its raw entry list ([`local_records`]): a
+    /// later entry that differs from the first, an empty one included, stands down
+    /// whatever the tip, entries that all repeat the first answer as one entry, and an
+    /// empty listing keeps the tip. Under a Heads scope, which only a `.` remote reaches
+    /// here, one entry or more keeps the tip, an empty later entry included, and with the
+    /// tip gone a first entry then another stands down.
     #[test]
-    fn merge_head_follows_the_records_only_while_the_tip_is_gone() {
+    fn merge_head_keeps_the_tip_unless_the_records_name_another_head() {
         use FetchScope::{Other, Tracking};
         let tip_sha = "c".repeat(40);
         let tip = || Some(tip_sha.clone());
@@ -3299,18 +3499,85 @@ mod tests {
         let one_foreign = rec(&old, "branch 'old'") + &rec(&rel, "branch 'other'");
         let one_lead_twice = rec(&old, "branch 'old'") + &rec(&rel, "branch 'old'");
         let at_tip = rec(&tip_sha, "branch 'old'") + &rec(&rel, "branch 'release'");
+        let first_elsewhere = rec(&old, "branch 'old'");
+        let two_later = rec(&old, "branch 'release'") + &rec(&rel, "tag 'release'");
+        let later_lead_twice = rec(&old, "branch 'release'") + &rec(&rel, "branch 'release'");
+        let sole_branch = rec(&rel, "branch 'release'");
+        let short_first: Vec<String> = vec!["release".into(), "refs/tags/release".into()];
+        let single: Vec<String> = vec!["refs/heads/old".into()];
         let fetched = |name: &'static str| MergeHead::Fetched { sha: &rel, name };
         let t = || MergeHead::Tip(tip_sha.clone());
         let unproven = || MergeHead::Refuse(Refused::Unproven);
         let several = || MergeHead::Refuse(Refused::Several);
         for scope in [Tracking, Other] {
             let head = |records, tip| merge_head(scope, records, &entries, tip);
+            let local = |list: &[&str], tip| {
+                let (records, list) = local_records(list);
+                merge_head(scope, records, &list, tip)
+            };
+            let one_entry = ["refs/heads/other"];
+            let two_entries = ["refs/heads/other", "refs/heads/third"];
+            let twice = ["refs/heads/other", "refs/heads/other"];
+            let thrice = ["refs/heads/other", "refs/heads/other", "refs/heads/other"];
+            let third_differs = ["refs/heads/other", "refs/heads/other", "refs/heads/third"];
+            let then_empty = ["refs/heads/other", ""];
+            let empty_between = ["refs/heads/other", "", "refs/heads/other"];
             let rows: Vec<(&str, MergeHead, MergeHead)> = vec![
-                ("local, tip", head(Records::Local, tip()), t()),
                 (
-                    "local, gone",
-                    head(Records::Local, None),
+                    "local, tip",
+                    local(
+                        &entries.iter().map(String::as_str).collect::<Vec<_>>(),
+                        tip(),
+                    ),
                     MergeHead::StandDown,
+                ),
+                (
+                    "local, an empty entry after the first, tip",
+                    local(&then_empty, tip()),
+                    MergeHead::StandDown,
+                ),
+                (
+                    "local, an empty entry between two of the first, tip",
+                    local(&empty_between, tip()),
+                    MergeHead::StandDown,
+                ),
+                ("local, one entry, tip", local(&one_entry, tip()), t()),
+                (
+                    "local, one entry, gone",
+                    local(&one_entry, None),
+                    MergeHead::StandDown,
+                ),
+                (
+                    "local, two entries, tip",
+                    local(&two_entries, tip()),
+                    MergeHead::StandDown,
+                ),
+                ("local, one entry twice, tip", local(&twice, tip()), t()),
+                (
+                    "local, one entry three times, tip",
+                    local(&thrice, tip()),
+                    t(),
+                ),
+                (
+                    "local, one entry three times, gone",
+                    local(&thrice, None),
+                    MergeHead::StandDown,
+                ),
+                (
+                    "local, third entry differs, tip",
+                    local(&third_differs, tip()),
+                    MergeHead::StandDown,
+                ),
+                (
+                    "local, two entries, gone",
+                    local(&two_entries, None),
+                    MergeHead::StandDown,
+                ),
+                ("local, no entries, tip", local(&[], tip()), t()),
+                (
+                    "local, a failed read of the list (no entry: git exits 1), tip",
+                    merge_head(scope, local_upstream_records(None), &[], tip()),
+                    t(),
                 ),
                 ("unread, tip", head(Records::Unread, tip()), t()),
                 ("unread, gone", head(Records::Unread, None), unproven()),
@@ -3328,7 +3595,51 @@ mod tests {
                     head(Records::Read(&none), None),
                     MergeHead::StandDown,
                 ),
-                ("sole, tip", head(Records::Read(&sole), tip()), t()),
+                (
+                    "sole, tip",
+                    head(Records::Read(&sole), tip()),
+                    fetched("release"),
+                ),
+                (
+                    "sole tag, tip",
+                    head(Records::Read(&sole_tag), tip()),
+                    fetched("release"),
+                ),
+                (
+                    "sole pull ref, tip",
+                    head(Records::Read(&sole_pull), tip()),
+                    fetched("refs/pull/7/head"),
+                ),
+                (
+                    "sole, the first entry's at another commit, tip",
+                    head(Records::Read(&first_elsewhere), tip()),
+                    t(),
+                ),
+                (
+                    "two later entries, none the first's, tip",
+                    head(Records::Read(&two_later), tip()),
+                    several(),
+                ),
+                (
+                    "one later lead twice, tip",
+                    head(Records::Read(&later_lead_twice), tip()),
+                    t(),
+                ),
+                (
+                    "short first entry, sole tag, tip",
+                    merge_head(scope, Records::Read(&sole_tag), &short_first, tip()),
+                    t(),
+                ),
+                (
+                    "short first entry, sole branch, tip",
+                    merge_head(scope, Records::Read(&sole_branch), &short_first, tip()),
+                    t(),
+                ),
+                (
+                    "single entry, sole record of another name, tip",
+                    merge_head(scope, Records::Read(&sole_branch), &single, tip()),
+                    t(),
+                ),
                 (
                     "sole, gone",
                     head(Records::Read(&sole), None),
@@ -3390,12 +3701,356 @@ mod tests {
                 assert_eq!(got, want, "{scope:?} {row}");
             }
         }
+        let heads_local = |list: &[&str]| {
+            let (records, list) = local_records(list);
+            merge_head(FetchScope::Heads, records, &list, tip())
+        };
+        let heads_rows: Vec<(&str, MergeHead, MergeHead)> = vec![
+            (
+                "local, an empty entry after the first, tip",
+                heads_local(&["refs/heads/other", ""]),
+                t(),
+            ),
+            (
+                "local, an empty entry between two of the first, tip",
+                heads_local(&["refs/heads/other", "", "refs/heads/other"]),
+                t(),
+            ),
+            (
+                "local, two entries, tip",
+                heads_local(&["refs/heads/other", "refs/heads/third"]),
+                t(),
+            ),
+            (
+                "local, one entry twice, tip",
+                heads_local(&["refs/heads/other", "refs/heads/other"]),
+                t(),
+            ),
+            (
+                "local, one entry, tip",
+                heads_local(&["refs/heads/other"]),
+                t(),
+            ),
+            (
+                "local, gone first entry then another, no tip",
+                {
+                    let (records, list) = local_records(&["refs/heads/gone", "refs/heads/side"]);
+                    merge_head(FetchScope::Heads, records, &list, None)
+                },
+                MergeHead::StandDown,
+            ),
+        ];
+        for (row, got, want) in heads_rows {
+            assert_eq!(got, want, "Heads {row}");
+        }
         assert_eq!(
             sole_attributed_head(&sole, &entries),
             Some((rel.as_str(), "release"))
         );
         assert_eq!(sole_attributed_head(&foreign, &entries), None);
         assert_eq!(sole_attributed_head(&two, &entries), None);
+    }
+
+    /// The listing git prints for `list` (`config -z --get-all`: every entry NUL-ended),
+    /// as [`probe`] reads it: the local records over the raw listing and the record
+    /// entries. For no entry git prints nothing and exits 1, which [`probe`] reads as no
+    /// listing (`None`, the table's failed-read row); an empty `list` builds empty bytes.
+    fn local_records(list: &[&str]) -> (Records<'static>, Vec<String>) {
+        let mut listing = Vec::new();
+        for entry in list {
+            listing.extend_from_slice(entry.as_bytes());
+            listing.push(0);
+        }
+        (
+            local_upstream_records(Some(&listing)),
+            record_entries(Some(&listing)),
+        )
+    }
+
+    /// The raw compare over `config -z --get-all` listings: a later entry that differs
+    /// from the first in any byte, an empty or non-UTF-8 one included, differs; repeats of
+    /// the first and a lone entry do not. A value-less key prints as a bare NUL, an empty
+    /// entry (measured, git 2.51.1).
+    #[test]
+    fn raw_entries_differ_compares_every_later_entry_with_the_first_as_bytes() {
+        let rows: [(&str, &[u8], bool); 14] = [
+            ("one entry", b"refs/heads/a\0", false),
+            ("a repeat", b"refs/heads/a\0refs/heads/a\0", false),
+            ("two distinct", b"refs/heads/a\0refs/heads/b\0", true),
+            ("an empty later entry", b"refs/heads/a\0\0", true),
+            (
+                "an empty between repeats",
+                b"refs/heads/a\0\0refs/heads/a\0",
+                true,
+            ),
+            ("an empty first entry", b"\0refs/heads/a\0", true),
+            (
+                "a later non-UTF-8 entry",
+                b"refs/heads/a\0refs/heads/x\xffy\0",
+                true,
+            ),
+            (
+                "two identical non-UTF-8",
+                b"refs/heads/x\xffy\0refs/heads/x\xffy\0",
+                false,
+            ),
+            (
+                "two non-UTF-8 entries that decode alike",
+                b"refs/heads/x\xffy\0refs/heads/x\xfey\0",
+                true,
+            ),
+            ("empty input", b"", false),
+            ("a value-less key alone", b"\0", false),
+            ("a value-less key after an entry", b"refs/heads/a\0\0", true),
+            (
+                "a later entry one byte longer",
+                b"refs/heads/a\0refs/heads/ab\0",
+                true,
+            ),
+            (
+                "a later entry differing in case",
+                b"refs/heads/a\0refs/heads/A\0",
+                true,
+            ),
+        ];
+        for (row, listing, want) in rows {
+            assert_eq!(raw_entries_differ(listing), want, "{row}");
+        }
+        assert_eq!(
+            String::from_utf8_lossy(b"refs/heads/x\xffy"),
+            String::from_utf8_lossy(b"refs/heads/x\xfey"),
+            "premise: a lossy decode reads the two entries alike"
+        );
+        assert_eq!(
+            decoded_entries(Some(&b"refs/heads/a\0\0refs/heads/x\xffy\0"[..])),
+            Vec::<String>::new(),
+            "a listing that is not UTF-8 decodes to nothing"
+        );
+        assert_eq!(
+            decoded_entries(Some(&b"refs/heads/a\0\0refs/heads/a\0"[..])),
+            ["refs/heads/a", "refs/heads/a"],
+            "empties dropped"
+        );
+        assert_eq!(decoded_entries(None), Vec::<String>::new(), "a failed read");
+    }
+
+    /// The record entries over `config -z --get-all` listings: every entry in order, an
+    /// explicitly empty one (a value-less key prints the same lone NUL) as `HEAD`;
+    /// nothing for a listing that is not UTF-8, a failed read or empty bytes. A listing
+    /// with no empty entry reads exactly as [`decoded_entries`].
+    #[test]
+    fn record_entries_read_an_empty_entry_as_head() {
+        type Row = (&'static str, Option<&'static [u8]>, &'static [&'static str]);
+        let rows: [Row; 9] = [
+            (
+                "one entry",
+                Some(b"refs/heads/main\0"),
+                &["refs/heads/main"],
+            ),
+            (
+                "an empty later entry",
+                Some(b"refs/heads/main\0\0"),
+                &["refs/heads/main", "HEAD"],
+            ),
+            (
+                "an empty first entry",
+                Some(b"\0refs/heads/main\0"),
+                &["HEAD", "refs/heads/main"],
+            ),
+            (
+                "an empty entry between repeats",
+                Some(b"refs/heads/main\0\0refs/heads/main\0"),
+                &["refs/heads/main", "HEAD", "refs/heads/main"],
+            ),
+            ("a lone NUL (a value-less key)", Some(b"\0"), &["HEAD"]),
+            ("two empty entries", Some(b"\0\0"), &["HEAD", "HEAD"]),
+            (
+                "a listing that is not UTF-8",
+                Some(b"refs/heads/main\0\0refs/heads/x\xffy\0"),
+                &[],
+            ),
+            ("a failed read", None, &[]),
+            ("empty bytes", Some(b""), &[]),
+        ];
+        for (row, listing, want) in rows {
+            assert_eq!(record_entries(listing), want, "{row}");
+        }
+        let plain: [&[u8]; 3] = [
+            b"refs/heads/main\0",
+            b"refs/heads/main\0refs/heads/dev\0",
+            b"refs/heads/main\0refs/tags/v1\0refs/heads/main\0",
+        ];
+        for listing in plain {
+            assert_eq!(
+                record_entries(Some(listing)),
+                decoded_entries(Some(listing)),
+                "{listing:?}"
+            );
+        }
+        // The untracked target's entry: the same first entry wherever the listing's first
+        // entry is not empty, and `HEAD` where it is.
+        let first = |listing: &[u8]| {
+            let read = |entries: Vec<String>| entries.into_iter().next();
+            (
+                read(record_entries(Some(listing))),
+                read(decoded_entries(Some(listing))),
+            )
+        };
+        let same: [&[u8]; 4] = [
+            b"refs/heads/main\0",
+            b"refs/heads/main\0\0",
+            b"refs/heads/main\0\0refs/heads/dev\0",
+            b"refs/heads/main\0refs/heads/x\xffy\0",
+        ];
+        for listing in same {
+            let (record, decoded) = first(listing);
+            assert_eq!(record, decoded, "{listing:?}");
+        }
+        assert_eq!(
+            first(b"\0refs/heads/main\0"),
+            (Some("HEAD".into()), Some("refs/heads/main".into()))
+        );
+        assert_eq!(first(b"\0"), (Some("HEAD".into()), None));
+    }
+
+    /// An ordinary remote's fetch for the entries (`refs/heads/main`, ""): git writes the
+    /// branch's record and the remote's HEAD as a bare-URL record, two merge heads, and
+    /// bare `git pull --rebase` refuses (measured, git 2.51.1), so the guard refuses with
+    /// git's line whether the remote's HEAD is at the tip's commit or another, and whether
+    /// the tip resolves or not (an untracked target has none, whichever entry is empty).
+    /// A remote whose HEAD is not advertised (a symbolic HEAD naming a missing branch)
+    /// writes the branch's record alone, which keeps the tip; a detached HEAD is fetched as
+    /// a second head.
+    #[test]
+    fn an_empty_merge_entry_on_an_ordinary_remote_is_a_second_head() {
+        use FetchScope::{Other, Tracking};
+        let tip_sha = "c".repeat(40);
+        let other = "d".repeat(40);
+        let url = "https://example.invalid/acme/app";
+        let branch = format!("{tip_sha}\t\tbranch 'main' of {url}\n");
+        let side = format!("{other}\tnot-for-merge\tbranch 'dev' of {url}\n");
+        let head_at_tip = format!("{branch}{tip_sha}\t\t{url}\n{side}");
+        let head_elsewhere = format!("{branch}{other}\t\t{url}\n{side}");
+        let no_head = format!("{branch}{side}");
+        let later = record_entries(Some(b"refs/heads/main\0\0"));
+        let first = record_entries(Some(b"\0refs/heads/main\0"));
+        let several = || MergeHead::Refuse(Refused::Several);
+        for scope in [Tracking, Other] {
+            let head = |records, entries: &[String], tip| merge_head(scope, records, entries, tip);
+            let tip = || Some(tip_sha.clone());
+            let rows: Vec<(&str, MergeHead, MergeHead)> = vec![
+                (
+                    "HEAD at the tip, tip",
+                    head(Records::Read(&head_at_tip), &later, tip()),
+                    several(),
+                ),
+                (
+                    "HEAD elsewhere, tip",
+                    head(Records::Read(&head_elsewhere), &later, tip()),
+                    several(),
+                ),
+                (
+                    "HEAD at the tip, gone",
+                    head(Records::Read(&head_at_tip), &later, None),
+                    several(),
+                ),
+                (
+                    "HEAD elsewhere, gone",
+                    head(Records::Read(&head_elsewhere), &later, None),
+                    several(),
+                ),
+                (
+                    "untracked, the empty entry first",
+                    head(Records::Read(&head_elsewhere), &first, None),
+                    several(),
+                ),
+                (
+                    "no HEAD record, tip",
+                    head(Records::Read(&no_head), &later, tip()),
+                    MergeHead::Tip(tip_sha.clone()),
+                ),
+            ];
+            for (row, got, want) in rows {
+                assert_eq!(got, want, "{scope:?} {row}");
+            }
+        }
+    }
+
+    /// Bare-URL records, the remote's HEAD, each count as a head: git's fetch writes one
+    /// per empty entry, so (`refs/heads/old`, "", "") with `old` gone from the remote writes
+    /// two at one sha and bare `git pull --rebase` refuses (measured, git 2.51.1), whether a
+    /// stale tip survives (`Other`, no prune) or not. A sole bare-URL record beside a first
+    /// entry whose branch is gone is the head, named `HEAD`. Git writes the records of
+    /// (`main`, "", `dev`) in the order dev, main, the URL (measured): three heads.
+    #[test]
+    fn each_bare_url_record_is_a_head_of_its_own() {
+        use FetchScope::{Other, Tracking};
+        let url = "https://example.invalid/acme/app";
+        let remote_head = "e".repeat(40);
+        let stale = "c".repeat(40);
+        let side = format!("{}\tnot-for-merge\tbranch 'dev' of {url}\n", "d".repeat(40));
+        let bare = format!("{remote_head}\t\t{url}\n");
+        let two_bare = format!("{bare}{bare}{side}");
+        let one_bare = format!("{bare}{side}");
+        let old_twice_empty = record_entries(Some(b"refs/heads/old\0\0\0"));
+        let main_then_empty = record_entries(Some(b"refs/heads/main\0\0"));
+        let three = format!(
+            "{d}\t\tbranch 'dev' of {url}\n{stale}\t\tbranch 'main' of {url}\n{bare}",
+            d = "d".repeat(40)
+        );
+        let main_empty_dev = record_entries(Some(b"refs/heads/main\0\0refs/heads/dev\0"));
+        let several = || MergeHead::Refuse(Refused::Several);
+        let fetched = || MergeHead::Fetched {
+            sha: &remote_head,
+            name: "HEAD",
+        };
+        let rows = [
+            (
+                "two bare-URL records, a stale tip",
+                merge_head(
+                    Other,
+                    Records::Read(&two_bare),
+                    &old_twice_empty,
+                    Some(stale.clone()),
+                ),
+                several(),
+            ),
+            (
+                "two bare-URL records, the tip gone",
+                merge_head(Tracking, Records::Read(&two_bare), &old_twice_empty, None),
+                several(),
+            ),
+            (
+                "a sole bare-URL record, the tip gone",
+                merge_head(Tracking, Records::Read(&one_bare), &main_then_empty, None),
+                fetched(),
+            ),
+            (
+                "a sole bare-URL record, a stale tip",
+                merge_head(
+                    Other,
+                    Records::Read(&one_bare),
+                    &main_then_empty,
+                    Some(stale.clone()),
+                ),
+                fetched(),
+            ),
+        ];
+        for (row, got, want) in rows {
+            assert_eq!(got, want, "{row}");
+        }
+        for scope in [Tracking, Other] {
+            assert_eq!(
+                merge_head(
+                    scope,
+                    Records::Read(&three),
+                    &main_empty_dev,
+                    Some(stale.clone())
+                ),
+                several(),
+                "{scope:?} three heads in git's order"
+            );
+        }
     }
 
     /// The unattributed cell: one for-merge record no merge entry claims, as a foreign
@@ -3415,6 +4070,39 @@ mod tests {
                 "{scope:?}"
             );
         }
+    }
+
+    /// A for-merge record of an annotated tag holds the tag object's id, so the helper
+    /// peels the record before comparing it with the upstream's commit; another commit
+    /// and a ref that does not resolve prove nothing.
+    #[tokio::test]
+    async fn a_sole_fetched_record_proves_the_upstream_s_commit_once_peeled() {
+        let dir = temp("sole-fetched");
+        let repo = dir.path().to_string_lossy().into_owned();
+        git(&repo, &["init", "-q", "-b", "main"]).await;
+        configure(&repo).await;
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]).await;
+        git(&repo, &["tag", "-a", "-m", "rel", "rel"]).await;
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]).await;
+        git(&repo, &["fetch", "-q", ".", "refs/tags/rel"]).await;
+        let tag_object = rev(&repo, "refs/tags/rel").await;
+        let tag_commit = rev(&repo, "refs/tags/rel^{commit}").await;
+        assert_ne!(tag_object, tag_commit, "premise: the tag is annotated");
+        let text = read_fetch_head(&repo).await.unwrap();
+        assert_eq!(
+            for_merge_shas(&text),
+            vec![tag_object.as_str()],
+            "premise: the one record holds the tag object"
+        );
+        assert_eq!(
+            sole_fetched_upstream(&repo, "refs/tags/rel").await,
+            Some(tag_commit)
+        );
+        assert_eq!(sole_fetched_upstream(&repo, "refs/heads/main").await, None);
+        assert_eq!(
+            sole_fetched_upstream(&repo, "refs/heads/nosuch").await,
+            None
+        );
     }
 
     /// The attribution rule: a record belongs to a merge entry when its
@@ -3618,6 +4306,48 @@ mod tests {
                 ("merge", "merged"),
             ]
         );
+    }
+
+    /// The proof walk reads one run per commit, in scan order, and no commit past the
+    /// cap: a proof only the 17th commit holds is never read.
+    #[test]
+    fn proof_groups_take_one_run_per_commit_up_to_the_cap() {
+        let commits: Vec<String> = (1..=17).map(|n| format!("c{n}")).collect();
+        let mut candidates: Vec<(&str, &str)> = Vec::new();
+        for (i, commit) in commits.iter().enumerate() {
+            let paths: &[&str] = if i == 2 { &["a", "b", "c"] } else { &["p"] };
+            candidates.extend(paths.iter().map(|path| (commit.as_str(), *path)));
+        }
+        let groups: Vec<&[(&str, &str)]> = proof_groups(&candidates).collect();
+        assert_eq!(groups.len(), GITLINK_PROOF_COMMITS, "groups");
+        let leaders: Vec<&str> = groups.iter().map(|group| group[0].0).collect();
+        let first_sixteen: Vec<&str> = commits[..16].iter().map(String::as_str).collect();
+        assert_eq!(leaders, first_sixteen, "leaders in order");
+        assert_eq!(groups[0], &[("c1", "p")][..], "commit 1 in the first");
+        assert_eq!(
+            groups[2],
+            &[("c3", "a"), ("c3", "b"), ("c3", "c")][..],
+            "the third holds its three pairs"
+        );
+        assert!(
+            groups
+                .iter()
+                .flat_map(|g| g.iter())
+                .all(|(c, _)| *c != "c17"),
+            "commit 17 is in no group"
+        );
+        let mut oracle: Vec<&str> = Vec::new();
+        for (commit, _) in &candidates {
+            if !oracle.contains(commit) {
+                oracle.push(commit);
+            }
+        }
+        oracle.truncate(GITLINK_PROOF_COMMITS);
+        assert_eq!(
+            leaders, oracle,
+            "the contains-then-push list, cut at the cap"
+        );
+        assert_eq!(proof_groups(&[]).count(), 0, "an empty list");
     }
 
     #[test]
@@ -4629,8 +5359,8 @@ mod tests {
         .await
         .expect_err("a moved branch must be refused");
         assert!(
-            err.to_string().contains(PULL_DECISION_STALE),
-            "the frontend keys its toast off the marker: {err}"
+            stale_decision_refusal(&err),
+            "the frontend keys its toast off a command error led by the marker: {err}"
         );
         assert_eq!(rev(&clone, "HEAD").await, moved, "the branch never moved");
         assert_eq!(
@@ -4666,8 +5396,8 @@ mod tests {
         .await
         .expect_err("the decision was made on main, not on elsewhere");
         assert!(
-            err.to_string().contains(PULL_DECISION_STALE),
-            "the frontend keys its toast off the marker: {err}"
+            stale_decision_refusal(&err),
+            "the frontend keys its toast off a command error led by the marker: {err}"
         );
         assert_eq!(rev(&clone, "refs/heads/main").await, shas.expected_tip);
         assert_eq!(rev(&clone, "refs/heads/elsewhere").await, shas.expected_tip);
@@ -4698,8 +5428,15 @@ mod tests {
         )
         .await
         .expect_err("a detached HEAD is not the branch that was decided on");
-        assert!(err.to_string().contains(PULL_DECISION_STALE), "{err}");
+        assert!(stale_decision_refusal(&err), "{err}");
         assert_eq!(rev(&clone, "refs/heads/main").await, shas.expected_tip);
+    }
+
+    /// The frontend's matcher reads a command error whose text starts with the
+    /// marker and a colon, so a lead ahead of the marker or another kind misses it.
+    fn stale_decision_refusal(err: &AppError) -> bool {
+        matches!(err, AppError::Command(m)
+            if m.strip_prefix(PULL_DECISION_STALE).is_some_and(|rest| rest.starts_with(':')))
     }
 
     /// What the flag translation has to mirror, measured on git 2.51.1: bare

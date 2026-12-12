@@ -5,6 +5,7 @@ import type {
   BranchDivergence,
   BranchMergePreview,
   BranchRewriteStatus,
+  RebasePin,
   RemoteBranch,
   RemoteBranchPulls,
   RemoteRenameCheck,
@@ -194,8 +195,9 @@ export const gitMergePreview = (
 export const gitMergeAncestry = (repoPath: string, branch: string) =>
   invoke<BranchAncestry>("git_merge_ancestry", { repoPath, branch });
 
-export const gitRebase = (repoPath: string, branch: string) =>
-  invoke<void>("git_rebase", { repoPath, branch });
+// The key is always sent: a pinned run and an unpinned one differ only in it.
+export const gitRebase = (repoPath: string, branch: string, pin?: RebasePin) =>
+  invoke<void>("git_rebase", { repoPath, branch, pin: pin ?? null });
 
 /** Rebases the current branch onto `newBase`, replaying only the commits after
  *  `oldBase` (`oldBase..HEAD`) — the "branched off the wrong branch" fix. */

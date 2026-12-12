@@ -694,7 +694,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Fork-point guard — a rebase pull asks before an upstream rewrite drops your commits",
+      "Fork-point guard — a rebase pull asks before an upstream rewrite drops your commits, or before replaying them onto unrelated history it can't trace",
     highlight: true,
   },
   {

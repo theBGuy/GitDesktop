@@ -2876,9 +2876,8 @@ export function checkMergeIgnoredGuard(
   // Context only ADDS sites. Each receiver event is judged again against just
   // the earlier elements that dominate it since the last reset or removal, so
   // a sibling branch's verb or a cleared receiver can't dismiss what it adds.
-  // Later elements are inert, since `mergeVerb` reads control flags only from
-  // the verb's own unit; a reset's own elements and whatever a reset or
-  // `.clear()` dominates build another argv.
+  // Later elements are not read: `mergeVerb` takes control flags only from the
+  // verb's own unit.
   const byKey = new Map();
   for (const event of events) {
     if (!byKey.has(event.key)) byKey.set(event.key, []);
@@ -2887,7 +2886,7 @@ export function checkMergeIgnoredGuard(
   for (const list of byKey.values()) {
     let argvInit = false;
     let run = [];
-    list.forEach((event, i) => {
+    list.forEach((event) => {
       if (event.reset || event.removal) run = [];
       if (event.reset) argvInit = Boolean(event.argvInit);
       if (event.removal || (event.needsArgvInit && !argvInit)) return;
@@ -2902,22 +2901,7 @@ export function checkMergeIgnoredGuard(
       const prefix = run
         .filter((e) => dominates(e.pos, event.pos))
         .flatMap(all);
-      const after = list.slice(i + 1);
-      const bounds = after.filter((e) => e.reset || e.clear);
-      const later = after
-        .filter(
-          (e) =>
-            !e.removal &&
-            !e.reset &&
-            !bounds.some((b) => b.pos < e.pos && dominates(b.pos, e.pos)),
-        )
-        .flatMap(all);
-      const seq = [
-        ...(event.prepend ?? []),
-        ...prefix,
-        ...event.elements,
-        ...later,
-      ];
+      const seq = [...(event.prepend ?? []), ...prefix, ...event.elements];
       const own = new Set(all(event));
       const k = mergeVerb(seq);
       if (k >= 0 && own.has(seq[k])) record(seq[k].at);

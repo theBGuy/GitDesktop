@@ -16,7 +16,12 @@ import {
 import { reloadReviewNotes } from "@/lib/review-notes/store";
 import { useUiStore } from "@/lib/stores/ui";
 import * as api from "../api";
-import type { Branch, BranchRewriteStatus, RepoStatus } from "../types";
+import type {
+  Branch,
+  BranchRewriteStatus,
+  RebasePin,
+  RepoStatus,
+} from "../types";
 import { repoKeys, settlesOnRepoWrite, useRepoIdentity } from "./core";
 import { useMutationCacheSnapshot, useRepoMutation } from "./internal";
 import { localPrWriteKey } from "./pr-writes";
@@ -525,7 +530,8 @@ export function useMergeAncestry(
 export function useRebaseBranch(repo: string) {
   return useRepoMutation(
     repo,
-    (branch: string) => api.gitRebase(repo, branch),
+    (v: { branch: string; pin?: RebasePin }) =>
+      api.gitRebase(repo, v.branch, v.pin),
     {
       // Local branch write — never park it offline.
       networkMode: "always",

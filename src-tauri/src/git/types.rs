@@ -494,8 +494,17 @@ pub enum RebaseStop {
     Exec,
     /// A break instruction.
     Break,
+    /// A merge instruction, whether or not `MERGE_HEAD` exists (the step holds it when
+    /// its merge conflicted), unless that `MERGE_HEAD` is proven not to be the step's
+    /// own. The rebase commands conclude the step's own stop; Continue keeps the
+    /// original merge's author when the line names an original commit, and its date
+    /// unless the rebase runs with `--reset-author-date` or `--ignore-date`. A resolution
+    /// equal to HEAD is recorded first, with the original author when the step's own merge
+    /// is proven and the line names an original commit, otherwise under the current user.
+    Merge,
     /// The apply backend (`rebase --apply` or `git am`, no done file), or
-    /// unreadable or unrecognized state, never a guessed kind.
+    /// unreadable or unrecognized state, never a guessed kind; also a merge
+    /// instruction whose `MERGE_HEAD` is provably not the step's own.
     Other,
 }
 

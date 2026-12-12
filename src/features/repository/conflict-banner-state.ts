@@ -38,9 +38,18 @@ const OP_BY_FLAG: readonly (readonly [RepoOpFlag, RepoOp])[] = [
   ["reverting", "revert"],
 ];
 
-/** Kept beside the deriver, whose `opActive` input it feeds, so the pure suite
- *  pins its precedence. */
+/** Kept beside the deriver so the pure suite pins its precedence. At a rebase
+ *  stopped on a merge instruction the backend reports stop kind "merge" unless
+ *  it can prove MERGE_HEAD is not that step's own. The rebase commands conclude
+ *  the step's own merge as the rebase intends (Continue keeps a recreated
+ *  merge's author and, unless the rebase resets author dates, its date; a
+ *  resolution equal to HEAD is recorded first, with that author only when the
+ *  step's own merge is proven and its line names an original commit, else
+ *  under the current user; Abort restores the branch), so
+ *  "merge" names the rebase; a MERGE_HEAD proven foreign, or any MERGE_HEAD
+ *  beside an unreadable done file, reports "other" and names the merge. */
 export function activeRepoOp(opState: RepoOpState | undefined): RepoOp | null {
+  if (opState?.rebasing && opState.rebaseStop === "merge") return "rebase";
   return OP_BY_FLAG.find(([flag]) => opState?.[flag])?.[1] ?? null;
 }
 
@@ -63,6 +72,7 @@ const REBASE_STOP_TEXT: Record<RebaseStop, string> = {
   exec: "Rebase stopped after an exec step — Continue or Abort.",
   break: "Rebase paused at a break — Continue when you're ready.",
   edit: REBASE_STOPPED,
+  merge: REBASE_STOPPED,
   other: REBASE_STOPPED,
 };
 

@@ -17,6 +17,7 @@ use tauri::State;
 use crate::error::{AppError, AppResult};
 use crate::git::branches::{finish_tracking_setup, validate_ref_name, TrackedBy};
 use crate::git::ignored_guard::{self, ignored_files_in_the_way};
+use crate::git::ops::RebasePin;
 use crate::git::remote::run_git_with_creds_once;
 use crate::git::runner::{
     acquire_repo_lock, run_git, run_git_raw, with_config_write_lock, GitOutput, DEFAULT_TIMEOUT,
@@ -423,7 +424,7 @@ pub(crate) async fn git_merge_autostash_core(
         match ignored_guard::target_commit(&repo_path, &rev, DEFAULT_TIMEOUT, "Merge").await? {
             Some(incoming_sha) => {
                 // A subtree merge writes where the ignored-file check can't follow.
-                if crate::git::ops::merge_config_names_subtree(&repo_path, false)
+                if crate::git::ops::merge_config_names_subtree(&repo_path)
                     .await
                     .map_err(|e| ignored_guard::check_failed("Merge", e))?
                 {
@@ -456,39 +457,77 @@ pub(crate) async fn git_merge_autostash_core(
 /// Rebase the current branch onto `branch` with the uncommitted changes stashed
 /// across the rebase and reapplied afterwards. Rebase refuses on ANY dirty
 /// tracked file, not just one the replay would touch, so this is the arm that
-/// fires most often.
+/// fires most often. A `pin` is checked as `git_rebase_core` checks it, before the stash
+/// push, so a refusal leaves the changes where they were.
 #[tauri::command]
 pub async fn git_rebase_autostash(
     state: State<'_, AppState>,
     repo_path: String,
     branch: String,
+    pin: Option<RebasePin>,
 ) -> AppResult<AutostashOutcome> {
-    git_rebase_autostash_core(&state, repo_path, branch).await
+    git_rebase_autostash_core(&state, repo_path, branch, pin).await
 }
 
 pub(crate) async fn git_rebase_autostash_core(
     state: &AppState,
     repo_path: String,
     branch: String,
+    pin: Option<RebasePin>,
 ) -> AppResult<AutostashOutcome> {
     validate_ref_name(&branch)?;
+    let pin = pin.map(RebasePin::normalized).transpose()?;
 
     let domain = state.working_tree_lock(&repo_path).await;
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a rebase").await?;
+    // Reads only, so the pin's refusal and a failed relation read come before
+    // `refuse_mid_op` and the stash, with nothing changed.
+    let pinned = match pin {
+        Some(pin) => {
+            crate::git::ops::check_rebase_pin(&repo_path, &branch, &pin).await?;
+            let unrelated =
+                crate::git::ops::pinned_pair_is_unrelated(&repo_path, &pin.head_tip, &pin.onto_tip)
+                    .await?;
+            Some((pin.onto_tip, unrelated))
+        }
+        None => None,
+    };
     crate::git::ops::refuse_mid_op(&repo_path).await?;
 
     let stashed = autostash_push(&repo_path).await?;
-    // Read after the push, as in `git_merge_autostash_core`.
-    let rev = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
     // Inlined rather than delegating to `git_rebase_core`: it takes the working-tree
     // lock itself, which would deadlock under the hold here (module doc).
     // `core.editor=true` mirrors it so git never blocks on an editor.
-    let op = run_git_raw(
-        Some(&repo_path),
-        &["-c", "core.editor=true", "rebase", &rev],
-        WORKTREE_OP_TIMEOUT,
-    )
-    .await;
+    let op = match pinned {
+        None => {
+            // Read after the push, as in `git_merge_autostash_core`.
+            let rev = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
+            run_git_raw(
+                Some(&repo_path),
+                &["-c", "core.editor=true", "rebase", &rev],
+                WORKTREE_OP_TIMEOUT,
+            )
+            .await
+        }
+        // The flag follows the setting as read after the stash, as git would read it.
+        Some((onto_tip, true)) => {
+            let flag = crate::git::ops::pinned_replay_flag(&repo_path).await;
+            run_git_raw(
+                Some(&repo_path),
+                &["-c", "core.editor=true", "rebase", flag, &onto_tip],
+                WORKTREE_OP_TIMEOUT,
+            )
+            .await
+        }
+        Some((onto_tip, false)) => {
+            run_git_raw(
+                Some(&repo_path),
+                &["-c", "core.editor=true", "rebase", &onto_tip],
+                WORKTREE_OP_TIMEOUT,
+            )
+            .await
+        }
+    };
     settle(&repo_path, "rebase", stashed, true, op).await
 }
 
@@ -1228,7 +1267,7 @@ mod tests {
         write(dir2.path(), "c.txt", "topic\n");
         commit_all(&repo2, "topic").await;
         write(dir2.path(), "b.txt", "mine\n");
-        git_rebase_autostash_core(&state, repo2.clone(), "feat".into())
+        git_rebase_autostash_core(&state, repo2.clone(), "feat".into(), None)
             .await
             .unwrap();
         let rebased = git(&repo2, &["rev-parse", "HEAD~1"]).await;
@@ -1530,7 +1569,7 @@ mod tests {
         write(dir.path(), "b.txt", "mine\n");
 
         let state = AppState::default();
-        let outcome = git_rebase_autostash_core(&state, repo.clone(), "feat".into())
+        let outcome = git_rebase_autostash_core(&state, repo.clone(), "feat".into(), None)
             .await
             .unwrap();
         assert!(
@@ -1548,7 +1587,7 @@ mod tests {
         write(dir.path(), "a.txt", "mine\n");
 
         let state = AppState::default();
-        let outcome = git_rebase_autostash_core(&state, repo.clone(), "feat".into())
+        let outcome = git_rebase_autostash_core(&state, repo.clone(), "feat".into(), None)
             .await
             .unwrap();
         assert!(
@@ -1570,7 +1609,7 @@ mod tests {
         let (dir, repo) = setup_with_feat("rebase-clean").await;
 
         let state = AppState::default();
-        let outcome = git_rebase_autostash_core(&state, repo.clone(), "feat".into())
+        let outcome = git_rebase_autostash_core(&state, repo.clone(), "feat".into(), None)
             .await
             .unwrap();
         assert!(
@@ -1588,7 +1627,7 @@ mod tests {
 
         let state = AppState::default();
         // An unknown upstream fails before any replay starts — nothing in progress.
-        let outcome = git_rebase_autostash_core(&state, repo.clone(), "nope".into())
+        let outcome = git_rebase_autostash_core(&state, repo.clone(), "nope".into(), None)
             .await
             .unwrap();
         assert!(
@@ -1608,7 +1647,7 @@ mod tests {
         write(dir.path(), "b.txt", "dirty\n");
 
         let state = AppState::default();
-        let outcome = git_rebase_autostash_core(&state, repo.clone(), "feat".into())
+        let outcome = git_rebase_autostash_core(&state, repo.clone(), "feat".into(), None)
             .await
             .unwrap();
         assert!(
@@ -1662,6 +1701,534 @@ mod tests {
         assert!(!dir.path().join("c.txt").exists());
         assert_eq!(read(dir.path(), "b.txt"), "mine\n");
         assert!(stash_list(&repo).await.is_empty());
+    }
+
+    // ---- a confirmed rebase's pin -------------------------------------------
+
+    /// `setup_repo` plus an orphan branch `alien` that shares no commit with `main`.
+    async fn setup_unrelated(marker: &str) -> (tempfile::TempDir, String) {
+        let (dir, repo) = setup_repo(marker).await;
+        git(&repo, &["switch", "-q", "--orphan", "alien"]).await;
+        write(dir.path(), "alien.txt", "alien\n");
+        commit_all(&repo, "alien root").await;
+        git(&repo, &["switch", "-q", "main"]).await;
+        (dir, repo)
+    }
+
+    /// Every ref, HEAD, the index and the working tree.
+    async fn repo_snapshot(repo: &str) -> String {
+        let mut parts = Vec::new();
+        for args in [
+            &["for-each-ref", "--format=%(refname) %(objectname)"][..],
+            &["ls-files", "--stage"],
+            &["status", "--porcelain=v1", "--untracked-files=all"],
+            &["diff"],
+            &["symbolic-ref", "-q", "HEAD"],
+            &["rev-parse", "HEAD"],
+        ] {
+            let out = run_git_raw(Some(repo), args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+            parts.push(format!("{}: {}", out.code, out.stdout_lossy()));
+        }
+        parts.join("\n")
+    }
+
+    async fn verdict_pin(repo: &str) -> RebasePin {
+        crate::git::ops::git_merge_ancestry(repo.to_string(), "alien".into())
+            .await
+            .unwrap()
+            .pin
+            .expect("an unrelated verdict carries its pin")
+    }
+
+    async fn rebase_pick(
+        repo: &str,
+        branch: &str,
+        pin: Option<RebasePin>,
+    ) -> AppResult<AutostashOutcome> {
+        git_rebase_autostash_core(&AppState::default(), repo.to_string(), branch.into(), pin).await
+    }
+
+    /// [`rebase_pick`] under a [`crate::git::runner::GIT_SPAWN_LOG`] scope, with every argv
+    /// it spawned.
+    async fn rebase_pick_logged(
+        repo: &str,
+        branch: &str,
+        pin: Option<RebasePin>,
+    ) -> (AppResult<AutostashOutcome>, Vec<Vec<String>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = seen.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            sink.lock()
+                .unwrap()
+                .push(args.iter().map(|a| a.to_string()).collect());
+        });
+        let result = crate::git::runner::GIT_SPAWN_LOG
+            .scope(hook, rebase_pick(repo, branch, pin))
+            .await;
+        let spawned = seen.lock().unwrap().clone();
+        (result, spawned)
+    }
+
+    /// No logged argv names `stash`, at any position, in a log that recorded the core's
+    /// HEAD read, so an empty log never passes.
+    fn assert_no_stash_run(spawned: &[Vec<String>]) {
+        assert!(
+            spawned
+                .iter()
+                .any(|argv| argv == &["symbolic-ref", "-q", "HEAD"]),
+            "the log recorded the core's run: {spawned:?}"
+        );
+        assert!(
+            !spawned.iter().any(|argv| argv.iter().any(|a| a == "stash")),
+            "{spawned:?}"
+        );
+    }
+
+    async fn ancestor_exit(repo: &str, ancestor: &str, descendant: &str) -> i32 {
+        run_git_raw(
+            Some(repo),
+            &["merge-base", "--is-ancestor", ancestor, descendant],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap()
+        .code
+    }
+
+    async fn rev(repo: &str, name: &str) -> String {
+        git(repo, &["rev-parse", name]).await.trim().to_string()
+    }
+
+    async fn rev_count(repo: &str, args: &[&str]) -> usize {
+        let mut argv = vec!["rev-list", "--count"];
+        argv.extend_from_slice(args);
+        git(repo, &argv).await.trim().parse().unwrap()
+    }
+
+    fn assert_pin_stale(result: AppResult<AutostashOutcome>, reason: &str) {
+        match result {
+            Err(AppError::Command(message)) => assert_eq!(
+                message,
+                format!("{}:{reason}", crate::git::ops::REBASE_PIN_STALE)
+            ),
+            other => panic!("expected the {reason} refusal, got {other:?}"),
+        }
+    }
+
+    fn assert_reapplied(outcome: AppResult<AutostashOutcome>) {
+        let outcome = outcome.unwrap();
+        assert!(
+            matches!(outcome, AutostashOutcome::Reapplied),
+            "{outcome:?}"
+        );
+    }
+
+    /// A stale HEAD refuses before the stash: nothing is stashed and the change stays.
+    #[tokio::test]
+    async fn rebase_autostash_refuses_a_stale_head_before_stashing() {
+        let (dir, repo) = setup_unrelated("pin-stash-head").await;
+        let pin = verdict_pin(&repo).await;
+        git(&repo, &["switch", "-qc", "other"]).await;
+        write(dir.path(), "b.txt", "mine\n");
+        let before = repo_snapshot(&repo).await;
+
+        let (pinned, spawned) = rebase_pick_logged(&repo, "alien", Some(pin)).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(stash_list(&repo).await.is_empty());
+        assert_eq!(read(dir.path(), "b.txt"), "mine\n");
+        assert_pin_stale(pinned, "head");
+        // A stash pushed and popped leaves every read above unchanged; only the log tells.
+        assert_no_stash_run(&spawned);
+
+        assert_eq!(ancestor_exit(&repo, "refs/heads/alien", "HEAD").await, 1);
+        assert_reapplied(rebase_pick(&repo, "alien", None).await);
+        assert_eq!(
+            ancestor_exit(&repo, "refs/heads/alien", "refs/heads/other").await,
+            0
+        );
+        assert_eq!(read(dir.path(), "b.txt"), "mine\n");
+        assert!(stash_list(&repo).await.is_empty());
+    }
+
+    /// A moved target refuses before the stash: nothing is stashed and the change stays.
+    #[tokio::test]
+    async fn rebase_autostash_refuses_a_moved_target_before_stashing() {
+        let (dir, repo) = setup_unrelated("pin-stash-onto").await;
+        git(&repo, &["switch", "-qc", "moved", "alien"]).await;
+        write(dir.path(), "moved.txt", "m\n");
+        commit_all(&repo, "moved").await;
+        git(&repo, &["switch", "-q", "main"]).await;
+        let pin = verdict_pin(&repo).await;
+        let moved = rev(&repo, "refs/heads/moved").await;
+        git(&repo, &["branch", "-f", "alien", &moved]).await;
+        write(dir.path(), "b.txt", "mine\n");
+        let before = repo_snapshot(&repo).await;
+
+        let (pinned, spawned) = rebase_pick_logged(&repo, "alien", Some(pin)).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(stash_list(&repo).await.is_empty());
+        assert_eq!(read(dir.path(), "b.txt"), "mine\n");
+        assert_pin_stale(pinned, "onto-moved");
+        assert_no_stash_run(&spawned);
+
+        assert_eq!(ancestor_exit(&repo, &moved, "HEAD").await, 1);
+        assert_reapplied(rebase_pick(&repo, "alien", None).await);
+        assert_eq!(ancestor_exit(&repo, &moved, "HEAD").await, 0);
+        assert_eq!(read(dir.path(), "b.txt"), "mine\n");
+        assert!(stash_list(&repo).await.is_empty());
+    }
+
+    /// `setup_unrelated` whose `main` holds a `--no-ff` merge of a side branch, with
+    /// `rebase.rebaseMerges` set to `value` (unset for `None`).
+    async fn merge_holding_unrelated_repo(
+        marker: &str,
+        value: Option<&str>,
+    ) -> (tempfile::TempDir, String) {
+        let (dir, repo) = setup_unrelated(marker).await;
+        git(&repo, &["switch", "-qc", "side"]).await;
+        write(dir.path(), "side.txt", "s\n");
+        commit_all(&repo, "side").await;
+        git(&repo, &["switch", "-q", "main"]).await;
+        write(dir.path(), "main.txt", "m\n");
+        commit_all(&repo, "main").await;
+        git(
+            &repo,
+            &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+        )
+        .await;
+        if let Some(value) = value {
+            git(&repo, &["config", "rebase.rebaseMerges", value]).await;
+        }
+        (dir, repo)
+    }
+
+    /// At least one logged argv holds an element `rebase`, at any position, and every such
+    /// argv is exactly `want` and names the picked branch in neither of `names`.
+    fn assert_rebase_argv(spawned: &[Vec<String>], want: &[&str], names: [&str; 2]) {
+        let runs: Vec<&Vec<String>> = spawned
+            .iter()
+            .filter(|argv| argv.iter().any(|a| a == "rebase"))
+            .collect();
+        assert!(!runs.is_empty(), "{spawned:?}");
+        for argv in runs {
+            assert_eq!(argv.as_slice(), want, "{spawned:?}");
+            assert!(
+                !argv.iter().any(|a| names.contains(&a.as_str())),
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// The stash route's twin of ops.rs `pinned_rebase_follows_rebase_merges`, with a
+    /// dirty `b.txt` the replay leaves as it was.
+    async fn pinned_rebase_autostash_follows_rebase_merges(
+        marker: &str,
+        value: Option<&str>,
+        flag: &str,
+        replays: usize,
+        merges: usize,
+        flagless_noop: bool,
+    ) {
+        let (dir, repo) = merge_holding_unrelated_repo(&format!("{marker}-flag"), value).await;
+        let answer = crate::git::ops::git_merge_ancestry(repo.clone(), "alien".into())
+            .await
+            .unwrap();
+        assert_eq!(answer.replay_count, Some(replays));
+        let pin = answer.pin.expect("an unrelated verdict carries its pin");
+        let onto = pin.onto_tip.clone();
+        write(dir.path(), "b.txt", "mine\n");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = seen.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            sink.lock()
+                .unwrap()
+                .push(args.iter().map(|a| a.to_string()).collect());
+        });
+        let result = crate::git::runner::GIT_SPAWN_LOG
+            .scope(hook, rebase_pick(&repo, "alien", Some(pin)))
+            .await;
+        let spawned = seen.lock().unwrap().clone();
+        assert_reapplied(result);
+        assert_eq!(read(dir.path(), "b.txt"), "mine\n");
+        assert!(stash_list(&repo).await.is_empty());
+        assert_eq!(ancestor_exit(&repo, &onto, "HEAD").await, 0);
+        let range = format!("{onto}..HEAD");
+        assert_eq!(rev_count(&repo, &[&range]).await, replays);
+        assert_eq!(rev_count(&repo, &["--merges", &range]).await, merges);
+
+        // A flagless rebase reads `rebase.rebaseMerges` from git 2.41; an older one treats
+        // every value as unset, which only the unset and false rows expect.
+        let as_unset = matches!(value, None | Some("false"));
+        let what = "a flagless rebase.rebaseMerges";
+        if as_unset || crate::git::remote::git_at_least(marker, (2, 41), what).await {
+            let (twin_dir, twin) =
+                merge_holding_unrelated_repo(&format!("{marker}-none"), value).await;
+            let twin_onto = rev(&twin, "refs/heads/alien").await;
+            let twin_head = rev(&twin, "HEAD").await;
+            write(twin_dir.path(), "b.txt", "mine\n");
+            assert_reapplied(rebase_pick(&twin, "alien", None).await);
+            assert_eq!(read(twin_dir.path(), "b.txt"), "mine\n");
+            if flagless_noop {
+                assert_eq!(rev(&twin, "HEAD").await, twin_head);
+                assert_eq!(ancestor_exit(&twin, &twin_onto, "HEAD").await, 1);
+            } else {
+                assert_eq!(ancestor_exit(&twin, &twin_onto, "HEAD").await, 0);
+                let range = format!("{twin_onto}..HEAD");
+                assert_eq!(rev_count(&twin, &[&range]).await, replays);
+                assert_eq!(rev_count(&twin, &["--merges", &range]).await, merges);
+            }
+        }
+
+        assert_rebase_argv(
+            &spawned,
+            &["-c", "core.editor=true", "rebase", flag, &onto],
+            ["alien", "refs/heads/alien"],
+        );
+    }
+
+    #[tokio::test]
+    async fn rebase_autostash_pinned_with_rebase_merges_unset_drops_the_merge() {
+        pinned_rebase_autostash_follows_rebase_merges(
+            "pin-rm-unset",
+            None,
+            crate::git::pull_guard::NO_REPLAY_MERGES_FLAG,
+            3,
+            0,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rebase_autostash_pinned_with_rebase_merges_false_drops_the_merge() {
+        pinned_rebase_autostash_follows_rebase_merges(
+            "pin-rm-false",
+            Some("false"),
+            crate::git::pull_guard::NO_REPLAY_MERGES_FLAG,
+            3,
+            0,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rebase_autostash_pinned_with_rebase_merges_true_recreates_the_merge() {
+        pinned_rebase_autostash_follows_rebase_merges(
+            "pin-rm-true",
+            Some("true"),
+            crate::git::pull_guard::REPLAY_MERGES_FLAG,
+            4,
+            1,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rebase_autostash_pinned_with_rebase_cousins_recreates_the_merge() {
+        pinned_rebase_autostash_follows_rebase_merges(
+            "pin-rm-cousins",
+            Some("rebase-cousins"),
+            crate::git::pull_guard::REPLAY_MERGES_FLAG,
+            4,
+            1,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rebase_autostash_pinned_with_no_rebase_cousins_recreates_the_merge() {
+        pinned_rebase_autostash_follows_rebase_merges(
+            "pin-rm-no-cousins",
+            Some("no-rebase-cousins"),
+            crate::git::pull_guard::REPLAY_MERGES_FLAG,
+            4,
+            1,
+            true,
+        )
+        .await;
+    }
+
+    /// A pinned pair that shares a commit runs flagless by commit id: under
+    /// `rebase.rebaseMerges=true` the recreated merge's side keeps its fork below the
+    /// target.
+    #[tokio::test]
+    async fn rebase_autostash_runs_a_related_pinned_pair_without_the_flag() {
+        let (dir, repo) = setup_repo("pin-related").await;
+        git(&repo, &["config", "rebase.rebaseMerges", "true"]).await;
+        write(dir.path(), "r1.txt", "1\n");
+        commit_all(&repo, "r1").await;
+        git(&repo, &["switch", "-qc", "tgt"]).await;
+        write(dir.path(), "tgt.txt", "t\n");
+        commit_all(&repo, "tgt").await;
+        git(&repo, &["switch", "-qc", "side", "main~1"]).await;
+        write(dir.path(), "side.txt", "s\n");
+        commit_all(&repo, "side").await;
+        git(&repo, &["switch", "-q", "main"]).await;
+        write(dir.path(), "r2.txt", "2\n");
+        commit_all(&repo, "r2").await;
+        git(
+            &repo,
+            &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+        )
+        .await;
+        let pin = RebasePin {
+            head_branch: Some("main".into()),
+            head_tip: rev(&repo, "HEAD").await,
+            onto_tip: rev(&repo, "refs/heads/tgt").await,
+        };
+        let onto = pin.onto_tip.clone();
+        assert_eq!(ancestor_exit(&repo, &onto, "HEAD").await, 1);
+        let relation = run_git_raw(
+            Some(&repo),
+            &["merge-base", &pin.head_tip, &pin.onto_tip],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(relation.code, 0);
+        write(dir.path(), "b.txt", "mine\n");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = seen.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            sink.lock()
+                .unwrap()
+                .push(args.iter().map(|a| a.to_string()).collect());
+        });
+        let result = crate::git::runner::GIT_SPAWN_LOG
+            .scope(hook, rebase_pick(&repo, "tgt", Some(pin)))
+            .await;
+        let spawned = seen.lock().unwrap().clone();
+        assert_reapplied(result);
+        assert_eq!(read(dir.path(), "b.txt"), "mine\n");
+        assert!(stash_list(&repo).await.is_empty());
+        assert_eq!(ancestor_exit(&repo, &onto, "HEAD").await, 0);
+        // The merge shape rests on git reading `rebase.rebaseMerges`, which it does from 2.41.
+        let what = "a flagless rebase.rebaseMerges";
+        if crate::git::remote::git_at_least("pin-related", (2, 41), what).await {
+            let parents = git(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]).await;
+            assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+            assert_eq!(ancestor_exit(&repo, &onto, "HEAD^2").await, 1);
+        }
+        assert_rebase_argv(
+            &spawned,
+            &["-c", "core.editor=true", "rebase", &onto],
+            ["tgt", "refs/heads/tgt"],
+        );
+    }
+
+    /// A pin whose ids arrive upper-cased is read as the lowercase ids git prints: the
+    /// rebase lands on the pinned commit and the dirty change comes back.
+    #[tokio::test]
+    async fn rebase_autostash_reads_an_upper_cased_pin_as_its_commits() {
+        let (dir, repo) = setup_unrelated("pin-upper").await;
+        let verdict = verdict_pin(&repo).await;
+        let onto = verdict.onto_tip.clone();
+        let pin = RebasePin {
+            head_branch: verdict.head_branch.clone(),
+            head_tip: verdict.head_tip.to_ascii_uppercase(),
+            onto_tip: verdict.onto_tip.to_ascii_uppercase(),
+        };
+        assert_ne!(pin.head_tip, verdict.head_tip);
+        assert_ne!(pin.onto_tip, verdict.onto_tip);
+        write(dir.path(), "b.txt", "mine\n");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = seen.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            sink.lock()
+                .unwrap()
+                .push(args.iter().map(|a| a.to_string()).collect());
+        });
+        let result = crate::git::runner::GIT_SPAWN_LOG
+            .scope(hook, rebase_pick(&repo, "alien", Some(pin)))
+            .await;
+        let spawned = seen.lock().unwrap().clone();
+        assert_reapplied(result);
+        assert_eq!(ancestor_exit(&repo, &onto, "HEAD").await, 0);
+        assert_eq!(read(dir.path(), "b.txt"), "mine\n");
+        assert!(stash_list(&repo).await.is_empty());
+        assert_rebase_argv(
+            &spawned,
+            &[
+                "-c",
+                "core.editor=true",
+                "rebase",
+                crate::git::pull_guard::NO_REPLAY_MERGES_FLAG,
+                &onto,
+            ],
+            ["alien", "refs/heads/alien"],
+        );
+    }
+
+    /// A pinned pair whose relation cannot be read returns that read's failure before the
+    /// stash, and runs no rebase.
+    #[tokio::test]
+    async fn rebase_autostash_returns_a_failed_relation_read_before_stashing() {
+        let (dir, repo) = setup_unrelated("pin-relation-fails").await;
+        write(dir.path(), "c.txt", "c\n");
+        commit_all(&repo, "second").await;
+        let pin = verdict_pin(&repo).await;
+        let parent = rev(&repo, "HEAD~1").await;
+        let loose = dir
+            .path()
+            .join(".git/objects")
+            .join(&parent[..2])
+            .join(&parent[2..]);
+        assert!(loose.is_file(), "{}", loose.display());
+        // Renamed out, not deleted: object files are read-only on Windows. Under `.git`,
+        // neither status nor a stash with untracked files sees it.
+        std::fs::rename(&loose, dir.path().join(".git/parent.object")).unwrap();
+        let head_read = run_git_raw(
+            Some(&repo),
+            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head_read.code, 0);
+        let relation = run_git_raw(
+            Some(&repo),
+            &["merge-base", &pin.head_tip, &pin.onto_tip],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert!(!matches!(relation.code, 0 | 1), "{}", relation.code);
+        write(dir.path(), "b.txt", "mine\n");
+        let before = repo_snapshot(&repo).await;
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = seen.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            sink.lock()
+                .unwrap()
+                .push(args.iter().map(|a| a.to_string()).collect());
+        });
+        let result = crate::git::runner::GIT_SPAWN_LOG
+            .scope(hook, rebase_pick(&repo, "alien", Some(pin)))
+            .await;
+        let spawned = seen.lock().unwrap().clone();
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(stash_list(&repo).await.is_empty());
+        assert_eq!(read(dir.path(), "b.txt"), "mine\n");
+        assert!(!dir.path().join(".git/rebase-merge").exists());
+        assert!(!dir.path().join(".git/rebase-apply").exists());
+        assert!(
+            !spawned
+                .iter()
+                .any(|argv| argv.iter().any(|a| a == "rebase")),
+            "{spawned:?}"
+        );
+        match result {
+            Err(AppError::Git { code, .. }) => assert_eq!(code, relation.code),
+            other => panic!("expected the relation read's failure, got {other:?}"),
+        }
     }
 
     // ---- switch -----------------------------------------------------------

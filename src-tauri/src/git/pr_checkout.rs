@@ -7,7 +7,7 @@ use crate::forge::model::Provider;
 use crate::git::branches::{branch_tip_sha, current_branch_name, validate_ref_name};
 use crate::git::ignored_guard::{
     check_failed, fast_forward_relation, finalize_refusal, ignored_files_in_the_way,
-    subtree_refusal, FastForward, SUBTREE_MERGE_REASON,
+    subtree_refusal, up_to_date_is_settled, FastForward, SUBTREE_MERGE_REASON,
 };
 use crate::git::ops::merge_config_names_subtree;
 use crate::git::remote::run_git_with_creds_once;
@@ -361,11 +361,7 @@ pub(crate) async fn plain_checkout_core(
         git_verdict(run_git_raw_index_retry(repo_path, &switch, DEFAULT_TIMEOUT).await?)?;
     }
     refuse_unlinked(&top, &top).await?;
-    let after_switch = |line: &dyn std::fmt::Display| {
-        AppError::Command(format!(
-            "Switched to {local}, but couldn't fast-forward it to the {noun}.\n{line}"
-        ))
-    };
+    let after_switch = |line: &dyn std::fmt::Display| after_switch_error(&local, noun, line);
     // A post-checkout hook can move the branch the switch landed on, so HEAD's relation
     // is read again before anything acts on it.
     let relation = if switched {
@@ -379,29 +375,32 @@ pub(crate) async fn plain_checkout_core(
     } else {
         relation
     };
-    if relation == FastForward::UpToDate {
+    if relation == FastForward::UpToDate && up_to_date_is_settled(repo_path).await {
         return Ok(());
     }
-    let subtree = match merge_config_names_subtree(repo_path, false).await {
-        Ok(false) => None,
-        Ok(true) if switched => Some(after_switch(&SUBTREE_MERGE_REASON)),
-        Ok(true) => Some(subtree_refusal("Checkout")),
-        Err(e) if switched => Some(after_switch(&e)),
-        Err(e) => Some(check_failed("Checkout", e)),
-    };
-    if let Some(e) = subtree {
-        return Err(e);
-    }
-    // After the switch, since the check reads HEAD; a switch has moved the checkout, so
-    // the refusal says so.
-    let in_the_way = match ignored_files_in_the_way(repo_path, &pr_tip, DEFAULT_TIMEOUT).await {
-        Ok(paths) if paths.is_empty() => None,
-        Ok(paths) => Some(finalize_refusal(&local, None, &paths)),
-        Err(e) if switched => Some(e),
-        Err(e) => Some(check_failed("Checkout", e)),
-    };
-    if let Some(e) = in_the_way {
-        return Err(if switched { after_switch(&e) } else { e });
+    // An up-to-date pair still here has nothing incoming to check: git's merge answers.
+    if relation == FastForward::Advances {
+        let subtree = match merge_config_names_subtree(repo_path).await {
+            Ok(false) => None,
+            Ok(true) if switched => Some(after_switch(&SUBTREE_MERGE_REASON)),
+            Ok(true) => Some(subtree_refusal("Checkout")),
+            Err(e) if switched => Some(after_switch(&e)),
+            Err(e) => Some(check_failed("Checkout", e)),
+        };
+        if let Some(e) = subtree {
+            return Err(e);
+        }
+        // After the switch, since the check reads HEAD; a switch has moved the checkout,
+        // so the refusal says so.
+        let in_the_way = match ignored_files_in_the_way(repo_path, &pr_tip, DEFAULT_TIMEOUT).await {
+            Ok(paths) if paths.is_empty() => None,
+            Ok(paths) => Some(finalize_refusal(&local, None, &paths)),
+            Err(e) if switched => Some(e),
+            Err(e) => Some(check_failed("Checkout", e)),
+        };
+        if let Some(e) = in_the_way {
+            return Err(if switched { after_switch(&e) } else { e });
+        }
     }
     let merge = [
         "merge",
@@ -414,29 +413,69 @@ pub(crate) async fn plain_checkout_core(
         return Ok(());
     }
     if switched {
-        return Err(AppError::Command(format!(
-            "Switched to {local}, but couldn't fast-forward it to the {noun}.\n{}",
-            out.full_failure_text()
-        )));
+        return Err(after_switch(&out.full_failure_text()));
     }
     git_verdict(out).map(|_| ())
 }
 
-/// The fast-forward re-sync of a worktree already on the PR's branch, its working-tree
-/// lock held by the caller. Behind, equal and ahead all exit 0; a failure reports a
-/// provable divergence, else git's own refusal.
+/// A checkout's refusal once it has switched to `local`, so "unchanged" no longer holds.
+fn after_switch_error(local: &str, noun: &str, line: &dyn std::fmt::Display) -> AppError {
+    AppError::Command(format!(
+        "Switched to {local}, but couldn't fast-forward it to the {noun}.\n{line}"
+    ))
+}
+
+/// A worktree checkout's refusal once it has added the worktree for `local`.
+fn created_worktree_error(local: &str, noun: &str, line: &dyn std::fmt::Display) -> AppError {
+    AppError::Command(format!(
+        "Created the worktree on {local}, but couldn't fast-forward it to the {noun}.\n{line}"
+    ))
+}
+
+/// How the worktree [`sync_held`] fast-forwards reached the PR's branch, which its subtree
+/// refusal and its two failed-read refusals (the subtree read, the ignored-file check)
+/// name. The payload is the forge's noun.
+#[derive(Clone, Copy)]
+enum SyncEntry<'a> {
+    /// Already on the branch: a refusal leaves the branch and files unchanged.
+    NotSwitched,
+    /// Switched onto the branch by this checkout.
+    Switched(&'a str),
+    /// Added at the path, on the existing branch, by this checkout.
+    Created(&'a str),
+}
+
+impl SyncEntry<'_> {
+    /// The refusal of a checkout that already moved the worktree; `None` when it didn't.
+    fn moved(self, local: &str, line: &dyn std::fmt::Display) -> Option<AppError> {
+        match self {
+            SyncEntry::NotSwitched => None,
+            SyncEntry::Switched(noun) => Some(after_switch_error(local, noun, line)),
+            SyncEntry::Created(noun) => Some(created_worktree_error(local, noun, line)),
+        }
+    }
+}
+
+/// The fast-forward of a worktree on the PR's branch, its working-tree lock held by the
+/// caller. With nothing incoming a worktree in none of the states git's merge refuses on
+/// returns success without the merge, and a blocked or unread one runs it so git answers:
+/// "Already up to date" (HEAD and files unchanged), or its refusal when blocked. A failure
+/// reports a provable divergence, else git's own refusal.
 async fn sync_held(
     repo_path: &str,
     echo_path: &str,
     wt: &str,
     local: &str,
     pr_tip: &str,
+    entry: SyncEntry<'_>,
 ) -> AppResult<()> {
     refuse_unlinked(wt, echo_path).await?;
     // Read before the merge: a never-fast-forward strategy overrides `--ff-only`.
-    match fast_forward_relation(wt, "HEAD", pr_tip, DEFAULT_TIMEOUT).await? {
-        FastForward::Advances => {}
-        FastForward::UpToDate => return Ok(()),
+    let advances = match fast_forward_relation(wt, "HEAD", pr_tip, DEFAULT_TIMEOUT).await? {
+        FastForward::Advances => true,
+        FastForward::UpToDate if up_to_date_is_settled(wt).await => return Ok(()),
+        // Nothing incoming to check: git's merge answers the blocked or unread checkout.
+        FastForward::UpToDate => false,
         FastForward::Diverged => {
             let diverged = match probe_worktree(repo_path, wt, Some(pr_tip)).await {
                 Ok(probe) => match probe.entry.as_ref().filter(|e| on_pr_branch(e, local)) {
@@ -447,18 +486,35 @@ async fn sync_held(
             };
             return Err(diverged_sync_error(diverged));
         }
-    }
-    if merge_config_names_subtree(wt, false)
-        .await
-        .map_err(|e| check_failed("Checkout", e))?
-    {
-        return Err(subtree_refusal("Checkout"));
-    }
-    let paths = ignored_files_in_the_way(wt, pr_tip, DEFAULT_TIMEOUT)
-        .await
-        .map_err(|e| check_failed("Checkout", e))?;
-    if !paths.is_empty() {
-        return Err(finalize_refusal(local, Some(echo_path), &paths));
+    };
+    if advances {
+        let subtree = match merge_config_names_subtree(wt).await {
+            Ok(false) => None,
+            Ok(true) => Some(
+                entry
+                    .moved(local, &SUBTREE_MERGE_REASON)
+                    .unwrap_or_else(|| subtree_refusal("Checkout")),
+            ),
+            Err(e) => Some(
+                entry
+                    .moved(local, &e)
+                    .unwrap_or_else(|| check_failed("Checkout", e)),
+            ),
+        };
+        if let Some(e) = subtree {
+            return Err(e);
+        }
+        let paths = match ignored_files_in_the_way(wt, pr_tip, DEFAULT_TIMEOUT).await {
+            Ok(paths) => paths,
+            Err(e) => {
+                return Err(entry
+                    .moved(local, &e)
+                    .unwrap_or_else(|| check_failed("Checkout", e)))
+            }
+        };
+        if !paths.is_empty() {
+            return Err(finalize_refusal(local, Some(echo_path), &paths));
+        }
     }
     let merge = ["merge", "--ff-only", "--no-overwrite-ignore", pr_tip];
     let out = run_git_raw_index_retry(wt, &merge, WORKTREE_OP_TIMEOUT).await?;
@@ -556,6 +612,7 @@ async fn sync(
     wt: &str,
     local: &str,
     pr_tip: &str,
+    entry: SyncEntry<'_>,
 ) -> AppResult<()> {
     let _hold = hold_linked(state, repo_path, wt, holder_label("merge")).await?;
     if current_branch_name(wt).await.ok().flatten().as_deref() != Some(local)
@@ -563,7 +620,7 @@ async fn sync(
     {
         return Err(changed_during_checkout(echo_path));
     }
-    sync_held(repo_path, echo_path, wt, local, pr_tip).await
+    sync_held(repo_path, echo_path, wt, local, pr_tip, entry).await
 }
 
 /// A `git worktree add`, a non-empty target folder rewritten as the app's sentence.
@@ -707,10 +764,12 @@ pub(crate) async fn worktree_checkout_core(
         }
         let add = ["worktree", "add", path, local.as_str()];
         worktree_add(state, repo_path, &top, path, &add, None).await?;
-        return sync(state, repo_path, path, &resolved, &local, &pr_tip).await;
+        let entry = SyncEntry::Created(request_noun(forge));
+        return sync(state, repo_path, path, &resolved, &local, &pr_tip, entry).await;
     };
     if on_pr_branch(&e, &local) {
-        return sync(state, repo_path, path, &e.path, &local, &pr_tip).await;
+        let entry = SyncEntry::NotSwitched;
+        return sync(state, repo_path, path, &e.path, &local, &pr_tip, entry).await;
     }
     // A linked worktree on another branch, or detached: gh switches it to the PR's.
     let wt = e.path.as_str();
@@ -735,7 +794,8 @@ pub(crate) async fn worktree_checkout_core(
         refuse_unlinked(&top, &top).await?;
         track_new_branch(repo_path, &local, src, tracked).await?;
     }
-    sync_held(repo_path, path, wt, &local, &pr_tip).await
+    let entry = SyncEntry::Switched(request_noun(forge));
+    sync_held(repo_path, path, wt, &local, &pr_tip, entry).await
 }
 
 /// The forge's fresh source lookup. `lens` reaches only the GitHub arm, as the other
@@ -3141,9 +3201,16 @@ mod tests {
         let tip = advance(&fx, "c.txt").await;
         run(&fx.clone, &["fetch", "-q", &fx.forge, "feat"]).await;
         let d = diverged(
-            sync_held(&fx.clone, &path, &path, "feat", &tip)
-                .await
-                .unwrap_err(),
+            sync_held(
+                &fx.clone,
+                &path,
+                &path,
+                "feat",
+                &tip,
+                SyncEntry::NotSwitched,
+            )
+            .await
+            .unwrap_err(),
         );
         assert_eq!((d.head.as_str(), d.commits), (mine.as_str(), 1));
         assert_eq!(rev(&path, "HEAD").await, mine);
@@ -3281,8 +3348,226 @@ mod tests {
         use crate::git::ops::subtree_shift_fixtures::{shift_repo, Shift};
         let f = shift_repo(&[("pull.twohead", "subtree")], Shift::Pkg, false).await;
         let incoming = f.rev("incoming").await;
-        let result = sync_held(&f.repo, &f.repo, &f.repo, "main", &incoming).await;
+        let result = sync_held(
+            &f.repo,
+            &f.repo,
+            &f.repo,
+            "main",
+            &incoming,
+            SyncEntry::NotSwitched,
+        )
+        .await;
         f.assert_refused("Checkout", result, "worktree sync").await;
+    }
+
+    /// The PR's local branch exists at the first tip and the forge has moved on, under
+    /// `pull.twohead=subtree`; with `on_other` a worktree on `other` sits at the path.
+    /// Returns the fixture, the path and the new tip.
+    async fn behind_branch_fixture(marker: &str, on_other: bool) -> (Fx, String, String) {
+        let fx = forge_fixture(marker).await;
+        let path = beside(&fx, "wt");
+        if on_other {
+            let add = ["worktree", "add", "-q", "-b", "other", &path, "main"];
+            run(&fx.clone, &add).await;
+        }
+        run(&fx.clone, &["fetch", "-q", &fx.forge, "feat"]).await;
+        run(&fx.clone, &["branch", "feat", &fx.tip]).await;
+        let tip = advance(&fx, "c.txt").await;
+        run(&fx.clone, &["config", "pull.twohead", "subtree"]).await;
+        (fx, path, tip)
+    }
+
+    /// Asserts `err` is the app's sentence led by `lead`, then the failed read's own text.
+    fn assert_led_by(err: &AppError, lead: &str, row: &str) {
+        assert!(matches!(err, AppError::Command(_)), "{row}: {err:?}");
+        let text = err.to_string();
+        let rest = text
+            .strip_prefix(lead)
+            .unwrap_or_else(|| panic!("{row}: {text}"));
+        assert!(rest.contains("bad config line"), "{row}: {text}");
+    }
+
+    const SWITCHED_LEAD: &str =
+        "Switched to feat, but couldn't fast-forward it to the merge request.\n";
+    const UNCHANGED_LEAD: &str = "Checkout stopped: couldn't check for ignored files it would replace, so your branch and files are unchanged. Try again in a moment.\n";
+
+    /// Which read a hook row breaks the clone's config for.
+    #[derive(Clone, Copy)]
+    enum BrokenRead {
+        /// The subtree read's first spawn.
+        Subtree,
+        /// The ignored-file check's history read.
+        IgnoredCheck,
+    }
+
+    /// `sync_held` with `entry` on a worktree behind the PR tip, the shared config broken
+    /// just before `broken`'s one spawn and restored after; asserts the hook fired once
+    /// and HEAD stayed, then returns the refusal.
+    async fn sync_with_a_broken_read(
+        marker: &str,
+        entry: SyncEntry<'_>,
+        broken: BrokenRead,
+        row: &str,
+    ) -> AppError {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let (fx, _src, path) = par(marker).await;
+        let tip = advance(&fx, "c.txt").await;
+        run(&fx.clone, &["fetch", "-q", &fx.forge, "feat"]).await;
+        let target: Vec<String> = match broken {
+            BrokenRead::Subtree => ["config", "-z", "--get", "pull.twohead"]
+                .map(String::from)
+                .to_vec(),
+            BrokenRead::IgnoredCheck => vec!["merge-base".into(), "HEAD".into(), tip.clone()],
+        };
+        let config = std::path::Path::new(&fx.clone).join(".git").join("config");
+        let good = std::fs::read(&config).unwrap();
+        let (is_broken, fired) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        // Breaks the config for the one read and restores it before any other spawn.
+        let hook = {
+            let (config, good, is_broken, fired) = (
+                config.clone(),
+                good.clone(),
+                is_broken.clone(),
+                fired.clone(),
+            );
+            Arc::new(move |args: &[&str]| {
+                let hit = args.len() == target.len()
+                    && args.iter().zip(&target).all(|(a, b)| *a == b.as_str());
+                if hit {
+                    std::fs::write(&config, b"[broken\n").unwrap();
+                    is_broken.store(true, Ordering::SeqCst);
+                    fired.fetch_add(1, Ordering::SeqCst);
+                } else if is_broken.swap(false, Ordering::SeqCst) {
+                    std::fs::write(&config, &good).unwrap();
+                }
+            })
+        };
+        let result = crate::git::runner::GIT_SPAWN_LOG
+            .scope(
+                hook,
+                sync_held(&fx.clone, &path, &path, "feat", &tip, entry),
+            )
+            .await;
+        std::fs::write(&config, &good).unwrap();
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            1,
+            "{row}: the hook fired once"
+        );
+        assert_eq!(rev(&path, "HEAD").await, fx.tip, "{row}: {result:?}");
+        result.expect_err(row)
+    }
+
+    /// A worktree on another branch switched onto the PR's existing branch, refused under
+    /// a subtree setting, says it switched.
+    #[tokio::test]
+    async fn a_switched_worktree_refused_under_a_subtree_setting_says_it_switched_s1() {
+        let (fx, path, _) = behind_branch_fixture("s1", true).await;
+        let result = wt(&fx, "GitLab", &gl("feat", false, None), &path, None).await;
+        assert_eq!(
+            on_branch(&path).await,
+            "feat",
+            "S1: the switch ran: {result:?}"
+        );
+        assert_eq!(rev(&fx.clone, "refs/heads/feat").await, fx.tip, "S1");
+        assert_eq!(parent_count(&path).await, 1, "S1: no merge commit");
+        let err = result.expect_err("S1");
+        assert!(matches!(err, AppError::Command(_)), "S1: {err:?}");
+        let expected = format!("{SWITCHED_LEAD}{SUBTREE_MERGE_REASON}");
+        assert_eq!(err.to_string(), expected, "S1");
+    }
+
+    /// The failed subtree read after a switch says it switched.
+    #[tokio::test]
+    async fn a_switched_worktree_with_a_failed_subtree_read_says_it_switched_s2() {
+        let entry = SyncEntry::Switched("merge request");
+        let err = sync_with_a_broken_read("s2", entry, BrokenRead::Subtree, "S2").await;
+        assert_led_by(&err, SWITCHED_LEAD, "S2");
+    }
+
+    /// The failed ignored-file check after a switch says it switched.
+    #[tokio::test]
+    async fn a_switched_worktree_with_a_failed_ignored_check_says_it_switched_s3() {
+        let entry = SyncEntry::Switched("merge request");
+        let err = sync_with_a_broken_read("s3", entry, BrokenRead::IgnoredCheck, "S3").await;
+        assert_led_by(&err, SWITCHED_LEAD, "S3");
+    }
+
+    /// A worktree already on the branch gets the plain subtree refusal, with no lead.
+    #[tokio::test]
+    async fn a_worktree_not_switched_keeps_the_subtree_refusal_s4() {
+        let (fx, path, tip) = behind_branch_fixture("s4", true).await;
+        run(&path, &["switch", "-q", "feat"]).await;
+        run(&fx.clone, &["fetch", "-q", &fx.forge, "feat"]).await;
+        let entry = SyncEntry::NotSwitched;
+        let result = sync_held(&fx.clone, &path, &path, "feat", &tip, entry).await;
+        assert_eq!(rev(&path, "HEAD").await, fx.tip, "S4: {result:?}");
+        let err = result.expect_err("S4");
+        assert_eq!(
+            err.to_string(),
+            subtree_refusal("Checkout").to_string(),
+            "S4"
+        );
+    }
+
+    /// The failed subtree read, not switched, says the branch is unchanged.
+    #[tokio::test]
+    async fn a_worktree_not_switched_keeps_the_failed_subtree_read_s4() {
+        let entry = SyncEntry::NotSwitched;
+        let row = "S4 subtree read";
+        let err = sync_with_a_broken_read("s4s", entry, BrokenRead::Subtree, row).await;
+        assert_led_by(&err, UNCHANGED_LEAD, row);
+    }
+
+    /// The failed ignored-file check, not switched, says the branch is unchanged.
+    #[tokio::test]
+    async fn a_worktree_not_switched_keeps_the_failed_ignored_check_s4() {
+        let entry = SyncEntry::NotSwitched;
+        let row = "S4 ignored check";
+        let err = sync_with_a_broken_read("s4i", entry, BrokenRead::IgnoredCheck, row).await;
+        assert_led_by(&err, UNCHANGED_LEAD, row);
+    }
+
+    const CREATED_LEAD: &str =
+        "Created the worktree on feat, but couldn't fast-forward it to the merge request.\n";
+
+    /// A worktree just added for the PR's existing branch, refused under a subtree
+    /// setting, says it was created.
+    #[tokio::test]
+    async fn a_created_worktree_refused_under_a_subtree_setting_says_it_was_created_s5() {
+        let (fx, path, _) = behind_branch_fixture("s5", false).await;
+        let result = wt(&fx, "GitLab", &gl("feat", false, None), &path, None).await;
+        assert_eq!(
+            on_branch(&path).await,
+            "feat",
+            "S5: the add ran: {result:?}"
+        );
+        assert_eq!(rev(&fx.clone, "refs/heads/feat").await, fx.tip, "S5");
+        assert_eq!(parent_count(&path).await, 1, "S5: no merge commit");
+        let err = result.expect_err("S5");
+        assert!(matches!(err, AppError::Command(_)), "S5: {err:?}");
+        let expected = format!("{CREATED_LEAD}{SUBTREE_MERGE_REASON}");
+        assert_eq!(err.to_string(), expected, "S5");
+    }
+
+    /// The failed subtree read in a worktree just created.
+    #[tokio::test]
+    async fn a_created_worktree_with_a_failed_subtree_read_says_it_was_created_s6() {
+        let entry = SyncEntry::Created("merge request");
+        let err = sync_with_a_broken_read("s6", entry, BrokenRead::Subtree, "S6").await;
+        assert_led_by(&err, CREATED_LEAD, "S6");
+    }
+
+    /// The failed ignored-file check in a worktree just created.
+    #[tokio::test]
+    async fn a_created_worktree_with_a_failed_ignored_check_says_it_was_created_s7() {
+        let entry = SyncEntry::Created("merge request");
+        let err = sync_with_a_broken_read("s7", entry, BrokenRead::IgnoredCheck, "S7").await;
+        assert_led_by(&err, CREATED_LEAD, "S7");
     }
 
     /// A post-checkout hook that moves the switched-to branch onto an unrelated root
@@ -3321,5 +3606,411 @@ mod tests {
             format!("Switched to feat, but couldn't fast-forward it to the {noun}.\n{line}");
         let err = result.expect_err("diverged by the hook");
         assert_eq!(err.to_string(), expected);
+    }
+
+    /// Equal tips under `pull.twohead=subtree` are up to date at every worktree entry:
+    /// the re-sync, a branch `switch -c` mints at the tip (on another branch; detached),
+    /// a worktree just added for an existing branch, and `switch` onto one.
+    async fn equal_tip_worktree_row(row: &str) {
+        let fx = forge_fixture("k1").await;
+        let path = beside(&fx, "wt");
+        match row {
+            "K1 re-sync" => {
+                wt(&fx, "GitLab", &gl("feat", false, None), &path, None)
+                    .await
+                    .unwrap();
+            }
+            "K4 other" | "K9 switched" => {
+                let add = ["worktree", "add", "-q", "-b", "other", &path, "main"];
+                run(&fx.clone, &add).await;
+            }
+            "K4 detached" => {
+                let add = ["worktree", "add", "-q", "--detach", &path, "main"];
+                run(&fx.clone, &add).await;
+            }
+            _ => {}
+        }
+        if row.starts_with("K8") || row.starts_with("K9") {
+            run(&fx.clone, &["fetch", "-q", &fx.forge, "feat"]).await;
+            run(&fx.clone, &["branch", "feat", &fx.tip]).await;
+        }
+        run(&fx.clone, &["config", "pull.twohead", "subtree"]).await;
+        let result = wt(&fx, "GitLab", &gl("feat", false, None), &path, None).await;
+        assert_eq!(on_branch(&path).await, "feat", "{row}: {result:?}");
+        assert_eq!(rev(&path, "HEAD").await, fx.tip, "{row}");
+        assert_eq!(parent_count(&path).await, 1, "{row}");
+        result.unwrap_or_else(|e| panic!("{row}: {e}"));
+    }
+
+    #[tokio::test]
+    async fn an_equal_tip_worktree_checkout_is_up_to_date_k1_re_sync() {
+        equal_tip_worktree_row("K1 re-sync").await;
+    }
+
+    #[tokio::test]
+    async fn an_equal_tip_worktree_checkout_is_up_to_date_k4_other() {
+        equal_tip_worktree_row("K4 other").await;
+    }
+
+    #[tokio::test]
+    async fn an_equal_tip_worktree_checkout_is_up_to_date_k4_detached() {
+        equal_tip_worktree_row("K4 detached").await;
+    }
+
+    #[tokio::test]
+    async fn an_equal_tip_worktree_checkout_is_up_to_date_k8_added() {
+        equal_tip_worktree_row("K8 added").await;
+    }
+
+    #[tokio::test]
+    async fn an_equal_tip_worktree_checkout_is_up_to_date_k9_switched() {
+        equal_tip_worktree_row("K9 switched").await;
+    }
+
+    /// Equal tips under `pull.twohead=subtree` at the open checkout, on the PR's branch
+    /// and after a switch onto it, are up to date.
+    async fn equal_tip_open_checkout_row(row: &str, from_main: bool) {
+        let fx = forge_fixture("k2").await;
+        let src = gl("feat", false, None);
+        plain(&fx, "GitLab", &src).await.unwrap();
+        run(&fx.clone, &["config", "pull.twohead", "subtree"]).await;
+        if from_main {
+            run(&fx.clone, &["switch", "-q", "main"]).await;
+        }
+        let result = plain(&fx, "GitLab", &src).await;
+        assert_eq!(on_branch(&fx.clone).await, "feat", "{row}: {result:?}");
+        assert_eq!(rev(&fx.clone, "HEAD").await, fx.tip, "{row}");
+        assert_eq!(parent_count(&fx.clone).await, 1, "{row}");
+        result.unwrap_or_else(|e| panic!("{row}: {e}"));
+    }
+
+    #[tokio::test]
+    async fn an_equal_tip_open_checkout_is_up_to_date_k2_not_switched() {
+        equal_tip_open_checkout_row("K2 not switched", false).await;
+    }
+
+    #[tokio::test]
+    async fn an_equal_tip_open_checkout_is_up_to_date_k3_switched() {
+        equal_tip_open_checkout_row("K3 switched", true).await;
+    }
+
+    const MERGE_HEAD: [&str; 4] = ["rev-parse", "-q", "--verify", "MERGE_HEAD"];
+
+    /// A branch `clash` off `main` changing `a.txt`, which the PR's commit also changes;
+    /// `dir` ends back on the branch it was on.
+    async fn clash_branch(dir: &str) {
+        let back = on_branch(dir).await;
+        run(dir, &["switch", "-q", "-c", "clash", "main"]).await;
+        commit(dir, "a.txt", "clash\n", "clash").await;
+        run(dir, &["switch", "-q", &back]).await;
+    }
+
+    /// A conflicted `merge clash` in `dir`: `MERGE_HEAD` plus unmerged entries.
+    async fn merge_clash(dir: &str) {
+        clash_branch(dir).await;
+        assert_eq!(
+            exit(dir, &["merge", "clash"]).await,
+            1,
+            "a conflicted merge"
+        );
+        assert_eq!(exit(dir, &MERGE_HEAD).await, 0, "MERGE_HEAD written");
+    }
+
+    /// git's own exit-128 refusal, its text carrying `needle`.
+    fn git_128(result: AppResult<()>, needle: &str, row: &str) {
+        match result {
+            Err(AppError::Git { code, stderr }) => {
+                assert_eq!(code, 128, "{row}: {stderr}");
+                assert!(stderr.contains(needle), "{row}: {stderr}");
+            }
+            other => panic!("{row}: expected git's refusal, got {other:?}"),
+        }
+    }
+
+    /// An up-to-date worktree, ahead of the PR or at its tip, with an unfinished merge:
+    /// the fast-forward runs and git refuses in its own words; the merge stays.
+    async fn unfinished_merge_sync_row(row: &str, ahead: bool) {
+        let (fx, _src, path) = par("k5").await;
+        if ahead {
+            commit(&path, "mine.txt", "mine\n", "mine").await;
+        }
+        merge_clash(&path).await;
+        let head = rev(&path, "HEAD").await;
+        let result = sync_held(
+            &fx.clone,
+            &path,
+            &path,
+            "feat",
+            &fx.tip,
+            SyncEntry::NotSwitched,
+        )
+        .await;
+        assert_eq!(rev(&path, "HEAD").await, head, "{row}: {result:?}");
+        assert_eq!(exit(&path, &MERGE_HEAD).await, 0, "{row}: the merge stays");
+        git_128(result, "unmerged files", row);
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_sync_with_an_unfinished_merge_is_gits_refusal_k5_ahead() {
+        unfinished_merge_sync_row("K5 ahead", true).await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_sync_with_an_unfinished_merge_is_gits_refusal_k5_equal() {
+        unfinished_merge_sync_row("K5 equal", false).await;
+    }
+
+    /// The open checkout on the PR's branch with an unfinished merge: ahead with no
+    /// setting, and at the tip under `pull.twohead=subtree`, git's refusal answers.
+    async fn unfinished_merge_open_checkout_row(row: &str, ahead: bool) {
+        let fx = forge_fixture("k6").await;
+        let src = gl("feat", false, None);
+        plain(&fx, "GitLab", &src).await.unwrap();
+        if ahead {
+            commit(&fx.clone, "mine.txt", "mine\n", "mine").await;
+        } else {
+            run(&fx.clone, &["config", "pull.twohead", "subtree"]).await;
+        }
+        merge_clash(&fx.clone).await;
+        let head = rev(&fx.clone, "HEAD").await;
+        let result = plain(&fx, "GitLab", &src).await;
+        assert_eq!(rev(&fx.clone, "HEAD").await, head, "{row}: {result:?}");
+        assert_eq!(on_branch(&fx.clone).await, "feat", "{row}");
+        assert_eq!(
+            exit(&fx.clone, &MERGE_HEAD).await,
+            0,
+            "{row}: the merge stays"
+        );
+        git_128(result, "unmerged files", row);
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_open_checkout_with_an_unfinished_merge_is_gits_refusal_k6_ahead() {
+        unfinished_merge_open_checkout_row("K6 ahead", true).await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_open_checkout_with_an_unfinished_merge_is_gits_refusal_k6_equal() {
+        unfinished_merge_open_checkout_row("K6 equal subtree", false).await;
+    }
+
+    /// The other states that stop git's merge, at a worktree ahead of the PR: each gets
+    /// git's refusal. The cherry-pick row builds a conflicted pick, where git's first
+    /// refusal is the unmerged files; the pick marker alone is pinned by
+    /// `a_resolved_pick_in_progress_is_not_settled`. `REVERT_HEAD` with no conflict does
+    /// not stop it and stays up to date.
+    async fn blocking_state_sync_row(row: &str) {
+        let (fx, _src, path) = par("k7").await;
+        match row {
+            "K7 merge resolved" => {
+                commit(&path, "mine.txt", "mine\n", "mine").await;
+                merge_clash(&path).await;
+                write(&path, "a.txt", "resolved\n");
+                run(&path, &["add", "a.txt"]).await;
+            }
+            "K7 unmerged alone" => {
+                write(&path, "a.txt", "dirty\n");
+                run(&path, &["stash", "-q"]).await;
+                commit(&path, "a.txt", "mine\n", "mine").await;
+                assert_eq!(exit(&path, &["stash", "pop", "-q"]).await, 1, "{row}");
+                assert_ne!(exit(&path, &MERGE_HEAD).await, 0, "{row}: no marker");
+            }
+            "K7 cherry-pick" => {
+                commit(&path, "mine.txt", "mine\n", "mine").await;
+                clash_branch(&path).await;
+                assert_eq!(exit(&path, &["cherry-pick", "clash"]).await, 1, "{row}");
+                let marker = ["rev-parse", "-q", "--verify", "CHERRY_PICK_HEAD"];
+                assert_eq!(exit(&path, &marker).await, 0, "{row}");
+            }
+            _ => {
+                commit(&path, "mine.txt", "mine\n", "mine").await;
+                run(&path, &["revert", "--no-commit", "HEAD"]).await;
+                let marker = ["rev-parse", "-q", "--verify", "REVERT_HEAD"];
+                assert_eq!(exit(&path, &marker).await, 0, "{row}");
+            }
+        }
+        if row != "K7 revert" && row != "K7 merge resolved" {
+            let unmerged = run(&path, &["ls-files", "--unmerged"]).await;
+            assert!(!unmerged.trim().is_empty(), "{row}: unmerged entries");
+        }
+        let head = rev(&path, "HEAD").await;
+        let result = sync_held(
+            &fx.clone,
+            &path,
+            &path,
+            "feat",
+            &fx.tip,
+            SyncEntry::NotSwitched,
+        )
+        .await;
+        assert_eq!(rev(&path, "HEAD").await, head, "{row}: {result:?}");
+        match row {
+            "K7 revert" => result.unwrap_or_else(|e| panic!("{row}: {e}")),
+            "K7 merge resolved" => git_128(result, "MERGE_HEAD exists", row),
+            _ => git_128(result, "unmerged files", row),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_sync_answers_as_git_does_k7_merge_resolved() {
+        blocking_state_sync_row("K7 merge resolved").await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_sync_answers_as_git_does_k7_unmerged_alone() {
+        blocking_state_sync_row("K7 unmerged alone").await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_sync_answers_as_git_does_k7_cherry_pick() {
+        blocking_state_sync_row("K7 cherry-pick").await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_sync_answers_as_git_does_k7_revert() {
+        blocking_state_sync_row("K7 revert").await;
+    }
+
+    /// An equal pair at the idle open checkout returns without running the merge: an
+    /// ORIG_HEAD planted beforehand survives, where git's up-to-date merge rewrites it.
+    #[tokio::test]
+    async fn an_idle_equal_tip_open_checkout_runs_no_merge() {
+        use crate::git::ignored_guard::tests::{
+            assert_up_to_date_merge_rewrites_orig_head, plant_orig_head,
+        };
+        assert_up_to_date_merge_rewrites_orig_head(false).await;
+        let fx = forge_fixture("idle-open").await;
+        let src = gl("feat", false, None);
+        plain(&fx, "GitLab", &src).await.unwrap();
+        let other = rev(&fx.clone, "main").await;
+        plant_orig_head(&fx.clone, &other).await;
+        let result = plain(&fx, "GitLab", &src).await;
+        assert_eq!(rev(&fx.clone, "ORIG_HEAD").await, other, "{result:?}");
+        assert_eq!(rev(&fx.clone, "HEAD").await, fx.tip);
+        result.unwrap();
+    }
+
+    /// An equal pair in an idle existing worktree returns without running the merge.
+    #[tokio::test]
+    async fn an_idle_equal_tip_worktree_sync_runs_no_merge() {
+        use crate::git::ignored_guard::tests::{
+            assert_up_to_date_merge_rewrites_orig_head, plant_orig_head,
+        };
+        assert_up_to_date_merge_rewrites_orig_head(false).await;
+        let (fx, _src, path) = par("idle-wt").await;
+        let other = rev(&fx.clone, "main").await;
+        plant_orig_head(&path, &other).await;
+        let result = sync_held(
+            &fx.clone,
+            &path,
+            &path,
+            "feat",
+            &fx.tip,
+            SyncEntry::NotSwitched,
+        )
+        .await;
+        assert_eq!(rev(&path, "ORIG_HEAD").await, other, "{result:?}");
+        assert_eq!(rev(&path, "HEAD").await, fx.tip);
+        result.unwrap();
+    }
+
+    /// The K7 revert shape (ahead, `REVERT_HEAD` and no conflict) is in none of the states
+    /// git's merge refuses on: the sync returns without the merge, so ORIG_HEAD and the
+    /// revert's `MERGE_MSG` survive. The twin shows git's up-to-date merge rewriting
+    /// ORIG_HEAD; the `MERGE_MSG` cell has no twin.
+    #[tokio::test]
+    async fn an_idle_sync_over_a_pending_revert_runs_no_merge_k7_revert() {
+        use crate::git::ignored_guard::tests::{
+            assert_up_to_date_merge_rewrites_orig_head, plant_orig_head,
+        };
+        assert_up_to_date_merge_rewrites_orig_head(true).await;
+        let (fx, _src, path) = par("idle-k7").await;
+        commit(&path, "mine.txt", "mine\n", "mine").await;
+        run(&path, &["revert", "--no-commit", "HEAD"]).await;
+        let marker = ["rev-parse", "-q", "--verify", "REVERT_HEAD"];
+        assert_eq!(exit(&path, &marker).await, 0, "premise: REVERT_HEAD");
+        let msg_path = run(&path, &["rev-parse", "--git-path", "MERGE_MSG"]).await;
+        let msg_path = std::path::Path::new(&path).join(msg_path.trim());
+        let message = std::fs::read(&msg_path).expect("premise: the revert's MERGE_MSG");
+        plant_orig_head(&path, &fx.tip).await;
+        let head = rev(&path, "HEAD").await;
+        let result = sync_held(
+            &fx.clone,
+            &path,
+            &path,
+            "feat",
+            &fx.tip,
+            SyncEntry::NotSwitched,
+        )
+        .await;
+        assert_eq!(rev(&path, "ORIG_HEAD").await, fx.tip, "{result:?}");
+        assert_eq!(
+            std::fs::read(&msg_path).ok(),
+            Some(message),
+            "MERGE_MSG kept"
+        );
+        assert_eq!(rev(&path, "HEAD").await, head);
+        result.unwrap();
+    }
+
+    /// A cherry-pick only the sequencer records, in an existing worktree at the PR's tip,
+    /// does not stop git's merge: the sync returns without it, so the pick's `MERGE_MSG`
+    /// and ORIG_HEAD survive.
+    #[tokio::test]
+    async fn an_idle_sync_over_a_sequencer_only_pick_runs_no_merge() {
+        use crate::git::ignored_guard::tests::{
+            assert_sequencer_only_merge_deletes_merge_msg, plant_orig_head, sequencer_only_pick,
+        };
+        assert_sequencer_only_merge_deletes_merge_msg().await;
+        let (fx, _src, path) = par("idle-seq").await;
+        let back = on_branch(&path).await;
+        run(&path, &["switch", "-q", "-c", "clash", "main"]).await;
+        commit(&path, "a.txt", "clash\n", "clash").await;
+        commit(&path, "b.txt", "b\n", "second").await;
+        run(&path, &["switch", "-q", &back]).await;
+        let msg_path = sequencer_only_pick(&path, "clash~1", "clash", "a.txt").await;
+        let message = std::fs::read(&msg_path).unwrap();
+        let other = rev(&fx.clone, "main").await;
+        plant_orig_head(&path, &other).await;
+        assert_eq!(rev(&path, "HEAD").await, fx.tip, "premise: an equal pair");
+        let result = sync_held(
+            &fx.clone,
+            &path,
+            &path,
+            "feat",
+            &fx.tip,
+            SyncEntry::NotSwitched,
+        )
+        .await;
+        assert_eq!(
+            std::fs::read(&msg_path).ok(),
+            Some(message),
+            "MERGE_MSG kept: {result:?}"
+        );
+        assert_eq!(rev(&path, "ORIG_HEAD").await, other, "{result:?}");
+        assert_eq!(rev(&path, "HEAD").await, fx.tip);
+        result.unwrap();
+    }
+
+    /// An up-to-date pair in an idle main checkout whose index git cannot read: no early
+    /// return, so git's own fast-forward answers.
+    #[tokio::test]
+    async fn an_up_to_date_sync_over_an_unreadable_index_is_gits_refusal() {
+        use crate::git::ops::subtree_shift_fixtures::{shift_repo, Shift};
+        let mut f = shift_repo(&[], Shift::Pkg, false).await;
+        f.diverge().await;
+        let (head, target) = (f.rev("HEAD").await, f.rev("HEAD~1").await);
+        std::fs::write(std::path::Path::new(&f.repo).join(".git/index"), b"junk").unwrap();
+        let result = sync_held(
+            &f.repo,
+            &f.repo,
+            &f.repo,
+            "main",
+            &target,
+            SyncEntry::NotSwitched,
+        )
+        .await;
+        assert_eq!(f.rev("HEAD").await, head, "{result:?}");
+        git_128(result, "index file smaller than expected", "K10");
     }
 }

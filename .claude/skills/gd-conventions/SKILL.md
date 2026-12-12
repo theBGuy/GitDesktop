@@ -2572,12 +2572,32 @@ one grep away on the named symbol. Grows via Conventions-sync.
   frontend's dirty-tree and conflict markers. It may step aside where git
   refuses on its own (unmerged entries, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, an
   unresolvable target or missing upstream, a non-fast-forward `--ff-only` pull,
-  unrelated histories). A `merge --ff-only` checks too: a never-fast-forward
-  strategy turns it into a merge. Every guarded merge, like every rebase-mode
-  pull, refuses outright under a configured subtree strategy or option, since
-  the check cannot follow where a subtree merge writes. Exempt: fresh
-  throwaway checkouts. A caller of an argv builder runs the guard itself
-  (guard: check-rust-invariants check H, per function).
+  unrelated histories) and where nothing is incoming: a site that reads the
+  pair skips the check for a target HEAD already holds (the fast-forward sites
+  by `fast_forward_relation`; the pull's own merge and the check before a bare
+  pull by that relation in fast-forward-only mode and by containment in merge
+  mode; Update of a branch held in another worktree by containment). The
+  PR-checkout and finalize fast-forwards that find the pair up to date return
+  without the merge only when `up_to_date_is_settled` finds none of the three
+  states git's merge refuses on: unmerged entries, `MERGE_HEAD` (an lstat in
+  git's admin dir) and `CHERRY_PICK_HEAD` (asked of git: a reftable repository
+  keeps it out of the git dir). Git's "Already up to date" merge would still
+  rewrite `ORIG_HEAD` and delete `MERGE_MSG`; in any of the three states, or
+  when a read cannot answer, the site runs the merge and git answers. That check
+  is not an idleness gate: a rebase, a revert or a pick only the sequencer
+  records may be in progress.
+  A `merge --ff-only` checks too: a never-fast-forward strategy turns it into a
+  merge. Every guarded merge, like every rebase-mode pull, refuses under a
+  subtree strategy or option configured in `pull.twohead` or the branch's merge
+  options, since the check cannot follow where a subtree merge writes
+  (`pull.octopus` is not read: git never runs a subtree merge of more than
+  two heads; it fails, or a later strategy in the configured list merges
+  them). The sites that read the pair first skip that refusal as well when
+  nothing is incoming; the check before a bare pull refuses before that pull's
+  own fetch, and every rebase-mode pull before any fetch, whatever the pair;
+  the Merge dialog's merge, its stash route and Update in place refuse without
+  reading it. Exempt: fresh throwaway checkouts. A caller of an argv builder
+  runs the guard itself (guard: check-rust-invariants check H, per function).
 - Test-side update-marker holders under the process-wide root override use
   branch names no other test uses (guard: check-rust-invariants check I for
   `UpdateMarker::create_for` calls in test modules, following one level of

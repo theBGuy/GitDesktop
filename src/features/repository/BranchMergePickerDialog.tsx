@@ -48,10 +48,12 @@ import type {
   Branch,
   BranchAncestry,
   BranchMergePreview,
+  RebasePin,
   RepoStatus,
 } from "@/lib/git/types";
 import { useConfirm } from "@/lib/stores/confirm";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { isAppError } from "@/lib/tauri/invoke";
 import { useRetained } from "@/lib/use-retained";
 
 export type PickerMode = "merge" | "squash" | "rebase";
@@ -121,7 +123,9 @@ const HEAD_MOVED_MESSAGE: Record<"merge" | "rebase", string> = {
 type AncestryRefusal = Extract<BranchAncestry["status"], "unborn" | "missing">;
 
 /** The two ancestry answers that leave nothing a Rebase could do, named from
- *  the press-time current-branch label and pick. */
+ *  the press-time current-branch label and pick. A run's `onto-missing`
+ *  refusal also uses `missing`, after the picker closed, with an empty label
+ *  (that sentence names only the pick). */
 const ANCESTRY_REFUSAL: Record<
   AncestryRefusal,
   (current: string, branch: string) => string
@@ -133,6 +137,56 @@ const ANCESTRY_REFUSAL: Record<
 
 const isAncestryRefusal = (status: string): status is AncestryRefusal =>
   Object.hasOwn(ANCESTRY_REFUSAL, status);
+
+/** Whether an "unrelated" answer's `pin` has the shape a run can send back. */
+const isRebasePin = (pin: unknown): pin is RebasePin => {
+  if (typeof pin !== "object" || pin === null) return false;
+  const p = pin as Record<string, unknown>;
+  return (
+    (p.headBranch === null || typeof p.headBranch === "string") &&
+    typeof p.headTip === "string" &&
+    p.headTip !== "" &&
+    typeof p.ontoTip === "string" &&
+    p.ontoTip !== ""
+  );
+};
+
+/** A pinned rebase's refusal is the WHOLE message, the marker and its reason
+ *  (Rust's `REBASE_PIN_STALE`, git/ops.rs) — keep the literal in step. Anchored:
+ *  git's conflict report can quote a commit subject that names the marker. */
+const REBASE_PIN_STALE_RE = /^REBASE_PIN_STALE:([a-z-]+)$/;
+
+type RebasePinStale = "head" | "onto-moved" | "onto-missing";
+
+/** Each pinned-rebase refusal's toast, named from the picked branch. */
+const REBASE_PIN_REFUSAL: Record<
+  RebasePinStale,
+  { kind: "info" | "error"; text: (branch: string) => string }
+> = {
+  head: { kind: "info", text: () => HEAD_MOVED_MESSAGE.rebase },
+  "onto-moved": {
+    kind: "info",
+    text: (branch) =>
+      `${branch} changed while the dialog was open — ${NOTHING_DONE.rebase}.`,
+  },
+  "onto-missing": {
+    kind: "error",
+    text: (branch) => ANCESTRY_REFUSAL.missing("", branch),
+  },
+};
+
+/** Toasts a confirmed Rebase's stale-pin refusal and returns true; any other
+ *  error, an unknown reason included, returns false with nothing shown. The
+ *  refusal is an ordinary `command` error whose message is the marker alone. */
+export function toastRebasePinRefusal(e: unknown, branch: string): boolean {
+  if (!isAppError(e) || e.kind !== "command") return false;
+  const reason = REBASE_PIN_STALE_RE.exec(e.message)?.[1];
+  if (reason === undefined || !Object.hasOwn(REBASE_PIN_REFUSAL, reason))
+    return false;
+  const refusal = REBASE_PIN_REFUSAL[reason as RebasePinStale];
+  toast[refusal.kind](refusal.text(branch));
+  return true;
+}
 
 /** Whether the merge the dialog would run joins an "unrelated" pick: HEAD's
  *  merge options must allow unrelated histories, and a fast-forward-only policy
@@ -181,7 +235,12 @@ export function BranchMergePickerDialog({
   repoPath: string;
   mode: PickerMode | null;
   onClose: () => void;
-  onRun: (mode: PickerMode, branch: string, options: MergeRunOptions) => void;
+  onRun: (
+    mode: PickerMode,
+    branch: string,
+    options: MergeRunOptions,
+    pin?: RebasePin,
+  ) => void;
   otherBranches: Branch[];
   currentLabel: string;
 }) {
@@ -270,9 +329,10 @@ export function BranchMergePickerDialog({
   }
 
   /** Whether HEAD left the identity a press read its verdict under, toasting
-   *  that nothing was merged or rebased: neither `git_merge` nor `git_rebase`
-   *  takes an expected tip, so that identity is the one pin the dialog can
-   *  hold. */
+   *  that nothing was merged or rebased. `git_merge` and a related Rebase take
+   *  no expected tip, so that identity is the one pin the dialog holds for
+   *  them; a confirmed Rebase also sends the verdict's pin, which the backend
+   *  re-checks under its lock. */
   function headMoved(
     repo: string,
     pressHead: RepoStatus["branch"],
@@ -383,6 +443,20 @@ export function BranchMergePickerDialog({
         onRun(runMode, branch, options);
         return;
       }
+      // The run sends this pin back for the backend to re-check, so it must
+      // name the HEAD the dialog labelled its confirm with.
+      const pin = verdict.pin;
+      if (!isRebasePin(pin)) {
+        toast.error(CHECK_FAILED_MESSAGE);
+        return;
+      }
+      if (pin.headBranch !== pressHead.name || pin.headTip !== pressHead.oid) {
+        toast.info(HEAD_MOVED_MESSAGE.rebase);
+        // The status cache is behind the backend here: re-read it so the
+        // dialog relabels before the next poll.
+        void queryClient.invalidateQueries({ queryKey: repoKeys.status(repo) });
+        return;
+      }
       const count = verdict.replayCount;
       if (count === undefined || !Number.isInteger(count) || count < 1) {
         toast.error(
@@ -409,7 +483,7 @@ export function BranchMergePickerDialog({
         own.asking = false;
       }
       if (!ok || !stillOwn() || headMoved(repo, pressHead, "rebase")) return;
-      onRun(runMode, branch, options);
+      onRun(runMode, branch, options, pin);
     } finally {
       if (press.current === own) press.current = null;
     }

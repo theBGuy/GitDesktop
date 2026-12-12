@@ -1210,7 +1210,7 @@ impl GitDesktopMcp {
         self.ensure_git_write()?;
         ensure_not_flag(&args.onto, "branch")?;
         let _promote = self.promote_gate().await?;
-        crate::git::ops::git_rebase_core(&self.state, self.repo.clone(), args.onto.clone())
+        crate::git::ops::git_rebase_core(&self.state, self.repo.clone(), args.onto.clone(), None)
             .await
             .map_err(app_err)?;
         ok_text(format!("rebased onto {}", args.onto))

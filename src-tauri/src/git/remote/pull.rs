@@ -138,11 +138,14 @@ async fn bare_pull_fallthrough(
 }
 
 /// Names a bare non-rebase pull's unrelated-histories refusal. Bare pull runs its own
-/// fetch, so there is no pinned tip: the verdict reads the upstream git resolves now.
-/// Only git's own merge-phase refusal, which exits 128, is renamed: a failed fetch exits
-/// 1 and is left alone, since it leaves the OLD tracking ref, which may well be
-/// unrelated. No branch or no upstream leaves git's own report. The split path is named in
-/// `pull_guard::merge_pinned` against the tip it pinned.
+/// fetch, so there is no pinned tip: the refusal is named only when this checkout's
+/// `FETCH_HEAD`, read after the pull, holds one for-merge record whose commit is the
+/// upstream's ([`crate::git::pull_guard::sole_fetched_upstream`]), and the verdict reads
+/// that commit; otherwise git's refusal stands, since the pull may have tried another
+/// branch. Only git's own merge-phase refusal, which exits 128, is renamed: a failed
+/// fetch exits 1 and is left alone, since it leaves the OLD tracking ref, which may well
+/// be unrelated. No branch or no upstream leaves git's own report. The split path is
+/// named in `pull_guard::merge_pinned` against the tip it pinned.
 async fn name_fallthrough_refusal(repo: &str, ff_only: bool, err: AppError) -> AppError {
     let refusal = if ff_only {
         crate::git::ops::FF_ONLY_REFUSAL
@@ -185,9 +188,13 @@ async fn name_fallthrough_refusal(repo: &str, ff_only: bool, err: AppError) -> A
         .or_else(|| upstream_ref.strip_prefix("refs/heads/"))
         .unwrap_or(&upstream_ref)
         .to_string();
+    let Some(theirs) = crate::git::pull_guard::sole_fetched_upstream(repo, &upstream_ref).await
+    else {
+        return err;
+    };
     crate::git::ops::name_unrelated(
         repo,
-        &upstream_ref,
+        &theirs,
         &branch,
         &upstream,
         crate::git::ops::UnrelatedRemote::Rev(&upstream_ref),
@@ -196,6 +203,10 @@ async fn name_fallthrough_refusal(repo: &str, ff_only: bool, err: AppError) -> A
     )
     .await
 }
+
+/// The test-only git version gate, shared with other modules' test rows.
+#[cfg(test)]
+pub(crate) use tests::git_at_least;
 
 #[cfg(test)]
 mod tests {
@@ -1782,6 +1793,98 @@ mod tests {
         }
     }
 
+    /// A repo whose `main` merges the local `side`, one commit ahead, from a
+    /// `[remote "."]` section whose fetch refspec writes `side` into the checked-out
+    /// `main`; under that refspec git reads main's upstream as `refs/heads/main` itself.
+    async fn dot_refspec_repo(base: &std::path::Path, name: &str) -> String {
+        let repo = base.join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "a.txt").await;
+        run(&repo_s, &["branch", "-M", "main"]).await;
+        run(&repo_s, &["switch", "-q", "-c", "side"]).await;
+        std::fs::write(repo.join("side.txt"), "side\n").unwrap();
+        run(&repo_s, &["add", "-A"]).await;
+        run(&repo_s, &["commit", "-qm", "side"]).await;
+        run(&repo_s, &["switch", "-q", "main"]).await;
+        run(&repo_s, &["config", "branch.main.remote", "."]).await;
+        run(&repo_s, &["config", "branch.main.merge", "refs/heads/side"]).await;
+        run(
+            &repo_s,
+            &[
+                "config",
+                "remote...fetch",
+                "+refs/heads/side:refs/heads/main",
+            ],
+        )
+        .await;
+        repo_s
+    }
+
+    /// A `[remote "."]` refspec into `refs/heads/` goes to bare pull before any transfer,
+    /// as every other remote's does: the fallback's own `git fetch` refuses to write the
+    /// checked-out branch, where bare pull's `--update-head-ok` fetch writes it.
+    #[tokio::test]
+    async fn the_fallback_leaves_a_local_section_s_heads_refspec_to_bare_pull() {
+        let (_guard, base) = temp_base("fb-dot-refspec");
+        let twin = dot_refspec_repo(&base, "twin").await;
+        let fetched = run_git_raw(Some(&twin), &["fetch"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(fetched.code, 128, "{}", fetched.stderr);
+        assert!(
+            fetched
+                .stderr
+                .to_lowercase()
+                .contains("refusing to fetch into"),
+            "{}",
+            fetched.stderr
+        );
+        // A fetch alone moves `main` without its files, so the side.txt cell tells bare
+        // pull's fast-forward of the working tree from a fetch that only wrote the ref.
+        let fetch_only = dot_refspec_repo(&base, "fetch-only").await;
+        run(&fetch_only, &["fetch", "--update-head-ok"]).await;
+        assert_eq!(
+            head_of(&fetch_only, "refs/heads/main").await,
+            head_of(&fetch_only, "refs/heads/side").await
+        );
+        assert!(!std::path::Path::new(&fetch_only).join("side.txt").exists());
+        for mode in ["ff-only", "merge"] {
+            for stash in [false, true] {
+                let repo = dot_refspec_repo(&base, &format!("app-{mode}-{stash}")).await;
+                let a = std::path::Path::new(&repo).join("a.txt");
+                if stash {
+                    std::fs::write(&a, "dirty\n").unwrap();
+                }
+                let (pulled, log) = spawn_logged(pull_via(stash, &repo, mode)).await;
+                if let Err(err) = &pulled {
+                    panic!("{mode} stash={stash}: {err:?}");
+                }
+                assert_eq!(route_of(&log), "L", "{mode} stash={stash}");
+                assert_eq!(
+                    head_of(&repo, "refs/heads/main").await,
+                    head_of(&repo, "refs/heads/side").await,
+                    "{mode} stash={stash}"
+                );
+                let side = std::path::Path::new(&repo).join("side.txt");
+                assert_eq!(
+                    std::fs::read_to_string(&side).ok().as_deref(),
+                    Some("side\n"),
+                    "{mode} stash={stash}"
+                );
+                let status = run(&repo, &["status", "--porcelain"]).await;
+                assert!(
+                    !status.lines().any(|l| l.starts_with('D')),
+                    "{mode} stash={stash}: {status}"
+                );
+                if stash {
+                    assert_eq!(std::fs::read_to_string(&a).unwrap(), "dirty\n");
+                    assert!(run(&repo, &["stash", "list"]).await.trim().is_empty());
+                }
+            }
+        }
+    }
+
     /// Configures both twins' `origin` as an Other-class remote: `tags` adds an explicit
     /// tag refspec beside the stock one; `custom` keeps only a refspec for the origin's
     /// `other` branch into a custom namespace, so no tracking ref maps the checked-out
@@ -1940,13 +2043,14 @@ mod tests {
             let url = format!("file://{}", missing.to_string_lossy().replace('\\', "/"));
             let hook = std::path::Path::new(&twins.app).join(".git/hooks/reference-transaction");
             std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            let quoted = sh_quote(&url);
             crate::test_exec::write_executable(
                 &hook,
                 &format!(
                     "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\n\
                      while read -r old new ref; do\n  \
                      if [ \"$ref\" = refs/remotes/origin/main ]; then\n    \
-                     git config remote.origin.url '{url}'\n  fi\ndone\nexit 0\n"
+                     git config remote.origin.url {quoted}\n  fi\ndone\nexit 0\n"
                 ),
             );
             twins
@@ -2887,6 +2991,637 @@ mod tests {
         }
     }
 
+    const SUBTREE_TWOHEAD: &[(&str, &str)] = &[("pull.twohead", "subtree")];
+    const SUBTREE_OPTIONS: &[(&str, &str)] = &[("branch.main.mergeoptions", "-s subtree")];
+
+    /// One pull with nothing incoming under a subtree setting.
+    struct UpToDatePull<'a> {
+        row: &'a str,
+        mode: &'a str,
+        config: &'a [(&'a str, &'a str)],
+        /// A local commit, the origin not advanced: HEAD strictly ahead.
+        ahead: bool,
+        /// An Other-class remote of this shape, so the fallback merges itself.
+        other: Option<&'a str>,
+        stash: bool,
+        route: &'a str,
+        /// The bare twin's pull of the same state exits 0 too.
+        bare: bool,
+    }
+
+    /// A pull with nothing incoming under a subtree setting runs the merge and gets git's
+    /// "Already up to date" answer, as bare `git pull` does: HEAD unmoved, no merge commit,
+    /// and on the autostash core the dirty edit back with nothing stashed.
+    async fn up_to_date_pull_row(p: UpToDatePull<'_>) {
+        let row = format!("{} stash={}", p.row, p.stash);
+        let id = p.row.split(' ').next().unwrap();
+        let slug = format!("ffnoop-{id}-{}-{}", p.mode, p.stash);
+        let twins = Twins::new(&slug, p.config, p.ahead).await;
+        if let Some(shape) = p.other {
+            other_class_remote(&twins, shape).await;
+        }
+        if p.stash {
+            std::fs::write(std::path::Path::new(&twins.app).join("a.txt"), "dirty\n").unwrap();
+        }
+        let head = head_of(&twins.app, "HEAD").await;
+        let upstream = head_of(&twins.app, "origin/main").await;
+        if p.ahead {
+            let contained = ["merge-base", "--is-ancestor", "origin/main", "HEAD"];
+            let inside = run_git_raw(Some(&twins.app), &contained, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+            assert_eq!(inside.code, 0, "{row}: premise, HEAD holds the upstream");
+            assert_ne!(upstream, head, "{row}: premise, HEAD strictly ahead");
+        } else {
+            assert_eq!(upstream, head, "{row}: premise, equal tips");
+        }
+        let (pulled, log) = spawn_logged(twins.pull(p.stash, p.mode)).await;
+        assert_eq!(head_of(&twins.app, "HEAD").await, head, "{row}: {pulled:?}");
+        assert!(parent_count(&twins.app).await < 2, "{row}: no merge commit");
+        if p.stash {
+            let dirty = std::fs::read(std::path::Path::new(&twins.app).join("a.txt"));
+            assert_eq!(dirty.unwrap(), b"dirty\n", "{row}");
+            assert_eq!(run(&twins.app, &["stash", "list"]).await, "", "{row}");
+        }
+        let merged = log
+            .iter()
+            .any(|argv| git_words(argv).first().is_some_and(|a| a == "merge"));
+        assert!(merged, "{row}: the merge runs: {log:?}");
+        pulled.unwrap_or_else(|e| panic!("{row}: {e}"));
+        assert_eq!(route_of(&log), p.route, "{row}");
+        if p.bare {
+            let bare = twins.bare_pull(p.mode).await;
+            assert_eq!(bare.code, 0, "{row}: {}", bare.full_failure_text());
+        }
+    }
+
+    /// P1 and P5: an `--ff-only` pull at equal tips under `pull.twohead`, on the split
+    /// path, and bare pull's "Already up to date" answer in the same state.
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_p1_plain() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "P1 twohead equal",
+            mode: "ff-only",
+            config: SUBTREE_TWOHEAD,
+            ahead: false,
+            other: None,
+            stash: false,
+            route: "split",
+            bare: true,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_p1_stash() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "P1 twohead equal",
+            mode: "ff-only",
+            config: SUBTREE_TWOHEAD,
+            ahead: false,
+            other: None,
+            stash: true,
+            route: "split",
+            bare: false,
+        })
+        .await;
+    }
+
+    /// P2 and P5: P1 under `branch.main.mergeoptions`.
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_p2_plain() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "P2 mergeoptions equal",
+            mode: "ff-only",
+            config: SUBTREE_OPTIONS,
+            ahead: false,
+            other: None,
+            stash: false,
+            route: "split",
+            bare: true,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_p2_stash() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "P2 mergeoptions equal",
+            mode: "ff-only",
+            config: SUBTREE_OPTIONS,
+            ahead: false,
+            other: None,
+            stash: true,
+            route: "split",
+            bare: false,
+        })
+        .await;
+    }
+
+    /// P3: P1 on an Other-class remote, at the fallback's own merge.
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_p3_plain() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "P3 twohead equal tags",
+            mode: "ff-only",
+            config: SUBTREE_TWOHEAD,
+            ahead: false,
+            other: Some("tags"),
+            stash: false,
+            route: "fetch",
+            bare: false,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_p3_stash() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "P3 twohead equal tags",
+            mode: "ff-only",
+            config: SUBTREE_TWOHEAD,
+            ahead: false,
+            other: Some("tags"),
+            stash: true,
+            route: "fetch",
+            bare: false,
+        })
+        .await;
+    }
+
+    /// P4: a branch strictly ahead of its upstream.
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_p4_plain() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "P4 twohead ahead",
+            mode: "ff-only",
+            config: SUBTREE_TWOHEAD,
+            ahead: true,
+            other: None,
+            stash: false,
+            route: "split",
+            bare: false,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_p4_stash() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "P4 twohead ahead",
+            mode: "ff-only",
+            config: SUBTREE_TWOHEAD,
+            ahead: true,
+            other: None,
+            stash: true,
+            route: "split",
+            bare: false,
+        })
+        .await;
+    }
+
+    /// M1 and M6: a merge-mode pull at equal tips under `pull.twohead`, on the split
+    /// path, and bare `git pull --no-rebase`'s "Already up to date" answer in the same
+    /// state.
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m1_plain() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M1 twohead equal",
+            mode: "merge",
+            config: SUBTREE_TWOHEAD,
+            ahead: false,
+            other: None,
+            stash: false,
+            route: "split",
+            bare: true,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m1_stash() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M1 twohead equal",
+            mode: "merge",
+            config: SUBTREE_TWOHEAD,
+            ahead: false,
+            other: None,
+            stash: true,
+            route: "split",
+            bare: false,
+        })
+        .await;
+    }
+
+    /// M2: M1 under `branch.main.mergeoptions`.
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m2_plain() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M2 mergeoptions equal",
+            mode: "merge",
+            config: SUBTREE_OPTIONS,
+            ahead: false,
+            other: None,
+            stash: false,
+            route: "split",
+            bare: false,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m2_stash() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M2 mergeoptions equal",
+            mode: "merge",
+            config: SUBTREE_OPTIONS,
+            ahead: false,
+            other: None,
+            stash: true,
+            route: "split",
+            bare: false,
+        })
+        .await;
+    }
+
+    /// M3 and M6: M1 and M2 on a branch strictly ahead of its upstream.
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m3_twohead_plain(
+    ) {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M3 twohead ahead",
+            mode: "merge",
+            config: SUBTREE_TWOHEAD,
+            ahead: true,
+            other: None,
+            stash: false,
+            route: "split",
+            bare: true,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m3_twohead_stash(
+    ) {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M3 twohead ahead",
+            mode: "merge",
+            config: SUBTREE_TWOHEAD,
+            ahead: true,
+            other: None,
+            stash: true,
+            route: "split",
+            bare: false,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m3_options_plain(
+    ) {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M3 mergeoptions ahead",
+            mode: "merge",
+            config: SUBTREE_OPTIONS,
+            ahead: true,
+            other: None,
+            stash: false,
+            route: "split",
+            bare: false,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m3_options_stash(
+    ) {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M3 mergeoptions ahead",
+            mode: "merge",
+            config: SUBTREE_OPTIONS,
+            ahead: true,
+            other: None,
+            stash: true,
+            route: "split",
+            bare: false,
+        })
+        .await;
+    }
+
+    /// M4: M1 on an Other-class remote, at the fallback's own merge, equal and ahead.
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m4_equal_plain()
+    {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M4 twohead equal tags",
+            mode: "merge",
+            config: SUBTREE_TWOHEAD,
+            ahead: false,
+            other: Some("tags"),
+            stash: false,
+            route: "fetch",
+            bare: false,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m4_equal_stash()
+    {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M4 twohead equal tags",
+            mode: "merge",
+            config: SUBTREE_TWOHEAD,
+            ahead: false,
+            other: Some("tags"),
+            stash: true,
+            route: "fetch",
+            bare: false,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m4_ahead_plain()
+    {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M4 twohead ahead tags",
+            mode: "merge",
+            config: SUBTREE_TWOHEAD,
+            ahead: true,
+            other: Some("tags"),
+            stash: false,
+            route: "fetch",
+            bare: false,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m4_ahead_stash()
+    {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M4 twohead ahead tags",
+            mode: "merge",
+            config: SUBTREE_TWOHEAD,
+            ahead: true,
+            other: Some("tags"),
+            stash: true,
+            route: "fetch",
+            bare: false,
+        })
+        .await;
+    }
+
+    const SUBTREE_NO_FF: &[(&str, &str)] = &[("pull.twohead", "subtree"), ("pull.ff", "false")];
+
+    /// M5: M1 with `pull.ff=false`, which stands the split path down to the fallback's own
+    /// merge. At equal tips git answers "Already up to date" with or without `--no-ff`, so
+    /// the flag is pinned by the ff-false row of `the_fallback_lands_what_bare_pull_lands`.
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m5_plain() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M5 twohead no-ff equal",
+            mode: "merge",
+            config: SUBTREE_NO_FF,
+            ahead: false,
+            other: None,
+            stash: false,
+            route: "fetch",
+            bare: false,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_pull_under_a_subtree_setting_gets_gits_up_to_date_answer_m5_stash() {
+        up_to_date_pull_row(UpToDatePull {
+            row: "M5 twohead no-ff equal",
+            mode: "merge",
+            config: SUBTREE_NO_FF,
+            ahead: false,
+            other: None,
+            stash: true,
+            route: "fetch",
+            bare: false,
+        })
+        .await;
+    }
+
+    /// A conflicted `merge clash` in `dir`, HEAD then one commit further on `main`.
+    async fn conflicted_merge(dir: &str) {
+        run(dir, &["switch", "-q", "-c", "clash"]).await;
+        commit_file(dir, "a.txt", "clash\n", "clash").await;
+        run(dir, &["switch", "-q", "main"]).await;
+        commit_file(dir, "a.txt", "mine\n", "mine").await;
+        let merge = run_git_raw(Some(dir), &["merge", "clash"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(merge.code, 1, "a conflicted merge");
+    }
+
+    /// git's refusal of a pull over unmerged entries.
+    const PULL_BLOCKED: &str = "Pulling is not possible because you have unmerged files";
+
+    /// M7: a merge-mode pull, HEAD ahead of its upstream under `pull.twohead`, with an
+    /// unfinished merge: the plain core stands down to bare pull (route `L`), which
+    /// refuses as the twin's does; the autostash core refuses mid-operation before any
+    /// fetch or stash. Nothing moves.
+    async fn blocked_merge_pull_row(stash: bool) {
+        let row = format!("M7 blocked stash={stash}");
+        let twins = Twins::new(&format!("ffnoop-M7-{stash}"), SUBTREE_TWOHEAD, true).await;
+        conflicted_merge(&twins.app).await;
+        conflicted_merge(&twins.bare).await;
+        let head = head_of(&twins.app, "HEAD").await;
+        let contained = ["merge-base", "--is-ancestor", "origin/main", "HEAD"];
+        let premise = run_git_raw(Some(&twins.app), &contained, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(premise.code, 0, "{row}: premise, HEAD holds the upstream");
+        let marker = ["rev-parse", "-q", "--verify", "MERGE_HEAD"];
+        let mid_op = crate::git::ops::refuse_mid_op(&twins.app).await;
+        let (pulled, log) = spawn_logged(twins.pull(stash, "merge")).await;
+        let route = route_of(&log);
+        assert_eq!(
+            head_of(&twins.app, "HEAD").await,
+            head,
+            "{row} {route}: {pulled:?}"
+        );
+        let kept = run_git_raw(Some(&twins.app), &marker, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(kept.code, 0, "{row} {route}: the merge stays");
+        let err = pulled.expect_err(&row).to_string();
+        let subtree = crate::git::ignored_guard::subtree_refusal("Pull").to_string();
+        assert_ne!(err, subtree, "{row} {route}");
+        if stash {
+            assert_eq!(err, mid_op.unwrap_err().to_string(), "{row} {route}");
+            let pulls = log.iter().filter(|argv| {
+                git_words(argv)
+                    .first()
+                    .is_some_and(|a| a == "pull" || a == "fetch" || a == "stash")
+            });
+            assert_eq!(pulls.count(), 0, "{row}: no fetch, pull or stash: {route}");
+        } else {
+            assert!(err.contains(PULL_BLOCKED), "{row} {route}: {err}");
+            assert_eq!(route, "L", "{row}");
+            let bare = twins.bare_pull("merge").await;
+            assert_ne!(bare.code, 0, "{row}: bare pull");
+            let text = bare.full_failure_text();
+            assert!(text.contains(PULL_BLOCKED), "{row}: bare pull: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_up_to_date_merge_pull_under_a_subtree_setting_stands_down_to_bare_pull_m7_plain(
+    ) {
+        blocked_merge_pull_row(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_blocked_up_to_date_merge_pull_under_a_subtree_setting_is_refused_mid_operation_m7_stash(
+    ) {
+        blocked_merge_pull_row(true).await;
+    }
+
+    /// Where `other`, the second merge entry, points when the app pulls.
+    #[derive(Clone, Copy, Debug)]
+    enum OtherHead {
+        /// main's new tip: both records are one commit.
+        Same,
+        /// The seed, the app's HEAD, while main advances: inside HEAD and inside main.
+        Held,
+        /// The app's own local commit, pushed from the app, while main advances: inside
+        /// HEAD and NOT inside main's new tip, so only git's reduction against HEAD makes
+        /// it one head.
+        Own,
+    }
+
+    /// A two-entry merge-mode pull under `pull.octopus=subtree` whose fetched heads git's
+    /// merge reduces to one: the app reads no `pull.octopus` and runs bare pull once;
+    /// `Same` and `Held` fast-forward to main's tip, `Own` merges it into the local commit.
+    async fn reducible_two_head_pull_row(other: OtherHead, stash: bool) {
+        let row = format!("{other:?} stash={stash}");
+        let own = matches!(other, OtherHead::Own);
+        let slug = format!("octo-reduce-{other:?}-{stash}");
+        let twins = Twins::new(&slug, &[("pull.octopus", "subtree")], own).await;
+        let head = head_of(&twins.app, "HEAD").await;
+        match other {
+            OtherHead::Same => {
+                twins.upstream_moves(false).await;
+                run(
+                    &twins.work,
+                    &["push", "-q", "origin", "HEAD:refs/heads/other"],
+                )
+                .await;
+            }
+            OtherHead::Held => {
+                assert_eq!(
+                    head_of(&twins.work, "HEAD").await,
+                    head,
+                    "{row}: premise, seed"
+                );
+                run(
+                    &twins.work,
+                    &["push", "-q", "origin", "HEAD:refs/heads/other"],
+                )
+                .await;
+                twins.upstream_moves(false).await;
+            }
+            OtherHead::Own => {
+                run(
+                    &twins.app,
+                    &["push", "-q", "origin", "HEAD:refs/heads/other"],
+                )
+                .await;
+                twins.upstream_moves(false).await;
+            }
+        }
+        let tip = head_of(&twins.work, "HEAD").await;
+        for clone in [&twins.app, &twins.bare] {
+            run(
+                clone,
+                &["config", "--add", "branch.main.merge", "refs/heads/other"],
+            )
+            .await;
+            let entries = run(clone, &["config", "--get-all", "branch.main.merge"]).await;
+            assert_eq!(
+                entries.lines().count(),
+                2,
+                "{row}: premise, two merge entries"
+            );
+        }
+        run(&twins.bare, &["fetch", "-q", "origin"]).await;
+        assert_eq!(
+            for_merge_count(&twins.bare).await,
+            2,
+            "{row}: premise, two for-merge records"
+        );
+        let other_id = head_of(&twins.bare, "origin/other").await;
+        let ancestry = |a: String, b: String| {
+            let dir = twins.bare.clone();
+            async move {
+                let argv = ["merge-base", "--is-ancestor", a.as_str(), b.as_str()];
+                run_git_raw(Some(&dir), &argv, TEST_GIT_HANG_GUARD)
+                    .await
+                    .unwrap()
+                    .code
+            }
+        };
+        match other {
+            OtherHead::Same => assert_eq!(other_id, tip, "{row}: premise, one commit"),
+            OtherHead::Held => assert_eq!(other_id, head, "{row}: premise, HEAD's own id"),
+            OtherHead::Own => {
+                assert_eq!(other_id, head, "{row}: premise, HEAD's own id");
+                let inside = ancestry(other_id.clone(), tip.clone()).await;
+                assert_eq!(inside, 1, "{row}: premise, other no ancestor of main's tip");
+                let back = ancestry(tip.clone(), other_id.clone()).await;
+                assert_eq!(back, 1, "{row}: premise, main's tip no ancestor of other");
+            }
+        }
+        let (pulled, log) = spawn_logged(twins.pull(stash, "merge")).await;
+        if own {
+            assert_eq!(parent_count(&twins.app).await, 2, "{row}: {pulled:?}");
+            assert_eq!(head_of(&twins.app, "HEAD^1").await, head, "{row}");
+            assert_eq!(head_of(&twins.app, "HEAD^2").await, tip, "{row}");
+        } else {
+            assert_eq!(head_of(&twins.app, "HEAD").await, tip, "{row}: {pulled:?}");
+        }
+        assert_eq!(pulls(&log), 1, "{row}: {log:?}");
+        pulled.unwrap_or_else(|e| panic!("{row}: {e}"));
+    }
+
+    #[tokio::test]
+    async fn pull_octopus_subtree_lets_a_reducible_two_head_pull_through_same_plain() {
+        reducible_two_head_pull_row(OtherHead::Same, false).await;
+    }
+
+    #[tokio::test]
+    async fn pull_octopus_subtree_lets_a_reducible_two_head_pull_through_same_stash() {
+        reducible_two_head_pull_row(OtherHead::Same, true).await;
+    }
+
+    #[tokio::test]
+    async fn pull_octopus_subtree_lets_a_reducible_two_head_pull_through_held_plain() {
+        reducible_two_head_pull_row(OtherHead::Held, false).await;
+    }
+
+    #[tokio::test]
+    async fn pull_octopus_subtree_lets_a_reducible_two_head_pull_through_held_stash() {
+        reducible_two_head_pull_row(OtherHead::Held, true).await;
+    }
+
+    #[tokio::test]
+    async fn pull_octopus_subtree_lets_a_reducible_two_head_pull_through_own_plain() {
+        reducible_two_head_pull_row(OtherHead::Own, false).await;
+    }
+
+    #[tokio::test]
+    async fn pull_octopus_subtree_lets_a_reducible_two_head_pull_through_own_stash() {
+        reducible_two_head_pull_row(OtherHead::Own, true).await;
+    }
+
     /// At the fallback's own merge (`merge_fetched`): an Other-class remote's pull is
     /// refused after the fallback's fetch, with no bare pull.
     #[tokio::test]
@@ -2995,39 +3730,103 @@ mod tests {
         }
     }
 
-    /// `pull.octopus` names the strategy of a pull with two merge heads: refused at the
-    /// check before bare pull, after the fallback's fetch marked both.
+    /// A merge-mode pull of two independent heads under `pull.octopus=subtree` is left to
+    /// git, whose subtree strategy fails before merging: one bare pull runs, and git's
+    /// own failure, not the app's subtree refusal, comes back with HEAD, the index and the
+    /// tracked content as they were and no `MERGE_HEAD`.
     #[tokio::test]
-    async fn pull_octopus_subtree_refuses_a_two_head_pull() {
-        for stash in [false, true] {
-            let row = format!("stash={stash}");
-            let twins = Twins::new(
-                &format!("sub-octo-{stash}"),
-                &[("pull.octopus", "subtree")],
-                false,
-            )
-            .await;
-            run(&twins.work, &["switch", "-qc", "other"]).await;
-            commit_file(&twins.work, "o.txt", "o\n", "other side").await;
-            run(&twins.work, &["push", "-q", "origin", "other"]).await;
-            run(&twins.work, &["switch", "-q", "main"]).await;
-            twins.upstream_moves(false).await;
+    async fn pull_octopus_subtree_leaves_a_two_head_pull_to_gits_own_failure() {
+        let twins = Twins::new("octo-indep", &[("pull.octopus", "subtree")], false).await;
+        let seed = head_of(&twins.app, "HEAD").await;
+        run(&twins.work, &["switch", "-qc", "other"]).await;
+        commit_file(&twins.work, "o.txt", "o\n", "other side").await;
+        run(&twins.work, &["push", "-q", "origin", "other"]).await;
+        run(&twins.work, &["switch", "-q", "main"]).await;
+        twins.upstream_moves(false).await;
+        let (tip, other) = (
+            head_of(&twins.work, "main").await,
+            head_of(&twins.work, "other").await,
+        );
+        for (a, b, what) in [
+            (&tip, &other, "main's tip no ancestor of other"),
+            (&other, &tip, "other no ancestor of main's tip"),
+            (&tip, &seed, "main's tip not in HEAD"),
+            (&other, &seed, "other not in HEAD"),
+        ] {
+            let argv = ["merge-base", "--is-ancestor", a.as_str(), b.as_str()];
+            let code = run_git_raw(Some(&twins.work), &argv, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap()
+                .code;
+            assert_eq!(code, 1, "premise: {what}");
+        }
+        for clone in [&twins.app, &twins.bare] {
             run(
-                &twins.app,
+                clone,
                 &["config", "--add", "branch.main.merge", "refs/heads/other"],
             )
             .await;
-            let head = head_of(&twins.app, "HEAD").await;
-            let (pulled, log) = spawn_logged(twins.pull(stash, "merge")).await;
-            let err = pulled.expect_err(&row);
-            assert!(matches!(err, AppError::Command(_)), "{row}: {err:?}");
-            assert_eq!(
-                err.to_string(),
-                crate::git::ignored_guard::subtree_refusal("Pull").to_string(),
-                "{row}"
-            );
-            assert_eq!(head_of(&twins.app, "HEAD").await, head, "{row}");
-            assert_eq!(pulls(&log), 0, "{row}: {log:?}");
+        }
+        let entries = run(&twins.app, &["config", "--get-all", "branch.main.merge"]).await;
+        assert_eq!(entries.lines().count(), 2, "premise: two merge entries");
+        // A third clone of the same origin and HEAD with `pull.octopus` unset completes the
+        // same bare pull, so the failure below is the setting's.
+        let url = run(&twins.app, &["remote", "get-url", "origin"]).await;
+        let base = twins.base.to_string_lossy().into_owned();
+        let clone = [
+            "-c",
+            "core.autocrlf=false",
+            "clone",
+            "-q",
+            url.trim(),
+            "unset",
+        ];
+        run(&base, &clone).await;
+        let unset = twins.base.join("unset").to_string_lossy().into_owned();
+        for (key, value) in [("user.email", "t@t.local"), ("user.name", "T")] {
+            run(&unset, &["config", key, value]).await;
+        }
+        run(&unset, &["reset", "-q", "--hard", &seed]).await;
+        run(
+            &unset,
+            &["config", "--add", "branch.main.merge", "refs/heads/other"],
+        )
+        .await;
+        let plain = ["pull", "-q", "--no-rebase"];
+        let done = run_git_raw(Some(&unset), &plain, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(done.code, 0, "premise: {}", done.full_failure_text());
+        let marker = ["rev-parse", "-q", "--verify", "MERGE_HEAD"];
+        let merging = |repo: String| async move {
+            run_git_raw(Some(&repo), &marker, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap()
+                .code
+                == 0
+        };
+        let bare_head = head_of(&twins.bare, "HEAD").await;
+        let bare = twins.bare_pull("merge").await;
+        assert_eq!(
+            for_merge_count(&twins.bare).await,
+            2,
+            "premise: two for-merge records"
+        );
+        assert_ne!(bare.code, 0, "premise: bare pull fails");
+        assert_eq!(head_of(&twins.bare, "HEAD").await, bare_head, "premise");
+        assert!(!merging(twins.bare.clone()).await, "premise: no MERGE_HEAD");
+        let head = head_of(&twins.app, "HEAD").await;
+        let index = run(&twins.app, &["ls-files", "-s"]).await;
+        let status = run(&twins.app, &["status", "--porcelain=v1"]).await;
+        let (pulled, log) = spawn_logged(twins.pull(false, "merge")).await;
+        assert_eq!(head_of(&twins.app, "HEAD").await, head, "{pulled:?}");
+        assert!(!merging(twins.app.clone()).await, "no MERGE_HEAD");
+        assert_eq!(run(&twins.app, &["ls-files", "-s"]).await, index);
+        assert_eq!(run(&twins.app, &["status", "--porcelain=v1"]).await, status);
+        assert_eq!(pulls(&log), 1, "{log:?}");
+        match pulled.expect_err("git's own failure") {
+            AppError::Git { code, stderr } => assert_ne!(code, 0, "{stderr}"),
+            other => panic!("expected git's own failure, got {other:?}"),
         }
     }
 
@@ -3588,16 +4387,24 @@ mod tests {
         (guard, work_s, clone_s)
     }
 
+    /// git's `merge-base --is-ancestor` verdict: exit 0 is true and exit 1 false; any other
+    /// exit is no verdict and panics with git's report.
     async fn is_ancestor(repo: &str, ancestor: &str, of: &str) -> bool {
-        crate::git::runner::run_git_raw(
+        let out = crate::git::runner::run_git_raw(
             Some(repo),
             &["merge-base", "--is-ancestor", ancestor, of],
             TEST_GIT_HANG_GUARD,
         )
         .await
-        .unwrap()
-        .code
-            == 0
+        .unwrap();
+        match out.code {
+            0 => true,
+            1 => false,
+            code => panic!(
+                "merge-base --is-ancestor {ancestor} {of} exited {code}: {}",
+                out.stderr
+            ),
+        }
     }
 
     async fn assert_untouched(repo: &str, head: &str) {
@@ -4103,6 +4910,115 @@ mod tests {
         }
     }
 
+    /// The origin holds `old` on a root of its own and `release` (release-1, then
+    /// release-2 pushed after the clone). The clone's main merges `old` then `release`, and
+    /// `old` is deleted on the origin after the clone fetched it; a tag refspec keeps
+    /// every fetch from pruning the stale `origin/old`. Under `shares_release` main is
+    /// release-1 plus local-1, diverged from `release`; otherwise local-1 on a root of
+    /// its own.
+    async fn stale_unrelated_first_clone(
+        tag: &str,
+        shares_release: bool,
+    ) -> (tempfile::TempDir, String) {
+        let (guard, base) = temp_base(tag);
+        let base_s = base.to_string_lossy().into_owned();
+        let url = format!(
+            "file://{}",
+            base.join("origin.git").to_string_lossy().replace('\\', "/")
+        );
+        run(
+            &base_s,
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        )
+        .await;
+        run(&base_s, &["init", "-q", "-b", "release", "work"]).await;
+        let work = base.join("work").to_string_lossy().into_owned();
+        configure_fixture(&work).await;
+        commit_file(&work, "r1.txt", "1\n", "release-1").await;
+        run(&work, &["remote", "add", "origin", &url]).await;
+        run(&work, &["push", "-q", "origin", "release"]).await;
+        run(&work, &["switch", "-q", "--orphan", "old"]).await;
+        commit_file(&work, "o.txt", "o\n", "old root").await;
+        run(&work, &["push", "-q", "origin", "old"]).await;
+        let clone_argv = ["-c", "core.autocrlf=false", "clone", "-q", "-b", "release"];
+        let mut argv = clone_argv.to_vec();
+        argv.extend([url.as_str(), "app"]);
+        run(&base_s, &argv).await;
+        let app = base.join("app").to_string_lossy().into_owned();
+        configure_fixture(&app).await;
+        if shares_release {
+            run(&app, &["switch", "-q", "-c", "main"]).await;
+        } else {
+            run(&app, &["switch", "-q", "--orphan", "main"]).await;
+        }
+        commit_file(&app, "l1.txt", "1\n", "local-1").await;
+        run(&app, &["config", "branch.main.remote", "origin"]).await;
+        run(&app, &["config", "branch.main.merge", "refs/heads/old"]).await;
+        run(
+            &app,
+            &["config", "--add", "branch.main.merge", "refs/heads/release"],
+        )
+        .await;
+        fetch_tags_too(&app).await;
+        run(&work, &["switch", "-q", "release"]).await;
+        commit_file(&work, "r2.txt", "2\n", "release-2").await;
+        run(&work, &["push", "-q", "origin", "release"]).await;
+        run(&work, &["push", "-q", "origin", "--delete", "old"]).await;
+        (guard, app)
+    }
+
+    /// Bare pull merges the surviving entry's record, not the stale first entry's tip, so
+    /// its refusal is named only when that record is the upstream's commit: here it is
+    /// not, and git's own refusal stands in both modes rather than naming `origin/old`.
+    #[tokio::test]
+    async fn a_bare_pull_refusal_is_named_only_for_the_branch_it_tried() {
+        for (mode, shares_release, refusal) in [
+            ("ff-only", true, crate::git::ops::FF_ONLY_REFUSAL),
+            ("merge", false, crate::git::ops::UNRELATED_MERGE_REFUSAL),
+        ] {
+            let (_guard, app) =
+                stale_unrelated_first_clone(&format!("cr15-{mode}"), shares_release).await;
+            let unrelated = run_git_raw(
+                Some(&app),
+                &["merge-base", "HEAD", "refs/remotes/origin/old"],
+                TEST_GIT_HANG_GUARD,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                unrelated.code, 1,
+                "{mode}: HEAD shares no history with origin/old"
+            );
+            assert!(
+                resolves(&app, "refs/remotes/origin/old").await,
+                "{mode}: origin/old resolves"
+            );
+            let head = head_of(&app, "HEAD").await;
+            let (result, log) = spawn_logged(git_pull_core(
+                &AppState::default(),
+                app.clone(),
+                mode.into(),
+            ))
+            .await;
+            assert_eq!(route_of(&log), "X", "{mode}: route");
+            assert_eq!(pulls(&log), 1, "{mode}: one bare pull");
+            assert_eq!(head_of(&app, "HEAD").await, head, "{mode}");
+            assert!(
+                resolves(&app, "refs/remotes/origin/old").await,
+                "{mode}: the stale tip still resolves"
+            );
+            let err = result.expect_err("git refuses");
+            let AppError::Git { code, stderr } = &err else {
+                panic!("{mode}: expected git's own report, got {err:?}");
+            };
+            assert_eq!(*code, 128, "{mode}: {stderr}");
+            assert!(
+                crate::git::ops::carries_refusal(stderr, refusal),
+                "{mode}: {stderr}"
+            );
+        }
+    }
+
     /// A tracking ref fetched earlier from an unrelated repository, then a remote URL
     /// that can't be read: the pull fails in its fetch, before any merge, and that
     /// failure keeps git's own report on both arms and in both modes.
@@ -4133,6 +5049,20 @@ mod tests {
         }
     }
 
+    /// `text` as one POSIX shell word: single-quoted, each apostrophe closed, escaped and
+    /// reopened, so a temp path with a space or an apostrophe reaches `sh` whole.
+    fn sh_quote(text: &str) -> String {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+
+    /// Pins the quoted text; the rows that pass `sh_quote` output to `sh` are what run it
+    /// through a shell.
+    #[test]
+    fn sh_quote_keeps_one_word() {
+        assert_eq!(sh_quote("a b"), "'a b'");
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
+    }
+
     /// Bare pull's failed fetch exits 1 even when its output carries git's exact
     /// unrelated-histories line (here an upload-pack that prints it), so it is never
     /// renamed.
@@ -4146,7 +5076,11 @@ mod tests {
             "#!/bin/sh\necho 'fatal: refusing to merge unrelated histories' >&2\nexit 1\n",
         );
         let script_s = script.to_string_lossy().replace('\\', "/");
-        run(&mine, &["config", "remote.origin.uploadpack", &script_s]).await;
+        run(
+            &mine,
+            &["config", "remote.origin.uploadpack", &sh_quote(&script_s)],
+        )
+        .await;
         let err = git_pull_core(&AppState::default(), mine.clone(), "merge".into())
             .await
             .expect_err("the fetch fails");
@@ -4295,6 +5229,14 @@ mod tests {
         log.iter()
             .filter(|argv| git_words(argv).first().is_some_and(|a| a == "pull"))
             .count()
+    }
+
+    /// How many reads of `branch`'s merge list (`config -z --get-all`) a spawn log holds,
+    /// so a row's zero counts are read from a log the guard wrote.
+    fn merge_list_reads(log: &[Vec<String>], branch: &str) -> usize {
+        let key = format!("branch.{branch}.merge");
+        let want = ["config", "-z", "--get-all", key.as_str()];
+        log.iter().filter(|argv| git_words(argv) == want).count()
     }
 
     /// The premises of an untracked target: git resolves no upstream for HEAD and the
@@ -4488,6 +5430,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A sole explicitly empty merge entry is the entry `HEAD`, which git's fetch takes
+    /// from the remote's HEAD (measured, git 2.51.1): with that head on an unrelated root,
+    /// the guard asks before replaying the whole branch, naming `origin/HEAD`.
+    #[tokio::test]
+    async fn a_sole_empty_merge_entry_onto_an_unrelated_root_asks_before_replaying() {
+        let (_guard, work, clone) = single_branch_clone("empty-sole-unrelated").await;
+        run(&clone, &["config", "branch.topic.merge", ""]).await;
+        assert_untracked(&clone, "refs/heads/topic").await;
+        push_unrelated(&work, "HEAD:refs/heads/main").await;
+        let head = head_of(&clone, "HEAD").await;
+        let (answer, log) = spawn_logged(pull_via(false, &clone, "rebase")).await;
+        assert_eq!(head_of(&clone, "HEAD").await, head, "{answer:?}");
+        assert!(merge_list_reads(&log, "topic") > 0, "{log:?}");
+        assert_eq!(pulls(&log), 0, "{answer:?} {log:?}");
+        assert_eq!(rebases(&log), 0, "{answer:?} {log:?}");
+        let Err(AppError::PullRebaseWouldReplay(would)) = &answer else {
+            panic!("expected the replay question, got {answer:?}");
+        };
+        let history = run(&clone, &["rev-list", "--count", "HEAD"]).await;
+        assert_eq!(would.count.to_string(), history.trim());
+        assert_eq!(would.upstream, "origin/HEAD");
+    }
+
+    /// A sole explicitly empty merge entry on related history: the entry `HEAD` has no
+    /// fork point, so the guard stands down and bare pull lands the remote's HEAD, as a
+    /// twin's bare `git pull --rebase` does.
+    #[tokio::test]
+    async fn a_sole_empty_merge_entry_on_related_history_lands_what_bare_pull_lands() {
+        let (guard, work, clone) = single_branch_clone("empty-sole-related").await;
+        let url = run(&clone, &["remote", "get-url", "origin"]).await;
+        let base = guard.path().to_string_lossy().into_owned();
+        let clone_argv = ["clone", "-q", "--single-branch", "-b", "topic"];
+        let mut argv = vec!["-c", "core.autocrlf=false"];
+        argv.extend(clone_argv);
+        argv.extend([url.trim(), "twin"]);
+        run(&base, &argv).await;
+        let twin = guard.path().join("twin").to_string_lossy().into_owned();
+        configure_fixture(&twin).await;
+        assert_eq!(head_of(&twin, "HEAD").await, head_of(&clone, "HEAD").await);
+        for repo in [&clone, &twin] {
+            run(repo, &["config", "branch.topic.merge", ""]).await;
+        }
+        assert_untracked(&clone, "refs/heads/topic").await;
+        let tip = advance(&work, "main", "HEAD:refs/heads/main", "ahead.txt", "a\n").await;
+        let (answer, log) = spawn_logged(pull_via(false, &clone, "rebase")).await;
+        assert!(answer.is_ok(), "{answer:?}");
+        assert!(merge_list_reads(&log, "topic") > 0, "{log:?}");
+        assert_eq!(pulls(&log), 1, "{log:?}");
+        assert_eq!(rebases(&log), 0, "{log:?}");
+        let bare = run_git_raw(
+            Some(&twin),
+            &["pull", "-q", "--rebase"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bare.code, 0, "{}", bare.stderr);
+        for repo in [&clone, &twin] {
+            assert_eq!(head_of(repo, "HEAD^").await, tip, "{repo}");
+        }
+        assert_eq!(
+            head_of(&clone, "HEAD^{tree}").await,
+            head_of(&twin, "HEAD^{tree}").await
+        );
+        assert_eq!(subjects(&clone).await, subjects(&twin).await);
     }
 
     /// The untracked target's remote branch deleted: the fetch marks nothing, the guard
@@ -4876,16 +5885,22 @@ mod tests {
             .to_string_lossy()
             .replace('\\', "/");
         let script = format!("{folder}/stand-in-ssh.sh");
+        let log = sh_quote(&format!("{folder}/ssh.log"));
+        let dir = sh_quote(&folder);
         std::fs::write(
             &script,
             format!(
-                "echo \"$1 $2\" >> '{folder}/ssh.log'\nshift\ncd '{folder}' || exit 9\ncmd=$*\ncase \"$cmd\" in git-upload-pack*) cmd=\"git upload-pack${{cmd#git-upload-pack}}\" ;; esac\neval \"$cmd\"\n"
+                "echo \"$1 $2\" >> {log}\nshift\ncd {dir} || exit 9\ncmd=$*\ncase \"$cmd\" in git-upload-pack*) cmd=\"git upload-pack${{cmd#git-upload-pack}}\" ;; esac\neval \"$cmd\"\n"
             ),
         )
         .unwrap();
         run(
             &clone,
-            &["config", "core.sshCommand", &format!("sh {script}")],
+            &[
+                "config",
+                "core.sshCommand",
+                &format!("sh {}", sh_quote(&script)),
+            ],
         )
         .await;
         run(&clone, &["config", "ssh.variant", "simple"]).await;
@@ -4942,34 +5957,765 @@ mod tests {
         assert_eq!(probe_report(&mine).await, several, "the probe");
     }
 
-    /// A local-branch upstream fetches nothing, so no record proves git's refusal: two
-    /// distinct local merge entries still get the guard's own answer.
-    #[tokio::test]
-    async fn a_local_upstream_with_two_merge_entries_still_asks() {
-        let (_guard, base) = temp_base("replay-local-two-merges");
-        let repo_s = base.join("repo").to_string_lossy().into_owned();
-        std::fs::create_dir_all(&repo_s).unwrap();
-        init_repo(&repo_s, "a.txt").await;
-        run(&repo_s, &["branch", "-M", "main"]).await;
-        for other in ["other", "third"] {
-            run(&repo_s, &["switch", "-q", "--orphan", other]).await;
-            std::fs::write(
-                std::path::Path::new(&repo_s).join(format!("{other}.txt")),
-                "o\n",
-            )
-            .unwrap();
-            run(&repo_s, &["add", "-A"]).await;
-            run(&repo_s, &["commit", "-qm", other]).await;
+    /// An app/twin pair of repos whose `main` tracks the local branch `other`
+    /// (`branch.main.remote=.`) with `second` added as another merge entry. `related`
+    /// creates `other` at main's seed and commits on it, so its reflog holds a fork point,
+    /// and gives `main` a local commit; otherwise `other` is an orphan root. `third` is
+    /// made when `second` names it: an orphan, one commit off the seed (`related`), or at
+    /// `other`'s tip (`same`).
+    async fn local_pair(
+        tag: &str,
+        related: bool,
+        second: &str,
+        same: bool,
+    ) -> (tempfile::TempDir, String, String) {
+        let (guard, base) = temp_base(tag);
+        let mut repos = Vec::new();
+        for name in ["app", "twin"] {
+            let repo = base.join(name).to_string_lossy().into_owned();
+            std::fs::create_dir_all(&repo).unwrap();
+            init_repo(&repo, "a.txt").await;
+            run(&repo, &["branch", "-M", "main"]).await;
+            let mut branches = vec!["other"];
+            if second == "refs/heads/third" {
+                branches.push("third");
+            }
+            for branch in branches {
+                if branch == "third" && same {
+                    run(&repo, &["branch", "-q", "third", "other"]).await;
+                } else if related {
+                    run(&repo, &["switch", "-q", "-c", branch, "main"]).await;
+                    commit_file(&repo, &format!("{branch}.txt"), "o\n", branch).await;
+                } else {
+                    run(&repo, &["switch", "-q", "--orphan", branch]).await;
+                    commit_file(
+                        &repo,
+                        &format!("{branch}.txt"),
+                        "o\n",
+                        &format!("{branch} root"),
+                    )
+                    .await;
+                }
+            }
+            run(&repo, &["switch", "-q", "main"]).await;
+            if related {
+                commit_file(&repo, "l.txt", "l\n", "local").await;
+            }
+            run(&repo, &["branch", "-q", "--set-upstream-to", "other"]).await;
+            run(&repo, &["config", "--add", "branch.main.merge", second]).await;
+            repos.push(repo);
         }
-        run(&repo_s, &["switch", "-q", "main"]).await;
-        run(&repo_s, &["branch", "-q", "--set-upstream-to", "other"]).await;
+        let twin = repos.pop().unwrap();
+        (guard, repos.pop().unwrap(), twin)
+    }
+
+    /// Whether git's report carries `line` as a line of its own.
+    fn carries_line(text: &str, line: &str) -> bool {
+        text.lines().any(|l| l.trim_end() == line)
+    }
+
+    /// One row of the two-entry hand-off: the app's rebase pull and a twin's bare one
+    /// both end in git's own several-heads line, through one bare pull, with HEAD
+    /// unmoved. Returns the guard keeping the pair alive, the app repo and HEAD's sha.
+    async fn two_entries_row(
+        row: &str,
+        related: bool,
+        same: bool,
+    ) -> (tempfile::TempDir, String, String) {
+        use crate::git::pull_guard::SEVERAL_MERGE_HEADS_REFUSAL;
+        let (guard, app, twin) = local_pair(
+            &format!("local-two-{row}"),
+            related,
+            "refs/heads/third",
+            same,
+        )
+        .await;
+        if related {
+            assert_eq!(
+                fork_point_exit(&app, "refs/heads/other").await,
+                0,
+                "a fork point"
+            );
+        }
+        let head = head_of(&app, "HEAD").await;
+        let (answer, log) = spawn_logged(git_pull_core(
+            &AppState::default(),
+            app.clone(),
+            "rebase".into(),
+        ))
+        .await;
+        assert_eq!(head_of(&app, "HEAD").await, head, "{answer:?}");
+        assert_eq!(pulls(&log), 1, "{answer:?} {log:?}");
+        assert!(probe_stands_down(&app).await, "the guard stands down");
+        let (code, stderr) = git_report(answer).expect("git's own report");
+        assert_eq!(code, 128, "{stderr}");
+        assert!(
+            carries_line(&stderr, SEVERAL_MERGE_HEADS_REFUSAL),
+            "{stderr}"
+        );
+        let bare = run_git_raw(Some(&twin), &["pull", "--rebase"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(bare.code, 128, "{}", bare.stderr);
+        assert!(
+            carries_line(&bare.stderr, SEVERAL_MERGE_HEADS_REFUSAL),
+            "{}",
+            bare.stderr
+        );
+        (guard, app, head)
+    }
+
+    /// A local-branch upstream with two distinct merge entries is handed to git, whose
+    /// bare `git pull --rebase` refuses the two heads with its own line on both cores;
+    /// the autostash core puts the dirty edit back.
+    #[tokio::test]
+    async fn a_local_upstream_with_two_unrelated_merge_entries_hands_the_pull_to_git() {
+        use crate::git::pull_guard::SEVERAL_MERGE_HEADS_REFUSAL;
+        let (_guard, app, head) = two_entries_row("unrelated", false, false).await;
+        let dirty = std::path::Path::new(&app).join("a.txt");
+        std::fs::write(&dirty, "dirty\n").unwrap();
+        let stashed = format!("{:?}", pull_via(true, &app, "rebase").await);
+        assert_eq!(head_of(&app, "HEAD").await, head, "{stashed}");
+        assert_eq!(std::fs::read_to_string(&dirty).unwrap(), "dirty\n");
+        assert_eq!(run(&app, &["stash", "list"]).await, "");
+        assert!(!stashed.starts_with(ASKS_REPLAY), "{stashed}");
+        assert!(stashed.contains(SEVERAL_MERGE_HEADS_REFUSAL), "{stashed}");
+    }
+
+    /// Two related local merge heads: git refuses them as it does unrelated ones, so the
+    /// guard plans nothing onto the first.
+    #[tokio::test]
+    async fn a_local_upstream_with_two_related_merge_entries_hands_the_pull_to_git() {
+        two_entries_row("related", true, false).await;
+    }
+
+    /// Two local merge entries at one commit are still two heads to git.
+    #[tokio::test]
+    async fn a_local_upstream_with_two_merge_entries_at_one_commit_hands_the_pull_to_git() {
+        two_entries_row("same", true, true).await;
+    }
+
+    /// Logged argvs whose git subcommand is `rebase`: the app's own rebase, never the one
+    /// a bare pull runs inside git.
+    fn rebases(log: &[Vec<String>]) -> usize {
+        log.iter()
+            .filter(|argv| git_words(argv).first().is_some_and(|a| a == "rebase"))
+            .count()
+    }
+
+    /// A related local upstream with a readable fork point whose merge list holds an empty
+    /// entry after the first, then `then`: git reads the empty entry as HEAD of `.`, a
+    /// second head, so the guard hands the pull to git, which refuses with its own
+    /// several-heads line through one bare pull, no rebase of the app's own and HEAD
+    /// unmoved.
+    async fn empty_entry_row(row: &str, then: &[&str]) {
+        use crate::git::pull_guard::SEVERAL_MERGE_HEADS_REFUSAL;
+        let (_guard, app, _twin) = local_pair(&format!("local-empty-{row}"), true, "", false).await;
+        for entry in then {
+            run(&app, &["config", "--add", "branch.main.merge", entry]).await;
+        }
+        assert_eq!(
+            fork_point_exit(&app, "refs/heads/other").await,
+            0,
+            "a fork point"
+        );
+        let head = head_of(&app, "HEAD").await;
+        let (answer, log) = spawn_logged(git_pull_core(
+            &AppState::default(),
+            app.clone(),
+            "rebase".into(),
+        ))
+        .await;
+        assert_eq!(head_of(&app, "HEAD").await, head, "{answer:?}");
+        assert_eq!(pulls(&log), 1, "{answer:?} {log:?}");
+        assert_eq!(rebases(&log), 0, "{answer:?} {log:?}");
+        let (code, stderr) = git_report(answer).expect("git's own report");
+        assert_eq!(code, 128, "{stderr}");
+        assert!(
+            carries_line(&stderr, SEVERAL_MERGE_HEADS_REFUSAL),
+            "{stderr}"
+        );
+    }
+
+    /// An empty merge entry between two of the first is a second head to git, though it
+    /// lists the first entry's repeat once.
+    #[tokio::test]
+    async fn a_local_upstream_with_an_empty_entry_between_repeats_hands_the_pull_to_git() {
+        empty_entry_row("between", &["refs/heads/other"]).await;
+    }
+
+    /// An empty merge entry after the first is a second head to git.
+    #[tokio::test]
+    async fn a_local_upstream_with_an_empty_later_entry_hands_the_pull_to_git() {
+        empty_entry_row("after", &[]).await;
+    }
+
+    /// A later merge entry that is not UTF-8 differs from the first, so the guard stands
+    /// down to one bare pull and runs no rebase of its own. The entry names no live ref
+    /// (git skips it and rebases onto the first; git 2.51.1), so the row runs on every OS
+    /// and pins the stand-down, not git's outcome.
+    #[tokio::test]
+    async fn a_local_upstream_with_a_later_non_utf8_entry_hands_the_pull_to_git() {
+        let (_guard, app, _twin) =
+            local_pair("local-non-utf8", true, "refs/heads/other", false).await;
         run(
-            &repo_s,
+            &app,
+            &[
+                "config",
+                "--replace-all",
+                "branch.main.merge",
+                "refs/heads/other",
+            ],
+        )
+        .await;
+        let config = std::path::Path::new(&app).join(".git").join("config");
+        let mut bytes = std::fs::read(&config).unwrap();
+        bytes.extend_from_slice(b"[branch \"main\"]\n\tmerge = refs/heads/x\xffy\n");
+        std::fs::write(&config, bytes).unwrap();
+        let listing = run_git_raw(
+            Some(&app),
+            &["config", "-z", "--get-all", "branch.main.merge"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            listing.stdout, b"refs/heads/other\0refs/heads/x\xffy\0",
+            "premise: a later entry that is not UTF-8"
+        );
+        assert_eq!(
+            fork_point_exit(&app, "refs/heads/other").await,
+            0,
+            "a fork point"
+        );
+        assert!(probe_stands_down(&app).await, "the guard stands down");
+        let (answer, log) = spawn_logged(git_pull_core(
+            &AppState::default(),
+            app.clone(),
+            "rebase".into(),
+        ))
+        .await;
+        assert_eq!(pulls(&log), 1, "{answer:?} {log:?}");
+        assert_eq!(rebases(&log), 0, "{answer:?} {log:?}");
+    }
+
+    /// An ordinary remote whose `main` tracks `origin/main` with related, diverged tips
+    /// and an empty merge entry after `refs/heads/main` (before it when `empty_first`,
+    /// which git reads as no tracking: an untracked target), with a twin set up alike; the
+    /// origin's HEAD names `main`, or `dev` (another commit) when `head_elsewhere`. git's
+    /// fetch writes the remote's HEAD for the empty entry, a second merge head, so the app
+    /// refuses with git's several-heads line, runs no pull or rebase of its own and leaves
+    /// HEAD unmoved, as the twin's bare `git pull --rebase` refuses.
+    async fn ordinary_empty_entry_row(row: &str, head_elsewhere: bool, empty_first: bool) {
+        use crate::git::pull_guard::SEVERAL_MERGE_HEADS_REFUSAL;
+        let (guard, work, app) = seeded_clone(&format!("empty-entry-{row}")).await;
+        let url = run(&app, &["remote", "get-url", "origin"]).await;
+        let url = url.trim();
+        let base = guard.path().to_string_lossy().into_owned();
+        run(
+            &base,
+            &["-c", "core.autocrlf=false", "clone", "-q", url, "twin"],
+        )
+        .await;
+        let twin = guard.path().join("twin").to_string_lossy().into_owned();
+        configure_fixture(&twin).await;
+        run(&work, &["push", "-q", "origin", "main:refs/heads/dev"]).await;
+        commit_file(&work, "up.txt", "up\n", "upstream").await;
+        run(&work, &["push", "-q", "origin", "main"]).await;
+        for repo in [&app, &twin] {
+            commit_file(repo, "l.txt", "l\n", "local").await;
+            if empty_first {
+                run(repo, &["config", "branch.main.merge", ""]).await;
+                let entry = ["config", "--add", "branch.main.merge", "refs/heads/main"];
+                run(repo, &entry).await;
+            } else {
+                run(repo, &["config", "--add", "branch.main.merge", ""]).await;
+            }
+        }
+        if head_elsewhere {
+            let origin = url.strip_prefix("file://").expect("a file URL");
+            run(origin, &["symbolic-ref", "HEAD", "refs/heads/dev"]).await;
+        }
+        if empty_first {
+            assert_untracked(&app, "refs/heads/main").await;
+        }
+        assert_eq!(
+            fork_point_exit(&app, "refs/remotes/origin/main").await,
+            0,
+            "a fork point"
+        );
+        let head = head_of(&app, "HEAD").await;
+        let (answer, log) = spawn_logged(git_pull_core(
+            &AppState::default(),
+            app.clone(),
+            "rebase".into(),
+        ))
+        .await;
+        assert_eq!(head_of(&app, "HEAD").await, head, "{answer:?}");
+        assert!(merge_list_reads(&log, "main") > 0, "{answer:?} {log:?}");
+        assert_eq!(pulls(&log), 0, "{answer:?} {log:?}");
+        assert_eq!(rebases(&log), 0, "{answer:?} {log:?}");
+        assert_eq!(git_report(answer), git_line(SEVERAL_MERGE_HEADS_REFUSAL));
+        let bare = run_git_raw(Some(&twin), &["pull", "--rebase"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(bare.code, 128, "{}", bare.stderr);
+        assert!(
+            carries_line(&bare.stderr, SEVERAL_MERGE_HEADS_REFUSAL),
+            "{}",
+            bare.stderr
+        );
+    }
+
+    /// An empty merge entry on an ordinary remote whose HEAD names the tracked branch.
+    #[tokio::test]
+    async fn an_ordinary_remote_s_empty_merge_entry_refuses_as_git_does() {
+        ordinary_empty_entry_row("head-main", false, false).await;
+    }
+
+    /// An empty merge entry on an ordinary remote whose HEAD names another branch.
+    #[tokio::test]
+    async fn an_ordinary_remote_s_empty_merge_entry_refuses_as_git_does_with_head_elsewhere() {
+        ordinary_empty_entry_row("head-dev", true, false).await;
+    }
+
+    /// The entries ("", `refs/heads/main`) on an ordinary remote: an untracked target whose
+    /// entry is `HEAD`, and still two merge heads, so the app refuses with git's line.
+    #[tokio::test]
+    async fn an_ordinary_remote_s_empty_first_merge_entry_refuses_as_git_does() {
+        ordinary_empty_entry_row("empty-first", false, true).await;
+    }
+
+    /// The pair of a repeated-entry row: `main` tracks the local branch `other` with
+    /// `refs/heads/other` listed twice, which git lists as one head, after the fork-point
+    /// and merge-base premises of `related`. Returns the guard keeping the pair alive, the
+    /// app repo and the twin.
+    async fn repeated_entry_row(row: &str, related: bool) -> (tempfile::TempDir, String, String) {
+        let (guard, app, twin) = local_pair(
+            &format!("local-dup-{row}"),
+            related,
+            "refs/heads/other",
+            false,
+        )
+        .await;
+        if related {
+            assert_eq!(
+                fork_point_exit(&app, "refs/heads/other").await,
+                0,
+                "a fork point"
+            );
+        } else {
+            assert_eq!(
+                fork_point_exit(&app, "refs/heads/other").await,
+                1,
+                "no fork point"
+            );
+            let base = run_git_raw(
+                Some(&app),
+                &["merge-base", "HEAD", "refs/heads/other"],
+                TEST_GIT_HANG_GUARD,
+            )
+            .await
+            .unwrap();
+            assert_eq!(base.code, 1, "no merge base: {}", base.stderr);
+        }
+        let entries = run(&app, &["config", "--get-all", "branch.main.merge"]).await;
+        assert_eq!(
+            entries.lines().collect::<Vec<_>>(),
+            ["refs/heads/other", "refs/heads/other"],
+            "premise: one entry twice"
+        );
+        (guard, app, twin)
+    }
+
+    /// The first merge entry repeated on a local-branch upstream is one head to git, so the
+    /// guard plans the rebase itself as for one entry: no bare pull runs, and the app's
+    /// history equals a twin's after its bare `git pull --rebase`.
+    #[tokio::test]
+    async fn a_local_upstream_with_a_repeated_related_entry_rebases_as_git_does() {
+        let (_guard, app, twin) = repeated_entry_row("related", true).await;
+        assert!(!probe_stands_down(&app).await, "the guard plans");
+        let (answer, log) = spawn_logged(git_pull_core(
+            &AppState::default(),
+            app.clone(),
+            "rebase".into(),
+        ))
+        .await;
+        assert_eq!(pulls(&log), 0, "{answer:?} {log:?}");
+        let bare = run_git_raw(Some(&twin), &["pull", "--rebase"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(bare.code, 0, "{}", bare.stderr);
+        assert_eq!(subjects(&app).await, subjects(&twin).await, "{answer:?}");
+        assert_eq!(
+            head_of(&app, "HEAD^{tree}").await,
+            head_of(&twin, "HEAD^{tree}").await,
+            "the same files: {answer:?}"
+        );
+        assert!(answer.is_ok(), "{answer:?}");
+    }
+
+    /// The same repeated entry onto an unrelated local branch asks before the replay, as
+    /// one entry does: the would-replay refusal, no bare pull and HEAD unmoved, where a
+    /// twin's bare `git pull --rebase` replays the whole branch onto it with no question.
+    #[tokio::test]
+    async fn a_local_upstream_with_a_repeated_unrelated_entry_asks_before_replaying() {
+        let (_guard, app, twin) = repeated_entry_row("unrelated", false).await;
+        let head = head_of(&app, "HEAD").await;
+        let (answer, log) = spawn_logged(git_pull_core(
+            &AppState::default(),
+            app.clone(),
+            "rebase".into(),
+        ))
+        .await;
+        assert_eq!(head_of(&app, "HEAD").await, head, "{answer:?}");
+        assert_eq!(pulls(&log), 0, "{answer:?} {log:?}");
+        let Err(AppError::PullRebaseWouldReplay(replay)) = &answer else {
+            panic!("expected a would-replay refusal, got {answer:?}");
+        };
+        assert_eq!(replay.upstream, "other");
+        assert_eq!(replay.remote_url, None);
+        assert_eq!(replay.count, 1);
+        let bare = run_git_raw(Some(&twin), &["pull", "--rebase"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(bare.code, 0, "{}", bare.stderr);
+        let replayed = subjects(&twin).await;
+        assert_eq!(replayed.last().map(String::as_str), Some("other root"));
+        let mut whole = subjects(&app).await;
+        whole.push("other root".to_string());
+        assert_eq!(replayed, whole, "the whole branch replayed onto other");
+    }
+
+    /// [`dot_refspec_repo`] with `second` added as another merge entry and one local
+    /// commit on `main`; `third`, made when `second` names it, is one commit off `side`.
+    /// Returns the repo and the local commit.
+    async fn dot_heads_two_entry_repo(
+        base: &std::path::Path,
+        name: &str,
+        second: &str,
+    ) -> (String, String) {
+        let repo = dot_refspec_repo(base, name).await;
+        if second == "refs/heads/third" {
+            run(&repo, &["switch", "-q", "-c", "third", "side"]).await;
+            commit_file(&repo, "t.txt", "t\n", "third").await;
+            run(&repo, &["switch", "-q", "main"]).await;
+        }
+        let local = commit_file(&repo, "l.txt", "l\n", "local").await;
+        run(&repo, &["config", "--add", "branch.main.merge", second]).await;
+        (repo, local)
+    }
+
+    /// One row of the two-entry local upstream whose `[remote "."]` refspec writes into
+    /// the checked-out `main`: git's own pull fetches `side` over `main` and takes the
+    /// local commit off it. The tip is `main` itself, so the kept plan has nothing to
+    /// replay; the row pins that no bare pull runs and that the local commit and every
+    /// ref stay. `bare_exits_zero` is the twin's bare pull exit premise.
+    async fn dot_heads_entries_row(row: &str, second: &str, bare_exits_zero: bool) {
+        let (_guard, base) = temp_base(&format!("dot-heads-{row}"));
+        let (app, local) = dot_heads_two_entry_repo(&base, "app", second).await;
+        assert!(
+            crate::git::pull_guard::fetch_scope_is_heads(&app, ".").await,
+            "{row}: the scope reads Heads"
+        );
+        let entries = run(&app, &["config", "--get-all", "branch.main.merge"]).await;
+        assert_eq!(entries.lines().count(), 2, "{row}: {entries}");
+        let (twin, twin_local) = dot_heads_two_entry_repo(&base, "twin", second).await;
+        let bare = run_git_raw(Some(&twin), &["pull", "--rebase"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(
+            bare.code == 0,
+            bare_exits_zero,
+            "{row}: bare pull's exit {} {}",
+            bare.code,
+            bare.stderr
+        );
+        assert!(
+            !is_ancestor(&twin, &twin_local, "refs/heads/main").await,
+            "{row}: git's own pull takes the local commit off: exit {} {}",
+            bare.code,
+            bare.stderr
+        );
+        let refs_argv = ["for-each-ref", "--format=%(refname) %(objectname)"];
+        let refs = run(&app, &refs_argv).await;
+        let main = head_of(&app, "refs/heads/main").await;
+        let (answer, log) = spawn_logged(git_pull_core(
+            &AppState::default(),
+            app.clone(),
+            "rebase".into(),
+        ))
+        .await;
+        assert!(
+            is_ancestor(&app, &local, "refs/heads/main").await,
+            "{row}: the local commit stays: {answer:?} {log:?}"
+        );
+        assert_eq!(head_of(&app, "refs/heads/main").await, main, "{row}");
+        assert_eq!(run(&app, &refs_argv).await, refs, "{row}: no ref moved");
+        assert_eq!(pulls(&log), 0, "{row}: {log:?}");
+        assert!(answer.is_ok(), "{row}: {answer:?}");
+    }
+
+    /// The first merge entry repeated, under a `[remote "."]` refspec into `main`.
+    #[tokio::test]
+    async fn a_local_upstream_with_a_repeated_entry_and_a_heads_refspec_keeps_local_work() {
+        dot_heads_entries_row("repeated", "refs/heads/side", true).await;
+    }
+
+    /// Two distinct merge entries, under a `[remote "."]` refspec into `main`: git refuses
+    /// the two heads (a non-zero exit) only after its fetch moved the branch.
+    #[tokio::test]
+    async fn a_local_upstream_with_two_entries_and_a_heads_refspec_keeps_local_work() {
+        dot_heads_entries_row("two", "refs/heads/third", false).await;
+    }
+
+    /// The two-entry row through the autostash route: no bare pull runs, the dirty file's
+    /// bytes and the local commit both stay, and no stash entry is left behind.
+    #[tokio::test]
+    async fn a_stashed_local_upstream_with_two_entries_and_a_heads_refspec_keeps_local_work() {
+        let (_guard, base) = temp_base("dot-heads-two-stash");
+        let (app, local) = dot_heads_two_entry_repo(&base, "app", "refs/heads/third").await;
+        assert!(crate::git::pull_guard::fetch_scope_is_heads(&app, ".").await);
+        let a = std::path::Path::new(&app).join("a.txt");
+        std::fs::write(&a, "dirty\n").unwrap();
+        let (answer, log) = spawn_logged(pull_via(true, &app, "rebase")).await;
+        assert!(
+            is_ancestor(&app, &local, "refs/heads/main").await,
+            "the local commit stays: {answer:?} {log:?}"
+        );
+        assert_eq!(std::fs::read(&a).unwrap(), b"dirty\n");
+        assert_eq!(
+            run(&app, &["stash", "list"]).await,
+            "",
+            "no stash entry is left"
+        );
+        assert_eq!(pulls(&log), 0, "{log:?}");
+        assert!(answer.is_ok(), "{answer:?}");
+    }
+
+    /// The `[remote "."]` refspec of [`dot_refspec_repo`] retargeted at `copy`, a branch
+    /// holding a commit of its own, with merge entries `side` then `third` and one local
+    /// commit on `main`. Returns the repo and `copy`'s own commit.
+    async fn dot_heads_copy_repo(base: &std::path::Path, name: &str) -> (String, String) {
+        let repo = dot_refspec_repo(base, name).await;
+        let refspec = "+refs/heads/side:refs/heads/copy";
+        run(
+            &repo,
+            &["config", "--replace-all", "remote...fetch", refspec],
+        )
+        .await;
+        run(&repo, &["switch", "-q", "-c", "third", "side"]).await;
+        commit_file(&repo, "t.txt", "t\n", "third").await;
+        run(&repo, &["switch", "-q", "-c", "copy", "main"]).await;
+        let own = commit_file(&repo, "c.txt", "c\n", "copy's own").await;
+        run(&repo, &["switch", "-q", "main"]).await;
+        commit_file(&repo, "l.txt", "l\n", "local").await;
+        run(
+            &repo,
             &["config", "--add", "branch.main.merge", "refs/heads/third"],
         )
         .await;
-        let answer = rebase_answer(&repo_s).await;
-        assert!(answer.starts_with(ASKS_REPLAY), "{answer}");
+        (repo, own)
+    }
+
+    /// A Heads refspec whose destination is not the checked-out branch: git's own fetch
+    /// forces `side` over `copy` and takes `copy`'s own commit off it, so the app keeps
+    /// the tip's plan. The tip under this refspec is `copy` itself, the ref `main`'s
+    /// upstream reads, and the plan replays `main` onto it as it stands and moves no other
+    /// ref. This landing is a recorded limit: bare git refuses these two entries after its
+    /// fetch, as the twin shows.
+    #[tokio::test]
+    async fn a_heads_refspec_into_another_branch_keeps_that_branch_s_commits() {
+        let (_guard, base) = temp_base("dot-heads-copy");
+        let (twin, twin_own) = dot_heads_copy_repo(&base, "twin").await;
+        let bare = run_git_raw(Some(&twin), &["pull", "--rebase"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(bare.code, 0, "{}", bare.stderr);
+        assert!(
+            !is_ancestor(&twin, &twin_own, "refs/heads/copy").await,
+            "git's own pull takes copy's commit off: exit {} {}",
+            bare.code,
+            bare.stderr
+        );
+        let (app, own) = dot_heads_copy_repo(&base, "app").await;
+        assert!(crate::git::pull_guard::fetch_scope_is_heads(&app, ".").await);
+        let refs_argv = ["for-each-ref", "--format=%(refname) %(objectname)"];
+        let but_main = |text: String| -> Vec<String> {
+            text.lines()
+                .filter(|l| !l.starts_with("refs/heads/main "))
+                .map(str::to_string)
+                .collect()
+        };
+        let refs = but_main(run(&app, &refs_argv).await);
+        assert!(!is_ancestor(&app, &own, "refs/heads/main").await);
+        let (answer, log) = spawn_logged(git_pull_core(
+            &AppState::default(),
+            app.clone(),
+            "rebase".into(),
+        ))
+        .await;
+        assert!(
+            is_ancestor(&app, &own, "refs/heads/copy").await,
+            "copy's own commit stays: {answer:?} {log:?}"
+        );
+        assert_eq!(
+            but_main(run(&app, &refs_argv).await),
+            refs,
+            "only main moves"
+        );
+        assert!(
+            is_ancestor(&app, &own, "refs/heads/main").await,
+            "main is replayed onto copy: {answer:?} {log:?}"
+        );
+        let tip_subject = run(&app, &["log", "-1", "--format=%s", "refs/heads/main"]).await;
+        assert_eq!(
+            tip_subject.trim(),
+            "local",
+            "main's tip is the replayed local commit"
+        );
+        assert_eq!(pulls(&log), 0, "{log:?}");
+        assert!(answer.is_ok(), "{answer:?}");
+    }
+
+    /// RECORDED LIMIT, as released (v0.16.0 and v0.17.0): with the first merge entry's
+    /// branch gone there is no tip to plan against, so a Heads local upstream with two
+    /// entries still stands down and git's own fetch forces `side` over `main`, taking the
+    /// local commit off. A fix that refuses or plans here turns this row red on purpose.
+    #[tokio::test]
+    async fn recorded_limit_a_gone_first_entry_under_a_heads_refspec_goes_to_bare_pull() {
+        let (_guard, base) = temp_base("dot-heads-gone");
+        let make = |name: &'static str| {
+            let base = base.clone();
+            async move {
+                let repo = dot_refspec_repo(&base, name).await;
+                let merge = "branch.main.merge";
+                run(
+                    &repo,
+                    &["config", "--replace-all", merge, "refs/heads/gone"],
+                )
+                .await;
+                run(&repo, &["config", "--add", merge, "refs/heads/side"]).await;
+                let local = commit_file(&repo, "l.txt", "l\n", "local").await;
+                (repo, local)
+            }
+        };
+        let (app, local) = make("app").await;
+        assert!(crate::git::pull_guard::fetch_scope_is_heads(&app, ".").await);
+        let entries = run(&app, &["config", "--get-all", "branch.main.merge"]).await;
+        assert_eq!(entries.lines().count(), 2, "{entries}");
+        let gone = run_git_raw(
+            Some(&app),
+            &["rev-parse", "--verify", "-q", "refs/heads/gone"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_ne!(gone.code, 0);
+        let (twin, twin_local) = make("twin").await;
+        let bare = run_git_raw(Some(&twin), &["pull", "--rebase"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(bare.code, 0, "{}", bare.stderr);
+        assert!(!is_ancestor(&twin, &twin_local, "refs/heads/main").await);
+        let (answer, log) = spawn_logged(git_pull_core(
+            &AppState::default(),
+            app.clone(),
+            "rebase".into(),
+        ))
+        .await;
+        assert_eq!(pulls(&log), 1, "{answer:?} {log:?}");
+        assert!(
+            !is_ancestor(&app, &local, "refs/heads/main").await,
+            "{answer:?} {log:?}"
+        );
+    }
+
+    /// One row of the RECORDED LIMIT as released (v0.16.0 and v0.17.0): in a non-rebase
+    /// mode a local-branch upstream whose `[remote "."]` refspec force-writes a local
+    /// branch goes to bare pull, whose fetch takes that branch's own commits off it. This
+    /// row's destination is the checked-out `main`, holding one local commit; the
+    /// `recorded_limit_*_into_another_branch_*` rows pin a destination that is not checked
+    /// out. A fix turns it red on purpose.
+    async fn dot_heads_plain_pull_row(mode: &str, bare_flag: &str) -> AppResult<()> {
+        let (_guard, base) = temp_base(&format!("dot-heads-plain-{mode}"));
+        let twin = dot_refspec_repo(&base, "twin").await;
+        let twin_local = commit_file(&twin, "l.txt", "l\n", "local").await;
+        let bare = run_git_raw(Some(&twin), &["pull", bare_flag], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(bare.code == 0, mode == "merge", "{mode}: {}", bare.stderr);
+        assert!(
+            !is_ancestor(&twin, &twin_local, "refs/heads/main").await,
+            "{mode}: git's own pull takes the local commit off"
+        );
+        let app = dot_refspec_repo(&base, "app").await;
+        let local = commit_file(&app, "l.txt", "l\n", "local").await;
+        let (answer, log) = spawn_logged(pull_via(false, &app, mode)).await;
+        assert_eq!(pulls(&log), 1, "{mode}: {answer:?} {log:?}");
+        assert!(
+            !is_ancestor(&app, &local, "refs/heads/main").await,
+            "{mode}: {answer:?} {log:?}"
+        );
+        answer
+    }
+
+    /// RECORDED LIMIT, as released (v0.16.0 and v0.17.0): merge mode, where bare pull
+    /// exits 0.
+    #[tokio::test]
+    async fn recorded_limit_a_merge_pull_hands_a_heads_refspec_into_main_to_bare_pull() {
+        let answer = dot_heads_plain_pull_row("merge", "--no-rebase").await;
+        assert!(answer.is_ok(), "{answer:?}");
+    }
+
+    /// RECORDED LIMIT, as released (v0.16.0 and v0.17.0): fast-forward-only mode, where
+    /// bare pull fails after its fetch already moved `main`.
+    #[tokio::test]
+    async fn recorded_limit_an_ff_only_pull_hands_a_heads_refspec_into_main_to_bare_pull() {
+        let answer = dot_heads_plain_pull_row("ff-only", "--ff-only").await;
+        assert!(answer.is_err(), "{answer:?}");
+    }
+
+    /// One row of the RECORDED LIMIT as released (v0.16.0 and v0.17.0) for a destination
+    /// that is not checked out: on [`dot_heads_copy_repo`] a non-rebase mode goes to bare
+    /// pull, whose fetch forces `side` over `copy` and takes `copy`'s own commit off it. A
+    /// fix turns it red on purpose.
+    async fn dot_heads_copy_plain_pull_row(mode: &str, bare_flag: &str) -> AppResult<()> {
+        let (_guard, base) = temp_base(&format!("dot-heads-copy-plain-{mode}"));
+        let (twin, twin_own) = dot_heads_copy_repo(&base, "twin").await;
+        let bare = run_git_raw(Some(&twin), &["pull", bare_flag], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(bare.code == 0, mode == "merge", "{mode}: {}", bare.stderr);
+        assert!(
+            !is_ancestor(&twin, &twin_own, "refs/heads/copy").await,
+            "{mode}: git's own pull takes copy's own commit off"
+        );
+        let (app, own) = dot_heads_copy_repo(&base, "app").await;
+        let (answer, log) = spawn_logged(pull_via(false, &app, mode)).await;
+        assert_eq!(pulls(&log), 1, "{mode}: {answer:?} {log:?}");
+        assert!(
+            !is_ancestor(&app, &own, "refs/heads/copy").await,
+            "{mode}: {answer:?} {log:?}"
+        );
+        answer
+    }
+
+    /// RECORDED LIMIT, as released (v0.16.0 and v0.17.0): merge mode, where bare pull
+    /// exits 0.
+    #[tokio::test]
+    async fn recorded_limit_a_merge_pull_hands_a_heads_refspec_into_another_branch_to_bare_pull() {
+        let answer = dot_heads_copy_plain_pull_row("merge", "--no-rebase").await;
+        assert!(answer.is_ok(), "{answer:?}");
+    }
+
+    /// RECORDED LIMIT, as released (v0.16.0 and v0.17.0): fast-forward-only mode, where
+    /// bare pull fails after its fetch already moved `copy`.
+    #[tokio::test]
+    async fn recorded_limit_an_ff_only_pull_hands_a_heads_refspec_into_another_branch_to_bare_pull()
+    {
+        let answer = dot_heads_copy_plain_pull_row("ff-only", "--ff-only").await;
+        assert!(answer.is_err(), "{answer:?}");
     }
 
     /// [`two_entry_clones`]' unrelated origin with a tag `release` on the `release` root,
@@ -5085,6 +6831,61 @@ mod tests {
             bare.stderr
         );
         assert!(probe_stands_down(app).await, "the guard stands down");
+    }
+
+    /// A local upstream with one merge entry keeps the guard. An upstream amended after
+    /// the branch forked leaves the reflog's fork point at the amended-away commit, above
+    /// the merge base, as the premises show, so the guard asks before dropping it.
+    #[tokio::test]
+    async fn a_local_upstream_amended_after_the_fork_asks_before_dropping() {
+        let (_guard, base) = temp_base("local-amended");
+        let repo = base.join("repo").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo, "a.txt").await;
+        run(&repo, &["branch", "-M", "main"]).await;
+        run(&repo, &["switch", "-q", "-c", "side"]).await;
+        let s1 = commit_file(&repo, "s1.txt", "1\n", "s1").await;
+        let pre_amend = commit_file(&repo, "s2.txt", "2\n", "s2").await;
+        run(&repo, &["switch", "-q", "-c", "topic"]).await;
+        run(&repo, &["branch", "-q", "--set-upstream-to", "side"]).await;
+        commit_file(&repo, "l.txt", "l\n", "local1").await;
+        run(&repo, &["switch", "-q", "side"]).await;
+        std::fs::write(std::path::Path::new(&repo).join("s2.txt"), "amended\n").unwrap();
+        run(&repo, &["add", "--", "s2.txt"]).await;
+        run(&repo, &["commit", "-q", "--amend", "-m", "s2-amended"]).await;
+        let side = head_of(&repo, "HEAD").await;
+        run(&repo, &["switch", "-q", "topic"]).await;
+
+        let fork = run_git_raw(
+            Some(&repo),
+            &["merge-base", "--fork-point", "refs/heads/side", "HEAD"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fork.code, 0, "{}", fork.stderr);
+        assert_eq!(fork.stdout_lossy().trim(), pre_amend);
+        let merge_base = run(&repo, &["merge-base", "HEAD", "refs/heads/side"]).await;
+        assert_eq!(merge_base.trim(), s1);
+        assert!(!probe_stands_down(&repo).await, "one entry: the guard runs");
+
+        let head = head_of(&repo, "HEAD").await;
+        let (answer, log) = spawn_logged(git_pull_core(
+            &AppState::default(),
+            repo.clone(),
+            "rebase".into(),
+        ))
+        .await;
+        assert_eq!(pulls(&log), 0, "{answer:?} {log:?}");
+        assert_eq!(head_of(&repo, "HEAD").await, head);
+        let Err(AppError::PullRebaseWouldDrop(would)) = &answer else {
+            panic!("expected the keep-or-drop question, got {answer:?}");
+        };
+        assert_eq!(would.commits.len(), 1, "{would:?}");
+        assert_eq!(would.commits[0].sha, pre_amend);
+        assert_eq!(would.fork_point, pre_amend);
+        assert_eq!(would.new_tip, side);
+        assert_eq!(would.upstream, "side");
     }
 
     /// With no merge base, a fork-point read that answers neither 0 nor 1 keeps the
@@ -5546,6 +7347,312 @@ mod tests {
         }
     }
 
+    /// Adds a tag refspec to `clone`'s origin: the guard's fetch then never prunes, so a
+    /// branch deleted on the origin leaves its tracking ref stale.
+    async fn fetch_tags_too(clone: &str) {
+        run(
+            clone,
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/tags/*:refs/tags/*",
+            ],
+        )
+        .await;
+    }
+
+    /// Whether `rev` resolves in `repo`.
+    async fn resolves(repo: &str, rev: &str) -> bool {
+        run_git_raw(
+            Some(repo),
+            &["rev-parse", "--verify", "--quiet", rev],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap()
+        .code
+            == 0
+    }
+
+    /// How many for-merge records `repo`'s `FETCH_HEAD` holds.
+    async fn for_merge_count(repo: &str) -> usize {
+        let path = run(repo, &["rev-parse", "--git-path", "FETCH_HEAD"]).await;
+        let text = std::fs::read_to_string(std::path::Path::new(repo).join(path.trim())).unwrap();
+        text.lines()
+            .filter(|line| line.split('\t').nth(1) == Some(""))
+            .count()
+    }
+
+    /// On a remote that also fetches tags, nothing prunes the first merge entry's
+    /// tracking ref once its branch is deleted, and the fetch's one record is the
+    /// surviving entry's: that record is the head while the stale tip still resolves, so
+    /// only the local work moves onto it, as a twin's bare pull does.
+    #[tokio::test]
+    async fn a_stale_first_merge_entry_beside_a_tag_refspec_rebases_onto_the_survivor() {
+        for stash in [false, true] {
+            let row = format!("stash={stash}");
+            let (_guard, clones) = two_entry_clones(
+                &format!("cr11-tags-{stash}"),
+                false,
+                false,
+                &["app", "twin", "premise"],
+            )
+            .await;
+            let (app, twin, premise) = (&clones[0], &clones[1], &clones[2]);
+            for repo in [app, twin] {
+                fetch_tags_too(repo).await;
+                assert_eq!(
+                    fork_point_exit(repo, "refs/remotes/origin/old").await,
+                    0,
+                    "{row}"
+                );
+            }
+            fetch_tags_too(premise).await;
+            run(
+                premise,
+                &["fetch", "--no-prune", "--no-prune-tags", "origin"],
+            )
+            .await;
+            assert_eq!(
+                for_merge_count(premise).await,
+                1,
+                "{row}: premise, the guard's fetch writes one for-merge record"
+            );
+            assert!(
+                resolves(app, "refs/remotes/origin/old").await,
+                "{row}: the stale tip resolves before the pull"
+            );
+            if stash {
+                std::fs::write(std::path::Path::new(app).join("l1.txt"), "dirty\n").unwrap();
+            }
+            pull_via(stash, app, "rebase")
+                .await
+                .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+            assert!(
+                resolves(app, "refs/remotes/origin/old").await,
+                "{row}: nothing pruned the stale tip"
+            );
+            let bare = run_git_raw(Some(twin), &["pull", "-q", "--rebase"], TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+            assert_eq!(bare.code, 0, "{row}: {}", bare.stderr);
+            let log = run(app, &["log", "--format=%s"]).await;
+            assert_eq!(log, run(twin, &["log", "--format=%s"]).await, "{row}");
+            assert_eq!(log, "local-2\nlocal-1\nrelease root\n", "{row}");
+            if stash {
+                assert_eq!(
+                    std::fs::read(std::path::Path::new(app).join("l1.txt")).unwrap(),
+                    b"dirty\n",
+                    "{row}"
+                );
+            }
+        }
+    }
+
+    /// The entries (`refs/heads/old`, "", "") on a remote that also fetches tags, `old`
+    /// deleted there and its stale tracking ref kept by the guard's fetch: git's fetch
+    /// writes the remote's HEAD once per empty entry, two merge heads, so the app refuses
+    /// with git's several-heads line before any rebase, HEAD unmoved, as a twin's bare
+    /// `git pull --rebase` refuses.
+    #[tokio::test]
+    async fn repeated_empty_merge_entries_beside_a_stale_tip_refuse_as_git_does() {
+        use crate::git::pull_guard::SEVERAL_MERGE_HEADS_REFUSAL;
+        let (_guard, clones) =
+            two_entry_clones("f48-empty-twice", false, false, &["app", "twin"]).await;
+        let (app, twin) = (&clones[0], &clones[1]);
+        let url = run(app, &["remote", "get-url", "origin"]).await;
+        let origin = url.trim().strip_prefix("file://").expect("a file URL");
+        run(origin, &["symbolic-ref", "HEAD", "refs/heads/release"]).await;
+        for repo in [app, twin] {
+            fetch_tags_too(repo).await;
+            let old = [
+                "config",
+                "--replace-all",
+                "branch.main.merge",
+                "refs/heads/old",
+            ];
+            run(repo, &old).await;
+            for _ in 0..2 {
+                run(repo, &["config", "--add", "branch.main.merge", ""]).await;
+            }
+        }
+        assert_eq!(
+            fork_point_exit(app, "refs/remotes/origin/old").await,
+            0,
+            "a fork point"
+        );
+        let head = head_of(app, "HEAD").await;
+        let (answer, log) = spawn_logged(git_pull_core(
+            &AppState::default(),
+            app.clone(),
+            "rebase".into(),
+        ))
+        .await;
+        assert_eq!(head_of(app, "HEAD").await, head, "{answer:?}");
+        assert!(
+            resolves(app, "refs/remotes/origin/old").await,
+            "nothing pruned the stale tip"
+        );
+        assert!(merge_list_reads(&log, "main") > 0, "{answer:?} {log:?}");
+        assert_eq!(pulls(&log), 0, "{answer:?} {log:?}");
+        assert_eq!(rebases(&log), 0, "{answer:?} {log:?}");
+        assert_eq!(git_report(answer), git_line(SEVERAL_MERGE_HEADS_REFUSAL));
+        let bare = run_git_raw(Some(twin), &["pull", "--rebase"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(bare.code, 128, "{}", bare.stderr);
+        assert!(
+            carries_line(&bare.stderr, SEVERAL_MERGE_HEADS_REFUSAL),
+            "{}",
+            bare.stderr
+        );
+    }
+
+    /// A negative refspec that excludes the first merge entry's branch keeps its stale
+    /// tracking ref through the guard's pruning fetch, which then writes one record, the
+    /// surviving entry's: that record is the head, as in a twin's bare pull. The git
+    /// behaviour this rests on is checked first on a third clone; where it does not
+    /// hold the row says so and returns.
+    #[tokio::test]
+    async fn a_stale_first_merge_entry_under_a_negative_refspec_rebases_onto_the_survivor() {
+        let row = "negative refspec";
+        if !git_at_least(row, (2, 29), "negative refspecs").await {
+            return;
+        }
+        let (guard, clones) =
+            two_entry_clones("cr11-negative", false, false, &["app", "twin", "premise"]).await;
+        let (app, twin, premise) = (&clones[0], &clones[1], &clones[2]);
+        let work = guard.path().join("work").to_string_lossy().into_owned();
+        run(&work, &["switch", "-q", "old"]).await;
+        commit_file(&work, "o3.txt", "3\n", "old-3").await;
+        run(&work, &["push", "-q", "origin", "old"]).await;
+        for clone in [app, twin, premise] {
+            run(
+                clone,
+                &["config", "--add", "remote.origin.fetch", "^refs/heads/old"],
+            )
+            .await;
+        }
+        run(premise, &["fetch", "--prune", "--no-prune-tags", "origin"]).await;
+        let failed = if !resolves(premise, "refs/remotes/origin/old").await {
+            Some("the pruning fetch removed the excluded tracking ref")
+        } else if for_merge_count(premise).await != 1 {
+            Some("the fetch did not write exactly one for-merge record")
+        } else {
+            None
+        };
+        if let Some(why) = failed {
+            let version = run_git_raw(None, &["--version"], TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap()
+                .stdout_lossy();
+            eprintln!("{row}: skipped, {why} ({})", version.trim());
+            return;
+        }
+        assert_eq!(fork_point_exit(app, "refs/remotes/origin/old").await, 0);
+        pull_via(false, app, "rebase")
+            .await
+            .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+        let bare = run_git_raw(Some(twin), &["pull", "-q", "--rebase"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(bare.code, 0, "{row}: {}", bare.stderr);
+        let log = run(app, &["log", "--format=%s"]).await;
+        assert_eq!(log, run(twin, &["log", "--format=%s"]).await, "{row}");
+        assert_eq!(log.lines().last(), Some("release root"), "{row}: {log}");
+        assert!(
+            resolves(app, "refs/remotes/origin/old").await,
+            "{row}: the stale tip still resolves"
+        );
+    }
+
+    /// The origin holds `old` (base, old-1) and `release` (base, release-1); the clone's
+    /// main is old plus local-1, merges `old` then `release`, and fetches tags too, so the
+    /// stale `origin/old` survives the deletion of `old` on the origin.
+    async fn stale_tip_diverged_second_clone(tag: &str) -> (tempfile::TempDir, String) {
+        let (guard, base) = temp_base(tag);
+        let base_s = base.to_string_lossy().into_owned();
+        let url = format!(
+            "file://{}",
+            base.join("origin.git").to_string_lossy().replace('\\', "/")
+        );
+        run(
+            &base_s,
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        )
+        .await;
+        run(&base_s, &["init", "-q", "-b", "old", "work"]).await;
+        let work = base.join("work").to_string_lossy().into_owned();
+        configure_fixture(&work).await;
+        commit_file(&work, "a.txt", "1\n", "base").await;
+        commit_file(&work, "o1.txt", "1\n", "old-1").await;
+        run(&work, &["remote", "add", "origin", &url]).await;
+        run(&work, &["push", "-q", "origin", "old"]).await;
+        run(&work, &["switch", "-q", "-c", "release", "old~1"]).await;
+        commit_file(&work, "r1.txt", "1\n", "release-1").await;
+        run(&work, &["push", "-q", "origin", "release"]).await;
+        let clone_argv = ["-c", "core.autocrlf=false", "clone", "-q", "-b", "old"];
+        let mut argv = clone_argv.to_vec();
+        argv.extend([url.as_str(), "app"]);
+        run(&base_s, &argv).await;
+        let app = base.join("app").to_string_lossy().into_owned();
+        configure_fixture(&app).await;
+        run(&app, &["switch", "-q", "-c", "main"]).await;
+        commit_file(&app, "l1.txt", "1\n", "local-1").await;
+        run(&app, &["config", "branch.main.remote", "origin"]).await;
+        run(&app, &["config", "branch.main.merge", "refs/heads/old"]).await;
+        run(
+            &app,
+            &["config", "--add", "branch.main.merge", "refs/heads/release"],
+        )
+        .await;
+        fetch_tags_too(&app).await;
+        run(&work, &["push", "-q", "origin", "--delete", "old"]).await;
+        (guard, app)
+    }
+
+    /// With the stale tip's commit outside the surviving entry's branch, rebasing onto
+    /// that branch from the fork point drops the commit, so the pull asks first, naming
+    /// the surviving branch, with nothing moved or stashed.
+    #[tokio::test]
+    async fn a_stale_first_merge_entry_asks_before_dropping_its_commit() {
+        for stash in [false, true] {
+            let row = format!("stash={stash}");
+            let (_guard, app) =
+                stale_tip_diverged_second_clone(&format!("cr11-drop-{stash}")).await;
+            let stale = head_of(&app, "refs/remotes/origin/old").await;
+            assert_eq!(
+                fork_point_exit(&app, "refs/remotes/origin/old").await,
+                0,
+                "{row}"
+            );
+            if stash {
+                std::fs::write(std::path::Path::new(&app).join("l1.txt"), "dirty\n").unwrap();
+            }
+            let head = head_of(&app, "HEAD").await;
+            let err = pull_via(stash, &app, "rebase").await.expect_err(&row);
+            let AppError::PullRebaseWouldDrop(drop) = &err else {
+                panic!("{row}: expected the drop question, got {err:?}");
+            };
+            assert_eq!(drop.upstream, "origin/release", "{row}");
+            let dropped: Vec<&str> = drop.commits.iter().map(|c| c.sha.as_str()).collect();
+            assert_eq!(dropped, [stale.as_str()], "{row}");
+            assert_eq!(head_of(&app, "HEAD").await, head, "{row}");
+            if stash {
+                assert_eq!(
+                    std::fs::read_to_string(std::path::Path::new(&app).join("l1.txt")).unwrap(),
+                    "dirty\n",
+                    "{row}"
+                );
+                assert!(
+                    run(&app, &["stash", "list"]).await.trim().is_empty(),
+                    "{row}"
+                );
+            }
+        }
+    }
+
     /// The same shape with no fork point (the tracking ref deleted, so git's read exits
     /// 128): the replay is asked about, naming the surviving branch and all of HEAD's
     /// history, with nothing moved or stashed.
@@ -5574,6 +7681,11 @@ mod tests {
             assert_eq!(would.count, 4, "{row}");
             assert_eq!(head_of(app, "HEAD").await, head, "{row}");
             if stash {
+                assert_eq!(
+                    std::fs::read_to_string(std::path::Path::new(app).join("l1.txt")).unwrap(),
+                    "dirty\n",
+                    "{row}"
+                );
                 assert!(
                     run(app, &["stash", "list"]).await.trim().is_empty(),
                     "{row}"
@@ -5641,6 +7753,71 @@ mod tests {
         }
     }
 
+    /// Two merge entries, both surviving, with no subtree setting: the second entry's
+    /// branch tracks `local.cfg`, ignored and present in the checkout. The fallback's
+    /// fetch records both heads and the check before bare pull refuses on the second,
+    /// where a twin's bare `git pull --no-rebase` replaces the file.
+    #[tokio::test]
+    async fn a_bare_pull_checks_the_second_of_two_fetched_heads() {
+        let twins = Twins::new("two-head-ignored", &[], false).await;
+        run(&twins.work, &["switch", "-qc", "other"]).await;
+        commit_file(&twins.work, "local.cfg", "THEIRS\n", "track local.cfg").await;
+        run(&twins.work, &["push", "-q", "origin", "other"]).await;
+        run(&twins.work, &["switch", "-q", "main"]).await;
+        twins.upstream_moves(false).await;
+        let other = head_of(&twins.work, "other").await;
+        for clone in [&twins.app, &twins.bare] {
+            keep_secret(clone, false);
+            run(
+                clone,
+                &["config", "--add", "branch.main.merge", "refs/heads/other"],
+            )
+            .await;
+        }
+        run(&twins.bare, &["fetch", "-q", "origin"]).await;
+        let fetch_head =
+            std::fs::read_to_string(std::path::Path::new(&twins.bare).join(".git/FETCH_HEAD"))
+                .unwrap();
+        let records: Vec<&str> = fetch_head
+            .lines()
+            .filter(|line| line.split('\t').nth(1) == Some(""))
+            .filter_map(|line| line.split('\t').next())
+            .collect();
+        assert_eq!(records.len(), 2, "premise: two for-merge records");
+        assert_eq!(records[1], other, "premise: the second record is other's");
+        let bare = twins.bare_pull("merge").await;
+        assert_eq!(bare.code, 0, "premise: {}", bare.full_failure_text());
+        let replaced = std::fs::read(std::path::Path::new(&twins.bare).join("local.cfg"));
+        assert_eq!(
+            replaced.unwrap(),
+            b"THEIRS\n",
+            "premise: bare pull replaces it"
+        );
+        let head = head_of(&twins.app, "HEAD").await;
+        let (pulled, log) = spawn_logged(twins.pull(false, "merge")).await;
+        let kept = std::fs::read(std::path::Path::new(&twins.app).join("local.cfg"));
+        assert_eq!(kept.unwrap(), b"SECRET\n", "{pulled:?}");
+        assert_eq!(head_of(&twins.app, "HEAD").await, head);
+        assert_eq!(pulls(&log), 0, "{log:?}");
+        let err = pulled.expect_err("the second head's ignored file");
+        assert_eq!(
+            err.to_string(),
+            crate::git::ignored_guard::pull_refusal(&["local.cfg".to_string()]).to_string()
+        );
+        // Two fetches of any form: the probe's pruning fetch, after which it stands down on
+        // two records, and the fallback's own plain fetch, whose records the check reads.
+        let fetches = log
+            .iter()
+            .filter(|argv| git_words(argv).first().is_some_and(|a| a == "fetch"));
+        assert_eq!(
+            fetches.count(),
+            2,
+            "the probe's fetch and the fallback's: {log:?}"
+        );
+        let own = log.iter().filter(|argv| git_words(argv) == ["fetch"]);
+        assert_eq!(own.count(), 1, "the fallback's own fetch: {log:?}");
+    }
+
     /// Whether this git writes reftable repositories (2.45 or later); below that it says
     /// so on stderr and the row skips.
     async fn reftable_git(row: &str) -> bool {
@@ -5649,19 +7826,13 @@ mod tests {
 
     /// Whether the git under test is `least` or later; a row that needs `what` skips,
     /// saying so, on an older one.
-    async fn git_at_least(row: &str, least: (u32, u32), what: &str) -> bool {
+    pub(crate) async fn git_at_least(row: &str, least: (u32, u32), what: &str) -> bool {
         let out = run_git_raw(None, &["--version"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
+        assert_eq!(out.code, 0, "git --version: {}", out.stderr);
         let text = out.stdout_lossy();
-        let mut parts = text
-            .split_whitespace()
-            .nth(2)
-            .unwrap_or("")
-            .split('.')
-            .map(|part| part.parse::<u32>().unwrap_or(0));
-        let version = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-        if version < least {
+        if git_version_of(&text) < least {
             let (major, minor) = least;
             eprintln!(
                 "{row}: skipped, {what} needs git {major}.{minor} ({})",
@@ -5670,6 +7841,54 @@ mod tests {
             return false;
         }
         true
+    }
+
+    /// The major and minor numbers of a `git --version` answer, read from its third word;
+    /// panics when that word is missing or its first two dot-separated parts are not both
+    /// numbers, so an unreadable answer never reads as version 0.0 and skips the row. The
+    /// words before it are not checked.
+    fn git_version_of(text: &str) -> (u32, u32) {
+        let number = text
+            .split_whitespace()
+            .nth(2)
+            .unwrap_or_else(|| panic!("no version number in {text:?}"));
+        let mut parts = number.split('.').map(|part| {
+            part.parse::<u32>()
+                .unwrap_or_else(|_| panic!("unparsable version part {part:?} in {text:?}"))
+        });
+        let mut next = || {
+            parts
+                .next()
+                .unwrap_or_else(|| panic!("no minor number in {text:?}"))
+        };
+        (next(), next())
+    }
+
+    #[test]
+    fn git_version_of_reads_major_and_minor() {
+        assert_eq!(git_version_of("git version 2.51.1.windows.1\n"), (2, 51));
+        assert_eq!(
+            git_version_of("git version 2.39.3 (Apple Git-146)\n"),
+            (2, 39)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "unparsable version part")]
+    fn git_version_of_refuses_an_unparsable_answer() {
+        git_version_of("git version two.fifty\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "no minor number")]
+    fn git_version_of_refuses_a_major_alone() {
+        git_version_of("git version 2\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "no version number")]
+    fn git_version_of_refuses_an_empty_answer() {
+        git_version_of("");
     }
 
     /// Gives the origin beside `clone` a branch named `caf<0xE9>` (reftable stores the

@@ -388,13 +388,33 @@ pub(crate) async fn merge_is_blocked(repo: &str, unmerged: &[String]) -> AppResu
 /// How an `--ff-only` merge of `to` into a checkout at `from` would go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FastForward {
-    /// `from` is an ancestor of `to` (equal tips included): the merge fast-forwards.
+    /// `from` is a strict ancestor of `to`: the merge fast-forwards.
     Advances,
-    /// `to` is a strict ancestor of `from`: git answers "Already up to date".
+    /// `to` is `from` or an ancestor of it: nothing is incoming. The sites that call
+    /// [`up_to_date_is_settled`] (the PR-checkout and finalize fast-forwards) return
+    /// success without the merge when it finds none of the states git's merge refuses on,
+    /// and run it otherwise so git answers: "Already up to date" (HEAD and files
+    /// unchanged), or its refusal when blocked. A pull's merge always runs
+    /// ([`PullMerge::UpToDate`]), and Update of a branch held in another worktree answers
+    /// up to date without a merge.
     UpToDate,
     /// Neither contains the other. A never-fast-forward strategy (`ours`, `subtree`)
     /// overrides `--ff-only` and would merge here, so the caller refuses first.
     Diverged,
+}
+
+/// Whether `a` is `b` or an ancestor of it. Any exit but 0 or 1, or a failed spawn, is
+/// an error.
+async fn is_ancestor(dir: &str, a: &str, b: &str, timeout: Duration) -> AppResult<bool> {
+    let out = run_git_raw(Some(dir), &["merge-base", "--is-ancestor", a, b], timeout).await?;
+    match out.code {
+        0 => Ok(true),
+        1 => Ok(false),
+        code => Err(AppError::Git {
+            code,
+            stderr: out.full_failure_text(),
+        }),
+    }
 }
 
 /// The relation every app `merge --ff-only` reads before it runs. Any exit but 0 or 1,
@@ -405,32 +425,74 @@ pub(crate) async fn fast_forward_relation(
     to: &str,
     timeout: Duration,
 ) -> AppResult<FastForward> {
-    let is_ancestor = |a: &str, b: &str| {
-        let argv = ["merge-base", "--is-ancestor", a, b].map(str::to_string);
-        async move {
-            let out = run_git_raw(
-                Some(dir),
-                &argv.iter().map(String::as_str).collect::<Vec<_>>(),
-                timeout,
-            )
-            .await?;
-            match out.code {
-                0 => Ok(true),
-                1 => Ok(false),
-                code => Err(AppError::Git {
-                    code,
-                    stderr: out.full_failure_text(),
-                }),
-            }
-        }
-    };
-    if is_ancestor(from, to).await? {
-        return Ok(FastForward::Advances);
-    }
-    if is_ancestor(to, from).await? {
+    // Containment of `to` first, so equal tips read as up to date.
+    if is_ancestor(dir, to, from, timeout).await? {
         return Ok(FastForward::UpToDate);
     }
+    if is_ancestor(dir, from, to, timeout).await? {
+        return Ok(FastForward::Advances);
+    }
     Ok(FastForward::Diverged)
+}
+
+/// Whether an up-to-date fast-forward may return its success without running the merge:
+/// none of the three states git's merge refuses on is present. At the checkout's top level
+/// it finds no unmerged entry (`ls-files --unmerged`), no `MERGE_HEAD` by an lstat in
+/// git's own admin dir (`rev-parse --absolute-git-dir`, which must exist), and no
+/// `CHERRY_PICK_HEAD` asked of git by name (`rev-parse --verify --quiet`, read through
+/// trace text on stderr), since a reftable repository keeps it in the ref store. Asked by
+/// name, a branch or tag called `CHERRY_PICK_HEAD` also reads as present: the answer is
+/// then false, the site's own merge runs and git answers. This is not an idleness test: a
+/// rebase, a revert, `git am`, a bisect, a pick only the sequencer records or a prepared
+/// squash may be in progress, and git's merge runs under each, where its "Already up to
+/// date" answer still rewrites `ORIG_HEAD` and deletes `MERGE_MSG`, among other merge
+/// state. Failures of git's option and config parsing (malformed merge options) and of its
+/// own writes (a stale lock) are not read, since the early return parses and writes
+/// nothing. A checkout root or admin path read back holding U+FFFD answers false, since
+/// every lossy decode inserts it. Any read that cannot answer answers false.
+pub(crate) async fn up_to_date_is_settled(dir: &str) -> bool {
+    let Ok(root) = crate::git::runner::worktree_toplevel(dir).await else {
+        return false;
+    };
+    if !matches!(crate::git::ops::has_unmerged(&root).await, Ok(false)) {
+        return false;
+    }
+    let Some(admin) = crate::git::ops::absolute_git_dir(&root).await else {
+        return false;
+    };
+    // The path is a lossy reading of git's output: a marker counts as absent only in a
+    // directory that exists. That proves only that a directory exists at the decoded path;
+    // a decode that replaced bytes holds U+FFFD and may name another directory than git's,
+    // so a root or admin path holding it answers false.
+    if !std::fs::metadata(&admin).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    if root.contains('\u{fffd}') || admin.to_string_lossy().contains('\u{fffd}') {
+        return false;
+    }
+    // git's lstat: a link counts as present wherever it points; only NotFound is absent.
+    match std::fs::symlink_metadata(admin.join("MERGE_HEAD")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    // A failed run answers nothing.
+    let pick = ["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"];
+    let timeout = crate::git::runner::DEFAULT_TIMEOUT;
+    let Ok(read) = run_git_raw(Some(&root), &pick, timeout).await else {
+        return false;
+    };
+    pick_read_says_absent(&read)
+}
+
+/// The verdict over the `CHERRY_PICK_HEAD` read: exit 1 with nothing on stdout is absent
+/// unless git's stderr carries its own `error:`/`fatal:` line. Inherited GIT_TRACE*
+/// variables can put trace lines on stderr, and the runner's LC_ALL=C keeps the prefixes.
+fn pick_read_says_absent(out: &crate::git::runner::GitOutput) -> bool {
+    let diagnosed = out.stderr.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("error:") || line.starts_with("fatal:")
+    });
+    out.code == 1 && out.stdout.is_empty() && !diagnosed
 }
 
 /// What a pull site does before its merge of the incoming commit.
@@ -438,7 +500,10 @@ pub(crate) async fn fast_forward_relation(
 pub(crate) enum PullMerge {
     /// Run the ignored-file check, then the merge.
     Check,
-    /// An `--ff-only` pull with nothing incoming: no check, git's no-op answers.
+    /// A pull, in either mode, whose incoming commit HEAD already contains: no check. The
+    /// pull's merge still runs and git answers for that head: "Already up to date" (HEAD
+    /// and files unchanged) when it is the only one, or its refusal when the checkout is
+    /// blocked, while with several heads git merges the others.
     UpToDate,
     /// An `--ff-only` pull that cannot fast-forward: refused, as bare pull refuses it.
     Diverged,
@@ -446,20 +511,35 @@ pub(crate) enum PullMerge {
     Subtree,
 }
 
-/// An unborn HEAD always checks. A merge-mode pull reads the subtree config; an
-/// `--ff-only` pull reads how HEAD relates to `incoming_sha` first, so a diverged or
-/// up-to-date tip keeps its answer and only an advancing merge reads the config.
+/// An unborn HEAD always checks. Either mode reads how HEAD relates to `incoming_sha`
+/// first: a commit HEAD already contains is up to date and runs no check. git's merge
+/// then answers for that head: "Already up to date" when it is the only one, or its
+/// refusal when blocked, while with several heads git may still merge the others. An
+/// `--ff-only` pull keeps a diverged answer too. Only a merge with something incoming
+/// reads the subtree config.
 pub(crate) async fn pull_can_merge(
     repo: &str,
     incoming_sha: &str,
     ff_only: bool,
-    several_heads: bool,
 ) -> AppResult<PullMerge> {
     if crate::git::branches::head_is_unborn(repo)
         .await
         .map_err(|e| check_failed("Pull", e))?
     {
         return Ok(PullMerge::Check);
+    }
+    // Merge mode needs only containment; `Diverged` means nothing there.
+    if !ff_only
+        && is_ancestor(
+            repo,
+            incoming_sha,
+            "HEAD",
+            crate::git::runner::WORKTREE_OP_TIMEOUT,
+        )
+        .await
+        .map_err(|e| check_failed("Pull", e))?
+    {
+        return Ok(PullMerge::UpToDate);
     }
     if ff_only {
         let relation = fast_forward_relation(
@@ -476,7 +556,7 @@ pub(crate) async fn pull_can_merge(
             FastForward::Diverged => return Ok(PullMerge::Diverged),
         }
     }
-    let subtree = crate::git::ops::merge_config_names_subtree(repo, several_heads)
+    let subtree = crate::git::ops::merge_config_names_subtree(repo)
         .await
         .map_err(|e| check_failed("Pull", e))?;
     Ok(if subtree {
@@ -490,15 +570,15 @@ pub(crate) async fn pull_can_merge(
 /// for-merge records of the fallback's own fetch, which cover a merge entry with no
 /// tracking ref; empty when none ran) and the upstream's commit when it resolves. A
 /// commit `--ff-only` cannot fast-forward to is left to git's own refusal. The subtree
-/// config is read first, whatever any relation says: bare pull fetches after this check,
-/// so an upstream that reads up to date here proves nothing about what git then merges.
+/// config is read first, before any relation and whatever the number of heads: bare pull
+/// fetches after this check, so an upstream that reads up to date here proves nothing
+/// about what git then merges.
 pub(crate) async fn refuse_ignored_before_bare_pull(
     repo: &str,
     ff_only: bool,
     fetched: &[String],
 ) -> AppResult<()> {
-    let several_heads = fetched.len() > 1;
-    if crate::git::ops::merge_config_names_subtree(repo, several_heads)
+    if crate::git::ops::merge_config_names_subtree(repo)
         .await
         .map_err(|e| check_failed("Pull", e))?
     {
@@ -511,7 +591,7 @@ pub(crate) async fn refuse_ignored_before_bare_pull(
         }
     }
     for target in &targets {
-        match pull_can_merge(repo, target, ff_only, several_heads).await? {
+        match pull_can_merge(repo, target, ff_only).await? {
             PullMerge::Check => {}
             PullMerge::UpToDate | PullMerge::Diverged => continue,
             PullMerge::Subtree => return Err(subtree_refusal("Pull")),
@@ -1201,21 +1281,679 @@ pub(crate) mod tests {
         );
     }
 
-    /// `pull.octopus` counts at the bare-pull check only when the fallback's fetch marked
-    /// several heads for merge.
-    #[tokio::test]
-    async fn pull_octopus_refuses_the_bare_pull_check_only_for_several_heads() {
-        let f = Fixture::new(Shape::IgnoredFile, false).await;
-        run(&f.repo, &["config", "pull.octopus", "subtree"]).await;
-        refuse_ignored_before_bare_pull(&f.repo, false, std::slice::from_ref(&f.head))
+    /// `merge-base --is-ancestor a b`'s exit: 0 when `a` is inside `b`, 1 when not.
+    async fn ancestry(repo: &str, a: &str, b: &str) -> i32 {
+        let argv = ["merge-base", "--is-ancestor", a, b];
+        run_git_raw(Some(repo), &argv, TEST_GIT_HANG_GUARD)
             .await
-            .expect("one record");
-        let err =
-            refuse_ignored_before_bare_pull(&f.repo, false, &[f.head.clone(), f.target.clone()])
+            .unwrap()
+            .code
+    }
+
+    /// The bare-pull check in merge mode over `fetched`, with every argv it spawned.
+    async fn bare_pull_check_logged(
+        repo: &str,
+        fetched: &[String],
+    ) -> (AppResult<()>, Vec<Vec<String>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = seen.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            sink.lock()
+                .unwrap()
+                .push(args.iter().map(|a| a.to_string()).collect());
+        });
+        let out = crate::git::runner::GIT_SPAWN_LOG
+            .scope(hook, refuse_ignored_before_bare_pull(repo, false, fetched))
+            .await;
+        let log = seen.lock().unwrap().clone();
+        (out, log)
+    }
+
+    /// `U`, an empty commit on the seed of a diverged ignored-file fixture, returned after
+    /// the premises: `U` and the target `T` are not in HEAD and independent of each other,
+    /// only `T` tracks the ignored file, and no subtree key is set.
+    async fn independent_second_head(f: &Fixture) -> String {
+        let repo = f.repo.as_str();
+        let seed = run(repo, &["rev-parse", &format!("{}^", f.head)]).await;
+        run(repo, &["switch", "-q", "-c", "side", &seed]).await;
+        run(repo, &["commit", "-q", "--allow-empty", "-m", "u"]).await;
+        let u = run(repo, &["rev-parse", "HEAD"]).await;
+        run(repo, &["switch", "-q", "local"]).await;
+        let t = f.target.as_str();
+        assert_eq!(run(repo, &["rev-parse", "HEAD"]).await, f.head);
+        for key in ["pull.twohead", "pull.octopus", "branch.local.mergeoptions"] {
+            let read = run_git_raw(Some(repo), &["config", "--get", key], TEST_GIT_HANG_GUARD)
                 .await
-                .expect_err("two records");
-        assert!(matches!(err, AppError::Command(_)), "{err:?}");
-        assert_eq!(err.to_string(), subtree_refusal("Pull").to_string());
+                .unwrap();
+            assert_eq!(read.code, 1, "premise: {key} unset");
+        }
+        assert_eq!(
+            ancestry(repo, t, &f.head).await,
+            1,
+            "premise: T not in HEAD"
+        );
+        assert_eq!(
+            ancestry(repo, &u, &f.head).await,
+            1,
+            "premise: U not in HEAD"
+        );
+        assert_eq!(
+            ancestry(repo, t, &u).await,
+            1,
+            "premise: T no ancestor of U"
+        );
+        assert_eq!(
+            ancestry(repo, &u, t).await,
+            1,
+            "premise: U no ancestor of T"
+        );
+        assert_eq!(
+            run(repo, &["ls-tree", "--name-only", &u, f.ignored]).await,
+            "",
+            "premise: U tracks no local.cfg"
+        );
+        assert_eq!(
+            run(repo, &["ls-tree", "--name-only", t, f.ignored]).await,
+            f.ignored,
+            "premise: T tracks local.cfg"
+        );
+        u
+    }
+
+    /// Function-level (the check itself, no pull): over two fetched heads with no subtree
+    /// setting, the head that tracks the ignored `local.cfg` present in the checkout
+    /// refuses wherever it sits among them, and the checkout stays as it was.
+    async fn two_head_check_row(t_first: bool) {
+        let f = Fixture::new(Shape::IgnoredFile, true).await;
+        let u = independent_second_head(&f).await;
+        let t = f.target.clone();
+        let fetched = if t_first { [t, u] } else { [u, t] };
+        let checked = refuse_ignored_before_bare_pull(&f.repo, false, &fetched).await;
+        f.assert_intact().await;
+        let err = checked.expect_err("the ignored file's head");
+        let AppError::Command(message) = &err else {
+            panic!("expected Command, got {err:?}");
+        };
+        assert_eq!(message, &pull_refusal(&[f.ignored.to_string()]).to_string());
+    }
+
+    #[tokio::test]
+    async fn the_bare_pull_check_refuses_an_ignored_file_under_the_second_of_two_heads() {
+        two_head_check_row(false).await;
+    }
+
+    #[tokio::test]
+    async fn the_bare_pull_check_refuses_an_ignored_file_under_the_first_of_two_heads() {
+        two_head_check_row(true).await;
+    }
+
+    /// `W`, an empty commit on the seed beside `U` ([`independent_second_head`]), returned
+    /// after the premises: `W` is not in HEAD, is independent of `U` and of the target
+    /// `T`, and tracks no `local.cfg`.
+    async fn independent_third_head(f: &Fixture, u: &str) -> String {
+        let repo = f.repo.as_str();
+        let seed = run(repo, &["rev-parse", &format!("{}^", f.head)]).await;
+        run(repo, &["switch", "-q", "-c", "side2", &seed]).await;
+        run(repo, &["commit", "-q", "--allow-empty", "-m", "w"]).await;
+        let w = run(repo, &["rev-parse", "HEAD"]).await;
+        run(repo, &["switch", "-q", "local"]).await;
+        assert_eq!(run(repo, &["rev-parse", "HEAD"]).await, f.head);
+        let (t, head) = (f.target.as_str(), f.head.as_str());
+        let pairs = [
+            (w.as_str(), head, "W not in HEAD"),
+            (w.as_str(), u, "W no ancestor of U"),
+            (u, w.as_str(), "U no ancestor of W"),
+            (w.as_str(), t, "W no ancestor of T"),
+            (t, w.as_str(), "T no ancestor of W"),
+        ];
+        for (a, b, what) in pairs {
+            assert_eq!(ancestry(repo, a, b).await, 1, "premise: {what}");
+        }
+        assert_eq!(
+            run(repo, &["ls-tree", "--name-only", &w, f.ignored]).await,
+            "",
+            "premise: W tracks no local.cfg"
+        );
+        w
+    }
+
+    /// Function-level (the check itself, no pull): over three independent fetched heads,
+    /// the one that tracks the ignored `local.cfg` refuses from the middle, and the
+    /// checkout stays as it was.
+    #[tokio::test]
+    async fn the_bare_pull_check_refuses_an_ignored_file_under_the_middle_of_three_heads() {
+        let f = Fixture::new(Shape::IgnoredFile, true).await;
+        let u = independent_second_head(&f).await;
+        let w = independent_third_head(&f, &u).await;
+        let fetched = [u, f.target.clone(), w];
+        let checked = refuse_ignored_before_bare_pull(&f.repo, false, &fetched).await;
+        f.assert_intact().await;
+        let err = checked.expect_err("the middle head");
+        let AppError::Command(message) = &err else {
+            panic!("expected Command, got {err:?}");
+        };
+        assert_eq!(message, &pull_refusal(&[f.ignored.to_string()]).to_string());
+    }
+
+    /// A 40-hex id no object in the fixtures has.
+    const MISSING_ID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// The premise of every missing-id row: git resolves no commit for [`MISSING_ID`].
+    async fn assert_missing(repo: &str) {
+        let peel = format!("{MISSING_ID}^{{commit}}");
+        let read = run_git_raw(
+            Some(repo),
+            &["rev-parse", "--verify", "-q", &peel],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_ne!(read.code, 0, "premise: the id resolves to no commit");
+    }
+
+    /// A refusal carrying git's reason for an id it cannot resolve.
+    fn assert_unresolved_refusal(err: &AppError) {
+        let AppError::Command(message) = err else {
+            panic!("expected Command, got {err:?}");
+        };
+        let lead = "Pull stopped: couldn't check for ignored files";
+        assert!(message.starts_with(lead), "{message}");
+        assert!(message.contains("Not a valid commit name"), "{message}");
+    }
+
+    /// A merge-mode pull's relation read on an id git cannot resolve refuses with git's
+    /// reason: an unread relation never counts as up to date or as a check passed.
+    #[tokio::test]
+    async fn a_merge_pull_relation_git_cannot_read_refuses_with_gits_reason() {
+        let f = Fixture::new(Shape::IgnoredFile, false).await;
+        assert_missing(&f.repo).await;
+        let err = pull_can_merge(&f.repo, MISSING_ID, false)
+            .await
+            .expect_err("an unresolvable id");
+        assert_unresolved_refusal(&err);
+    }
+
+    /// The bare-pull check over a real head followed by a fetched record git cannot
+    /// resolve stops at that record with git's reason, and the checkout stays as it was.
+    #[tokio::test]
+    async fn the_bare_pull_check_refuses_a_fetched_record_git_cannot_resolve() {
+        let f = Fixture::new(Shape::IgnoredFile, true).await;
+        let u = independent_second_head(&f).await;
+        assert_missing(&f.repo).await;
+        let fetched = [u, MISSING_ID.to_string()];
+        let (checked, log) = bare_pull_check_logged(&f.repo, &fetched).await;
+        f.assert_intact().await;
+        let last = log.last().expect("the check spawned git");
+        assert!(
+            last.iter().any(|a| a == "--is-ancestor") && last.iter().any(|a| a == MISSING_ID),
+            "the relation read on the missing id ends the check: {log:?}"
+        );
+        assert_unresolved_refusal(&checked.expect_err("an unresolvable record"));
+    }
+
+    /// A checkout with `lib/` and `app/` whose stash pop conflicts in `lib/f.txt`:
+    /// unmerged entries under `lib/` and no operation marker.
+    async fn conflicted_stash_pop_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-settled-")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        let repo = root.to_string_lossy().into_owned();
+        run(&repo, &["init", "-q", "-b", "main"]).await;
+        run(&repo, &["config", "user.name", "Test"]).await;
+        run(&repo, &["config", "user.email", "test@example.com"]).await;
+        run(&repo, &["config", "commit.gpgsign", "false"]).await;
+        run(&repo, &["config", "core.autocrlf", "false"]).await;
+        std::fs::write(root.join("lib/f.txt"), "base\n").unwrap();
+        std::fs::write(root.join("app/x.txt"), "app\n").unwrap();
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "base"]).await;
+        std::fs::write(root.join("lib/f.txt"), "dirty\n").unwrap();
+        run(&repo, &["stash", "-q"]).await;
+        std::fs::write(root.join("lib/f.txt"), "mine\n").unwrap();
+        run(&repo, &["commit", "-qam", "mine"]).await;
+        let pop = run_git_raw(Some(&repo), &["stash", "pop", "-q"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(pop.code, 1, "premise: a conflicted stash pop");
+        (dir, repo)
+    }
+
+    /// An idle checkout reads settled; the same call while git's admin-dir resolve fails
+    /// does not, since an unread marker proves nothing.
+    #[tokio::test]
+    async fn an_idle_checkout_is_settled_only_while_its_admin_dir_resolves() {
+        let f = Fixture::new(Shape::IgnoredFile, false).await;
+        assert!(up_to_date_is_settled(&f.repo).await, "an idle checkout");
+        let faulted = crate::git::ops::with_git_dir_probe_fault(up_to_date_is_settled(&f.repo));
+        assert!(!faulted.await, "an admin dir git could not resolve");
+    }
+
+    /// From `app/`, a checkout whose unmerged entries sit under `lib/` is not settled:
+    /// the reads run at the top level, not in the given subdirectory.
+    #[tokio::test]
+    async fn unmerged_entries_outside_the_given_subdirectory_are_not_settled() {
+        let (_dir, repo) = conflicted_stash_pop_repo().await;
+        let app = Path::new(&repo).join("app").to_string_lossy().into_owned();
+        let unmerged = ["ls-files", "--unmerged"];
+        assert_eq!(run(&app, &unmerged).await, "", "premise: none from app/");
+        assert_ne!(
+            run(&repo, &unmerged).await,
+            "",
+            "premise: some from the top"
+        );
+        for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD"] {
+            let argv = ["rev-parse", "-q", "--verify", marker];
+            let read = run_git_raw(Some(&repo), &argv, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+            assert_ne!(read.code, 0, "premise: no {marker}");
+        }
+        assert!(
+            !up_to_date_is_settled(&app).await,
+            "unmerged entries under lib/"
+        );
+    }
+
+    /// Stops `cherry-pick -n <first> <second>` in `dir` at the first commit's conflict on
+    /// `file`, resolves and stages it, and returns the pick's `MERGE_MSG` path after the
+    /// premises of a pick only the sequencer records: the sequencer directory exists,
+    /// `CHERRY_PICK_HEAD` does not, no unmerged entry is left, and `MERGE_MSG` is written.
+    pub(crate) async fn sequencer_only_pick(
+        dir: &str,
+        first: &str,
+        second: &str,
+        file: &str,
+    ) -> PathBuf {
+        let pick = ["cherry-pick", "-n", first, second];
+        let out = run_git_raw(Some(dir), &pick, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(out.code, 1, "premise: the first pick conflicts");
+        std::fs::write(Path::new(dir).join(file), "resolved\n").unwrap();
+        run(dir, &["add", file]).await;
+        let sequencer = run(dir, &["rev-parse", "--git-path", "sequencer"]).await;
+        assert!(
+            Path::new(dir).join(sequencer).is_dir(),
+            "premise: the sequencer directory"
+        );
+        let marker = ["rev-parse", "-q", "--verify", "CHERRY_PICK_HEAD"];
+        let read = run_git_raw(Some(dir), &marker, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(read.code, 0, "premise: no CHERRY_PICK_HEAD");
+        assert_eq!(
+            run(dir, &["ls-files", "--unmerged"]).await,
+            "",
+            "premise: no unmerged entry"
+        );
+        let msg = run(dir, &["rev-parse", "--git-path", "MERGE_MSG"]).await;
+        let msg = Path::new(dir).join(msg);
+        assert!(msg.is_file(), "premise: the pick's MERGE_MSG");
+        msg
+    }
+
+    /// A repo whose `cherry-pick -n side~1 side` is a [`sequencer_only_pick`] on `f.txt`.
+    async fn sequencer_only_pick_repo() -> (tempfile::TempDir, String, PathBuf) {
+        let (dir, repo) = conflicting_pick_repo(false)
+            .await
+            .expect("a files-format repo");
+        let msg = sequencer_only_pick(&repo, "side~1", "side", "f.txt").await;
+        (dir, repo, msg)
+    }
+
+    /// A repo on `main` whose `cherry-pick side~1` conflicts on `f.txt` (`side` then adds
+    /// `g.txt`), in the reftable format when asked; None when this git can't create one.
+    async fn conflicting_pick_repo(reftable: bool) -> Option<(tempfile::TempDir, String)> {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-seqpick-")
+            .tempdir()
+            .unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        let mut init = vec!["init", "-q", "-b", "main"];
+        if reftable {
+            init.push("--ref-format=reftable");
+        }
+        let made = run_git_raw(Some(&repo), &init, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        if made.code != 0 {
+            return None;
+        }
+        run(&repo, &["config", "user.name", "Test"]).await;
+        run(&repo, &["config", "user.email", "test@example.com"]).await;
+        run(&repo, &["config", "commit.gpgsign", "false"]).await;
+        run(&repo, &["config", "core.autocrlf", "false"]).await;
+        let write = |file: &str, content: &str| {
+            std::fs::write(dir.path().join(file), content).unwrap();
+        };
+        write("f.txt", "base\n");
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "base"]).await;
+        run(&repo, &["switch", "-q", "-c", "side"]).await;
+        write("f.txt", "side\n");
+        run(&repo, &["commit", "-qam", "s1"]).await;
+        write("g.txt", "g\n");
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "s2"]).await;
+        run(&repo, &["switch", "-q", "main"]).await;
+        write("f.txt", "mine\n");
+        run(&repo, &["commit", "-qam", "mine"]).await;
+        Some((dir, repo))
+    }
+
+    /// Stops `cherry-pick side~1` in a [`conflicting_pick_repo`] at its conflict, resolves
+    /// and stages it, after the premises: git reports `CHERRY_PICK_HEAD`, and no unmerged
+    /// entry is left.
+    async fn resolved_pick(repo: &str) {
+        let pick = run_git_raw(Some(repo), &["cherry-pick", "side~1"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(pick.code, 1, "premise: the pick conflicts");
+        std::fs::write(Path::new(repo).join("f.txt"), "resolved\n").unwrap();
+        run(repo, &["add", "f.txt"]).await;
+        let marker = ["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"];
+        let read = run_git_raw(Some(repo), &marker, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(read.code, 0, "premise: git reports CHERRY_PICK_HEAD");
+        assert_eq!(
+            run(repo, &["ls-files", "--unmerged"]).await,
+            "",
+            "premise: no unmerged entry"
+        );
+    }
+
+    /// A stopped pick, resolved and staged, keeps `CHERRY_PICK_HEAD` with no unmerged entry
+    /// left; git's merge refuses there, so the checkout is not settled.
+    #[tokio::test]
+    async fn a_resolved_pick_in_progress_is_not_settled() {
+        let (_dir, repo) = conflicting_pick_repo(false)
+            .await
+            .expect("a files-format repo");
+        assert!(up_to_date_is_settled(&repo).await, "premise: settled first");
+        resolved_pick(&repo).await;
+        assert!(!up_to_date_is_settled(&repo).await, "a resolved pick");
+    }
+
+    /// The reftable twin of the row above: the ref store keeps `CHERRY_PICK_HEAD`, the admin
+    /// dir holds no such file, and git's merge still refuses. Returns early when this git
+    /// can't create a reftable repository.
+    #[tokio::test]
+    async fn a_resolved_pick_in_a_reftable_repo_is_not_settled() {
+        let Some((_dir, repo)) = conflicting_pick_repo(true).await else {
+            eprintln!("note: this git can't create a reftable repo; skipping");
+            return;
+        };
+        assert!(up_to_date_is_settled(&repo).await, "premise: settled first");
+        resolved_pick(&repo).await;
+        let admin = run(&repo, &["rev-parse", "--absolute-git-dir"]).await;
+        assert!(
+            !Path::new(&admin).join("CHERRY_PICK_HEAD").exists(),
+            "premise: no CHERRY_PICK_HEAD file"
+        );
+        let merge = ["merge", "--ff-only", "--no-overwrite-ignore", "HEAD"];
+        let out = run_git_raw(Some(&repo), &merge, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(out.code, 0, "premise: git's merge refuses");
+        assert!(
+            !up_to_date_is_settled(&repo).await,
+            "a resolved pick in a reftable repo"
+        );
+    }
+
+    /// The pick read is absent only on exit 1 with nothing on stdout, read through trace
+    /// lines on stderr; git's own `error:`/`fatal:` line, any other exit or any stdout is not.
+    #[test]
+    fn the_pick_read_reads_exit_1_through_trace_lines() {
+        let out = |code: i32, stdout: &str, stderr: &str| crate::git::runner::GitOutput {
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.to_string(),
+            code,
+        };
+        let trace = "11:32:43.281828 exec-cmd.c:266    trace: resolved executable dir: C:/git\n\
+                     11:32:43.283829 git.c:502         trace: built-in: git rev-parse\n";
+        let fatal = format!("{trace}fatal: bad object CHERRY_PICK_HEAD\n");
+        let id = "0123456789abcdef0123456789abcdef01234567\n";
+        let not_repo = "fatal: not a git repository\n";
+        for (row, given, absent) in [
+            ("both streams empty", out(1, "", ""), true),
+            ("trace lines", out(1, "", trace), true),
+            ("trace lines then fatal", out(1, "", &fatal), false),
+            ("error line", out(1, "", "error: bad ref\n"), false),
+            ("text on stdout", out(1, "CHERRY_PICK_HEAD\n", ""), false),
+            ("exit 0 with an id", out(0, id, ""), false),
+            ("exit 2 with nothing", out(2, "", ""), false),
+            ("exit 128 with fatal", out(128, "", not_repo), false),
+        ] {
+            assert_eq!(super::pick_read_says_absent(&given), absent, "{row}");
+        }
+    }
+
+    /// A real pick read with GIT_TRACE in the spawn's environment, in a repo with no
+    /// operation, exits 1 with trace text on stderr and is read as absent.
+    #[tokio::test]
+    async fn the_pick_read_under_git_trace_reads_absent() {
+        let f = Fixture::new(Shape::IgnoredFile, false).await;
+        let pick = ["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"];
+        let envs = [("GIT_TRACE", "1")];
+        let read =
+            crate::git::runner::run_git_raw_env(Some(&f.repo), &pick, &envs, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+        assert_eq!(read.code, 1, "premise: exit 1");
+        assert!(
+            !read.stderr.trim().is_empty(),
+            "premise: trace text on stderr"
+        );
+        assert!(
+            super::pick_read_says_absent(&read),
+            "absent under GIT_TRACE"
+        );
+    }
+
+    /// The premise of the sequencer-only pick rows, in a twin repo: git's own
+    /// `merge --ff-only --no-overwrite-ignore HEAD` there exits 0, rewrites ORIG_HEAD and
+    /// deletes the pick's `MERGE_MSG`, so a `MERGE_MSG` that survives a site's call proves
+    /// the site ran no merge.
+    pub(crate) async fn assert_sequencer_only_merge_deletes_merge_msg() {
+        let (_dir, repo, msg) = sequencer_only_pick_repo().await;
+        let head = run(&repo, &["rev-parse", "HEAD"]).await;
+        let parent = run(&repo, &["rev-parse", "HEAD^"]).await;
+        plant_orig_head(&repo, &parent).await;
+        let merge = ["merge", "--ff-only", "--no-overwrite-ignore", head.as_str()];
+        let out = run_git_raw(Some(&repo), &merge, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0, "premise: {}", out.full_failure_text());
+        assert_eq!(
+            run(&repo, &["rev-parse", "ORIG_HEAD"]).await,
+            head,
+            "premise: git's up-to-date merge rewrites ORIG_HEAD"
+        );
+        assert!(
+            !msg.exists(),
+            "premise: git's up-to-date merge deletes MERGE_MSG"
+        );
+    }
+
+    /// A cherry-pick only the sequencer records does not stop git's merge, so the
+    /// checkout reads settled.
+    #[tokio::test]
+    async fn a_pick_only_the_sequencer_records_is_settled() {
+        let (_dir, repo, _msg) = sequencer_only_pick_repo().await;
+        assert!(up_to_date_is_settled(&repo).await, "a sequencer-only pick");
+    }
+
+    /// A `MERGE_HEAD` that is a link to itself counts as present, as git's lstat counts it,
+    /// though `Path::exists` reads it as absent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_merge_head_linked_to_itself_is_not_settled() {
+        let f = Fixture::new(Shape::IgnoredFile, false).await;
+        assert!(up_to_date_is_settled(&f.repo).await, "premise: idle");
+        let admin = run(&f.repo, &["rev-parse", "--absolute-git-dir"]).await;
+        let marker = Path::new(&admin).join("MERGE_HEAD");
+        std::os::unix::fs::symlink("MERGE_HEAD", &marker).unwrap();
+        assert!(!marker.exists(), "premise: Path::exists reads absent");
+        assert!(
+            !up_to_date_is_settled(&f.repo).await,
+            "a MERGE_HEAD linked to itself"
+        );
+    }
+
+    /// A dangling `MERGE_HEAD` link counts as present, as git's lstat counts it, though
+    /// `try_exists` reads it as absent; git's merge refuses there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_merge_head_link_is_not_settled() {
+        let f = Fixture::new(Shape::IgnoredFile, false).await;
+        assert!(up_to_date_is_settled(&f.repo).await, "premise: idle");
+        let admin = run(&f.repo, &["rev-parse", "--absolute-git-dir"]).await;
+        let marker = Path::new(&admin).join("MERGE_HEAD");
+        std::os::unix::fs::symlink("nowhere", &marker).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&marker).is_ok(),
+            "premise: the lstat finds the link"
+        );
+        assert!(
+            matches!(marker.try_exists(), Ok(false)),
+            "premise: try_exists reads absent"
+        );
+        let merge = ["merge", "--ff-only", "--no-overwrite-ignore", "HEAD"];
+        let out = run_git_raw(Some(&f.repo), &merge, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(out.code, 0, "premise: git's merge refuses");
+        assert!(
+            !up_to_date_is_settled(&f.repo).await,
+            "a dangling MERGE_HEAD link"
+        );
+    }
+
+    /// A linked worktree whose main repository sits under a name that is not UTF-8 reads its
+    /// admin dir back lossy, a path that does not exist: a merge in progress there is not
+    /// settled. Linux only: macOS refuses such names.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_merge_under_an_admin_dir_read_back_lossy_is_not_settled() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::Builder::new()
+            .prefix("gd-lossy-")
+            .tempdir()
+            .unwrap();
+        let plain = dir.path().join("plain");
+        let main = plain.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        let main = main.to_string_lossy().into_owned();
+        run(&main, &["init", "-q", "-b", "main"]).await;
+        run(&main, &["config", "user.name", "Test"]).await;
+        run(&main, &["config", "user.email", "test@example.com"]).await;
+        run(&main, &["config", "commit.gpgsign", "false"]).await;
+        run(&main, &["commit", "-q", "--allow-empty", "-m", "base"]).await;
+        run(&main, &["switch", "-q", "-c", "other"]).await;
+        std::fs::write(Path::new(&main).join("o.txt"), "other\n").unwrap();
+        run(&main, &["add", "o.txt"]).await;
+        run(&main, &["commit", "-qm", "other"]).await;
+        run(&main, &["switch", "-q", "main"]).await;
+        let wt = dir.path().join("wt").to_string_lossy().into_owned();
+        run(
+            &main,
+            &["worktree", "add", "-q", "-b", "topic", &wt, "main"],
+        )
+        .await;
+        let moved = dir.path().join(std::ffi::OsStr::from_bytes(b"x\xFF"));
+        std::fs::rename(&plain, &moved).unwrap();
+        let pointer = Path::new(&wt).join(".git");
+        let old = std::fs::read_to_string(&pointer).unwrap();
+        let prefix = format!("gitdir: {}", plain.to_string_lossy());
+        let rest = old.strip_prefix(&prefix).expect("an absolute pointer");
+        let bytes = [b"gitdir: ", moved.as_os_str().as_bytes(), rest.as_bytes()].concat();
+        std::fs::write(&pointer, bytes).unwrap();
+        let merge = ["merge", "--no-ff", "--no-commit", "other"];
+        let out = run_git_raw(Some(&wt), &merge, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0, "premise: {}", out.full_failure_text());
+        let marker = ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"];
+        let read = run_git_raw(Some(&wt), &marker, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(read.code, 0, "premise: git reports MERGE_HEAD");
+        assert_eq!(
+            run(&wt, &["ls-files", "--unmerged"]).await,
+            "",
+            "premise: no unmerged entry"
+        );
+        let admin = crate::git::ops::absolute_git_dir(&wt)
+            .await
+            .expect("premise: the admin dir reads back");
+        assert!(
+            admin.metadata().is_err(),
+            "premise: the lossy admin dir does not exist"
+        );
+        assert!(
+            !up_to_date_is_settled(&wt).await,
+            "a merge under a lossy admin dir"
+        );
+        std::fs::create_dir_all(&admin).unwrap();
+        assert!(admin.is_dir(), "premise: a decoy dir at the lossy path");
+        assert!(
+            !admin.join("MERGE_HEAD").exists(),
+            "premise: the decoy holds no MERGE_HEAD"
+        );
+        assert!(
+            !up_to_date_is_settled(&wt).await,
+            "a merge under a lossy admin dir with a decoy at the decoded path"
+        );
+    }
+
+    /// The premise of the idle early-return rows, in a twin repo: git's own
+    /// `merge --ff-only --no-overwrite-ignore` of a commit HEAD already holds (HEAD itself,
+    /// or its parent when `behind`) answers up to date and rewrites ORIG_HEAD to HEAD, so
+    /// an ORIG_HEAD that survives a site's call proves the site ran no merge.
+    pub(crate) async fn assert_up_to_date_merge_rewrites_orig_head(behind: bool) {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-orighead-")
+            .tempdir()
+            .unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        run(&repo, &["init", "-q", "-b", "main"]).await;
+        run(&repo, &["config", "user.name", "Test"]).await;
+        run(&repo, &["config", "user.email", "test@example.com"]).await;
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]).await;
+        let one = run(&repo, &["rev-parse", "HEAD"]).await;
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]).await;
+        let two = run(&repo, &["rev-parse", "HEAD"]).await;
+        plant_orig_head(&repo, &one).await;
+        let target = if behind { one.as_str() } else { two.as_str() };
+        let merge = ["merge", "--ff-only", "--no-overwrite-ignore", target];
+        let out = run_git_raw(Some(&repo), &merge, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0, "premise: {}", out.full_failure_text());
+        assert_eq!(run(&repo, &["rev-parse", "HEAD"]).await, two, "premise");
+        assert_eq!(
+            run(&repo, &["rev-parse", "ORIG_HEAD"]).await,
+            two,
+            "premise: git's up-to-date merge rewrites ORIG_HEAD"
+        );
+    }
+
+    /// Points `dir`'s ORIG_HEAD at `other`, a commit asserted to differ from HEAD.
+    pub(crate) async fn plant_orig_head(dir: &str, other: &str) {
+        let head = run(dir, &["rev-parse", "HEAD"]).await;
+        assert_ne!(head, other, "premise: ORIG_HEAD set apart from HEAD");
+        run(dir, &["update-ref", "ORIG_HEAD", other]).await;
+        assert_eq!(
+            run(dir, &["rev-parse", "ORIG_HEAD"]).await,
+            other,
+            "premise"
+        );
     }
 
     #[test]
@@ -1393,7 +2131,7 @@ pub(crate) mod tests {
         let missing = "0123456789abcdef0123456789abcdef01234567";
         for (from, to, expected) in [
             (head, target, Some(FastForward::Advances)),
-            (head, head, Some(FastForward::Advances)),
+            (head, head, Some(FastForward::UpToDate)),
             (target, head, Some(FastForward::UpToDate)),
             (head, missing, None),
         ] {

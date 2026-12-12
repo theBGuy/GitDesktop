@@ -187,11 +187,23 @@ export interface BranchMergePreview {
  *  with no commit, "missing" a picked branch that no longer resolves to one, and
  *  "unknown" every other read that answered neither way. `replayCount` (the most
  *  a rebase would replay, counted as on `BranchMergePreview`) and `shallow` ride
- *  only "unrelated", each absent when its own read failed. */
+ *  only "unrelated", each absent when its own read failed. `pin` rides every
+ *  "unrelated" answer and is what a confirmed Rebase sends back with its run. */
 export interface BranchAncestry {
   status: "unrelated" | "related" | "unborn" | "missing" | "unknown";
   replayCount?: number;
   shallow?: boolean;
+  pin?: RebasePin;
+}
+
+/** What a Rebase confirm rested on: HEAD's branch (`null` = detached at
+ *  `headTip`) and commit, and the picked branch's commit. The backend re-reads
+ *  all three under its lock and refuses the run with `REBASE_PIN_STALE:<reason>`
+ *  on any difference. */
+export interface RebasePin {
+  headBranch: string | null;
+  headTip: string;
+  ontoTip: string;
 }
 
 export interface BranchComparison {

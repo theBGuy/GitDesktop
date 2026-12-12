@@ -494,6 +494,53 @@ describe("the replay confirm", () => {
     );
   });
 
+  it("a conflict whose report quotes the stale marker shows the conflict", async () => {
+    const report =
+      'error: could not apply abc1234... fix PULL_DECISION_STALE: HEAD moved\nhint: Resolve all conflicts manually, then run "git rebase --continue".';
+    expect(report).toContain("PULL_DECISION_STALE:");
+    vi.mocked(gitPullRebaseDecided).mockRejectedValue({
+      kind: "conflict",
+      op: "rebase",
+      paths: ["f.txt"],
+      report,
+      message: report,
+    });
+    await askedReplay();
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() =>
+      expect(
+        vi.mocked(toast).mock.calls.length +
+          vi.mocked(toast.error).mock.calls.length,
+      ).toBe(1),
+    );
+    expect(toast).not.toHaveBeenCalledWith("The branch moved — pull again.");
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(toast.error).mock.calls[0]?.[0]).toBe(
+      "Rebase paused — resolve the conflicts, then continue.",
+    );
+  });
+
+  it("a command error with the stale marker after other text takes the error path", async () => {
+    const failure = {
+      kind: "command",
+      message: "error: PULL_DECISION_STALE: x",
+    };
+    vi.mocked(gitPullRebaseDecided).mockRejectedValue(failure);
+    await askedReplay();
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() =>
+      expect(
+        vi.mocked(toast).mock.calls.length +
+          vi.mocked(toast.error).mock.calls.length,
+      ).toBe(1),
+    );
+    expect(toast).not.toHaveBeenCalledWith("The branch moved — pull again.");
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(toast.error).mock.calls[0]?.[0]).toBe(
+      presentError(failure).summary,
+    );
+  });
+
   it("a dirty tree hands the stash recovery the same SHAs", async () => {
     vi.mocked(gitPullRebaseDecided).mockRejectedValue({
       kind: "git",

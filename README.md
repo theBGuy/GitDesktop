@@ -472,14 +472,17 @@ local commit already landed there under new ids, the Pull menu offers a
 confirmed **Reset to _origin/…_** that lines the two up instead. Pulling
 with rebase pre-checks the upstream for a rewrite that would take commits
 of yours off the branch, names them, and asks whether to keep or drop them,
-recording a drop in **Operation history**. When a repo has an `upstream`
-remote, the Pull menu adds **Update from upstream**: one click fetches
-upstream and brings your branch up to date (fast-forward when it can, a
-merge commit when cleanly diverged, the conflict editor otherwise), for
-keeping a fork current. **Auto-fetch** (on by default) quietly runs a
-background `git fetch` on an interval while the window is focused, so the
-behind-count and incoming commits stay current without pressing Fetch; it
-never pulls or merges, and pushing and pulling stay manual.
+recording a drop in **Operation history**. It also asks before replaying
+your commits onto an upstream that shares no history with your branch
+when Git can't trace where your work started. When a repo has an
+`upstream` remote, the Pull menu adds **Update from upstream**: one
+click fetches upstream and brings your branch up to date (fast-forward
+when it can, a merge commit when cleanly diverged, the conflict editor
+otherwise), for keeping a fork current. **Auto-fetch** (on by default)
+quietly runs a background `git fetch` on an interval while the window is
+focused, so the behind-count and incoming commits stay current without
+pressing Fetch; it never pulls or merges, and pushing and pulling stay
+manual.
 
 - **Conflict editor**: an in-progress merge, rebase, cherry-pick, or revert
   gets a conflict banner naming it, with gated Continue / Abort. Selecting

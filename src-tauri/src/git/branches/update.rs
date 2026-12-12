@@ -258,7 +258,7 @@ pub(crate) async fn update_branch_from(
                     .await?
             {
                 // A subtree merge writes where the ignored-file check can't follow.
-                if crate::git::ops::merge_config_names_subtree(repo_path, false)
+                if crate::git::ops::merge_config_names_subtree(repo_path)
                     .await
                     .map_err(|e| ignored_guard::check_failed("Update", e))?
                 {
@@ -486,7 +486,6 @@ fn is_session_holder(
         || app_data_root.is_some_and(|root| holder.starts_with(&format!("{root}/")))
 }
 
-/// A refusal from the holder arm, which leaves `branch` and its holder as they were.
 /// The holder fast-forward's refusal when an incoming commit tracks an ignored file there.
 fn holder_fast_forward_refusal(branch: &str, base: &str, holder: &str, paths: &[String]) -> String {
     format!(
@@ -507,6 +506,10 @@ fn holder_subtree_merge_refusal(branch: &str, base: &str, holder: &str) -> Strin
     format!("Couldn't merge {base} into {branch} in the checkout at {holder}. {reason} {branch} is unchanged.")
 }
 
+/// A refusal from the holder arm. Each leaves `branch` as it was, and its holder too,
+/// except where a merge is left in the holder: a failed merge whose abort could not put
+/// it back, which says so, and a fast-forward a never-fast-forward strategy turned into a
+/// merge whose commit step failed, which runs no abort and can leave `MERGE_HEAD`.
 fn branch_held(reason: &str, holder: &str, branch: &str, message: String) -> AppError {
     AppError::BranchHeld {
         message,
@@ -642,8 +645,8 @@ async fn update_in_holder(
         holder: Some(holder.to_string()),
     };
 
-    // A branch that took in the base since the first read must not report git's
-    // "Already up to date" no-op as an update.
+    // A branch that took in the base since the first read is up to date: no merge runs,
+    // and it does not report as an update.
     let contains = run_git_raw(
         Some(holder),
         &["merge-base", "--is-ancestor", base_sha, "HEAD"],
@@ -655,8 +658,9 @@ async fn update_in_holder(
     }
 
     // A never-fast-forward strategy (`ours`, `subtree`) overrides `--ff-only`, so the
-    // fast-forward reads the relation itself and refuses a diverged tip as git would;
-    // an advancing one still meets the subtree refusal below.
+    // fast-forward reads the relation itself and refuses a diverged tip. An advancing tip
+    // meets the subtree refusal below under `subtree`; under `ours` git's own merge makes
+    // a two-parent commit here, which this arm reports as a fast-forward.
     if matches!(merge, HolderMerge::FastForward) {
         use crate::git::ignored_guard::FastForward as Relation;
         match crate::git::ignored_guard::fast_forward_relation(
@@ -697,7 +701,7 @@ async fn update_in_holder(
     };
     // Both arms refuse outright under a configured subtree strategy or option: the
     // ignored-file check below can't follow where a subtree merge writes.
-    match crate::git::ops::merge_config_names_subtree(holder, false).await {
+    match crate::git::ops::merge_config_names_subtree(holder).await {
         Ok(false) => {}
         Ok(true) => {
             let message = match merge {
@@ -3412,7 +3416,7 @@ mod tests {
     }
 
     /// A holder that merged the base and committed between the first read and its lock says
-    /// "up-to-date", not git's no-op dressed as an update. Driven through the holder arm
+    /// "up-to-date": the pair is up to date and no merge runs. Driven through the holder arm
     /// directly, since the outer read would already answer it.
     #[tokio::test]
     async fn a_holder_already_containing_the_base_reports_up_to_date() {
@@ -3437,6 +3441,29 @@ mod tests {
             assert_eq!(outcome.holder.as_deref(), Some(porcelain.as_str()));
         }
         assert_eq!(tip(&repo_s, "held-current").await, held_tip);
+    }
+
+    /// Equal tips under a subtree setting: the holder's own HEAD as the base is up to date,
+    /// answered before any subtree read.
+    #[tokio::test]
+    async fn a_holder_at_the_base_reports_up_to_date_under_a_subtree_setting() {
+        let (_guard, repo_s, main, holder, porcelain) =
+            held_branch_repo("held-equal", "held-equal").await;
+        run(&repo_s, &["config", "pull.twohead", "subtree"]).await;
+        let held_tip = tip(&repo_s, "held-equal").await;
+        let outcome = update_in_holder(
+            &AppState::default(),
+            &porcelain,
+            "held-equal",
+            &main,
+            &held_tip,
+            HolderMerge::FastForward,
+        )
+        .await
+        .expect("equal tips are up to date");
+        assert_eq!(outcome.outcome, "up-to-date");
+        assert_eq!(tip(&repo_s, "held-equal").await, held_tip);
+        assert_eq!(run(&holder, &["rev-parse", "HEAD"]).await.trim(), held_tip);
     }
 
     /// A holder that committed between the first read and its lock takes the merge into

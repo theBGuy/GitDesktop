@@ -154,6 +154,7 @@ import type {
   Branch,
   BranchRewriteStatus,
   ForkPrMatch,
+  RebasePin,
   RemoteBranch,
 } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
@@ -212,6 +213,7 @@ import {
   BranchMergePickerDialog,
   type MergeRunOptions,
   type PickerMode,
+  toastRebasePinRefusal,
 } from "./BranchMergePickerDialog";
 import {
   type BranchMenuRow,
@@ -2298,14 +2300,17 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // Rebase refuses on ANY dirty tracked file, not just one the replay would
   // touch, so this dead-ends more often than the merge above — offer the same
   // stash → rebase → reapply compound. `false` leaves the error to the caller.
-  function beginRebaseRecovery(e: unknown, branch: string) {
+  // A confirmed Rebase's `pin` rides the retry, so a stale one refuses there
+  // too, before anything is stashed.
+  function beginRebaseRecovery(e: unknown, branch: string, pin?: RebasePin) {
     return recovery.handleError(e, {
       operationLabel: "rebase",
       detail: branch,
       detailPreposition: "onto",
       reappliedMessage: `Rebased onto ${branch} and reapplied your changes.`,
       plainMessage: `Rebased onto ${branch}`,
-      run: { op: "rebase", ref: branch },
+      run: { op: "rebase", ref: branch, pin },
+      onUnhandledError: (err) => toastRebasePinRefusal(err, branch),
     });
   }
 
@@ -2315,6 +2320,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     mode: PickerMode,
     branch: string,
     options: MergeRunOptions,
+    pin?: RebasePin,
   ) {
     const pickedIn = picker?.repo;
     // A merge would queue on the network lock a running push holds, and a rebase
@@ -2336,10 +2342,11 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     }
     if (mode === "rebase") {
       try {
-        await rebaseBranch.mutateAsync(branch);
+        await rebaseBranch.mutateAsync({ branch, pin });
         toast.success(`Rebased onto ${branch}`);
       } catch (e) {
-        if (beginRebaseRecovery(e, branch)) return;
+        if (toastRebasePinRefusal(e, branch)) return;
+        if (beginRebaseRecovery(e, branch, pin)) return;
         onError(e);
       }
     } else {
