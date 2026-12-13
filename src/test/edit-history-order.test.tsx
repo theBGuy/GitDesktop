@@ -552,7 +552,7 @@ describe("Edit history order toggle", () => {
     expect(cachedOrder(client)).toBe("oldest-first");
   });
 
-  it("rolls back to an order another settings write persisted", async () => {
+  it("keeps a pending order off disk when a whole-snapshot save lands", async () => {
     const user = userEvent.setup();
     const client = newClient("newest-first");
     const writes = holdWrites();
@@ -561,21 +561,23 @@ describe("Edit history order toggle", () => {
       user.click(screen.getByRole("button", { name }));
     await press("Oldest first");
     await waitFor(() => expect(writes.length).toBe(1));
-    // A rail- or composer-style save of the whole cached snapshot lands while
-    // the order write waits, carrying its optimistic order to disk.
+    // A whole cached snapshot (a Settings Save) lands while the order write
+    // waits: the order is patch-owned, so the save keeps disk's.
     const cached = client.getQueryData<AppSettings>(settingsKeys.settings);
     if (cached === undefined) throw new Error("settings not cached");
     await act(async () => {
       await landOnDisk({ ...cached, changesViewMode: "tree" });
     });
-    expect(stored.editHistoryOrder).toBe("oldest-first");
+    expect(stored.editHistoryOrder).toBe("newest-first");
+    expect(stored.changesViewMode).toBe("tree");
     await press("Newest first");
     await waitFor(() => expect(writes.length).toBe(2));
     await act(async () => writes[0].reject(new Error("disk full")));
     await act(async () => writes[1].reject(new Error("disk full")));
-    expect(cachedOrder(client)).toBe("oldest-first");
+    expect(stored.editHistoryOrder).toBe("newest-first");
+    expect(cachedOrder(client)).toBe("newest-first");
     await waitFor(() =>
-      expect(shownSubjects()).toEqual(["First", "Second", "Third"]),
+      expect(shownSubjects()).toEqual(["Third", "Second", "First"]),
     );
   });
 
@@ -588,12 +590,13 @@ describe("Edit history order toggle", () => {
     await waitFor(() => expect(stored.editHistoryOrder).toBe("oldest-first"));
     await user.click(screen.getByRole("button", { name: "Newest first" }));
     await waitFor(() => expect(stored.editHistoryOrder).toBe("newest-first"));
-    // Another writer lands oldest-first; this cache hasn't heard yet.
+    // Another writer in this runtime lands oldest-first, published to the
+    // dialog's baseline; this cache hasn't heard yet.
     const cached = client.getQueryData<AppSettings>(settingsKeys.settings);
     if (cached === undefined) throw new Error("settings not cached");
     expect(cached.editHistoryOrder).toBe("newest-first");
     await act(async () => {
-      await landOnDisk({ ...cached, editHistoryOrder: "oldest-first" });
+      await landPatch({ editHistoryOrder: "oldest-first" });
     });
     // No order write is in flight; the next one fails.
     const writes = holdWrites();

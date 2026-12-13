@@ -1,44 +1,35 @@
 import { formOptions } from "@tanstack/react-form";
-import { type AppSettings, DEFAULT_SETTINGS } from "@/lib/settings/api";
+import {
+  type AppSettings,
+  DEFAULT_SETTINGS,
+  PATCH_OWNED_SETTINGS,
+} from "@/lib/settings/api";
+
+/** Fields the Save bar never drafts: app state owned by other surfaces, and
+ *  every patch-owned field (apply-on-change, owned by its own control).
+ *  defaultBranch lives in global git config, edited by its own form in
+ *  GitSection. */
+const NOT_DRAFTED = [
+  "recentRepos",
+  "diffViewMode",
+  "changesViewMode",
+  "defaultBranch",
+  "diffFileListCollapsed",
+  ...PATCH_OWNED_SETTINGS,
+] as const;
 
 /**
  * The slice of AppSettings edited on the settings screen. Drafted in a
- * TanStack form and written once via the Save bar; recents and diff view
- * mode are app state owned by other surfaces.
+ * TanStack form and written once via the Save bar.
  */
-export type SettingsDraft = Omit<
-  AppSettings,
-  | "recentRepos"
-  | "diffViewMode"
-  | "diffHideWhitespace"
-  | "changesViewMode"
-  | "editHistoryOrder"
-  | "defaultBranch"
-  | "theme"
-  | "zoom"
-  | "diffFileListCollapsed"
-  | "sidebarCollapsed"
->;
+export type SettingsDraft = Omit<AppSettings, (typeof NOT_DRAFTED)[number]>;
+
+const notDrafted = new Set<string>(NOT_DRAFTED);
 
 export function toDraft(settings: AppSettings): SettingsDraft {
-  // defaultBranch is dropped: it now lives in global git config, edited by its
-  // own form in GitSection, not the bulk Save bar. theme, zoom, diffViewMode,
-  // diffHideWhitespace, changesViewMode, editHistoryOrder, and the two collapse
-  // prefs are apply-on-change, owned by their own controls.
-  const {
-    recentRepos,
-    diffViewMode,
-    diffHideWhitespace,
-    changesViewMode,
-    editHistoryOrder,
-    defaultBranch,
-    theme,
-    zoom,
-    diffFileListCollapsed,
-    sidebarCollapsed,
-    ...draft
-  } = settings;
-  return draft;
+  return Object.fromEntries(
+    Object.entries(settings).filter(([key]) => !notDrafted.has(key)),
+  ) as SettingsDraft;
 }
 
 /**

@@ -670,9 +670,12 @@ describe("placeSelectionPatch and placePatch", () => {
       segment: 0,
       index: 2,
     };
-    const patch = placePatch(placeOf({ repoTab: "agent", navHistory }), true, [
-      "agent",
-    ]);
+    const patch = placePatch(
+      placeOf({ repoTab: "agent", navHistory }),
+      true,
+      ["agent"],
+      "changes",
+    );
     expect(patch.repoTab).toBe("changes");
     const trail = patch.navHistory as NavHistory;
     expect(currentSegment(trail)?.entries).toEqual([
@@ -714,6 +717,7 @@ describe("placeSelectionPatch and placePatch", () => {
       placeOf({ repoTab: "projects", navHistory }),
       true,
       ["projects"],
+      "changes",
     );
     expect(patch.repoTab).toBe("changes");
     const trail = patch.navHistory as NavHistory;
@@ -737,9 +741,12 @@ describe("placeSelectionPatch and placePatch", () => {
       segment: 0,
       index: 2,
     };
-    const trail = placePatch(placeOf({ repoTab: "agent", navHistory }), true, [
-      "agent",
-    ]).navHistory as NavHistory;
+    const trail = placePatch(
+      placeOf({ repoTab: "agent", navHistory }),
+      true,
+      ["agent"],
+      "changes",
+    ).navHistory as NavHistory;
     expect(currentSegment(trail)?.entries).toEqual([
       entry("history", { selectedCommitHash: "c1" }),
       entry("changes", { selectedFile: SELECTIONS.selectedFile }),
@@ -759,7 +766,7 @@ describe("placeSelectionPatch and placePatch", () => {
       segment: 0,
       index: 2,
     };
-    const patch = placePatch(placeOf({ navHistory }), true, ["agent"]);
+    const patch = placePatch(placeOf({ navHistory }), true, ["agent"], "pulls");
     expect(patch.repoTab).toBe("issues");
     expect(patch.navHistory).toEqual(pruneHiddenTabs(navHistory, ["agent"]));
     expect(currentSegment(patch.navHistory as NavHistory)?.entries).toEqual([
@@ -775,11 +782,42 @@ describe("placeSelectionPatch and placePatch", () => {
   });
 
   it("names the sidebar tab a place lands on", () => {
-    expect(placeLandingTab(placeOf({ repoTab: "agent" }), ["agent"])).toBe(
-      "changes",
+    expect(
+      placeLandingTab(placeOf({ repoTab: "agent" }), ["agent"], "changes"),
+    ).toBe("changes");
+    expect(
+      placeLandingTab(placeOf({ repoTab: "agent" }), ["agent"], "pulls"),
+    ).toBe("pulls");
+    expect(placeLandingTab(placeOf({ repoTab: "agent" }), [], "pulls")).toBe(
+      "agent",
     );
-    expect(placeLandingTab(placeOf({ repoTab: "agent" }), [])).toBe("agent");
-    expect(placeLandingTab(placeOf(), ["agent"])).toBe("issues");
+    expect(placeLandingTab(placeOf(), ["agent"], "pulls")).toBe("issues");
+  });
+
+  it("lands a hidden tab's place on the given first-slot tab, trail stop included", () => {
+    const navHistory: NavHistory = {
+      segments: [
+        segOf(REPO, null, [
+          entry("history", { selectedCommitHash: "c1" }),
+          entry("agent"),
+        ]),
+      ],
+      segment: 0,
+      index: 1,
+    };
+    const patch = placePatch(
+      placeOf({ repoTab: "agent", navHistory }),
+      true,
+      ["agent"],
+      "pulls",
+    );
+    expect(patch.repoTab).toBe("pulls");
+    const trail = patch.navHistory as NavHistory;
+    expect(currentEntry(trail)?.tab).toBe("pulls");
+    expect(currentSegment(trail)?.entries.map((e) => e.tab)).toEqual([
+      "history",
+      "pulls",
+    ]);
   });
 
   it("hands a full trail back as it was", () => {
@@ -791,9 +829,9 @@ describe("placeSelectionPatch and placePatch", () => {
       segment: 0,
       index: NAV_HISTORY_CAP - 1,
     };
-    expect(placePatch(placeOf({ navHistory }), true, []).navHistory).toBe(
-      navHistory,
-    );
+    expect(
+      placePatch(placeOf({ navHistory }), true, [], "changes").navHistory,
+    ).toBe(navHistory);
   });
 });
 

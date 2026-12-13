@@ -56,15 +56,13 @@ import {
   useSaveSettings,
   useSettings,
 } from "@/lib/settings/queries";
-import { type RepoTab, useUiStore } from "@/lib/stores/ui";
+import { useSidebarTabs } from "@/lib/settings/sidebar-tabs";
+import { hiddenSidebarTabs } from "@/lib/sidebar-tabs";
+import { useUiStore } from "@/lib/stores/ui";
 import { COLD_INSTANCE_ID, COLD_START } from "@/lib/test-mode";
 import { nextTheme, THEME_LABELS } from "@/lib/theme";
 import { toastError } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
-
-// Stable, so the hidden-tab effect hands the store the same array each time.
-const AGENT_HIDDEN: readonly RepoTab[] = ["agent"];
-const NOTHING_HIDDEN: readonly RepoTab[] = [];
 
 function App() {
   const view = useUiStore((s) => s.view);
@@ -202,10 +200,14 @@ function App() {
   // The same read as RepositoryView's gate on the Agent panel; empty while
   // settings load, when that panel renders too.
   const hideAi = settings.data?.hideAi;
+  // Ahead of the hidden-tabs push, so a hide that moves the user reads the saved row.
+  const sidebarTabs = useSidebarTabs();
   useEffect(() => {
-    useUiStore
-      .getState()
-      .setNavHiddenTabs(hideAi ? AGENT_HIDDEN : NOTHING_HIDDEN);
+    useUiStore.getState().setSidebarTabs(sidebarTabs);
+  }, [sidebarTabs]);
+  useEffect(() => {
+    // The row's own hidden set, one stable array per state.
+    useUiStore.getState().setNavHiddenTabs(hiddenSidebarTabs(!hideAi));
   }, [hideAi]);
   // The macOS menu bar routes into the same action dispatch; inert elsewhere.
   useMacAppMenu();
@@ -245,6 +247,11 @@ function App() {
   useHotkeyAction(
     "open-notifications-settings",
     () => openSettings("notifications"),
+    gitInstalled.isSuccess,
+  );
+  useHotkeyAction(
+    "customize-sidebar-tabs",
+    () => openSettings("appearance", "sidebar-tabs"),
     gitInstalled.isSuccess,
   );
   // The palette closes before it dispatches, so both the repo and the settings
@@ -294,8 +301,9 @@ function App() {
     // Step System → Light → Dark → Slate. Shares useApplyTheme with the
     // Appearance picker so both paths apply optimistically + persist identically.
     const next = nextTheme(current.theme);
-    applyTheme(current, next);
-    toast.success(`Theme: ${THEME_LABELS[next]}`);
+    // No write (settings unloaded, or already that theme), no toast, so the
+    // toast always names the theme just applied.
+    if (applyTheme(next)) toast.success(`Theme: ${THEME_LABELS[next]}`);
   });
 
   // The webview stays "visible" when the window loses focus, so TanStack's

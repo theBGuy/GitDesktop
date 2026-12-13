@@ -10,6 +10,7 @@ import {
 } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { rehomeServerRepoKeys } from "@/lib/settings/mcp";
+import type { SidebarTabs } from "@/lib/sidebar-tabs";
 import type { ThemeSetting } from "@/lib/theme";
 import {
   type AGENT_ISOLATIONS,
@@ -406,6 +407,10 @@ export interface AppSettings {
   /** Collapse the repository view's left sidebar down to an icon rail. User-toggled
    *  only — the app never collapses or expands it on the user's behalf. */
   sidebarCollapsed: boolean;
+  /** The repository sidebar's three row tabs, in slot order (Settings →
+   *  Appearance); every other tab sits in More. Applied outside the bulk
+   *  settings form (apply-on-change), like theme. */
+  sidebarTabs: SidebarTabs;
   /** ISO-8601 expiry the user optionally entered for a Bitbucket (Atlassian) API token —
    *  Bitbucket never reports one, so it's user-supplied. null = not provided; cleared on
    *  disconnect. */
@@ -856,28 +861,51 @@ export function setBitbucketTokenExpiresAt(
  * Saves a whole settings object built by the UI (which holds a snapshot from before the
  * user started editing) without losing what the chained writers changed meanwhile.
  *
- * `recentRepos` and `bitbucketTokenExpiresAt` are the only fields those writers own, so
- * they're re-pinned from a read taken INSIDE the critical section — the caller's snapshot
- * of them is stale by definition, every other field is the user's intent. `mcpServers`,
- * which `relocateRecentRepo` also rewrites, stays the caller's: the user edits it here, and
- * an open form re-homes its draft copy via {@link subscribeMcpRehome}.
- * `diffHideWhitespace` is re-pinned too: only its field-only patch writer owns it, so a
- * snapshot's optimistic copy must never persist past that patch's own failure.
+ * Fields owned by other writers are re-pinned from a read taken INSIDE the critical
+ * section, since the caller's copy of them is stale by definition: `recentRepos` and
+ * `bitbucketTokenExpiresAt` (the chained writers), and every {@link PATCH_OWNED_SETTINGS}
+ * field (its field-only patch writer's, so a snapshot's optimistic or failed copy never
+ * reaches disk). Every other field is the user's intent. `mcpServers`, which
+ * `relocateRecentRepo` also rewrites, stays the caller's: the user edits it here, and an
+ * open form re-homes its draft copy via {@link subscribeMcpRehome}.
  */
 export function saveSettingsMerged(
   settings: AppSettings,
 ): Promise<AppSettings> {
   return serializedRecentRepoWrite(async () => {
     const fresh = await loadSettings();
-    const committed = {
+    const committed: AppSettings = {
       ...settings,
       recentRepos: fresh.recentRepos,
       bitbucketTokenExpiresAt: fresh.bitbucketTokenExpiresAt,
-      diffHideWhitespace: fresh.diffHideWhitespace,
     };
+    for (const name of PATCH_OWNED_SETTINGS) pinField(committed, fresh, name);
     await saveSettings(committed);
     return healLoadedSettings(committed);
   });
+}
+
+/**
+ * Every field a field-only patch writer ({@link saveSettingsPatch}: `useSettingsFieldWriter`,
+ * the whitespace toggle, zoom, the Edit history order) owns. No whole-snapshot save writes
+ * one (saveSettingsMerged re-pins them from disk), and the Settings draft omits them.
+ */
+export const PATCH_OWNED_SETTINGS = [
+  "theme",
+  "sidebarTabs",
+  "sidebarCollapsed",
+  "commentComposerCollapsed",
+  "zoom",
+  "editHistoryOrder",
+  "diffHideWhitespace",
+] as const satisfies readonly (keyof AppSettings)[];
+
+function pinField<K extends keyof AppSettings>(
+  into: AppSettings,
+  from: AppSettings,
+  name: K,
+) {
+  into[name] = from[name];
 }
 
 /** What {@link saveSettingsPatch} may write. `recentRepos` and

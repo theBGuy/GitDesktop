@@ -1000,11 +1000,13 @@ the ratchet is `scripts/popup-scroller-containment.test.mjs`.
   LANDS (a read-mark, an analytics event) rides the navigator's `onApplied`,
   run inside the transition callback after the landing's set: `openPr`,
   `openRun`, `openAgentTab` and `openRepoView` skip it on a stillValid-refused
-  landing and on a cross-repo landing superseded during its warm-up
-  (`openIssue` takes none). Those five navigators' cross-repo arms hold on that
-  warm-up, so they apply up to its budget (250 ms) after the request, or up to
-  `RETARGET_LOOKUP_BOUND_MS` (1000 ms) when the warm-up also plans a tab
-  re-point (`claimWarmRepoShell`; see "Held repo navigation").
+  landing and on a cross-repo landing superseded during its warm-up, and
+  `openAgentTab` and `openRepoView`'s named tab skip it on a landing
+  redirected to the first shown tab (`openIssue` takes none). Those five
+  navigators' cross-repo arms hold on that warm-up, so they apply up to its
+  budget (250 ms) after the request, or up to `RETARGET_LOOKUP_BOUND_MS`
+  (1000 ms) when the warm-up also plans a tab re-point (`claimWarmRepoShell`;
+  see "Held repo navigation").
   `openRepo` applies every call that reaches its callback (a skipped view
   transition still runs its update), so its callers gate with
   `claimRepoOpen`/`repoOpenWatermark` before calling. `onApplied` itself never
@@ -1162,6 +1164,16 @@ Wiring a NEW call site onto one of these surfaces means the governing idiom
 applies — cite it in the spec or record "none applies"; the canonical site is
 one grep away on the named symbol. Grows via Conventions-sync.
 
+- **Sidebar tabs** — `src/lib/sidebar-tabs.ts` is the one catalog of
+  repository sidebar tabs and the one slot rule. A new `RepoTab` joins four
+  maps, each total over the union: its catalog (`CATALOG`, a mapped type),
+  `SIDEBAR_TAB_ICON` (`src/features/repository/sidebar-tab-icons.ts`),
+  `REPO_TAB_KEYS` (`src/lib/stores/ui.ts`) and `NAV_SELECTION_FIELDS`
+  (`src/lib/stores/nav-history.ts`). The row, the collapsed rail, the More
+  menus and the landing read `shownSidebarTabs`, never a local list. The
+  Appearance pickers read the SAVED triple and the catalog (`SIDEBAR_TAB_DEFS`
+  less `hiddenSidebarTabs`), never `shownSidebarTabs`: a picker bound to the
+  shown triple would write the AI-off stand-in over a saved Agent.
 - **Hotkey dispatch: who answers a key** — every route that is not a press on
   a visible control (the window listener, a palette pick, the macOS menu, the
   mouse side buttons) calls `dispatchShortcut`
@@ -2174,7 +2186,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   its committed snapshot cached even when the re-read fails, unless a newer
   settings mutation started. Raw api writers that bypass the hooks invalidate
   the cache themselves. The queries.ts pin in
-  `scripts/settings-cache-seed.test.mjs` enforces the spread.
+  `scripts/settings-cache-seed.test.mjs` enforces the spread. A NEW optimistic
+  single-field settings writer goes through `useSettingsFieldWriter` (same
+  file; `useSetHideWhitespace` predates it and keeps its own). The field joins
+  `PATCH_OWNED_SETTINGS` (`src/lib/settings/api.ts`), which `saveSettingsMerged`
+  re-pins from disk and the Settings draft omits, so no whole-snapshot save
+  writes it. The writer keeps the field's owed value in the cache until its last
+  write settles and the settings read running at that settle lands. It cancels
+  no running read itself; the newest write's success re-read (the seed's
+  invalidate) replaces one still running. On failure it restores only its own
+  field onto the cache's latest value: the field's owed value, which is the
+  newest pending write when it is newer than the last write that succeeded,
+  else the settled value, never a whole pre-write snapshot (guard
+  `settings-whole-snapshot-rollback`).
 - **Per-record repo scope** — a record offered per-repo-or-globally carries a
   `scope` string: the `"global"` sentinel (also the absent-value default) or
   an identity key. Reads match BOTH key forms (raw + identity, most-preferred

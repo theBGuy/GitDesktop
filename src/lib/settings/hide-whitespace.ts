@@ -31,7 +31,9 @@ export function useSetHideWhitespace(): (next: boolean) => void {
     if (current === undefined) return;
     const previous = current.diffHideWhitespace === true;
     if (previous === next) return;
-    // With nothing pending, the cache holds disk's value.
+    // With nothing pending, the cache holds disk's value unless another window
+    // wrote the field or a whole-snapshot restore (detail-rail.tsx) put an
+    // older one back after a success.
     if (inFlight === 0) settled = previous;
     const seq = ++flipSeq;
     inFlight++;

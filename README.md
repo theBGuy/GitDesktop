@@ -118,7 +118,8 @@ publish to GitHub, GitLab, or Bitbucket, and fork.
   press `Ctrl`+`Alt`+`→` / `←` (`⌘`+`⌥` on macOS), to switch. While the app
   stays open each tab comes back to the place you left it, list filters,
   searches and scroll positions included, and after a restart your tabs
-  return in their order, each opening on Changes.
+  return in their order, each opening its repository on the first tab in
+  the sidebar's row.
   Opening a repository that has no tab while you're on a tab shows it in
   that tab, and **Go back** returns to what the tab showed before; a
   repository that already has a tab opens in its own tab, and a linked
@@ -1016,7 +1017,7 @@ and takes anything else by name under Additional inputs.
 
 ### Security findings
 
-A **Findings** tab (More ▾) lists a GitHub repo's open **Dependabot
+A **Findings** tab (in More ▾ by default) lists a GitHub repo's open **Dependabot
 alerts**, grouped by the vulnerable package, each row with its severity,
 affected version range, first patched version, and a CVSS score when GitHub
 has one; its **code scanning** alerts; its **secret scanning** alerts, with
@@ -1627,6 +1628,13 @@ review via its subscription login. The full list is under
   cached, so a tool you just installed doesn't wait out each screen's own
   refresh. On macOS and Linux it also forgets which CLIs your login shell
   couldn't find, so GitDesktop looks for them afresh.
+- **Sidebar tabs**: choose which three tabs sit in the repository
+  sidebar's row, and in what order, under **Settings → Appearance →
+  Sidebar tabs**; the rest stay in the **More ▾** menu, and each tab keeps
+  its shortcut wherever it sits. A repository opens on the first tab in
+  the row, unless GitDesktop remembers where you left it; opening a pull
+  request, issue, run or task still takes you to its own tab.
+  **Customize tabs…** in the More menu goes straight to the setting.
 - **Narrow windows and split-screen**: the window goes down to 640px wide
   at 100% zoom (the minimum grows with your interface zoom), so GitDesktop
   can sit beside your editor in a tiled layout. The sidebar narrows with

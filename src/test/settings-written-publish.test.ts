@@ -55,11 +55,11 @@ describe("subscribeSettingsWritten", () => {
     const heard: AppSettings[] = [];
     const stop = subscribeSettingsWritten((s) => heard.push(s));
     try {
-      await saveSettingsMerged({ ...base(), editHistoryOrder: "oldest-first" });
+      await saveSettingsMerged({ ...base(), createPrsAsDraft: true });
     } finally {
       stop();
     }
-    expect(heard.map((s) => s.editHistoryOrder)).toEqual(["oldest-first"]);
+    expect(heard.map((s) => s.createPrsAsDraft)).toEqual([true]);
   });
 
   it("publishes nothing for a failed save or a later writer that saves nothing", async () => {
@@ -68,7 +68,7 @@ describe("subscribeSettingsWritten", () => {
     try {
       disk.failNextSave = true;
       await expect(
-        saveSettingsMerged({ ...base(), editHistoryOrder: "oldest-first" }),
+        saveSettingsMerged({ ...base(), createPrsAsDraft: true }),
       ).rejects.toThrow("disk full");
       // Unchanged expiry: this writer's no-op arm saves nothing.
       await setBitbucketTokenExpiresAt(null);
@@ -84,11 +84,11 @@ describe("saveSettingsMerged", () => {
     const committed = await saveSettingsMerged({
       ...base(),
       diffHideWhitespace: true,
-      editHistoryOrder: "oldest-first",
+      createPrsAsDraft: true,
     });
     const stored = disk.settings as AppSettings;
     expect(stored.diffHideWhitespace).toBe(false);
-    expect(stored.editHistoryOrder).toBe("oldest-first");
+    expect(stored.createPrsAsDraft).toBe(true);
     expect(committed.diffHideWhitespace).toBe(false);
   });
 });
