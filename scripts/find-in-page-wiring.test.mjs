@@ -363,8 +363,8 @@ function pinSafeSpread(text, file, name) {
 }
 
 /** A string-array roster `const <name> = [...]` from ROSTER_FILE. */
-function roster(name) {
-  const all = nodes(parse(readSource(ROSTER_FILE), ROSTER_FILE));
+function roster(name, text = readSource(ROSTER_FILE)) {
+  const all = nodes(parse(text, ROSTER_FILE));
   const decls = constDecls(all).filter((d) => d.name.text === name);
   assert.equal(decls.length, 1, `${ROSTER_FILE}: one const ${name}`);
   const list = decls[0].initializer;
@@ -431,7 +431,7 @@ test("control: a look-alike attribute, a comment or a standalone call does not w
     assert.throws(() => pinPaneHost(text, file), message, file);
   const help = readSource(HELP);
   const standalone = "\nfind.paneRef(null);\n";
-  // (i)/(ii)/(vi) The pane ref renamed away (direct, inline callback, a
+  // The pane ref renamed away (direct, inline callback, a
   // useCallback const), a standalone call left behind.
   for (const [file, from, to] of [
     [HELP, "ref={find.paneRef}", "data-ref={find.paneRef}"],
@@ -441,13 +441,13 @@ test("control: a look-alike attribute, a comment or a standalone call does not w
     [TAG_DETAIL, "ref={setReleaseRoot}", ""],
   ])
     fails(file, replaceCount(readSource(file), from, to) + standalone, M.ref);
-  // (iii) The search root renamed away.
+  // The search root renamed away.
   fails(
     HELP,
     replaceCount(help, "ref={find.rootRef}", "data-ref={find.rootRef}"),
     M.root,
   );
-  // (iv) The pane keydown renamed away: no pane element is left.
+  // The pane keydown renamed away: no pane element is left.
   fails(
     HELP,
     replaceCount(
@@ -457,7 +457,7 @@ test("control: a look-alike attribute, a comment or a standalone call does not w
     ),
     M.pane,
   );
-  // (vii) The ref moved to an inner element that takes no keydown.
+  // The ref moved to an inner element that takes no keydown.
   fails(
     HELP,
     replaceCount(
@@ -467,7 +467,7 @@ test("control: a look-alike attribute, a comment or a standalone call does not w
     ),
     M.ref,
   );
-  // (viii) The bar as an attribute value, not a child.
+  // The bar as an attribute value, not a child.
   fails(
     HELP,
     replaceCount(
@@ -477,7 +477,7 @@ test("control: a look-alike attribute, a comment or a standalone call does not w
     ),
     M.bar,
   );
-  // (ix) The ref, then the whole pane wiring, left only in comments.
+  // The ref, then the whole pane wiring, left only in comments.
   const refInComment = replaceCount(
     help,
     "ref={find.paneRef}",
@@ -493,7 +493,7 @@ test("control: a look-alike attribute, a comment or a standalone call does not w
     ),
     M.pane,
   );
-  // (x) Each of FindingDetailView's five arms losing its ref.
+  // Each of FindingDetailView's five arms losing its ref.
   const finding = readSource(FINDING);
   for (let n = 0; n < 5; n++)
     fails(FINDING, replaceNth(finding, "ref={setPaneNode}", "", n, 5), M.ref);
@@ -739,7 +739,7 @@ test("control: an unwired or renamed filter input fails", { skip }, () => {
       file,
     );
   }
-  // (v) A look-alike attribute name.
+  // A look-alike attribute name.
   const tags = readSource(TAGS_PANEL);
   assert.throws(
     () =>
@@ -776,4 +776,7 @@ test("an unparsable source, or a roster that isn't a string array, fails", {
     /ENOENT/,
   );
   assert.throws(() => roster("NO_SUCH_ROSTER"), /one const NO_SUCH_ROSTER/);
+  assert.throws(() => roster("X", "const X = 1;"), /X: not an array/);
+  assert.throws(() => roster("X", "const X = [1];"), /X: a non-string entry/);
+  assert.deepEqual(roster("X", 'const X = ["a", "b"];'), ["a", "b"]);
 });

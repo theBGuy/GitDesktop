@@ -1,12 +1,20 @@
-// Pins find in page (src/features/find/). Group 1: the pure engine in
-// find-text.ts, its matching rules under Match case and Match whole word, the
-// whitespace rule (folded per block, never inside `<pre>`), and the index and
-// scroll helpers; each option rule runs beside the other value of the option
-// as its control, and the query's whitespace fold has an in-memory mutation
-// control (the module re-loaded with that fold removed). Group 3: the names
-// shared across files: the two highlight names in highlight-registry.ts and
-// their `::highlight()` rules in App.css, and FIND_PROSE_SELECTOR in
-// find-dom.ts against the class markdown.tsx puts on its body root.
+// Pins find in page (src/features/find/), in four groups.
+// Group 1: the pure engine in find-text.ts, its matching rules under Match
+// case and Match whole word, case folding (the SIMPLE_FOLDS table included),
+// the whitespace rule (folded per block, never inside `<pre>`), and the index
+// and scroll helpers; each option rule runs beside the other value of the
+// option as its control, and the folds have in-memory mutation controls (the
+// module re-loaded with a fold changed or removed).
+// Group 3: the names shared across files: the two highlight names in
+// highlight-registry.ts and their `::highlight()` rules in App.css, and
+// FIND_PROSE_SELECTOR in find-dom.ts against the class markdown.tsx puts on
+// its body root.
+// Group 4: the Windows find-key guard in hotkeys.tsx.
+// Group 2: the adopters: outside src/features/find/ and src/test/, only the
+// PANE_HOSTS and FILTER_INPUTS roster files call the find hooks, and every
+// Markdown renderer under src/ is a pane host, sits under one, or is a named
+// non-adopter. How each roster file wires its hook's result in JSX is pinned
+// by scripts/find-in-page-wiring.test.mjs, which reads both rosters from here.
 //
 // find-text.ts is imported straight from `src/` under Node's type stripping
 // (the guards job runs this file with no node_modules), so it stays free of
