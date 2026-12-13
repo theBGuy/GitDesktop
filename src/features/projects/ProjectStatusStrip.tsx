@@ -220,8 +220,8 @@ export function ProjectStatusStrip({
   onEdit: (update: ProjectStatusUpdate) => void;
   /** Resolves true once the user confirmed and the delete is on its way. */
   onDelete: (update: ProjectStatusUpdate) => Promise<boolean>;
-  /** Place focus somewhere outside the strip when a delete or refresh takes its
-   *  last entry, which leaves the strip with nothing drawn to stand on. */
+  /** Place focus outside the strip when a delete takes its last entry or a
+   *  refresh empties it and drops its focus. The empty strip draws nothing. */
   onFocusLost: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -306,16 +306,14 @@ export function ProjectStatusStrip({
     [findPaneRef],
   );
   useLayoutEffect(() => {
-    // A local delete owns its landing after the confirm dialog returns focus.
-    if (
-      find.open &&
-      updates.length === 0 &&
-      !removedGone &&
-      heldFocus.current &&
-      focusIsLost()
-    )
+    // `heldFocus` is valid only in the commit whose ref cleanup set it.
+    // `removedGone` leaves a local delete's focus landing to its animation
+    // frame, after the confirm dialog returns focus.
+    const hadFocus = heldFocus.current;
+    heldFocus.current = false;
+    if (updates.length === 0 && !removedGone && hadFocus && focusIsLost())
       focusFallback();
-  }, [find.open, updates.length, removedGone]);
+  }, [updates.length, removedGone]);
 
   const latest = updates[0];
   if (latest === undefined) return null;
@@ -1007,7 +1005,8 @@ export function ProjectStatusSection({
   writeHeldNote: string | undefined;
   editor: StatusEditorState;
   setEditor: Dispatch<SetStateAction<StatusEditorState>>;
-  /** Where focus goes when a delete or refresh empties the strip. */
+  /** Where focus goes when a delete empties the strip or a refresh removes
+   *  the strip while it holds focus. */
   onFocusLost: () => void;
 }) {
   const visitKey = useRepoVisitKey(repoPath);

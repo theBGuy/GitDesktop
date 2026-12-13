@@ -458,28 +458,27 @@ export function revealElement(element: Element, stop: Element, margin = 24) {
   revealWithin(element, element.parentElement, stop, margin);
 }
 
-/** Scrolls every scrollable ancestor of `range`, from the innermost out to
- *  `paneRoot` inclusive, just enough to show it with `margin` px of room,
- *  instantly; never anything above `paneRoot`. A no-op where the layout APIs
- *  are missing (jsdom has no `Range.getBoundingClientRect`). */
-export function revealRange(range: Range, paneRoot: Element, margin = 24) {
+/** Scrolls instantly from the innermost scroller through `stop` (pane or host)
+ *  inclusive, never above it, just enough to show `range` with `margin` px.
+ *  A no-op without layout APIs (jsdom lacks `Range.getBoundingClientRect`). */
+export function revealRange(range: Range, stop: Element, margin = 24) {
   if (typeof range.getBoundingClientRect !== "function") return;
   const node = range.commonAncestorContainer;
   const start =
     node.nodeType === Node.ELEMENT_NODE
       ? (node as Element)
       : node.parentElement;
-  revealWithin(range, start, paneRoot, margin);
+  revealWithin(range, start, stop, margin);
 }
 
 function revealWithin(
   target: Range | Element,
   start: Element | null,
-  paneRoot: Element,
+  stop: Element,
   margin: number,
 ) {
-  const view = paneRoot.ownerDocument.defaultView;
-  if (!view || !start || !paneRoot.contains(start)) return;
+  const view = stop.ownerDocument.defaultView;
+  if (!view || !start || !stop.contains(start)) return;
   for (let el: Element | null = start; el; el = el.parentElement) {
     if (el instanceof view.HTMLElement) {
       const style = view.getComputedStyle(el);
@@ -507,6 +506,6 @@ function revealWithin(
         );
       }
     }
-    if (el === paneRoot) return;
+    if (el === stop) return;
   }
 }

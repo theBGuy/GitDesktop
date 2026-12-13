@@ -186,6 +186,47 @@ describe("find in a project's status update history", () => {
     expect(bar()).toBeNull();
   });
 
+  it("returns focus to the board when a refresh removes the focused history row", async () => {
+    const rerender = await expand();
+    const row = screen.getAllByRole("listitem")[0];
+    act(() => row.focus());
+    expect(row).toHaveFocus();
+    expect(bar()).toBeNull();
+    rerender("project", []);
+    await waitFor(() => expect(landing()).toHaveFocus());
+  });
+
+  it("leaves outside focus alone when a refresh empties the strip", async () => {
+    const rerender = await expand();
+    const filter = screen.getByLabelText("filter");
+    await userEvent.setup().click(filter);
+    expect(filter).toHaveFocus();
+    expect(bar()).toBeNull();
+    const focus = vi.spyOn(landing(), "focus");
+    rerender("project", []);
+    await act(() => new Promise((r) => requestAnimationFrame(() => r(null))));
+    expect(focus).not.toHaveBeenCalled();
+    expect(filter).toHaveFocus();
+    focus.mockRestore();
+  });
+
+  it("measures toggle focus afresh each time a refresh empties the strip", async () => {
+    const rerender = await mount();
+    act(() => toggle().focus());
+    expect(toggle()).toHaveFocus();
+    rerender("project", []);
+    expect(landing()).toHaveFocus();
+    rerender("project", updates);
+    await userEvent.setup().click(document.body);
+    expect(document.activeElement).toBe(document.body);
+    const focus = vi.spyOn(landing(), "focus");
+    rerender("project", []);
+    await act(() => new Promise((r) => requestAnimationFrame(() => r(null))));
+    expect(focus).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(document.body);
+    focus.mockRestore();
+  });
+
   it("closes when the last update leaves", async () => {
     const rerender = await expand();
     openByAction();

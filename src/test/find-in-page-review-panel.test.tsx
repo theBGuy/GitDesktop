@@ -25,15 +25,21 @@ import {
 } from "@/features/find/find-store";
 import { highlightsSupported } from "@/features/find/highlight-registry";
 import { PrReviewPanel } from "@/features/pulls/PrReviewPanel";
+import { getAvailableSnapshot } from "@/lib/hotkeys/handler-registry";
 import {
   dispatchAction,
   useEffectiveBindings,
   useHotkeyAction,
   useHotkeysListener,
 } from "@/lib/hotkeys/hotkeys";
+import { getLatestPartialReview } from "@/lib/pulls/reviews-history";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
-import { type ReviewContext, useReviewRun } from "@/lib/stores/reviews";
+import {
+  type ReviewContext,
+  type ReviewPhase,
+  useReviewRun,
+} from "@/lib/stores/reviews";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -99,7 +105,10 @@ function Host({ children }: { children: ReactNode }) {
 }
 
 const TEXT = "Check the zebra and the second zebra.";
-const useLive = create(() => ({ text: TEXT, generating: false }));
+const useLive = create<{ text: string; phase: ReviewPhase }>(() => ({
+  text: TEXT,
+  phase: "done",
+}));
 const context: ReviewContext = {
   repoPath: "C:/repos/demo",
   lens: "origin",
@@ -135,6 +144,27 @@ async function mount(stale = false) {
   };
 }
 
+async function mountPartial() {
+  useLive.setState({ phase: "idle", text: "" });
+  const text = "Check the zebra.";
+  vi.mocked(getLatestPartialReview).mockResolvedValueOnce({
+    schemaVersion: 1,
+    id: "partial",
+    kind: "remote",
+    ref: "7",
+    mode: "general",
+    model: "model-a",
+    title: context.title,
+    text,
+    headSha: "abc",
+    startedAt: 1_700_000_000_000,
+    finishedAt: 1_700_000_001_000,
+    phase: "error",
+  });
+  await mount();
+  await screen.findByText(text);
+}
+
 const bar = () => screen.queryByRole("search", { name: "Find in page" });
 const openByAction = () =>
   act(() => {
@@ -144,23 +174,23 @@ const openByAction = () =>
 beforeEach(() => {
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(highlightsSupported).mockReturnValue(true);
-  useLive.setState({ text: TEXT, generating: false });
+  useLive.setState({ text: TEXT, phase: "done" });
   vi.mocked(useReviewRun).mockImplementation(() => {
-    const { text, generating } = useLive();
+    const { text, phase } = useLive();
     return {
       generate: vi.fn(),
       cancel: vi.fn(),
       reset: vi.fn(),
       dismissQueued: vi.fn(),
       queuedMode: undefined,
-      generating,
+      generating: phase === "running" || phase === "queued",
       text,
       status: "",
       mode: "general",
       model: "model-a",
       deltaState: undefined,
       truncatedCoverage: undefined,
-      phase: generating ? "running" : "done",
+      phase,
       error: "",
       thoughts: "",
       startedAt: 1_700_000_000_000,
@@ -188,6 +218,43 @@ describe("find in the pull request review panel", () => {
     await waitFor(() => expect(bar()).not.toBeNull());
   });
 
+  it("counts a match in a kept partial review with no live text", async () => {
+    await mountPartial();
+    openByAction();
+    const field = screen.getByRole("textbox", { name: "Find" });
+    await userEvent.setup().type(field, "zebra");
+    await waitFor(() => expect(screen.getByText("1 of 1")).toBeVisible());
+  });
+
+  it("withholds find while a new run hides a kept partial review", async () => {
+    await mountPartial();
+    expect(getAvailableSnapshot().has("find-in-page")).toBe(true);
+    act(() => useLive.setState({ phase: "running" }));
+    expect(screen.getByRole("status", { name: "Loading" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(getAvailableSnapshot().has("find-in-page")).toBe(false),
+    );
+  });
+
+  it("opens over text streamed before a review failed", async () => {
+    useLive.setState({ phase: "error" });
+    await mount();
+    expect(screen.getByText(/The review failed/)).toBeInTheDocument();
+    expect(screen.getByText(TEXT)).toBeInTheDocument();
+    openByAction();
+    await waitFor(() => expect(bar()).not.toBeNull());
+  });
+
+  it("withholds find when a failed review has no streamed text", async () => {
+    await mountPartial();
+    expect(getAvailableSnapshot().has("find-in-page")).toBe(true);
+    act(() => useLive.setState({ phase: "error" }));
+    expect(screen.getByText(/The review failed/)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(getAvailableSnapshot().has("find-in-page")).toBe(false),
+    );
+  });
+
   it("draws the bar's row between the header and the output", async () => {
     await mount();
     openByAction();
@@ -207,7 +274,7 @@ describe("find in the pull request review panel", () => {
   });
 
   it("opens nothing while a run has streamed no text", async () => {
-    useLive.setState({ generating: true, text: "" });
+    useLive.setState({ phase: "running", text: "" });
     await mount();
     expect(screen.getByText(/Starting review/)).toBeInTheDocument();
     openByAction();
