@@ -78,6 +78,7 @@ const updates = [
   { ...latest, id: "oldest", body: null },
 ];
 const toggle = () => screen.getByRole("button", { name: /Project status/ });
+const landing = () => screen.getByRole("button", { name: "Add item" });
 
 async function mount() {
   const client = new QueryClient({
@@ -86,6 +87,7 @@ async function mount() {
   const view = (findKey: string, rows: ProjectStatusUpdate[]) => (
     <QueryClientProvider client={client}>
       <Host>
+        <button type="button">Add item</button>
         <ProjectStatusStrip
           findKey={findKey}
           updates={rows}
@@ -95,7 +97,7 @@ async function mount() {
           writeHeldNote={undefined}
           onEdit={vi.fn()}
           onDelete={vi.fn()}
-          onFocusLost={vi.fn()}
+          onFocusLost={() => landing().focus()}
         />
       </Host>
     </QueryClientProvider>
@@ -188,8 +190,36 @@ describe("find in a project's status update history", () => {
     const rerender = await expand();
     openByAction();
     expect(getSnapshot().openOn).not.toBeNull();
+    expect(screen.getByRole("textbox", { name: "Find" })).toHaveFocus();
     rerender("project", []);
     expect(getSnapshot().openOn).toBeNull();
+    expect(landing()).toHaveFocus();
+  });
+
+  it("leaves focus on the body when the last update leaves", async () => {
+    const rerender = await expand();
+    openByAction();
+    expect(screen.getByRole("textbox", { name: "Find" })).toHaveFocus();
+    await userEvent.setup().click(document.body);
+    expect(document.activeElement).toBe(document.body);
+    expect(getSnapshot().openOn).not.toBeNull();
+    const focus = vi.spyOn(landing(), "focus");
+    rerender("project", []);
+    expect(getSnapshot().openOn).toBeNull();
+    expect(focus).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(document.body);
+    focus.mockRestore();
+  });
+
+  it("keeps focus outside the strip when the last update leaves", async () => {
+    const rerender = await expand();
+    openByAction();
+    const filter = screen.getByLabelText("filter");
+    await userEvent.setup().click(filter);
+    expect(filter).toHaveFocus();
+    rerender("project", []);
+    expect(getSnapshot().openOn).toBeNull();
+    expect(filter).toHaveFocus();
   });
 
   it("closes on Escape pressed in the pane", async () => {

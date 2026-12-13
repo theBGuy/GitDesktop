@@ -5,9 +5,11 @@ import {
   type FocusEvent,
   type KeyboardEvent,
   type SetStateAction,
+  useCallback,
   useEffect,
   useEffectEvent,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -57,6 +59,7 @@ import {
 } from "@/features/conversations/ProjectFieldValues";
 import { useFindScope } from "@/features/find/use-find-scope";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { focusIsLost } from "@/lib/focus-lost";
 import { useAppForm } from "@/lib/form";
 import {
   isOptimisticStatusUpdate,
@@ -217,8 +220,8 @@ export function ProjectStatusStrip({
   onEdit: (update: ProjectStatusUpdate) => void;
   /** Resolves true once the user confirmed and the delete is on its way. */
   onDelete: (update: ProjectStatusUpdate) => Promise<boolean>;
-  /** Place focus somewhere outside the strip — for the delete that took its last
-   *  entry, which leaves the strip with nothing drawn to stand on. */
+  /** Place focus somewhere outside the strip when a delete or refresh takes its
+   *  last entry, which leaves the strip with nothing drawn to stand on. */
   onFocusLost: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -288,6 +291,32 @@ export function ProjectStatusStrip({
     available: expanded && updates.length > 0,
     rowPad: "px-3",
   });
+  const heldFocus = useRef(false);
+  const findPaneRef = find.paneRef;
+  const setPaneNode = useCallback(
+    (node: HTMLElement | null) => {
+      findPaneRef(node);
+      if (!node) return;
+      return () => {
+        // Only the departing strip can tell whether removal took focus.
+        heldFocus.current = node.contains(document.activeElement);
+        findPaneRef(null);
+      };
+    },
+    [findPaneRef],
+  );
+  useLayoutEffect(() => {
+    // A local delete owns its landing after the confirm dialog returns focus.
+    if (
+      find.open &&
+      updates.length === 0 &&
+      !removedGone &&
+      heldFocus.current &&
+      focusIsLost()
+    )
+      focusFallback();
+  }, [find.open, updates.length, removedGone]);
+
   const latest = updates[0];
   if (latest === undefined) return null;
   const summary = plainFirstLine(latest.body);
@@ -329,7 +358,7 @@ export function ProjectStatusStrip({
 
   return (
     <section
-      ref={find.paneRef}
+      ref={setPaneNode}
       tabIndex={-1}
       onKeyDown={find.onPaneKeyDown}
       aria-label="Project status"
@@ -978,7 +1007,7 @@ export function ProjectStatusSection({
   writeHeldNote: string | undefined;
   editor: StatusEditorState;
   setEditor: Dispatch<SetStateAction<StatusEditorState>>;
-  /** Where focus goes when a delete empties the strip. */
+  /** Where focus goes when a delete or refresh empties the strip. */
   onFocusLost: () => void;
 }) {
   const visitKey = useRepoVisitKey(repoPath);

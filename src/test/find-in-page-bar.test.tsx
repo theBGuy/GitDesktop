@@ -10,7 +10,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   afterAll,
@@ -19,10 +19,12 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import { revealRange } from "@/features/find/find-dom";
 import {
+  getSnapshot,
   resetFindStoreForTests,
   setPainterForTests,
 } from "@/features/find/find-store";
@@ -32,9 +34,13 @@ import {
   FIND_HIGHLIGHT_CURRENT,
   highlightsSupported,
 } from "@/features/find/highlight-registry";
-import { useFindScope } from "@/features/find/use-find-scope";
+import {
+  useFindFromFilter,
+  useFindScope,
+} from "@/features/find/use-find-scope";
 import { TabPanel } from "@/features/repository/TabPanel";
 import { CommandPalette } from "@/features/shortcuts/CommandPalette";
+import { isMac } from "@/lib/hotkeys/binding";
 import {
   dispatchAction,
   useEffectiveBindings,
@@ -111,9 +117,39 @@ function holdFrames() {
 /** Lets the body's mutation records reach the observer. */
 const deliverMutations = () => act(() => Promise.resolve());
 
+function makeScrollable(el: HTMLElement) {
+  el.style.overflowY = "auto";
+  Object.defineProperties(el, {
+    clientHeight: { value: 100 },
+    scrollHeight: { value: 400, configurable: true },
+  });
+  el.getBoundingClientRect = () => new DOMRect(0, -200, 100, 100);
+}
+
+function stubBarRow() {
+  // Only the bar row should need the asserted scroll delta.
+  const rect = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: HTMLElement) {
+      return this.firstElementChild?.hasAttribute("data-find-bar")
+        ? new DOMRect(0, 44, 100, 32)
+        : new DOMRect();
+    });
+  onTestFinished(() => rect.mockRestore());
+}
+
+function ListFilter() {
+  const findFromFilter = useFindFromFilter();
+  const ref = useRef<HTMLInputElement>(null);
+  useHotkeyAction("focus-filter", () => ref.current?.focus());
+  return <input ref={ref} aria-label="filter" onKeyDown={findFromFilter} />;
+}
+
 function Pane({
   scopeKey = "a",
   available = true,
+  revealInScrollHost,
+  filter = false,
   body = "three",
   hidden = false,
   tick = 0,
@@ -122,6 +158,8 @@ function Pane({
 }: {
   scopeKey?: string;
   available?: boolean;
+  revealInScrollHost?: boolean;
+  filter?: boolean;
   body?: keyof typeof BODIES;
   hidden?: boolean;
   tick?: number;
@@ -132,13 +170,19 @@ function Pane({
   hostRenders.count += 1;
   useHotkeysListener();
   useHotkeyAction("next-conflict", userAction);
-  const find = useFindScope({ scopeKey, available, rowPad: "px-4" });
+  const find = useFindScope({
+    scopeKey,
+    available,
+    rowPad: "px-4",
+    revealInScrollHost,
+  });
   const f3 = useEffectiveBindings().get("next-conflict");
   // Composed the way a host composes its refs, but re-created whenever `tick`
   // changes: the worst case, a detach and re-attach on that re-render.
   return (
     <div style={hidden ? { display: "none" } : undefined}>
       <button type="button">outside</button>
+      {filter && <ListFilter />}
       <input aria-label="outside field" />
       <span>{f3 ?? "unbound"}</span>
       <span>{`tick ${tick}`}</span>
@@ -273,6 +317,112 @@ afterEach(() => {
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
 describe("find bar", () => {
+  it("refuses every open route under an inert frame until it clears", async () => {
+    const { rerenderPane } = renderPane();
+    const pane = screen.getByTestId("pane");
+    const user = userEvent.setup();
+    const chord = (target: HTMLElement) => {
+      act(() => {
+        if (target === document.body)
+          (document.activeElement as HTMLElement | null)?.blur();
+        else target.focus();
+      });
+      return user.keyboard(isMac ? "{Meta>}f{/Meta}" : "{Control>}f{/Control}");
+    };
+    const check = async (open: () => void | Promise<void>) => {
+      pane.setAttribute("inert", "");
+      await open();
+      expect(getSnapshot().openOn).toBeNull();
+      pane.removeAttribute("inert");
+      await open();
+      expect(field()).toHaveFocus();
+      press(field(), "Escape");
+    };
+    await check(() => {
+      press(document.body, "F3");
+    });
+    await check(() => chord(document.body));
+    await check(() => {
+      act(() => {
+        dispatchAction("find-in-page");
+      });
+    });
+    rerenderPane({ filter: true });
+    await check(() => chord(screen.getByLabelText("reply")));
+    const filter = screen.getByLabelText("filter");
+    await check(() => chord(filter));
+
+    await openWith("foo");
+    const count = status();
+    expect(count).toHaveTextContent("1 of 3");
+    vi.mocked(revealRange).mockClear();
+    pane.setAttribute("inert", "");
+    expect(press(document.body, "F3").defaultPrevented).toBe(false);
+    expect(count).toHaveTextContent("1 of 3");
+    expect(revealRange).not.toHaveBeenCalled();
+
+    // Read the press before the window's registered list filter consumes it.
+    const prevented: boolean[] = [];
+    const observe = (event: KeyboardEvent) => {
+      if (event.key === "f") prevented.push(event.defaultPrevented);
+    };
+    document.addEventListener("keydown", observe);
+    onTestFinished(() => document.removeEventListener("keydown", observe));
+    await chord(filter);
+    expect(prevented).toEqual([false]);
+    act(() => {
+      dispatchAction("find-in-page");
+    });
+    expect(filter).toHaveFocus();
+
+    pane.removeAttribute("inert");
+    press(document.body, "F3");
+    expect(count).toHaveTextContent("2 of 3");
+    expect(revealRange).toHaveBeenCalledTimes(1);
+    await chord(filter);
+    expect(prevented).toEqual([false, true]);
+    expect(field()).toHaveFocus();
+    press(field(), "Escape");
+  });
+
+  it("refuses find when only the search root is inside an inert wrapper", () => {
+    renderPane();
+    const root = screen.getByLabelText("reply").parentElement as HTMLElement;
+    const wrapper = document.createElement("div");
+    wrapper.setAttribute("inert", "");
+    root.before(wrapper);
+    wrapper.append(root);
+    expect(press(document.body, "F3").defaultPrevented).toBe(false);
+    expect(getSnapshot().openOn).toBeNull();
+    wrapper.replaceWith(root);
+    press(document.body, "F3");
+    expect(field()).toHaveFocus();
+    press(field(), "Escape");
+  });
+
+  it("ignores an inert pane after its search root detaches", async () => {
+    const { rerenderPane } = renderPane();
+    await openWith("foo");
+    rerenderPane({ tick: -1 });
+    await waitFor(() => expect(status()).toHaveTextContent("No matches"));
+    const pane = screen.getByTestId("pane");
+    const outside = screen.getByRole("button", { name: "outside" });
+    await userEvent.setup().click(outside);
+    pane.setAttribute("inert", "");
+    expect(press(document.body, "F3").defaultPrevented).toBe(false);
+    act(() => {
+      dispatchAction("find-in-page");
+    });
+    expect(outside).toHaveFocus();
+    pane.removeAttribute("inert");
+    expect(press(document.body, "F3").defaultPrevented).toBe(true);
+    act(() => {
+      dispatchAction("find-in-page");
+    });
+    expect(field()).toHaveFocus();
+    press(field(), "Escape");
+  });
+
   it("the action opens the bar with focus in the field", () => {
     renderPane();
     act(() => {
@@ -465,6 +615,89 @@ describe("find bar", () => {
     rerenderPane({ scopeKey: "b" });
     expect(screen.queryByRole("search")).toBeNull();
     expect(document.activeElement).toBe(outside);
+  });
+
+  it("keeps reveals inside the pane by default", async () => {
+    const { container } = renderPane();
+    makeScrollable(container);
+    await openWith("foo");
+    expect(container.scrollTop).toBe(0);
+    expect(revealRange).toHaveBeenLastCalledWith(
+      expect.any(Range),
+      screen.getByTestId("pane"),
+    );
+    press(field(), "Escape");
+  });
+
+  it("reveals the bar before the match in the nearest scrolling host", () => {
+    const { container } = renderPane({ revealInScrollHost: true });
+    const host = screen.getByTestId("pane").parentElement as HTMLElement;
+    makeScrollable(container);
+    makeScrollable(host);
+    stubBarRow();
+    press(document.body, "F3");
+    expect(host.scrollTop).toBe(200);
+    expect(container.scrollTop).toBe(0);
+    fireEvent.change(field(), { target: { value: "foo" } });
+    press(field(), "Escape");
+
+    host.scrollTop = 0;
+    vi.mocked(revealRange).mockClear();
+    vi.mocked(revealRange).mockImplementationOnce(() => {
+      expect(host.scrollTop).toBe(200);
+      expect(container.scrollTop).toBe(0);
+    });
+    press(document.body, "F3");
+    expect(revealRange).toHaveBeenLastCalledWith(expect.any(Range), host);
+    Object.defineProperty(host, "scrollHeight", { value: host.clientHeight });
+    vi.mocked(revealRange).mockClear();
+    press(field(), "F3");
+    expect(revealRange).toHaveBeenLastCalledWith(expect.any(Range), host);
+    host.style.overflowY = "hidden";
+    press(field(), "F3");
+    expect(revealRange).toHaveBeenLastCalledWith(expect.any(Range), container);
+    press(field(), "Escape");
+  });
+
+  it("reveals the row before refocusing an open field", async () => {
+    const { container } = renderPane({ revealInScrollHost: true });
+    makeScrollable(container);
+    stubBarRow();
+    const user = userEvent.setup();
+    const chord = isMac
+      ? "{Meta>}{Alt>}f{/Alt}{/Meta}"
+      : "{Control>}{Alt>}f{/Alt}{/Control}";
+    const scrollAtFocus: number[] = [];
+    container.addEventListener("focusin", (event) => {
+      if (event.target instanceof HTMLInputElement)
+        scrollAtFocus.push(container.scrollTop);
+    });
+    await user.keyboard(chord);
+    expect(field()).toHaveFocus();
+    expect(scrollAtFocus).toEqual([200]);
+    await user.keyboard("foo");
+    expect(status()).toHaveTextContent("1 of 3");
+    expect(revealRange).toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "outside" }));
+    vi.mocked(revealRange).mockClear();
+    container.scrollTop = 0;
+    await user.keyboard(chord);
+    expect(field()).toHaveFocus();
+    expect(scrollAtFocus).toEqual([200, 200]);
+    expect(revealRange).not.toHaveBeenCalled();
+    press(field(), "Escape");
+  });
+
+  it("stops at the pane when no ancestor scrolls vertically", async () => {
+    const { container } = renderPane({ revealInScrollHost: true });
+    makeScrollable(container);
+    container.style.overflowY = "hidden";
+    await openWith("foo");
+    expect(revealRange).toHaveBeenLastCalledWith(
+      expect.any(Range),
+      screen.getByTestId("pane"),
+    );
+    press(field(), "Escape");
   });
 
   it("a plain open on a remembered query reveals the current match", async () => {

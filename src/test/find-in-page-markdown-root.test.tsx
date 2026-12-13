@@ -15,6 +15,10 @@ const SECOND = "Second needle in a raw block.";
 const BODY = [FIRST, "", "<div>", "", SECOND, "", "</div>"].join("\n");
 
 describe("the Markdown body root that find in page searches", () => {
+  it("uses a single class selector for prose", () => {
+    expect(FIND_PROSE_SELECTOR).toMatch(/^\.[a-zA-Z_][\w-]*$/);
+  });
+
   it("matches FIND_PROSE_SELECTOR on the root holding the text", () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },

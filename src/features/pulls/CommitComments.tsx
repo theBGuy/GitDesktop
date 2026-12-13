@@ -590,20 +590,6 @@ export function CommitComments({
   // render that shows an answer; the loading edge sets the floor in a layout
   // effect, whose re-render lands before the collapsed frame paints.
   const paneRef = useRef<HTMLDivElement>(null);
-  const visitKey = useRepoVisitKey(repoPath);
-  const find = useFindScope({
-    scopeKey: `${visitKey}:${commitIdentity}`,
-    available: enabled && !held && !stale && comments.data !== undefined,
-    rowPad: "px-3",
-  });
-  const findPaneRef = find.paneRef;
-  const setPaneNode = useCallback(
-    (node: HTMLDivElement | null) => {
-      paneRef.current = node;
-      findPaneRef(node);
-    },
-    [findPaneRef],
-  );
   const answeredHeight = useRef<number | null>(null);
   const [loadingFloor, setLoadingFloor] = useState<number | null>(null);
   const listLoading = enabled && comments.data === undefined && notice === null;
@@ -678,6 +664,24 @@ export function CommitComments({
       .filter((r) => r.path !== selectedPath)
       .map((r) => ({ ...r, reason: null })),
   ];
+
+  const visitKey = useRepoVisitKey(repoPath);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:${commitIdentity}`,
+    available:
+      enabled && !held && !stale && (whole.length > 0 || rows.length > 0),
+    revealInScrollHost: hostScrolls,
+    rowPad: "px-3",
+  });
+  const findPaneRef = find.paneRef;
+  const setPaneNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      paneRef.current = node;
+      findPaneRef(node);
+    },
+    [findPaneRef],
+  );
+
   const showsWhitespaceRow =
     enabled &&
     comments.data !== undefined &&

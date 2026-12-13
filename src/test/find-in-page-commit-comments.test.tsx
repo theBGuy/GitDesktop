@@ -18,12 +18,14 @@ import {
   it,
   vi,
 } from "vitest";
+import { revealRange } from "@/features/find/find-dom";
 import {
   resetFindStoreForTests,
   setPainterForTests,
 } from "@/features/find/find-store";
 import { highlightsSupported } from "@/features/find/highlight-registry";
 import { CommitDetailView } from "@/features/history/CommitDetailView";
+import { CommitComments } from "@/features/pulls/CommitComments";
 import {
   commitOnRemote,
   forgeCommitComments,
@@ -48,6 +50,7 @@ import type {
   ForgeStatus,
   RepoStatus,
 } from "@/lib/git/types";
+import { getAvailableSnapshot } from "@/lib/hotkeys/handler-registry";
 import {
   dispatchAction,
   useEffectiveBindings,
@@ -68,6 +71,11 @@ vi.mock("@/features/find/highlight-registry", async (importOriginal) => ({
     typeof import("@/features/find/highlight-registry")
   >()),
   highlightsSupported: vi.fn(() => true),
+}));
+
+vi.mock("@/features/find/find-dom", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/find/find-dom")>()),
+  revealRange: vi.fn(),
 }));
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
@@ -163,6 +171,42 @@ async function mount() {
   };
 }
 
+async function mountPane(hostScrolls?: boolean) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const view = (drawn: string[]) => (
+    <QueryClientProvider client={client}>
+      <Host>
+        <main style={{ overflowY: "auto" }}>
+          <CommitComments
+            repoPath={REPO}
+            sha={FIRST}
+            canComment={false}
+            remoteLabel="origin"
+            lens="origin"
+            hostScrolls={hostScrolls}
+            pins={{ pinned: new Set<string>(), pin: vi.fn() }}
+            painted={{
+              path: "x",
+              patch: "@@ -0,0 +1 @@\n+line",
+              whitespaceHidden: false,
+              truncated: false,
+              cut: null,
+              anchors: ["new:1"],
+              drawn,
+            }}
+          />
+        </main>
+      </Host>
+    </QueryClientProvider>
+  );
+  const result = render(view([]));
+  await screen.findByText(WHOLE.body);
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  return (drawn: string[]) => result.rerender(view(drawn));
+}
+
 async function showComment() {
   const { waitForComment, changeCommit } = await mount();
   await waitForComment(WHOLE.body);
@@ -174,6 +218,21 @@ const openByAction = () =>
   act(() => {
     dispatchAction("find-in-page");
   });
+
+async function revealMatch(hostScrolls?: boolean) {
+  await mountPane(hostScrolls);
+  const host = screen.getByRole("main");
+  Object.defineProperties(host, {
+    clientHeight: { value: 100 },
+    scrollHeight: { value: 300 },
+  });
+  openByAction();
+  fireEvent.change(screen.getByLabelText("Find"), {
+    target: { value: "note" },
+  });
+  await waitFor(() => expect(revealRange).toHaveBeenCalled());
+  return host;
+}
 
 beforeEach(() => {
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
@@ -215,6 +274,7 @@ afterEach(() => {
   cleanup();
   resetFindStoreForTests();
   setPainterForTests(null);
+  vi.mocked(revealRange).mockClear();
 });
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
@@ -235,6 +295,19 @@ describe("find in a commit's listed comments", () => {
     expect(row?.nextElementSibling).toBe(list());
   });
 
+  it("reveals matches in the scrolling host only when requested", async () => {
+    const host = await revealMatch(true);
+    expect(revealRange).toHaveBeenCalledWith(expect.any(Range), host);
+  });
+
+  it("keeps matches inside the comments pane by default", async () => {
+    await revealMatch();
+    expect(revealRange).toHaveBeenCalledWith(
+      expect.any(Range),
+      list().parentElement,
+    );
+  });
+
   it("opens on F3 pressed outside the pane", async () => {
     await showComment();
     act(() => (document.activeElement as HTMLElement | null)?.blur());
@@ -247,11 +320,38 @@ describe("find in a commit's listed comments", () => {
     vi.mocked(forgeCommitComments).mockResolvedValueOnce([]);
     const { changeCommit } = await mount();
     await screen.findByText("No comments on this commit yet.");
+    expect(getAvailableSnapshot().has("find-in-page")).toBe(false);
     openByAction();
     expect(bar()).toBeNull();
     await changeCommit();
     openByAction();
     await waitFor(() => expect(bar()).not.toBeNull());
+  });
+
+  it("closes when the last listed comment leaves", async () => {
+    const { client, waitForComment } = await mount();
+    await waitForComment(WHOLE.body);
+    openByAction();
+    expect(bar()).not.toBeNull();
+    const { queryKey } = commitCommentsOptions(REPO, FIRST, "origin");
+    act(() => {
+      client.setQueryData(queryKey, []);
+    });
+    await screen.findByText("No comments on this commit yet.");
+    expect(getAvailableSnapshot().has("find-in-page")).toBe(false);
+    await waitFor(() => expect(bar()).toBeNull());
+  });
+
+  it("closes when the only listed comment moves into the diff", async () => {
+    vi.mocked(forgeCommitComments).mockResolvedValue([
+      { ...WHOLE, path: "x", line: 1 },
+    ]);
+    const drawInline = await mountPane();
+    openByAction();
+    expect(bar()).not.toBeNull();
+    drawInline([WHOLE.id]);
+    expect(getAvailableSnapshot().has("find-in-page")).toBe(false);
+    await waitFor(() => expect(bar()).toBeNull());
   });
 
   it("opens nothing while the comments are loading", async () => {

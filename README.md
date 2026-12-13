@@ -394,8 +394,8 @@ on a commit's files, in Compare, on a pull request's Files and Commits tabs,
 on local pull requests, in View stashes, in Recover lost work and in an
 agent session's changes, type in the field above the list, or press
 `Ctrl`/`⌘`+`F` while the list or the diff has focus, or anywhere on the
-Compare tab while it lists files, except in a commit's comments, where it
-opens find if there's text to search. Commits are dated by when they were
+Compare tab while it lists files. When a commit's comments have focus and
+text to search, the shortcut opens find. Commits are dated by when they were
 written (the author date), so a range you rebase or reword keeps its dates,
 and the commit detail names the committed date too when the two are a
 minute or more apart.
@@ -1518,28 +1518,29 @@ review via its subscription login. The full list is under
   **Jump to the top / bottom of the thread** in the command palette.
 - **Find in page**: search the text you're reading in release notes, in pull
   request, issue and discussion conversations (local and Jira ones included),
-  in the comments listed under a commit, a project's status update history,
-  a README in Explore, the description of a Dependabot alert, a security
-  advisory or a GitLab finding, the AI review you run on a pull
-  request, an agent's replies in a session, plan or
-  research run, and in the user guide. Every match is highlighted with a
-  count such as "2 of 13", **Match case** and **Match whole word** narrow the
-  search, and `Enter` / `Shift`+`Enter` in the find field, or `F3` /
-  `Shift`+`F3` outside a text box, step through the matches. Open it with
-  `Ctrl`+`Alt`+`F` (`⌘`+`⌥`+`F` on macOS), or press the filter shortcut
-  (`Ctrl`/`⌘`+`F`) anywhere in the pane you're reading, its comment box
-  included, or a second time from the list filter; where there is no list
-  filter (the user guide, Explore, the Projects tab, or any tab but Compare
-  with the sidebar collapsed) it opens find unless a file list or its diff
-  has focus. There, the shortcut goes to the file filter. While Compare
-  lists files, this applies across the tab except in a commit's comments,
-  where the shortcut opens find if there's text to search. To search a
-  reading pane from a file list or its diff, use `Ctrl`+`Alt`+`F`
-  (`⌘`+`⌥`+`F` on macOS) or press
-  `F3` outside a text box. On a pane with no text to search, find stays out
-  of the way and the shortcut does its usual job, focusing the list filter
-  where the screen has one. Outside a text box, `F3` also opens find again on
-  your last search.
+  in the comments listed under a commit, a project's status update history, a
+  README in Explore, the description of a Dependabot alert, a security
+  advisory or a GitLab finding, the AI review you run on a pull request, an
+  agent's replies in a session, plan or research run, and in the user guide.
+  Every match is highlighted with a count such as "2 of 13", **Match case**
+  and **Match whole word** narrow the search, and `Enter` / `Shift`+`Enter`
+  in the find field, or `F3` / `Shift`+`F3` outside a text box, step through
+  the matches. Open it with `Ctrl`+`Alt`+`F` (`⌘`+`⌥`+`F` on macOS), or press
+  the filter shortcut (`Ctrl`/`⌘`+`F`) anywhere in the pane you're reading,
+  its comment box included, or a second time from the list filter. In the
+  user guide and Explore, the shortcut opens find from anywhere. On Projects,
+  it does so only while the status history is expanded and has text to
+  search. When the history is folded, the shortcut does nothing. With the
+  sidebar collapsed on any tab but Compare, the shortcut opens find outside
+  file lists and diffs if there's text to search. When a file filter is on
+  screen, pressing the shortcut in the file list or its diff focuses that
+  filter. On Compare, this applies across the tab while it lists files,
+  except in a commit's comments with text to search, where it opens find. To
+  search a reading pane from a file list or its diff, use `Ctrl`+`Alt`+`F`
+  (`⌘`+`⌥`+`F` on macOS) or press `F3` outside a text box. On a pane with no
+  text to search, find stays out of the way and the shortcut does its usual
+  job, focusing the list or file filter where the screen has one. Outside a
+  text box, `F3` opens find on your last search.
 - **Keyboard-first**: rebindable shortcuts (single keys included) with
   GitHub-Desktop-compatible defaults, a generated cheat sheet (`Ctrl`/`⌘`+`/`),
   a command palette (`Ctrl`/`⌘`+`K`), a filterable shortcut list in Settings

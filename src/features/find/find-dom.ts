@@ -443,25 +443,49 @@ export function searchProse(
 
 const SCROLLS = /^(auto|scroll|overlay)$/;
 
+/** The nearest vertical scroll host bounds the reveal even when the pane fits. */
+export function scrollingHostOrPane(pane: HTMLElement): HTMLElement {
+  const view = pane.ownerDocument.defaultView;
+  if (!view) return pane;
+  for (let el = pane.parentElement; el; el = el.parentElement) {
+    // Non-visible overflow-x can make overflow-y auto even if y never scrolls.
+    if (SCROLLS.test(view.getComputedStyle(el).overflowY)) return el;
+  }
+  return pane;
+}
+
+export function revealElement(element: Element, stop: Element, margin = 24) {
+  revealWithin(element, element.parentElement, stop, margin);
+}
+
 /** Scrolls every scrollable ancestor of `range`, from the innermost out to
  *  `paneRoot` inclusive, just enough to show it with `margin` px of room,
  *  instantly; never anything above `paneRoot`. A no-op where the layout APIs
  *  are missing (jsdom has no `Range.getBoundingClientRect`). */
 export function revealRange(range: Range, paneRoot: Element, margin = 24) {
   if (typeof range.getBoundingClientRect !== "function") return;
+  const node = range.commonAncestorContainer;
+  const start =
+    node.nodeType === Node.ELEMENT_NODE
+      ? (node as Element)
+      : node.parentElement;
+  revealWithin(range, start, paneRoot, margin);
+}
+
+function revealWithin(
+  target: Range | Element,
+  start: Element | null,
+  paneRoot: Element,
+  margin: number,
+) {
   const view = paneRoot.ownerDocument.defaultView;
-  if (!view) return;
-  let el: Element | null =
-    range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
-      ? (range.commonAncestorContainer as Element)
-      : range.commonAncestorContainer.parentElement;
-  if (!el || !paneRoot.contains(el)) return;
-  for (; el; el = el.parentElement) {
+  if (!view || !start || !paneRoot.contains(start)) return;
+  for (let el: Element | null = start; el; el = el.parentElement) {
     if (el instanceof view.HTMLElement) {
       const style = view.getComputedStyle(el);
       const box = el.getBoundingClientRect();
       if (el.scrollHeight > el.clientHeight && SCROLLS.test(style.overflowY)) {
-        const rect = range.getBoundingClientRect();
+        const rect = target.getBoundingClientRect();
         const top = box.top + el.clientTop;
         el.scrollTop += revealDelta(
           rect.top,
@@ -472,7 +496,7 @@ export function revealRange(range: Range, paneRoot: Element, margin = 24) {
         );
       }
       if (el.scrollWidth > el.clientWidth && SCROLLS.test(style.overflowX)) {
-        const rect = range.getBoundingClientRect();
+        const rect = target.getBoundingClientRect();
         const left = box.left + el.clientLeft;
         el.scrollLeft += revealDelta(
           rect.left,

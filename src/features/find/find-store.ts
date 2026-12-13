@@ -4,7 +4,9 @@ import { type Platform, platform } from "@/lib/hotkeys/binding";
 import {
   FIND_PROSE_SELECTOR,
   hasSearchableProse,
+  revealElement,
   revealRange,
+  scrollingHostOrPane,
   searchProse,
 } from "./find-dom";
 import { carryIndex, type FindOptions, stepIndex } from "./find-text";
@@ -25,6 +27,7 @@ interface Scope {
   pane: HTMLElement | null;
   root: HTMLElement | null;
   available: boolean;
+  revealInScrollHost?: boolean;
 }
 
 export interface FindSnapshot {
@@ -36,7 +39,8 @@ export interface FindSnapshot {
   current: number;
   /** Per-open token: replaced by every open on a closed bar and every close. */
   session: object;
-  /** Bumped by every open, so the bar re-focuses and selects its field. */
+  /** Each new sequence focuses and selects the field. Zero defers focus
+   *  until a scrolling host reveals the row. */
   focusSeq: number;
 }
 
@@ -58,9 +62,10 @@ let observer: MutationObserver | null = null;
 let observedRoot: HTMLElement | null = null;
 /** The session a queued re-count frame belongs to, so a reopen queues its own. */
 let recountQueuedFor: object | null = null;
-/** The session whose open still owes its reveal: the bar's row mounts above
- *  the content in a later commit, so the reveal waits for it (`revealPending`). */
-let pendingReveal: object | null = null;
+/** The opening session and its requested focus sequence. The bar's row
+ *  mounts above the content in a later commit, so the reveal waits for it
+ *  (`revealPending`). */
+let pendingReveal: { session: object; focusSeq: number } | null = null;
 
 let painterFactory: () => HighlightPainter | null = createPainter;
 let painterCache: HighlightPainter | null | undefined;
@@ -160,17 +165,21 @@ export function setScopeRoot(id: string, node: HTMLElement | null) {
   }
 }
 
-/** A scope can OPEN find only while its host says so AND the collector would
- *  walk a body under its root right now (`hasSearchableProse`), so a host's
- *  arm with no searchable prose falls through as no scope does. */
-function usable(scope: Scope | undefined): scope is Scope {
-  return !!scope?.available && !!scope.root && hasSearchableProse(scope.root);
+/** A scope can OPEN find only while its host says so, its root isn't inert
+ *  and the collector would walk a body under it right now (`hasSearchableProse`),
+ *  so a host's arm with no searchable prose falls through as no scope does. */
+function usable(scope: Scope | undefined, alreadyOpen = false): boolean {
+  if (!scope || (scope.root ?? scope.pane)?.closest("[inert]")) return false;
+  return (
+    alreadyOpen ||
+    (scope.available && !!scope.root && hasSearchableProse(scope.root))
+  );
 }
 
-/** Whether a route answers for this scope: its bar is open (a pane that lost
+/** Only a non-inert scope answers: its bar is open (a pane that lost
  *  its body keeps the bar, reading no matches), or it can open. */
 export function scopeAnswers(id: string): boolean {
-  return snapshot.openOn === id || usable(scopes.get(id));
+  return usable(scopes.get(id), snapshot.openOn === id);
 }
 
 // Each scope answers F3 and the filter chord from its own document listener,
@@ -183,19 +192,27 @@ function assertOneUsable(id: string) {
       console.error(`find: scopes ${other} and ${id} are both available`);
 }
 
-export function setScopeAvailable(id: string, available: boolean) {
+export function setScopeOptions(
+  id: string,
+  available: boolean,
+  revealInScrollHost: boolean,
+) {
   const scope = scopes.get(id);
-  if (scope) scope.available = available;
+  if (!scope) return;
+  scope.available = available;
+  scope.revealInScrollHost = revealInScrollHost;
   if (import.meta.env.DEV && usable(scope)) assertOneUsable(id);
 }
 
 /** The scope a list filter on this screen opens find on: the open one, else
  *  a usable one. */
 export function availableScope(): string | null {
-  if (snapshot.openOn !== null && scopes.has(snapshot.openOn))
-    return snapshot.openOn;
   let found: string | null = null;
-  for (const [id, scope] of scopes) if (usable(scope)) found = id;
+  for (const id of scopes.keys()) {
+    if (!scopeAnswers(id)) continue;
+    if (snapshot.openOn === id) return id;
+    found = id;
+  }
   return found;
 }
 
@@ -208,18 +225,32 @@ function paint(current: number) {
   painter()?.paint(ranges, current >= 0 ? ranges[current] : null);
 }
 
-function reveal(id: string, current: number) {
-  if (pendingReveal === snapshot.session) return;
-  const pane = scopes.get(id)?.pane;
-  if (pane && current >= 0) revealRange(ranges[current], pane);
+function reveal(id: string, current: number, focusing = false) {
+  if (pendingReveal?.session === snapshot.session) return;
+  const scope = scopes.get(id);
+  if (!scope?.pane) return;
+  const { pane, revealInScrollHost } = scope;
+  const stop = revealInScrollHost ? scrollingHostOrPane(pane) : pane;
+  if (focusing && revealInScrollHost) {
+    // The match takes precedence when the row and match cannot both fit.
+    const row = pane.querySelector(`[${FIND_BAR_ATTR}]`)?.parentElement;
+    if (row) revealElement(row, stop);
+  }
+  if (current >= 0) revealRange(ranges[current], stop);
 }
 
-/** Called by the scope's host from the commit that mounts the row, once its
- *  pane ref is attached: performs the open's reveal on the current match. */
-export function revealPending(id: string) {
-  if (snapshot.openOn !== id || pendingReveal !== snapshot.session) return;
+/** The host reveals a new row and its current match from the commit that
+ *  mounts the row, once its pane ref is attached. A refocus needs only the
+ *  mounted row in view, even when the current match is elsewhere. */
+export function revealPending(id: string, refocus = false) {
+  if (snapshot.openOn !== id) return;
+  const pending = pendingReveal;
+  if (refocus && pending) return;
+  if (!refocus && pending?.session !== snapshot.session) return;
   pendingReveal = null;
-  reveal(id, snapshot.current);
+  reveal(id, refocus ? -1 : snapshot.current, true);
+  const focusSeq = pending?.focusSeq ?? snapshot.focusSeq + 1;
+  if (focusSeq !== snapshot.focusSeq) set({ focusSeq });
 }
 
 /** Search again and make the first (or, for -1, the last) match current. */
@@ -338,23 +369,25 @@ function queueRecount() {
  * has mounted, revealed as Next reveals one, so a match in view never scrolls.
  */
 export function open(id: string, dir?: 1 | -1) {
+  if (!scopeAnswers(id)) return;
   if (snapshot.openOn === id) {
-    set({ focusSeq: snapshot.focusSeq + 1 });
+    revealPending(id, true);
     return;
   }
-  if (!usable(scopes.get(id))) return;
   if (import.meta.env.DEV) assertOneUsable(id);
   if (snapshot.openOn !== null) closeBar(false);
   painter()?.clear();
   const active = document.activeElement;
   opener = active && active !== document.body ? active : null;
   const session = {};
-  pendingReveal = session;
+  const focusSeq = snapshot.focusSeq + 1;
+  pendingReveal = { session, focusSeq };
   set({
     openOn: id,
     query: snapshot.lastQuery,
     session,
-    focusSeq: snapshot.focusSeq + 1,
+    // Defer field focus until the scrolling host has revealed the new row.
+    focusSeq: scopes.get(id)?.revealInScrollHost ? 0 : focusSeq,
     count: 0,
     current: -1,
   });
@@ -418,7 +451,7 @@ export function setOption(key: keyof FindOptions, value: boolean) {
 
 export function step(dir: 1 | -1) {
   const id = snapshot.openOn;
-  if (id === null || ranges.length === 0) return;
+  if (id === null || ranges.length === 0 || !scopeAnswers(id)) return;
   const current = stepIndex(snapshot.current, ranges.length, dir);
   paint(current);
   set({ current });
