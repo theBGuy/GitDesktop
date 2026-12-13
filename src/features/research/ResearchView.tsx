@@ -21,6 +21,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { usePlanStore } from "@/features/plan/store";
 import {
   AgentPicker,
@@ -38,6 +39,7 @@ import { formatUsd } from "@/lib/ai/cost";
 import { copyText } from "@/lib/clipboard";
 import { eventToBinding, formatBinding } from "@/lib/hotkeys/binding";
 import { useSettings } from "@/lib/settings/queries";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { toastError } from "@/lib/toast";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import {
@@ -448,6 +450,15 @@ function ResearchResult({ run }: { run: ResearchRun }) {
   const currentSwitchedTo =
     prevDepth !== undefined && run.depth !== prevDepth ? run.depth : undefined;
 
+  // Live while the report shows, so an open bar outlasts a follow-up's restart;
+  // an error arm with no history replaces the document.
+  const visitKey = useRepoVisitKey(run.repoPath);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:${run.id}`,
+    available: history.length > 0 || !error,
+    rowPad: "px-3",
+  });
+
   // Hand the report to the Plan composer as data (treated as the goal to converge,
   // not as instructions). We first distill the whole session into a plan-ready brief
   // (one resumed turn on the same conversation) so the plan gets a clean synthesis
@@ -493,7 +504,13 @@ function ResearchResult({ run }: { run: ResearchRun }) {
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div
+      ref={find.paneRef}
+      tabIndex={-1}
+      onKeyDown={find.onPaneKeyDown}
+      className="flex min-h-0 flex-1 flex-col outline-none"
+    >
+      {find.bar}
       {(generating || status || stopped) && (
         <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2 text-[11px] text-muted-foreground">
           {generating && (
@@ -534,7 +551,7 @@ function ResearchResult({ run }: { run: ResearchRun }) {
       )}
 
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
-        <div className="flex flex-col gap-4">
+        <div ref={find.rootRef} className="flex flex-col gap-4">
           {/* The whole session: each completed earlier turn, then the current one. */}
           {history.map((turn, i, arr) => {
             // Mark a turn that changed persona from the one before it.

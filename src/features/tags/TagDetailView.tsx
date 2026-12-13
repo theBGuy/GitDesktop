@@ -6,7 +6,7 @@ import {
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -38,6 +38,7 @@ import {
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
+import { useFindScope } from "@/features/find/use-find-scope";
 import {
   checkoutDetachedConfirm,
   checkoutTagSuccessToast,
@@ -85,6 +86,7 @@ import {
 import { openExternalUrl } from "@/lib/open-external-url";
 import { useConfirm } from "@/lib/stores/confirm";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { parseableDate } from "@/lib/time";
@@ -374,6 +376,22 @@ export function TagDetailView({
   useFocusOnControlsSwap(phase === "release", releaseRootRef);
   useFocusOnControlsSwap(phase === "plain", plainRootRef);
   useFocusOnControlsSwap(phase === "skeleton", skeletonRootRef);
+  const visitKey = useRepoVisitKey(repoPath);
+  // The rendered tag lags the selection through a switch (a deferred value).
+  const liveTagShown = useUiStore((s) => s.selectedTag?.tag === tag);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:${tag}`,
+    available: liveTagShown && phase === "release" && !relStale,
+    rowPad: "px-4",
+  });
+  const findPaneRef = find.paneRef;
+  const setReleaseRoot = useCallback(
+    (node: HTMLDivElement | null) => {
+      releaseRootRef.current = node;
+      findPaneRef(node);
+    },
+    [findPaneRef],
+  );
   if (phase === "skeleton") {
     return (
       <>
@@ -679,10 +697,11 @@ export function TagDetailView({
 
     return (
       <div
-        ref={releaseRootRef}
+        ref={setReleaseRoot}
         tabIndex={-1}
         className="flex h-full flex-col outline-none"
         aria-busy={Boolean(staleDim)}
+        onKeyDown={find.onPaneKeyDown}
       >
         <header className="space-y-2 border-b px-4 py-3">
           <div className="flex items-start gap-2">
@@ -776,10 +795,14 @@ export function TagDetailView({
             )}
           </div>
         </header>
+        {find.bar}
         {/* overflow-hidden contains the content's natural height (vendored Root is
             `relative`-only) so long release notes can't leak a window scrollbar. */}
         <ScrollArea className="min-h-0 flex-1 overflow-hidden">
-          <div className={cn("space-y-4 p-4", PLACEHOLDER_FADE, staleDim)}>
+          <div
+            ref={find.rootRef}
+            className={cn("space-y-4 p-4", PLACEHOLDER_FADE, staleDim)}
+          >
             {rel.body.trim() ? (
               <Markdown
                 refs={mentions.refs}

@@ -68,6 +68,7 @@ import {
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { ScopeRefreshHint } from "@/features/repo-settings/ScopeRefreshHint";
 import { copyText } from "@/lib/clipboard";
 import { presentError } from "@/lib/error-summary";
@@ -118,6 +119,7 @@ import {
 import { openExternalUrl } from "@/lib/open-external-url";
 import { useConfirm } from "@/lib/stores/confirm";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
@@ -334,6 +336,12 @@ export function DiscussionView({
   const threadActive =
     selectedDiscussion?.number === number && !!d && !details.isPlaceholderData;
   const jumpRef = useThreadJumpHotkeys(threadActive);
+  const visitKey = useRepoVisitKey(repoPath);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:${number}`,
+    available: threadActive,
+    rowPad: "px-4",
+  });
   // The palette's route to the comment box, so reaching it never depends on
   // tabbing the whole thread. Only the view that owns the selection answers —
   // the mounted one lags it through a switch.
@@ -428,9 +436,11 @@ export function DiscussionView({
       ref={(node) => {
         hostRef(node);
         focusHost.current = node;
+        find.paneRef(node);
       }}
       tabIndex={-1}
       className="flex h-full flex-col outline-none"
+      onKeyDown={find.onPaneKeyDown}
     >
       {content}
     </div>
@@ -1144,8 +1154,9 @@ export function DiscussionView({
           disabledReason={staleReason}
         />
       </header>
+      {find.bar}
       <ConversationScrollArea ref={jumpRef} className="flex-1">
-        <div className="space-y-4 p-4">
+        <div ref={find.rootRef} className="space-y-4 p-4">
           <div className="group space-y-1">
             <p className="flex items-center gap-2 text-xs">
               <AuthorAvatar login={d.author} />

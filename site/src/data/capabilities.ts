@@ -807,6 +807,11 @@ export const capabilities: Capability[] = [
     label:
       "Back & Forward — keys or mouse side buttons, across repositories after a board card or notification, and back to what a repository tab showed before",
   },
+  {
+    group: "Keyboard & Markdown",
+    label:
+      "Find in page — release notes, conversations, READMEs, Dependabot alerts, security advisories, GitLab findings and the guide, with Match case and Match whole word",
+  },
   { group: "Keyboard & Markdown", label: "Generated shortcut cheat sheet" },
   { group: "Keyboard & Markdown", label: "GitHub-Desktop-compatible defaults" },
   {
@@ -1081,6 +1086,12 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label: "Hand an issue or plan to an agent to implement",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Find in page through an agent's replies in a session, plan or research run",
   },
   {
     group: "AI · agents & sessions",

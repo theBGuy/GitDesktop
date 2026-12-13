@@ -1,0 +1,307 @@
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from "react";
+import {
+  chordOwners,
+  eventToBinding,
+  firesInEditable,
+  hasModifier,
+  isEditableTarget,
+  isTypeaheadKey,
+  isTypeaheadTarget,
+} from "@/lib/hotkeys/binding";
+import { hasLiveHandler } from "@/lib/hotkeys/handler-registry";
+import {
+  useEffectiveBindings,
+  useHotkeyAction,
+  useOwnsChord,
+} from "@/lib/hotkeys/hotkeys";
+import { isMacCtrlAlias } from "@/lib/hotkeys/mac-ctrl-alias";
+import { anyOpenModal } from "@/lib/hotkeys/open-modal";
+import { cn } from "@/lib/utils";
+import { FindBar } from "./FindBar";
+import {
+  availableScope,
+  close,
+  closeIfOpenOn,
+  FIND_BAR_ATTR,
+  floatingLayerOpen,
+  getSnapshot,
+  highlightsSupported,
+  open,
+  registerScope,
+  revealPending,
+  scopeAnswers,
+  setScopeAvailable,
+  setScopePane,
+  setScopeRoot,
+  showUnsupportedNotice,
+  step,
+  subscribe,
+  unregisterScope,
+} from "./find-store";
+
+// Defined in find-dom.ts (the engine and its script pin read it there).
+export { FIND_PROSE_SELECTOR } from "./find-dom";
+
+export interface FindScopeOptions {
+  /** Identity of what the pane shows; any change closes the bar. */
+  scopeKey: string;
+  /** False while the pane must not answer (held, placeholder, a non-prose arm). */
+  available: boolean;
+  /** The find row's horizontal padding: its OWN host's header padding. */
+  rowPad: "px-3" | "px-4";
+}
+
+export interface FindScope {
+  /** The pane's own root: focus inside it = "reading". It holds the find row
+   *  and every scroller above the search root. */
+  paneRef: (node: HTMLElement | null) => void;
+  /** The element whose prose is searched. */
+  rootRef: (node: HTMLElement | null) => void;
+  /** Goes on the same element as `paneRef`. */
+  onPaneKeyDown: (e: ReactKeyboardEvent<HTMLElement>) => void;
+  /** The open bar for this scope inside its own row, else null. */
+  bar: ReactNode;
+  /** Whether the bar is open on this scope. */
+  open: boolean;
+}
+
+type ChordEvent = KeyboardEvent | ReactKeyboardEvent<HTMLElement>;
+
+/**
+ * Whether a press is the effective filter chord that find may take, under the
+ * window listener's own clause (editable, typeahead) and first-holder rule. On
+ * macOS a Ctrl-only press in a text field is left to the text system while no
+ * filter handler is live: Ctrl+F is its forward-character key, and the app
+ * already takes that press only where a filter handler answers it.
+ */
+function takesFilterChord(
+  e: ChordEvent,
+  binding: string | null,
+  ownsChord: (id: "focus-filter", binding: string) => boolean,
+): boolean {
+  if (binding === null || e.repeat || e.defaultPrevented) return false;
+  if (eventToBinding(e) !== binding) return false;
+  if (!ownsChord("focus-filter", binding)) return false;
+  if (isEditableTarget(e.target) && !firesInEditable(binding)) return false;
+  if (
+    !hasModifier(binding) &&
+    isTypeaheadKey(binding) &&
+    isTypeaheadTarget(e.target)
+  )
+    return false;
+  if (
+    isMacCtrlAlias(e) &&
+    isEditableTarget(e.target) &&
+    !hasLiveHandler("focus-filter")
+  )
+    return false;
+  return true;
+}
+
+function openOrNotice(id: string, dir?: 1 | -1) {
+  if (!scopeAnswers(id)) return;
+  if (highlightsSupported()) open(id, dir);
+  else showUnsupportedNotice();
+}
+
+/** Input types that take no typed text: F3 steps from them. */
+const NON_TEXT_INPUTS: ReadonlySet<string> = new Set([
+  "button",
+  "checkbox",
+  "color",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
+/** A control the user types text into, where F3 is left alone. Narrower than
+ *  the shared `isEditableTarget`, which counts every input. */
+function isTextEntry(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (target instanceof HTMLInputElement)
+    return !NON_TEXT_INPUTS.has(target.type);
+  return target.tagName === "TEXTAREA";
+}
+
+/**
+ * Whether an Escape pressed in the pane (outside the bar, whose own handler
+ * runs first) closes the bar open on it. A press a control prevented (the
+ * line composers, the mention list, an inline editor) is that control's, and
+ * an open floating layer's own dismissal takes it first.
+ */
+function escapeClosesBar(
+  e: ReactKeyboardEvent<HTMLElement>,
+  id: string,
+): boolean {
+  if (e.defaultPrevented || getSnapshot().openOn !== id) return false;
+  return !floatingLayerOpen(e.currentTarget.ownerDocument);
+}
+
+/**
+ * Makes a reading pane searchable: registers `find-in-page` while the pane is
+ * available, routes the filter chord by focus (pane, list filter, or a screen
+ * with no live filter), answers F3 / Shift+F3, and renders the bar's row.
+ */
+export function useFindScope({
+  scopeKey,
+  available,
+  rowPad,
+}: FindScopeOptions): FindScope {
+  const id = useId();
+  // Only whether the bar is open here: keystrokes, steps and re-counts in the
+  // bar never re-render the host.
+  const isOpen = useSyncExternalStore(
+    subscribe,
+    () => getSnapshot().openOn === id,
+  );
+  const bindings = useEffectiveBindings();
+  const binding = bindings.get("focus-filter") ?? null;
+  const ownsChord = useOwnsChord();
+
+  useHotkeyAction("find-in-page", () => openOrNotice(id), available);
+
+  useLayoutEffect(() => {
+    registerScope(id);
+    return () => unregisterScope(id);
+  }, [id]);
+
+  useLayoutEffect(() => {
+    setScopeAvailable(id, available);
+    if (!available) closeIfOpenOn(id);
+  }, [id, available]);
+
+  // The open's reveal, from the commit that mounts the row: the host's layout
+  // effects run after its pane ref attaches, so the match is measured with the
+  // row already above it.
+  useLayoutEffect(() => {
+    if (isOpen) revealPending(id);
+  }, [id, isOpen]);
+
+  const keyRef = useRef(scopeKey);
+  useLayoutEffect(() => {
+    if (keyRef.current === scopeKey) return;
+    keyRef.current = scopeKey;
+    closeIfOpenOn(id);
+  }, [id, scopeKey]);
+
+  // Each arm decides the key is its own before it asks the pane anything, so
+  // ordinary typing never reads the DOM.
+  const onDocumentKeyDown = useEffectEvent((e: KeyboardEvent) => {
+    if (e.defaultPrevented) return;
+    // A screen with no live list filter opens find on the filter chord from
+    // anywhere on it, whatever key the chord is bound to (F3 included).
+    if (
+      !hasLiveHandler("focus-filter") &&
+      takesFilterChord(e, binding, ownsChord)
+    ) {
+      if (anyOpenModal() || !scopeAnswers(id)) return;
+      e.preventDefault();
+      openOrNotice(id);
+      return;
+    }
+    const chord = eventToBinding(e);
+    if (chord !== "f3" && chord !== "shift+f3") return;
+    // Any action bound to the key owns it: the window listener runs it.
+    if (chordOwners(bindings).has(chord)) return;
+    const inBar =
+      e.target instanceof Element &&
+      e.target.closest(`[${FIND_BAR_ATTR}]`)?.getAttribute(FIND_BAR_ATTR) ===
+        id;
+    if (isTextEntry(e.target) && !inBar) return;
+    if (anyOpenModal() || !scopeAnswers(id)) return;
+    const dir = chord === "f3" ? 1 : -1;
+    if (getSnapshot().openOn === id) {
+      e.preventDefault();
+      step(dir);
+      return;
+    }
+    if (e.repeat) return;
+    e.preventDefault();
+    openOrNotice(id, dir);
+  });
+
+  useEffect(() => {
+    document.addEventListener("keydown", onDocumentKeyDown);
+    return () => document.removeEventListener("keydown", onDocumentKeyDown);
+  }, []);
+
+  const onPaneKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
+    if (!available) return;
+    // React bubbles through portals: a dialog opened from the pane is not it.
+    if (!(e.target instanceof Node) || !e.currentTarget.contains(e.target))
+      return;
+    if (eventToBinding(e) === "escape") {
+      if (!escapeClosesBar(e, id) || anyOpenModal()) return;
+      // The guide closes itself on an unprevented Escape it hears.
+      e.preventDefault();
+      e.stopPropagation();
+      close("escape");
+      return;
+    }
+    if (
+      !takesFilterChord(e, binding, ownsChord) ||
+      anyOpenModal() ||
+      !scopeAnswers(id)
+    )
+      return;
+    e.preventDefault();
+    openOrNotice(id);
+  };
+
+  // Stable per scope: a ref callback that changed identity would detach and
+  // re-attach on every render, dropping and re-observing the open bar's root.
+  const paneRef = useCallback(
+    (node: HTMLElement | null) => setScopePane(id, node),
+    [id],
+  );
+  const rootRef = useCallback(
+    (node: HTMLElement | null) => setScopeRoot(id, node),
+    [id],
+  );
+
+  return {
+    paneRef,
+    rootRef,
+    onPaneKeyDown,
+    open: isOpen,
+    bar: isOpen ? (
+      <div className={cn("flex shrink-0 justify-end border-b py-1", rowPad)}>
+        <FindBar scopeId={id} />
+      </div>
+    ) : null,
+  };
+}
+
+/** onKeyDown for a list filter input on a tab that hosts a reading pane: the
+ *  filter chord pressed again from inside the filter opens find. */
+export function useFindFromFilter(): (
+  e: ReactKeyboardEvent<HTMLElement>,
+) => void {
+  const bindings = useEffectiveBindings();
+  const binding = bindings.get("focus-filter") ?? null;
+  const ownsChord = useOwnsChord();
+  return (e) => {
+    if (!(e.target instanceof Node) || !e.currentTarget.contains(e.target))
+      return;
+    if (!takesFilterChord(e, binding, ownsChord) || anyOpenModal()) return;
+    const id = availableScope();
+    if (id === null) return;
+    e.preventDefault();
+    openOrNotice(id);
+  };
+}

@@ -37,6 +37,7 @@ import {
 } from "@/features/conversations/remote-section-state";
 import { LabelChip } from "@/features/conversations/Thread";
 import { useLoadMoreGuard } from "@/features/conversations/useLoadMoreGuard";
+import { useFindFromFilter } from "@/features/find/use-find-scope";
 import { ScopeRefreshHint } from "@/features/repo-settings/ScopeRefreshHint";
 import { ForgeNotReady } from "@/features/repository/ForgeNotReady";
 import {
@@ -151,6 +152,7 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
     "discussionsSearch",
   );
   const filterRef = useRef<HTMLInputElement>(null);
+  const findFromFilter = useFindFromFilter();
   const [createOpen, setCreateOpen] = useState(false);
   const pendingCreate = useUiStore((s) => s.pendingCreate);
   const clearPendingCreate = useUiStore((s) => s.clearPendingCreate);
@@ -549,6 +551,7 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
           ref={filterRef}
           value={filterText}
           onChange={(e) => setFilterText(e.target.value)}
+          onKeyDown={findFromFilter}
           placeholder="Search by title, #, author, or category"
           className="h-7"
           autoComplete="off"

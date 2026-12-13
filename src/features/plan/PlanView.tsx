@@ -8,6 +8,7 @@ import {
 } from "@phosphor-icons/react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { AgentNarration } from "@/features/sessions/AgentNarration";
 import {
   AgentPicker,
@@ -23,6 +24,7 @@ import { extractPlanQuestions } from "@/lib/ai/prompt";
 import { forgeFeatureReady, useForgeStatus } from "@/lib/git/queries";
 import { eventToBinding, formatBinding } from "@/lib/hotkeys/binding";
 import { useSettings } from "@/lib/settings/queries";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { CreateLocalIssueDialog } from "../issues/CreateLocalIssueDialog";
@@ -252,6 +254,15 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
 
   const { generating, stopped, text, status, draft, costUsd, error } = run;
 
+  // Live while the plan shows, so an open bar outlasts a refinement's restart;
+  // the error arm replaces the document.
+  const visitKey = useRepoVisitKey(repoPath);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:${run.id}`,
+    available: !error,
+    rowPad: "px-3",
+  });
+
   // Once a session is implementing this plan, the plan becomes a read-only
   // reference (editing it would drift from what the session is building). Locked
   // while that session exists; if it's later discarded, the plan is editable again.
@@ -306,7 +317,13 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div
+      ref={find.paneRef}
+      tabIndex={-1}
+      onKeyDown={find.onPaneKeyDown}
+      className="flex min-h-0 flex-1 flex-col outline-none"
+    >
+      {find.bar}
       {(generating || status || stopped) && (
         <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2 text-[11px] text-muted-foreground">
           {generating && (
@@ -345,7 +362,7 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
       )}
 
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-        <div className="flex flex-col gap-3">
+        <div ref={find.rootRef} className="flex flex-col gap-3">
           {error ? (
             <div className="flex items-start gap-2 text-xs text-destructive">
               <WarningIcon className="mt-0.5 size-4 shrink-0" />
