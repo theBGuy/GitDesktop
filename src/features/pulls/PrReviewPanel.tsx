@@ -35,6 +35,7 @@ import {
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { type AgentInfo, detectAgentCli, providerKind } from "@/lib/ai/agent";
 import { LOGIN_COMMAND } from "@/lib/ai/cli-client";
 import {
@@ -84,6 +85,7 @@ import {
 } from "@/lib/pulls/reviews-history";
 import { useSecretPreview, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import {
   type ReviewContext,
   type ReviewPhase,
@@ -414,6 +416,16 @@ export function PrReviewPanel({
   // control holds is left alone. The panel is unkeyed across PR switches, so an
   // arm for another target is dropped (a render-time adjustment).
   const scopeKey = `${prKind}:${context.repoPath}#${context.lens}#${prRef}`;
+  const visitKey = useRepoVisitKey(context.repoPath);
+  // Keep in sync with the output chain from the error arm through keptPartial.
+  const showsProse =
+    text.trim() !== "" ||
+    (phase !== "error" && !generating && keptPartial !== undefined);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:${scopeKey}`,
+    available: !stale && showsProse,
+    rowPad: "px-3",
+  });
   const scopeKeyRef = useLatestRef(scopeKey);
   const holdRef = useLatestRef(conversationHoldReason);
   const staleRef = useLatestRef(stale);
@@ -535,7 +547,12 @@ export function PrReviewPanel({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div
+      ref={find.paneRef}
+      tabIndex={-1}
+      onKeyDown={find.onPaneKeyDown}
+      className="flex min-h-0 flex-1 flex-col outline-none"
+    >
       {/* shrink-0: the header holds growable content (banners, the history disclosure),
           and a flex child that may shrink would squeeze the output ScrollArea below to
           nothing instead of scrolling itself. Also ReviewHistory's confirm-swap
@@ -982,11 +999,13 @@ export function PrReviewPanel({
         />
       </div>
 
+      {find.bar}
+
       {/* ph-no-capture: AI review output quotes the user's code — block from replay.
           overflow-hidden contains the content's natural height (vendored Root is
           `relative`-only) so long review output can't leak a window scrollbar. */}
       <ScrollArea className="ph-no-capture min-h-0 flex-1 overflow-hidden">
-        <div className="p-4">
+        <div ref={find.rootRef} className="p-4">
           {deltaState &&
             DELTA_NOTE[deltaState] &&
             (text.trim() || generating) && (

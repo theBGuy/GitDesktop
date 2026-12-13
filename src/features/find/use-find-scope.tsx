@@ -40,7 +40,7 @@ import {
   registerScope,
   revealPending,
   scopeAnswers,
-  setScopeAvailable,
+  setScopeOptions,
   setScopePane,
   setScopeRoot,
   showUnsupportedNotice,
@@ -49,7 +49,7 @@ import {
   unregisterScope,
 } from "./find-store";
 
-// Defined in find-dom.ts (the engine and its script pin read it there).
+// Defined in find-dom.ts, where the engine reads it.
 export { FIND_PROSE_SELECTOR } from "./find-dom";
 
 export interface FindScopeOptions {
@@ -59,11 +59,13 @@ export interface FindScopeOptions {
   available: boolean;
   /** The find row's horizontal padding: its OWN host's header padding. */
   rowPad: "px-3" | "px-4";
+  /** Allow the bar and matches to scroll the nearest vertical host of the pane. */
+  revealInScrollHost?: boolean;
 }
 
 export interface FindScope {
   /** The pane's own root: focus inside it = "reading". It holds the find row
-   *  and every scroller above the search root. */
+   *  and every scroller above the search root except an opted-in scroll host. */
   paneRef: (node: HTMLElement | null) => void;
   /** The element whose prose is searched. */
   rootRef: (node: HTMLElement | null) => void;
@@ -161,6 +163,7 @@ export function useFindScope({
   scopeKey,
   available,
   rowPad,
+  revealInScrollHost = false,
 }: FindScopeOptions): FindScope {
   const id = useId();
   // Only whether the bar is open here: keystrokes, steps and re-counts in the
@@ -181,9 +184,9 @@ export function useFindScope({
   }, [id]);
 
   useLayoutEffect(() => {
-    setScopeAvailable(id, available);
+    setScopeOptions(id, available, revealInScrollHost);
     if (!available) closeIfOpenOn(id);
-  }, [id, available]);
+  }, [id, available, revealInScrollHost]);
 
   // The open's reveal, from the commit that mounts the row: the host's layout
   // effects run after its pane ref attaches, so the match is measured with the

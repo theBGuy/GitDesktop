@@ -5,9 +5,11 @@ import {
   type FocusEvent,
   type KeyboardEvent,
   type SetStateAction,
+  useCallback,
   useEffect,
   useEffectEvent,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -55,7 +57,9 @@ import {
   DATE_ONLY,
   formatFieldDate,
 } from "@/features/conversations/ProjectFieldValues";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { focusIsLost } from "@/lib/focus-lost";
 import { useAppForm } from "@/lib/form";
 import {
   isOptimisticStatusUpdate,
@@ -76,6 +80,7 @@ import { fromOtherModal } from "@/lib/hotkeys/open-modal";
 import { useRovingRows } from "@/lib/list-keyboard-nav";
 import { pendingWriteReason } from "@/lib/offline-writes";
 import { useConfirm } from "@/lib/stores/confirm";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
@@ -190,6 +195,7 @@ function canManage(
  * no chrome.
  */
 export function ProjectStatusStrip({
+  findKey,
   updates,
   truncated,
   viewerLogin,
@@ -199,6 +205,8 @@ export function ProjectStatusStrip({
   onDelete,
   onFocusLost,
 }: {
+  /** Identity of the project whose updates the strip shows, for find's scope. */
+  findKey: string;
   /** Newest first, as GitHub reads them. */
   updates: ProjectStatusUpdate[];
   /** GitHub holds older updates than these. */
@@ -212,8 +220,8 @@ export function ProjectStatusStrip({
   onEdit: (update: ProjectStatusUpdate) => void;
   /** Resolves true once the user confirmed and the delete is on its way. */
   onDelete: (update: ProjectStatusUpdate) => Promise<boolean>;
-  /** Place focus somewhere outside the strip — for the delete that took its last
-   *  entry, which leaves the strip with nothing drawn to stand on. */
+  /** Place focus outside the strip when a delete takes its last entry or a
+   *  refresh empties it and drops its focus. The empty strip draws nothing. */
   onFocusLost: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -278,6 +286,35 @@ export function ProjectStatusStrip({
     return () => cancelAnimationFrame(frame);
   }, [pendingGone, pendingIndex]);
 
+  const find = useFindScope({
+    scopeKey: findKey,
+    available: expanded && updates.length > 0,
+    rowPad: "px-3",
+  });
+  const heldFocus = useRef(false);
+  const findPaneRef = find.paneRef;
+  const setPaneNode = useCallback(
+    (node: HTMLElement | null) => {
+      findPaneRef(node);
+      if (!node) return;
+      return () => {
+        // Only the departing strip can tell whether removal took focus.
+        heldFocus.current = node.contains(document.activeElement);
+        findPaneRef(null);
+      };
+    },
+    [findPaneRef],
+  );
+  useLayoutEffect(() => {
+    // `heldFocus` is valid only in the commit whose ref cleanup set it.
+    // `removedGone` leaves a local delete's focus landing to its animation
+    // frame, after the confirm dialog returns focus.
+    const hadFocus = heldFocus.current;
+    heldFocus.current = false;
+    if (updates.length === 0 && !removedGone && hadFocus && focusIsLost())
+      focusFallback();
+  }, [updates.length, removedGone]);
+
   const latest = updates[0];
   if (latest === undefined) return null;
   const summary = plainFirstLine(latest.body);
@@ -319,8 +356,11 @@ export function ProjectStatusStrip({
 
   return (
     <section
+      ref={setPaneNode}
+      tabIndex={-1}
+      onKeyDown={find.onPaneKeyDown}
       aria-label="Project status"
-      className="mb-2 shrink-0 border-b pb-1.5 text-[11px]"
+      className="mb-2 shrink-0 border-b pb-1.5 text-[11px] outline-none"
     >
       <button
         ref={toggleRef}
@@ -356,10 +396,15 @@ export function ProjectStatusStrip({
           <RelativeTime date={latest.createdAt} />
         </span>
       </button>
+      {find.bar}
       {expanded && (
         // Scrolls at its own edge rather than pushing the board off screen: GitHub
         // answers with up to 25 updates, each with a note of any length.
-        <div id={historyId} className="mt-1 max-h-72 overflow-y-auto">
+        <div
+          ref={find.rootRef}
+          id={historyId}
+          className="mt-1 max-h-72 overflow-y-auto"
+        >
           <div
             ref={listRef}
             role="list"
@@ -960,9 +1005,11 @@ export function ProjectStatusSection({
   writeHeldNote: string | undefined;
   editor: StatusEditorState;
   setEditor: Dispatch<SetStateAction<StatusEditorState>>;
-  /** Where focus goes when a delete empties the strip. */
+  /** Where focus goes when a delete empties the strip or a refresh removes
+   *  the strip while it holds focus. */
   onFocusLost: () => void;
 }) {
+  const visitKey = useRepoVisitKey(repoPath);
   const read = useProjectStatusUpdates(repoPath, projectId, enabled);
   const createUpdate = useCreateProjectStatusUpdate();
   const updateUpdate = useUpdateProjectStatusUpdate();
@@ -1034,6 +1081,7 @@ export function ProjectStatusSection({
         <ProjectStatusStrip
           // A new project's history starts folded.
           key={projectId}
+          findKey={`${visitKey}:${projectId}`}
           updates={read.data.updates}
           truncated={read.data.truncated}
           viewerLogin={viewer?.login ?? null}

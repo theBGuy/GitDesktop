@@ -362,7 +362,8 @@ function pinSafeSpread(text, file, name) {
   );
 }
 
-/** A string-array roster `const <name> = [...]` from ROSTER_FILE. */
+/** A string-array roster `const <name> = [...]` read from `text`, which
+ *  defaults to ROSTER_FILE's source. */
 function roster(name, text = readSource(ROSTER_FILE)) {
   const all = nodes(parse(text, ROSTER_FILE));
   const decls = constDecls(all).filter((d) => d.name.text === name);
@@ -404,12 +405,12 @@ test("each reading-pane host wires its pane, search root and bar in JSX", {
   skip,
 }, () => {
   const hosts = roster("PANE_HOSTS");
-  assert.equal(hosts.length, 13);
+  assert.equal(hosts.length, 16);
   const counts = hosts.map((file) => [
     file,
     pinPaneHost(readSource(file), file),
   ]);
-  assert.equal(counts.length, 13, "hosts visited");
+  assert.equal(counts.length, 16, "hosts visited");
   for (const [file, n] of counts) assert.ok(n > 0, `${file}: no pane element`);
   assert.equal(Object.fromEntries(counts)[FINDING], 5);
 });
@@ -418,9 +419,9 @@ test("each list filter input passes the find handler as its onKeyDown", {
   skip,
 }, () => {
   const files = roster("FILTER_INPUTS");
-  assert.equal(files.length, 5);
+  assert.equal(files.length, 6);
   const counts = files.map((file) => pinFilterInput(readSource(file), file));
-  assert.equal(counts.length, 5, "filter files visited");
+  assert.equal(counts.length, 6, "filter files visited");
   for (const n of counts) assert.ok(n > 0);
 });
 

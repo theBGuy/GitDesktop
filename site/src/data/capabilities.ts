@@ -805,7 +805,7 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "Find in page — release notes, conversations, READMEs, Dependabot alerts, security advisories, GitLab findings and the guide, with Match case and Match whole word",
+      "Find in page — release notes, conversations, commit comment lists, project status updates, READMEs, Dependabot alerts, security advisories, GitLab findings and the guide, with Match case and Match whole word",
   },
   { group: "Keyboard & Markdown", label: "Generated shortcut cheat sheet" },
   { group: "Keyboard & Markdown", label: "GitHub-Desktop-compatible defaults" },
@@ -1086,7 +1086,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Find in page through an agent's replies in a session, plan or research run",
+      "Find in page through the AI review you run on a pull request and an agent's replies in a session, plan or research run",
   },
   {
     group: "AI · agents & sessions",
