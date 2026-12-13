@@ -27,6 +27,7 @@ import {
 import {
   useFileListOrder,
   useFileListTree,
+  useFoldHidden,
 } from "@/components/use-file-list-tree";
 import {
   DegradedListNotice,
@@ -258,9 +259,14 @@ export function PrCommitDetail({
     setSelectedPath(path);
   };
   const openPathRef = useRef<string | null>(null);
+  const orderedFiles = useFileListOrder(files);
+  const foldHidden = useFoldHidden(
+    "pr-commit",
+    FILE_FILTER_SURFACES["pr-commits"].scope,
+    commit.oid,
+  );
   // Through the filter, only a pick that moves the open file (as last committed)
   // is noted: its pin before a text edit keeps it, and a draft moves no epoch.
-  const orderedFiles = useFileListOrder(files);
   const filter = useFileListFilter({
     ...FILE_FILTER_SURFACES["pr-commits"],
     files: orderedFiles,
@@ -271,6 +277,7 @@ export function PrCommitDetail({
         useUiStore.getState().noteUserInteraction();
       setSelectedPath(path);
     },
+    defaultHidden: foldHidden,
   });
   const tree = useFileListTree({
     filter,
@@ -282,8 +289,10 @@ export function PrCommitDetail({
   useLayoutEffect(() => {
     openPathRef.current = filter.openPath;
   }, [filter.openPath]);
-  // The user's pick, else the first match under a filter, else the first file
-  // (derived, so there's no empty-selection frame while an effect catches up).
+  // The user's pick while it is listed, else on a settled list the first match
+  // under a filter or, with no filter text, the first file the tree's kept
+  // folds leave showing, else the first file; derived, so there's no
+  // empty-selection frame while an effect catches up.
   const effectivePath = filter.openPath;
   // The file's diff swaps through the pane's two-slot hold, within this
   // commit; another one re-targets the shown slot in place.

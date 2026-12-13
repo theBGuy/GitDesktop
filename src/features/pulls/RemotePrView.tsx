@@ -62,7 +62,10 @@ import {
   FILE_FILTER_SURFACES,
   useFileListFilter,
 } from "@/components/use-file-list-filter";
-import { useFileListOrder } from "@/components/use-file-list-tree";
+import {
+  useFileListOrder,
+  useFoldHidden,
+} from "@/components/use-file-list-tree";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
 import { CommitsList } from "@/features/conversations/CommitsList";
 import {
@@ -355,6 +358,7 @@ import {
   MrTimeTracking,
   PrDiffFailedNotice,
   PrFilesPane,
+  prFilesEntity,
 } from "./RemotePrViewParts";
 import {
   DISCARD_RESOLVE_CONFIRM,
@@ -3362,11 +3366,16 @@ export function RemotePrView({
     setSelectedCommitOid(null);
     closePerPrDialogs();
   }
+  const openPathRef = useRef<string | null>(null);
+  const orderedPrFiles = useFileListOrder(pr?.files ?? []);
+  const prFoldHidden = useFoldHidden(
+    "pr-files",
+    FILE_FILTER_SURFACES["pr-files"].scope,
+    prFilesEntity(lens, shownNumber),
+  );
   // The open file feeds the diff and the composer as well as the rail. `settled`
   // leaves out the hold: a held PR's details are its own, and counting the hold
   // would move its open file onto `files[0]` while it is held.
-  const openPathRef = useRef<string | null>(null);
-  const orderedPrFiles = useFileListOrder(pr?.files ?? []);
   const fileFilter = useFileListFilter({
     ...FILE_FILTER_SURFACES["pr-files"],
     files: orderedPrFiles,
@@ -3377,6 +3386,7 @@ export function RemotePrView({
         useUiStore.getState().noteUserInteraction();
       setSelectedPath(path);
     },
+    defaultHidden: prFoldHidden,
   });
   useLayoutEffect(() => {
     openPathRef.current = fileFilter.openPath;

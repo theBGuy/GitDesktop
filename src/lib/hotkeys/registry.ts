@@ -370,7 +370,7 @@ export const ACTIONS = [
   },
   {
     id: "toggle-file-list-tree",
-    label: "Toggle file list tree view",
+    label: "Toggle directory tree view in file lists",
     category: "Navigation",
     // Palette-only by default, like its rail sibling above: it applies on the
     // diff detail surfaces alone. Users can bind a key.

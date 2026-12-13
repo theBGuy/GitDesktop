@@ -34,6 +34,7 @@ import {
   type AppSettings,
   loadSettings,
   saveSettingsMerged,
+  saveSettingsPatch,
 } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
@@ -44,6 +45,7 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
   saveSettingsMerged: vi.fn(),
+  saveSettingsPatch: vi.fn(),
 }));
 
 /** The width every measured row reports; null = not yet measured. */
@@ -305,6 +307,10 @@ beforeEach(() => {
   vi.mocked(loadSettings).mockImplementation(async () => stored);
   vi.mocked(saveSettingsMerged).mockImplementation(async (settings) => {
     stored = { ...stored, ...settings };
+    return stored;
+  });
+  vi.mocked(saveSettingsPatch).mockImplementation(async (patch) => {
+    stored = { ...stored, ...patch };
     return stored;
   });
   pane.width = 900;
@@ -715,10 +721,10 @@ describe("collapsed", () => {
     });
     await user.click(funnel);
     await waitFor(() => expect(document.activeElement).toBe(field()));
-    expect(vi.mocked(saveSettingsMerged)).toHaveBeenCalledTimes(1);
-    expect(
-      vi.mocked(saveSettingsMerged).mock.calls[0][0].diffFileListCollapsed,
-    ).toBe(false);
+    expect(saveSettingsPatch).toHaveBeenCalledTimes(1);
+    expect(saveSettingsPatch).toHaveBeenCalledWith({
+      diffFileListCollapsed: false,
+    });
   });
 
   it("R09 a narrow row's funnel expands without a write", async () => {
@@ -731,6 +737,7 @@ describe("collapsed", () => {
     );
     await waitFor(() => expect(document.activeElement).toBe(field()));
     expect(saveSettingsMerged).not.toHaveBeenCalled();
+    expect(saveSettingsPatch).not.toHaveBeenCalled();
   });
 });
 
@@ -961,6 +968,7 @@ describe("the focus-filter shortcut", () => {
       expect(document.activeElement?.tagName).not.toBe("INPUT");
       expect(byLabel()).not.toBeNull();
       expect(saveSettingsMerged).not.toHaveBeenCalled();
+      expect(saveSettingsPatch).not.toHaveBeenCalled();
     },
   );
 });
@@ -1017,12 +1025,13 @@ describe("focus landings", () => {
     await user.keyboard(MOD_F);
     expect(document.activeElement).toBe(field());
     expect(saveSettingsMerged).not.toHaveBeenCalled();
+    expect(saveSettingsPatch).not.toHaveBeenCalled();
   });
 
   it("R16a a rejected collapse write re-expands onto the caret", async () => {
     const user = userEvent.setup();
     let rejectWrite: (e: Error) => void = () => undefined;
-    vi.mocked(saveSettingsMerged).mockImplementation(
+    vi.mocked(saveSettingsPatch).mockImplementation(
       () =>
         new Promise((_, reject) => {
           rejectWrite = reject;
@@ -1036,6 +1045,11 @@ describe("focus landings", () => {
     await waitFor(() =>
       expect(document.activeElement).toBe(caret("Expand file list")),
     );
+    // The failure's re-read never lands, so the expansion comes back by the
+    // restore.
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
     await act(async () => {
       rejectWrite(new Error("disk full"));
     });
@@ -1047,15 +1061,20 @@ describe("focus landings", () => {
   it("R16b a Mod+F expand whose write rejects leaves no claim behind", async () => {
     const user = userEvent.setup();
     stored = { ...DEFAULT_SETTINGS, diffFileListCollapsed: true };
-    vi.mocked(saveSettingsMerged).mockRejectedValue(new Error("disk full"));
+    vi.mocked(saveSettingsPatch).mockRejectedValue(new Error("disk full"));
     const { client } = renderRail({ files: THIRTEEN });
     const diffButton = screen.getByRole("button", { name: "Diff action" });
     await focusOn(diffButton);
+    // The failure's re-read never lands, so the collapse comes back by the
+    // restore.
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
     await user.keyboard(MOD_F);
     // The expand was attempted: the rejection, not inaction, leaves it collapsed.
-    expect(saveSettingsMerged).toHaveBeenCalledWith(
-      expect.objectContaining({ diffFileListCollapsed: false }),
-    );
+    expect(saveSettingsPatch).toHaveBeenCalledWith({
+      diffFileListCollapsed: false,
+    });
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
@@ -1069,6 +1088,52 @@ describe("focus landings", () => {
     });
     await waitFor(() => caret("Collapse file list"));
     expect(document.activeElement).toBe(diffButton);
+  });
+
+  it("a failed expand that never rendered leaves no claim behind", async () => {
+    stored = { ...DEFAULT_SETTINGS, diffFileListCollapsed: true };
+    let rejectWrite: (e: Error) => void = () => undefined;
+    vi.mocked(saveSettingsPatch).mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          rejectWrite = reject;
+        }),
+    );
+    const { client } = renderRail({ files: THIRTEEN, claim: true });
+    const outside = screen.getByRole("button", { name: "Outside" });
+    await focusOn(outside);
+    // The expand is patched and un-patched before React commits it, so the
+    // claim stays armed with no expanding commit to consume it.
+    act(() => {
+      dispatchAction("focus-filter");
+      client.setQueryData(settingsKeys.settings, {
+        ...stored,
+        diffFileListCollapsed: true,
+      });
+    });
+    // The mutation starts its write a few microtasks after the press.
+    await waitFor(() =>
+      expect(saveSettingsPatch).toHaveBeenCalledWith({
+        diffFileListCollapsed: false,
+      }),
+    );
+    // The cache already reads the settled value, so no rollback commit runs.
+    await act(async () => {
+      rejectWrite(new Error("disk full"));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(caret("Expand file list")).toBeTruthy();
+    expect(document.activeElement).toBe(outside);
+    act(() => {
+      client.setQueryData(settingsKeys.settings, {
+        ...stored,
+        diffFileListCollapsed: false,
+      });
+    });
+    await waitFor(() => caret("Collapse file list"));
+    expect(document.activeElement).toBe(outside);
   });
 });
 

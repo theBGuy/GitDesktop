@@ -1,14 +1,20 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo } from "react";
+import {
+  type QueryClient,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useCallback, useLayoutEffect, useMemo } from "react";
 import { PROVIDERS_REQUIRING_KEY } from "@/lib/ai/providers";
 import type { AiProviderId } from "@/lib/ai/types";
 import { getSecret } from "@/lib/git/api";
 import { repoIdentityQueryOptions } from "@/lib/git/repo-identity-query";
 import { useMutation } from "@/lib/started-mutation";
-import { commitTheme, type ThemeSetting } from "@/lib/theme";
+import { appliedTheme, commitTheme, type ThemeSetting } from "@/lib/theme";
+import { toastError } from "@/lib/toast";
 import {
   type AppSettings,
   addRecentRepo,
+  type FlipOwnedField,
   loadSettings,
   persistRepoOwners,
   relocateRecentRepo,
@@ -141,38 +147,174 @@ export function useSaveSettingsPatch() {
   });
 }
 
+interface FieldFlipCounters {
+  /** Bumped by every flip, so only the field's latest flip acts on a failure. */
+  seq: number;
+  /** Flips whose write hasn't settled yet. */
+  inFlight: number;
+}
+
+interface FieldFlips {
+  counters: Partial<Record<FlipOwnedField, FieldFlipCounters>>;
+  /** What a failure restores, per field. With no flip of a field in flight in
+   *  this window, the cached value is the last one this window read or wrote;
+   *  another window's write is not seen until a settings re-read. Writes ride
+   *  the serialized chain and land in flip order, so every own success
+   *  advances it. */
+  settled: Partial<Pick<AppSettings, FlipOwnedField>>;
+}
+
+/** Per QueryClient, so a client's flips never share a sequence with
+ *  another's. */
+const fieldFlips = new WeakMap<QueryClient, FieldFlips>();
+
+function fieldFlipsOf(client: QueryClient): FieldFlips {
+  let flips = fieldFlips.get(client);
+  if (flips === undefined) {
+    flips = { counters: {}, settled: {} };
+    fieldFlips.set(client, flips);
+  }
+  return flips;
+}
+
+/** The client's flips whose write hasn't settled, every field. */
+function flipsInFlight(flips: FieldFlips): number {
+  let n = 0;
+  for (const c of Object.values(flips.counters)) n += c?.inFlight ?? 0;
+  return n;
+}
+
 /**
- * Apply a theme change from any entry point — the Appearance picker and the
- * `cycle-theme` command both go through this, so the two paths can't drift. It
- * optimistically patches the settings cache (so a bound `<Select>` reflects the
- * choice immediately, not a refetch later), persists it, applies the DOM class,
- * and rolls all three back if the store write throws. On success
- * `useSaveSettings` seeds the committed snapshot, unless a newer settings write
- * started since, and its invalidate reconciles the rest.
+ * Flips one apply-on-change settings field: cancels a settings read in flight,
+ * patches only the field in the cache, then writes only the field. Returns
+ * false, writing nothing, while the cache is empty or already holds `next`.
+ *
+ * Only the field's latest flip acts on a failure, so a superseded one neither
+ * toasts nor restores. The latest restores the field alone to its settled value,
+ * synchronously, only while the cache still shows that flip's value and it
+ * differs from the settled one: a re-read that landed another value keeps it,
+ * while one that confirmed `next` is restored away until the re-read below
+ * lands. It then re-reads settings once, so disk wins (the screen can change
+ * once more when that read lands); while another flip is in flight, that flip's
+ * settle reconciles instead. `onFailed` gets the value the cache shows once the
+ * failure is handled (the settled value when the cache is empty), and
+ * `onRollback` runs with the restored value just before a restore (a focus arm
+ * rides that commit).
+ *
+ * Contract: after a failed write the window settles on what's on disk at its
+ * next successful settings read. Until then a restore can show an older value,
+ * and a caller's follow-up arm can fire on a later transition. While a write is
+ * in flight, a settings read another surface starts (an invalidate after the
+ * cancel above ran) can land the older value until the write settles.
  */
-export function useApplyTheme() {
+export function useSettingsFieldFlip<K extends FlipOwnedField>(
+  field: K,
+  config?: { toastFailure?: boolean },
+): (
+  next: AppSettings[K],
+  options?: {
+    onRollback?: (restored: AppSettings[K]) => void;
+    onFailed?: (shown: AppSettings[K]) => void;
+  },
+) => boolean {
   const queryClient = useQueryClient();
-  const saveSettings = useSaveSettings();
-  return useCallback(
-    (current: AppSettings, next: ThemeSetting) => {
-      if (next === current.theme) return;
-      const updated = { ...current, theme: next };
-      queryClient.setQueryData(settingsKeys.settings, updated);
-      commitTheme(next);
-      void saveSettings.mutateAsync(updated).catch(() => {
-        // Only roll back if this call's change is still the latest: otherwise a
-        // late-failing earlier write would stomp a newer successful one (two
-        // fast cycles where the first write rejects after the second lands).
+  const save = useSaveSettingsPatch();
+  const toastFailure = config?.toastFailure ?? false;
+  return (next, options) => {
+    const cache = queryClient.getQueryData<AppSettings>(settingsKeys.settings);
+    if (cache === undefined) return false;
+    const previous = cache[field];
+    if (Object.is(previous, next)) return false;
+    const flips = fieldFlipsOf(queryClient);
+    const { settled: settledValues } = flips;
+    const flip: FieldFlipCounters = flips.counters[field] ?? {
+      seq: 0,
+      inFlight: 0,
+    };
+    flips.counters[field] = flip;
+    if (flip.inFlight === 0) settledValues[field] = previous;
+    const seq = ++flip.seq;
+    flip.inFlight++;
+    // A settings read already running would land the old value over the patch.
+    void queryClient.cancelQueries({
+      queryKey: settingsKeys.settings,
+      exact: true,
+    });
+    const patched: AppSettings = { ...cache };
+    patched[field] = next;
+    queryClient.setQueryData(settingsKeys.settings, patched);
+    // Only the field: the cached snapshot's other fields can be older than disk.
+    void save
+      .mutateAsync({ [field]: next } as SettingsPatch)
+      .then(() => {
+        settledValues[field] = next;
+      })
+      .catch((e: unknown) => {
+        if (seq !== flip.seq) return;
+        if (toastFailure) toastError(e);
+        const settled = settledValues[field] ?? previous;
         const latest = queryClient.getQueryData<AppSettings>(
           settingsKeys.settings,
         );
-        if (latest?.theme !== next) return;
-        queryClient.setQueryData(settingsKeys.settings, current);
-        commitTheme(current.theme);
+        const restore =
+          latest !== undefined &&
+          Object.is(latest[field], next) &&
+          !Object.is(next, settled);
+        options?.onFailed?.(
+          restore || latest === undefined ? settled : latest[field],
+        );
+        if (restore) {
+          options?.onRollback?.(settled);
+          const restored: AppSettings = { ...latest };
+          restored[field] = settled;
+          queryClient.setQueryData(settingsKeys.settings, restored);
+        }
+        // Disk wins over the settled value, which can predate another window's
+        // write. A read landing now would revert another flip's pending patch,
+        // so while one is in flight its own settle reconciles instead.
+        if (flipsInFlight(flips) > 1) return;
+        void queryClient.invalidateQueries(
+          { queryKey: settingsKeys.settings, exact: true },
+          { cancelRefetch: false },
+        );
+      })
+      .finally(() => {
+        flip.inFlight--;
       });
+    return true;
+  };
+}
+
+/**
+ * Apply a theme change from any entry point — the Appearance picker and the
+ * `cycle-theme` command both go through this, so the two paths can't drift. It
+ * flips the field through {@link useSettingsFieldFlip} and applies the theme in
+ * the same task, so no frame paints the old one; everything else the cache
+ * shows reaches the document through {@link useThemeFollowsSettings}.
+ */
+export function useApplyTheme() {
+  const flipTheme = useSettingsFieldFlip("theme");
+  return useCallback(
+    (current: AppSettings, next: ThemeSetting) => {
+      if (next === current.theme) return;
+      if (flipTheme(next)) commitTheme(next);
     },
-    [queryClient, saveSettings],
+    [flipTheme],
   );
+}
+
+/**
+ * Applies every change of the theme the settings cache holds, in a layout
+ * effect: a failed flip's restore and every re-read (another window's change
+ * included); boot's own settings read reconciles the mirror once in `main.tsx`.
+ * A flip applies itself first, so the follower skips a theme already applied.
+ * Mounted once per window, at the app root, above every early return.
+ */
+export function useThemeFollowsSettings() {
+  const theme = useSettings().data?.theme;
+  useLayoutEffect(() => {
+    if (theme !== undefined && theme !== appliedTheme()) commitTheme(theme);
+  }, [theme]);
 }
 
 export function useAddRecentRepo() {

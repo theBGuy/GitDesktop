@@ -23,6 +23,7 @@ import {
 import {
   useFileListOrder,
   useFileListTree,
+  useFoldHidden,
 } from "@/components/use-file-list-tree";
 import {
   DegradedListNotice,
@@ -88,12 +89,18 @@ export function BranchDiffView({
     setSelectedPath(null);
   }
   const orderedFiles = useFileListOrder(files.data ?? []);
+  const foldHidden = useFoldHidden(
+    "branch-diff",
+    FILE_FILTER_SURFACES[filterSurface].scope,
+    cmpKey,
+  );
   const filter = useFileListFilter({
     ...FILE_FILTER_SURFACES[filterSurface],
     files: orderedFiles,
     settled: files.data !== undefined && !files.isPlaceholderData,
     picked: selectedPath,
     onPick: setSelectedPath,
+    defaultHidden: foldHidden,
   });
   const tree = useFileListTree({
     filter,
@@ -101,7 +108,9 @@ export function BranchDiffView({
     entity: cmpKey,
     onPick: setSelectedPath,
   });
-  // The user's pick, else the first match under a filter, else the first file.
+  // The user's pick while it is listed, else on a settled list the first match
+  // under a filter or, with no filter text, the first file the tree's kept
+  // folds leave showing, else the first file.
   const effectivePath = filter.openPath;
   // Diff off a deferred path so rapidly arrowing the file list only fetches +
   // renders the landed-on file; the highlight stays on effectivePath.

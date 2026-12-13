@@ -793,8 +793,8 @@ test("async-settings-rollback needs BOTH halves, in the same file", () => {
 });
 
 test("async-settings-rollback leaves the guarded synchronous restore alone", () => {
-  // The guarded-restore shape this check exists to hold, in its onError
-  // spelling: latest-write guard, then the snapshot written straight back.
+  // A whole-snapshot restore in its onError spelling: the check holds only that
+  // no refetch does the rollback (useSettingsFieldFlip restores the field alone).
   const fixed = [
     "queryClient.setQueryData(settingsKeys.settings, updated);",
     "saveSettings.mutate(updated, {",
@@ -830,8 +830,8 @@ test("async-settings-rollback flags the awaited catch form's refetch", () => {
 });
 
 test("async-settings-rollback leaves the catch form's snapshot restore alone", () => {
-  // The shape the three settings writers ship (useApplyTheme, the detail rail,
-  // the composer collapse).
+  // The catch form of a synchronous whole-snapshot restore: the check holds only
+  // that no refetch does the rollback (useSettingsFieldFlip restores the field).
   const fixed = [
     "queryClient.setQueryData(settingsKeys.settings, updated);",
     "void saveSettings.mutateAsync(updated).catch(() => {",

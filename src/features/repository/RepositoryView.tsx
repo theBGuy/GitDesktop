@@ -13,7 +13,6 @@ import {
   SidebarSimpleIcon,
   TagIcon,
 } from "@phosphor-icons/react";
-import { useQueryClient } from "@tanstack/react-query";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   type KeyboardEvent,
@@ -94,13 +93,11 @@ import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { useLensGate, useSetRepoLens } from "@/lib/repo-lens/queries";
 import { useScripts, useTaskRepoKeys } from "@/lib/scripts/queries";
 import { taskInScope } from "@/lib/scripts/scope";
-import type { AppSettings } from "@/lib/settings/api";
 import {
-  settingsKeys,
   useAiEnabled,
   useRepoAlias,
-  useSaveSettings,
   useSettings,
+  useSettingsFieldFlip,
 } from "@/lib/settings/queries";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { runForFolder, useTaskRunStore } from "@/lib/stores/taskRun";
@@ -487,8 +484,7 @@ export function RepositoryView() {
   // Sidebar collapse: persisted, and only ever flipped by the user (the toggle,
   // the shortcut, or the palette) — the app never collapses it on their behalf.
   const settings = useSettings();
-  const saveSettings = useSaveSettings();
-  const queryClient = useQueryClient();
+  const flipSidebarCollapsed = useSettingsFieldFlip("sidebarCollapsed");
   const sidebarCollapsed = settings.data?.sidebarCollapsed ?? false;
   // The empty PR and run panes' nouns name the saved provider until the probe
   // answers.
@@ -531,9 +527,9 @@ export function RepositoryView() {
   }
 
   /** The one writer for the collapse preference.
-   *  @returns whether it actually changed — false while settings are still
-   *  loading, or when the preference already held `next`. Callers arming
-   *  follow-up work on the transition gate on it. */
+   *  @returns whether a transition to `next` is pending — false while settings
+   *  are still loading, or when the rendered preference already holds `next`.
+   *  Callers arming follow-up work on the transition gate on it. */
   function setSidebarCollapsed(next: boolean): boolean {
     const current = settings.data;
     if (!current || current.sidebarCollapsed === next) return false;
@@ -548,30 +544,22 @@ export function RepositoryView() {
     ) {
       refocusToggleRef.current = next;
     }
-    const updated = { ...current, sidebarCollapsed: next };
-    // Patch the cache before persisting: the flip has to land this render, or a
-    // fast double-press reads the stale value and re-issues it — one flip, not
-    // two. A failed write restores the previous value synchronously, so the
-    // hand-off can ride the rollback's own commit.
-    queryClient.setQueryData(settingsKeys.settings, updated);
-    // Awaited in a detached chain rather than a per-call onError: react-query
-    // drops per-call callbacks once the observer has no listeners, and this
-    // writer must keep reporting `changed` synchronously to its callers.
-    void saveSettings.mutateAsync(updated).catch(() => {
-      // Only roll back if this call's change is still the latest: otherwise a
-      // late-failing earlier write would stomp a newer successful one (two
-      // fast presses where the first write rejects after the second lands).
-      const latest = queryClient.getQueryData<AppSettings>(
-        settingsKeys.settings,
-      );
-      if (latest?.sidebarCollapsed !== next) return;
-      if (
-        handoffRef.current ||
-        sidebarRef.current?.contains(document.activeElement)
-      ) {
-        refocusToggleRef.current = !next;
-      }
-      queryClient.setQueryData(settingsKeys.settings, current);
+    // The cache is patched before persisting: a second press before the
+    // re-render asks for the value already cached, so the helper writes
+    // nothing. The latest flip's failure restores the field's settled value,
+    // only while the cache still shows that flip, and the rollback arms the
+    // hand-off just before it, so the hand-off rides that commit. Past the
+    // guard above a transition is pending even when the helper writes nothing
+    // (an earlier flip's commit hasn't rendered), so the arm stays for it.
+    flipSidebarCollapsed(next, {
+      onRollback: (restored) => {
+        if (
+          handoffRef.current ||
+          sidebarRef.current?.contains(document.activeElement)
+        ) {
+          refocusToggleRef.current = restored;
+        }
+      },
     });
     return true;
   }

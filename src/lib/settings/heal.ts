@@ -582,7 +582,7 @@ export function settingsSeedCallbacks(
       return;
     }
     // Only a FETCHED success retires the debt: the invalidate resolves just
-    // the same when a cancel (a whitespace flip's) reverts the read to the old
+    // the same when a cancel (any field flip's) reverts the read to the old
     // data or the read fails, and a patch's `manual` success is no read.
     const paying = owedGen;
     const stop = cache.subscribe((event) => {

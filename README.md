@@ -396,10 +396,9 @@ agent session's changes, type in the field above the list, or press
 Compare tab while it lists files. Every such list can also group its files
 by directory, with collapsible folders and arrow keys that walk the rows and
 fold or unfold the focused folder; one choice is remembered for all of them.
-Commits are dated by when they were
-written (the author date), so a range you rebase or reword keeps its dates,
-and the commit detail names the committed date too when the two are a
-minute or more apart.
+Commits are dated by when they were written (the author date), so a range
+you rebase or reword keeps its dates, and the commit detail names the
+committed date too when the two are a minute or more apart.
 
 - **Interactive rebase** ⭐: an *Edit history* editor to reword, squash,
   fixup, drop, or reorder unpushed commits behind an atomic replay engine

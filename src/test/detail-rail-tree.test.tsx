@@ -13,7 +13,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { type ReactNode, useLayoutEffect, useState } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DetailRail,
@@ -38,10 +38,20 @@ import {
   useFileListOrder,
   useFileListTree,
   useFileTreeStore,
+  useFoldHidden,
 } from "@/components/use-file-list-tree";
 import { TabPanel } from "@/features/repository/TabPanel";
+import {
+  CommandPalette,
+  type PaletteOpener,
+  readPaletteOpener,
+} from "@/features/shortcuts/CommandPalette";
 import { getAvailableSnapshot } from "@/lib/hotkeys/handler-registry";
-import { dispatchAction, dispatchShortcut } from "@/lib/hotkeys/hotkeys";
+import {
+  dispatchAction,
+  dispatchShortcut,
+  useHotkeyAction,
+} from "@/lib/hotkeys/hotkeys";
 import {
   type AppSettings,
   loadSettings,
@@ -130,13 +140,16 @@ function TreeRail({
     setPicked(path);
   };
   const ordered = useFileListOrder(files);
+  const railScope = scope ?? `rail-${name}`;
+  const foldHidden = useFoldHidden(kind, railScope, entity);
   const filter = useFileListFilter({
-    scope: scope ?? `rail-${name}`,
+    scope: railScope,
     claimFocusFilter: false,
     files: ordered,
     settled,
     picked,
     onPick: pick,
+    defaultHidden: foldHidden,
   });
   const tree = useFileListTree({ filter, kind, entity, onPick: pick });
   return (
@@ -189,21 +202,36 @@ function TreeRail({
   );
 }
 
-let setPaletteOpen: (open: boolean) => void = () => undefined;
-/** A palette stand-in: a Dialog with no trigger, opened from test code, so
- *  its close returns focus to whatever was focused before it opened. */
-function Palette() {
+/** The real command palette, wired as App.tsx wires it: its action records
+ *  what held focus, and a pick hands focus back there before it dispatches. */
+function PaletteHost() {
   const [open, setOpen] = useState(false);
-  useLayoutEffect(() => {
-    setPaletteOpen = setOpen;
+  const openerRef = useRef<PaletteOpener | null>(null);
+  useHotkeyAction("command-palette", () => {
+    openerRef.current = readPaletteOpener();
+    setOpen(true);
   });
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent>
-        <DialogTitle>Command palette</DialogTitle>
-        <input aria-label="Command" />
-      </DialogContent>
-    </Dialog>
+    <CommandPalette open={open} onOpenChange={setOpen} openerRef={openerRef} />
+  );
+}
+
+/** Opens the palette over `from` and picks the action `label` names. */
+async function paletteRun(from: HTMLElement, label: string) {
+  act(() => from.focus());
+  act(() => {
+    expect(dispatchShortcut("command-palette")).toBe(true);
+  });
+  const search = await screen.findByRole("textbox", {
+    name: "Search commands",
+  });
+  await waitFor(() => expect(document.activeElement).toBe(search));
+  await userEvent.keyboard(label);
+  await userEvent.keyboard("{Enter}");
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("textbox", { name: "Search commands" }),
+    ).toBeNull(),
   );
 }
 
@@ -295,7 +323,7 @@ const ABZ = F("a/x.ts", "b/y.ts", "z.ts");
 const ZBA = F("z.ts", "b/y.ts", "a/x.ts");
 const NESTED = F("src/a/x.ts", "src/a/y.ts", "src/b.ts", "z.ts");
 
-describe("the tree toggle (AC-12, AC-13, AC-15)", () => {
+describe("the tree toggle", () => {
   it("sits between the field group and the caret and follows the mode", async () => {
     const user = userEvent.setup();
     renderTree(<TreeRail files={ABZ} />);
@@ -382,7 +410,7 @@ describe("the tree toggle (AC-12, AC-13, AC-15)", () => {
   });
 });
 
-describe("tree rows (AC-19, AC-21, AC-35, AC-38, AC-42)", () => {
+describe("tree rows", () => {
   it("folders first, compacted chains, indents and counts", () => {
     stored = TREE;
     renderTree(
@@ -458,7 +486,7 @@ describe("tree rows (AC-19, AC-21, AC-35, AC-38, AC-42)", () => {
   });
 });
 
-describe("tree keys (AC-22..AC-25)", () => {
+describe("tree keys", () => {
   it("Up/Down walk every row, clamp at both ends and pick only files", () => {
     stored = TREE;
     const files = F(
@@ -477,12 +505,31 @@ describe("tree keys (AC-22..AC-25)", () => {
     expect(key("ArrowUp")).toBe(false);
     expect(document.activeElement).toBe(folder(order[0].slice(4)));
     pickSpy.mockClear();
-    for (let i = 1; i < order.length + 2; i++) key("ArrowDown");
+    const focused = () => {
+      const el = document.activeElement as HTMLElement;
+      return el.dataset.treeDir !== undefined
+        ? `dir:${el.dataset.treeDir}`
+        : (el.dataset.path ?? "");
+    };
+    // One press past each end: a clamped press lands nowhere and picks nothing.
+    const downFocus: string[] = [];
+    for (let i = 0; i < order.length; i++) {
+      key("ArrowDown");
+      downFocus.push(focused());
+    }
     const last = order[order.length - 1];
-    expect(document.activeElement).toBe(rowOf(last));
-    const files34 = order.filter((r) => !r.startsWith("dir:"));
-    expect([...new Set(picks())]).toEqual(files34.map((p) => `a:${p}`));
+    expect(downFocus).toEqual([...order.slice(1), last]);
     expect(scrolled.at(-1)).toBe(rowOf(last));
+    const upFocus: string[] = [];
+    for (let i = 0; i < order.length; i++) {
+      key("ArrowUp");
+      upFocus.push(focused());
+    }
+    expect(upFocus).toEqual([...order.slice(0, -1).reverse(), order[0]]);
+    const isFile = (r: string) => !r.startsWith("dir:");
+    const down = order.slice(1).filter(isFile);
+    const up = order.slice(0, -1).reverse().filter(isFile);
+    expect(picks()).toEqual([...down, ...up].map((p) => `a:${p}`));
     // The hostile names resolve through CSS.escape.
     expect(folder("src/[id]")).not.toBeNull();
     expect(rowOf('docs/say "hi".md')).not.toBeNull();
@@ -507,7 +554,9 @@ describe("tree keys (AC-22..AC-25)", () => {
     expect(folder("src/a")).toHaveAttribute("aria-expanded", "true");
     key("ArrowRight");
     expect(document.activeElement).toBe(rowOf("src/a/x.ts"));
-    expect(picks()).toEqual(["a:src/a/x.ts"]);
+    // The fold and the unfold each pin the open file first, then Right's
+    // landing picks it.
+    expect(picks()).toEqual(Array(3).fill("a:src/a/x.ts"));
     // A depth-0 file has no parent: the key is still taken, nothing moves.
     focusOn(rowOf("z.ts"));
     expect(key("ArrowLeft")).toBe(false);
@@ -533,11 +582,14 @@ describe("tree keys (AC-22..AC-25)", () => {
     expect(picks()).toEqual(["a:b/y.ts"]);
   });
 
-  it("a keydown from outside the rows falls through", () => {
+  it("a key reaching the rows' handler with focus on no row falls through", () => {
     stored = TREE;
     renderTree(<TreeRail files={ABZ} />);
     focusOn(toggleOf());
-    expect(key("ArrowDown")).toBe(true);
+    const rows = railEl().querySelector("[data-rows]") as HTMLElement;
+    expect(fireEvent.keyDown(rows, { key: "ArrowDown" })).toBe(true);
+    expect(fireEvent.keyDown(rows, { key: "ArrowLeft" })).toBe(true);
+    expect(document.activeElement).toBe(toggleOf());
   });
 
   it("a press with focus on a descendant collapses and keeps focus on the folder", () => {
@@ -565,7 +617,7 @@ describe("tree keys (AC-22..AC-25)", () => {
   });
 });
 
-describe("the filter over a tree (AC-18, AC-26, AC-27)", () => {
+describe("the filter over a tree", () => {
   const XF = F("src/a/x.ts", "src/a/w.ts", "src/xb.ts", "lib/q.ts");
 
   it("filter forces folders open, counts files only, and folds return", async () => {
@@ -638,7 +690,7 @@ describe("the filter over a tree (AC-18, AC-26, AC-27)", () => {
   });
 });
 
-describe("folds per entity and per kind (AC-29, AC-30, AC-41)", () => {
+describe("folds per entity and per kind", () => {
   const SRC = F("src/a.ts", "src/b.ts", "lib/c.ts");
 
   it("A -> B -> A resets, B unsettled keeps the painted folds", () => {
@@ -709,7 +761,7 @@ describe("folds per entity and per kind (AC-29, AC-30, AC-41)", () => {
   });
 });
 
-describe("tree order (AC-39, AC-40)", () => {
+describe("tree order", () => {
   it("a fresh entity in list mode opens the list's first file", () => {
     renderTree(<TreeRail files={ZBA} />);
     expect(rowOf("z.ts")).toHaveAttribute("aria-current", "true");
@@ -727,12 +779,73 @@ describe("tree order (AC-39, AC-40)", () => {
     stored = TREE;
     const v = renderTree(<TreeRail files={F("q/r.ts")} entity="one" />);
     await user.type(fieldOf(), "ts");
-    v.rerender(<TreeRail files={ZBA} entity="two" />);
-    expect(openPath()).toBe("a/x.ts");
+    const files = F("z.ts", "b/y.md", "a/x.md", "c/q.ts");
+    v.rerender(<TreeRail files={files} entity="two" />);
+    expect(openPath()).toBe("c/q.ts");
     focusOn(fieldOf());
     pickSpy.mockClear();
     await user.keyboard("{Enter}");
-    expect(picks()).toEqual(["a:a/x.ts"]);
+    expect(picks()).toEqual(["a:c/q.ts"]);
+  });
+
+  const foldA = (entity = "one") =>
+    useFileTreeStore.setState({
+      folds: {
+        [fileTreeKey("branch-diff", "rail-a")]: {
+          entity,
+          dirs: new Set(["a"]),
+        },
+      },
+    });
+
+  it("with no pick, the default is the first file no kept fold hides", async () => {
+    const user = userEvent.setup();
+    stored = TREE;
+    foldA();
+    renderTree(<TreeRail files={F("a/x.ts", "m.ts", "z.ts")} />);
+    expect(rowsOf()).toEqual(["dir:a", "m.ts", "z.ts"]);
+    expect(openPath()).toBe("m.ts");
+    focusOn(fieldOf());
+    pickSpy.mockClear();
+    await user.keyboard("{Enter}");
+    expect(picks()).toEqual(["a:m.ts"]);
+  });
+
+  it("another entity's folds and an unsettled list leave the first file", () => {
+    stored = TREE;
+    foldA("other");
+    const v = renderTree(<TreeRail files={F("a/x.ts", "z.ts")} />);
+    expect(openPath()).toBe("a/x.ts");
+    foldA();
+    v.rerender(<TreeRail files={F("a/x.ts", "z.ts")} settled={false} />);
+    expect(openPath()).toBe("a/x.ts");
+  });
+
+  it("folding or unfolding never moves the open file", () => {
+    stored = TREE;
+    foldA();
+    renderTree(<TreeRail files={F("a/x.ts", "z.ts")} />);
+    expect(openPath()).toBe("z.ts");
+    fireEvent.click(folder("a") as HTMLElement);
+    expect(rowOf("a/x.ts")).not.toBeNull();
+    expect(openPath()).toBe("z.ts");
+    fireEvent.click(folder("a") as HTMLElement);
+    expect(openPath()).toBe("z.ts");
+  });
+
+  it("list mode and a query ignore kept folds", async () => {
+    foldA();
+    const v = renderTree(<TreeRail files={F("a/x.ts", "z.ts")} />);
+    expect(openPath()).toBe("a/x.ts");
+    v.unmount();
+    stored = TREE;
+    useFileFilterStore.setState({ texts: { "rail-a": "ts" } });
+    const w = renderTree(<TreeRail files={F("a/x.ts", "z.ts")} />);
+    expect(openPath()).toBe("a/x.ts");
+    w.unmount();
+    useFileFilterStore.setState({ texts: { "rail-a": "nothing" } });
+    renderTree(<TreeRail files={F("a/x.ts", "z.ts")} />);
+    expect(openPath()).toBe("a/x.ts");
   });
 
   it("a flip keeps the shown diff", async () => {
@@ -758,8 +871,8 @@ describe("tree order (AC-39, AC-40)", () => {
   });
 });
 
-describe("where focus lands (AC-31)", () => {
-  it("the F5 re-key: an expand that re-keys the row keeps its node and focus", () => {
+describe("where focus lands", () => {
+  it("an expand that re-keys the row keeps its node and focus", () => {
     stored = TREE;
     const v = renderTree(<TreeRail files={F("a/x.ts", "a/b/c/y.ts")} />);
     fireEvent.click(folder("a") as HTMLElement);
@@ -819,6 +932,127 @@ describe("where focus lands (AC-31)", () => {
     expect(toggleOf()).toHaveFocus();
   });
 
+  // Kills: an outside-focus landing that ignores a removed origin. A popup took
+  // focus from the folder row, the flip removed the row while the popup held
+  // focus, and the popup's close handed focus to a control outside the rail.
+  it("a flip from a popup whose close lands outside the rail lands on the toggle once its row is gone", async () => {
+    stored = TREE;
+    renderTree(
+      <>
+        <button type="button">Outside</button>
+        <div role="menu" tabIndex={-1}>
+          Row menu
+        </div>
+        <TreeRail files={ABZ} />
+      </>,
+    );
+    const menu = screen.getByRole("menu");
+    focusOn(folder("a"));
+    focusOn(menu);
+    act(() => {
+      dispatchAction("toggle-file-list-tree");
+    });
+    await waitFor(() => expect(folder("a")).toBeNull());
+    expect(menu).toHaveFocus();
+    focusOn(screen.getByRole("button", { name: "Outside" }));
+    await waitFor(() => expect(toggleOf()).toHaveFocus());
+  });
+
+  describe("a popup held open past the claim bound", () => {
+    // The popup stays open well past FLIP_CLAIM_MS (500 ms) on a held clock
+    // while the landing's frame loop runs. Kills: an arm bound timed from the
+    // flip, which ends the arm before the popup closes and lands nothing.
+    const HELD_OPEN_MS = 1500;
+    let clock: { mockRestore: () => void } | null = null;
+    afterEach(() => {
+      clock?.mockRestore();
+      clock = null;
+    });
+
+    /** Holds the landing's clock still until `advance` moves it, so a loaded
+     *  machine never runs the arm past its bound. */
+    function heldClock() {
+      let now = performance.now();
+      clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+      return (ms: number) => {
+        now += ms;
+      };
+    }
+
+    const frames = () =>
+      act(async () => {
+        await new Promise((r) => setTimeout(r, 50));
+      });
+
+    /** A row's menu outside the rail takes focus from `from`; the returned
+     *  close removes it, handing focus to `to` or leaving it on nothing. */
+    function popupHoldingFocus(from: HTMLElement) {
+      focusOn(from);
+      const popup = document.createElement("div");
+      popup.setAttribute("role", "menu");
+      const item = document.createElement("button");
+      popup.append(item);
+      document.body.append(popup);
+      act(() => item.focus());
+      return (to?: HTMLElement) =>
+        act(() => {
+          popup.remove();
+          to?.focus();
+        });
+    }
+
+    /** `during` runs in the same task as the clock move, before the next
+     *  frame of the landing's loop. */
+    async function flipHeldOpen(from: HTMLElement, during?: () => void) {
+      const close = popupHoldingFocus(from);
+      const advance = heldClock();
+      act(() => {
+        expect(dispatchShortcut("toggle-file-list-tree")).toBe(true);
+      });
+      await frames();
+      act(() => {
+        advance(HELD_OPEN_MS);
+        during?.();
+      });
+      await frames();
+      await frames();
+      return close;
+    }
+
+    it("a removed row's flip lands on the toggle once the menu closes on nothing", async () => {
+      stored = TREE;
+      renderTree(<TreeRail files={ABZ} />);
+      const close = await flipHeldOpen(folder("a") as HTMLElement);
+      expect(folder("a")).toBeNull();
+      close();
+      await waitFor(() => expect(toggleOf()).toHaveFocus());
+    });
+
+    // Kills: a waiting arm that the rail's next commit expires by its stale
+    // bound, as after frames paused while the popup held focus.
+    it("a rail commit while the menu holds focus keeps the arm", async () => {
+      stored = TREE;
+      const v = renderTree(<TreeRail files={ABZ} />);
+      const close = await flipHeldOpen(folder("a") as HTMLElement, () =>
+        v.rerender(<TreeRail files={F("a/x.ts", "b/y.ts", "z.ts")} />),
+      );
+      expect(folder("a")).toBeNull();
+      close();
+      await waitFor(() => expect(toggleOf()).toHaveFocus());
+    });
+
+    it("a kept row's flip scrolls it into view once the menu hands focus back", async () => {
+      renderTree(<TreeRail files={F("README.md", "src/x.ts")} />);
+      const row = rowOf("README.md") as HTMLElement;
+      const close = await flipHeldOpen(row);
+      expect(rowsOf()).toEqual(["dir:src", "src/x.ts", "README.md"]);
+      scrolled.length = 0;
+      close(row);
+      await waitFor(() => expect(scrolled.at(-1)).toBe(row));
+      expect(document.activeElement).toBe(row);
+    });
+  });
+
   it("another visible rail's flip lands this rail's focus on its field", async () => {
     stored = TREE;
     // B first: each rail re-renders in its own commit, in subscription order,
@@ -860,7 +1094,35 @@ describe("where focus lands (AC-31)", () => {
     });
     await waitFor(() => expect(folder("a")).toBeNull());
     expect(document.activeElement).toBe(row);
+    expect(scrolled.at(-1)).toBe(row);
   });
+
+  it("a flip that re-orders the focused row keeps its focus and scrolls it into view", async () => {
+    // Git order [README.md, src/x.ts] becomes tree order [src/, src/x.ts,
+    // README.md], so each flip moves README.md's node.
+    renderTree(<TreeRail files={F("README.md", "src/x.ts")} />);
+    const row = rowOf("README.md") as HTMLElement;
+    focusOn(row);
+    act(() => {
+      dispatchAction("toggle-file-list-tree");
+    });
+    await waitFor(() => expect(folder("src")).not.toBeNull());
+    expect(rowsOf()).toEqual(["dir:src", "src/x.ts", "README.md"]);
+    expect(document.activeElement).toBe(row);
+    expect(scrolled.at(-1)).toBe(row);
+    scrolled.length = 0;
+    // The toggle's press from the row arms the same landing.
+    fireEvent.click(toggleOf());
+    await waitFor(() => expect(folder("src")).toBeNull());
+    expect(rowsOf()).toEqual(["README.md", "src/x.ts"]);
+    expect(document.activeElement).toBe(row);
+    expect(scrolled.at(-1)).toBe(row);
+  });
+
+  /** A palette pick of the rail's flip from `from`, through the real
+   *  CommandPalette, which hands focus back to `from` before it dispatches. */
+  const paletteFlipFrom = (from: HTMLElement) =>
+    paletteRun(from, "Toggle directory tree view in file lists");
 
   async function paletteFlip(staged: boolean) {
     const user = userEvent.setup();
@@ -874,7 +1136,7 @@ describe("where focus lands (AC-31)", () => {
           </Popover>
         ) : null}
         <TreeRail files={ABZ} />
-        <Palette />
+        <PaletteHost />
       </>,
     );
     if (staged) {
@@ -885,28 +1147,40 @@ describe("where focus lands (AC-31)", () => {
         expect(screen.queryByText("Staged popup")).toBeNull(),
       );
     }
-    focusOn(folder("a"));
-    act(() => setPaletteOpen(true));
-    const dialog = await screen.findByRole("dialog");
-    await waitFor(() =>
-      expect(dialog.contains(document.activeElement)).toBe(true),
-    );
-    act(() => {
-      dispatchAction("toggle-file-list-tree");
-    });
+    await paletteFlipFrom(folder("a") as HTMLElement);
     await waitFor(() => expect(folder("a")).toBeNull());
-    act(() => setPaletteOpen(false));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   }
 
-  it("a palette flip without an earlier popup lands on the toggle", async () => {
+  // AC-31: the flip removes the folder row focus was handed back to.
+  it("a palette flip off a folder row the flip removes lands on the toggle", async () => {
     await paletteFlip(false);
     await waitFor(() => expect(toggleOf()).toHaveFocus());
   });
 
+  // Kills, as the test above does, only a landing that drops both the
+  // lost-focus arm and the `origin` fallback (each alone covers the other
+  // here). The staged popup puts an earlier trigger on Base UI's return stack,
+  // but the palette hands focus back before it dispatches, so the flip runs
+  // the orphaned-focus branch; the `origin` line alone is killed by the test
+  // whose popup close lands outside the rail.
   it("a palette flip with a staged earlier popup lands on the toggle", async () => {
     await paletteFlip(true);
     await waitFor(() => expect(toggleOf()).toHaveFocus());
+  });
+
+  it("a palette flip started in the filter field keeps it there", async () => {
+    stored = TREE;
+    renderTree(
+      <>
+        <TreeRail files={ABZ} />
+        <PaletteHost />
+      </>,
+    );
+    const field = fieldOf() as HTMLElement;
+    await paletteFlipFrom(field);
+    await waitFor(() => expect(folder("a")).toBeNull());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(field).toHaveFocus();
   });
 
   it("a palette flip started outside the rail returns focus there", async () => {
@@ -914,23 +1188,14 @@ describe("where focus lands (AC-31)", () => {
     renderTree(
       <>
         <TreeRail files={ABZ} />
-        <Palette />
+        <PaletteHost />
       </>,
     );
     const diffButton = within(railEl()).getByRole("button", {
       name: "Diff action",
     });
-    focusOn(diffButton);
-    act(() => setPaletteOpen(true));
-    const dialog = await screen.findByRole("dialog");
-    await waitFor(() =>
-      expect(dialog.contains(document.activeElement)).toBe(true),
-    );
-    act(() => {
-      dispatchAction("toggle-file-list-tree");
-    });
+    await paletteFlipFrom(diffButton);
     await waitFor(() => expect(folder("a")).toBeNull());
-    act(() => setPaletteOpen(false));
     await waitFor(() => expect(diffButton).toHaveFocus());
     await new Promise((r) => setTimeout(r, 50));
     expect(diffButton).toHaveFocus();
@@ -962,7 +1227,7 @@ describe("where focus lands (AC-31)", () => {
   });
 });
 
-describe("the action (AC-14)", () => {
+describe("the action", () => {
   it("a hidden panel's rail does not answer", () => {
     renderTree(<TreeRail files={ABZ} panelActive={false} />);
     expect(getAvailableSnapshot().has("toggle-file-list-tree")).toBe(false);
@@ -994,7 +1259,7 @@ describe("the action (AC-14)", () => {
   });
 });
 
-describe("order, rollback and filter edits (AC-31, AC-39, AC-40)", () => {
+describe("order, rollback and filter edits", () => {
   // List order differs from tree order among the matches of "ts".
   const MIXED = F("z.ts", "c/q.ts", "b/y.ts", "a/x.md");
 
@@ -1028,6 +1293,10 @@ describe("order, rollback and filter edits (AC-31, AC-39, AC-40)", () => {
     await waitFor(() => expect(folder("a")).not.toBeNull());
     expect(openPath()).toBe("z.ts");
     await waitFor(() => expect(saveSettingsPatch).toHaveBeenCalledTimes(1));
+    // The failure's re-read never lands, so the list comes back by the restore.
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
     await act(async () => refuse(new Error("disk full")));
     await waitFor(() => expect(folder("a")).toBeNull());
     expect(openPath()).toBe("z.ts");

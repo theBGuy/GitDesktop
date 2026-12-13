@@ -38,6 +38,7 @@ import {
 import {
   useFileListOrder,
   useFileListTree,
+  useFoldHidden,
 } from "@/components/use-file-list-tree";
 import { AmendForcePushDialog } from "@/features/commit/AmendForcePushDialog";
 import {
@@ -216,12 +217,18 @@ export function CommitDetailView({
     setSelectedPath(null);
   }
   const orderedFiles = useFileListOrder(files.data ?? []);
+  const foldHidden = useFoldHidden(
+    "commit-detail",
+    FILE_FILTER_SURFACES[filterSurface].scope,
+    hash,
+  );
   const filter = useFileListFilter({
     ...FILE_FILTER_SURFACES[filterSurface],
     files: orderedFiles,
     settled: files.data !== undefined && !files.isPlaceholderData,
     picked: selectedPath,
     onPick: setSelectedPath,
+    defaultHidden: foldHidden,
   });
   const tree = useFileListTree({
     filter,
@@ -229,8 +236,10 @@ export function CommitDetailView({
     entity: hash,
     onPick: setSelectedPath,
   });
-  // The user's pick, else the first match under a filter, else the first file
-  // (derived, so there's no empty-selection frame while an effect catches up).
+  // The user's pick while it is listed, else on a settled list the first match
+  // under a filter or, with no filter text, the first file the tree's kept
+  // folds leave showing, else the first file; derived, so there's no
+  // empty-selection frame while an effect catches up.
   const effectivePath = filter.openPath;
   // Drive the diff off a deferred path so rapidly arrowing the file list only
   // fetches + renders the file you land on, not every one passed (each fetch's

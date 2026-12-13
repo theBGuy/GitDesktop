@@ -134,14 +134,14 @@ function compareOverCorpus(step) {
   return { cases, mismatches };
 }
 
-test("AC-36: treeArrowStep equals the Changes list's inline decision over the corpus", (t) => {
+test("treeArrowStep equals the Changes list's inline decision over the corpus", (t) => {
   const { cases, mismatches } = compareOverCorpus(treeArrowStep);
   assert.ok(cases > 0, "the corpus produced no cases");
   t.diagnostic(`${cases} (shape, subset, index, key) cases`);
   assert.deepEqual(mismatches, []);
 });
 
-test("AC-36 control: a helper whose Left on a file returns null diverges", () => {
+test("treeArrowStep control: a helper whose Left on a file returns null diverges", () => {
   const broken = (length, rowAt, index, key) =>
     key === "ArrowLeft" && !rowAt(index).folder
       ? null
@@ -277,12 +277,12 @@ const TABLE = [
 ];
 
 for (const [name, spec, index, key, expected] of TABLE) {
-  test(`AC-1: ${name}`, () => {
+  test(`${name}`, () => {
     assert.deepEqual(stepOver(spec, index, key), expected);
   });
 }
 
-test("AC-4 control: an inverted table row fails", () => {
+test("table control: an inverted table row fails", () => {
   assert.throws(() =>
     assert.deepEqual(
       stepOver(
@@ -298,7 +298,7 @@ test("AC-4 control: an inverted table row fails", () => {
   );
 });
 
-test("AC-2: folderChainHead strips a compacted label's extra segments", () => {
+test("folderChainHead strips a compacted label's extra segments", () => {
   const rows = flattenPathTree(
     items(["a/b/c/x.ts", "z.ts"]),
     getPath,
@@ -313,7 +313,7 @@ test("AC-2: folderChainHead strips a compacted label's extra segments", () => {
   assert.equal(folderChainHead({ path: "a", label: "a" }), "a");
 });
 
-test("AC-2: hidingFolder names the outermost collapsed ancestor", () => {
+test("hidingFolder names the outermost collapsed ancestor", () => {
   assert.equal(hidingFolder("a/b/c/x.ts", new Set(["a/b", "a/b/c"])), "a/b");
   assert.equal(hidingFolder("a/b/c/x.ts", new Set(["a/b/c"])), "a/b/c");
   assert.equal(hidingFolder("a/b/c/x.ts", new Set()), null);
@@ -323,7 +323,7 @@ test("AC-2: hidingFolder names the outermost collapsed ancestor", () => {
   assert.equal(hidingFolder("src/a/x.ts", new Set(["src/a"])), "src/a");
 });
 
-test("AC-2/AC-42: folderRowLabel keeps the Changes spelling and drops the state on request", () => {
+test("folderRowLabel keeps the Changes spelling and drops the state on request", () => {
   assert.equal(folderRowLabel("src/a", 1, true), "src/a — 1 file, collapsed");
   assert.equal(folderRowLabel("src/a", 3, false), "src/a — 3 files, expanded");
   assert.equal(
@@ -351,7 +351,7 @@ const leavesOf = (list) =>
     .filter((row) => row.kind === "leaf")
     .map((row) => row.item);
 
-test("AC-39: treeFileOrder is the unfolded tree's leaf order, idempotent and closed under subsequences", () => {
+test("treeFileOrder is the unfolded tree's leaf order, idempotent and closed under subsequences", () => {
   let subsequences = 0;
   for (const [name, paths] of Object.entries(ORDER_CORPUS)) {
     const list = items(paths);
@@ -371,7 +371,7 @@ test("AC-39: treeFileOrder is the unfolded tree's leaf order, idempotent and clo
   );
 });
 
-test("AC-39 control: the given order is not tree order", () => {
+test("treeFileOrder control: the given order is not tree order", () => {
   const given = items(ORDER_CORPUS.givenOrderDiffers);
   assert.throws(() => assert.deepEqual(treeFileOrder(given, getPath), given));
 });

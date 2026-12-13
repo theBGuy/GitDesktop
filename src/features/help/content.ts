@@ -922,17 +922,20 @@ the last list up, with a line above it saying it couldn't refresh.
   requests, on a pull request's **Files** and **Commits** tabs, in **View stashes**
   and in **Recover lost work**{{ai}}, plus an agent session's changes{{/ai}}.
 - **Group the file list beside a diff by directory** with the **Directory tree view**
-  button beside its filter field. It works wherever that list has a filter (see the
-  list above). Fold a folder you're done with by clicking it or pressing
-  {{key:enter}} or {{key:space}} on it. {{key:up}} and {{key:down}} walk folders and
-  files, {{key:left}} folds the focused folder or jumps to its parent, and
-  {{key:right}} unfolds it or steps inside. While a filter is applied, every folder
-  that holds a match opens and folds don't change; your folds come back when the
-  filter clears. Folds last while that commit, comparison, stash or pull request stays
-  open, until you switch repositories. The view you pick
-  is remembered for every file list beside a diff, separately from the Changes list's.
-  *Toggle file list tree view* in the command palette ({{kbd:command-palette}}) flips
-  it too (palette-only by default; bind a key in **Settings → Keyboard**).
+  button beside its filter field. It works wherever that list has a filter (see
+  the list above). Fold a folder you're done with by clicking it or pressing
+  {{key:enter}} or {{key:space}} on it. {{key:up}} and {{key:down}} walk folders
+  and files, {{key:left}} folds the focused folder or jumps to its parent, and
+  {{key:right}} unfolds it or steps inside. While a filter is applied, every
+  folder that holds a match opens and folds don't change; your folds come back
+  when the filter clears. Folds belong to the list on screen: a list that shows
+  a different commit, comparison, stash or pull request{{ai}}, or another agent
+  session,{{/ai}} starts unfolded, and switching repositories clears them all.
+  The view you pick is remembered for every file list beside a diff, separately
+  from the Changes list's. *Toggle directory tree view in file lists*
+  in the command palette ({{kbd:command-palette}}) flips it too, except while a
+  dialog such as **View stashes** is open (palette-only by default; bind a key in
+  **Settings → Keyboard**).
 
 ## Committing
 

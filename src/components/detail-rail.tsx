@@ -45,15 +45,14 @@ import {
   useHotkeyAction,
   useOwnsChord,
 } from "@/lib/hotkeys/hotkeys";
-import type { AppSettings } from "@/lib/settings/api";
 import {
   type FileListViewMode,
   useToggleFileListViewMode,
 } from "@/lib/settings/file-list-view-mode";
 import {
   settingsKeys,
-  useSaveSettings,
   useSettings,
+  useSettingsFieldFlip,
 } from "@/lib/settings/queries";
 import { useContainerWidth } from "@/lib/use-container-width";
 import { useLatestRef } from "@/lib/use-latest-ref";
@@ -63,8 +62,9 @@ import { cn } from "@/lib/utils";
 // enough to read, so the rail is forced to its strip whatever the preference.
 const RAIL_MIN_CONTAINER_PX = 512;
 
-// The popups a flip's focus landing waits out, and how long; the same selector
-// and bound as ChangesPanel's CLAIM_HOLD_SELECTOR and DIALOG_CLAIM_MS.
+// The popups a flip's focus landing waits out, and its bound from the last frame
+// one held focus; the same selector and bound as ChangesPanel's
+// CLAIM_HOLD_SELECTOR and DIALOG_CLAIM_MS.
 const FLIP_HOLD_SELECTOR = '[role="dialog"],[role="alertdialog"],[role="menu"]';
 const FLIP_CLAIM_MS = 500;
 
@@ -83,7 +83,8 @@ function popupOutside(el: Element, rail: Element): Element | null {
 }
 
 /** A tree flip this rail issued while it held focus: `origin` is the rail node
- *  focus sat on or left from. Live while `performance.now() < until`. */
+ *  focus sat on or left from. Live while `performance.now() < until`, or while
+ *  its landing waits out a popup (`waiting`). */
 interface FlipArm {
   to: FileListViewMode;
   origin: Element;
@@ -208,7 +209,7 @@ export function DetailRail({
   const rowWidth = useContext(RailWidthContext);
   const registerFocusFilter = useContext(RailFocusFilterContext);
   const settings = useSettings();
-  const saveSettings = useSaveSettings();
+  const flipCollapsed = useSettingsFieldFlip("diffFileListCollapsed");
   const queryClient = useQueryClient();
   const panelActive = usePanelActive();
   const [transientExpand, setTransientExpand] = useState(false);
@@ -225,9 +226,10 @@ export function DetailRail({
   // width crossing, pulling focus into a rail the user never touched.
   const refocus = useRef<boolean | null>(null);
   // "Focus the field once the expanding commit renders it": its own slot, never
-  // a second meaning of `refocus`. Armed only by a "focus the filter" that
-  // issued a flip; cleared by the caret, the rollback and the hide/unmount
-  // cleanup; consumed by the same commits as `refocus`.
+  // a second meaning of `refocus`. Armed only by a "focus the filter" pressed
+  // while the rail is collapsed (a persisted flip, or a narrow row's transient
+  // expand); cleared by the caret, the latest flip's failed write and the
+  // hide/unmount cleanup; consumed by the same commits as `refocus`.
   // It holds the element focused at the press, and the field takes focus only
   // from that element or from <body> (the expansion removed it): a focus move
   // made before the expanding commit is the user's, and stays.
@@ -240,8 +242,9 @@ export function DetailRail({
   // commit that renders the flipped mode; see the landing effect.
   const flipArm = useRef<FlipArm | null>(null);
   const flipFrame = useRef<number | null>(null);
-  // The popup that took focus from a rail node, and that node: a palette flip
-  // runs while the palette still holds focus.
+  // The popup that took focus from a rail node, and that node: a flip can run
+  // while a menu or popover still holds focus, or a palette with no opener to
+  // hand focus back to.
   const tookBy = useRef<{ popup: Element; node: HTMLElement } | null>(null);
   const toggleMode = useToggleFileListViewMode();
   const treeMode = filter?.tree?.mode;
@@ -259,43 +262,33 @@ export function DetailRail({
   // time, not capture time: a rollback landing while the row is narrow can't
   // transition `expanded` (the strip is width-forced), so arming there would
   // leave a live arm for a later width crossing to fire as a focus steal.
-  const rollbackCollapsePref = useEffectEvent(
-    (previous: AppSettings, attempted: AppSettings) => {
-      // Only roll back if this call's change is still the latest: otherwise a
-      // late-failing earlier write would stomp a newer successful one.
-      const latest = queryClient.getQueryData<AppSettings>(
-        settingsKeys.settings,
-      );
-      if (latest?.diffFileListCollapsed !== attempted.diffFileListCollapsed)
-        return;
-      // Re-armed for the rollback's own commit, only while the rail still holds
-      // focus — a user who has moved on must not have it stolen back. A field
-      // claim dies here: the expand it waited for was just undone.
-      fieldClaim.current = null;
-      refocus.current =
-        !narrow && railRef.current?.contains(document.activeElement)
-          ? !previous.diffFileListCollapsed
-          : null;
-      queryClient.setQueryData(settingsKeys.settings, previous);
-    },
-  );
+  // Re-armed for the rollback's own commit, only while the rail still holds
+  // focus — a user who has moved on must not have it stolen back.
+  const rollbackCollapsePref = useEffectEvent((restoredCollapsed: boolean) => {
+    refocus.current =
+      !narrow && railRef.current?.contains(document.activeElement)
+        ? !restoredCollapsed
+        : null;
+  });
 
-  // The persisted flip, shared by the caret and "focus the filter".
+  // The persisted flip, shared by the caret and "focus the filter". The helper
+  // patches the cache before persisting, so the rail flips in this commit and
+  // the focus move lands on the button that replaced the one focus was on. A
+  // false return means the cache already holds this flip and its commit is
+  // pending: both arms stay for that commit to consume.
   const flipCollapsePref = (held: boolean) => {
     const current = settings.data;
     if (!current) return;
-    const updated = {
-      ...current,
-      diffFileListCollapsed: !current.diffFileListCollapsed,
-    };
     refocus.current = held ? current.diffFileListCollapsed : null;
-    // Patch the cache before persisting: the rail has to flip in this commit so
-    // the focus move lands on the button that replaced the one focus was on, and
-    // so a second press reads the new value instead of re-issuing the old flip.
-    queryClient.setQueryData(settingsKeys.settings, updated);
-    void saveSettings
-      .mutateAsync(updated)
-      .catch(() => rollbackCollapsePref(current, updated));
+    flipCollapsed(!current.diffFileListCollapsed, {
+      onRollback: (restored) => rollbackCollapsePref(restored),
+      // The latest flip's failed write (`onFailed` runs for it alone) kills a
+      // field claim whether or not the cache still shows its expand: no later
+      // expand is the one the claim waited for.
+      onFailed: () => {
+        fieldClaim.current = null;
+      },
+    });
   };
 
   const toggle = () => {
@@ -457,15 +450,22 @@ export function DetailRail({
   });
 
   // After this rail's own tree flip, in the commit that renders it and then once
-  // a frame while a popup outside the rail holds focus (a palette's close returns
-  // focus only on unmount): lost focus, or focus parked on a popup containing the
-  // rail, lands on the tree toggle; focus elsewhere only once `origin` is gone
-  // (Base UI handed it to an earlier popup's opener). Declared before the removal
-  // rescue, which stands down while the arm is live.
+  // a frame while a popup outside the rail holds focus (a menu or popover that
+  // held it at dispatch, or a palette with no opener to hand focus back to; one
+  // that has it hands focus back before it dispatches): lost focus, or focus
+  // parked on a popup containing the rail, lands on the tree toggle; focus
+  // elsewhere in the rail stays (a row that kept focus scrolls into view), and
+  // focus outside the rail goes to the toggle only once `origin` is gone (Base
+  // UI handed it to an earlier popup's opener). Each frame that sees such a
+  // popup hold focus re-arms FLIP_CLAIM_MS, so the bound runs from the last of
+  // them, since a menu or dialog stays open as long as the user keeps it; a
+  // frame delayed past the bound as the popup closes ends the arm unlanded.
+  // Declared before the removal rescue, which stands down while the arm is live;
+  // a waiting arm stays live until its frame loop ends it.
   const flipLive = () => {
     const arm = flipArm.current;
     if (arm === null) return false;
-    if (performance.now() < arm.until) return true;
+    if (arm.waiting || performance.now() < arm.until) return true;
     flipArm.current = null;
     return false;
   };
@@ -477,8 +477,17 @@ export function DetailRail({
     const classify = (): "wait" | "end" => {
       const toggleEl = treeToggleRef.current;
       const rail = railRef.current;
-      if (!toggleEl || !rail || performance.now() >= arm.until) return "end";
+      if (!toggleEl || !rail) return "end";
       const active = document.activeElement;
+      const popupHeld =
+        active !== null &&
+        !focusIsLost() &&
+        popupOutside(active, rail) !== null;
+      if (popupHeld) {
+        arm.until = performance.now() + FLIP_CLAIM_MS;
+        return "wait";
+      }
+      if (performance.now() >= arm.until) return "end";
       if (
         focusIsLost() ||
         (active !== null &&
@@ -489,8 +498,11 @@ export function DetailRail({
         return "end";
       }
       if (active === null) return "end";
-      if (popupOutside(active, rail) !== null) return "wait";
-      if (rail.contains(active)) return "end";
+      if (rail.contains(active)) {
+        if (listRef.current?.contains(active))
+          active.scrollIntoView({ block: "nearest" });
+        return "end";
+      }
       if (!arm.origin.isConnected) toggleEl.focus();
       return "end";
     };

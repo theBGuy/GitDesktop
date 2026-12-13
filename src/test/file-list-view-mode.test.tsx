@@ -1,6 +1,6 @@
 // The file rails' shared list/tree setting: heal, the bulk form's omission,
-// and the field-only toggle with its scoped rollback. The D-20 case runs the
-// REAL `saveSettingsMerged` over an in-memory settings.json.
+// and the field-only toggle with its scoped rollback. The whole-snapshot case
+// runs the REAL `saveSettingsMerged` over an in-memory settings.json.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
@@ -132,14 +132,14 @@ beforeEach(() => {
   vi.mocked(saveSettingsPatch).mockReset();
 });
 
-// The toggle keeps its sequence in module state: every write settles here.
+// Every held write settles here.
 afterEach(async () => {
   await act(async () => {
     for (const w of held.splice(0)) w.resolve();
   });
 });
 
-describe("fileListViewMode heal (AC-9)", () => {
+describe("fileListViewMode heal", () => {
   it.each([["grid"], [7], [null]])("heals a stored %j to list", (junk) => {
     const healed = healLoadedSettings({
       ...DEFAULT_SETTINGS,
@@ -159,15 +159,15 @@ describe("fileListViewMode heal (AC-9)", () => {
   });
 });
 
-describe("the bulk Settings form (AC-10)", () => {
+describe("the bulk Settings form", () => {
   it("never carries the field, so Save never writes it", () => {
     const draft = toDraft({ ...DEFAULT_SETTINGS, fileListViewMode: "tree" });
     expect(Object.hasOwn(draft, "fileListViewMode")).toBe(false);
   });
 });
 
-describe("useToggleFileListViewMode (AC-11)", () => {
-  it("reads list until the settings load, and does nothing on an empty cache", () => {
+describe("useToggleFileListViewMode", () => {
+  it("reads list until the settings load, and does nothing on an empty cache", async () => {
     const { hook, client } = setup(undefined);
     expect(hook.result.current.mode).toBe("list");
     let wrote: unknown = "unset";
@@ -175,8 +175,11 @@ describe("useToggleFileListViewMode (AC-11)", () => {
       wrote = hook.result.current.toggle();
     });
     expect(wrote).toBeNull();
-    expect(saveSettingsPatch).not.toHaveBeenCalled();
+    // Before the mounted read fills the cache.
     expect(client.getQueryData(settingsKeys.settings)).toBeUndefined();
+    // A mutation calls its writer only after awaiting onMutate.
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+    expect(saveSettingsPatch).not.toHaveBeenCalled();
   });
 
   it("patches the cache in the same task and writes only the field", async () => {
@@ -203,50 +206,89 @@ describe("useToggleFileListViewMode (AC-11)", () => {
       hook.result.current.toggle();
     });
     await waitFor(() => expect(held).toHaveLength(1));
-    // A concurrent settings change the rollback must keep.
+    // A concurrent settings change the rollback must keep; it is on disk too,
+    // so the failure's re-read keeps it as well.
+    disk.state.settings = {
+      ...(disk.state.settings as AppSettings),
+      diffFileListCollapsed: true,
+    };
     act(() => {
       client.setQueryData<AppSettings>(settingsKeys.settings, (s) =>
         s === undefined ? s : { ...s, diffFileListCollapsed: true },
       );
     });
+    // The failure's re-read is held, so the cache read next is the restore's
+    // own: a whole-snapshot restore would drop the concurrent change here.
+    let landRead: (() => void) | undefined;
+    vi.mocked(loadSettings).mockImplementation(
+      () =>
+        new Promise((res) => {
+          landRead = () =>
+            res(healLoadedSettings(disk.state.settings as AppSettings));
+        }),
+    );
+    const reads = vi.mocked(loadSettings).mock.calls.length;
+    const collapsed = () =>
+      client.getQueryData<AppSettings>(settingsKeys.settings)
+        ?.diffFileListCollapsed;
     await act(async () => {
       held.shift()?.reject(new Error("disk full"));
     });
-    await waitFor(() => expect(cachedMode()).toBe("list"));
-    expect(
-      client.getQueryData<AppSettings>(settingsKeys.settings)
-        ?.diffFileListCollapsed,
-    ).toBe(true);
+    expect(vi.mocked(loadSettings).mock.calls.length).toBe(reads + 1);
+    expect(cachedMode()).toBe("list");
+    expect(collapsed()).toBe(true);
     expect(toastError).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      landRead?.();
+    });
+    expect(cachedMode()).toBe("list");
+    expect(collapsed()).toBe(true);
   });
 
-  it("an older flip's rejection after a newer flip changes nothing", async () => {
+  it("older flips' rejections after a newer flip change nothing", async () => {
     holdWrites();
     const { hook, cachedMode } = setup(DEFAULT_SETTINGS);
-    act(() => {
-      hook.result.current.toggle();
-    });
-    act(() => {
-      hook.result.current.toggle();
-    });
-    // Two presses before a re-render flip twice.
-    expect(cachedMode()).toBe("list");
-    await waitFor(() => expect(held).toHaveLength(2));
+    for (let i = 0; i < 3; i++)
+      act(() => {
+        hook.result.current.toggle();
+      });
+    // Presses before a re-render each flip.
+    expect(cachedMode()).toBe("tree");
+    await waitFor(() => expect(held).toHaveLength(3));
     expect(held.map((w) => w.patch)).toEqual([
       { fileListViewMode: "tree" },
       { fileListViewMode: "list" },
+      { fileListViewMode: "tree" },
     ]);
+    // A superseded rejection neither toasts nor re-reads the settings.
+    const reads = vi.mocked(loadSettings).mock.calls.length;
     await act(async () => {
-      held.shift()?.reject(new Error("older"));
+      held.shift()?.reject(new Error("first"));
+      await new Promise((r) => setTimeout(r, 0));
     });
-    expect(cachedMode()).toBe("list");
+    expect(toastError).not.toHaveBeenCalled();
+    expect(vi.mocked(loadSettings).mock.calls.length).toBe(reads);
+    expect(cachedMode()).toBe("tree");
     await act(async () => {
-      held.shift()?.resolve();
+      held.shift()?.reject(new Error("second"));
+      await new Promise((r) => setTimeout(r, 0));
     });
-    expect(cachedMode()).toBe("list");
+    expect(toastError).not.toHaveBeenCalled();
+    expect(vi.mocked(loadSettings).mock.calls.length).toBe(reads);
+    expect(cachedMode()).toBe("tree");
+    await act(async () => {
+      const last = held.shift();
+      // The write lands on disk, where the success's re-read finds it.
+      disk.state.settings = {
+        ...(disk.state.settings as AppSettings),
+        ...last?.patch,
+      };
+      last?.resolve();
+    });
+    expect(cachedMode()).toBe("tree");
   });
 
-  it("a whole-snapshot save never persists a flip's optimistic value (D-20)", async () => {
+  it("a whole-snapshot save never persists a flip's optimistic value", async () => {
     holdWrites();
     const { hook, client, cachedMode } = setup(DEFAULT_SETTINGS);
     act(() => {
@@ -257,15 +299,19 @@ describe("useToggleFileListViewMode (AC-11)", () => {
       settingsKeys.settings,
     ) as AppSettings;
     expect(cached.fileListViewMode).toBe("tree");
-    // DetailRail's collapse flip is this shape of save.
+    // The Settings Save bar is this shape of save.
     const save = realApi.saveSettingsMerged;
     if (save === undefined) throw new Error("real writer not captured");
     await act(async () => {
-      await save({ ...cached, diffFileListCollapsed: true });
+      await save({ ...cached, hideAi: true });
     });
     const landed = disk.state.settings as AppSettings;
     expect(landed.fileListViewMode).toBe("list");
-    expect(landed.diffFileListCollapsed).toBe(true);
+    expect(landed.hideAi).toBe(true);
+    // The failure's re-read never lands, so list comes back by the restore.
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
     await act(async () => {
       held.shift()?.reject(new Error("patch failed"));
     });

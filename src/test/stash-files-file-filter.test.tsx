@@ -25,7 +25,11 @@ import type {
   StashEntry,
   StashFile,
 } from "@/lib/git/types";
-import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
+import {
+  loadSettings,
+  saveSettingsMerged,
+  saveSettingsPatch,
+} from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
@@ -54,6 +58,7 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
   saveSettingsMerged: vi.fn(),
+  saveSettingsPatch: vi.fn(),
 }));
 // The measured row's width, per test: wide by default, so the rail is
 // expanded and its field rendered.
@@ -262,6 +267,7 @@ beforeEach(() => {
   shapes = {};
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(saveSettingsMerged).mockResolvedValue(DEFAULT_SETTINGS);
+  vi.mocked(saveSettingsPatch).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(loadDeletedBranches).mockResolvedValue([]);
   vi.mocked(gitStashList).mockResolvedValue(stashes);
   vi.mocked(gitOrphanedStashes).mockResolvedValue(orphans);
@@ -574,6 +580,7 @@ describe("View stashes file filter", () => {
       screen.getByRole("button", { name: "Collapse file list" }),
     ).toBeTruthy();
     expect(saveSettingsMerged).not.toHaveBeenCalled();
+    expect(saveSettingsPatch).not.toHaveBeenCalled();
   });
 
   it("S14: an emptied stash list and back keeps the one status node", async () => {

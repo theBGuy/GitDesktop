@@ -15,6 +15,7 @@ import {
 import {
   useFileListOrder,
   useFileListTree,
+  useFoldHidden,
 } from "@/components/use-file-list-tree";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
@@ -86,12 +87,18 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
   );
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const orderedEntries = useFileListOrder(entries);
+  const foldHidden = useFoldHidden(
+    "worktree",
+    FILE_FILTER_SURFACES.session.scope,
+    repoPath,
+  );
   const filter = useFileListFilter({
     ...FILE_FILTER_SURFACES.session,
     files: orderedEntries,
     settled: status.data !== undefined,
     picked: selectedPath,
     onPick: setSelectedPath,
+    defaultHidden: foldHidden,
   });
   const tree = useFileListTree({
     filter,
@@ -122,7 +129,9 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
     </>
   );
 
-  // The user's pick, else the first match under a filter, else the first file.
+  // The user's pick while it is listed, else on a settled list the first match
+  // under a filter or, with no filter text, the first file the tree's kept
+  // folds leave showing, else the first file.
   const effectivePath = filter.openPath;
   const deferredPath = useDeferredValue(effectivePath);
   const isUntracked = (path: string) =>

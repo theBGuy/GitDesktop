@@ -14,12 +14,19 @@ import { settingsKeys } from "@/lib/settings/queries";
 import { unmockedCommands } from "./setup";
 
 // The settings read is the composer's one IPC seam (its collapse preference).
-vi.mock("@/lib/settings/api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
-  loadSettings: vi.fn(),
-  // An expand persists the preference; the write's echo is all the hook reads.
-  saveSettingsMerged: vi.fn(async (s: unknown) => s),
-}));
+vi.mock("@/lib/settings/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/settings/api")>();
+  return {
+    ...actual,
+    loadSettings: vi.fn(),
+    // An expand persists only the preference; the write answers with the stored
+    // settings and that field, which is what the cache then holds.
+    saveSettingsPatch: vi.fn(async (patch: object) => ({
+      ...structuredClone(actual.DEFAULT_SETTINGS),
+      ...patch,
+    })),
+  };
+});
 
 // The real editor's `disabled` takes keys away from the textarea, so the
 // composer's chord guard behind it is reachable only through a stand-in that
@@ -41,6 +48,9 @@ vi.mock("@/components/markdown-editor", async (importOriginal) => {
       ),
   };
 });
+
+// jsdom lays nothing out, so it has no scrollIntoView for the editor's focus.
+Element.prototype.scrollIntoView ??= () => undefined;
 
 const REASON =
   "This conversation is locked, so only collaborators can comment.";
@@ -236,6 +246,20 @@ function blurUnseenByReact() {
     window.removeEventListener("focusout", block, true);
   }
 }
+describe("CommentComposer expand requests", () => {
+  // Kills: setCollapsed returning the helper's boolean, which reads false for
+  // the second request (the cache already holds the expand) and clears its arm.
+  it("two expand requests before the settings re-render still focus the editor", async () => {
+    renderComposer({ value: "a draft", collapsed: true });
+    const peek = await screen.findByRole("button", { expanded: false });
+    act(() => {
+      peek.click();
+      peek.click();
+    });
+    await waitFor(() => expect(document.activeElement).toBe(editor()));
+  });
+});
+
 describe("CommentComposer submit chord", () => {
   it("posts on Ctrl+Enter only, never on Ctrl+Shift+Enter", async () => {
     const user = userEvent.setup();

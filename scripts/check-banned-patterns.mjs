@@ -5697,7 +5697,7 @@ export const CHECKS = [
     ),
     allowlist: [],
     message:
-      "an optimistically patched settings write rolls back SYNCHRONOUSLY — snapshot the previous value and setQueryData it back under a latest-write guard (useApplyTheme, src/lib/settings/queries.ts), never invalidateQueries: the refetch restores a commit or more later, so a collapse toggle's focus hand-off has nothing to ride and focus drops to <body>",
+      "an optimistically patched settings write rolls back SYNCHRONOUSLY — flip the field through useSettingsFieldFlip (src/lib/settings/queries.ts), which restores its settled value synchronously, while the cache still shows that flip, under a sequence guard; a refetch is never the rollback: it restores a commit or more later, so a collapse toggle's focus hand-off has nothing to ride and focus drops to <body>",
   },
   {
     name: "bare-mutate",

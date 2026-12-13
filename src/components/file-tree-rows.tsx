@@ -20,7 +20,10 @@ export interface FileRowSlot {
  * Changes tree's spelling, a visually hidden full path (its trailing space
  * keeps it from fusing with the row's next text) ahead of an `aria-hidden`
  * basename, so the row's accessible name carries the full path and still
- * holds its right cell's text.
+ * holds its right cell's text. The wrapper's `title` is unconditional: the
+ * basename hides the directory, so the full path is the hover's one source
+ * while nothing is clipped; while the basename is clipped, PathText's own
+ * only-when-clipped title (also the full path) takes over.
  */
 export function FileRowPath({
   path,

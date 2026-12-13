@@ -8,6 +8,7 @@ import { create, type StoreApi, type UseBoundStore } from "zustand";
 import type {
   DetailRailFilter,
   FileListFilter,
+  FoldDefault,
 } from "@/components/use-file-list-filter";
 import { hasChordModifier } from "@/lib/hotkeys/binding";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
@@ -149,6 +150,27 @@ export function useFileListOrder<T extends { path: string }>(files: T[]): T[] {
   );
 }
 
+/**
+ * `useFileListFilter`'s `defaultHidden` for a tree rail: whether one of the
+ * rail's kept folds hides a path, so a settled list with no pick and no query
+ * opens the first file the folds leave showing (`hidden` is undefined in list
+ * mode and while this entity keeps no fold). Takes the kind, scope and entity
+ * the rail's `useFileListTree` reads, which checks them in development builds.
+ */
+export function useFoldHidden(
+  kind: FileTreeKind,
+  scope: string,
+  entity: string,
+): FoldDefault {
+  const mode = useFileListViewMode();
+  const key = fileTreeKey(kind, scope);
+  const stored = useFileTreeStore((s) => storedFolds(s.folds, key));
+  if (mode !== "tree" || stored?.entity !== entity || stored.dirs.size === 0)
+    return { key, entity, hidden: undefined };
+  const { dirs } = stored;
+  return { key, entity, hidden: (path) => hidingFolder(path, dirs) !== null };
+}
+
 export interface FileListTreeOptions<T extends { path: string }> {
   /** The consumer's (or its host's) `useFileListFilter` result, built over
    *  `useFileListOrder`'s output. */
@@ -197,6 +219,17 @@ export function useFileListTree<T extends { path: string }>({
   const mode = useFileListViewMode();
   const { rail } = filter;
   const key = fileTreeKey(kind, rail.scope);
+  // The host's default open file skips the folds `useFoldHidden` read: under
+  // another kind, scope or entity it would skip another list's, and a host that
+  // passed no `useFoldHidden` result has none to skip. The literal
+  // `import.meta.env.DEV` leads the `&&` so Vite drops the check.
+  if (
+    import.meta.env.DEV &&
+    (filter.foldIdentity?.key !== key || filter.foldIdentity.entity !== entity)
+  )
+    throw new Error(
+      `useFileListTree: folds read for ${filter.foldIdentity?.key ?? "none"} ${filter.foldIdentity?.entity ?? ""}, tree is ${key} ${entity}`,
+    );
   const settled = rail.settled;
   const active = rail.active;
   const stored = useFileTreeStore((s) => storedFolds(s.folds, key));
@@ -221,8 +254,15 @@ export function useFileListTree<T extends { path: string }>({
       )
     : filter.visible.map((file) => ({ kind: "file", file, depth: 0 }));
 
+  const pinOpen = () => {
+    if (rail.settled && filter.openPath !== null) rail.onPick(filter.openPath);
+  };
+
   const toggleFolder = (path: string) => {
     if (!settled || active) return;
+    // A fold never moves the open file: an unpicked default would otherwise
+    // re-derive past (or back into) the folder.
+    pinOpen();
     const entry = storedFolds(useFileTreeStore.getState().folds, key);
     const dirs = new Set(entry?.entity === entity ? entry.dirs : NO_FOLDS);
     if (!dirs.delete(path)) dirs.add(path);
@@ -310,9 +350,6 @@ export function useFileListTree<T extends { path: string }>({
 
   const fileRendered = (path: string) =>
     rows.some((row) => row.kind === "file" && row.file.path === path);
-  const pinOpen = () => {
-    if (rail.settled && filter.openPath !== null) rail.onPick(filter.openPath);
-  };
 
   if (!tree) {
     return {

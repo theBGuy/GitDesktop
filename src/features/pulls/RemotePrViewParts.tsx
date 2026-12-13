@@ -220,6 +220,15 @@ export function PrDiffFailedNotice({
   );
 }
 
+/** The Files pane's diff entity, which its folds are stamped with too: the
+ *  host that builds the pane's filter reads its folds under the same string. */
+export function prFilesEntity(
+  lens: RemoteLens | undefined,
+  number: number | undefined,
+): string {
+  return `${lens ?? ""}#${number ?? ""}`;
+}
+
 /** The "Files" sub-tab: a file list down the left, the selected file's diff on
  *  the right. Presentational — the parent owns the selection + diff query
  *  and the file filter.
@@ -347,7 +356,7 @@ export function PrFilesPane({
   };
   // The file's diff swaps through the pane's two-slot hold, within this pull
   // request; another one re-targets the shown slot in place.
-  const diffEntity = `${lens ?? ""}#${number ?? ""}`;
+  const diffEntity = prFilesEntity(lens, number);
   const tree = useFileListTree({
     filter,
     kind: "pr-files",

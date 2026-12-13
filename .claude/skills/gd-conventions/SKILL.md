@@ -773,54 +773,61 @@ chords).
   column's layout cleanup reads it at hide time; a restore places only that read.
 - A file rail's filter rides `DetailRail`'s `filter` prop
   (`src/components/detail-rail.tsx`), built by `useFileListFilter`
-  (`src/components/use-file-list-filter.ts`), or by `useFileListTree` over
-  that hook's result, and renders its field in the
-  caret strip. With a filter, the strip and the collapsed caret box wrap an
-  `h-7` line in the same `FILTER_BOX_Y` padding, so the caret sits at the
-  same height in both branches: the expanded strip adds its bottom border
-  (41px, matching the diff path row) and the collapsed box has none (40px);
-  without one, both stay `h-7`. A consumer derives its rendered rows, its
-  `listKeyboardNav` items (the tree hook's `onKeyDown`, for a rail that offers
-  the tree view) and its open path from the hook (`visible`,
-  `activeIndex`, `openPath`), never from the full list, and renders
-  `DetailRailFilterStatus` outside its own `aria-busy` wrapper. The pull
-  request view is the sanctioned exception, with three placements: the Files
-  status renders in its hold frame's host (`aria-busy` only during a hold)
-  before `<HeldFrame>`, outside the inert frame that holds the field; the
-  Commits drill-in's renders inside the frame, first in `PrCommitDetail`'s own
-  host above its arms; and the conflict-resolve takeover's host renders an
-  always-blank status as its first child, so the same node survives leaving
-  the takeover. A rail without a filter takes no header line and never a
-  first-child band inside `children`: the strip is already a bordered row, so
-  a band under it stacks a second border and spends vertical space the list
-  wants. When a whole rail goes away with its field focused, a same-scope rail
-  mounting in that commit takes focus over by itself, onto its field, or onto
-  its caret when it mounts collapsed (the module's `fieldHandoff`, cleared by
-  a microtask; only while focus fell to `<body>`); a host that swaps views of
+  (`src/components/use-file-list-filter.ts`), or by `useFileListTree` over that
+  hook's result, and renders its field in the caret strip. With a filter, the
+  strip and the collapsed caret box wrap an `h-7` line in the same `FILTER_BOX_Y`
+  padding, so the caret sits at the same height in both branches: the expanded
+  strip adds its bottom border (41px, matching the diff path row) and the
+  collapsed box has none (40px); without one, both stay `h-7`. A consumer
+  derives its rendered rows, its `listKeyboardNav` items and its open path
+  from the hook (`visible`, `activeIndex`, `openPath`), never from the full
+  list (a rail that offers the tree view calls the tree hook's `onKeyDown` in
+  place of `listKeyboardNav`), and renders `DetailRailFilterStatus` outside its
+  own `aria-busy` wrapper. The pull request view is the sanctioned exception,
+  with three placements: the Files status renders in its hold frame's host
+  (`aria-busy` only during a hold) before `<HeldFrame>`, outside the inert frame
+  that holds the field; the Commits drill-in's renders inside the frame, first in
+  `PrCommitDetail`'s own host above its arms; and the conflict-resolve takeover's
+  host renders an always-blank status as its first child, so the same node
+  survives leaving the takeover. A rail without a filter takes no header line and
+  never a first-child band inside `children`: the strip is already a bordered
+  row, so a band under it stacks a second border and spends vertical space the
+  list wants. When a whole rail goes away with its field focused, a same-scope
+  rail mounting in that commit takes focus over by itself, onto its field, or
+  onto its caret when it mounts collapsed (the module's `fieldHandoff`, cleared
+  by a microtask; only while focus fell to `<body>`); a host that swaps views of
   different types lands the rest with `useRetryFocusRescue`, one instance per
-  view on a keyed `contents` wrapper, so focus moves only when it was inside
-  the view that left (`SessionChanges` in
-  `src/features/sessions/SessionView.tsx`).
+  view on a keyed `contents` wrapper, so focus moves only when it was inside the
+  view that left (`SessionChanges` in `src/features/sessions/SessionView.tsx`).
 - A file rail's tree view: the consumer passes its files through
   `useFileListOrder` straight into `useFileListFilter` (so the default open
-  file, the first match and the field's Enter follow tree order in tree
-  mode), calls `useFileListTree` right after it (or, when a host builds the
-  filter, first thing in the child that receives it) and above every early
-  return (`src/components/use-file-list-tree.ts`), renders `FileTreeRows` with its
-  path cell in `FileRowPath` (`src/components/file-tree-rows.tsx`), puts
-  only `tree.onKeyDown` where `listKeyboardNav` was, and hands
-  `<DetailRail filter>` `tree.rail` (`DetailRailFilterStatus` keeps
-  `filter.rail`). The mode is the one `fileListViewMode` setting, written
-  only by `useToggleFileListViewMode`. Tree keys act on the FOCUSED row,
-  never a cursor. Folds live in `useFileTreeStore`, keyed
-  `fileTreeKey(kind, scope)` and stamped with the entity, so a drill-in and
-  its way back keep their own folds and another entity of the same kind
-  resets them. A flip the rail issued while it held focus arms a token that
-  its landing effect consumes in the flipped commit (the removal rescue
-  stands down meanwhile); no "last rendered mode" ref, which an
-  `<Activity>` show would replay. The tree-row spelling (`treeArrowStep`,
-  the folder label, indent and row content) is shared with the Changes list
-  through `src/lib/path-tree.ts` and `src/components/path-tree-folder-row.tsx`.
+  file, the first match and the field's Enter follow tree order in tree mode).
+  The filter takes `useFoldHidden(kind, scope, entity)` as `defaultHidden`
+  (with no pick and no query, on a settled list, the default skips a file a
+  kept fold hides; a fold pins the open file first, so folding never moves it;
+  `useFileListTree` throws in development builds when the fold identity it
+  carries is missing or is not its own kind, scope and entity), and the
+  consumer calls `useFileListTree` right after the filter (or, when a host
+  builds the filter, in the child that receives it), above every early return
+  (`src/components/use-file-list-tree.ts`). The consumer renders the rows
+  through `FileTreeRows`, its path cell in `FileRowPath`
+  (`src/components/file-tree-rows.tsx`), puts only `tree.onKeyDown` where
+  `listKeyboardNav` was, and hands `<DetailRail filter>` `tree.rail`
+  (`DetailRailFilterStatus` keeps `filter.rail`). The mode is the one
+  `fileListViewMode` setting, written only by `useToggleFileListViewMode`. Tree
+  keys act on the FOCUSED row, never a cursor. Folds live in `useFileTreeStore`,
+  keyed `fileTreeKey(kind, scope)` and stamped with the entity, so a drill-in
+  and its way back keep their own folds and another entity of the same kind
+  resets them. A flip the rail issued while it held focus arms a token that its
+  landing effect consumes in the flipped commit (the removal rescue stands down
+  meanwhile); no "last rendered mode" ref, which an `<Activity>` show would
+  replay. A focused row the flip's re-order moves keeps its focus (React's
+  commit restores it), and the landing scrolls it into view. `treeArrowStep`,
+  the folder label, the indent and the folder row's class and content are shared
+  with the Changes list through `src/lib/path-tree.ts` and
+  `src/components/path-tree-folder-row.tsx`; a file row's content is not:
+  `FileRowPath` mirrors `FileRow`'s tree spelling
+  (`src/features/repository/FileRow.tsx`).
 - Avatars: vendored `Avatar`/`AvatarImage`/`AvatarFallback` (canonical:
   `AuthorAvatar` in `src/features/conversations/Thread.tsx`) — never
   hand-rolled `<img>`/background divs. Biome-ignore comments use `/*`, not `/**`.
@@ -2171,6 +2178,25 @@ one grep away on the named symbol. Grows via Conventions-sync.
   settings mutation started. Raw api writers that bypass the hooks invalidate
   the cache themselves. The queries.ts pin in
   `scripts/settings-cache-seed.test.mjs` enforces the spread.
+- **Single-field settings flips** — the eight `FLIP_OWNED_FIELDS` fields
+  (`src/lib/settings/api.ts`) flip only through `useSettingsFieldFlip`
+  (`src/lib/settings/queries.ts`): field-only cache patch, field-only write,
+  per-field supersession, and on the latest flip's failure a synchronous
+  restore of the field's settled value, only while the cache still shows that
+  flip, then one settings re-read so disk wins (deferred to another flip's
+  settle while one is in flight); after a failed write the window settles on
+  disk at its next successful settings read, and until then a restore can show
+  an older value. While a write is in flight, a settings read another surface
+  starts (an invalidate after the flip's cancel ran) can land the older value
+  until the write settles. `saveSettingsMerged` re-pins each from disk, so
+  none may sit in the Settings draft. `editHistoryOrder` and `zoom` keep
+  field-only writers of their own. A theme flip (`useApplyTheme`) applies the
+  theme in the same task; boot reconciles the mirror once (`main.tsx`'s
+  settings read), and the root follower `useThemeFollowsSettings` applies
+  every later change the cache shows (a restore, a re-read). Never a
+  whole-snapshot `setQueryData(settingsKeys.settings, previous)`;
+  `scripts/settings-cache-writers.test.mjs` pins where that cache entry is
+  written.
 - **Per-record repo scope** — a record offered per-repo-or-globally carries a
   `scope` string: the `"global"` sentinel (also the absent-value default) or
   an identity key. Reads match BOTH key forms (raw + identity, most-preferred

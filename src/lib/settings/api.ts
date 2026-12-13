@@ -448,8 +448,12 @@ export const asMcpServerArray = (value: unknown): McpServer[] =>
       )
     : [];
 
-/** Loads settings through {@link healLoadedSettings}, so every caller — the settings
- *  form, the pre-React theme apply, and the RMW writers below — sees a valid object. */
+/** Loads settings through {@link healLoadedSettings}, so every caller (the
+ *  settings query, main.tsx's boot theme reconcile and the RMW writers below
+ *  among them) sees the object it repairs: absent fields read as their
+ *  defaults and the fields it repairs read valid, while the rest, and whatever
+ *  it passes through (a malformed `mcpServers` container, a server entry that
+ *  isn't an object), are as stored. */
 export async function loadSettings(): Promise<AppSettings> {
   const store = await getStore();
   return healLoadedSettings(await store.get<Partial<AppSettings>>("settings"));
@@ -862,30 +866,52 @@ export function setBitbucketTokenExpiresAt(
  * Saves a whole settings object built by the UI (which holds a snapshot from before the
  * user started editing) without losing what the chained writers changed meanwhile.
  *
- * `recentRepos` and `bitbucketTokenExpiresAt` are the only fields those writers own, so
- * they're re-pinned from a read taken INSIDE the critical section — the caller's snapshot
- * of them is stale by definition, every other field is the user's intent. `mcpServers`,
- * which `relocateRecentRepo` also rewrites, stays the caller's: the user edits it here, and
- * an open form re-homes its draft copy via {@link subscribeMcpRehome}.
- * `diffHideWhitespace` and `fileListViewMode` are re-pinned too: only their field-only patch
- * writers own them, so a snapshot's optimistic copy must never persist past that patch's own
- * failure.
+ * Re-pinned from a read taken INSIDE the critical section, so the caller's copy never
+ * persists: `recentRepos` and `bitbucketTokenExpiresAt`, which the chained writers own (the
+ * caller's snapshot of them is stale by definition), and every {@link FLIP_OWNED_FIELDS}
+ * member, which only its field-only flip writes (a snapshot's optimistic copy must never
+ * persist past that flip's own failure). Every other field is the user's intent.
+ * `mcpServers`, which `relocateRecentRepo` also rewrites, stays the caller's: the user edits
+ * it here, and an open form re-homes its draft copy via {@link subscribeMcpRehome}.
  */
 export function saveSettingsMerged(
   settings: AppSettings,
 ): Promise<AppSettings> {
   return serializedRecentRepoWrite(async () => {
     const fresh = await loadSettings();
-    const committed = {
+    const committed: AppSettings = {
       ...settings,
       recentRepos: fresh.recentRepos,
       bitbucketTokenExpiresAt: fresh.bitbucketTokenExpiresAt,
-      diffHideWhitespace: fresh.diffHideWhitespace,
-      fileListViewMode: fresh.fileListViewMode,
     };
+    for (const field of FLIP_OWNED_FIELDS) repinField(committed, fresh, field);
     await saveSettings(committed);
     return healLoadedSettings(committed);
   });
+}
+
+/** The apply-on-change fields written only by `useSettingsFieldFlip`
+ *  (queries.ts). `saveSettingsMerged` re-pins each from disk, so none may sit
+ *  in the Settings draft (settings-form.ts asserts it). */
+export const FLIP_OWNED_FIELDS = [
+  "diffHideWhitespace",
+  "fileListViewMode",
+  "theme",
+  "commentComposerCollapsed",
+  "sidebarCollapsed",
+  "diffFileListCollapsed",
+  "diffViewMode",
+  "changesViewMode",
+] as const satisfies readonly (keyof SettingsPatch)[];
+
+export type FlipOwnedField = (typeof FLIP_OWNED_FIELDS)[number];
+
+function repinField<K extends FlipOwnedField>(
+  target: AppSettings,
+  source: AppSettings,
+  field: K,
+) {
+  target[field] = source[field];
 }
 
 /** What {@link saveSettingsPatch} may write. `recentRepos` and

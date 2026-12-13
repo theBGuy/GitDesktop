@@ -24,7 +24,11 @@ import {
   type Mock,
   vi,
 } from "vitest";
-import { DiffContent, DiffSurface } from "@/features/diff/DiffSurface";
+import {
+  DiffContent,
+  DiffSurface,
+  useDiffViewMode,
+} from "@/features/diff/DiffSurface";
 import { DiffViewer } from "@/features/diff/DiffViewer";
 import { SPLIT_MIN_CONTAINER_PX } from "@/features/diff/split-threshold";
 import type { StagingSide } from "@/features/diff/undecodable-note";
@@ -294,7 +298,9 @@ const sheetBox = () =>
 const radio = (name: "Unified" | "Split") =>
   screen.getByRole("radio", { name });
 const modeWrites = () =>
-  vi.mocked(saveSettingsMerged).mock.calls.map(([s]) => s.diffViewMode);
+  flips().flatMap((patch) =>
+    patch.diffViewMode === undefined ? [] : [patch.diffViewMode],
+  );
 /** The text the element's aria-describedby points at. */
 const description = (el: HTMLElement) =>
   (el.getAttribute("aria-describedby") ?? "")
@@ -476,7 +482,10 @@ describe("the Diff options sheet", () => {
     await waitFor(() => expect(modeWrites()).toEqual(["split"]));
     fireEvent.keyUp(sheetBox(), { key: " " });
     await waitFor(() =>
-      expect(flips()).toEqual([{ diffHideWhitespace: true }]),
+      expect(flips()).toEqual([
+        { diffViewMode: "split" },
+        { diffHideWhitespace: true },
+      ]),
     );
     expect(modeWrites()).toEqual(["split"]);
   });
@@ -1378,7 +1387,9 @@ describe("the setting", () => {
     await waitFor(() => expect(flips()).toHaveLength(5));
     await waitFor(() => expect(stored.diffHideWhitespace).toBe(false));
     rejectFirst(new Error("late"));
-    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 0));
+    // A superseded flip's failure neither toasts nor restores.
+    expect(toastError).toHaveBeenCalledTimes(1);
     expect(
       client.getQueryData<AppSettings>(settingsKeys.settings)
         ?.diffHideWhitespace,
@@ -1403,34 +1414,102 @@ describe("the setting", () => {
   const cached = (client: QueryClient) =>
     client.getQueryData<AppSettings>(settingsKeys.settings)?.diffHideWhitespace;
 
-  it("the setter: two failing flips land the settled value without a refetch", async () => {
-    const client = newClient(false);
-    const invalidate = vi.spyOn(client, "invalidateQueries");
-    const held = heldWrites();
-    const { result } = renderHook(() => useSetHideWhitespace(), {
-      wrapper: wrap(client),
+  /** Holds every settings read; `land()` answers the latest with disk, and
+   *  `startedOver` keeps the cached value each read started over. */
+  function heldReads(client: QueryClient) {
+    let answer: (() => void) | undefined;
+    const startedOver: (boolean | undefined)[] = [];
+    vi.mocked(loadSettings).mockImplementation(() => {
+      startedOver.push(cached(client));
+      return new Promise<AppSettings>((resolve) => {
+        answer = () => resolve(stored);
+      });
     });
-    result.current(true);
-    result.current(false);
-    await waitFor(() => expect(held).toHaveLength(2));
-    expect(cached(client)).toBe(false);
+    return { land: () => answer?.(), startedOver };
+  }
 
+  // Kills: a failure that skips the restore and leaves it to the re-read, one
+  // that re-reads before it restores, and one that never re-reads.
+  it("the setter: the latest of three failing flips restores the settled value before its one re-read", async () => {
+    const client = newClient(false);
+    const held = heldWrites();
+    // A mounted settings observer, so a re-read is a real settings read.
+    const { result } = renderHook(
+      () => ({ set: useSetHideWhitespace(), shown: useHideWhitespace() }),
+      { wrapper: wrap(client) },
+    );
+    result.current.set(true);
+    result.current.set(false);
+    result.current.set(true);
+    await waitFor(() => expect(held).toHaveLength(3));
+    expect(cached(client)).toBe(true);
+
+    const reads = heldReads(client);
+    const before = vi.mocked(loadSettings).mock.calls.length;
     held[0]?.reject(new Error("first"));
-    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
-    // A stale rejection restores nothing.
-    expect(cached(client)).toBe(false);
-
+    await new Promise((r) => setTimeout(r, 0));
     held[1]?.reject(new Error("second"));
-    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
-    // The settled value (disk's), never the first flip's optimistic `true`.
+    await new Promise((r) => setTimeout(r, 0));
+    // Stale rejections neither toast, restore nor re-read.
+    expect(toastError).not.toHaveBeenCalled();
+    expect(cached(client)).toBe(true);
+    expect(vi.mocked(loadSettings).mock.calls.length).toBe(before);
+
+    held[2]?.reject(new Error("third"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    // The re-read is still held, so this is the failure's own restore: the
+    // settled value (disk's), never the latest flip's optimistic `true`.
     expect(cached(client)).toBe(false);
-    expect(
-      invalidate.mock.calls.some(
-        ([filters]) =>
-          JSON.stringify(filters?.queryKey) ===
-          JSON.stringify(settingsKeys.settings),
-      ),
-    ).toBe(false);
+    await waitFor(() =>
+      expect(vi.mocked(loadSettings).mock.calls.length).toBe(before + 1),
+    );
+    // The re-read starts over the restore, never over the optimistic `true`.
+    expect(reads.startedOver).toEqual([false]);
+    await act(async () => reads.land());
+    await new Promise((r) => setTimeout(r, 0));
+    expect(vi.mocked(loadSettings).mock.calls.length).toBe(before + 1);
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(result.current.shown).toBe(false);
+  });
+
+  // Kills: a failure that restores the latest call's previous value instead of
+  // the settled one, which a success between the flips has moved.
+  it("the setter: a latest failure whose value a success already settled restores nothing", async () => {
+    const client = newClient(false);
+    const held = heldWrites();
+    // A mounted settings observer, so a re-read is a real settings read.
+    const { result } = renderHook(
+      () => ({ set: useSetHideWhitespace(), shown: useHideWhitespace() }),
+      { wrapper: wrap(client) },
+    );
+    result.current.set(true);
+    result.current.set(false);
+    result.current.set(true);
+    await waitFor(() => expect(held).toHaveLength(3));
+    // The first write lands on disk.
+    stored = { ...stored, diffHideWhitespace: true };
+    held[0]?.resolve(stored);
+    await new Promise((r) => setTimeout(r, 0));
+    held[1]?.reject(new Error("second"));
+    await new Promise((r) => setTimeout(r, 0));
+
+    const reads = heldReads(client);
+    const entry = () => client.getQueryState(settingsKeys.settings);
+    const before = client.getQueryData<AppSettings>(settingsKeys.settings);
+    const updatedAt = entry()?.dataUpdatedAt;
+    held[2]?.reject(new Error("third"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    // The re-read is held, so any write now is a restore. Structural sharing
+    // keeps the reference of an equal copy, so the write stamp is what shows
+    // the failure wrote nothing, not even the settled `true` again.
+    expect(entry()?.dataUpdatedAt).toBe(updatedAt);
+    expect(client.getQueryData<AppSettings>(settingsKeys.settings)).toBe(
+      before,
+    );
+    expect(cached(client)).toBe(true);
+    await act(async () => reads.land());
+    expect(cached(client)).toBe(true);
+    expect(result.current.shown).toBe(true);
   });
 
   it("the setter: a successful write advances the settled value", async () => {
@@ -2275,5 +2354,39 @@ describe("an editor open in a diff anchor holds the layout writers", () => {
     } finally {
       node.remove();
     }
+  });
+});
+
+describe("the view mode writer", () => {
+  // Kills: a whole-snapshot save of the view mode, a failure that keeps the
+  // refused mode cached, and one that re-reads before it restores.
+  it("flips only diffViewMode and restores it when the write fails", async () => {
+    const client = newClient(false);
+    const { result } = renderHook(() => useDiffViewMode(false), {
+      wrapper: wrap(client),
+    });
+    vi.mocked(saveSettingsPatch).mockRejectedValueOnce(new Error("disk"));
+    // The failure's re-read never lands, so unified comes back by the restore.
+    const startedOver: (string | undefined)[] = [];
+    vi.mocked(loadSettings).mockImplementation(() => {
+      startedOver.push(
+        client.getQueryData<AppSettings>(settingsKeys.settings)?.diffViewMode,
+      );
+      return new Promise(() => undefined);
+    });
+    act(() => {
+      result.current.write("split");
+    });
+    expect(
+      client.getQueryData<AppSettings>(settingsKeys.settings)?.diffViewMode,
+    ).toBe("split");
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(flips()).toEqual([{ diffViewMode: "split" }]);
+    expect(saveSettingsMerged).not.toHaveBeenCalled();
+    await waitFor(() => expect(result.current.effective).toBe("unified"));
+    expect(
+      client.getQueryData<AppSettings>(settingsKeys.settings)?.diffViewMode,
+    ).toBe("unified");
+    expect(startedOver).toEqual(["unified"]);
   });
 });

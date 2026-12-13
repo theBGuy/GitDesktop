@@ -89,7 +89,8 @@ export interface DetailRailFilter {
   active: boolean;
   matchCount: number;
   totalCount: number;
-  /** Path of the first rendered row, or null when no row is rendered. */
+  /** Path of the first rendered FILE row, or null when none is rendered; in
+   *  the tree view folder rows can still show (every folder folded). */
   firstPath: string | null;
   /** The open file's path while its row is rendered, else null. */
   openRowPath: string | null;
@@ -105,6 +106,15 @@ export interface DetailRailFilter {
   tree?: DetailRailTree;
 }
 
+/** A tree rail's kept folds as `useFoldHidden` read them: the fold key and
+ *  entity they were read under, and whether a kept fold hides a path
+ *  (undefined in list mode and while this entity keeps no fold). */
+export interface FoldDefault {
+  key: string;
+  entity: string;
+  hidden: ((path: string) => boolean) | undefined;
+}
+
 export interface FileListFilterOptions<T extends { path: string }> {
   /** Any string; the scopes this package uses are FILE_FILTER_SURFACES' values. */
   scope: string;
@@ -118,6 +128,9 @@ export interface FileListFilterOptions<T extends { path: string }> {
   /** The caller's own pick setter: called for a pick made from the field, and to
    *  pin the open path before a user edit of the text. */
   onPick: (path: string) => void;
+  /** A tree rail's kept folds (`useFoldHidden`): with no pick and no query, a
+   *  settled list opens the first file they leave showing. */
+  defaultHidden?: FoldDefault;
 }
 
 export interface FileListFilter<T> {
@@ -128,18 +141,23 @@ export interface FileListFilter<T> {
   openPath: string | null;
   /** `visible.findIndex((f) => f.path === openPath)`: `listKeyboardNav`'s `activeIndex`. */
   activeIndex: number;
-  /** Pass to `<DetailRail filter>` and `<DetailRailFilterStatus filter>`. */
+  /** Pass to `<DetailRailFilterStatus filter>`, and to `<DetailRail filter>`
+   *  on a list with no tree: a tree's `useFileListTree` `rail` goes there. */
   rail: DetailRailFilter;
+  /** `defaultHidden`, passed through: `useFileListTree` checks its identity. */
+  foldIdentity?: FoldDefault;
 }
 
 /**
  * The file list's text filter, for a consumer that owns its pick or a host that
  * owns it for a presentational child. `openPath` is a live derivation with no
  * state of its own: the caller's valid pick, else (on a settled list under a
- * query) the first match, else the first file, so an untouched filter derives
- * exactly as the caller did before it. Typing never moves the open file because
- * every user edit of the text first pins the open path as the pick; a new list
- * identity opens its first match because the caller's own reset clears the pick.
+ * query) the first match, else the first file `defaultHidden` leaves showing
+ * (on a settled list with no query), else the first file; while nothing is
+ * folded, an untouched filter derives exactly as the caller did before it.
+ * Typing never moves the open file because every user edit of the text first
+ * pins the open path as the pick; a new list identity opens its first match
+ * because the caller's own reset clears the pick.
  * Nothing pins or first-matches on an unsettled list: its rows are another
  * identity's, and a pin taken on them would outlive the switch.
  */
@@ -150,6 +168,7 @@ export function useFileListFilter<T extends { path: string }>({
   settled,
   picked,
   onPick,
+  defaultHidden,
 }: FileListFilterOptions<T>): FileListFilter<T> {
   const text = useFileFilterStore((s) => storedText(s.texts, scope));
   const query = fileFilterQuery(text);
@@ -159,9 +178,15 @@ export function useFileListFilter<T extends { path: string }>({
     : files;
   const pickedValid =
     picked !== null && files.some((f) => f.path === picked) ? picked : null;
+  const hidden = defaultHidden?.hidden;
+  const showing =
+    settled && !active && hidden !== undefined
+      ? files.find((f) => !hidden(f.path))
+      : undefined;
   const openPath =
     pickedValid ??
     (settled && active ? visible[0]?.path : undefined) ??
+    showing?.path ??
     files[0]?.path ??
     null;
   const activeIndex =
@@ -192,5 +217,6 @@ export function useFileListFilter<T extends { path: string }>({
       claimFocusFilter,
       settled,
     },
+    foldIdentity: defaultHidden,
   };
 }

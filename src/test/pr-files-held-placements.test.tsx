@@ -7,8 +7,9 @@ import {
   useFileFilterStore,
   useFileListFilter,
 } from "@/components/use-file-list-filter";
+import { useFoldHidden } from "@/components/use-file-list-tree";
 import type { DiffLineAnchor } from "@/features/diff/DiffSurface";
-import { PrFilesPane } from "@/features/pulls/RemotePrViewParts";
+import { PrFilesPane, prFilesEntity } from "@/features/pulls/RemotePrViewParts";
 import type { SuggestionApply } from "@/features/pulls/ReviewThreads";
 import { forgeStatus, gitObjectsPresent } from "@/lib/git/api";
 import type { FileDiff, ForgeStatus, ReviewThreadOut } from "@/lib/git/types";
@@ -162,6 +163,11 @@ function Harness({ frame }: { frame: Frame }) {
     settled: true,
     picked,
     onPick: setPicked,
+    defaultHidden: useFoldHidden(
+      "pr-files",
+      FILE_FILTER_SURFACES["pr-files"].scope,
+      prFilesEntity("origin", frame.number),
+    ),
   });
   const open = filter.openPath;
   const data: FileDiff | undefined = open

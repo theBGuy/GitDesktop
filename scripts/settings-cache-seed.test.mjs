@@ -29,6 +29,7 @@ import path from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { installSrcHooks } from "./lib/src-import-hooks.mjs";
+import { maskNonCode, matchBrace } from "./lib/ts-mask.mjs";
 
 const hooks = installSrcHooks();
 after(() => hooks.deregister());
@@ -299,9 +300,9 @@ test("the end-to-end premise pin fails when startedMutationOptions is bypassed",
   );
 });
 
-// One representative optimistic patch per writer shape: useApplyTheme, the diff
-// file rail, the comment composer, the repository sidebar. Each patches the cache
-// and then calls mutateAsync, so its onMutate runs after the patch.
+// Representative fields of the one optimistic writer shape, useSettingsFieldFlip
+// (a string field and three boolean ones): it patches the cache and then calls
+// mutateAsync, so its onMutate runs after the patch.
 const WRITER_SHAPES = [
   ["theme", "slate"],
   ["diffFileListCollapsed", true],
@@ -742,8 +743,30 @@ test("a first-ever write over an empty cache seeds", async (t) => {
   await assert.rejects(emptyCacheCase(t, seedless), assert.AssertionError);
 });
 
-/** What queries.ts must hold: every `useMutation(` spreads the seed factory over
- *  the settings key, and no literal settings invalidate survives outside it. */
+const LITERAL_INVALIDATE =
+  /invalidateQueries\(\s*\{\s*queryKey:\s*settingsKeys\.settings/g;
+const FLIP_HEAD = "export function useSettingsFieldFlip";
+
+/** What queries.ts must hold: at least seven `useMutation(` sites and seven
+ *  `settingsSeedCallbacks(` calls, one seed spread over the settings key per
+ *  `useMutation(` site (a count match, not a per-site check), and no literal
+ *  settings invalidate but one: the re-read inside the callback body of
+ *  `useSettingsFieldFlip`'s first `.catch(`, its balanced braces read in
+ *  masked text. That `.catch(` is the first one after the helper's
+ *  declaration, wherever it sits (the search is not bounded to the helper's
+ *  body), and a rejection handler spelled `.then(undefined, handler)` is not
+ *  seen. A literal settings invalidate is not counted when its `queryKey` is
+ *  not the filter object's first property (`{ exact: true, queryKey: … }`),
+ *  follows a comment there, has whitespace before its colon or a comment after
+ *  it, quotes the property name (`"queryKey":`), names the array
+ *  `["settings"]`, reads the key by bracket access
+ *  (`settingsKeys["settings"]`) or optional member access
+ *  (`settingsKeys?.settings`), or the call carries a type argument or
+ *  whitespace before its `(` (`invalidateQueries<T>(`): the match reads raw
+ *  source, needs `(` right after the name, and allows only whitespace between
+ *  the `(`, the `{`, `queryKey:` and the key. The three counts
+ *  and that match read raw source, so a commented-out or quoted copy counts
+ *  too. */
 function queriesPinFailures(src) {
   const failures = [];
   const mutations = src.split("useMutation(").length - 1;
@@ -755,7 +778,19 @@ function queriesPinFailures(src) {
     failures.push("fewer than seven settingsSeedCallbacks( calls");
   if (seeds !== mutations)
     failures.push(`${seeds} seed spreads for ${mutations} mutations`);
-  if (/invalidateQueries\(\s*\{\s*queryKey:\s*settingsKeys\.settings/.test(src))
+  const masked = maskNonCode(src, false);
+  const flipAt = masked.indexOf(FLIP_HEAD);
+  const catchAt = flipAt < 0 ? -1 : masked.indexOf(".catch(", flipAt);
+  const argsOpen = catchAt < 0 ? -1 : catchAt + ".catch".length;
+  const argsEnd = argsOpen < 0 ? -1 : matchBrace(masked, argsOpen);
+  const bodyOpen = argsEnd < 0 ? -1 : masked.indexOf("{", argsOpen);
+  const bodyEnd =
+    bodyOpen < 0 || bodyOpen > argsEnd ? -1 : matchBrace(masked, bodyOpen);
+  const literals = [...src.matchAll(LITERAL_INVALIDATE)].map((m) => m.index);
+  const reread = literals.filter(
+    (at) => bodyEnd >= 0 && at > bodyOpen && at < bodyEnd,
+  );
+  if (literals.length - Math.min(reread.length, 1) > 0)
     failures.push("a literal settings invalidate remains");
   return failures;
 }
@@ -783,6 +818,35 @@ test("the queries.ts pin fails on a dropped spread or a literal invalidate", () 
   ]);
   const literal = `${src}\nqueryClient.invalidateQueries({ queryKey: settingsKeys.settings });\n`;
   assert.deepEqual(queriesPinFailures(literal), [
+    "a literal settings invalidate remains",
+  ]);
+  // The flip's failure re-read is the one exemption: a second one in its
+  // failure arm, one ahead of its `.catch(`, or the same one moved into its
+  // `.finally(`, still fails.
+  const lf = src.replace(/\r\n/g, "\n");
+  const reread =
+    "        void queryClient.invalidateQueries(\n          { queryKey: settingsKeys.settings, exact: true },";
+  assert.equal(lf.split(reread).length - 1, 1);
+  assert.deepEqual(
+    queriesPinFailures(lf.replace(reread, `${reread}\n${reread}`)),
+    ["a literal settings invalidate remains"],
+  );
+  const early = lf.replace(
+    "      .then(() => {\n",
+    "      .then(() => {\n        queryClient.invalidateQueries({ queryKey: settingsKeys.settings });\n",
+  );
+  assert.notEqual(early, lf);
+  assert.deepEqual(queriesPinFailures(early), [
+    "a literal settings invalidate remains",
+  ]);
+  const statement = `${reread}\n          { cancelRefetch: false },\n        );\n`;
+  const finallyHead = "      .finally(() => {\n";
+  assert.equal(lf.split(statement).length - 1, 1);
+  assert.equal(lf.split(finallyHead).length - 1, 1);
+  const moved = lf
+    .replace(statement, () => "")
+    .replace(finallyHead, () => `${finallyHead}${statement}`);
+  assert.deepEqual(queriesPinFailures(moved), [
     "a literal settings invalidate remains",
   ]);
 });

@@ -1,7 +1,14 @@
 import { CaretDownIcon, CaretRightIcon } from "@phosphor-icons/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useRef, useState } from "react";
 import {
   afterAll,
   afterEach,
@@ -15,16 +22,27 @@ import { PathText } from "@/components/path-text";
 import { pathTreeFolderRowClass } from "@/components/path-tree-folder-row";
 import { ChangesPanel } from "@/features/repository/ChangesPanel";
 import {
+  CommandPalette,
+  type PaletteOpener,
+  readPaletteOpener,
+} from "@/features/shortcuts/CommandPalette";
+import {
   forgeStatus,
   getSecret,
   gitDefaultBranch,
   gitOpState,
+  gitStage,
   gitStashCount,
   gitStatus,
   gitWorkingLineStats,
 } from "@/lib/git/api";
 import type { FileEntry, RepoStatus } from "@/lib/git/types";
-import { loadSettings } from "@/lib/settings/api";
+import {
+  dispatchAction,
+  dispatchShortcut,
+  useHotkeyAction,
+} from "@/lib/hotkeys/hotkeys";
+import { loadSettings, saveSettingsPatch } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -39,6 +57,7 @@ import { unmockedCommands } from "./setup";
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
+  saveSettingsPatch: vi.fn(),
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -46,6 +65,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   getSecret: vi.fn(),
   gitDefaultBranch: vi.fn(),
   gitOpState: vi.fn(),
+  gitStage: vi.fn(),
   gitStashCount: vi.fn(),
   gitStatus: vi.fn(),
   gitWorkingLineStats: vi.fn(),
@@ -95,6 +115,7 @@ beforeEach(() => {
     editPaused: false,
     rebaseStop: null,
   });
+  vi.mocked(gitStage).mockResolvedValue(undefined);
   vi.mocked(gitStashCount).mockResolvedValue(0);
   vi.mocked(gitWorkingLineStats).mockResolvedValue({
     staged: [],
@@ -115,7 +136,7 @@ afterEach(() => {
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
-function renderPanel() {
+function renderPanel({ palette = false } = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -123,7 +144,42 @@ function renderPanel() {
   render(
     <QueryClientProvider client={client}>
       <ChangesPanel repoPath={REPO} active />
+      {palette ? <PaletteHost /> : null}
     </QueryClientProvider>,
+  );
+  return client;
+}
+
+/** The real command palette, wired as App.tsx wires it: its action records
+ *  what held focus, and a pick hands focus back there before it dispatches. */
+function PaletteHost() {
+  const [open, setOpen] = useState(false);
+  const openerRef = useRef<PaletteOpener | null>(null);
+  useHotkeyAction("command-palette", () => {
+    openerRef.current = readPaletteOpener();
+    setOpen(true);
+  });
+  return (
+    <CommandPalette open={open} onOpenChange={setOpen} openerRef={openerRef} />
+  );
+}
+
+/** Opens the palette over `from` and picks the action `label` names. */
+async function paletteRun(from: HTMLElement, label: string) {
+  act(() => from.focus());
+  act(() => {
+    expect(dispatchShortcut("command-palette")).toBe(true);
+  });
+  const search = await screen.findByRole("textbox", {
+    name: "Search commands",
+  });
+  await waitFor(() => expect(document.activeElement).toBe(search));
+  await userEvent.keyboard(label);
+  await userEvent.keyboard("{Enter}");
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("textbox", { name: "Search commands" }),
+    ).toBeNull(),
   );
 }
 
@@ -165,7 +221,7 @@ function referenceContent(
 }
 
 describe("the Changes tree's shared row spelling", () => {
-  it("AC-3: the shared folder-row class is the Changes class byte for byte", () => {
+  it("the shared folder-row class is the Changes class byte for byte", () => {
     expect(pathTreeFolderRowClass("py-1", "pr-2")).toBe(CHANGES_FOLDER_CLASS);
   });
 
@@ -286,3 +342,1071 @@ describe("the Changes tree's shared row spelling", () => {
     expect(document.activeElement).toBe(root);
   });
 });
+
+describe("the layout toggle", () => {
+  // Kills: a whole-snapshot save of the layout, and a failure that keeps the
+  // refused layout cached.
+  it("flips only changesViewMode and restores the tree when the write fails", async () => {
+    let reject: (e: Error) => void = () => undefined;
+    vi.mocked(saveSettingsPatch).mockReset();
+    vi.mocked(saveSettingsPatch).mockImplementation(
+      () =>
+        new Promise((_, rej) => {
+          reject = rej;
+        }),
+    );
+    renderPanel();
+    await mounted("src");
+    const pressed = () =>
+      screen
+        .getByRole("button", { name: "Directory tree view" })
+        .getAttribute("aria-pressed");
+    expect(pressed()).toBe("true");
+    act(() => {
+      screen.getByRole("button", { name: "Directory tree view" }).click();
+    });
+    await waitFor(() => expect(pressed()).toBe("false"));
+    await waitFor(() =>
+      expect(vi.mocked(saveSettingsPatch).mock.calls).toEqual([
+        [{ changesViewMode: "list" }],
+      ]),
+    );
+    // The failure's re-read never lands, so the tree comes back by the restore.
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    await act(async () => {
+      reject(new Error("disk"));
+    });
+    await waitFor(() => expect(pressed()).toBe("true"));
+    await mounted("src");
+  });
+
+  /** List mode with src/a collapsed from tree mode, x.ts focused and picked,
+   *  then a held flip to tree that parks the cursor on the folder swallowing
+   *  it. Returns the held write's reject. */
+  async function parkedOnCollapsedFolder() {
+    const user = userEvent.setup();
+    let reject: (e: Error) => void = () => undefined;
+    vi.mocked(saveSettingsPatch).mockReset();
+    vi.mocked(saveSettingsPatch).mockImplementation(
+      () =>
+        new Promise((_, rej) => {
+          reject = rej;
+        }),
+    );
+    const client = renderPanel();
+    const a = await mounted("src/a");
+    act(() => a.focus());
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    onDisk("list");
+    act(() => {
+      client.setQueryData(settingsKeys.settings, {
+        ...structuredClone(TREE_SETTINGS),
+        changesViewMode: "list",
+      });
+    });
+    await waitFor(() => expect(fileRow("src/a/x.ts")).not.toBeNull());
+    await user.click(fileRow("src/a/x.ts") as HTMLElement);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(fileRow("src/a/x.ts")),
+    );
+    act(() => {
+      screen.getByRole("button", { name: "Directory tree view" }).click();
+    });
+    await waitFor(() =>
+      expect(document.activeElement).toBe(folderRow("src/a")),
+    );
+    return (e: Error) => reject(e);
+  }
+
+  // Kills: a restore that arms no focus, which unmounts the focused folder row.
+  it("a failed flip's restore re-homes focus off the folder row it unmounts", async () => {
+    const reject = await parkedOnCollapsedFolder();
+    // The failure's re-read never lands, so the list comes back by the restore.
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    await act(async () => {
+      reject(new Error("disk"));
+    });
+    await waitFor(() => expect(folderRow("src/a")).toBeNull());
+    await waitFor(() =>
+      expect(document.activeElement).toBe(fileRow("src/a/x.ts")),
+    );
+  });
+
+  it("a failed flip's restore leaves focus outside the panel alone", async () => {
+    const reject = await parkedOnCollapsedFolder();
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    act(() => outside.focus());
+    // The failure's re-read never lands, so the list comes back by the restore.
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    await act(async () => {
+      reject(new Error("disk"));
+    });
+    await waitFor(() => expect(folderRow("src/a")).toBeNull());
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+
+  // Kills: a restore that arms only toward list, so a failed flip back to tree
+  // neither parks focus nor prunes the way a press toward tree does.
+  it("a failed flip's restore toward tree parks focus and prunes as a press would", async () => {
+    const user = userEvent.setup();
+    const reject = holdWrites();
+    renderPanel();
+    const a = await mounted("src/a");
+    act(() => a.focus());
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    act(() => toggle().click());
+    await waitFor(() => expect(fileRow("src/a/x.ts")).not.toBeNull());
+    await user.click(fileRow("root.ts") as HTMLElement);
+    await ctrlClick(user, fileRow("src/a/x.ts") as HTMLElement);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(fileRow("src/a/x.ts")),
+    );
+    // The failure's re-read never lands, so the tree comes back by the restore.
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    await act(async () => {
+      reject(new Error("disk"));
+    });
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    await waitFor(() =>
+      expect(document.activeElement).toBe(folderRow("src/a")),
+    );
+    await stagesOnly(["root.ts"]);
+  });
+
+  // Kills: a hidden-selection test that misses the filter, whose claim then
+  // names a row neither layout mounts.
+  it("leaving tree mode with the selection filtered out lands focus on the toggle", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel();
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    act(() =>
+      useUiStore.getState().patchListFilters(REPO, { changesSearch: "src" }),
+    );
+    await waitFor(() => expect(fileRow("root.ts")).toBeNull());
+    act(() => folderRow("src")?.focus());
+    act(() => toggle().click());
+    await waitFor(() => expect(folderRow("src")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(toggle()));
+  });
+
+  // Kills: a leaving-row test that reads only the focused element, so focus on
+  // a row's own Stage button arms nothing for the folder that swallows it.
+  it("a flip that swallows the file whose Stage button holds focus parks it on the folder", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    await listWithACollapsed(user);
+    await user.click(fileRow("src/a/x.ts") as HTMLElement);
+    await user.tab();
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Stage src/a/x.ts" }),
+    );
+    act(() => toggle().click());
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    await waitFor(() =>
+      expect(document.activeElement).toBe(folderRow("src/a")),
+    );
+  });
+
+  // Kills: a surviving row's claim that counts its focused Stage button as the
+  // row, so the claim moves focus onto the row and Enter selects, not stages.
+  it("a bound flip leaves focus on a surviving file's Stage button", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel();
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    await user.tab();
+    const stage = screen.getByRole("button", { name: "Stage root.ts" });
+    expect(document.activeElement).toBe(stage);
+    act(() => {
+      expect(dispatchAction("toggle-changes-tree")).toBe(true);
+    });
+    await waitFor(() => expect(folderRow("src")).toBeNull());
+    await settle();
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Stage root.ts" }),
+    );
+  });
+
+  /** A palette pick of the flip from `from`, through the real CommandPalette,
+   *  which hands focus back to `from` before it dispatches. Each origin below
+   *  ends where the bound flip leaves it. `gone` names a row the flip unmounts
+   *  (by default leaving tree mode). */
+  async function paletteFlipFrom(
+    from: HTMLElement,
+    gone: () => HTMLElement | null = () => folderRow("src"),
+  ) {
+    await paletteRun(from, "Toggle directory tree view");
+    await waitFor(() => expect(gone()).toBeNull());
+    await settle();
+  }
+
+  // Kills: a palette route whose claim lands on the surviving row, so Enter
+  // selects instead of staging.
+  it("a palette flip leaves focus on a surviving file's Stage button", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel({ palette: true });
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    await user.tab();
+    await paletteFlipFrom(
+      screen.getByRole("button", { name: "Stage root.ts" }),
+    );
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Stage root.ts" }),
+    );
+  });
+
+  // Kills: a palette route that claims the cursor row for focus the list
+  // never held.
+  it("a palette flip started in the filter box leaves focus there", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel({ palette: true });
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    const filter = screen.getByPlaceholderText("Filter");
+    await paletteFlipFrom(filter);
+    expect(document.activeElement).toBe(filter);
+  });
+
+  // Kills: a palette route that trusts the list's record of focus after focus
+  // left the list through <body>, so its claim takes the filter's caret.
+  it("a palette flip from the filter after the list lost focus to <body> keeps the filter", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel({ palette: true });
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    await user.tab();
+    const stage = screen.getByRole("button", { name: "Stage root.ts" });
+    expect(document.activeElement).toBe(stage);
+    act(() => stage.blur());
+    expect(document.activeElement).toBe(document.body);
+    const filter = screen.getByPlaceholderText("Filter");
+    await paletteFlipFrom(filter);
+    expect(document.activeElement).toBe(filter);
+  });
+
+  it("a palette flip started on a surviving row keeps it on the row", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel({ palette: true });
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    await paletteFlipFrom(fileRow("root.ts") as HTMLElement);
+    expect(document.activeElement).toBe(fileRow("root.ts"));
+  });
+
+  // Kills: a palette claim that lands on the cursor row for focus a section
+  // header's control held.
+  it("a palette flip started on a section header's control keeps it there", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel({ palette: true });
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    await paletteFlipFrom(sectionToggle() as HTMLElement);
+    expect(document.activeElement).toBe(sectionToggle());
+  });
+
+  /** 120 files under `big`, collapsed in tree mode with `root.ts` selected,
+   *  so leaving tree mode scrolls the cursor 120 rows below the Changes header.
+   *  jsdom lays nothing out: rows report a height and the scroller keeps the
+   *  offset the virtualizer writes, so the header leaves the rendered window. */
+  async function headerOverBigFolder({ palette = false } = {}) {
+    const entries = [
+      ...Array.from({ length: 120 }, (_, i) =>
+        modified(`big/f${String(i).padStart(3, "0")}.ts`),
+      ),
+      modified("root.ts"),
+    ];
+    vi.mocked(gitStatus).mockImplementation(
+      async (): Promise<RepoStatus> => ({
+        branch: {} as RepoStatus["branch"],
+        entries,
+      }),
+    );
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(
+      function (this: HTMLElement) {
+        return this.hasAttribute("data-index") ? 28 : 0;
+      },
+    );
+    // The virtualizer clamps a scroll to scrollHeight - clientHeight.
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(
+      10_000,
+    );
+    const offsets = new WeakMap<Element, number>();
+    vi.spyOn(HTMLElement.prototype, "scrollTop", "get").mockImplementation(
+      function (this: HTMLElement) {
+        return offsets.get(this) ?? 0;
+      },
+    );
+    Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+      configurable: true,
+      value(this: HTMLElement, opts?: ScrollToOptions) {
+        offsets.set(this, opts?.top ?? 0);
+        this.dispatchEvent(new Event("scroll"));
+      },
+    });
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel({ palette });
+    const big = await mounted("big");
+    act(() => big.focus());
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() => expect(fileRow("root.ts")).not.toBeNull());
+    await user.click(fileRow("root.ts") as HTMLElement);
+    return sectionToggle() as HTMLElement;
+  }
+
+  afterEach(() => {
+    Reflect.deleteProperty(HTMLElement.prototype, "scrollTo");
+  });
+
+  // Kills: a virtualizer that pins only the rows' tab stop, so the cursor
+  // scroll carries the focused header out of the window and focus to <body>.
+  it("a bound flip that scrolls the cursor far keeps the focused header's control", async () => {
+    const header = await headerOverBigFolder();
+    act(() => header.focus());
+    act(() => {
+      expect(dispatchShortcut("toggle-changes-tree")).toBe(true);
+    });
+    await waitFor(() => expect(folderRow("big")).toBeNull());
+    await settle();
+    expect(fileRow("big/f000.ts")).toBeNull();
+    expect(header.isConnected).toBe(true);
+    expect(document.activeElement).toBe(header);
+  });
+
+  it("a palette flip that scrolls the cursor far keeps the focused header's control", async () => {
+    const header = await headerOverBigFolder({ palette: true });
+    await paletteFlipFrom(header, () => folderRow("big"));
+    expect(fileRow("big/f000.ts")).toBeNull();
+    expect(header.isConnected).toBe(true);
+    expect(document.activeElement).toBe(header);
+  });
+
+  /** The header's control, focused and carried out of the window by a bound
+   *  flip's cursor scroll (the list layout: 121 rows under the header). */
+  async function scrolledOffHeader() {
+    const header = await headerOverBigFolder({ palette: true });
+    act(() => header.focus());
+    act(() => {
+      expect(dispatchShortcut("toggle-changes-tree")).toBe(true);
+    });
+    await waitFor(() => expect(folderRow("big")).toBeNull());
+    await settle();
+    expect(fileRow("big/f000.ts")).toBeNull();
+    expect(document.activeElement).toBe(header);
+    return header;
+  }
+
+  /** Opens the palette over `from` (so it takes focus) and dismisses it. */
+  async function paletteEscape(from: HTMLElement) {
+    act(() => from.focus());
+    act(() => {
+      expect(dispatchShortcut("command-palette")).toBe(true);
+    });
+    const search = await screen.findByRole("textbox", {
+      name: "Search commands",
+    });
+    await waitFor(() => expect(document.activeElement).toBe(search));
+    await settle();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: "Search commands" }),
+      ).toBeNull(),
+    );
+    await settle();
+  }
+
+  // Kills: a pin that drops the focused row once the palette takes focus, so
+  // the row unmounts under the dialog and its Escape returns focus to <body>.
+  it("a scrolled-off focused header keeps focus through the palette's Escape", async () => {
+    const header = await scrolledOffHeader();
+    await paletteEscape(header);
+    expect(header.isConnected).toBe(true);
+    expect(document.activeElement).toBe(header);
+  });
+
+  it("a scrolled-off focused file row keeps focus through the palette's Escape", async () => {
+    await scrolledOffHeader();
+    const list = screen.getByRole("listbox", { name: "Changed files" });
+    act(() => list.scrollTo({ top: 0 }));
+    await waitFor(() => expect(fileRow("big/f002.ts")).not.toBeNull());
+    const row = fileRow("big/f002.ts") as HTMLElement;
+    act(() => row.focus());
+    act(() => list.scrollTo({ top: 3_000 }));
+    await waitFor(() => expect(fileRow("big/f000.ts")).toBeNull());
+    expect(row.isConnected).toBe(true);
+    await paletteEscape(row);
+    expect(row.isConnected).toBe(true);
+    expect(document.activeElement).toBe(row);
+  });
+
+  // Kills: the same drop on the palette's flip: its pick finds the opener
+  // detached and the settle loop lands elsewhere.
+  it("a palette flip from a scrolled-off focused header keeps it there", async () => {
+    const header = await scrolledOffHeader();
+    await paletteRun(header, "Toggle directory tree view");
+    await waitFor(() => expect(folderRow("big")).not.toBeNull());
+    await settle();
+    expect(header.isConnected).toBe(true);
+    expect(document.activeElement).toBe(header);
+  });
+
+  // Kills: a kept row that never lets go: once a popup hands focus to a live
+  // control outside the list, Tab re-enters the list at the cursor.
+  it("a popup's hold on the focused row ends once focus lands outside it", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel();
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    // Focusing a file row leaves the cursor on the selection (a folder row
+    // would take the cursor with it).
+    const focused = fileRow("src/b.ts") as HTMLElement;
+    act(() => focused.focus());
+    await waitFor(() => expect(focused.tabIndex).toBe(0));
+    const popup = document.createElement("div");
+    popup.setAttribute("role", "menu");
+    const item = document.createElement("button");
+    popup.append(item);
+    const outside = document.createElement("button");
+    document.body.append(popup, outside);
+    try {
+      act(() => item.focus());
+      await settle();
+      expect(focused.tabIndex).toBe(0);
+      expect((fileRow("root.ts") as HTMLElement).tabIndex).toBe(-1);
+      act(() => outside.focus());
+      await waitFor(() =>
+        expect((fileRow("root.ts") as HTMLElement).tabIndex).toBe(0),
+      );
+      expect(focused.tabIndex).toBe(-1);
+    } finally {
+      popup.remove();
+      outside.remove();
+    }
+  });
+
+  // Kills: a palette flip that skips the parked-folder arm, so the folder row
+  // unmounts with focus and the layout floor sends it to the view toggle.
+  it("a palette flip off a parked folder cursor lands on the file row", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel({ palette: true });
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    await paletteFlipFrom(folderRow("src") as HTMLElement);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(fileRow("root.ts")),
+    );
+  });
+
+  // Kills: a palette flip that skips the swallow arm, so the file row the
+  // collapse hides unmounts with focus and the layout floor sends it to the
+  // view toggle.
+  it("a palette flip that swallows the cursor file lands on its folder", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    await listWithACollapsed(user, { palette: true });
+    await user.click(fileRow("src/a/x.ts") as HTMLElement);
+    await paletteFlipFrom(fileRow("src/a/x.ts") as HTMLElement, () =>
+      fileRow("src/a/x.ts"),
+    );
+    await waitFor(() =>
+      expect(document.activeElement).toBe(folderRow("src/a")),
+    );
+  });
+
+  /** List mode with root.ts selected and src/a collapsed for tree mode, then
+   *  src/a/x.ts staged by its own Stage button: the advance focuses src/a/y.ts
+   *  without selecting it, so focus sits on a row the cursor does not name. */
+  async function focusOnAdvancedRow(
+    user: ReturnType<typeof userEvent.setup>,
+    { palette = false } = {},
+  ) {
+    await listWithACollapsed(user, { palette });
+    await user.click(fileRow("root.ts") as HTMLElement);
+    act(() => fileRow("src/a/x.ts")?.focus());
+    await user.tab();
+    const stage = screen.getByRole("button", { name: "Stage src/a/x.ts" });
+    expect(document.activeElement).toBe(stage);
+    vi.mocked(gitStatus).mockImplementation(
+      async (): Promise<RepoStatus> => ({
+        branch: {} as RepoStatus["branch"],
+        entries: ENTRIES.map((e) =>
+          e.path === "src/a/x.ts"
+            ? ({
+                path: e.path,
+                staged: "modified",
+                unstaged: null,
+              } as FileEntry)
+            : e,
+        ),
+      }),
+    );
+    await user.keyboard(" ");
+    await waitFor(() =>
+      expect(document.activeElement).toBe(fileRow("src/a/y.ts")),
+    );
+    expect(useUiStore.getState().selectedFile?.path).toBe("root.ts");
+  }
+
+  // Kills: a swallow arm keyed on the selection alone, so the folded row that
+  // holds focus unmounts and the layout floor sends focus to the view toggle.
+  it("a bound flip that swallows a focused non-cursor row lands on its folder", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    await focusOnAdvancedRow(user);
+    act(() => {
+      expect(dispatchShortcut("toggle-changes-tree")).toBe(true);
+    });
+    await waitFor(() => expect(fileRow("src/a/y.ts")).toBeNull());
+    await waitFor(() =>
+      expect(document.activeElement).toBe(folderRow("src/a")),
+    );
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() =>
+      expect(document.activeElement).toBe(fileRow("src/b.ts")),
+    );
+  });
+
+  it("a palette flip that swallows a focused non-cursor row lands on its folder", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    await focusOnAdvancedRow(user, { palette: true });
+    await paletteFlipFrom(fileRow("src/a/y.ts") as HTMLElement, () =>
+      fileRow("src/a/y.ts"),
+    );
+    await waitFor(() =>
+      expect(document.activeElement).toBe(folderRow("src/a")),
+    );
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() =>
+      expect(document.activeElement).toBe(fileRow("src/b.ts")),
+    );
+  });
+
+  // Guards the ordinary route: the palette hands focus back before it
+  // dispatches, so no popup holds focus and no settle loop starts. Kills: a
+  // layout floor that takes focus from a live header control the flip keeps.
+  // The loop's no-claim toggle fallback is out of its reach unless the loop
+  // also starts with no popup.
+  it("a palette flip with the selection hidden keeps a header control's focus", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel({ palette: true });
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    act(() =>
+      useUiStore.getState().patchListFilters(REPO, { changesSearch: "src" }),
+    );
+    await waitFor(() => expect(fileRow("root.ts")).toBeNull());
+    await paletteFlipFrom(sectionToggle() as HTMLElement);
+    expect(document.activeElement).toBe(sectionToggle());
+  });
+
+  // Kills: a restore that prunes at arm time, before the re-read that
+  // supersedes it keeps the list on screen.
+  it("a failed flip whose re-read keeps the list keeps its whole selection", async () => {
+    const user = userEvent.setup();
+    const reject = holdWrites();
+    renderPanel();
+    const a = await mounted("src/a");
+    act(() => a.focus());
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    act(() => toggle().click());
+    await waitFor(() => expect(fileRow("src/a/x.ts")).not.toBeNull());
+    await user.click(fileRow("root.ts") as HTMLElement);
+    await ctrlClick(user, fileRow("src/a/x.ts") as HTMLElement);
+    onDisk("list");
+    await act(async () => {
+      reject(new Error("disk"));
+    });
+    await settle();
+    expect(fileRow("src/a/x.ts")).not.toBeNull();
+    await stagesOnly(["src/a/x.ts", "root.ts"]);
+  });
+
+  // Kills: a folder cursor the restore toward tree parks, left in list mode
+  // when the re-read keeps the list, so Down starts over from the first row.
+  it("a failed flip whose re-read keeps the list leaves no folder cursor behind", async () => {
+    const user = userEvent.setup();
+    const reject = holdWrites();
+    renderPanel();
+    await mounted("src/a");
+    await user.click(fileRow("src/a/x.ts") as HTMLElement);
+    act(() => folderRow("src/a")?.focus());
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    act(() => toggle().click());
+    await waitFor(() =>
+      expect(document.activeElement).toBe(fileRow("src/a/x.ts")),
+    );
+    onDisk("list");
+    await act(async () => {
+      reject(new Error("disk"));
+    });
+    await settle();
+    expect(folderRow("src/a")).toBeNull();
+    expect(document.activeElement).toBe(fileRow("src/a/x.ts"));
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(fileRow("src/a/y.ts"));
+  });
+});
+
+describe("a flip while a popup holds focus", () => {
+  /** Stands in for a row's context menu, or a dialog a row action opened: it
+   *  takes focus from the list, and its close leaves focus on nothing: the
+   *  case the flip's settle loop exists to land. */
+  function popupHoldingFocus(role: "menu" | "dialog") {
+    const popup = document.createElement("div");
+    popup.setAttribute("role", role);
+    const item = document.createElement("button");
+    popup.append(item);
+    document.body.append(popup);
+    act(() => item.focus());
+    return () => act(() => popup.remove());
+  }
+
+  /** Holds the settle loop's clock still until `advance` moves it, so a
+   *  loaded machine never runs a wait past its deadline. */
+  function heldClock() {
+    let now = performance.now();
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    return (ms: number) => {
+      now += ms;
+    };
+  }
+
+  const flip = () =>
+    act(() => {
+      expect(dispatchShortcut("toggle-changes-tree")).toBe(true);
+    });
+
+  /** An arrow key moves focus on from `path`'s focused file row, to the
+   *  neighbouring file row the list shows. */
+  async function expectArrowsFrom(
+    path: string,
+    user: ReturnType<typeof userEvent.setup>,
+  ) {
+    const rows = [
+      ...document.querySelectorAll<HTMLElement>('[data-row^="unstaged:"]'),
+    ];
+    const at = rows.indexOf(fileRow(path) as HTMLElement);
+    const down = at + 1 < rows.length;
+    await user.keyboard(down ? "{ArrowDown}" : "{ArrowUp}");
+    expect(document.activeElement).toBe(rows[down ? at + 1 : at - 1]);
+  }
+
+  // The row's real context menu: a menu doesn't block the flip's shortcut,
+  // and its close hands focus back to the row the flip kept, so this case
+  // lands whether or not the flip claims it; the cases below close with focus
+  // left on nothing.
+  it("a flip under a row's real context menu keeps the row once it closes", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel();
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    fireEvent.contextMenu(fileRow("root.ts") as HTMLElement);
+    const menu = await screen.findByRole("menu");
+    await waitFor(() =>
+      expect(menu.contains(document.activeElement)).toBe(true),
+    );
+    flip();
+    await waitFor(() => expect(folderRow("src")).toBeNull());
+    await settle();
+    expect(menu.contains(document.activeElement)).toBe(true);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await waitFor(() =>
+      expect(document.activeElement).toBe(fileRow("root.ts")),
+    );
+    await expectArrowsFrom("root.ts", user);
+  });
+
+  // Kills: a flip that arms nothing while a popup holds focus, or a surviving
+  // row's arm skipped under one: the menu's close leaves focus on nothing, or
+  // on the view toggle.
+  it("a flip under a row's menu lands on the surviving row once the menu closes", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel();
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    const close = popupHoldingFocus("menu");
+    heldClock();
+    flip();
+    await waitFor(() => expect(folderRow("src")).toBeNull());
+    await settle();
+    close();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(fileRow("root.ts")),
+    );
+    await expectArrowsFrom("root.ts", user);
+  });
+
+  it("a flip under a row's menu that folds the row lands on its folder once the menu closes", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    await listWithACollapsed(user);
+    await user.click(fileRow("src/a/x.ts") as HTMLElement);
+    const close = popupHoldingFocus("menu");
+    heldClock();
+    flip();
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    await settle();
+    close();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(folderRow("src/a")),
+    );
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(fileRow("src/b.ts"));
+  });
+
+  // Kills: a failed write's restore that skips its arm while a dialog holds
+  // focus, so the folder it parks the cursor on never takes focus.
+  it("a failed flip's restore under a dialog lands once the dialog closes", async () => {
+    const user = userEvent.setup();
+    const reject = holdWrites();
+    renderPanel();
+    const a = await mounted("src/a");
+    act(() => a.focus());
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    act(() => toggle().click());
+    await waitFor(() => expect(fileRow("src/a/x.ts")).not.toBeNull());
+    await user.click(fileRow("src/a/x.ts") as HTMLElement);
+    const close = popupHoldingFocus("dialog");
+    heldClock();
+    // The failure's re-read never lands, so the tree comes back by the restore.
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    await act(async () => {
+      reject(new Error("disk"));
+    });
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    await settle();
+    close();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(folderRow("src/a")),
+    );
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(fileRow("src/b.ts"));
+  });
+
+  // A second flip under one popup re-aims the claim: the close lands the
+  // second flip's target. Neither loop's bound runs while the popup stays
+  // open, so a token the second flip leaves uninstalled or reuses lands the
+  // same way here; the source pins hold that contract.
+  it("a second flip under the same popup lands its own claim, not the first's", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel();
+    const a = await mounted("src/a");
+    await user.click(fileRow("src/a/x.ts") as HTMLElement);
+    act(() => a.focus());
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    const close = popupHoldingFocus("menu");
+    const advance = heldClock();
+    flip();
+    await waitFor(() => expect(fileRow("src/a/x.ts")).not.toBeNull());
+    await settle();
+    advance(300);
+    flip();
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    await settle();
+    // Past the claim bound from the first flip, held anyway by the popup.
+    advance(300);
+    await settle();
+    close();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(folderRow("src/a")),
+    );
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(fileRow("src/b.ts"));
+  });
+
+  // The popup cases below stay open well past DIALOG_CLAIM_MS (500 ms) while
+  // the hold's poll runs. Kills: a claim bound timed from the dispatch, which
+  // drops the claim before the popup closes and leaves focus on nothing.
+  const HELD_OPEN_MS = 1500;
+  async function holdOpen(advance: (ms: number) => void) {
+    advance(HELD_OPEN_MS);
+    // Long enough for the slow poll and a frame to run on the moved clock.
+    await settle();
+    await settle();
+    await settle();
+  }
+
+  it("a fold under a menu held open past the claim bound lands on its folder", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    await listWithACollapsed(user);
+    await user.click(fileRow("src/a/x.ts") as HTMLElement);
+    const close = popupHoldingFocus("menu");
+    const advance = heldClock();
+    flip();
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    await settle();
+    await holdOpen(advance);
+    close();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(folderRow("src/a")),
+    );
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(fileRow("src/b.ts"));
+  });
+
+  it("a failed flip's restore under a dialog held open past the claim bound lands", async () => {
+    const user = userEvent.setup();
+    const reject = holdWrites();
+    renderPanel();
+    const a = await mounted("src/a");
+    act(() => a.focus());
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    act(() => toggle().click());
+    await waitFor(() => expect(fileRow("src/a/x.ts")).not.toBeNull());
+    await user.click(fileRow("src/a/x.ts") as HTMLElement);
+    const close = popupHoldingFocus("dialog");
+    const advance = heldClock();
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    await act(async () => {
+      reject(new Error("disk"));
+    });
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    await settle();
+    await holdOpen(advance);
+    close();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(folderRow("src/a")),
+    );
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(fileRow("src/b.ts"));
+  });
+
+  it("a fold under a row's real context menu held open lands on its folder after Escape", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    await listWithACollapsed(user);
+    await user.click(fileRow("src/a/y.ts") as HTMLElement);
+    fireEvent.contextMenu(fileRow("src/a/y.ts") as HTMLElement);
+    const menu = await screen.findByRole("menu");
+    await waitFor(() =>
+      expect(menu.contains(document.activeElement)).toBe(true),
+    );
+    const advance = heldClock();
+    flip();
+    await waitFor(() => expect(fileRow("src/a/y.ts")).toBeNull());
+    await settle();
+    await holdOpen(advance);
+    expect(menu.contains(document.activeElement)).toBe(true);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await waitFor(() =>
+      expect(document.activeElement).toBe(folderRow("src/a")),
+    );
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(fileRow("src/b.ts"));
+  });
+
+  // The advance's wait holds the same way: a row that leaves its section while
+  // a menu stays open on it lands focus in the list once the menu closes.
+  it("a row that leaves under a menu held open past the claim bound lands in the list", async () => {
+    const user = userEvent.setup();
+    const client = renderPanel();
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    const close = popupHoldingFocus("menu");
+    const advance = heldClock();
+    vi.mocked(gitStatus).mockImplementation(
+      async (): Promise<RepoStatus> => ({
+        branch: {} as RepoStatus["branch"],
+        entries: ENTRIES.map((e) =>
+          e.path === "root.ts"
+            ? ({
+                path: e.path,
+                staged: "modified",
+                unstaged: null,
+              } as FileEntry)
+            : e,
+        ),
+      }),
+    );
+    await act(async () => {
+      await client.refetchQueries({ type: "active" });
+    });
+    await waitFor(() => expect(fileRow("root.ts")).toBeNull());
+    await settle();
+    await holdOpen(advance);
+    close();
+    await waitFor(() =>
+      expect(document.activeElement?.closest("[data-row]")).not.toBeNull(),
+    );
+    const from = document.activeElement;
+    await user.keyboard("{ArrowUp}");
+    expect(document.activeElement).not.toBe(from);
+    expect(document.activeElement?.closest("[data-row]")).not.toBeNull();
+  });
+});
+
+describe("a layout change no press made", () => {
+  // Kills: tree-entry pruning that only the press runs.
+  it("entering tree mode prunes the selection a collapsed folder hides", async () => {
+    const user = userEvent.setup();
+    const client = await listWithACollapsed(user);
+    await user.click(fileRow("root.ts") as HTMLElement);
+    await ctrlClick(user, fileRow("src/a/x.ts") as HTMLElement);
+    setLayout(client, "tree");
+    await mounted("src/a");
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    await stagesOnly(["root.ts"]);
+  });
+
+  // Kills: no floor for focus whose row the layout change unmounts.
+  it("lands focus on the view toggle when it unmounts the focused row", async () => {
+    const client = renderPanel();
+    const a = await mounted("src/a");
+    act(() => a.focus());
+    setLayout(client, "list");
+    await waitFor(() => expect(folderRow("src/a")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(toggle()));
+  });
+
+  it("leaves focus outside the panel alone", async () => {
+    const client = renderPanel();
+    await mounted("src/a");
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    act(() => outside.focus());
+    setLayout(client, "list");
+    await waitFor(() => expect(folderRow("src/a")).toBeNull());
+    await settle();
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+
+  // Kills: a floor that takes focus the list did not hold before the change.
+  it("leaves focus nobody held where it was", async () => {
+    const client = renderPanel();
+    const a = await mounted("src/a");
+    act(() => a.focus());
+    act(() => a.blur());
+    expect(document.activeElement).toBe(document.body);
+    setLayout(client, "list");
+    await waitFor(() => expect(folderRow("src/a")).toBeNull());
+    await settle();
+    expect(document.activeElement).toBe(document.body);
+  });
+});
+
+const toggle = () =>
+  screen.getByRole("button", { name: "Directory tree view" });
+
+/** The unstaged section header's collapse toggle. */
+const sectionToggle = () =>
+  document.querySelector<HTMLElement>('[data-section-toggle="unstaged"]');
+
+/** Holds every settings write unresolved; returns the latest one's reject. */
+function holdWrites() {
+  let reject: (e: Error) => void = () => undefined;
+  vi.mocked(saveSettingsPatch).mockReset();
+  vi.mocked(saveSettingsPatch).mockImplementation(
+    () =>
+      new Promise((_, rej) => {
+        reject = rej;
+      }),
+  );
+  return (e: Error) => reject(e);
+}
+
+/** The layout the settings file holds, which the flip's post-failure re-read
+ *  lands. */
+function onDisk(mode: "list" | "tree") {
+  vi.mocked(loadSettings).mockImplementation(async () => ({
+    ...structuredClone(TREE_SETTINGS),
+    changesViewMode: mode,
+  }));
+}
+
+/** Changes the cached layout the way a settings re-read does: no press. */
+function setLayout(client: QueryClient, mode: "list" | "tree") {
+  onDisk(mode);
+  act(() => {
+    client.setQueryData(settingsKeys.settings, {
+      ...structuredClone(TREE_SETTINGS),
+      changesViewMode: mode,
+    });
+  });
+}
+
+/** List mode by a re-read, with src/a collapsed in tree mode first. */
+async function listWithACollapsed(
+  user: ReturnType<typeof userEvent.setup>,
+  { palette = false } = {},
+) {
+  const client = renderPanel({ palette });
+  const a = await mounted("src/a");
+  act(() => a.focus());
+  await user.keyboard("{ArrowLeft}");
+  await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+  setLayout(client, "list");
+  await waitFor(() => expect(fileRow("src/a/x.ts")).not.toBeNull());
+  return client;
+}
+
+async function ctrlClick(
+  user: ReturnType<typeof userEvent.setup>,
+  el: HTMLElement,
+) {
+  await user.keyboard("{Control>}");
+  await user.click(el);
+  await user.keyboard("{/Control}");
+}
+
+/** Stage selected acts on exactly `paths` (sent as literal pathspecs). */
+async function stagesOnly(paths: string[]) {
+  act(() => {
+    expect(dispatchAction("stage-selected-files")).toBe(true);
+  });
+  await waitFor(() => expect(gitStage).toHaveBeenCalledTimes(1));
+  expect(gitStage).toHaveBeenCalledWith(
+    REPO,
+    paths.map((p) => `:(literal)${p}`),
+  );
+}
+
+async function settle() {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 50));
+  });
+}

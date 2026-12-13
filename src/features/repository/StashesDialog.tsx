@@ -45,6 +45,7 @@ import {
   clearFileTreeScopes,
   useFileListOrder,
   useFileListTree,
+  useFoldHidden,
 } from "@/components/use-file-list-tree";
 import {
   DegradedListNotice,
@@ -1260,7 +1261,9 @@ function StashFilesFilterFrame({
   children: (files: StashFilesFilter) => ReactNode;
 }) {
   const files = useOrphanedStashFiles(repoPath, sha);
-  // The user's pick, else the first match under a filter, else the first file.
+  // The user's pick while it is listed, else on a settled list the first match
+  // under a filter or, with no filter text, the first file the tree's kept
+  // folds leave showing, else the first file.
   // The pick belongs to one stash, so it resets in the render that switches;
   // the text persists in its store.
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -1274,12 +1277,14 @@ function StashFilesFilterFrame({
   const orderedFiles = useFileListOrder(
     files.isPlaceholderData ? [] : (files.data ?? []),
   );
+  const foldHidden = useFoldHidden("stash", filterScope.scope, sha ?? "");
   const filter = useFileListFilter({
     ...filterScope,
     files: orderedFiles,
     settled: files.data !== undefined && !files.isPlaceholderData,
     picked: selectedPath,
     onPick: setSelectedPath,
+    defaultHidden: foldHidden,
   });
   const pane = resolveDetailPane({
     pending: files.isPending,
