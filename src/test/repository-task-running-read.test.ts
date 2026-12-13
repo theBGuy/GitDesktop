@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RepositoryView } from "@/features/repository/RepositoryView";
@@ -88,8 +88,14 @@ const B = "C:/Repos/B";
 /** The More control of the mode shown: the collapsed rail's button, or the
  *  expanded tab strip's. */
 function moreButton(): HTMLElement {
-  if (!sidebar.collapsed)
-    return screen.getByRole("button", { name: "More tabs" });
+  if (!sidebar.collapsed) {
+    // Named for the open tab while that tab is in More, so found by its menu.
+    const more = within(screen.getByRole("tablist"))
+      .getAllByRole("button")
+      .find((b) => b.getAttribute("aria-haspopup") === "menu");
+    if (!more) throw new Error("no More button");
+    return more;
+  }
   const nav = screen.getByRole("navigation", { name: "Repository tabs" });
   const more = nav.querySelector('[data-rail-tab="more"]');
   if (!(more instanceof HTMLElement)) throw new Error("no More button");
@@ -159,7 +165,7 @@ describe.each([
         createElement(RepositoryView),
       ),
     );
-    // A secondary tab is showing, so More stands for it.
+    // A tab outside the row is showing, so More stands for it.
     if (collapsed) expect(moreButton()).toHaveAttribute("aria-current", "page");
     const idle = { dot: false, title: idleTitle };
     expect(indicator()).toEqual(idle);

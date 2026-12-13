@@ -4,6 +4,11 @@ import userEvent from "@testing-library/user-event";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RepositoryView } from "@/features/repository/RepositoryView";
+import {
+  bindingToAriaKeyshortcuts,
+  formatBinding,
+} from "@/lib/hotkeys/binding";
+import { settingsKeys } from "@/lib/settings/queries";
 import type { SidebarTabs } from "@/lib/sidebar-tabs";
 import {
   type ActiveRun,
@@ -47,11 +52,13 @@ vi.mock("@/lib/settings/queries", async (importOriginal) => ({
   }),
   useAiEnabled: () => host.ai,
   useRepoAlias: () => null,
-  useSaveSettings: () => ({
-    mutateAsync: async (value: unknown) => {
-      save.calls.push(value);
-    },
-  }),
+}));
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  saveSettingsPatch: async (patch: unknown) => {
+    save.calls.push(patch);
+    return patch;
+  },
 }));
 vi.mock("@/features/actions/ActionsPanel", stub);
 vi.mock("@/features/actions/RunDetailView", stub);
@@ -115,6 +122,10 @@ function mount(opts: {
   host.tabs = opts.tabs;
   host.collapsed = opts.collapsed ?? false;
   host.ai = opts.ai ?? true;
+  // The collapse writer reads the cache, not the mocked render read.
+  client.setQueryData(settingsKeys.settings, {
+    sidebarCollapsed: host.collapsed,
+  });
   act(() => {
     useUiStore.setState({
       view: "repo",
@@ -154,7 +165,14 @@ const railButton = (key: string) => {
   return el;
 };
 const rowTabs = () => screen.getAllByRole("tab");
-const moreButton = () => screen.getByRole("button", { name: "More tabs" });
+/** The expanded row's More trigger, named for the open tab while it is in More. */
+const moreButton = () => {
+  const more = within(screen.getByRole("tablist"))
+    .getAllByRole("button")
+    .find((b) => b.getAttribute("aria-haspopup") === "menu");
+  if (!more) throw new Error("no More button");
+  return more;
+};
 const hasDot = (el: HTMLElement) =>
   el.querySelector("span.rounded-full[aria-hidden]") !== null;
 /** The open menu's tab rows (the Customize item excluded). */
@@ -226,9 +244,11 @@ describe("the expanded tab row", () => {
   it("names the open tab on More only while it is outside the row", () => {
     const view = mount({ repoTab: "compare" });
     expect(moreButton()).toHaveTextContent("Compare");
+    // Its name carries the text it shows (label in name).
+    expect(moreButton()).toHaveAccessibleName("Compare, more tabs");
     rerenderWith(view, ["changes", "compare", "pulls"]);
     expect(moreButton()).toHaveTextContent("More");
-    expect(moreButton()).toHaveAttribute("aria-label", "More tabs");
+    expect(moreButton()).toHaveAccessibleName("More tabs");
   });
 
   it("keeps focus on a slot whose tab changes and activates the new tab", async () => {
@@ -293,7 +313,7 @@ describe.each([
     expect(row("Actions")).toHaveTextContent(/^Actions$/);
   });
 
-  it("Customize tabs… opens Settings at the control without expanding", async () => {
+  it("Customize tabs… asks for Settings at the control without expanding", async () => {
     const { user } = mount({ collapsed, repoTab: "insights" });
     await openMore(user);
     await user.click(screen.getByRole("menuitem", { name: "Customize tabs…" }));
@@ -303,6 +323,37 @@ describe.each([
     );
     expect(save.calls).toEqual([]);
     expect(useUiStore.getState().repoTab).toBe("insights");
+  });
+
+  it("marks the open tab's row as current, and no other", async () => {
+    const { user } = mount({ collapsed, repoTab: "insights" });
+    await openMore(user);
+    const current = menuTabRows().filter(
+      (el) => el.getAttribute("aria-current") === "page",
+    );
+    expect(current).toHaveLength(1);
+    expect(current[0]).toHaveAccessibleName("Insights");
+  });
+
+  it("shows Customize tabs…'s binding when bound, and none unbound", async () => {
+    const item = () =>
+      screen.getByRole("menuitem", { name: "Customize tabs…" });
+    host.hotkeys = { "customize-sidebar-tabs": "mod+shift+k" };
+    const bound = mount({ collapsed });
+    await openMore(bound.user);
+    expect(item()).toHaveAttribute(
+      "aria-keyshortcuts",
+      bindingToAriaKeyshortcuts("mod+shift+k"),
+    );
+    expect(item()).toHaveTextContent(
+      `Customize tabs…${formatBinding("mod+shift+k")}`,
+    );
+    cleanup();
+    host.hotkeys = {};
+    const unbound = mount({ collapsed });
+    await openMore(unbound.user);
+    expect(item()).not.toHaveAttribute("aria-keyshortcuts");
+    expect(item().textContent).toBe("Customize tabs…");
   });
 
   it("picking a tab switches to it; from the rail it also expands", async () => {
@@ -317,6 +368,22 @@ describe.each([
 });
 
 describe("the collapsed rail", () => {
+  it("roves from the focused stop after the row changes under it", async () => {
+    const view = mount({
+      tabs: ["compare", "tags", "tasks"],
+      repoTab: "compare",
+      collapsed: true,
+    });
+    // Where Tab lands (the one tab stop), with no click or arrow.
+    const first = railButton("compare");
+    act(() => first.focus());
+    // The open tab, Compare, leaves the row, so the active stop becomes More.
+    rerenderWith(view, ["issues", "history", "insights"]);
+    expect(document.activeElement).toBe(first);
+    await view.user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(railButton("history"));
+  });
+
   it("draws the shown tabs' icons, then More, with one tab stop", () => {
     mount({ tabs: ["compare", "tags", "tasks"], collapsed: true });
     const buttons = [...rail().querySelectorAll("[data-rail-tab]")];
@@ -330,8 +397,8 @@ describe("the collapsed rail", () => {
       "Compare",
       "Tags",
       "Tasks",
-      // The open tab, Changes, is in More, which names it.
-      "Changes",
+      // The open tab, Changes, is in More, which names it first.
+      "Changes, more tabs",
     ]);
     for (const b of buttons.slice(0, 3)) {
       expect(b.querySelector("svg")).not.toBeNull();
@@ -386,6 +453,67 @@ describe("the collapsed rail", () => {
   });
 });
 
+describe("the collapsed rail's tab stop after focus leaves it", () => {
+  /** A control outside the rail that focus can move to. */
+  function outside() {
+    const el = document.createElement("button");
+    document.body.append(el);
+    return el;
+  }
+  const stops = () =>
+    [...rail().querySelectorAll("[data-rail-tab]")].filter(
+      (b) => b.getAttribute("tabindex") === "0",
+    );
+
+  // A tab change made while focus is away (a hotkey, a landing) moves the
+  // active surface; the stop follows it instead of the button last focused.
+  it("returns to the active slot", () => {
+    mount({
+      tabs: ["compare", "tags", "tasks"],
+      repoTab: "compare",
+      collapsed: true,
+    });
+    act(() => railButton("compare").focus());
+    const away = outside();
+    act(() => away.focus());
+    act(() => useUiStore.getState().setRepoTab("tags"));
+    expect(railButton("tags")).toHaveAttribute("aria-current", "page");
+    expect(stops()).toEqual([railButton("tags")]);
+    away.remove();
+  });
+
+  it("returns to More while the open tab is in More", () => {
+    mount({
+      tabs: ["compare", "tags", "tasks"],
+      repoTab: "compare",
+      collapsed: true,
+    });
+    act(() => railButton("compare").focus());
+    const away = outside();
+    act(() => away.focus());
+    act(() => useUiStore.getState().setRepoTab("pulls"));
+    expect(railButton("more")).toHaveAttribute("aria-current", "page");
+    expect(stops()).toEqual([railButton("more")]);
+    away.remove();
+  });
+
+  // The expand control shares the rail's nav but is outside the roving group.
+  it("returns to the active slot after focus moves to Expand sidebar", () => {
+    mount({
+      tabs: ["compare", "tags", "tasks"],
+      repoTab: "compare",
+      collapsed: true,
+    });
+    act(() => railButton("compare").focus());
+    const expand = within(rail()).getByRole("button", {
+      name: "Expand sidebar",
+    });
+    act(() => expand.focus());
+    act(() => useUiStore.getState().setRepoTab("tags"));
+    expect(stops()).toEqual([railButton("tags")]);
+  });
+});
+
 describe("the running-task dot follows the Tasks tab", () => {
   it("marks the Tasks row trigger, not More, while expanded", () => {
     mount({ tabs: ["discussions", "tasks", "insights"], repoTab: "insights" });
@@ -413,6 +541,7 @@ describe("the running-task dot follows the Tasks tab", () => {
     expect(tasks).toHaveAttribute("aria-label", "Tasks");
     expect(hasDot(tasks)).toBe(true);
     expect(railButton("more")).toHaveAttribute("title", "More tabs");
+    expect(railButton("more")).toHaveAccessibleName("More tabs");
     const marked = [
       ...rail().querySelectorAll<HTMLElement>("[data-rail-tab]"),
     ].filter(hasDot);

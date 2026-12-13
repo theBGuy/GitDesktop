@@ -118,6 +118,74 @@ describe("a held openRepo", () => {
   });
 });
 
+describe("a held landing on a tab hidden before it applies", () => {
+  // The order a held navigation crosses a Hide AI flip in: request, hide, land.
+  function heldThenHidden(request: () => void) {
+    st().setSidebarTabs(["history", "changes", "pulls"]);
+    st().openRepo({ root: REPO, name: "alpha" });
+    st().setRepoTab("issues");
+    transitions.hold = true;
+    request();
+    expect(transitions.queue).toHaveLength(1);
+    st().setNavHiddenTabs(["agent"]);
+    transitions.flush();
+  }
+
+  it("openAgentTab lands on the row's first shown tab, without its landing side effect", () => {
+    const onApplied = vi.fn();
+    heldThenHidden(() =>
+      st().openAgentTab({ repoPath: REPO, repoName: "alpha", onApplied }),
+    );
+    expect(st().repoTab).toBe("history");
+    expect(onApplied).not.toHaveBeenCalled();
+  });
+
+  it("openRepoView's named tab lands on the row's first shown tab, without its landing side effect", () => {
+    const onApplied = vi.fn();
+    heldThenHidden(() =>
+      st().openRepoView({
+        repoPath: REPO,
+        repoName: "alpha",
+        tab: "agent",
+        onApplied,
+      }),
+    );
+    expect(st().repoTab).toBe("history");
+    expect(onApplied).not.toHaveBeenCalled();
+  });
+
+  it("a named tab still shown lands as named, with its landing side effect", () => {
+    const onApplied = vi.fn();
+    heldThenHidden(() =>
+      st().openRepoView({
+        repoPath: REPO,
+        repoName: "alpha",
+        tab: "tags",
+        onApplied,
+      }),
+    );
+    expect(st().repoTab).toBe("tags");
+    expect(onApplied).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a landing on a shown named tab", () => {
+  it("openAgentTab runs its landing side effect on Agent", () => {
+    st().openRepo({ root: REPO, name: "alpha" });
+    const onApplied = vi.fn();
+    st().openAgentTab({ repoPath: REPO, repoName: "alpha", onApplied });
+    expect(st().repoTab).toBe("agent");
+    expect(onApplied).toHaveBeenCalledTimes(1);
+  });
+
+  it("openRepoView with no tab runs its landing side effect", () => {
+    st().openRepo({ root: REPO, name: "alpha" });
+    const onApplied = vi.fn();
+    st().openRepoView({ repoPath: REPO, repoName: "alpha", onApplied });
+    expect(onApplied).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("setSidebarTabs", () => {
   it("starts on the default row", () => {
     expect(st().sidebarTabs).toBe(DEFAULT_SIDEBAR_TABS);

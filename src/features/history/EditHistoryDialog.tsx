@@ -313,9 +313,10 @@ const ORDER_SEGMENT_CLASS =
 // reopened one's change.
 let orderChangeSeq = 0;
 // The order a failed latest change rolls back to: the last one on disk. Every
-// settings write that lands moves it, whoever made it (other writers save whole
-// snapshots, which carry the cached order too); the cache seeds it only while
-// it is still unknown, since a landed write can be ahead of the cache.
+// settings write this runtime lands moves it, whichever writer made it (a merged
+// save re-pins the order from disk, so it carries disk's); another window's
+// write is not published here. The cache seeds it only while it is still
+// unknown, since a landed write can be ahead of the cache.
 let persistedOrder: AppSettings["editHistoryOrder"] | null = null;
 subscribeSettingsWritten((saved) => {
   persistedOrder = saved.editHistoryOrder;

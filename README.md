@@ -118,7 +118,8 @@ publish to GitHub, GitLab, or Bitbucket, and fork.
   press `Ctrl`+`Alt`+`→` / `←` (`⌘`+`⌥` on macOS), to switch. While the app
   stays open each tab comes back to the place you left it, list filters,
   searches and scroll positions included, and after a restart your tabs
-  return in their order, each opening on Changes.
+  return in their order, each opening its repository on the first tab in
+  the sidebar's row.
   Opening a repository that has no tab while you're on a tab shows it in
   that tab, and **Go back** returns to what the tab showed before; a
   repository that already has a tab opens in its own tab, and a linked

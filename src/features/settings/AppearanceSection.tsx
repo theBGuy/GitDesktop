@@ -150,8 +150,10 @@ function SidebarTabsGroup() {
   const names = PICKER_NAMES[aiEnabled ? "on" : "off"];
   const options = SIDEBAR_TAB_DEFS.filter((d) => !hidden.includes(d.tab));
   const captionId = useId();
-  // An action's line names the triple it describes and shows only while the
-  // saved triple still equals it, so a rolled-back write retires it.
+  // An action's line names the triple it describes and is retired on the first
+  // render whose saved triple differs (a rollback, another write), so a saved
+  // triple that later returns to it can't resurrect it. The pick that posts it
+  // patches the cache before it sets the line, so its own render matches.
   const [note, setNote] = useState<{ text: string; tabs: SidebarTabs } | null>(
     null,
   );
@@ -175,8 +177,9 @@ function SidebarTabsGroup() {
       landingFrame.current = null;
       const trigger = firstTriggerRef.current;
       if (!trigger) return;
-      // A script focus wouldn't match :focus-visible, so the landing draws its
-      // own ring until the picker loses focus.
+      // Whether a script focus matches :focus-visible depends on how the user
+      // got here (a click on Customize tabs leaves it unmatched), so the landing
+      // draws its own ring until the picker loses focus.
       trigger.setAttribute("data-anchor-landed", "");
       trigger.focus({ preventScroll: true });
     });
@@ -212,6 +215,7 @@ function SidebarTabsGroup() {
     });
   }
 
+  if (note !== null && !sameSidebarTabs(note.tabs, saved)) setNote(null);
   const agentSlot = aiEnabled ? -1 : saved.indexOf("agent");
   // The AI-off line outranks the last action's.
   const status = (() => {
@@ -235,8 +239,8 @@ function SidebarTabsGroup() {
       <span id={captionId} className="text-xs font-medium">
         Sidebar tabs
       </span>
-      {/* Wraps before anything clips: Reset drops to its own line first, then
-          the pickers shrink to their floor, then they wrap too. */}
+      {/* Shrink, then wrap: Reset drops to its own line first, then the pickers
+          shrink to their floor, where a long name truncates, then they wrap. */}
       <div className="flex flex-wrap items-end gap-2">
         <div className="flex min-w-0 flex-[0_1_544px] flex-wrap gap-2">
           {SLOTS.map((slot) => {
@@ -264,7 +268,7 @@ function SidebarTabsGroup() {
                     className="w-full min-w-0 data-anchor-landed:ring-2 data-anchor-landed:ring-ring data-anchor-landed:ring-offset-2 data-anchor-landed:ring-offset-background"
                   >
                     <SelectValue className="min-w-0">
-                      <Icon aria-hidden className="size-4" />
+                      <Icon aria-hidden />
                       <span
                         className="min-w-0 truncate"
                         onMouseEnter={clipTitleFromText}
@@ -282,7 +286,7 @@ function SidebarTabsGroup() {
                       const holder = saved.indexOf(tab);
                       return (
                         <SelectItem key={tab} value={tab} label={label}>
-                          <ItemIcon aria-hidden className="size-4" />
+                          <ItemIcon aria-hidden />
                           {label}
                           {holder !== -1 && holder !== slot && (
                             <>

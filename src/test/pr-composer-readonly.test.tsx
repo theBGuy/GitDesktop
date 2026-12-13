@@ -14,12 +14,18 @@ import { settingsKeys } from "@/lib/settings/queries";
 import { unmockedCommands } from "./setup";
 
 // The settings read is the composer's one IPC seam (its collapse preference).
-vi.mock("@/lib/settings/api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
-  loadSettings: vi.fn(),
-  // An expand persists the preference; the write's echo is all the hook reads.
-  saveSettingsMerged: vi.fn(async (s: unknown) => s),
-}));
+vi.mock("@/lib/settings/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/settings/api")>();
+  return {
+    ...actual,
+    loadSettings: vi.fn(),
+    // An expand persists the preference: only the field, over the defaults.
+    saveSettingsPatch: vi.fn(async (patch: object) => ({
+      ...actual.DEFAULT_SETTINGS,
+      ...patch,
+    })),
+  };
+});
 
 // The real editor's `disabled` takes keys away from the textarea, so the
 // composer's chord guard behind it is reachable only through a stand-in that

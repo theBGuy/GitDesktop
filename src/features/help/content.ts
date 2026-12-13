@@ -96,12 +96,12 @@ are. **Customize tabs…** at the bottom of the More menu goes straight to the s
 A repository opens on the first tab in the row, unless GitDesktop remembers where you
 left it; opening a pull request, issue, run or task still takes you to its own tab.
 
-The lists those tabs open (changes, commits, pull requests) fill the **sidebar** down
-the left. It narrows as you narrow the window, and collapses to a strip of tab icons:
-use the button at the end of the tab row, {{kbd:toggle-sidebar}}, or the command
-palette. Collapsed, that same button sits at the top of the icon strip, the detail pane
-takes the full width, and the icons still switch tabs; your filters, selections, and
-scroll position are all where you left them when you expand it again.
+The lists those tabs open (by default changes, commits, pull requests) fill the
+**sidebar** down the left. It narrows as you narrow the window, and collapses to a strip
+of tab icons: use the button at the end of the tab row, {{kbd:toggle-sidebar}}, or the
+command palette. Collapsed, that same button sits at the top of the icon strip, the
+detail pane takes the full width, and the icons still switch tabs; your filters,
+selections, and scroll position are all where you left them when you expand it again.
 
 Switch tabs with the number keys ({{kbd:tab-changes}} through {{kbd:tab-insights}}; see
 *Keyboard & navigation*). Issues, Discussions, Actions, and Tags need \`gh\` and a
@@ -137,12 +137,13 @@ location{{ai}}, as do its automations and MCP server settings{{/ai}}.
 
 Keep the repositories you're working in as **tabs** in a strip above every screen, the
 welcome screen included. The strip appears with your first tab and goes when you close the
-last one. Click a tab to open its repository where you left it (on **Changes** after a
-restart); a click on the tab you're on does nothing in the repository itself, and from
-**My work**, **Settings** or another screen takes you back to it. Step through your tabs
-with {{kbd:next-repo-tab}} and {{kbd:previous-repo-tab}}; they wrap around at the ends,
-and from a repository without a tab they go to the first or the last tab. *Go to
-repository tab 1* to *9* are in the command palette, ready for a key of your own.
+last one. Click a tab to open its repository where you left it (after a restart, on the
+first tab in the sidebar's row); a click on the tab you're on does nothing in the
+repository itself, and from **My work**, **Settings** or another screen takes you back to
+it. Step through your tabs with {{kbd:next-repo-tab}} and {{kbd:previous-repo-tab}}; they
+wrap around at the ends, and from a repository without a tab they go to the first or the
+last tab. *Go to repository tab 1* to *9* are in the command palette, ready for a key of
+your own.
 
 **Adding tabs.** **+** at the end of the strip opens your repository list, and the one you
 pick opens in a new tab; one that already has a tab switches to it. A repository's
@@ -186,9 +187,9 @@ too. A repository without a tab starts its lists at the top and on the default f
 each time it opens (**Open**, no searches or picks, archived local pull requests and
 issues hidden), apart from the **Mine** rows and the **Needs review** grouping each
 repository remembers (see *GitHub PRs*). Your tabs and their order are kept across
-restarts, and after a restart each tab opens on the first tab in the sidebar's row, in the checkout it last used,
-its lists back at the top and on those starting filters. At launch nothing opens until you
-pick a tab.
+restarts, and after a restart each repository tab opens its repository on the first tab
+in the sidebar's row, in the checkout it last used, its lists back at the top and on those
+starting filters. At launch nothing opens until you pick a tab.
 
 **What a tab you aren't on shows.** A tab you aren't on keeps watching its repository, in
 the checkout it would open in. A number shows how many files have changed there (staged,
@@ -1515,19 +1516,19 @@ orphaned changes, or dismiss the notice.
 
 ## Compare
 
-The **Compare** tab (in the **More ▾** menu by default, or {{kbd:tab-compare}}) lets you pick a base
-branch, local or on a remote, and see what the current branch adds: the commits ahead and
-behind, and the full three-dot diff a PR would show. The base-branch picker is searchable
-(type to filter) and lists your **Local** branches, then a **Remote** group with every
-remote's branches: \`upstream\` first, then \`origin\`, then any others. It hides archived
-branches, and shows which local branches live in other worktrees plus, when one has
-diverged, how far it is ahead of and behind your current branch. A local branch named like
-a remote branch (such as \`origin/x\`) is listed as well as that remote branch, each in its
-own group, and the closed picker tells the two apart with a **local** or **remote** mark
-after the name (the **local** mark shows once that remote branch is listed). A local branch
-whose name starts with \`refs/remotes/\` is listed but can't be picked there. The picker
-re-reads your remotes and their branches each time it opens. From here you can jump
-straight to opening a pull request.
+The **Compare** tab (in the **More ▾** menu by default, or {{kbd:tab-compare}}) lets you
+pick a base branch, local or on a remote, and see what the current branch adds: the
+commits ahead and behind, and the full three-dot diff a PR would show. The base-branch
+picker is searchable (type to filter) and lists your **Local** branches, then a **Remote**
+group with every remote's branches: \`upstream\` first, then \`origin\`, then any others.
+It hides archived branches, and shows which local branches live in other worktrees plus,
+when one has diverged, how far it is ahead of and behind your current branch. A local
+branch named like a remote branch (such as \`origin/x\`) is listed as well as that remote
+branch, each in its own group, and the closed picker tells the two apart with a **local**
+or **remote** mark after the name (the **local** mark shows once that remote branch is
+listed). A local branch whose name starts with \`refs/remotes/\` is listed but can't be
+picked there. The picker re-reads your remotes and their branches each time it opens. From
+here you can jump straight to opening a pull request.
 
 Picking a remote branch fetches that remote once, with a status line across the panel
 ("Fetching origin…") while it runs. If the fetch fails, or you're offline, a branch
@@ -3059,9 +3060,9 @@ than your signed-in \`glab\` account.{{/ai}}`,
     label: "Issues",
     body: `# Issues
 
-The **Issues** tab ({{kbd:tab-issues}}, in the More ▾ menu by default) manages GitHub issues, GitLab
-issues, and private local issues. (The **GitLab issues** section below covers exactly which
-GitLab actions are available.)
+The **Issues** tab ({{kbd:tab-issues}}, in the More ▾ menu by default) manages GitHub
+issues, GitLab issues, and private local issues. (The **GitLab issues** section below
+covers exactly which GitLab actions are available.)
 
 ## GitHub issues
 
@@ -3285,9 +3286,10 @@ that issue (see *Agent sessions*).{{/ai}}`,
     label: "Project boards",
     body: `# Project boards
 
-The **Projects** tab (in the More ▾ menu by default; palette-only by default — bind a key in Settings)
-shows a **GitHub Project** as a board, so you can see where a whole piece of work stands
-without leaving the app, and move a card along its columns without switching to the browser.
+The **Projects** tab (in the More ▾ menu by default, with no key until you bind one in
+Settings) shows a **GitHub Project** as a board, so you can see where a whole piece of
+work stands without leaving the app, and move a card along its columns without switching
+to the browser.
 
 ## Picking a board and its columns
 
@@ -3885,8 +3887,9 @@ and posting, editing or deleting a status update) needs the full
     label: "Discussions",
     body: `# Discussions
 
-The **Discussions** tab ({{kbd:tab-discussions}}, in the More ▾ menu by default) browses and takes
-part in GitHub Discussions for the repo. (Discussions must be enabled on the repo.)
+The **Discussions** tab ({{kbd:tab-discussions}}, in the More ▾ menu by default) browses
+and takes part in GitHub Discussions for the repo. (Discussions must be enabled on the
+repo.)
 
 - Read **threaded conversations** — top-level comments with nested replies — and post,
   edit, delete, or hide comments with the Markdown editor. The comment box folds to a
@@ -3923,9 +3926,9 @@ part in GitHub Discussions for the repo. (Discussions must be enabled on the rep
     label: "Releases & tags",
     body: `# Releases & tags
 
-The **Tags** tab ({{kbd:tab-tags}}, in the More ▾ menu by default) manages your repository's tags and
-releases — GitHub and **GitLab** releases both (the GitLab section below covers the
-provider differences).
+The **Tags** tab ({{kbd:tab-tags}}, in the More ▾ menu by default) manages your
+repository's tags and releases — GitHub and **GitLab** releases both (the GitLab section
+below covers the provider differences).
 
 - See every tag and **create a tag** (also available from a commit in History).
 - **Create a release** from a tag: set the title and notes, mark it a **pre-release** or
@@ -3959,9 +3962,9 @@ don't appear.`,
     label: "GitHub Actions",
     body: `# GitHub Actions
 
-The **Actions** tab ({{kbd:tab-actions}}, in the More ▾ menu by default) is a cockpit for your GitHub
-Actions workflow runs (needs \`gh\` + a GitHub remote). **GitLab** and **Bitbucket**
-pipelines show here too (see below).
+The **Actions** tab ({{kbd:tab-actions}}, in the More ▾ menu by default) is a cockpit for
+your GitHub Actions workflow runs (needs \`gh\` + a GitHub remote). **GitLab** and
+**Bitbucket** pipelines show here too (see below).
 
 - The list shows recent runs with live status, refreshing while any run is active;
   loading older runs pauses the auto-refresh, and **Refresh** updates everything
@@ -4051,9 +4054,9 @@ or only the successes
     label: "Findings",
     body: `# Findings
 
-The **Findings** tab (in the More ▾ menu by default; palette-only by default — bind a key in
-**Settings → Keyboard**) collects what your repository's security scanning has turned up, so you
-can read it without opening the browser. It covers **GitHub**, **GitLab**, and
+The **Findings** tab (in the More ▾ menu by default, with no key until you bind one in
+**Settings → Keyboard**) collects what your repository's security scanning has turned up,
+so you can read it without opening the browser. It covers **GitHub**, **GitLab**, and
 **Bitbucket** repositories, each read the way that host publishes results.
 
 ## On a GitHub repository
@@ -4264,8 +4267,8 @@ missing scopes — update it in **Settings → Accounts**.`,
     label: "Insights",
     body: `# Insights
 
-The **Insights** tab ({{kbd:tab-insights}}, in the More ▾ menu by default) is a dashboard of
-repository analytics, mixing local Git history with hosted data (GitHub, GitLab, or
+The **Insights** tab ({{kbd:tab-insights}}, in the More ▾ menu by default) is a dashboard
+of repository analytics, mixing local Git history with hosted data (GitHub, GitLab, or
 Bitbucket).
 
 - **Repository statistics** — commits, contributors, branch and tag counts, and sizes,
@@ -4314,7 +4317,7 @@ nothing loaded says it will load once you're back online.`,
     label: "Code TODOs",
     body: `# Code TODOs
 
-The **Code TODOs** tab (in the More ▾ menu by default; palette-only by default — bind a key in
+The **Code TODOs** tab (in the More ▾ menu by default, with no key until you bind one in
 Settings) scans your working tree for the TODO-style markers left in your code comments
 and gathers them in one place.
 

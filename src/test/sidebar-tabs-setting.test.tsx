@@ -17,7 +17,7 @@ import {
   useApplySidebarTabs,
   useSidebarTabs,
 } from "@/lib/settings/sidebar-tabs";
-import type { SidebarTabs } from "@/lib/sidebar-tabs";
+import { pickSidebarTab, type SidebarTabs } from "@/lib/sidebar-tabs";
 import { toastError } from "@/lib/toast";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -73,13 +73,19 @@ describe("the sidebarTabs setting", () => {
     expect("sidebarTabs" in settingsFormOpts.defaultValues).toBe(false);
   });
 
-  it("reads the default until settings load", () => {
+  it("reads the default until settings load", async () => {
     vi.mocked(loadSettings).mockImplementation(
       () => new Promise<never>(() => undefined),
     );
-    const { result } = setup();
+    const { client, result } = setup();
     expect(result.current.tabs).toEqual(["changes", "history", "pulls"]);
     act(() => result.current.apply(TAGS));
+    // A started mutation reaches its write only after its async start-up.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(client.isMutating()).toBe(0);
+    expect(client.getMutationCache().getAll()).toEqual([]);
     expect(saveSettingsPatch).not.toHaveBeenCalled();
   });
 
@@ -88,12 +94,11 @@ describe("the sidebarTabs setting", () => {
     await waitFor(() => expect(cached()).toBeDefined());
     act(() => result.current.apply(["changes", "history", "pulls"]));
     expect(saveSettingsPatch).not.toHaveBeenCalled();
+    // No cancel: a read already running may be another view's refresh; the
+    // writer's hold puts the field back over whatever it lands.
     const cancel = vi.spyOn(client, "cancelQueries");
     act(() => result.current.apply(TAGS));
-    expect(cancel).toHaveBeenCalledWith({
-      queryKey: settingsKeys.settings,
-      exact: true,
-    });
+    expect(cancel).not.toHaveBeenCalled();
     expect(cached()?.sidebarTabs).toEqual(TAGS);
     await waitFor(() => expect(result.current.tabs).toEqual(TAGS));
     await waitFor(() =>
@@ -173,5 +178,86 @@ describe("the sidebarTabs setting", () => {
     await waitFor(() => expect(stored.sidebarTabs).toEqual(ISSUES));
     expect(cached()?.sidebarTabs).toEqual(ISSUES);
     expect(result.current.tabs).toEqual(ISSUES);
+  });
+
+  it("derives the next pick from a held write, not a read landing meanwhile", async () => {
+    const { client, result, cached } = setup();
+    await waitFor(() => expect(cached()).toBeDefined());
+    // Held saves, landed in start order as the serialized settings chain does.
+    const lands: (() => void)[] = [];
+    const holding = (patch: Parameters<typeof saveSettingsPatch>[0]) =>
+      new Promise<AppSettings>((resolve) => {
+        lands.push(() => {
+          stored = { ...stored, ...patch };
+          resolve(structuredClone(stored));
+        });
+      });
+    vi.mocked(saveSettingsPatch)
+      .mockImplementationOnce(holding)
+      .mockImplementationOnce(holding);
+    const first = pickSidebarTab(result.current.tabs, 0, "issues");
+    act(() => result.current.apply(first?.next as SidebarTabs));
+    await waitFor(() => expect(saveSettingsPatch).toHaveBeenCalledTimes(1));
+    // An unrelated invalidation reads disk's old triple while the write is held.
+    const reads = vi.mocked(loadSettings).mock.calls.length;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: settingsKeys.settings });
+      // A task for react-query's batched notify to render what the read left.
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(vi.mocked(loadSettings).mock.calls.length).toBeGreaterThan(reads);
+    expect(result.current.tabs).toEqual(["issues", "history", "pulls"]);
+    const second = pickSidebarTab(result.current.tabs, 1, "tasks");
+    act(() => result.current.apply(second?.next as SidebarTabs));
+    await waitFor(() => expect(lands).toHaveLength(2));
+    await act(async () => lands[0]());
+    await act(async () => lands[1]());
+    await waitFor(() =>
+      expect(stored.sidebarTabs).toEqual(["issues", "tasks", "pulls"]),
+    );
+    await waitFor(() =>
+      expect(cached()?.sidebarTabs).toEqual(["issues", "tasks", "pulls"]),
+    );
+    expect(result.current.tabs).toEqual(["issues", "tasks", "pulls"]);
+  });
+
+  it("holds the saved triple, Agent included, while AI features are off", async () => {
+    const SAVED: SidebarTabs = ["agent", "history", "pulls"];
+    stored = { ...stored, hideAi: true, sidebarTabs: SAVED };
+    const { client, result, cached } = setup();
+    await waitFor(() => expect(result.current.tabs).toEqual(SAVED));
+    vi.mocked(saveSettingsPatch).mockImplementationOnce(
+      () => new Promise(() => undefined),
+    );
+    const pick = pickSidebarTab(result.current.tabs, 1, "tasks");
+    act(() => result.current.apply(pick?.next as SidebarTabs));
+    const reads = vi.mocked(loadSettings).mock.calls.length;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: settingsKeys.settings });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(vi.mocked(loadSettings).mock.calls.length).toBeGreaterThan(reads);
+    expect(cached()?.sidebarTabs).toEqual(["agent", "tasks", "pulls"]);
+    expect(result.current.tabs).toEqual(["agent", "tasks", "pulls"]);
+  });
+
+  it("restores disk's triple after two writes reject in order", async () => {
+    const { result, cached } = setup();
+    await waitFor(() => expect(cached()).toBeDefined());
+    const rejects: ((e: Error) => void)[] = [];
+    const rejecting = () =>
+      new Promise<AppSettings>((_resolve, reject) => {
+        rejects.push(reject);
+      });
+    vi.mocked(saveSettingsPatch)
+      .mockImplementationOnce(rejecting)
+      .mockImplementationOnce(rejecting);
+    act(() => result.current.apply(TAGS));
+    act(() => result.current.apply(ISSUES));
+    await waitFor(() => expect(rejects).toHaveLength(2));
+    await act(async () => rejects[0](new Error("disk")));
+    expect(cached()?.sidebarTabs).toEqual(ISSUES);
+    await act(async () => rejects[1](new Error("disk")));
+    expect(cached()?.sidebarTabs).toEqual(["changes", "history", "pulls"]);
   });
 });

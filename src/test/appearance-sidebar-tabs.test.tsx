@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppearanceSection } from "@/features/settings/AppearanceSection";
@@ -9,6 +9,7 @@ import {
   saveSettingsPatch,
 } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { settingsKeys } from "@/lib/settings/queries";
 import type { SidebarTabs } from "@/lib/sidebar-tabs";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -26,6 +27,7 @@ vi.mock("@/lib/zoom/use-zoom", () => ({
 }));
 
 let stored: AppSettings;
+let client: QueryClient;
 
 beforeEach(() => {
   stored = structuredClone(DEFAULT_SETTINGS);
@@ -47,7 +49,7 @@ async function renderSection(
   stored.hideAi = hideAi;
   // A non-default theme marks the settings read as landed.
   stored.theme = "light";
-  const client = new QueryClient({
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   render(
@@ -84,6 +86,10 @@ async function choose(
   await user.click(await screen.findByRole("option", { name }));
 }
 
+/** The tab icon inside a closed picker's value, never the trigger's caret. */
+const valueIcon = (n: Parameters<typeof picker>[0]) =>
+  picker(n).querySelector('[data-slot="select-value"] svg[aria-hidden]');
+
 describe("Settings → Appearance sidebar tabs", () => {
   it("lays out three named pickers, Reset and the help line", async () => {
     await renderSection();
@@ -94,7 +100,8 @@ describe("Settings → Appearance sidebar tabs", () => {
     expect(picker("Second")).toHaveTextContent("History");
     expect(picker("Third")).toHaveTextContent("Pull Requests");
     // Each closed field shows its tab's icon beside the name.
-    expect(picker("First").querySelector("svg[aria-hidden]")).not.toBeNull();
+    for (const n of ["First", "Second", "Third"] as const)
+      expect(valueIcon(n)).not.toBeNull();
     // Wrapping rows and fluid pickers: nothing carries a fixed width.
     const trigger = picker("First");
     expect(trigger).toHaveClass("w-full");
@@ -219,6 +226,16 @@ describe("Settings → Appearance sidebar tabs", () => {
     await choose(user, "Third", /^History/);
     await waitFor(() => expect(picker("Third")).toHaveTextContent("Pull"));
     expect(status()).toHaveTextContent("");
+    // Retired, not hidden: the saved triple coming back to the line's own
+    // triple (another write) doesn't bring the line back.
+    stored.sidebarTabs = ["changes", "pulls", "history"];
+    act(() => {
+      client.setQueryData<AppSettings>(settingsKeys.settings, (s) =>
+        s ? { ...s, sidebarTabs: stored.sidebarTabs } : s,
+      );
+    });
+    await waitFor(() => expect(picker("Third")).toHaveTextContent("History"));
+    expect(status()).toHaveTextContent("");
   });
 
   describe("with AI features off", () => {
@@ -226,7 +243,8 @@ describe("Settings → Appearance sidebar tabs", () => {
       const user = await renderSection(["agent", "history", "pulls"], true);
       const first = picker("First");
       expect(first).toHaveTextContent("Agent (AI off)");
-      expect(first.querySelector("svg[aria-hidden]")).not.toBeNull();
+      for (const n of ["First", "Second", "Third"] as const)
+        expect(valueIcon(n)).not.toBeNull();
       expect(status()).toHaveTextContent(
         "AI features are off, so the first slot shows Changes until they are back on.",
       );

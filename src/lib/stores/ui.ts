@@ -784,10 +784,14 @@ export interface UiState {
   settingsLeaveGuard: ((resume: () => void) => void) | null;
   setSettingsLeaveGuard: (guard: ((resume: () => void) => void) | null) => void;
 
-  /** Opening a tabbed repository restores the place its tab was left in, when
-   *  it was saved in this folder; opening it again while it is open keeps that
-   *  place and resets only dialogs and one-shots. Any other open lands on
-   *  Changes with a fresh trail.
+  /** Opening a tabbed repository again while it is open, by the exact path
+   *  spelling it is open under, keeps the live place and resets only dialogs
+   *  and one-shots (another spelling of one folder lands fresh). Any other open
+   *  lands on the row's first shown tab with a fresh trail, except a move to
+   *  another folder: one that re-points the departing repository tab keeps that
+   *  tab's trail, and one whose arriving tab has a place saved in that folder
+   *  restores it (on the first shown tab when the place's tab is hidden). A move
+   *  within one folder neither saves nor restores a place.
    *  `bypassLeaveGuard` is for the worktree promote's landing only (it moves off
    *  a folder it is about to delete), never a user's gesture. `onApplied` runs
    *  inside the transition callback after the set: every call reaching that
@@ -892,7 +896,9 @@ export interface UiState {
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
-  /** Open a repo (if not already) and land on its Agent tab. Atomic. */
+  /** Open a repo (if not already) and land on its Agent tab, or on the row's
+   *  first shown tab when Agent is hidden by the time the landing applies, which
+   *  skips `onApplied`: the Agent tab never showed. Atomic. */
   openAgentTab: (target: {
     repoPath: string;
     repoName: string;
@@ -905,9 +911,13 @@ export interface UiState {
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
-  /** Open a repo (if not already) and, when `tab` is given, land on that tab;
-   *  otherwise the current tab stands. Atomic. Unlike openRepo, staying in the
-   *  same repo resets nothing. */
+  /** Open a repo (if not already) and, when `tab` is given, land on that tab,
+   *  or, while that tab is hidden, directly on the row's first shown tab (never
+   *  a saved place's) without running `onApplied`. With no tab, a move to
+   *  another folder lands on its saved place's tab (the first shown tab when
+   *  that is hidden or there is no place), and within one folder the current
+   *  tab stands. Atomic. Unlike openRepo, staying on the same repo path (the
+   *  exact spelling; another spelling of one folder resets) resets nothing. */
   openRepoView: (target: {
     repoPath: string;
     repoName: string;
@@ -1487,6 +1497,11 @@ export const useUiStore = create<UiState>()((set, get) => {
     const { sidebarTabs, navHiddenTabs } = get();
     return shownSidebarTabs(sidebarTabs, navHiddenTabs)[0];
   };
+  // A named destination hidden by the time a held landing applies (Hide AI turned on
+  // during the hold) would show no panel, so it lands on the row's first shown tab
+  // directly, never on a saved place's tab as an untabbed landing can.
+  const shownOrFirst = (tab: RepoTab): RepoTab =>
+    get().navHiddenTabs.includes(tab) ? firstShownTab() : tab;
   // The plain return: the place whole, its trail re-spelled to `repoPath` so the
   // recorder keeps it. A gone lens drops the remote items and re-seeds the current
   // segment as "origin", as restoreNav does, and then arms no board return.
@@ -2159,17 +2174,19 @@ export const useUiStore = create<UiState>()((set, get) => {
           if (target.carryHistory || retabbed)
             armCarryTo(target.repoPath, departure, true, retabbed);
           armAnchorReader(reader);
+          const tab = shownOrFirst("agent");
           set({
             view: "repo",
             previousView: "repo",
             repoPath: target.repoPath,
             repoName: target.repoName,
-            repoTab: "agent",
+            repoTab: tab,
             ...(switchingRepo ? crossRepoReset() : {}),
             ...repointedPatch(retabbed, departure, target.repoPath),
             ...(place ? placeSelectionPatch(place, !lensGone) : {}),
           });
-          target.onApplied?.();
+          // A redirected landing showed nothing the caller asked for.
+          if (tab === "agent") target.onApplied?.();
         }, motion);
       // Held across repos like openPr, which carries the rationale.
       const warm =
@@ -2224,18 +2241,21 @@ export const useUiStore = create<UiState>()((set, get) => {
               firstShownTab(),
             );
           else if (!target.tab && moving) untabbedLanding = firstShownTab();
+          const named = target.tab ? shownOrFirst(target.tab) : null;
           set({
             view: "repo",
             previousView: "repo",
             repoPath: target.repoPath,
             repoName: target.repoName,
-            ...(target.tab ? { repoTab: target.tab } : {}),
+            ...(named ? { repoTab: named } : {}),
             ...(switchingRepo ? crossRepoReset() : {}),
             ...repointedPatch(retabbed, departure, target.repoPath),
             ...(place ? placeSelectionPatch(place, !lensGone) : {}),
             ...(untabbedLanding ? { repoTab: untabbedLanding } : {}),
           });
-          target.onApplied?.();
+          // A redirected landing showed nothing the caller asked for.
+          if (named === target.tab || target.tab === undefined)
+            target.onApplied?.();
         }, motion);
       // Held across repos like openPr, which carries the rationale.
       const warm =

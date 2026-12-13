@@ -862,8 +862,8 @@ test("a catch-form whole-snapshot restore is synchronous but reverts other field
 });
 
 test("both rollback rules leave the catch form's field-only restore alone", () => {
-  // The shape the settings writers ship (useApplyTheme, the composer and
-  // sidebar collapse, useSetHideWhitespace).
+  // A field-only restore in the supported `.catch` syntax; the second-argument
+  // `.then` form has its own fixtures.
   const fieldOnly = [
     "queryClient.setQueryData(settingsKeys.settings, updated);",
     "void saveSettings.mutateAsync(updated).catch(() => {",
@@ -1074,6 +1074,232 @@ test("settings-whole-snapshot-rollback follows optional and wrapped delegation",
     "useMutation({ onError: rollback!, mutationFn: f });",
   ])
     assert.deepEqual(wholeSnapshot([...helper, use].join("\n")), [2], use);
+});
+
+test("settings-whole-snapshot-rollback reports every arm spelling and passes its field-only twin", () => {
+  const write = (value) =>
+    `  queryClient.setQueryData(settingsKeys.settings, ${value});`;
+  const helper = (name, value) => [
+    `function ${name}(current) {`,
+    write(value),
+    "}",
+  ];
+  const spellings = {
+    "catch inline": (v) => [
+      "void save.mutateAsync(u).catch(() => {",
+      write(v),
+      "});",
+    ],
+    "catch by reference": (v) => [
+      ...helper("restore", v),
+      "void save.mutateAsync(u).catch(restore);",
+    ],
+    "onError property": (v) => [
+      "useMutation({",
+      "  onError: () => {",
+      write(v),
+      "  },",
+      "});",
+    ],
+    "onError shorthand": (v) => [
+      "const onError = () => {",
+      write(v),
+      "};",
+      "useMutation({ mutationFn, onError });",
+    ],
+    "onError method": (v) => [
+      "useMutation({",
+      "  onError(e) {",
+      write(v),
+      "  },",
+      "});",
+    ],
+    "delegated call": (v) => [
+      ...helper("rollback", v),
+      "void save.mutateAsync(u).catch(() => rollback(current));",
+    ],
+    "optional delegated call": (v) => [
+      ...helper("rollback", v),
+      "void save.mutateAsync(u).catch(() => rollback?.(current));",
+    ],
+    "wrapped delegation": (v) => [
+      ...helper("rollback", v),
+      "useMutation({ mutationFn: f, onError: rollback as any });",
+    ],
+    "then second argument": (v) => [
+      "void save.mutateAsync(u).then(() => done(), () => {",
+      write(v),
+      "});",
+    ],
+    "then second argument by reference": (v) => [
+      ...helper("restore", v),
+      "void save.mutateAsync(u).then(undefined, restore);",
+    ],
+    "typed delegated call": (v) => [
+      ...helper("rollback", v),
+      "void save.mutateAsync(u).catch(() => rollback<AppSettings>(current));",
+    ],
+    "typed optional delegated call": (v) => [
+      ...helper("rollback", v),
+      "void save.mutateAsync(u).catch(() => rollback?.<AppSettings>(current));",
+    ],
+  };
+  for (const [name, build] of Object.entries(spellings)) {
+    const whole = build("current");
+    const line = whole.findIndex((l) => l.includes("setQueryData")) + 1;
+    assert.deepEqual(wholeSnapshot(whole.join("\n")), [line], name);
+    const fieldOnly = build("{ ...latest, theme: current.theme }").join("\n");
+    assert.deepEqual(wholeSnapshot(fieldOnly), [], `${name} (field-only)`);
+  }
+});
+
+test("settings-whole-snapshot-rollback reads a snapshot off an asserted receiver", () => {
+  const inOnError = (value) =>
+    [
+      "useMutation({ onError: (_e, _v, ctx) =>",
+      `  queryClient.setQueryData(settingsKeys.settings, ${value}) });`,
+    ].join("\n");
+  for (const value of [
+    "(ctx as SaveContext).previous",
+    "(ctx!).previous",
+    "ctx!.previous",
+    "(ctx satisfies Context).previous",
+    "(ctx as SaveContext)?.previous",
+    "(ctx as SaveContext)!.previous",
+    "((ctx as SaveContext)!)?.previous",
+    "(ctx?.saved as SaveContext)?.previous as AppSettings",
+  ])
+    assert.deepEqual(wholeSnapshot(inOnError(value)), [2], value);
+  for (const value of [
+    "{ ...latest, theme: (ctx as SaveContext).previous.theme }",
+    "(ctx as SaveContext).previous()",
+    "(ok ? ctx : other).previous",
+  ])
+    assert.deepEqual(wholeSnapshot(inOnError(value)), [], value);
+});
+
+test("settings-whole-snapshot-rollback cannot see a snapshot read by element access", () => {
+  // A named contract gap: element access is no member chain, so these whole
+  // snapshot writes pass. Teaching the scanner the shape flips this pin.
+  for (const value of [
+    "ctx[key]",
+    "(ctx as SaveContext)[key]",
+    "ctx?.[key]",
+  ]) {
+    const source = [
+      "useMutation({ onError: (_e, _v, ctx) =>",
+      `  queryClient.setQueryData(settingsKeys.settings, ${value}) });`,
+    ].join("\n");
+    assert.deepEqual(wholeSnapshot(source), [], value);
+  }
+});
+
+test("settings-whole-snapshot-rollback reads a typed call, never a comparison", () => {
+  const helper = [
+    "function rollback() {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+    "}",
+  ];
+  const nested =
+    "void save.mutateAsync(u).catch(() => rollback<Record<string, Map<K, V>>>(x));";
+  assert.deepEqual(wholeSnapshot([...helper, nested].join("\n")), [2]);
+  for (const use of [
+    "void save.mutateAsync(u).catch(() => { if (rollback < limit || total > (cap)) log(); });",
+    "void save.mutateAsync(u).catch(() => { if (rollback < limit && total > (cap)) log(); });",
+    "void save.mutateAsync(u).catch(() => log(rollback < a ? b : c > (d)));",
+  ])
+    assert.deepEqual(wholeSnapshot([...helper, use].join("\n")), [], use);
+});
+
+test("settings-whole-snapshot-rollback reads only `.then`'s second argument as a failure arm", () => {
+  // A whole-snapshot write on the SUCCESS path is no rollback.
+  const success = [
+    "void save.mutateAsync(u).then(() => {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+    "}, () => toastError(e));",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(success), []);
+  const single = [
+    "void save.mutateAsync(u).then(() =>",
+    "  queryClient.setQueryData(settingsKeys.settings, current),",
+    ");",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(single), []);
+  const delegated = [
+    "function rollback() {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+    "}",
+    "void save.mutateAsync(u).then(ok, () => rollback());",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(delegated), [2]);
+  assert.throws(
+    () => wholeSnapshot("void save.mutateAsync(u).then(ok, () => {"),
+    /unclosed `\.then\(` argument/,
+  );
+});
+
+test("settings-whole-snapshot-rollback passes a field-only literal built in the arm's own block", () => {
+  const inCatch = (...body) =>
+    ["void save.mutateAsync(u).catch(() => {", ...body, "});"].join("\n");
+  const restore =
+    "  queryClient.setQueryData(settingsKeys.settings, restored);";
+  for (const decl of [
+    "  const restored = { ...latest, theme: current.theme };",
+    "  const restored: AppSettings = { ...latest, theme: current.theme };",
+    "  const restored = { ...latest, theme: current.theme } as AppSettings;",
+  ])
+    assert.deepEqual(wholeSnapshot(inCatch(decl, restore)), [], decl);
+  // Fail closed: a reassignable binding, a snapshot initializer, a declaration
+  // in another block, a shadowing parameter, or one built before the arm.
+  const cases = {
+    let: inCatch(
+      "  let restored = { ...latest, theme: current.theme };",
+      "  restored = current;",
+      restore,
+    ),
+    snapshot: inCatch("  const restored = current;", restore),
+    member: inCatch("  const restored = ctx.previous;", restore),
+    nested: inCatch(
+      "  { const restored = { ...latest, theme: current.theme }; }",
+      restore,
+    ),
+    shadowed: inCatch(
+      "  const restored = { ...latest, theme: current.theme };",
+      "  list.forEach((restored) => queryClient.setQueryData(settingsKeys.settings, restored));",
+    ),
+    beforeArm: [
+      "const restored = { ...latest, theme: current.theme };",
+      "const rollback = () => queryClient.setQueryData(settingsKeys.settings, restored);",
+      "void save.mutateAsync(u).catch(rollback);",
+    ].join("\n"),
+  };
+  for (const [name, source] of Object.entries(cases))
+    assert.notDeepEqual(wholeSnapshot(source), [], name);
+});
+
+test("settings-whole-snapshot-rollback fails closed on an unclosed method or helper", () => {
+  assert.throws(
+    () => wholeSnapshot("useMutation({ onError(e) {"),
+    /unclosed `onError\(` method body/,
+  );
+  const unclosedFunction = [
+    "void save.mutateAsync(u).catch(() => rollback());",
+    "function rollback() {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+  ].join("\n");
+  assert.throws(
+    () => wholeSnapshot(unclosedFunction),
+    /unclosed function rollback body/,
+  );
+  const unclosedConst = [
+    "void save.mutateAsync(u).catch(() => rollback());",
+    "const rollback = () => {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+  ].join("\n");
+  assert.throws(
+    () => wholeSnapshot(unclosedConst),
+    /unclosed declaration of rollback/,
+  );
 });
 
 test("settings-whole-snapshot-rollback ends a declaration's initializer search at its container", () => {

@@ -157,9 +157,12 @@ export function sameSidebarTabs(a: SidebarTabs, b: SidebarTabs): boolean {
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 }
 
-/** What the row shows: a slot whose saved tab is hidden shows the first default
- *  tab that is neither hidden nor already in the row, so the saved pick comes
- *  back when the tab does. Returns `saved` itself when no slot is hidden. */
+/** What the row shows: a slot whose saved tab is hidden shows a stand-in, so
+ *  the saved pick comes back when the tab does. The stand-in is the first
+ *  default tab that is neither hidden nor already in the row, else the first
+ *  such tab in catalog label order, else the saved tab itself; that last arm
+ *  never runs while the catalog holds more free tabs than three slots and the
+ *  hidden set take. Returns `saved` itself when no slot is hidden. */
 export function shownSidebarTabs(
   saved: SidebarTabs,
   hidden: readonly RepoTab[],

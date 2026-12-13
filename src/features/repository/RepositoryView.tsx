@@ -12,7 +12,6 @@ import {
   SidebarSimpleIcon,
   TagIcon,
 } from "@phosphor-icons/react";
-import { useQueryClient } from "@tanstack/react-query";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   type KeyboardEvent,
@@ -95,13 +94,11 @@ import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { useLensGate, useSetRepoLens } from "@/lib/repo-lens/queries";
 import { useScripts, useTaskRepoKeys } from "@/lib/scripts/queries";
 import { taskInScope } from "@/lib/scripts/scope";
-import type { AppSettings } from "@/lib/settings/api";
 import {
-  settingsKeys,
   useAiEnabled,
   useRepoAlias,
-  useSaveSettings,
   useSettings,
+  useSettingsFieldWriter,
 } from "@/lib/settings/queries";
 import { useSidebarTabs } from "@/lib/settings/sidebar-tabs";
 import {
@@ -232,17 +229,26 @@ const RAIL_STOPS: RailStop[] = [0, 1, 2, "more"];
 
 type MoreTabRow = SidebarTabDef & { binding: string | null };
 
+/** The More trigger's accessible name in both modes: the active overflow
+ *  tab's label first (it is what the trigger shows), then what it opens. */
+function moreTabsName(activeLabel: string | null): string {
+  return activeLabel === null ? "More tabs" : `${activeLabel}, more tabs`;
+}
+
 /** The More menu's rows, then the way to change which tabs sit in the row. */
 function MoreMenuItems({
   rows,
   repoTab,
   onSelect,
   onCustomize,
+  customizeBinding,
 }: {
   rows: MoreTabRow[];
   repoTab: RepoTab;
   onSelect: (tab: RepoTab) => void;
   onCustomize: () => void;
+  /** The effective binding of Customize tabs (null = unbound). */
+  customizeBinding: string | null;
 }) {
   return (
     <>
@@ -250,6 +256,7 @@ function MoreMenuItems({
         <DropdownMenuItem
           key={tab}
           onClick={() => onSelect(tab)}
+          aria-current={repoTab === tab ? "page" : undefined}
           aria-keyshortcuts={
             binding === null ? undefined : bindingToAriaKeyshortcuts(binding)
           }
@@ -264,7 +271,21 @@ function MoreMenuItems({
         </DropdownMenuItem>
       ))}
       <DropdownMenuSeparator />
-      <DropdownMenuItem onClick={onCustomize}>Customize tabs…</DropdownMenuItem>
+      <DropdownMenuItem
+        onClick={onCustomize}
+        aria-keyshortcuts={
+          customizeBinding === null
+            ? undefined
+            : bindingToAriaKeyshortcuts(customizeBinding)
+        }
+      >
+        Customize tabs…
+        {customizeBinding !== null && (
+          <DropdownMenuShortcut aria-hidden>
+            {formatBinding(customizeBinding)}
+          </DropdownMenuShortcut>
+        )}
+      </DropdownMenuItem>
     </>
   );
 }
@@ -281,6 +302,7 @@ function SidebarRail({
   onChangeTab,
   onSelectMore,
   onCustomize,
+  customizeBinding,
   moreTabs,
   activeMoreLabel,
   taskRunning,
@@ -292,6 +314,7 @@ function SidebarRail({
   /** Picking a More tab also expands the sidebar — its list is the surface. */
   onSelectMore: (tab: RepoTab) => void;
   onCustomize: () => void;
+  customizeBinding: string | null;
   moreTabs: MoreTabRow[];
   activeMoreLabel: string | null;
   /** A task runs in the open folder and the open tab isn't Tasks. */
@@ -303,9 +326,10 @@ function SidebarRail({
   const shownIndex = shown.indexOf(repoTab);
   const activeStop: RailStop =
     shownIndex === -1 ? "more" : (shownIndex as SidebarSlot);
-  // The roving target follows the active surface until an arrow key moves it:
-  // More opens a menu rather than switching tabs, so focus there has no
-  // selection to derive itself from.
+  // The roving target is the stop that last took focus (Tab, click or arrow),
+  // so a row change under a focused button never moves the stop away from it;
+  // before any focus it follows the active surface. More opens a menu rather
+  // than switching tabs, so focus there has no selection to derive itself from.
   const [focusedStop, setFocusedStop] = useState<RailStop | null>(null);
   const currentStop = focusedStop ?? activeStop;
   const railNav = listKeyboardNav<RailStop>({
@@ -342,6 +366,18 @@ function SidebarRail({
       aria-label="Repository tabs"
       className="flex min-h-0 flex-1 flex-col overflow-y-auto"
       onKeyDownCapture={onKeyDownCapture}
+      // Focus leaving the roving buttons (for the expand control, or the More
+      // menu's portaled popup) drops the roving stop, so the next Tab in lands
+      // on the active surface.
+      onBlur={(e) => {
+        const to = e.relatedTarget;
+        if (
+          !(to instanceof Element) ||
+          !e.currentTarget.contains(to) ||
+          to.closest("[data-rail-tab]") === null
+        )
+          setFocusedStop(null);
+      }}
     >
       {toggle}
       {/* Separates the action from the tab icons so it doesn't read as a
@@ -361,6 +397,7 @@ function SidebarRail({
             aria-current={slot === activeStop ? "page" : undefined}
             aria-label={rowLabel}
             title={railTitle(rowLabel, running)}
+            onFocus={() => setFocusedStop(slot)}
             onClick={() => {
               setFocusedStop(slot);
               onChangeTab(tab);
@@ -384,7 +421,8 @@ function SidebarRail({
               data-rail-tab="more"
               tabIndex={currentStop === "more" ? 0 : -1}
               aria-current={activeStop === "more" ? "page" : undefined}
-              aria-label={moreLabel}
+              aria-label={moreTabsName(activeMoreLabel)}
+              onFocus={() => setFocusedStop("more")}
               onClick={() => setFocusedStop("more")}
               className={cn(
                 RAIL_BUTTON_CLASS,
@@ -406,6 +444,7 @@ function SidebarRail({
             repoTab={repoTab}
             onSelect={onSelectMore}
             onCustomize={onCustomize}
+            customizeBinding={customizeBinding}
           />
         </DropdownMenuContent>
       </DropdownMenu>
@@ -537,8 +576,6 @@ export function RepositoryView() {
   // Sidebar collapse: persisted, and only ever flipped by the user (the toggle,
   // the shortcut, or the palette) — the app never collapses it on their behalf.
   const settings = useSettings();
-  const saveSettings = useSaveSettings();
-  const queryClient = useQueryClient();
   const sidebarCollapsed = settings.data?.sidebarCollapsed ?? false;
   // The empty PR and run panes' nouns name the saved provider until the probe
   // answers.
@@ -580,55 +617,31 @@ export function RepositoryView() {
     startTabTransition(() => setRepoTab(tab));
   }
 
-  /** The one writer for the collapse preference.
-   *  @returns whether it actually changed — false while settings are still
-   *  loading, or when the preference already held `next`. Callers arming
-   *  follow-up work on the transition gate on it. */
-  function setSidebarCollapsed(next: boolean): boolean {
-    const current = settings.data;
-    if (!current || current.sidebarCollapsed === next) return false;
-    // Focus sitting in the sidebar (or in flight to it, mid hand-off) is about
-    // to be hidden (the panels) or unmounted (this mode's toggle, the rail), so
-    // it can't be re-homed until the new mode has rendered its own toggle — arm
-    // the hand-off for that commit rather than focusing a node this flip is
-    // about to take away.
+  // Focus sitting in the sidebar (or in flight to it, mid hand-off) is about to
+  // be hidden (the panels) or unmounted (this mode's toggle, the rail), so it
+  // can't be re-homed until the new mode has rendered its own toggle — arm the
+  // hand-off for that commit rather than focusing a node this flip is about to
+  // take away. A failed write restores synchronously, so the hand-off rides
+  // the rollback's own commit too.
+  const armSidebarHandoff = (collapsed: boolean) => {
     if (
       handoffRef.current ||
       sidebarRef.current?.contains(document.activeElement)
     ) {
-      refocusToggleRef.current = next;
+      refocusToggleRef.current = collapsed;
     }
-    const updated = { ...current, sidebarCollapsed: next };
-    // Patch the cache before persisting: the flip has to land this render, or a
-    // fast double-press reads the stale value and re-issues it — one flip, not
-    // two. A failed write restores the previous value synchronously, so the
-    // hand-off can ride the rollback's own commit.
-    queryClient.setQueryData(settingsKeys.settings, updated);
-    // Awaited in a detached chain rather than a per-call onError: react-query
-    // drops per-call callbacks once the observer has no listeners, and this
-    // writer must keep reporting `changed` synchronously to its callers.
-    void saveSettings.mutateAsync(updated).catch(() => {
-      // Only roll back if this call's change is still the latest: otherwise a
-      // late-failing earlier write would stomp a newer successful one (two
-      // fast presses where the first write rejects after the second lands).
-      const latest = queryClient.getQueryData<AppSettings>(
-        settingsKeys.settings,
-      );
-      if (latest?.sidebarCollapsed !== next) return;
-      if (
-        handoffRef.current ||
-        sidebarRef.current?.contains(document.activeElement)
-      ) {
-        refocusToggleRef.current = !next;
-      }
-      // Only this field: a concurrent settings change keeps its own value.
-      queryClient.setQueryData(settingsKeys.settings, {
-        ...latest,
-        sidebarCollapsed: current.sidebarCollapsed,
-      });
-    });
-    return true;
-  }
+  };
+  /** The one writer for the collapse preference. A second press before the
+   *  re-render asks for the same value the first press already patched into
+   *  the cache, which the writer compares against, so it is a no-op: one
+   *  flip, not two.
+   *  @returns whether it actually changed — false while settings are still
+   *  loading, or when the preference already held `next`. Callers arming
+   *  follow-up work on the transition gate on it. */
+  const setSidebarCollapsed = useSettingsFieldWriter("sidebarCollapsed", {
+    onApply: armSidebarHandoff,
+    onRestore: armSidebarHandoff,
+  });
 
   function toggleSidebar() {
     setSidebarCollapsed(!sidebarCollapsed);
@@ -807,6 +820,7 @@ export function RepositoryView() {
 
   const moreTabs = moreTabRows(shownTabs, hiddenTabs, bindings);
   const activeMore = moreTabs.find((t) => t.tab === repoTab);
+  const customizeBinding = bindings.get("customize-sidebar-tabs") ?? null;
   const tasksDot = taskRunning && repoTab !== "tasks";
   // Tooltip = the action with its effective shortcut appended, e.g. "Collapse
   // sidebar (Ctrl+Shift+B)"; unbound leaves the bare label. `aria-keyshortcuts`
@@ -888,6 +902,7 @@ export function RepositoryView() {
               onChangeTab={changeTab}
               onSelectMore={selectMoreFromRail}
               onCustomize={customizeTabs}
+              customizeBinding={customizeBinding}
               moreTabs={moreTabs}
               activeMoreLabel={activeMore?.label ?? null}
               taskRunning={tasksDot}
@@ -943,7 +958,7 @@ export function RepositoryView() {
                     render={
                       <button
                         type="button"
-                        aria-label="More tabs"
+                        aria-label={moreTabsName(activeMore?.label ?? null)}
                         className={cn(
                           "relative inline-flex h-[calc(100%-1px)] shrink-0 items-center justify-center gap-1 rounded-none border border-transparent px-2 text-xs font-medium whitespace-nowrap text-foreground/60 transition-all hover:text-foreground data-popup-open:text-foreground dark:text-muted-foreground dark:hover:text-foreground [&_svg]:size-4 [&_svg]:shrink-0",
                           activeMore &&
@@ -964,6 +979,7 @@ export function RepositoryView() {
                       repoTab={repoTab}
                       onSelect={changeTab}
                       onCustomize={customizeTabs}
+                      customizeBinding={customizeBinding}
                     />
                   </DropdownMenuContent>
                 </DropdownMenu>

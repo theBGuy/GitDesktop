@@ -633,9 +633,11 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
       const stillValid = (epochAtRequest: number) =>
         gen === clickGen &&
         useUiStore.getState().interactionEpoch === epochAtRequest;
-      // The row reads only once its landing applies (`onApplied`, on every arm
-      // below): a dirty Settings can hold the jump and Keep editing cancel it,
-      // and a superseded landing never applies, so the row stays the retry.
+      // Every arm below marks the row read only through `onApplied`, so it
+      // reads once its landing applies: a dirty Settings can hold the jump and
+      // Keep editing cancel it, a superseded landing never applies, and an
+      // agent or named-tab landing redirected to the first shown tab skips it,
+      // so in each case the row stays the retry.
       if (t.type === "run") {
         openRun({
           ...target,

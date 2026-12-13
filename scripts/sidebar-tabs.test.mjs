@@ -199,10 +199,14 @@ test("the More rows list every other unhidden tab with its binding", () => {
 function assertPicks(mod) {
   const { pickSidebarTab: pick, DEFAULT_SIDEBAR_TABS: def } = mod;
   assert.equal(pick(def, 1, "history"), null, "same tab");
-  assert.deepEqual(pick(def, 0, "pulls"), {
-    next: ["pulls", "history", "changes"],
-    moved: { tab: "changes", slot: 2 },
-  });
+  assert.deepEqual(
+    pick(def, 0, "pulls"),
+    {
+      next: ["pulls", "history", "changes"],
+      moved: { tab: "changes", slot: 2 },
+    },
+    "a held tab swaps with the slot",
+  );
   assert.deepEqual(pick(def, 2, "compare"), {
     next: ["changes", "history", "compare"],
     moved: null,
@@ -269,5 +273,5 @@ test("each mutant fails its named assertion", async () => {
     /saved tab when none qualifies/,
   );
   const noSwap = await importMutated("next[other] = saved[slot];", "");
-  assert.throws(() => assertPicks(noSwap), assert.AssertionError);
+  assert.throws(() => assertPicks(noSwap), /a held tab swaps with the slot/);
 });

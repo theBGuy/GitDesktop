@@ -1,8 +1,9 @@
 // A failed sidebar-collapse write restores ONLY sidebarCollapsed onto the
 // cache's latest value, so a settings change made meanwhile (a sidebar-tab pick)
-// survives; and the latest-write guard still skips the restore once a newer
-// collapse change has started. RepositoryView over the real settings hooks, a
-// seeded cache and the mocked settings api, every panel stubbed.
+// survives; the restore is disk's value, never an older optimistic one; a
+// newer collapse change is never rolled back; and a settings read landing
+// mid-write never flips the sidebar back. RepositoryView over the real settings
+// hooks, a seeded cache and the mocked settings api, every panel stubbed.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -13,7 +14,8 @@ import {
   type AppSettings,
   DEFAULT_SETTINGS,
   loadSettings,
-  saveSettingsMerged,
+  type SettingsPatch,
+  saveSettingsPatch,
 } from "@/lib/settings/api";
 import { settingsKeys } from "@/lib/settings/queries";
 import type { SidebarTabs } from "@/lib/sidebar-tabs";
@@ -100,10 +102,10 @@ beforeEach(() => {
   vi.mocked(loadSettings).mockImplementation(async () =>
     structuredClone(stored),
   );
-  vi.mocked(saveSettingsMerged).mockReset();
-  vi.mocked(saveSettingsMerged).mockImplementation(async (s) => {
-    stored = structuredClone(s);
-    return structuredClone(s);
+  vi.mocked(saveSettingsPatch).mockReset();
+  vi.mocked(saveSettingsPatch).mockImplementation(async (patch) => {
+    stored = { ...stored, ...structuredClone(patch) };
+    return structuredClone(stored);
   });
   act(() => {
     useUiStore.setState({
@@ -139,7 +141,7 @@ function host() {
  *  the save to have started. */
 function deferredReject() {
   let reject: ((e: Error) => void) | null = null;
-  vi.mocked(saveSettingsMerged).mockImplementationOnce(
+  vi.mocked(saveSettingsPatch).mockImplementationOnce(
     () =>
       new Promise((_resolve, r) => {
         reject = r;
@@ -148,6 +150,24 @@ function deferredReject() {
   return async (e: Error) => {
     await waitFor(() => expect(reject).not.toBeNull());
     await act(async () => reject?.(e));
+  };
+}
+
+/** A save the test resolves by hand, landing the patch on disk. */
+function deferredResolve() {
+  let resolve: (() => void) | null = null;
+  vi.mocked(saveSettingsPatch).mockImplementationOnce(
+    (patch: SettingsPatch) =>
+      new Promise((r) => {
+        resolve = () => {
+          stored = { ...stored, ...structuredClone(patch) };
+          r(structuredClone(stored));
+        };
+      }),
+  );
+  return async () => {
+    await waitFor(() => expect(resolve).not.toBeNull());
+    await act(async () => resolve?.());
   };
 }
 
@@ -182,5 +202,46 @@ describe("RepositoryView's sidebar-collapse rollback", () => {
     await reject(new Error("disk"));
     expect(writes).not.toHaveBeenCalled();
     expect(cached()?.sidebarCollapsed).toBe(false);
+  });
+
+  it("keeps the collapse on screen while a read lands mid-write", async () => {
+    const user = userEvent.setup();
+    const { client, cached } = host();
+    const resolve = deferredResolve();
+    await user.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    const reads = vi.mocked(loadSettings).mock.calls.length;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: settingsKeys.settings });
+      // A task for react-query's batched notify to render what the read left.
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(vi.mocked(loadSettings).mock.calls.length).toBeGreaterThan(reads);
+    expect(cached()?.sidebarCollapsed).toBe(true);
+    expect(
+      screen.getByRole("button", { name: "Expand sidebar" }),
+    ).toBeInTheDocument();
+    await resolve();
+    await waitFor(() => expect(stored.sidebarCollapsed).toBe(true));
+    expect(cached()?.sidebarCollapsed).toBe(true);
+    expect(
+      screen.getByRole("button", { name: "Expand sidebar" }),
+    ).toBeInTheDocument();
+  });
+
+  it("restores disk's state after two writes reject in order", async () => {
+    const user = userEvent.setup();
+    const { cached } = host();
+    const rejectFirst = deferredReject();
+    await user.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    const rejectSecond = deferredReject();
+    await user.click(screen.getByRole("button", { name: "Expand sidebar" }));
+    await rejectFirst(new Error("disk"));
+    expect(cached()?.sidebarCollapsed).toBe(false);
+    await rejectSecond(new Error("disk"));
+    expect(cached()?.sidebarCollapsed).toBe(false);
+    expect(stored.sidebarCollapsed).toBe(false);
+    expect(
+      screen.getByRole("button", { name: "Collapse sidebar" }),
+    ).toBeInTheDocument();
   });
 });

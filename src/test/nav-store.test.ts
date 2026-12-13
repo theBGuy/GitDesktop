@@ -1359,11 +1359,19 @@ describe("hidden tabs", () => {
     expect(st().repoTab).toBe("changes");
   });
 
-  it("an agent landing while hidden is current until left; un-hiding prunes nothing", () => {
+  it("an agent landing while hidden lands on the row's first shown tab", () => {
     enterRepo();
     st().setNavHiddenTabs(["agent"]);
     st().setRepoTab("issues");
     st().openAgentTab({ repoPath: REPO, repoName: "alpha" });
+    expect(st().repoTab).toBe("changes");
+  });
+
+  it("an agent stop while hidden is current until left; un-hiding prunes nothing", () => {
+    enterRepo();
+    st().setNavHiddenTabs(["agent"]);
+    st().setRepoTab("issues");
+    st().setRepoTab("agent");
     expect(tabs()).toEqual(["changes", "issues", "agent"]);
     st().setRepoTab("tags");
     expect(tabs()).toEqual(["changes", "issues", "tags"]);
@@ -3490,7 +3498,7 @@ describe("re-pointed boundaries in the trail", () => {
         ]);
       }
       const place = capturePlace(from, null, noAnchor);
-      const pruned = placePatch(place, true, ["changes"], "changes").navHistory;
+      const pruned = placePatch(place, true, ["changes"], "pulls").navHistory;
       expect(pruned?.segments.map((x) => x.entries.length)).toEqual([1, 1]);
       expect(marks(pruned as NavHistory)).toEqual(["-", true]);
       const replaced = placePatch(place, true, ["history"], "changes");
