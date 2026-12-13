@@ -322,6 +322,17 @@ describe("find bar", () => {
       await user.keyboard("{Enter}");
       expect(status()).toHaveTextContent("2 of 3");
       expect(setsSinceMark()).toEqual(new Set([FIND_HIGHLIGHT_CURRENT]));
+      // The current highlight holds the second match's own range, not just a
+      // count that moved.
+      const lastSet = (name: string): Range[] => [
+        ...(registry.set.mock.calls.filter((c) => c[0] === name).at(-1)?.[1] ??
+          []),
+      ];
+      const every = lastSet(FIND_HIGHLIGHT);
+      expect(every).toHaveLength(3);
+      const current = lastSet(FIND_HIGHLIGHT_CURRENT);
+      expect(current).toHaveLength(1);
+      expect(current[0]).toBe(every[1]);
       await user.keyboard("{Backspace}");
       expect(setsSinceMark()).toEqual(
         new Set([FIND_HIGHLIGHT, FIND_HIGHLIGHT_CURRENT]),
