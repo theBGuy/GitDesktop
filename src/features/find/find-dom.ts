@@ -7,7 +7,8 @@ import {
 } from "./find-text";
 
 /** The class `<Markdown>` puts on its body root: find searches only prose
- *  under it. `scripts/find-in-page.test.mjs` pins it against markdown.tsx. */
+ *  under it. `src/test/find-in-page-markdown-root.test.tsx` renders the real
+ *  component against it. */
 export const FIND_PROSE_SELECTOR = ".markdown-body";
 
 /** Tags that start a block of their own: a match never crosses one. The

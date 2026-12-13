@@ -53,6 +53,7 @@ import {
   refreshFailed,
   splitInfiniteFailure,
 } from "@/features/conversations/remote-section-state";
+import { useFindFromFilter } from "@/features/find/use-find-scope";
 import { useCommitCommentsGate } from "@/features/pulls/CommitComments";
 import { isConflictedEntry } from "@/features/repository/bulk-row-targets";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
@@ -887,6 +888,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   }
 
   useHotkeyAction("focus-filter", () => filterRef.current?.focus());
+  const findFromFilter = useFindFromFilter();
 
   // Derived commit lists — memoized so the per-render .flat()/.filter()/.map()
   // allocations don't churn (they feed the list + selection gating on every
@@ -2616,6 +2618,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     <div className="border-b p-2">
       <Input
         ref={filterRef}
+        onKeyDown={findFromFilter}
         value={filterText}
         onChange={(e) => {
           // Clearing the box returns to filtering the loaded pages.

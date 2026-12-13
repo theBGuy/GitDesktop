@@ -49,7 +49,7 @@ import {
   unregisterScope,
 } from "./find-store";
 
-// Defined in find-dom.ts (the engine and its script pin read it there).
+// Defined in find-dom.ts, where the engine reads it.
 export { FIND_PROSE_SELECTOR } from "./find-dom";
 
 export interface FindScopeOptions {

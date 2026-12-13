@@ -55,6 +55,7 @@ import {
   DATE_ONLY,
   formatFieldDate,
 } from "@/features/conversations/ProjectFieldValues";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { useAppForm } from "@/lib/form";
 import {
@@ -76,6 +77,7 @@ import { fromOtherModal } from "@/lib/hotkeys/open-modal";
 import { useRovingRows } from "@/lib/list-keyboard-nav";
 import { pendingWriteReason } from "@/lib/offline-writes";
 import { useConfirm } from "@/lib/stores/confirm";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
@@ -190,6 +192,7 @@ function canManage(
  * no chrome.
  */
 export function ProjectStatusStrip({
+  findKey,
   updates,
   truncated,
   viewerLogin,
@@ -199,6 +202,8 @@ export function ProjectStatusStrip({
   onDelete,
   onFocusLost,
 }: {
+  /** Identity of the project whose updates the strip shows, for find's scope. */
+  findKey: string;
   /** Newest first, as GitHub reads them. */
   updates: ProjectStatusUpdate[];
   /** GitHub holds older updates than these. */
@@ -278,6 +283,11 @@ export function ProjectStatusStrip({
     return () => cancelAnimationFrame(frame);
   }, [pendingGone, pendingIndex]);
 
+  const find = useFindScope({
+    scopeKey: findKey,
+    available: expanded && updates.length > 0,
+    rowPad: "px-3",
+  });
   const latest = updates[0];
   if (latest === undefined) return null;
   const summary = plainFirstLine(latest.body);
@@ -319,8 +329,11 @@ export function ProjectStatusStrip({
 
   return (
     <section
+      ref={find.paneRef}
+      tabIndex={-1}
+      onKeyDown={find.onPaneKeyDown}
       aria-label="Project status"
-      className="mb-2 shrink-0 border-b pb-1.5 text-[11px]"
+      className="mb-2 shrink-0 border-b pb-1.5 text-[11px] outline-none"
     >
       <button
         ref={toggleRef}
@@ -356,10 +369,15 @@ export function ProjectStatusStrip({
           <RelativeTime date={latest.createdAt} />
         </span>
       </button>
+      {find.bar}
       {expanded && (
         // Scrolls at its own edge rather than pushing the board off screen: GitHub
         // answers with up to 25 updates, each with a note of any length.
-        <div id={historyId} className="mt-1 max-h-72 overflow-y-auto">
+        <div
+          ref={find.rootRef}
+          id={historyId}
+          className="mt-1 max-h-72 overflow-y-auto"
+        >
           <div
             ref={listRef}
             role="list"
@@ -963,6 +981,7 @@ export function ProjectStatusSection({
   /** Where focus goes when a delete empties the strip. */
   onFocusLost: () => void;
 }) {
+  const visitKey = useRepoVisitKey(repoPath);
   const read = useProjectStatusUpdates(repoPath, projectId, enabled);
   const createUpdate = useCreateProjectStatusUpdate();
   const updateUpdate = useUpdateProjectStatusUpdate();
@@ -1034,6 +1053,7 @@ export function ProjectStatusSection({
         <ProjectStatusStrip
           // A new project's history starts folded.
           key={projectId}
+          findKey={`${visitKey}:${projectId}`}
           updates={read.data.updates}
           truncated={read.data.truncated}
           viewerLogin={viewer?.login ?? null}

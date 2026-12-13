@@ -922,7 +922,8 @@ the last list up, with a line above it saying it couldn't refresh.
   how many match ("2 of 13"). The open file's diff stays where it is while you type.
   Press {{key:enter}} to open the first match, or {{key:down}} to move into the list.
   {{kbd:focus-filter}} focuses the field while focus is in the file list or the diff,
-  and from anywhere on the **Compare** tab while it lists files; it expands a collapsed
+  and from anywhere on the **Compare** tab while it lists files (except in a commit's
+  comments, where it opens find if there's text to search); it expands a collapsed
   list first. {{key:escape}} or the field's clear button empties it. Your text stays as
   you move from one commit, comparison or pull request to the next (from stash to
   stash while the stashes dialog is open), and a collapsed list shows a funnel while a
@@ -5058,18 +5059,26 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   {{kbd:back-to-repositories}} back to repositories · {{kbd:focus-filter}} focus the
   filter, or find in the page while you're reading (see *Find in page* below).
 - **Find in page — {{kbd:find-in-page}}.** Search the text of the release notes, the pull
-  request, issue or discussion conversation (local and Jira ones included), a README in
-  **Explore**, the description of a Dependabot alert, a security advisory or a GitLab
-  finding{{ai}}, an agent's replies in a session, plan or research run{{/ai}} or the
-  guide section you're reading.{{ai}} In an agent conversation find searches the agent's
-  replies; your prompts and the tool steps are not searched.{{/ai}} Every match is
+  request, issue or discussion conversation (local and Jira ones included), the comments
+  listed under a commit, a project's status update history, a README in **Explore**, the
+  description of a Dependabot alert, a security advisory or a GitLab finding{{ai}}, the
+  AI review you run on a pull request, an agent's replies in a session, plan or research
+  run{{/ai}} or the guide section you're reading.{{ai}} In an agent conversation
+  find searches the agent's replies; your prompts and the tool steps are not searched.
+  In an AI review it searches the review you ran; saved earlier reviews are not
+  searched.{{/ai}} Every match is
   highlighted and the bar counts them ("2 of 13"); {{key:enter}} / {{key:shift+enter}}
   in the field, or {{key:f3}} / {{key:shift+f3}} outside a text box, move to the next or
   previous match, and {{key:escape}} in the bar or the pane you're reading closes the bar
   unless a menu, popup or preview card is open. {{kbd:focus-filter}} opens find too from
   anywhere in the pane you're reading, its comment box included, or when you press it a
   second time from the list filter; where there is no list filter (this guide,
-  **Explore**, or a tab with the sidebar collapsed) it opens find from anywhere. On a pane
+  **Explore**, the **Projects** tab, or any tab but **Compare** with the sidebar
+  collapsed) it opens find unless a file list or its diff has focus. There,
+  {{kbd:focus-filter}} goes to the file filter. While **Compare** lists files, this
+  applies across the tab except in a commit's comments, where the shortcut opens find
+  if there's text to search. To search a reading pane from a file list or its diff,
+  use {{kbd:find-in-page}} or press {{key:f3}} outside a text box. On a pane
   with no text to search (a code scanning alert{{ai}}, or a run the agent hasn't answered
   yet{{/ai}}), find stays out of the way and {{kbd:focus-filter}} does its usual job,
   focusing the list filter where the screen has one. With the bar closed, {{key:f3}} /

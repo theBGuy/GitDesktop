@@ -43,6 +43,7 @@ import {
   WHITESPACE_COMPOSER_HELD,
   whitespaceComposerOpen,
 } from "@/features/diff/whitespace-mode";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { usePrCapabilities } from "@/features/pulls/usePrCapabilities";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { diffLines, type splitUnifiedDiff } from "@/lib/git/diff-split";
@@ -75,6 +76,7 @@ import {
   pendingWriteReason,
 } from "@/lib/offline-writes";
 import { useSetHideWhitespace } from "@/lib/settings/hide-whitespace";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { useKeyedEntityState } from "@/lib/use-keyed-entity-state";
@@ -588,6 +590,20 @@ export function CommitComments({
   // render that shows an answer; the loading edge sets the floor in a layout
   // effect, whose re-render lands before the collapsed frame paints.
   const paneRef = useRef<HTMLDivElement>(null);
+  const visitKey = useRepoVisitKey(repoPath);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:${commitIdentity}`,
+    available: enabled && !held && !stale && comments.data !== undefined,
+    rowPad: "px-3",
+  });
+  const findPaneRef = find.paneRef;
+  const setPaneNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      paneRef.current = node;
+      findPaneRef(node);
+    },
+    [findPaneRef],
+  );
   const answeredHeight = useRef<number | null>(null);
   const [loadingFloor, setLoadingFloor] = useState<number | null>(null);
   const listLoading = enabled && comments.data === undefined && notice === null;
@@ -871,8 +887,13 @@ export function CommitComments({
   const cap = PANE_CAP[hostScrolls ? "scrolling" : "fixed"];
   return (
     <div
-      ref={paneRef}
-      className={cn("flex min-h-0 shrink-0 flex-col border-t", cap.className)}
+      ref={setPaneNode}
+      tabIndex={-1}
+      onKeyDown={find.onPaneKeyDown}
+      className={cn(
+        "flex min-h-0 shrink-0 flex-col border-t outline-none",
+        cap.className,
+      )}
       // Capped like `max-h`, live, so a window shrink mid-load can't let the
       // floor outgrow the pane's cap.
       style={
@@ -881,6 +902,7 @@ export function CommitComments({
           : undefined
       }
     >
+      {find.bar}
       <div
         ref={listRef}
         tabIndex={-1}
@@ -898,7 +920,7 @@ export function CommitComments({
           className="px-0 pb-0"
         />
         {comments.data !== undefined && (
-          <>
+          <div ref={find.rootRef} className="space-y-4">
             {whole.map((c) => (
               <Thread
                 key={c.id}
@@ -1048,7 +1070,7 @@ export function CommitComments({
                 No comments on this commit yet.
               </p>
             )}
-          </>
+          </div>
         )}
         {/* The empty line's exact element, so its arrival swaps in place. */}
         {comments.data === undefined && notice === null && (
