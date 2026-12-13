@@ -73,6 +73,7 @@ import {
 import { useEditorCloseLanding } from "@/features/conversations/Thread";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { JiraIssueSidebar } from "@/features/issues/JiraIssueSidebar";
 import { ISSUE_SWITCH_LOADING_REASON } from "@/features/issues/RemoteIssueViewParts";
 import { clipTitleFromText } from "@/lib/clip-title";
@@ -125,6 +126,7 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
@@ -1802,6 +1804,12 @@ export function JiraIssueView({
     !!details.data &&
     !details.isPlaceholderData;
   const jumpRef = useThreadJumpHotkeys(threadActive);
+  const visitKey = useRepoVisitKey(repoPath);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:${issueIdentity}`,
+    available: threadActive,
+    rowPad: "px-4",
+  });
   // The composer sits below the thread AND the sidebar, so reaching it by Tab
   // means crossing the whole rail — this is the keyboard route past it. Enabled
   // only while the box is actually on screen, and only for the view that owns
@@ -1847,9 +1855,11 @@ export function JiraIssueView({
       ref={(node) => {
         hostRef(node);
         focusHost.current = node;
+        find.paneRef(node);
       }}
       tabIndex={-1}
       className="flex h-full flex-col outline-none"
+      onKeyDown={find.onPaneKeyDown}
     >
       {content}
     </div>
@@ -2110,8 +2120,12 @@ export function JiraIssueView({
             flex MAIN axis, so in the column the body would otherwise floor at its
             thread's full height and push a scrollbar onto the document. */}
         <div className="flex min-w-0 flex-1 flex-col @max-2xl/jira-detail:min-h-0">
+          {find.bar}
           <ConversationScrollArea ref={jumpRef} className="flex-1">
-            <div className={cn("space-y-4 p-4", PLACEHOLDER_FADE, staleDim)}>
+            <div
+              ref={find.rootRef}
+              className={cn("space-y-4 p-4", PLACEHOLDER_FADE, staleDim)}
+            >
               <div className="border-b pb-3">
                 {issue.descriptionMd.trim() ? (
                   <Markdown>{issue.descriptionMd}</Markdown>

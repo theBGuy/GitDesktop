@@ -95,6 +95,7 @@ import { useMentionCandidates } from "@/features/conversations/useMentionCandida
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import type { LineWidget } from "@/features/diff/DiffSurface";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { AssigneesPopover } from "@/features/issues/IssueMetaPickers";
 import { JiraRefRow } from "@/features/issues/JiraRefRow";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
@@ -295,6 +296,7 @@ import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { queuedMergeKey, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
@@ -3638,6 +3640,12 @@ export function RemotePrView({
     !detailsStale &&
     feedReady;
   const jumpRef = useThreadJumpHotkeys(threadActive);
+  const visitKey = useRepoVisitKey(repoPath);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:${hold.shownKey}`,
+    available: threadActive,
+    rowPad: "px-4",
+  });
   // Every term the composer itself is gated on rides here too.
   useFocusCommentAction(() => composerRef.current?.focus(), {
     threadActive,
@@ -3666,6 +3674,15 @@ export function RemotePrView({
       hostRef(node);
     },
     [hostRef],
+  );
+  // The framed host is also find's pane root; the resolve host is not.
+  const findPaneRef = find.paneRef;
+  const setFramedNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      setHostNode(node);
+      findPaneRef(node);
+    },
+    [setHostNode, findPaneRef],
   );
   // A landing (mount, or an `<Activity>` show, which replays this setup) takes
   // focus that was lost: a reveal leaves it on the hidden tab's control.
@@ -3800,9 +3817,10 @@ export function RemotePrView({
   // held PR showed. The resolve view replaces the sections: host node, no frame.
   const framed = (content: ReactNode) => (
     <div
-      ref={setHostNode}
+      ref={setFramedNode}
       tabIndex={-1}
       className="flex h-full flex-col outline-none"
+      onKeyDown={find.onPaneKeyDown}
       {...heldParentProps(hold.holding)}
     >
       {/* Busy only during a hold, whose inert frame blocks edits through the field;
@@ -5074,6 +5092,7 @@ export function RemotePrView({
           ))}
         </div>
       </header>
+      {find.bar}
 
       <PrMergeabilityBanner
         arm={bannerArm}
@@ -5231,7 +5250,7 @@ export function RemotePrView({
             ref={jumpRef}
             className="flex-1"
           >
-            <div className="space-y-4 p-4">
+            <div ref={find.rootRef} className="space-y-4 p-4">
               <div className="group space-y-1 border-b pb-3">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">

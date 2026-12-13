@@ -1,19 +1,43 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
   fireEvent,
-  render,
+  render as rtlRender,
   screen,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { type ComponentProps, useDeferredValue } from "react";
+import {
+  type ComponentProps,
+  type ReactElement,
+  type ReactNode,
+  useDeferredValue,
+  useState,
+} from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ConversationListPanel,
   LANDING_RING_CLASS,
 } from "@/features/conversations/ConversationListPanel";
 import { detailKeyOf } from "@/features/conversations/detail-key";
+import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+
+// The panel's filter input reads the effective key bindings (settings).
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: vi.fn(async () => structuredClone(DEFAULT_SETTINGS)),
+}));
+
+function QueryWrapper({ children }: { children: ReactNode }) {
+  const [client] = useState(
+    () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  );
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}
+
+/** Every render (and its rerenders) under a QueryClient. */
+const render = (ui: ReactElement) => rtlRender(ui, { wrapper: QueryWrapper });
 
 type Item = { id: string; title: string };
 type PanelProps = ComponentProps<

@@ -48,6 +48,7 @@ import { useLocalConversation } from "@/features/conversations/useLocalConversat
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { copyText } from "@/lib/clipboard";
 import {
   forgeFeatureReady,
@@ -64,6 +65,7 @@ import {
 } from "@/lib/issues/queries";
 import { useJiraLink, useJiraPermissions } from "@/lib/jira/queries";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { useToastClearance } from "@/lib/use-toast-clearance";
@@ -155,6 +157,12 @@ export function LocalIssueView({
   const threadActive =
     selectedIssue?.kind === "local" && selectedIssue.id === id && !!issue;
   const jumpRef = useThreadJumpHotkeys(threadActive);
+  const visitKey = useRepoVisitKey(repoPath);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:local-issue:${id}`,
+    available: threadActive,
+    rowPad: "px-4",
+  });
   // The palette's route to the comment box. Only the view that owns the
   // selection answers — the mounted one lags it through a switch.
   useHotkeyAction(
@@ -268,7 +276,12 @@ export function LocalIssueView({
   }
 
   return (
-    <div className="flex h-full flex-col">
+    <div
+      ref={find.paneRef}
+      tabIndex={-1}
+      className="flex h-full flex-col outline-none"
+      onKeyDown={find.onPaneKeyDown}
+    >
       <header className="space-y-2 border-b px-4 py-3">
         <DetailTitleRow heading={issue.title}>
           <PlanIssueButton title={issue.title} body={issue.body} />
@@ -375,9 +388,10 @@ export function LocalIssueView({
           </div>
         )}
       </header>
+      {find.bar}
 
       <ConversationScrollArea ref={jumpRef} className="flex-1">
-        <div className="space-y-4 p-4">
+        <div ref={find.rootRef} className="space-y-4 p-4">
           <div className="group flex items-start justify-between gap-2 border-b pb-3">
             <div className="min-w-0 flex-1">
               {issue.body.trim() ? (

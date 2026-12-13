@@ -3,7 +3,7 @@ import {
   GitForkIcon,
   StarIcon,
 } from "@phosphor-icons/react";
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
@@ -16,8 +16,10 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { rateLimitClause } from "@/lib/forge-backoff";
 import {
   useForkRepoByName,
@@ -61,6 +63,7 @@ export function ExploreDetail({
   features,
   ownedNamespaces,
   onClone,
+  detailRef,
 }: {
   provider: ForgeProvider;
   repo: ForgeSearchRepo | null;
@@ -70,18 +73,27 @@ export function ExploreDetail({
    *  capability-only gate). */
   ownedNamespaces: readonly string[];
   onClone: (target: ExploreCloneTarget) => void;
+  /** The detail content alone, never the find row: the search field's Enter
+   *  focuses its first enabled button. */
+  detailRef: RefObject<HTMLDivElement | null>;
 }) {
   if (!repo) {
     return (
-      <Empty className="border-none">
-        <EmptyHeader>
-          <EmptyTitle>Select a repository</EmptyTitle>
-          <EmptyDescription>
-            Pick a repository from the list to preview its README and clone,
-            fork, or star it.
-          </EmptyDescription>
-        </EmptyHeader>
-      </Empty>
+      // overflow-hidden contains the content's natural height (vendored Root
+      // is `relative`-only), so a long README can't leak a window scrollbar.
+      <ScrollArea className="min-w-0 flex-1 overflow-hidden">
+        <div ref={detailRef}>
+          <Empty className="border-none">
+            <EmptyHeader>
+              <EmptyTitle>Select a repository</EmptyTitle>
+              <EmptyDescription>
+                Pick a repository from the list to preview its README and clone,
+                fork, or star it.
+              </EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        </div>
+      </ScrollArea>
     );
   }
   return (
@@ -93,6 +105,7 @@ export function ExploreDetail({
       features={features}
       ownedNamespaces={ownedNamespaces}
       onClone={onClone}
+      detailRef={detailRef}
     />
   );
 }
@@ -103,12 +116,14 @@ function ExploreDetailBody({
   features,
   ownedNamespaces,
   onClone,
+  detailRef,
 }: {
   provider: ForgeProvider;
   repo: ForgeSearchRepo;
   features: ForgeProviderFeatures | undefined;
   ownedNamespaces: readonly string[];
   onClone: (target: ExploreCloneTarget) => void;
+  detailRef: RefObject<HTMLDivElement | null>;
 }) {
   const label = providerLabel(provider);
   // A repo already in a namespace of yours is never a valid fork target — hidden,
@@ -155,6 +170,14 @@ function ExploreDetailBody({
     repo.defaultBranch,
     canReadme,
   );
+  // The pane holds the find row above its own scroller: the reveal never
+  // scrolls anything above the pane root.
+  const find = useFindScope({
+    // The README read's own identity: a new default branch is a new document.
+    scopeKey: `${provider}:${repo.fullName}:${repo.defaultBranch}`,
+    available: canReadme && !readme.isPending && Boolean(readme.data),
+    rowPad: "px-4",
+  });
 
   async function toggleStar() {
     try {
@@ -217,174 +240,192 @@ function ExploreDetailBody({
   const star = starParts(repo.stars ?? null);
 
   return (
-    <div className="flex flex-col gap-4 p-4">
-      <div className="space-y-2">
-        <div className="flex items-start gap-2">
-          <h2
-            className="min-w-0 flex-1 truncate font-heading text-sm font-medium"
-            title={repo.fullName}
-          >
-            {repo.fullName}
-          </h2>
-        </div>
-        {(repo.private || repo.fork || repo.archived) && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {repo.private && (
-              <Badge variant="secondary" className="text-[10px]">
-                Private
-              </Badge>
-            )}
-            {repo.fork && (
-              <Badge variant="secondary" className="text-[10px]">
-                Fork
-              </Badge>
-            )}
-            {repo.archived && (
-              <Badge variant="secondary" className="text-[10px]">
-                Archived
-              </Badge>
-            )}
-          </div>
-        )}
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-          {star && (
-            // role="img" prunes the icon AND the number, so the label carries
-            // both the count and its unit.
-            <span
-              role="img"
-              aria-label={star.label}
-              title={star.label}
-              className="flex items-center gap-0.5 tabular-nums"
-            >
-              <StarIcon className="size-3" aria-hidden />
-              {star.text}
-            </span>
-          )}
-          {repo.language && <span>{repo.language}</span>}
-          {repo.updatedAt && parseableDate(repo.updatedAt) && (
-            <span>
-              updated <RelativeTime date={repo.updatedAt} />
-            </span>
-          )}
-        </div>
-        {repo.description && (
-          <p className="text-xs/relaxed text-foreground/90">
-            {repo.description}
-          </p>
-        )}
-      </div>
+    <div
+      ref={find.paneRef}
+      tabIndex={-1}
+      onKeyDown={find.onPaneKeyDown}
+      className="flex min-h-0 min-w-0 flex-1 flex-col outline-none"
+    >
+      {find.bar}
+      {/* overflow-hidden contains the content's natural height (vendored Root
+          is `relative`-only), so a long README can't leak a window scrollbar. */}
+      <ScrollArea className="min-h-0 flex-1 overflow-hidden">
+        <div ref={detailRef}>
+          <div className="flex flex-col gap-4 p-4">
+            <div className="space-y-2">
+              <div className="flex items-start gap-2">
+                <h2
+                  className="min-w-0 flex-1 truncate font-heading text-sm font-medium"
+                  title={repo.fullName}
+                >
+                  {repo.fullName}
+                </h2>
+              </div>
+              {(repo.private || repo.fork || repo.archived) && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {repo.private && (
+                    <Badge variant="secondary" className="text-[10px]">
+                      Private
+                    </Badge>
+                  )}
+                  {repo.fork && (
+                    <Badge variant="secondary" className="text-[10px]">
+                      Fork
+                    </Badge>
+                  )}
+                  {repo.archived && (
+                    <Badge variant="secondary" className="text-[10px]">
+                      Archived
+                    </Badge>
+                  )}
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                {star && (
+                  // role="img" prunes the icon AND the number, so the label carries
+                  // both the count and its unit.
+                  <span
+                    role="img"
+                    aria-label={star.label}
+                    title={star.label}
+                    className="flex items-center gap-0.5 tabular-nums"
+                  >
+                    <StarIcon className="size-3" aria-hidden />
+                    {star.text}
+                  </span>
+                )}
+                {repo.language && <span>{repo.language}</span>}
+                {repo.updatedAt && parseableDate(repo.updatedAt) && (
+                  <span>
+                    updated <RelativeTime date={repo.updatedAt} />
+                  </span>
+                )}
+              </div>
+              {repo.description && (
+                <p className="text-xs/relaxed text-foreground/90">
+                  {repo.description}
+                </p>
+              )}
+            </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <Button
-          size="sm"
-          onClick={() =>
-            onClone({
-              provider,
-              cloneUrl: repo.cloneUrl,
-              name: repo.name,
-            })
-          }
-        >
-          Clone
-        </Button>
-        {canFork && (
-          <DisabledReasonButton
-            size="sm"
-            variant="outline"
-            onClick={onFork}
-            disabled={forkHeldReason !== undefined}
-            reason={forkHeldReason}
-          >
-            {forkPending.pending && !forkPending.paused ? (
-              <>
-                <Spinner />
-                Forking…
-              </>
-            ) : (
-              <>
-                <GitForkIcon />
-                Fork
-              </>
-            )}
-          </DisabledReasonButton>
-        )}
-        {canStar && (
-          // Disabled until the starred state resolves — toggling on `undefined`
-          // would always star (`!undefined === true`).
-          <DisabledReasonButton
-            size="sm"
-            variant="outline"
-            aria-pressed={starLoaded ? isStarred : undefined}
-            disabled={!starLoaded}
-            reason={starHeldReason}
-            onClick={toggleStar}
-          >
-            <StarIcon weight={isStarred ? "fill" : "regular"} />
-            {isStarred ? "Unstar" : "Star"}
-          </DisabledReasonButton>
-        )}
-        {repo.webUrl && (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => repo.webUrl && openExternalUrl(repo.webUrl)}
-          >
-            <ArrowSquareOutIcon />
-            View on {label}
-          </Button>
-        )}
-      </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                onClick={() =>
+                  onClone({
+                    provider,
+                    cloneUrl: repo.cloneUrl,
+                    name: repo.name,
+                  })
+                }
+              >
+                Clone
+              </Button>
+              {canFork && (
+                <DisabledReasonButton
+                  size="sm"
+                  variant="outline"
+                  onClick={onFork}
+                  disabled={forkHeldReason !== undefined}
+                  reason={forkHeldReason}
+                >
+                  {forkPending.pending && !forkPending.paused ? (
+                    <>
+                      <Spinner />
+                      Forking…
+                    </>
+                  ) : (
+                    <>
+                      <GitForkIcon />
+                      Fork
+                    </>
+                  )}
+                </DisabledReasonButton>
+              )}
+              {canStar && (
+                // Disabled until the starred state resolves — toggling on `undefined`
+                // would always star (`!undefined === true`).
+                <DisabledReasonButton
+                  size="sm"
+                  variant="outline"
+                  aria-pressed={starLoaded ? isStarred : undefined}
+                  disabled={!starLoaded}
+                  reason={starHeldReason}
+                  onClick={toggleStar}
+                >
+                  <StarIcon weight={isStarred ? "fill" : "regular"} />
+                  {isStarred ? "Unstar" : "Star"}
+                </DisabledReasonButton>
+              )}
+              {repo.webUrl && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => repo.webUrl && openExternalUrl(repo.webUrl)}
+                >
+                  <ArrowSquareOutIcon />
+                  View on {label}
+                </Button>
+              )}
+            </div>
 
-      {/* The card is the only confirmation while the pane is mounted (the toast
+            {/* The card is the only confirmation while the pane is mounted (the toast
           that would otherwise carry it fires once this pane is gone), so it has to
           announce itself. Mounted unconditionally: a live region created together
           with its text announces unreliably, so the region pre-exists and only its
           CONTENT changes, and `sr-only` keeps the empty state out of layout. */}
-      <div
-        role="status"
-        className={
-          forked
-            ? "space-y-2 border border-success/40 bg-success/10 p-3"
-            : "sr-only"
-        }
-      >
-        {forked && (
-          <>
-            <p className="text-xs font-medium">Forked to {forked.fullName}</p>
-            {!forked.ready && (
-              <p className="text-[11px] text-muted-foreground">
-                {FORK_NOT_READY}
-              </p>
-            )}
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() =>
-                onClone({
-                  provider,
-                  cloneUrl: forked.cloneUrl,
-                  // Use the fork's OWN name, not repo.name: GitHub renames a
-                  // colliding fork (rust → rust-1), so the local folder must
-                  // follow the fork's actual name segment.
-                  name: forked.fullName.split("/").pop() ?? repo.name,
-                })
+            <div
+              role="status"
+              className={
+                forked
+                  ? "space-y-2 border border-success/40 bg-success/10 p-3"
+                  : "sr-only"
               }
             >
-              Clone the fork
-            </Button>
-          </>
-        )}
-      </div>
+              {forked && (
+                <>
+                  <p className="text-xs font-medium">
+                    Forked to {forked.fullName}
+                  </p>
+                  {!forked.ready && (
+                    <p className="text-[11px] text-muted-foreground">
+                      {FORK_NOT_READY}
+                    </p>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      onClone({
+                        provider,
+                        cloneUrl: forked.cloneUrl,
+                        // Use the fork's OWN name, not repo.name: GitHub renames a
+                        // colliding fork (rust → rust-1), so the local folder must
+                        // follow the fork's actual name segment.
+                        name: forked.fullName.split("/").pop() ?? repo.name,
+                      })
+                    }
+                  >
+                    Clone the fork
+                  </Button>
+                </>
+              )}
+            </div>
 
-      {canReadme && (
-        <>
-          <hr className="border-border" />
-          <ReadmeSection
-            loading={readme.isPending}
-            content={readme.data ?? null}
-          />
-        </>
-      )}
+            {canReadme && (
+              <>
+                <hr className="border-border" />
+                <div ref={find.rootRef}>
+                  <ReadmeSection
+                    loading={readme.isPending}
+                    content={readme.data ?? null}
+                  />
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      </ScrollArea>
     </div>
   );
 }

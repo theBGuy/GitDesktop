@@ -58,6 +58,7 @@ import {
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
+import { useFindScope } from "@/features/find/use-find-scope";
 import {
   sortTimeline,
   type TimelineEntry,
@@ -151,6 +152,7 @@ import { lensKey, useRepoLens } from "@/lib/repo-lens/queries";
 import { useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { refuseIfSwitched, repoNameFromPath } from "@/lib/stores/notifications";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
@@ -624,6 +626,12 @@ export function RemoteIssueView({
   // skeleton rows.
   const threadActive = isSelectedIssue && !!issue && !detailsStale && feedReady;
   const jumpRef = useThreadJumpHotkeys(threadActive);
+  const visitKey = useRepoVisitKey(repoPath);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:${shownIdentity}`,
+    available: threadActive,
+    rowPad: "px-4",
+  });
   // The composer sits below the thread AND the sidebar, so reaching it by Tab
   // means crossing the whole rail — this is the keyboard route past it. Enabled
   // only while the box is actually on screen.
@@ -709,9 +717,11 @@ export function RemoteIssueView({
       ref={(node) => {
         hostRef(node);
         focusHost.current = node;
+        find.paneRef(node);
       }}
       tabIndex={-1}
       className="@container/issue-detail h-full outline-none"
+      onKeyDown={find.onPaneKeyDown}
       {...heldParentProps(hold.holding)}
     >
       <HeldFrame
@@ -1747,13 +1757,14 @@ export function RemoteIssueView({
             flex MAIN axis, so in the column the body would otherwise floor at its
             thread's full height and push a scrollbar onto the document. */}
         <div className="flex min-w-0 flex-1 flex-col @max-2xl/issue-detail:min-h-0">
+          {find.bar}
           {/* Keyed so a newly shown issue opens at its top. */}
           <ConversationScrollArea
             key={shownIdentity}
             ref={jumpRef}
             className="flex-1"
           >
-            <div className="space-y-4 p-4">
+            <div ref={find.rootRef} className="space-y-4 p-4">
               <div className="group space-y-1">
                 <p className="flex items-center gap-2 text-xs">
                   <AuthorAvatar

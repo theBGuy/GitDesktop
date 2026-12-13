@@ -14,7 +14,6 @@ import {
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Select,
   SelectContent,
@@ -265,19 +264,14 @@ export function ExploreScreen() {
             />
           )}
         </div>
-        {/* overflow-hidden contains the content's natural height (vendored Root
-            is `relative`-only), so a long README can't leak a window scrollbar. */}
-        <ScrollArea className="min-w-0 flex-1 overflow-hidden">
-          <div ref={detailRef}>
-            <ExploreDetail
-              provider={provider}
-              repo={selected}
-              features={features.data}
-              ownedNamespaces={ownedNamespaces}
-              onClone={setCloneTarget}
-            />
-          </div>
-        </ScrollArea>
+        <ExploreDetail
+          detailRef={detailRef}
+          provider={provider}
+          repo={selected}
+          features={features.data}
+          ownedNamespaces={ownedNamespaces}
+          onClone={setCloneTarget}
+        />
       </div>
 
       <ExploreCloneDialog

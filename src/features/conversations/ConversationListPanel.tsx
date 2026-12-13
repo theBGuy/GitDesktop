@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { useFindFromFilter } from "@/features/find/use-find-scope";
 import { ForgeNotReady } from "@/features/repository/ForgeNotReady";
 import { focusIsLost } from "@/lib/focus-lost";
 import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
@@ -565,6 +566,7 @@ export function ConversationListPanel<
     remoteProbeAnswered,
     remoteErrorSettled,
   } = props;
+  const findFromFilter = useFindFromFilter();
 
   const remoteRow = (item: R) => (
     <button
@@ -950,6 +952,7 @@ export function ConversationListPanel<
           ref={filterRef}
           value={filterText}
           onChange={(e) => onFilterText(e.target.value)}
+          onKeyDown={findFromFilter}
           placeholder="Search by title, #, author, or label"
           className="h-7 min-w-0 flex-1"
           autoComplete="off"

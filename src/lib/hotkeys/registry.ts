@@ -330,6 +330,12 @@ export const ACTIONS = [
     defaultBinding: "mod+f",
   },
   {
+    id: "find-in-page",
+    label: "Find in page",
+    category: "Navigation",
+    defaultBinding: "mod+alt+f",
+  },
+  {
     id: "focus-comment",
     label: "Focus the comment box",
     category: "Navigation",

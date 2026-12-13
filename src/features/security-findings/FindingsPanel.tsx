@@ -51,6 +51,7 @@ import {
   resolveDetailPane,
 } from "@/features/conversations/remote-section-state";
 import { useLoadMoreGuard } from "@/features/conversations/useLoadMoreGuard";
+import { useFindFromFilter } from "@/features/find/use-find-scope";
 import { ForgeNotReady } from "@/features/repository/ForgeNotReady";
 import type {
   BbAnnotationOut,
@@ -2128,6 +2129,7 @@ export function FindingsPanel({
   const queryClient = useQueryClient();
 
   useHotkeyAction("focus-filter", () => filterRef.current?.focus());
+  const findFromFilter = useFindFromFilter();
 
   const query = filterText.trim().toLowerCase();
   const alertsOut = alerts.data;
@@ -2369,6 +2371,7 @@ export function FindingsPanel({
           ref={filterRef}
           value={filterText}
           onChange={(e) => setFilterText(e.target.value)}
+          onKeyDown={findFromFilter}
           placeholder={
             provider
               ? FILTER_PLACEHOLDERS[provider]
