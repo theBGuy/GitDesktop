@@ -1803,7 +1803,7 @@ either way; run it with Git in a terminal if you still want the subtree merge.
 When Git refuses a pull without rebase, a merge or **Update from** another branch because
 the two histories have no commit in common, a toast names both branches and says what to do
 next. Some pulls that Git has to run whole keep Git's own message instead. A merge picked
-in the **Merge** dialog is held there instead, before it runs, unless your branch's merge
+in the **Merge** dialog is held there, before it runs, unless your branch's merge
 options allow unrelated histories and the merge isn't fast-forward only. When it's the
 wrong repository, fix \`origin\` under the repository menu's **Change remote URL…**, or
 check any other remote's URL with \`git remote -v\`. To join two histories on purpose,
@@ -1822,9 +1822,9 @@ top of the new upstream tip (Git skips any whose change the upstream already hol
 dropping leaves them behind. Nothing moves until you answer, uncommitted changes included
 (the check runs before any stash), so cancelling leaves the branch exactly as it was. A drop
 is recorded in **Operation history**, along with the commit your branch was on before it
-ran. Rebase pulls with nothing at risk never ask. And if your branch moves while the
-question is open (a commit made in another window, say), answering is refused so you can
-pull again and see where things stand.
+ran. Rebase pulls with nothing at risk never ask this question. And if your branch moves
+while the question is open (a commit made in another window, say), answering is refused so
+you can pull again and see where things stand.
 
 When the upstream shares no history with your branch and Git has no record of where your
 work started on it, the pull stops before your branch changes and asks, naming the upstream,
