@@ -6,15 +6,16 @@
 // option as its control, and the folds have in-memory mutation controls (the
 // module re-loaded with a fold changed or removed).
 // Group 3: the names shared across files: the two highlight names in
-// highlight-registry.ts and their `::highlight()` rules in App.css, and
-// FIND_PROSE_SELECTOR in find-dom.ts against the class markdown.tsx puts on
-// its body root.
+// highlight-registry.ts and their `::highlight()` rules in App.css.
 // Group 4: the Windows find-key guard in hotkeys.tsx.
 // Group 2: the adopters: outside src/features/find/ and src/test/, only the
 // PANE_HOSTS and FILTER_INPUTS roster files call the find hooks, and every
 // Markdown renderer under src/ is a pane host, sits under one, or is a named
 // non-adopter. How each roster file wires its hook's result in JSX is pinned
 // by scripts/find-in-page-wiring.test.mjs, which reads both rosters from here.
+//
+// src/test/find-in-page-markdown-root.test.tsx checks the prose selector
+// against the rendered Markdown root.
 //
 // find-text.ts is imported straight from `src/` under Node's type stripping
 // (the guards job runs this file with no node_modules), so it stays free of
@@ -32,7 +33,6 @@ import { fileURLToPath } from "node:url";
 
 import * as engine from "../src/features/find/find-text.ts";
 import {
-  literalStrings,
   maskNonCode,
   matchBrace,
   readable,
@@ -68,6 +68,16 @@ function replaceOnce(source, from, to) {
   const parts = lf(source).split(lf(from));
   assert.equal(parts.length, 2, `expected one "${from}" in the source`);
   return parts.join(to);
+}
+
+const DIFF_COLOUR = "(?:\\x1b\\[\\d+m)*";
+/** Matches node's deep-equal diff line for `entry` under `sign` (+ for an
+ *  actual-only entry, - for an expected-only one). Colour codes wrap the sign
+ *  when stderr takes colour (FORCE_COLOR, or a colour terminal). */
+function diffLineRe(sign, entry) {
+  const mark = `${DIFF_COLOUR}${RegExp.escape(sign)}${DIFF_COLOUR}`;
+  const quoted = `'${RegExp.escape(entry)}'`;
+  return new RegExp(`strictly deep-equal[\\s\\S]*\\n${mark}\\s+${quoted}`);
 }
 
 // ---------------------------------------------------------------- group 1
@@ -589,7 +599,6 @@ for (const [name, args, delta] of REVEAL_EDGES) {
 // ---------------------------------------------------------------- group 3
 
 const REGISTRY_FILE = "src/features/find/highlight-registry.ts";
-const DOM_FILE = "src/features/find/find-dom.ts";
 const CSS_FILE = "src/App.css";
 const MARKDOWN_FILE = "src/components/markdown/markdown.tsx";
 
@@ -623,36 +632,6 @@ function pinHighlightRules(registry, css) {
   }
 }
 
-/** The selector is one class, and markdown.tsx carries it as a whitespace
- *  separated token of a string literal or template text in code, read through
- *  the mask, so comments and JSX text never count. A token touching a `${...}`
- *  substitution is not whole (the runtime class runs on into the value), so
- *  the text character on each side of a substitution is replaced with `$`,
- *  which no class token holds, before splitting; the mask keeps `${` and its
- *  closing brace, and blanks them everywhere but template substitutions. */
-function pinProseSelector(dom, markdown) {
-  const selector = exportedString(dom, DOM_FILE, "FIND_PROSE_SELECTOR");
-  const m = /^\.([A-Za-z][\w-]*)$/.exec(selector);
-  assert.ok(m, `${DOM_FILE}: FIND_PROSE_SELECTOR must be one class`);
-  const text = lf(markdown);
-  const masked = maskNonCode(text, true);
-  // Code units, so indices match the mask's.
-  const chars = text.split("");
-  const cut = (at) => {
-    if (chars[at] !== undefined && /\S/.test(chars[at])) chars[at] = "$";
-  };
-  for (const open of masked.matchAll(/\$\{/g)) {
-    cut(open.index - 1);
-    cut(matchBrace(masked, open.index + 1) + 1);
-  }
-  assert.ok(
-    literalStrings(chars.join(""), masked).some((s) =>
-      s.split(/\s+/).includes(m[1]),
-    ),
-    `${MARKDOWN_FILE}: no class string carries ${m[1]}`,
-  );
-}
-
 test("the highlight names match their App.css rules", () => {
   pinHighlightRules(readSource(REGISTRY_FILE), readSource(CSS_FILE));
 });
@@ -660,7 +639,10 @@ test("the highlight names match their App.css rules", () => {
 test("control: a highlight rule without its underline fails the pin", () => {
   const registry = readSource(REGISTRY_FILE);
   const css = readSource(CSS_FILE);
-  for (const name of ["gd-find", "gd-find-current"]) {
+  for (const [name, message] of [
+    ["gd-find", /::highlight\(gd-find\) must underline/],
+    ["gd-find-current", /::highlight\(gd-find-current\) must underline/],
+  ]) {
     const header = `::highlight(${name}) {`;
     const at = css.indexOf(header);
     assert.ok(at >= 0, `${CSS_FILE}: no ${header}`);
@@ -674,6 +656,7 @@ test("control: a highlight rule without its underline fails the pin", () => {
           registry,
           css.slice(0, at) + stripped + css.slice(close),
         ),
+      message,
       name,
     );
   }
@@ -695,81 +678,29 @@ test("control: a renamed or commented-out rule fails the pin", () => {
     "/* ::highlight(gd-find) */ .x {",
   );
   const otherName = replaceOnce(registry, '"gd-find"', '"gd-found"');
-  assert.throws(() => pinHighlightRules(registry, renamed));
-  assert.throws(() => pinHighlightRules(registry, commented));
-  assert.throws(() => pinHighlightRules(otherName, css));
-});
-
-test("FIND_PROSE_SELECTOR matches the class markdown.tsx puts on its body", () => {
-  pinProseSelector(readSource(DOM_FILE), readSource(MARKDOWN_FILE));
-});
-
-test("control: a renamed body class or selector fails the pin", () => {
-  const dom = readSource(DOM_FILE);
-  const markdown = readSource(MARKDOWN_FILE);
-  const renamedClass = markdown.replaceAll("markdown-body", "markdown-root");
-  assert.notEqual(renamedClass, markdown, "markdown.tsx: no markdown-body");
-  const renamedSelector = replaceOnce(
-    dom,
-    '".markdown-body"',
-    '".markdown-bodies"',
+  assert.throws(
+    () => pinHighlightRules(registry, renamed),
+    /expected one ::highlight\(gd-find-current\)/,
   );
-  assert.throws(() => pinProseSelector(dom, renamedClass));
-  assert.throws(() => pinProseSelector(renamedSelector, markdown));
-  // The old name kept only in a comment does not count.
-  // A hit reaching from a code string's closing quote into a comment does not
-  // count either.
-  for (const tail of [
-    '// className="markdown-body"',
-    'const note = "x"; // was markdown-body "',
-    'f("x" /* markdown-body */ "y");',
-  ]) {
-    const inComment = `${renamedClass}\n${tail}\n`;
-    assert.ok(inComment.includes(tail), "control: no comment tail");
-    assert.throws(() => pinProseSelector(dom, inComment), tail);
-  }
-  // A near name, or the class running on into a substitution, is not the
-  // class.
-  for (const tail of [
-    'const c = "markdown-bodyx";',
-    "const c = `markdown-$" + "{x}`;",
-    "const c = `markdown-body$" + "{x}`;",
-    "const c = `$" + "{x}markdown-body`;",
-    "const c = `a $" + "{x}markdown-body b`;",
-    'const c = "prose markdown-other";',
-  ]) {
-    const other = `${renamedClass}\n${tail}\n`;
-    assert.ok(other.includes(tail), "control: no tail");
-    assert.throws(
-      () => pinProseSelector(dom, other),
-      /no class string carries markdown-body$/,
-      tail,
-    );
-  }
-});
-
-test("a raw quote before the class string, or another quote style, still pins", () => {
-  const dom = readSource(DOM_FILE);
-  const renamedClass = readSource(MARKDOWN_FILE).replaceAll(
-    "markdown-body",
-    "markdown-root",
+  assert.throws(
+    () => pinHighlightRules(registry, commented),
+    /expected one ::highlight\(gd-find\)/,
   );
-  for (const tail of [
-    'const f = () => { return /* " markdown-body */ <div className="markdown-body" />; };',
-    "const c = 'prose markdown-body';",
-    "const c = `markdown-body $" + "{x}`;",
-    "const c = `$" + "{x} markdown-body`;",
-    "const c = `a $" + "{`n$" + "{y}`} markdown-body`;",
-  ]) {
-    const other = `${renamedClass}\n${tail}\n`;
-    assert.ok(other.includes(tail), "control: no tail");
-    pinProseSelector(dom, other);
-  }
+  assert.throws(
+    () => pinHighlightRules(otherName, css),
+    /expected one ::highlight\(gd-found\)/,
+  );
 });
 
 test("an unreadable or empty source fails", () => {
-  assert.throws(() => readSource("src/features/find/missing-file.ts"));
-  assert.throws(() => exportedString("", "empty", "FIND_HIGHLIGHT"));
+  assert.throws(
+    () => readSource("src/features/find/missing-file.ts"),
+    /ENOENT.*missing-file\.ts/,
+  );
+  assert.throws(
+    () => exportedString("", "empty", "FIND_HIGHLIGHT"),
+    /empty: expected one `FIND_HIGHLIGHT`/,
+  );
 });
 
 // ---------------------------------------------------------------- group 4
@@ -843,19 +774,33 @@ test("control: a stop spelling, an early return or a changed key set fails", () 
     "e.cancelBubble = true;",
     "return;",
   ])
-    assert.throws(() =>
-      pinFindKeyGuard(`${source.slice(0, at)}\n${insert}${source.slice(at)}`),
+    assert.throws(
+      () =>
+        pinFindKeyGuard(`${source.slice(0, at)}\n${insert}${source.slice(at)}`),
+      /the find-key guard must never stop propagation or return/,
+      insert,
     );
   // The F7 guard above this one reads Meta too: the anchor takes the next line.
   const meta = "!e.metaKey &&\n      NATIVE_FIND_KEYS.has(";
-  const mutations = [
-    ['"mod+shift+g",', '"mod+shift+h",'],
-    ["isWindows &&", ""],
-    [meta, "NATIVE_FIND_KEYS.has("],
-    [meta, "(!e.metaKey || e.ctrlKey) &&\n      NATIVE_FIND_KEYS.has("],
-  ].map(([from, to]) => replaceOnce(source, from, to));
-  for (const mutated of mutations)
-    assert.throws(() => pinFindKeyGuard(mutated));
+  for (const [from, to, message, label] of [
+    [
+      '"mod+shift+g",',
+      '"mod+shift+h",',
+      diffLineRe("+", "mod+shift+h"),
+      "changed key set",
+    ],
+    ["isWindows &&", "", /the guard is Windows only/, "no Windows check"],
+    [meta, "NATIVE_FIND_KEYS.has(", /the guard needs Meta up/, "no Meta check"],
+    [
+      meta,
+      "(!e.metaKey || e.ctrlKey) &&\n      NATIVE_FIND_KEYS.has(",
+      /the guard's condition is one conjunction/,
+      "Ctrl bypasses Meta",
+    ],
+  ]) {
+    const mutated = replaceOnce(source, from, to);
+    assert.throws(() => pinFindKeyGuard(mutated), message, label);
+  }
 });
 
 // ---------------------------------------------------------------- group 2
@@ -880,6 +825,9 @@ const PANE_HOSTS = [
   "src/features/security-findings/FindingDetailView.tsx",
   "src/features/research/ResearchView.tsx",
   "src/features/plan/PlanView.tsx",
+  "src/features/pulls/PrReviewPanel.tsx",
+  "src/features/pulls/CommitComments.tsx",
+  "src/features/projects/ProjectStatusStrip.tsx",
 ];
 const FILTER_INPUTS = [
   "src/features/conversations/ConversationListPanel.tsx",
@@ -887,6 +835,7 @@ const FILTER_INPUTS = [
   "src/features/discussions/DiscussionsPanel.tsx",
   "src/features/security-findings/FindingsPanel.tsx",
   "src/features/sessions/SessionList.tsx",
+  "src/features/history/HistoryPanel.tsx",
 ];
 
 /** Files outside the find module and the tests that call either hook;
@@ -926,11 +875,11 @@ const UNDER_HOST = {
     "src/features/pulls/RemotePrView.tsx",
   "src/features/pulls/PendingReviewBar.tsx":
     "src/features/pulls/RemotePrView.tsx",
-  "src/features/pulls/PrReviewPanel.tsx": "src/features/pulls/RemotePrView.tsx",
-  "src/features/pulls/ReviewHistory.tsx": "src/features/pulls/RemotePrView.tsx",
+  "src/features/pulls/ReviewHistory.tsx":
+    "src/features/pulls/PrReviewPanel.tsx",
   "src/features/pulls/ReviewThreads.tsx": "src/features/pulls/RemotePrView.tsx",
   "src/features/pulls/ThoughtsDisclosure.tsx":
-    "src/features/pulls/RemotePrView.tsx",
+    "src/features/pulls/PrReviewPanel.tsx",
   "src/features/sessions/AgentNarration.tsx":
     "src/features/sessions/SessionConversation.tsx",
   "src/features/sessions/AgentTranscript.tsx":
@@ -943,11 +892,7 @@ const NON_ADOPTERS = {
   "src/features/diff/MarkdownPreview.tsx":
     "the diff pane's preview; diff find is a separate surface",
   "src/features/projects/BoardCard.tsx": "a board card, not a reading pane",
-  "src/features/projects/ProjectStatusStrip.tsx":
-    "a one-update strip over the board",
   "src/features/projects/TableCell.tsx": "a table cell, not a reading pane",
-  "src/features/pulls/CommitComments.tsx":
-    "commit comments in History and Compare, beside a diff",
   "src/features/updates/WhatsNew.tsx": "the release-notes dialog",
 };
 
@@ -1271,6 +1216,10 @@ test("control: a listed host without its useFindScope call fails the roster", ()
       "useOtherScope(",
     );
     const callers = hookCallers({ [file]: mutated });
-    assert.throws(() => assert.deepEqual(callers, roster), file);
+    assert.throws(
+      () => assert.deepEqual(callers, roster),
+      diffLineRe("-", file),
+      file,
+    );
   }
 });
