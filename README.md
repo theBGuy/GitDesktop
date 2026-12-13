@@ -394,11 +394,11 @@ on a commit's files, in Compare, on a pull request's Files and Commits tabs,
 on local pull requests, in View stashes, in Recover lost work and in an
 agent session's changes, type in the field above the list, or press
 `Ctrl`/`⌘`+`F` while the list or the diff has focus, or anywhere on the
-Compare tab while it lists files. Every such list can also group its files
-by directory, with collapsible folders and arrow keys that walk the rows and
-fold or unfold the focused folder; one choice is remembered for all of them.
-When a commit's comments have focus and text to search, the shortcut opens
-find. Commits are dated by when they were written (the author date), so a
+Compare tab while it lists files. When a commit's comments have focus and
+text to search, the shortcut opens find. Every such file list can also group
+its files by directory, with collapsible folders and arrow keys that walk the
+rows and fold or unfold the focused folder; one choice is remembered for all
+of them. Commits are dated by when they were written (the author date), so a
 range you rebase or reword keeps its dates, and the commit detail names the
 committed date too when the two are a minute or more apart.
 
