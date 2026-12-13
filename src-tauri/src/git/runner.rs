@@ -531,6 +531,9 @@ async fn run_git_spawn(
     // Also covers the credential helpers git spawns in turn, and puts the login-shell
     // PATH on hooks, filter drivers, ssh and by-name helpers.
     crate::agent::sanitize_child_env(&mut cmd);
+    // A launch environment's `GIT_CONFIG` would narrow every `git config` read to one file,
+    // hiding the scopes git itself applies to the merges the app guards.
+    cmd.env_remove("GIT_CONFIG");
     // Git for Windows gates long-path support on core.longpaths — the OS
     // LongPathsEnabled flag alone is not enough (probe-proven). Per-invocation so
     // the user's own git config is never mutated; other platforms ignore the key.
@@ -2581,5 +2584,83 @@ mod tree_kill_tests {
             "the released holder never exited"
         );
         remove_when_free(dir);
+    }
+}
+
+#[cfg(test)]
+mod git_config_removal_tests {
+    use crate::source_scan::{first_failing, flips, open_text, Scan};
+
+    const SOURCE: &str = include_str!("runner.rs");
+
+    /// Starts of the `env_remove` receivers whose statement carries an attribute.
+    fn attributed_removals(scan: &Scan) -> Vec<usize> {
+        struct Find<'a>(&'a Scan, Vec<usize>);
+        impl<'ast> syn::visit::Visit<'ast> for Find<'_> {
+            fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+                if call.method == "env_remove" && !call.attrs.is_empty() {
+                    self.1.push(self.0.range_of(&*call.receiver).start);
+                }
+                syn::visit::visit_expr_method_call(self, call);
+            }
+        }
+        let mut find = Find(scan, Vec::new());
+        syn::visit::Visit::visit_file(&mut find, scan.ast());
+        find.1
+    }
+
+    /// Every production git child loses `GIT_CONFIG`: an unconditional removal after
+    /// `sanitize_child_env` and before the caller's `envs`, which may set it on purpose.
+    fn git_config_removal(scan: &Scan) -> Result<(), String> {
+        let removes = scan
+            .methods("env_remove")
+            .filter(|m| m.args_are(&["\"GIT_CONFIG\""]));
+        let gated = attributed_removals(scan);
+        let ungated = removes.filter(|m| !gated.contains(&m.at().start));
+        first_failing(&[
+            (!removes.is_empty(), "removes GIT_CONFIG"),
+            (!ungated.is_empty(), "outside any cfg"),
+            (
+                scan.ordered(&[&scan.reach("sanitize_child_env"), &ungated]),
+                "after sanitize_child_env",
+            ),
+            (
+                scan.ordered(&[&ungated, &scan.methods("envs")]),
+                "before the caller's envs",
+            ),
+        ])
+    }
+
+    #[test]
+    fn every_production_git_child_drops_git_config() {
+        let scan = Scan::of_fn("runner.rs", SOURCE, "run_git_spawn");
+        assert_eq!(git_config_removal(&scan), Ok(()));
+        let open = open_text(&scan);
+        let statement = "    cmd.env_remove(\"GIT_CONFIG\");\n";
+        assert_eq!(open.matches(statement).count(), 1, "one removal statement");
+        flips(
+            &git_config_removal,
+            &scan,
+            &open.replace(statement, ""),
+            "the removal deleted",
+            "removes GIT_CONFIG",
+        );
+        flips(
+            &git_config_removal,
+            &scan,
+            &open.replace(statement, &format!("    #[cfg(test)]\n{statement}")),
+            "the removal gated to test builds",
+            "outside any cfg",
+        );
+        let envs = "    cmd.envs(envs.iter().copied());\n";
+        flips(
+            &git_config_removal,
+            &scan,
+            &open
+                .replace(statement, "")
+                .replace(envs, &format!("{envs}{statement}")),
+            "the removal after the caller's envs",
+            "before the caller's envs",
+        );
     }
 }

@@ -163,6 +163,11 @@ const EXCLUDED = {
     reason:
       "a Vitest harness whose push never reaches the backend; it starts a sibling worktree's push only to test the branch list's foreign-push paint and hold",
   },
+  "test/pull-replay-confirm.test.tsx": {
+    hooks: ["usePush"],
+    reason:
+      "a Vitest harness whose push never reaches the backend; it starts a push only to test the pull replay confirm's fire-time push hold",
+  },
 };
 
 const REFUSE = "refuseWhilePublishing(";

@@ -1,9 +1,11 @@
 import { invoke } from "@/lib/tauri/invoke";
 import type {
   Branch,
+  BranchAncestry,
   BranchDivergence,
+  BranchMergePreview,
   BranchRewriteStatus,
-  MergePreview,
+  RebasePin,
   RemoteBranch,
   RemoteBranchPulls,
   RemoteRenameCheck,
@@ -183,10 +185,19 @@ export const gitMergePreview = (
   repoPath: string,
   branch: string,
   strategy: MergeConflictStrategy,
-) => invoke<MergePreview>("git_merge_preview", { repoPath, branch, strategy });
+) =>
+  invoke<BranchMergePreview>("git_merge_preview", {
+    repoPath,
+    branch,
+    strategy,
+  });
 
-export const gitRebase = (repoPath: string, branch: string) =>
-  invoke<void>("git_rebase", { repoPath, branch });
+export const gitMergeAncestry = (repoPath: string, branch: string) =>
+  invoke<BranchAncestry>("git_merge_ancestry", { repoPath, branch });
+
+// The key is always sent: a pinned run and an unpinned one differ only in it.
+export const gitRebase = (repoPath: string, branch: string, pin?: RebasePin) =>
+  invoke<void>("git_rebase", { repoPath, branch, pin: pin ?? null });
 
 /** Rebases the current branch onto `newBase`, replaying only the commits after
  *  `oldBase` (`oldBase..HEAD`) — the "branched off the wrong branch" fix. */

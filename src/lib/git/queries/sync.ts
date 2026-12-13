@@ -19,6 +19,7 @@ import { isWindows } from "@/lib/hotkeys/binding";
 import { type AppError, isAppError } from "@/lib/tauri/invoke";
 import * as api from "../api";
 import { peekRepoIdentity } from "../repo-identity";
+import type { RebasePin } from "../types";
 import {
   invalidateKeyHealingStraddles,
   keepPreviousDataForKeyAxes,
@@ -109,7 +110,8 @@ export function useMergeAutostash(repo: string) {
 export function useRebaseAutostash(repo: string) {
   return useRepoMutation(
     repo,
-    (branch: string) => api.gitRebaseAutostash(repo, branch),
+    (v: { branch: string; pin?: RebasePin }) =>
+      api.gitRebaseAutostash(repo, v.branch, v.pin),
     {
       // Local git write — never park it offline.
       networkMode: "always",

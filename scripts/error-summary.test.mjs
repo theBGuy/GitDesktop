@@ -2167,3 +2167,121 @@ for (const { kind, name, causes } of MERGE_GUARD_CASES) {
     });
   }
 }
+
+// No shared history. The payloads are the wire strings error.rs pins, verbatim:
+// this suite pins the TS side of the boundary, and Rust's wire tests the other.
+const noShared = await import("@/lib/error-summary");
+const wire = (s) => JSON.parse(s);
+const UNRELATED_ORIGIN = wire(
+  String.raw`{"kind":"unrelatedHistories","message":"main and origin/main share no history\nfatal: refusing to merge unrelated histories","branch":"main","other":"origin/main","remote":"origin","shallow":false,"stderr":"fatal: refusing to merge unrelated histories"}`,
+);
+const UNRELATED_SHALLOW_LOCAL = wire(
+  String.raw`{"kind":"unrelatedHistories","message":"feature and alien share no history\nfatal: refusing to merge unrelated histories","branch":"feature","other":"alien","remote":null,"shallow":true,"stderr":"fatal: refusing to merge unrelated histories"}`,
+);
+const REPLAY_12 = wire(
+  String.raw`{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12,"shallow":false}`,
+);
+const JOIN =
+  "To join two histories on purpose, merge in a terminal with --allow-unrelated-histories.";
+const ORIGIN_HINT = `Wrong repository? Use Repository → Change remote URL… ${JOIN}`;
+const SHALLOW =
+  "This is a shallow clone, which can hide shared history. Run git fetch --unshallow in a terminal, then try again.";
+const GIT_LINE = "fatal: refusing to merge unrelated histories";
+
+test("a no-shared-history refusal names both sides with the origin next step", () => {
+  const p = noShared.presentError(UNRELATED_ORIGIN);
+  assert.equal(p.summary, "main and origin/main share no history");
+  assert.equal(p.label, "No shared history");
+  assert.equal(p.long, true);
+  assert.equal(p.hint, ORIGIN_HINT);
+  assert.equal(p.fullText, `${ORIGIN_HINT}\n\n${GIT_LINE}`);
+});
+
+test("another remote's next step names it and points at git remote -v", () => {
+  const p = noShared.presentError({ ...UNRELATED_ORIGIN, remote: "team/eu" });
+  assert.equal(
+    p.hint,
+    `Wrong repository? Check team/eu's URL with git remote -v. ${JOIN}`,
+  );
+  assert.ok(p.fullText.endsWith(GIT_LINE));
+});
+
+test("a local branch, or a payload with no remote key, gets the join alone", () => {
+  assert.equal(
+    noShared.presentError({ ...UNRELATED_ORIGIN, remote: null }).hint,
+    JOIN,
+  );
+  const { remote: _dropped, ...noRemoteKey } = UNRELATED_ORIGIN;
+  assert.equal(noShared.presentError(noRemoteKey).hint, JOIN);
+});
+
+test("a shallow clone's next step wins whatever remote holds", () => {
+  const local = noShared.presentError(UNRELATED_SHALLOW_LOCAL);
+  assert.equal(local.summary, "feature and alien share no history");
+  assert.equal(local.hint, SHALLOW);
+  assert.ok(local.fullText.endsWith(GIT_LINE));
+  for (const remote of ["origin", "team/eu"]) {
+    assert.equal(
+      noShared.presentError({ ...UNRELATED_SHALLOW_LOCAL, remote }).hint,
+      SHALLOW,
+    );
+  }
+});
+
+test("a no-shared-history payload without names falls back to its message", () => {
+  const p = noShared.presentError({ ...UNRELATED_ORIGIN, branch: 7 });
+  assert.equal(p.summary, "main and origin/main share no history");
+  assert.equal(p.hint, ORIGIN_HINT);
+});
+
+test("the replay refusal presents Rust's sentence under Pull blocked", () => {
+  const p = noShared.presentError(REPLAY_12);
+  assert.equal(p.summary, REPLAY_12.message);
+  assert.equal(p.fullText, REPLAY_12.message);
+  assert.equal(p.label, "Pull blocked");
+  assert.equal(p.long, false);
+  assert.equal(p.hint, undefined);
+});
+
+test("isPullWouldReplay accepts the pinned payloads", () => {
+  const one = wire(
+    String.raw`{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 1 local commit onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":1,"shallow":false}`,
+  );
+  const noUrl = wire(
+    String.raw`{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":null,"branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12,"shallow":true}`,
+  );
+  assert.equal(noShared.isPullWouldReplay(one), true);
+  assert.equal(noShared.isPullWouldReplay(REPLAY_12), true);
+  assert.equal(noShared.isPullWouldReplay(noUrl), true);
+});
+
+test("isPullWouldReplay rejects what the confirm can't act on", () => {
+  const { newTip: _gone, ...noNewTip } = REPLAY_12;
+  const { shallow: _unread, ...noShallow } = REPLAY_12;
+  for (const bad of [
+    { ...REPLAY_12, kind: "pullRebaseWouldDrop" },
+    { ...REPLAY_12, count: 0 },
+    { ...REPLAY_12, count: "12" },
+    { ...REPLAY_12, count: 1.5 },
+    { ...REPLAY_12, remoteUrl: 3 },
+    { ...REPLAY_12, shallow: "false" },
+    noNewTip,
+    noShallow,
+    null,
+  ]) {
+    assert.equal(noShared.isPullWouldReplay(bad), false);
+  }
+});
+
+test("the replay label has one spelling per count", () => {
+  assert.equal(noShared.replayCommitsLabel(1), "Replay 1 commit");
+  assert.equal(noShared.replayCommitsLabel(12), "Replay 12 commits");
+});
+
+test("the shallow constant is the sentence the shallow hint shows", () => {
+  assert.equal(noShared.SHALLOW_HISTORY_HINT, SHALLOW);
+  assert.equal(
+    noShared.presentError(UNRELATED_SHALLOW_LOCAL).hint,
+    noShared.SHALLOW_HISTORY_HINT,
+  );
+});
