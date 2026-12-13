@@ -280,11 +280,11 @@ beside its arrows, and a branch marked Keep local wears a `kept local` chip.
   restore later. A restored branch comes back at its commit without being
   checked out, and a Keep local mark comes back with it.
 - **Advanced merge tooling** ⭐: on Git 2.38+, predicts a merge's result in
-  memory before you commit (fast-forward, already up to date, clean, or
-  exactly which files will conflict), with `--no-ff` and a clearly cautioned
-  auto-resolve strategy (`-X ours/theirs`); GitHub Desktop's merge dialog
-  reports up to date, clean, or a count of conflicted files, with no
-  `--no-ff` or `-X` option. This is the *local* prediction; a remote PR's
+  memory before you commit (fast-forward, already up to date, clean, exactly
+  which files will conflict, or no shared history), with `--no-ff` and a
+  clearly cautioned auto-resolve strategy (`-X ours/theirs`); GitHub Desktop's
+  merge dialog reports up to date, clean, or a count of conflicted files, with
+  no `--no-ff` or `-X` option. This is the *local* prediction; a remote PR's
   conflict state comes from the forge itself, and falls back to this
   prediction only where the forge publishes none.
 - **Change base** ⭐: rebase a branch onto a different base when it was

@@ -7,4 +7,5 @@
   purpose. In a shallow clone it points to `git fetch --unshallow` instead,
   since the missing history can hold the shared commit. Git's own message
   stays under **Details**, and the **Merge** dialog shows the verdict before
-  you run it.
+  you run it. A few pulls that Git has to run whole show only Git's own
+  message.

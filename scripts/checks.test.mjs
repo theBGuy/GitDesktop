@@ -7862,18 +7862,18 @@ test("merge guard resets a receiver at a collection-removal call", () => {
 });
 
 test("merge guard flags an ff-only merge whatever follows its run", () => {
-  const safe =
+  const ffOnly =
     'let mut a = vec!["merge", "--ff-only", "--no-overwrite-ignore", sha];\nrun(&a);\n';
   for (const body of [
-    safe + 'a = vec!["log"];\na.push("--no-ff");',
+    ffOnly + 'a = vec!["log"];\na.push("--no-ff");',
     'let mut a = vec!["merge", "--ff-only", "--no-overwrite-ignore"];\nrun(&a);\na = vec!["status"];\na.push("--ff");',
-    safe + 'a.clear();\na.push("--no-ff");',
-    safe + 'let a = vec!["log", "--no-ff"];\nrun(&a);',
-    safe + 'a = vec!["log", "--no-ff"];',
-    safe + 'if x { a = vec!["log"]; }\na.push("--no-ff");\nrun(&a);',
-    safe + 'if x { a.clear(); }\na.push("--no-ff");\nrun(&a);',
-    safe + 'a.pop();\na.push("--no-ff");',
-    safe + 'a.push("--no-ff");\na = vec!["log"];',
+    ffOnly + 'a.clear();\na.push("--no-ff");',
+    ffOnly + 'let a = vec!["log", "--no-ff"];\nrun(&a);',
+    ffOnly + 'a = vec!["log", "--no-ff"];',
+    ffOnly + 'if x { a = vec!["log"]; }\na.push("--no-ff");\nrun(&a);',
+    ffOnly + 'if x { a.clear(); }\na.push("--no-ff");\nrun(&a);',
+    ffOnly + 'a.pop();\na.push("--no-ff");',
+    ffOnly + 'a.push("--no-ff");\na = vec!["log"];',
   ]) {
     assert.equal(mergeGuardHits(unguarded(body)).length, 1, body);
   }

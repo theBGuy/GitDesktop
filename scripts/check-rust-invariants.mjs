@@ -2815,8 +2815,8 @@ export function checkMergeIgnoredGuard(
   const current = new Map();
   for (const event of events.sort((a, b) => a.pos - b.pos)) {
     let seq = current.get(event.key);
-    // A `.clear()` ends the fold even where it may not run: the dominance pass
-    // still judges an earlier merge against what follows a conditional one.
+    // A `.clear()` ends the fold even where it may not run: what is pushed
+    // after it may fill the verb slot, so it is read as an argv of its own.
     if (event.clear && seq) {
       const { argvInit } = seq;
       seq = [];
