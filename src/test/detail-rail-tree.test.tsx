@@ -962,7 +962,7 @@ describe("where focus lands", () => {
   });
 
   describe("a popup held open past the claim bound", () => {
-    // The popup stays open well past FLIP_CLAIM_MS (500 ms) on a held clock
+    // The popup stays open well past DIALOG_CLAIM_MS (500 ms) on a held clock
     // while the landing's frame loop runs. Kills: an arm bound timed from the
     // flip, which ends the arm before the popup closes and lands nothing.
     const HELD_OPEN_MS = 1500;
@@ -1346,5 +1346,224 @@ describe("order, rollback and filter edits", () => {
     await waitFor(() => expect(folder("a")).not.toBeNull());
     expect(openPath()).toBe("a/x.ts");
     expect(rowOf("a/x.ts")).toHaveAttribute("aria-current", "true");
+  });
+});
+
+describe("a layout change keeps an unpicked open file", () => {
+  // ZBA opens z.ts as a list and a/x.ts as a tree: a rail with no pick that
+  // re-derived its open file from the new order would switch files.
+  // Every open file a rail's DOM held from here on, one per commit that
+  // changed it: a pin that lands after a commit showing another file still
+  // shows that file in that commit.
+  const watchOpen = (name = "a") => {
+    const seen: string[] = [];
+    const main = railEl(name).querySelector("main") as HTMLElement;
+    const note = (records: MutationRecord[]) => {
+      for (const r of records) seen.push(r.oldValue ?? "");
+    };
+    const observer = new MutationObserver(note);
+    observer.observe(main, {
+      attributeFilter: ["data-open-file"],
+      attributeOldValue: true,
+    });
+    return () => {
+      note(observer.takeRecords());
+      observer.disconnect();
+      return [...seen, main.dataset.openFile ?? ""];
+    };
+  };
+  it("a press on one rail moves neither rail's open file", async () => {
+    const user = userEvent.setup();
+    renderTree(
+      <>
+        <TreeRail name="a" files={ZBA} />
+        <TreeRail name="b" files={ZBA} />
+      </>,
+    );
+    expect(openPath("a")).toBe("z.ts");
+    expect(openPath("b")).toBe("z.ts");
+    const seenA = watchOpen("a");
+    const seenB = watchOpen("b");
+    await user.click(toggleOf("a"));
+    await waitFor(() => expect(folder("a", "b")).not.toBeNull());
+    expect(folder("a", "a")).not.toBeNull();
+    expect(openPath("a")).toBe("z.ts");
+    expect(openPath("b")).toBe("z.ts");
+    expect(rowOf("z.ts", "b")).toHaveAttribute("aria-current", "true");
+    expect(picks()).toContain("b:z.ts");
+    expect(seenA()).toEqual(["z.ts"]);
+    expect(seenB()).toEqual(["z.ts"]);
+  });
+
+  it("a cached layout change without a press keeps the open file", async () => {
+    const { client } = renderTree(<TreeRail files={ZBA} />);
+    expect(openPath()).toBe("z.ts");
+    const seen = watchOpen();
+    act(() => client.setQueryData(settingsKeys.settings, TREE));
+    await waitFor(() => expect(folder("a")).not.toBeNull());
+    expect(openPath()).toBe("z.ts");
+    expect(picks()).toEqual(["a:z.ts"]);
+    // The pin keeps the same file open through a second layout change.
+    act(() => client.setQueryData(settingsKeys.settings, DEFAULT_SETTINGS));
+    await waitFor(() => expect(folder("a")).toBeNull());
+    expect(openPath()).toBe("z.ts");
+    expect(seen()).toEqual(["z.ts"]);
+  });
+
+  it("a rail hidden during the flip keeps its open file when shown", async () => {
+    const user = userEvent.setup();
+    const at = (show: boolean) => (
+      <>
+        <TreeRail name="a" files={ZBA} />
+        <TabPanel active={show}>
+          <TreeRail name="b" files={ZBA} />
+        </TabPanel>
+      </>
+    );
+    const v = renderTree(at(true));
+    expect(openPath("b")).toBe("z.ts");
+    const seenB = watchOpen("b");
+    v.rerender(at(false));
+    await user.click(toggleOf("a"));
+    await waitFor(() => expect(folder("a", "a")).not.toBeNull());
+    // A render while hidden, then the show.
+    v.rerender(at(false));
+    v.rerender(at(true));
+    await waitFor(() => expect(folder("a", "b")).not.toBeNull());
+    expect(openPath("b")).toBe("z.ts");
+    expect(picks()).toContain("b:z.ts");
+    expect(seenB()).not.toContain("a/x.ts");
+  });
+
+  it("an entity change in the same commit opens the new entity's own default", () => {
+    const v = renderTree(<TreeRail files={ZBA} entity="one" />);
+    expect(openPath()).toBe("z.ts");
+    act(() => {
+      v.client.setQueryData(settingsKeys.settings, TREE);
+      v.rerender(<TreeRail files={ZBA} entity="two" />);
+    });
+    expect(folder("a")).not.toBeNull();
+    expect(openPath()).toBe("a/x.ts");
+    expect(picks()).toEqual([]);
+  });
+});
+
+describe("an undone flip", () => {
+  let clock: { mockRestore: () => void } | null = null;
+  afterEach(() => {
+    clock?.mockRestore();
+    clock = null;
+  });
+
+  // Kills: a live arm whose target layout was undone before it rendered,
+  // which holds the removal rescue back until its bound runs out.
+  it("a rejected write restored before the tree renders leaves the rescue to land focus", async () => {
+    const now = performance.now();
+    clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.mocked(saveSettingsPatch).mockImplementation(() =>
+      Promise.reject(new Error("disk full")),
+    );
+    // Any settings read hangs, so only the writer's restore answers.
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    const v = renderTree(<TreeRail files={ZBA} />);
+    // Click the same row twice so the press re-pins an already picked path.
+    // The press must commit no change to the rendered layout.
+    fireEvent.click(rowOf("b/y.ts") as HTMLElement);
+    fireEvent.click(rowOf("b/y.ts") as HTMLElement);
+    expect(openPath()).toBe("b/y.ts");
+    focusOn(rowOf("b/y.ts"));
+    // Every layout the toggle showed, one per commit that changed it.
+    const pressed: string[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const r of records) pressed.push(r.oldValue ?? "");
+    });
+    observer.observe(toggleOf(), {
+      attributeFilter: ["aria-pressed"],
+      attributeOldValue: true,
+    });
+    act(() => {
+      dispatchAction("toggle-file-list-tree");
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(saveSettingsPatch).toHaveBeenCalledTimes(1));
+    pressed.push(...observer.takeRecords().map((r) => r.oldValue ?? ""));
+    observer.disconnect();
+    // No commit ever rendered the tree.
+    expect([...pressed, toggleOf().getAttribute("aria-pressed")]).toEqual([
+      "false",
+    ]);
+    expect(folder("a")).toBeNull();
+    expect(document.activeElement).toBe(rowOf("b/y.ts"));
+    v.rerender(<TreeRail files={F("z.ts", "a/x.ts")} />);
+    expect(document.activeElement).toBe(fieldOf());
+  });
+});
+
+describe("a layout carry takes only a path a rail showed", () => {
+  /** A host whose filter outlives its rail, as a pull request's Files filter
+   *  does while another tab of the view shows. */
+  function MaybeRail({ files, mounted }: { files: File[]; mounted: boolean }) {
+    const [picked, setPicked] = useState<string | null>(null);
+    const pick = (path: string) => {
+      pickSpy(`m:${path}`);
+      setPicked(path);
+    };
+    const ordered = useFileListOrder(files);
+    const foldHidden = useFoldHidden("pr-files", "rail-m", "one");
+    const filter = useFileListFilter({
+      scope: "rail-m",
+      files: ordered,
+      settled: true,
+      picked,
+      onPick: pick,
+      defaultHidden: foldHidden,
+    });
+    const tree = useFileListTree({
+      filter,
+      kind: "pr-files",
+      entity: "one",
+      onPick: pick,
+    });
+    return (
+      <section data-rail="m">
+        {mounted ? (
+          <DetailRailRow>
+            <DetailRail ariaLabel="Changed files m" filter={tree.rail}>
+              <div />
+            </DetailRail>
+          </DetailRailRow>
+        ) : null}
+        <main data-open-file={filter.openPath ?? ""} />
+      </section>
+    );
+  }
+
+  it("a filter whose rail never mounted opens its tree default once one mounts", () => {
+    const files = F("a.ts", "src/x.ts");
+    const v = renderTree(<MaybeRail files={files} mounted={false} />);
+    expect(openPath("m")).toBe("a.ts");
+    act(() => v.client.setQueryData(settingsKeys.settings, TREE));
+    v.rerender(<MaybeRail files={files} mounted />);
+    expect(openPath("m")).toBe("src/x.ts");
+    expect(picks()).toEqual([]);
+  });
+
+  it("placeholder rows under a new entity carry nothing into the list that settles with a layout change", () => {
+    useFileFilterStore.setState({ texts: { "rail-a": "src" } });
+    const first = F("README.md", "docs/a.md");
+    const v = renderTree(<TreeRail files={first} entity="A" />);
+    expect(openPath()).toBe("README.md");
+    v.rerender(<TreeRail files={first} entity="B" settled={false} />);
+    act(() => {
+      v.client.setQueryData(settingsKeys.settings, TREE);
+      v.rerender(<TreeRail files={F("README.md", "src/x.ts")} entity="B" />);
+    });
+    expect(folder("src")).not.toBeNull();
+    expect(openPath()).toBe("src/x.ts");
+    expect(picks()).toEqual([]);
   });
 });

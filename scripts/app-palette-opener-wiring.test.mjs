@@ -16,10 +16,22 @@
 // `return` ahead of the read that opens the palette by another expression
 // (`return setPaletteOpen(!paletteOpen);`): the read stays a direct statement
 // and a later `setPaletteOpen(true)` still follows it, so the pin passes.
-// The assignment count also misses a destructuring assignment targeting
-// `paletteOpenerRef.current` (`[paletteOpenerRef.current] = [null]`).
+//
+// The registration scan reads the raw argument, so a comment before the
+// action literal hides a second registration and the pin passes
+// (`useHotkeyAction(/* show */ "command-palette", …)`).
+// The assignment and prop checks match the spelling of `paletteOpenerRef`
+// without resolving its binding, so a local declaration in the callback
+// passes (`const paletteOpenerRef = { current: … }`).
+//
+// The whole-file assignment count also misses a destructuring assignment
+// targeting `paletteOpenerRef.current` (`[paletteOpenerRef.current] = [null]`)
+// and a parenthesized target (`(paletteOpenerRef.current) = null`).
+// It also misses a member target in a for-of loop
+// (`for (paletteOpenerRef.current of [null]) {}`).
 // Both assignment checks miss a space before the dot
-// (`paletteOpenerRef .current = null`) and a non-null assertion
+// (`paletteOpenerRef .current = null`), whitespace or a comment after the dot
+// (`paletteOpenerRef./* clear */current = null`), and a non-null assertion
 // (`paletteOpenerRef.current! = ...`).
 //
 // The prop check misses a later JSX spread that overrides `openerRef` after

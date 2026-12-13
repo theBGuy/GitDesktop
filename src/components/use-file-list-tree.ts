@@ -25,6 +25,7 @@ import {
   type FileListViewMode,
   useFileListViewMode,
 } from "@/lib/settings/file-list-view-mode";
+import { useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 
 export interface FileTreeFolderRow {
@@ -154,21 +155,27 @@ export function useFileListOrder<T extends { path: string }>(files: T[]): T[] {
  * `useFileListFilter`'s `defaultHidden` for a tree rail: whether one of the
  * rail's kept folds hides a path, so a settled list with no pick and no query
  * opens the first file the folds leave showing (`hidden` is undefined in list
- * mode and while this entity keeps no fold). Takes the kind, scope and entity
- * the rail's `useFileListTree` reads, which checks them in development builds.
+ * mode and while this entity keeps no fold), and `layout` lets the filter keep
+ * the open file across a layout change. Takes the kind, scope and entity the
+ * rail's `useFileListTree` reads, which checks them in development builds.
  */
 export function useFoldHidden(
   kind: FileTreeKind,
   scope: string,
   entity: string,
 ): FoldDefault {
-  const mode = useFileListViewMode();
+  const layout = useSettings().data?.fileListViewMode;
   const key = fileTreeKey(kind, scope);
   const stored = useFileTreeStore((s) => storedFolds(s.folds, key));
-  if (mode !== "tree" || stored?.entity !== entity || stored.dirs.size === 0)
-    return { key, entity, hidden: undefined };
+  if (layout !== "tree" || stored?.entity !== entity || stored.dirs.size === 0)
+    return { key, entity, layout, hidden: undefined };
   const { dirs } = stored;
-  return { key, entity, hidden: (path) => hidingFolder(path, dirs) !== null };
+  return {
+    key,
+    entity,
+    layout,
+    hidden: (path) => hidingFolder(path, dirs) !== null,
+  };
 }
 
 export interface FileListTreeOptions<T extends { path: string }> {

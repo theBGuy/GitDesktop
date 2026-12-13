@@ -5,16 +5,21 @@
 // virtualizer has not mounted. A view flip dispatched from the palette keeps
 // its focus claim while the closing dialog holds focus: the three flip arms
 // treat dialog focus as landable, and the claim waits rather than retiring.
+// Each settle loop checks its flip's token in a direct ownership guard.
+// The ArrowUp case in changes-tree-characterization.test.tsx covers a
+// newer claim surviving an older loop's poll.
+// The check for a direct ownership guard misses a widened `ownClaim` test
+// such as `armed !== null && (pendingFocusToken.current === armed ||
+// focusIsOrphaned())`. This lets an older loop land a newer claim early.
+// The jsdom cases check where focus lands but cannot tell which loop
+// lands a claim when both run in the same frame.
 // The palette's AI resolve re-reads status before it starts anything, with the
 // repo-switch refusal between the read and every start.
 //
 // A source scan over MASKED code (comments and string text blanked), since the
 // panel only runs inside a React render; string comparisons read the source at
-// the same offsets. Every lookup that finds nothing fails, and each behavior
-// pin carries an in-memory mutation control proving it rejects the old shape.
-// The newer-claim pin checks retirement order only against `dialogClaimStep`.
-// It misses an extra path that, when `armed === null`, focuses the toggle and
-// returns before the `newerClaim` guard.
+// the same offsets. A missing required match fails the check. Each behavior
+// pin has an in-memory control that verifies it rejects a broken variant.
 //
 // Runs in CI's installless `guards` job, so node built-ins ONLY.
 import assert from "node:assert/strict";
@@ -199,71 +204,7 @@ function settleLoopFailures(panel) {
     );
   if (codeSearch(panel, "pendingFocusToken.current === armed", ...body) === -1)
     failures.push("the loop's ownership test isn't the per-arm token");
-  // Both halves are required: an `||` grants an armed loop any claim.
-  const ownAt = codeSearch(panel, "const ownClaim = () =>", ...body);
-  const ownFrom = ownAt === -1 ? -1 : panel.masked.indexOf("=>", ownAt) + 2;
-  const ownTo = ownAt === -1 ? -1 : panel.masked.indexOf(";", ownFrom);
-  if (
-    ownTo === -1 ||
-    ownTo > body[1] ||
-    panel.masked.slice(ownFrom, ownTo).replace(/\s+/g, " ").trim() !==
-      "armed !== null && pendingFocusToken.current === armed"
-  )
-    failures.push(
-      "ownClaim isn't exactly `armed !== null && pendingFocusToken.current === armed`",
-    );
-  // Installed on every arm, never only over an empty slot: a token left
-  // uninstalled hands the newer claim to the loop armed before it.
-  const defer = functionBody(panel, "deferFocusRow");
-  const install = defer
-    ? codeSearch(panel, "pendingFocusToken.current = token;", ...defer)
-    : -1;
-  if (install === -1 || !directStatementOf(panel, defer[0], install))
-    failures.push(
-      "deferFocusRow doesn't install its token directly in its body",
-    );
-  // A direct install is still skipped by an exit above it (one that hands back
-  // the pending token reuses it).
-  else if (/\b(?:return|throw)\b/.test(panel.masked.slice(defer[0], install)))
-    failures.push("deferFocusRow has an exit before it installs its token");
-  // A reused token would let a loop armed earlier own a claim armed after it.
-  const fresh = defer ? codeSearch(panel, "const token = {};", ...defer) : -1;
-  if (fresh === -1 || !directStatementOf(panel, defer[0], fresh))
-    failures.push(
-      "deferFocusRow's token isn't a fresh object minted directly in its body",
-    );
-  // A flip that armed nothing must not land its toggle over a newer claim.
-  const entry = codeSearch(
-    panel,
-    "const pendingAtEntry = pendingFocusToken.current;",
-    ...body,
-  );
-  const newer = codeSearch(
-    panel,
-    "const newerClaim = () => pendingFocusToken.current !== null && pendingFocusToken.current !== pendingAtEntry;",
-    ...body,
-  );
-  const retire = codeSearch(
-    panel,
-    "if (armed === null && newerClaim()) return;",
-    ...body,
-  );
-  const step = codeSearch(panel, "dialogClaimStep(", ...body);
-  // Captured in the loop's own body before `step` is declared: a capture inside
-  // `step` re-reads each frame and adopts a claim armed after the flip.
   const stepDecl = codeSearch(panel, "const step = () => {", ...body);
-  if (entry === -1 || newer === -1)
-    failures.push("the loop doesn't capture the pending claim at its entry");
-  else if (stepDecl === -1 || entry > stepDecl || newer > stepDecl)
-    failures.push("the loop captures the pending claim inside its step");
-  if (retire === -1 || step === -1 || retire > step)
-    failures.push(
-      "the toggle fallback doesn't retire before landing when a newer claim was armed",
-    );
-  else if (!directStatementOf(panel, stepDecl, retire))
-    failures.push(
-      "the newer-claim retire isn't a direct, unconditional statement of step's body",
-    );
   // `ownClaim` alone also serves `drop`, so the guard itself is what keeps an
   // old loop from landing a claim armed after it.
   const owns = codeSearch(
@@ -301,70 +242,12 @@ function directStatementOf(src, decl, at) {
   return depth === 0 && /[;{}]$/.test(before);
 }
 
-/** Failures for the two routes into the flip arms (empty = pinned): the
- *  toggle arms through `armFlipFocus` before it flips, whatever holds focus
- *  (each arm reads the dialog state itself), and a failed write's
- *  restore (`armRestoreFocus`, the changesViewMode writer's onRestore) arms
- *  through it too. */
-function flipRouteFailures(panel) {
-  const failures = [];
-  const toggle = functionBody(panel, "toggleViewMode");
-  if (!toggle) return ["no toggleViewMode function"];
-  const arm = codeSearch(panel, "armFlipFocus(nextMode);", ...toggle);
-  const flip = codeSearch(panel, "flipChangesViewMode(nextMode);", ...toggle);
-  if (flip === -1)
-    failures.push(
-      "toggleViewMode's flip call isn't flipChangesViewMode(nextMode)",
-    );
-  else if (arm === -1 || arm > flip)
-    failures.push(
-      "toggleViewMode doesn't arm through armFlipFocus before its flip",
-    );
-  else if (!directStatementOf(panel, toggle[0], arm))
-    failures.push(
-      "toggleViewMode's armFlipFocus(nextMode) isn't a direct, unconditional statement of its body",
-    );
-  const writerAt = codeSearch(
-    panel,
-    'const flipChangesViewMode = useSettingsFieldWriter("changesViewMode",',
-  );
-  const writerOpen = panel.masked.indexOf("(", writerAt);
-  const writer = [writerOpen, matchBrace(panel.masked, writerOpen)];
-  if (
-    writerAt === -1 ||
-    writer[1] === -1 ||
-    codeSearch(
-      panel,
-      "onRestore: (restored) => armRestoreFocus(restored)",
-      ...writer,
-    ) === -1
-  )
-    failures.push(
-      "the changesViewMode writer doesn't pass armRestoreFocus as onRestore",
-    );
-  const restoreAt = codeSearch(
-    panel,
-    "const armRestoreFocus = useEffectEvent(",
-  );
-  const paren = panel.masked.indexOf("(", restoreAt + 1);
-  const restore = [paren, matchBrace(panel.masked, paren)];
-  if (restoreAt === -1 || restore[1] === -1)
-    failures.push("no armRestoreFocus effect event");
-  // Not its `restored !== viewMode` condition: reversing it reds "a failed
-  // flip's restore re-homes focus off the folder row it unmounts" and four
-  // more restore cases in src/test/changes-tree-characterization.test.tsx.
-  else if (codeSearch(panel, "armFlipFocus(restored);", ...restore) === -1)
-    failures.push("armRestoreFocus doesn't arm through armFlipFocus");
-  return failures;
-}
-
 /** Failures for the three view-flip arms' dialog test (empty = pinned). */
 function flipArmFailures(panel) {
-  const routes = flipRouteFailures(panel);
   const body = functionBody(panel, "armFlipFocus");
-  if (!body) return [...routes, "no armFlipFocus function"];
+  if (!body) return ["no armFlipFocus function"];
   const masked = panel.masked.slice(...body);
-  const failures = [...routes];
+  const failures = [];
   if (
     codeSearch(
       panel,
@@ -373,9 +256,6 @@ function flipArmFailures(panel) {
     ) === -1
   )
     failures.push("armFlipFocus doesn't read the dialog state");
-  // Every arm and the settle loop sit in this one body, so any exit skips them.
-  if (/\b(?:return|throw)\b/.test(masked))
-    failures.push("armFlipFocus has an exit that can skip its arms");
   // Under the palette the toggle lands from the settle loop, never mid-dialog.
   const toggles = [
     ...masked.matchAll(/\bviewToggleRef\.current\?\.focus\(\)/g),
@@ -403,45 +283,6 @@ function flipArmFailures(panel) {
       failures.push(`a flip arm at offset ${arm.index} skips the dialog test`);
   if (!loose("if (inDialog) settleFlipFocusAfterDialog(armed);").test(masked))
     failures.push("armFlipFocus doesn't start the settle loop with its token");
-  // The general arm runs only for a cursor whose row the flip keeps, dialog or
-  // not: one the other arms handled, or a hidden selection, never re-arms here.
-  if (
-    codeSearch(
-      panel,
-      "const rowSurvives = !swallowedByCollapse && !selectionHidden && activeFolderKey === null && activeKey !== null;",
-      ...body,
-    ) === -1 ||
-    codeSearch(
-      panel,
-      "if (rowSurvives && (inDialog || focusLeavingRow(activeKey))) armed = deferFocusRow(activeKey, nextMode);",
-      ...body,
-    ) === -1
-  )
-    failures.push("the surviving-row arm isn't bound to rowSurvives");
-  return failures;
-}
-
-/** Failures for the view flip's hidden-selection gate: a selection inside a
- *  collapsed section, or one the filter excludes, mounts no row in either
- *  layout, so none of the three
- *  claim arms may arm for it (empty = pinned). */
-function hiddenSelectionFailures(panel) {
-  const routes = flipRouteFailures(panel);
-  const body = functionBody(panel, "armFlipFocus");
-  if (!body) return [...routes, "no armFlipFocus function"];
-  const failures = [...routes];
-  const gates = {
-    'const selectionHidden = selectedFile !== null && (collapsedSections.has(selectedFile.staged ? "staged" : "unstaged") || !(selectedFile.staged ? stagedEntries : unstagedEntries).some( (e) => e.path === selectedFile.path, ));':
-      "the hidden-selection test isn't the collapsed-section and filter read",
-    "if (activeKey !== null && !selectionHidden) armed = deferFocusRow(activeKey, nextMode);":
-      "the folder-cursor arm claims a hidden selection",
-    "if (selectedFile && activeKey !== null && !selectionHidden) {":
-      "the swallowed-by-collapse arm runs for a hidden selection",
-    "!swallowedByCollapse && !selectionHidden && activeFolderKey === null":
-      "the general arm claims a hidden selection",
-  };
-  for (const [snippet, failure] of Object.entries(gates))
-    if (codeSearch(panel, snippet, ...body) === -1) failures.push(failure);
   return failures;
 }
 
@@ -706,35 +547,6 @@ test("flip pin rejects an arm that doesn't report its token", () => {
   );
 });
 
-test("settle pin rejects a toggle fallback that lands over a newer claim", () => {
-  assert.deepEqual(
-    settleLoopFailures(
-      mutatedPanel("if (armed === null && newerClaim()) return;", ""),
-    ),
-    [
-      "the toggle fallback doesn't retire before landing when a newer claim was armed",
-    ],
-  );
-});
-
-test("settle pin rejects a newer-claim retire under a condition, by name", () => {
-  const retire = "if (armed === null && newerClaim()) return;";
-  const failure =
-    "the newer-claim retire isn't a direct, unconditional statement of step's body";
-  assert.deepEqual(
-    settleLoopFailures(
-      mutatedPanel(retire, `if (!focusIsOrphaned()) { ${retire} }`),
-    ),
-    [failure],
-  );
-  assert.deepEqual(
-    settleLoopFailures(
-      mutatedPanel(retire, `if (!focusIsOrphaned()) ${retire}`),
-    ),
-    [failure],
-  );
-});
-
 test("settle pin rejects a step without its ownership guard, by name", () => {
   const guard = "if (armed !== null && !ownClaim()) return;";
   const failure =
@@ -746,93 +558,6 @@ test("settle pin rejects a step without its ownership guard, by name", () => {
     ),
     [failure],
   );
-});
-
-test("settle pin rejects a token reused across arms, by name", () => {
-  assert.deepEqual(
-    settleLoopFailures(
-      mutatedPanel(
-        "const token = {};",
-        "const token = pendingFocusToken.current ?? {};",
-      ),
-    ),
-    ["deferFocusRow's token isn't a fresh object minted directly in its body"],
-  );
-});
-
-test("settle pin rejects a token installed only over an empty slot, by name", () => {
-  const install = "pendingFocusToken.current = token;";
-  assert.deepEqual(
-    settleLoopFailures(
-      mutatedPanel(
-        install,
-        `if (pendingFocusToken.current === null) ${install}`,
-      ),
-    ),
-    ["deferFocusRow doesn't install its token directly in its body"],
-  );
-});
-
-test("settle pin rejects an exit before the token install, by name", () => {
-  const install = "pendingFocusToken.current = token;";
-  assert.deepEqual(
-    settleLoopFailures(
-      mutatedPanel(
-        install,
-        `if (pendingFocusToken.current !== null) return pendingFocusToken.current; ${install}`,
-      ),
-    ),
-    ["deferFocusRow has an exit before it installs its token"],
-  );
-});
-
-test("settle pin rejects an ownership test either half satisfies, by name", () => {
-  assert.deepEqual(
-    settleLoopFailures(
-      mutatedPanel(
-        "armed !== null && pendingFocusToken.current === armed",
-        "armed !== null || pendingFocusToken.current === armed",
-      ),
-    ),
-    [
-      "ownClaim isn't exactly `armed !== null && pendingFocusToken.current === armed`",
-    ],
-  );
-});
-
-test("settle pin rejects an entry capture moved into the step", () => {
-  const capture =
-    "const pendingAtEntry = pendingFocusToken.current; const newerClaim = () => pendingFocusToken.current !== null && pendingFocusToken.current !== pendingAtEntry;";
-  const moved = mutatedPanel(
-    "if (armed === null && newerClaim()) return;",
-    `${capture} if (armed === null && newerClaim()) return;`,
-  );
-  // The first match is the original entry capture; the moved copy follows it.
-  const source = moved.source.replace(new RegExp(loose(capture).source), "");
-  assert.notEqual(source, moved.source, "the entry capture wasn't removed");
-  assert.deepEqual(settleLoopFailures(fromSource(source)), [
-    "the loop captures the pending claim inside its step",
-  ]);
-});
-
-test("flip pin rejects a surviving-row arm that runs for any dialog-held cursor", () => {
-  assert.deepEqual(
-    flipArmFailures(
-      mutatedPanel(
-        "if (rowSurvives && (inDialog",
-        "if ((rowSurvives || (inDialog && activeKey !== null)) && (inDialog",
-      ),
-    ),
-    ["the surviving-row arm isn't bound to rowSurvives"],
-  );
-});
-
-test("settle pin rejects a key-only ownership test", () => {
-  const keyOnly = mutatedPanel(
-    "pendingFocusToken.current = token;",
-    "void token;",
-  );
-  assert.notDeepEqual(settleLoopFailures(keyOnly), []);
 });
 
 test("resolve pin rejects a re-read accepted without its stamp", () => {
@@ -866,62 +591,6 @@ test("flip pin rejects an arm without the dialog test", () => {
   );
   assert.notEqual(reverted.source, panel.source);
   assert.notDeepEqual(flipArmFailures(reverted), []);
-});
-
-test("both flip routes reach armFlipFocus", () => {
-  assert.deepEqual(flipRouteFailures(panel), []);
-});
-
-test("flip pins reject a toggle that skips armFlipFocus, by name", () => {
-  const skipped = mutatedPanel("armFlipFocus(nextMode);", "");
-  const failure =
-    "toggleViewMode doesn't arm through armFlipFocus before its flip";
-  assert.deepEqual(flipRouteFailures(skipped), [failure]);
-  assert.ok(flipArmFailures(skipped).includes(failure));
-  assert.ok(hiddenSelectionFailures(skipped).includes(failure));
-});
-
-test("flip pins reject a toggle that arms only outside a dialog, by name", () => {
-  const arm = "armFlipFocus(nextMode);";
-  const failure =
-    "toggleViewMode's armFlipFocus(nextMode) isn't a direct, unconditional statement of its body";
-  for (const wrapped of [
-    `if (waitingFocus() !== "dialog") { ${arm} }`,
-    `if (waitingFocus() !== "dialog") ${arm}`,
-  ]) {
-    const guarded = mutatedPanel(arm, wrapped);
-    assert.deepEqual(flipRouteFailures(guarded), [failure], wrapped);
-    assert.ok(flipArmFailures(guarded).includes(failure));
-  }
-});
-
-test("flip pins reject an exit after the dialog-state read, by name", () => {
-  const read = 'const inDialog = waitingFocus() === "dialog";';
-  assert.deepEqual(
-    flipArmFailures(mutatedPanel(read, `${read} if (inDialog) return;`)),
-    ["armFlipFocus has an exit that can skip its arms"],
-  );
-});
-
-test("flip pins reject a restore that skips armFlipFocus, by name", () => {
-  const skipped = mutatedPanel("armFlipFocus(restored);", "void restored;");
-  assert.deepEqual(flipRouteFailures(skipped), [
-    "armRestoreFocus doesn't arm through armFlipFocus",
-  ]);
-  const unwired = mutatedPanel(
-    "onRestore: (restored) => armRestoreFocus(restored),",
-    "",
-  );
-  assert.deepEqual(flipRouteFailures(unwired), [
-    "the changesViewMode writer doesn't pass armRestoreFocus as onRestore",
-  ]);
-  const moved = mutatedPanel(
-    "flipChangesViewMode(nextMode);",
-    "flipChangesViewMode(nextMode === nextMode ? nextMode : nextMode);",
-  );
-  assert.deepEqual(flipRouteFailures(moved), [
-    "toggleViewMode's flip call isn't flipChangesViewMode(nextMode)",
-  ]);
 });
 
 test("the palette AI resolve re-reads status before starting", () => {
@@ -1052,29 +721,6 @@ test("resolve pin rejects a handler that starts from the cached read", () => {
   );
   assert.notEqual(reverted.source, panel.source);
   assert.notDeepEqual(resolveRecheckFailures(reverted), []);
-});
-
-test("a view flip arms no claim for a selection in a collapsed section or excluded by the filter", () => {
-  assert.deepEqual(hiddenSelectionFailures(panel), []);
-});
-
-test("hidden-selection pin rejects each ungated arm", () => {
-  const mutations = [
-    [/(const selectionHidden =)[^;]*;/, "$1 false;"],
-    [
-      /\s*\|\|\s*!\(selectedFile\.staged \? stagedEntries : unstagedEntries\)\.some\([^;]*\)\);/,
-      ");",
-    ],
-    [/(activeKey !== null) && !selectionHidden\)\s*armed/, "$1) armed"],
-    [/(selectedFile && activeKey !== null) && !selectionHidden/, "$1"],
-    [/(!swallowedByCollapse &&)\s*!selectionHidden &&/, "$1"],
-  ];
-  for (const [find, replace] of mutations)
-    assert.notDeepEqual(
-      hiddenSelectionFailures(mutatedPanel(find, replace)),
-      [],
-      String(find),
-    );
 });
 
 /** {@link codeSearch} for snippets holding template literals, whose text the

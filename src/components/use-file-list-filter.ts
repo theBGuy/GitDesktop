@@ -1,3 +1,4 @@
+import { useEffectEvent, useLayoutEffect, useState } from "react";
 import { create, type StoreApi, type UseBoundStore } from "zustand";
 import type { FileListViewMode } from "@/lib/settings/file-list-view-mode";
 import { useUiStore } from "@/lib/stores/ui";
@@ -101,18 +102,35 @@ export interface DetailRailFilter {
   /** The caller's `settled`, passed through. While it is false the status holds
    *  its text, and the field's Enter and Arrow Down pick nothing. */
   settled: boolean;
+  /** The rail calls it with true on mount and false on unmount, an <Activity>
+   *  hide and show included. A state setter: its identity never changes. */
+  reportShown: (shown: boolean) => void;
   /** Present only on a rail whose rows render through `useFileListTree`: the
    *  rail then shows its tree view toggle. */
   tree?: DetailRailTree;
 }
 
 /** A tree rail's kept folds as `useFoldHidden` read them: the fold key and
- *  entity they were read under, and whether a kept fold hides a path
- *  (undefined in list mode and while this entity keeps no fold). */
+ *  entity they were read under, the layout setting (undefined before the
+ *  settings load), and whether a kept fold hides a path (undefined in list mode
+ *  and while this entity keeps no fold). */
 export interface FoldDefault {
   key: string;
   entity: string;
+  layout: FileListViewMode | undefined;
   hidden: ((path: string) => boolean) | undefined;
+}
+
+/** What a tree rail last rendered open. A render-time latch: React keeps the
+ *  state set in a render only when that render commits. */
+interface ShownOpen {
+  layout: FileListViewMode | undefined;
+  entity: string | undefined;
+  /** The last unpicked open path recorded for this entity, or null. A valid
+   *  pick clears it on the next settled render with the rail reported shown. */
+  path: string | null;
+  /** The path held open across a layout change until the caller's pick lands. */
+  carry: string | null;
 }
 
 export interface FileListFilterOptions<T extends { path: string }> {
@@ -150,14 +168,23 @@ export interface FileListFilter<T> {
 
 /**
  * The file list's text filter, for a consumer that owns its pick or a host that
- * owns it for a presentational child. `openPath` is a live derivation with no
- * state of its own: the caller's valid pick, else (on a settled list under a
- * query) the first match, else the first file `defaultHidden` leaves showing
- * (on a settled list with no query), else the first file; while nothing is
- * folded, an untouched filter derives exactly as the caller did before it.
+ * owns it for a presentational child. `openPath` is the caller's valid pick,
+ * else a layout carry (below), else (on a settled list under a query) the first
+ * match, else the first file `defaultHidden` leaves showing (on a settled list
+ * with no query), else the first file. While nothing is folded and the layout
+ * holds still, an untouched filter takes its default from the order the caller
+ * passes (tree order in tree mode).
  * Typing never moves the open file because every user edit of the text first
  * pins the open path as the pick; a new list identity opens its first match
  * because the caller's own reset clears the pick.
+ * A layout change, whatever changed the setting (another rail's toggle,
+ * another window, a change made while the tab was hidden), keeps an unpicked
+ * tree rail's open file when the new order would open another one. The carry
+ * is the path last recorded for the same entity on a settled list while a rail
+ * reported itself shown. It stays open while the list still holds it. The
+ * filter pins it as the pick before paint. For a hidden <Activity> tab, that
+ * happens when the tab is shown. A filter that has never had a rail report
+ * itself shown carries nothing.
  * Nothing pins or first-matches on an unsettled list: its rows are another
  * identity's, and a pin taken on them would outlive the switch.
  */
@@ -183,12 +210,63 @@ export function useFileListFilter<T extends { path: string }>({
     settled && !active && hidden !== undefined
       ? files.find((f) => !hidden(f.path))
       : undefined;
-  const openPath =
-    pickedValid ??
+  const derived =
     (settled && active ? visible[0]?.path : undefined) ??
     showing?.path ??
     files[0]?.path ??
     null;
+
+  // The carry is held in the latch until the caller's pick lands, and dropped
+  // for another entity, an unsettled list or a path the list no longer holds.
+  // A settings load (from undefined) is no layout change.
+  const layout = defaultHidden?.layout;
+  const entity = defaultHidden?.entity;
+  const [shown, setShown] = useState<ShownOpen>({
+    layout,
+    entity,
+    path: null,
+    carry: null,
+  });
+  // Whether a DetailRail displays this filter's list; its mount and unmount
+  // (an <Activity> hide and show included) set it.
+  const [railShown, setRailShown] = useState(false);
+  const listed = (path: string | null) =>
+    path !== null && files.some((f) => f.path === path);
+  const canCarry =
+    defaultHidden !== undefined &&
+    settled &&
+    pickedValid === null &&
+    shown.entity === entity;
+  let carry = canCarry && listed(shown.carry) ? shown.carry : null;
+  if (
+    canCarry &&
+    layout !== undefined &&
+    shown.layout !== undefined &&
+    layout !== shown.layout &&
+    shown.path !== derived &&
+    listed(shown.path)
+  )
+    carry = shown.path;
+  const openPath = pickedValid ?? carry ?? derived;
+  // Only a settled list with the rail reported shown updates the recording.
+  // Placeholder rows belong to another entity. While unsettled or without a
+  // rail reported shown, the list keeps its last recording for this entity.
+  let recorded = shown.entity === entity ? shown.path : null;
+  if (settled && railShown) recorded = pickedValid === null ? openPath : null;
+  if (
+    shown.layout !== layout ||
+    shown.entity !== entity ||
+    shown.path !== recorded ||
+    shown.carry !== carry
+  )
+    setShown({ layout, entity, path: recorded, carry });
+  // Pin before paint in the visible commit that renders the carry or reveals
+  // it when an <Activity> tab is shown.
+  const pinCarry = useEffectEvent((path: string) => onPick(path));
+  useLayoutEffect(() => {
+    if (carry !== null) pinCarry(carry);
+  }, [carry]);
+
   const activeIndex =
     openPath === null ? -1 : visible.findIndex((f) => f.path === openPath);
 
@@ -216,6 +294,7 @@ export function useFileListFilter<T extends { path: string }>({
       onPick,
       claimFocusFilter,
       settled,
+      reportShown: setRailShown,
     },
     foldIdentity: defaultHidden,
   };

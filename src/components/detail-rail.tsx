@@ -30,7 +30,11 @@ import {
   InputGroupText,
 } from "@/components/ui/input-group";
 import type { DetailRailFilter } from "@/components/use-file-list-filter";
-import { focusIsLost } from "@/lib/focus-lost";
+import {
+  CLAIM_HOLD_SELECTOR,
+  DIALOG_CLAIM_MS,
+  focusIsLost,
+} from "@/lib/focus-lost";
 import {
   eventToBinding,
   firesInEditable,
@@ -45,6 +49,7 @@ import {
   useHotkeyAction,
   useOwnsChord,
 } from "@/lib/hotkeys/hotkeys";
+import type { AppSettings } from "@/lib/settings/api";
 import {
   type FileListViewMode,
   useToggleFileListViewMode,
@@ -63,12 +68,6 @@ import { cn } from "@/lib/utils";
 // enough to read, so the rail is forced to its strip whatever the preference.
 const RAIL_MIN_CONTAINER_PX = 512;
 
-// The popups a flip's focus landing waits out, and its bound from the last frame
-// one held focus; the same selector and bound as ChangesPanel's
-// CLAIM_HOLD_SELECTOR and DIALOG_CLAIM_MS.
-const FLIP_HOLD_SELECTOR = '[role="dialog"],[role="alertdialog"],[role="menu"]';
-const FLIP_CLAIM_MS = 500;
-
 const TREE_TOGGLE_TITLES: Record<FileListViewMode, string> = {
   tree: "Show files as a flat list",
   list: "Group files by directory",
@@ -77,9 +76,9 @@ const TREE_TOGGLE_TITLES: Record<FileListViewMode, string> = {
 /** The nearest popup at or above `el` that does not contain `rail`: a rail
  *  inside a dialog (the stashes dialog) is not waiting on its own dialog. */
 function popupOutside(el: Element, rail: Element): Element | null {
-  let popup = el.closest(FLIP_HOLD_SELECTOR);
+  let popup = el.closest(CLAIM_HOLD_SELECTOR);
   while (popup !== null && popup.contains(rail))
-    popup = popup.parentElement?.closest(FLIP_HOLD_SELECTOR) ?? null;
+    popup = popup.parentElement?.closest(CLAIM_HOLD_SELECTOR) ?? null;
   return popup;
 }
 
@@ -284,8 +283,9 @@ export function DetailRail({
   // The persisted flip, shared by the caret and "focus the filter". The helper
   // patches the cache before persisting, so the rail flips in this commit and
   // the focus move lands on the button that replaced the one focus was on. A
-  // false return means the cache already holds this flip and its commit is
-  // pending: both arms stay for that commit to consume.
+  // false return means no settings are cached or the cache already holds this
+  // flip. In the latter case its commit is pending, so both arms stay for that
+  // commit to consume.
   const flipCollapsePref = (held: boolean) => {
     const current = settings.data;
     if (!current) return;
@@ -338,7 +338,7 @@ export function DetailRail({
         : {
             to,
             origin,
-            until: performance.now() + FLIP_CLAIM_MS,
+            until: performance.now() + DIALOG_CLAIM_MS,
             waiting: false,
           };
   };
@@ -361,6 +361,15 @@ export function DetailRail({
     else flipCollapsePref(false);
   };
   const focusFilterRef = useLatestRef(focusFilter);
+  // The filter records an open path only while the rail reports itself
+  // mounted, even when collapsed. A state setter, so this runs on mount,
+  // unmount and an <Activity> hide or show.
+  const reportShown = filter?.reportShown;
+  useLayoutEffect(() => {
+    if (reportShown === undefined) return;
+    reportShown(true);
+    return () => reportShown(false);
+  }, [reportShown]);
   const hasFilter = filter !== undefined;
   useLayoutEffect(() => {
     if (!hasFilter || registerFocusFilter === null) return;
@@ -459,7 +468,7 @@ export function DetailRail({
   // elsewhere in the rail stays (a row that kept focus scrolls into view), and
   // focus outside the rail goes to the toggle only once `origin` is gone (Base
   // UI handed it to an earlier popup's opener). Each frame that sees such a
-  // popup hold focus re-arms FLIP_CLAIM_MS, so the bound runs from the last of
+  // popup hold focus re-arms DIALOG_CLAIM_MS, so the bound runs from the last of
   // them, since a menu or dialog stays open as long as the user keeps it; a
   // frame delayed past the bound as the popup closes ends the arm unlanded.
   // Declared before the removal rescue, which stands down while the arm is live;
@@ -473,9 +482,19 @@ export function DetailRail({
   };
   useLayoutEffect(() => {
     const arm = flipArm.current;
-    if (arm === null || !flipLive() || arm.waiting || arm.to !== treeMode)
+    if (arm === null || !flipLive() || arm.waiting) return;
+    if (arm.to !== treeMode) {
+      // The write patched the cache before persisting. If the cache no longer
+      // holds the target (a failed write's restore, another window's value or
+      // no cached settings), end the arm so the removal rescue below can
+      // handle this commit.
+      const cached = queryClient.getQueryData<AppSettings>(
+        settingsKeys.settings,
+      );
+      if (cached?.fileListViewMode !== arm.to) flipArm.current = null;
       return;
-    arm.until = performance.now() + FLIP_CLAIM_MS;
+    }
+    arm.until = performance.now() + DIALOG_CLAIM_MS;
     const classify = (): "wait" | "end" => {
       const toggleEl = treeToggleRef.current;
       const rail = railRef.current;
@@ -486,14 +505,14 @@ export function DetailRail({
         !focusIsLost() &&
         popupOutside(active, rail) !== null;
       if (popupHeld) {
-        arm.until = performance.now() + FLIP_CLAIM_MS;
+        arm.until = performance.now() + DIALOG_CLAIM_MS;
         return "wait";
       }
       if (performance.now() >= arm.until) return "end";
       if (
         focusIsLost() ||
         (active !== null &&
-          active.matches(FLIP_HOLD_SELECTOR) &&
+          active.matches(CLAIM_HOLD_SELECTOR) &&
           active.contains(rail))
       ) {
         toggleEl.focus();

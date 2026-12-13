@@ -16,6 +16,10 @@
 // Whitespace or a comment between the hook's name and its `(`
 // reads as no call: the pin fails when that is the only call, but a second
 // call so spelled beside the recognised one is not counted, and passes.
+// The exactly-once count also misses an optional call
+// (`useThemeFollowsSettings?.()`), a call with a non-null assertion
+// (`useThemeFollowsSettings!()`) and a call through a local alias
+// (`const f = useThemeFollowsSettings; f()`).
 // The App-body readers mirror app-nav-history-wiring.test.mjs, so
 // a reshape of App's head fails both.
 import assert from "node:assert/strict";

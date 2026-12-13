@@ -10,7 +10,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   afterAll,
@@ -34,7 +34,11 @@ import {
 } from "@/features/find/highlight-registry";
 import { useFindScope } from "@/features/find/use-find-scope";
 import { TabPanel } from "@/features/repository/TabPanel";
-import { CommandPalette } from "@/features/shortcuts/CommandPalette";
+import {
+  CommandPalette,
+  type PaletteOpener,
+  readPaletteOpener,
+} from "@/features/shortcuts/CommandPalette";
 import {
   dispatchAction,
   useEffectiveBindings,
@@ -191,8 +195,14 @@ function Pane({
 
 function PaletteHost() {
   const [open, setOpen] = useState(false);
-  useHotkeyAction("command-palette", () => setOpen(true));
-  return <CommandPalette open={open} onOpenChange={setOpen} />;
+  const openerRef = useRef<PaletteOpener | null>(null);
+  useHotkeyAction("command-palette", () => {
+    openerRef.current = readPaletteOpener();
+    setOpen(true);
+  });
+  return (
+    <CommandPalette open={open} onOpenChange={setOpen} openerRef={openerRef} />
+  );
 }
 
 function renderPane(props: Parameters<typeof Pane>[0] = {}) {
@@ -627,7 +637,8 @@ describe("find bar", () => {
     fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await waitFor(() => expect(document.activeElement).toBe(field()));
-    // The palette's focus return to its opener lands after the bar's open.
+    // During the opening hold, the field must reclaim focus if the opener
+    // steals it.
     act(() => opener.focus());
     await waitFor(() => expect(document.activeElement).toBe(field()));
   });

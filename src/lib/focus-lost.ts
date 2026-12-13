@@ -8,6 +8,17 @@ export function isRendered(el: Element): boolean {
   return true;
 }
 
+/** The dialog, alertdialog and menu roles the lists use to detect popups
+ *  while waiting for focus, regardless of where focus goes on close. */
+export const CLAIM_HOLD_SELECTOR =
+  '[role="dialog"],[role="alertdialog"],[role="menu"]';
+
+/** How long a focus claim waits for a popup to hand focus back. ChangesPanel
+ *  starts the wait when it sees the popup closing. DetailRail restarts it on
+ *  each frame a popup outside the rail holds focus. The bound is in time
+ *  (frame rates vary), well past the confirm's 100 ms exit animation. */
+export const DIALOG_CLAIM_MS = 500;
+
 // Whether keyboard focus is somewhere the user can't continue from: nowhere,
 // on <body>, on a detached node, or on an element that isn't rendered. The last
 // is the `<Activity>` reveal case: the commit that hides the old tab sets

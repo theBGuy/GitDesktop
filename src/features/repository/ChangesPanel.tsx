@@ -47,6 +47,7 @@ import { restingDiffMessage } from "@/features/diff/diff-resting-message";
 import { SnapshotMark } from "@/features/diff/snapshot-mark";
 import { BlameDialog } from "@/features/history/BlameDialog";
 import { FileHistoryDialog } from "@/features/history/FileHistoryDialog";
+import { CLAIM_HOLD_SELECTOR, DIALOG_CLAIM_MS } from "@/lib/focus-lost";
 import { type ConflictSides, conflictSides } from "@/lib/git/conflict";
 import { markNeedsConfirm } from "@/lib/git/conflict-parse";
 import { SIDES_READ_CHUNK } from "@/lib/git/conflict-prefilter";
@@ -374,12 +375,6 @@ function rowKeyOf(row: FlatRow): string {
 /** A file row a view flip plans focus for. */
 type FlipFile = { key: string; path: string; staged: boolean };
 
-/** Popups whose close hands focus back: any dialog or menu in the app, the
- *  row's own context menu among them, so an action fired from one keeps the
- *  list's claim. Another popup's hold ends once its close lands live focus. */
-const CLAIM_HOLD_SELECTOR =
-  '[role="dialog"],[role="alertdialog"],[role="menu"]';
-
 /** Where focus sits for an advance that wants to land it (see
  *  {@link dialogClaimStep}). */
 function waitingFocus(): WaitingFocus {
@@ -388,11 +383,6 @@ function waitingFocus(): WaitingFocus {
     ? "dialog"
     : "other";
 }
-
-/** How long a focus claim waits, from a popup's close, for it to hand focus
- *  back: a time bound (frame rates vary), well past the confirm's 100 ms exit
- *  animation. */
-const DIALOG_CLAIM_MS = 500;
 
 /** How often a focus claim re-checks while a popup stays open: nothing can land
  *  before it closes, so a frame-rate poll would only burn work. */

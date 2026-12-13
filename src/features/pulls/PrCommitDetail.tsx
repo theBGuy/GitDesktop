@@ -289,10 +289,9 @@ export function PrCommitDetail({
   useLayoutEffect(() => {
     openPathRef.current = filter.openPath;
   }, [filter.openPath]);
-  // The user's pick while it is listed, else on a settled list the first match
-  // under a filter or, with no filter text, the first file the tree's kept
-  // folds leave showing, else the first file; derived, so there's no
-  // empty-selection frame while an effect catches up.
+  // See `useFileListFilter` for the `openPath` rules across layout changes.
+  // The path is derived, so there's no empty-selection frame while an effect
+  // catches up.
   const effectivePath = filter.openPath;
   // The file's diff swaps through the pane's two-slot hold, within this
   // commit; another one re-targets the shown slot in place.

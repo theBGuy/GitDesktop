@@ -1261,9 +1261,7 @@ function StashFilesFilterFrame({
   children: (files: StashFilesFilter) => ReactNode;
 }) {
   const files = useOrphanedStashFiles(repoPath, sha);
-  // The user's pick while it is listed, else on a settled list the first match
-  // under a filter or, with no filter text, the first file the tree's kept
-  // folds leave showing, else the first file.
+  // See `useFileListFilter` for how it derives `openPath` across layout changes.
   // The pick belongs to one stash, so it resets in the render that switches;
   // the text persists in its store.
   const [selectedPath, setSelectedPath] = useState<string | null>(null);

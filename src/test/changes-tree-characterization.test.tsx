@@ -727,6 +727,48 @@ describe("the layout toggle", () => {
     expect(document.activeElement).toBe(header);
   });
 
+  it("a flip's menu poll leaves ArrowUp free to focus a row outside the window", async () => {
+    await headerOverBigFolder();
+    const list = screen.getByRole("listbox", { name: "Changed files" });
+    const close = popupHoldingFocus("menu");
+    const menu = screen.getByRole("menu");
+    vi.useFakeTimers({
+      toFake: ["requestAnimationFrame", "cancelAnimationFrame"],
+    });
+    try {
+      act(() => {
+        expect(dispatchShortcut("toggle-changes-tree")).toBe(true);
+      });
+      await waitFor(() => expect(folderRow("big")).toBeNull());
+      // Exhaust the list's three focus attempts under the menu. Only the
+      // flip's slow poll should still be waiting when focus returns to the row.
+      act(() => {
+        for (let i = 0; i < 3; i++) vi.advanceTimersToNextFrame();
+      });
+      expect(menu.contains(document.activeElement)).toBe(true);
+      close();
+      const root = fileRow("root.ts") as HTMLElement;
+      act(() => root.focus());
+      act(() => list.scrollTo({ top: 0 }));
+      expect(document.activeElement).toBe(root);
+      expect(fileRow("big/f119.ts")).toBeNull();
+      fireEvent.keyDown(root, { key: "ArrowUp" });
+      // The 100 ms poll runs while the source still has focus, before the
+      // arrow's first frame. A loop that adopts the newer claim drops it here.
+      await act(async () => {
+        await new Promise((resolve) => window.setTimeout(resolve, 100));
+      });
+      expect(document.activeElement).toBe(root);
+      act(() => {
+        vi.advanceTimersToNextFrame();
+      });
+      expect(document.activeElement).toBe(fileRow("big/f119.ts"));
+    } finally {
+      vi.useRealTimers();
+      close();
+    }
+  });
+
   /** The header's control, focused and carried out of the window by a bound
    *  flip's cursor scroll (the list layout: 121 rows under the header). */
   async function scrolledOffHeader() {
@@ -951,20 +993,20 @@ describe("the layout toggle", () => {
   });
 });
 
-describe("a flip while a popup holds focus", () => {
-  /** Stands in for a row's context menu, or a dialog a row action opened: it
-   *  takes focus from the list, and its close leaves focus on nothing: the
-   *  case the flip's settle loop exists to land. */
-  function popupHoldingFocus(role: "menu" | "dialog") {
-    const popup = document.createElement("div");
-    popup.setAttribute("role", role);
-    const item = document.createElement("button");
-    popup.append(item);
-    document.body.append(popup);
-    act(() => item.focus());
-    return () => act(() => popup.remove());
-  }
+/** Stands in for a row's context menu or a dialog a row action opened. It
+ *  takes focus from the current element. Closing it while it holds focus
+ *  leaves focus on nothing, the case the flip's settle loop exists to land. */
+function popupHoldingFocus(role: "menu" | "dialog") {
+  const popup = document.createElement("div");
+  popup.setAttribute("role", role);
+  const item = document.createElement("button");
+  popup.append(item);
+  document.body.append(popup);
+  act(() => item.focus());
+  return () => act(() => popup.remove());
+}
 
+describe("a flip while a popup holds focus", () => {
   /** Holds the settle loop's clock still until `advance` moves it, so a
    *  loaded machine never runs a wait past its deadline. */
   function heldClock() {
@@ -1093,10 +1135,142 @@ describe("a flip while a popup holds focus", () => {
     expect(document.activeElement).toBe(fileRow("src/b.ts"));
   });
 
+  it("a flip with no visible selection yields to a later row claim under the same menu", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel();
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    const filter = (changesSearch: string) =>
+      act(() => {
+        useUiStore.getState().patchListFilters(REPO, { changesSearch });
+      });
+    filter("src");
+    await waitFor(() => expect(fileRow("root.ts")).toBeNull());
+
+    // Keep both flips on the first frame after close, in dispatch order.
+    // If the row lands first, live focus alone blocks the toggle fallback.
+    const close = popupHoldingFocus("menu");
+    const menu = screen.getByRole("menu");
+    vi.useFakeTimers({
+      toFake: ["requestAnimationFrame", "cancelAnimationFrame"],
+    });
+    try {
+      flip();
+      await waitFor(() => expect(folderRow("src")).toBeNull());
+      filter("");
+      await waitFor(() => expect(fileRow("root.ts")).not.toBeNull());
+      flip();
+      await mounted("src");
+      expect(menu.contains(document.activeElement)).toBe(true);
+      close();
+      act(() => {
+        vi.advanceTimersToNextFrame();
+      });
+      expect(document.activeElement).toBe(fileRow("root.ts"));
+      expect(document.activeElement).not.toBe(toggle());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Kills: a surviving-row arm that claims a selection the filter hides, whose
+  // row neither layout mounts, so the menu's close leaves focus on nothing.
+  it("leaving tree mode under a menu with the selection filtered out lands on the toggle", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel();
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    act(() =>
+      useUiStore.getState().patchListFilters(REPO, { changesSearch: "src" }),
+    );
+    await waitFor(() => expect(fileRow("root.ts")).toBeNull());
+    const close = popupHoldingFocus("menu");
+    heldClock();
+    flip();
+    await waitFor(() => expect(folderRow("src")).toBeNull());
+    await settle();
+    close();
+    await waitFor(() => expect(document.activeElement).toBe(toggle()));
+  });
+
+  // Kills: a swallow arm that parks the cursor on the folder over a selection
+  // the filter hides, so the close lands on the folder even though the menu
+  // took focus from the filter.
+  it("entering tree mode under a menu with a folded selection filtered out lands on the toggle", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    await listWithACollapsed(user);
+    await user.click(fileRow("src/a/x.ts") as HTMLElement);
+    act(() =>
+      useUiStore.getState().patchListFilters(REPO, { changesSearch: "y.ts" }),
+    );
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    act(() => screen.getByPlaceholderText("Filter").focus());
+    const close = popupHoldingFocus("menu");
+    heldClock();
+    flip();
+    await mounted("src/a");
+    await settle();
+    close();
+    await waitFor(() => expect(document.activeElement).toBe(toggle()));
+  });
+
+  it("leaving tree mode under a menu with the selected file's section collapsed lands on the toggle", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel();
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    await user.click(sectionToggle() as HTMLElement);
+    await waitFor(() => expect(fileRow("root.ts")).toBeNull());
+    const close = popupHoldingFocus("menu");
+    heldClock();
+    flip();
+    await waitFor(() =>
+      expect(toggle()).toHaveAttribute("aria-pressed", "false"),
+    );
+    await settle();
+    close();
+    await waitFor(() => expect(document.activeElement).toBe(toggle()));
+  });
+
+  it("flipping back before the first frame focuses the collapsed folder when the menu closes", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel();
+    const a = await mounted("src/a");
+    await user.click(fileRow("src/a/x.ts") as HTMLElement);
+    act(() => a.focus());
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    const close = popupHoldingFocus("menu");
+    const menu = screen.getByRole("menu");
+    vi.useFakeTimers({
+      toFake: ["requestAnimationFrame", "cancelAnimationFrame"],
+    });
+    try {
+      flip();
+      await waitFor(() => expect(fileRow("src/a/x.ts")).not.toBeNull());
+      flip();
+      await mounted("src/a");
+      expect(menu.contains(document.activeElement)).toBe(true);
+      close();
+      act(() => {
+        vi.advanceTimersToNextFrame();
+      });
+      expect(document.activeElement).toBe(folderRow("src/a"));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // A second flip under one popup re-aims the claim: the close lands the
   // second flip's target. Neither loop's bound runs while the popup stays
   // open, so a token the second flip leaves uninstalled or reuses lands the
-  // same way here; the source pins hold that contract.
+  // same way here. The first-frame case covers an early return and the
+  // ArrowUp case covers token reuse.
   it("a second flip under the same popup lands its own claim, not the first's", async () => {
     const user = userEvent.setup();
     holdWrites();

@@ -54,8 +54,9 @@ const LIST_SLOT: FileRowSlot = { style: undefined, tree: false };
 /**
  * A rail's rows in either view mode. Folder rows are buttons (or, under a
  * listbox, options) keyed on their chain head, so a row keeps its DOM node and
- * focus while compaction re-keys its path; each file row is the consumer's
- * own, keyed on its path in both modes.
+ * focus as the chain grows or shrinks below its head. When a parent absorbs
+ * the head, the key changes and the focused node leaves the DOM. Each file row
+ * is the consumer's own, keyed on its path in both modes.
  */
 export function FileTreeRows<T extends { path: string }>({
   tree,

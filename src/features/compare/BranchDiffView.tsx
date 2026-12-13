@@ -108,9 +108,7 @@ export function BranchDiffView({
     entity: cmpKey,
     onPick: setSelectedPath,
   });
-  // The user's pick while it is listed, else on a settled list the first match
-  // under a filter or, with no filter text, the first file the tree's kept
-  // folds leave showing, else the first file.
+  // See `useFileListFilter` for how it derives `openPath` across layout changes.
   const effectivePath = filter.openPath;
   // Diff off a deferred path so rapidly arrowing the file list only fetches +
   // renders the landed-on file; the highlight stays on effectivePath.

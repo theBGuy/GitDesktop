@@ -11,8 +11,9 @@
 // other file counts. Scans run on `maskNonCode`'s output, so comments and
 // string text never count. Not covered: a call through an alias or a re-export
 // under another name, a member call through a namespace import
-// (`filters.useFileListFilter(...)`), a parenthesized callee
-// (`(useFileListFilter)(options)`), an optional or non-null callee
+// (`filters.useFileListFilter(...)`), a call through the hook's own `call` or
+// `apply` (`useFileListFilter.call(undefined, options)`), a parenthesized
+// callee (`(useFileListFilter)(options)`), an optional or non-null callee
 // (`useFileListFilter?.(options)`, `useFileListFilter!(options)`: the call
 // reader takes only whitespace and generics before the `(`), a call spread
 // straight into an object (`{ ...useFileListFilter(options) }`: the
@@ -25,6 +26,8 @@
 // check though the outer rail takes no tree: the check reads the whole tag.
 // Nor which rows `<FileTreeRows` renders: the rows check reads the tag's name
 // alone, so `tree={{ ...tree, rows: tree.rows.filter(…) }}` passes.
+// The component-name checks also accept JSX member expressions, so a host
+// rendering `<FileTreeRows.Flat …>` passes.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";

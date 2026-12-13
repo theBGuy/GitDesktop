@@ -1535,7 +1535,7 @@ describe("the setting", () => {
     const before = client.getQueryData<AppSettings>(settingsKeys.settings);
     const updatedAt = entry()?.dataUpdatedAt;
     held[2]?.reject(new Error("third"));
-    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
     // The re-read is held, so any write now is a restore. Structural sharing
     // keeps the reference of an equal copy, so the write stamp is what shows
     // the failure wrote nothing, not even the settled `true` again.
