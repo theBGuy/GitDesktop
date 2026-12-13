@@ -8,11 +8,16 @@
 // Each settle loop checks its flip's token in a direct ownership guard.
 // The ArrowUp case in changes-tree-characterization.test.tsx covers a
 // newer claim surviving an older loop's poll.
-// The check for a direct ownership guard misses a widened `ownClaim` test
-// such as `armed !== null && (pendingFocusToken.current === armed ||
-// focusIsOrphaned())`. This lets an older loop land a newer claim early.
-// The jsdom cases check where focus lands but cannot tell which loop
-// lands a claim when both run in the same frame.
+// The direct ownership guard check does not validate the full `ownClaim`
+// predicate. The ordering check looks for `claimPendingFocusLatest()`, so
+// it misses an earlier optional call `claimPendingFocusLatest?.()`.
+// It matches the exact empty argument list, so an earlier call with a
+// comment inside the parentheses (`claimPendingFocusLatest(/* retry */)`)
+// also escapes it.
+// In changes-tree-characterization.test.tsx, the case
+// "an older flip's poll leaves a newer flip's claim to its own loop"
+// staggers the two loops' polls to catch a widened predicate that lets
+// the older loop land the newer claim early.
 // The palette's AI resolve re-reads status before it starts anything, with the
 // repo-switch refusal between the read and every start.
 //

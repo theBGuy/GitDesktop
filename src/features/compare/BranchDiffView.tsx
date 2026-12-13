@@ -284,6 +284,9 @@ export function BranchDiffView({
 
   // Arrow keys walk the file list (and, in tree mode, fold its folders).
   const onFilesKeyDown = tree.onKeyDown;
+  // A flat list is a listbox of files; the tree leaves it, since its folder
+  // rows fold rather than select, so files mark the open one with aria-current.
+  const listbox = tree.mode !== "tree";
 
   return shell(
     <div
@@ -319,7 +322,7 @@ export function BranchDiffView({
       <DetailRailRow>
         <DetailRail
           className={cn(PLACEHOLDER_FADE, staleDim)}
-          role="listbox"
+          role={listbox ? "listbox" : undefined}
           ariaLabel="Changed files"
           filter={tree.rail}
         >
@@ -333,13 +336,17 @@ export function BranchDiffView({
             >
               <FileTreeRows
                 tree={tree}
-                option
                 renderFile={(file, slot) => (
                   <button
                     type="button"
                     data-path={file.path}
-                    role="option"
-                    aria-selected={effectivePath === file.path}
+                    role={listbox ? "option" : undefined}
+                    aria-selected={
+                      listbox ? effectivePath === file.path : undefined
+                    }
+                    aria-current={
+                      (!listbox && effectivePath === file.path) || undefined
+                    }
                     className={cn(
                       "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
                       effectivePath === file.path

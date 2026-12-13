@@ -1,8 +1,10 @@
-// Pins App.tsx's theme follower, which no component test mounts from App: App
-// calls `useThemeFollowsSettings()` exactly once, directly in its own body and
-// ahead of its first early return, so every window applies the theme its
-// settings cache holds (the first read at boot included) whatever screen it
-// shows. Not covered: what the hook does (src/test/settings-patch-owned-fields.test.tsx),
+// app-cycle-theme.test.tsx mounts App with the real theme follower and a
+// mocked `commitTheme`. This scan pins the call's count and position in App.tsx.
+// App calls `useThemeFollowsSettings()` exactly once, directly in its own body
+// and ahead of its first early return, so every window applies the theme its
+// settings cache holds, including the first theme its settings query supplies,
+// whatever screen it shows. The boot read in main.tsx applies its own theme.
+// Not covered: what the hook does (src/test/settings-patch-owned-fields.test.tsx),
 // an early return spelled other than as an `if` statement in App's own body,
 // one in an `else` branch ahead of the call, and an unbraced `if (…)`, `for` or
 // `while` statement directly above the call or a short-circuit or conditional
@@ -20,6 +22,12 @@
 // (`useThemeFollowsSettings?.()`), a call with a non-null assertion
 // (`useThemeFollowsSettings!()`) and a call through a local alias
 // (`const f = useThemeFollowsSettings; f()`).
+// It also misses a call through the hook's `call` or `apply` method
+// (`useThemeFollowsSettings.call(undefined)`) or through `Reflect.apply`
+// (`Reflect.apply(useThemeFollowsSettings, undefined, [])`).
+// The count also misses a call with an empty spread argument
+// (`useThemeFollowsSettings(...[])`) and a call through `bind`
+// (`useThemeFollowsSettings.bind(undefined)()`).
 // The App-body readers mirror app-nav-history-wiring.test.mjs, so
 // a reshape of App's head fails both.
 import assert from "node:assert/strict";

@@ -30,8 +30,9 @@ import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { unmockedCommands } from "./setup";
 
 // With `off` set, the palette's popup gets `finalFocus={false}`, so these
-// tests see only the palette's own return (Base UI's return on its own leaves
-// focus on <body>, live as in jsdom) whatever Base UI's own return would do.
+// tests see only the palette's own return. After the input's autoFocus,
+// Base UI has no opener recorded for this palette and can fall back to
+// an earlier connected target.
 const baseUiReturn = vi.hoisted(() => ({ off: true }));
 
 vi.mock("@/components/ui/dialog", async (importOriginal) => {
@@ -175,19 +176,23 @@ describe("the command palette returns focus to its opener", () => {
   });
 
   it("an outside press leaves focus where the press put it", async () => {
-    // The modal palette closes on a press only on its backdrop (Base UI's
-    // dialog outsidePress), which takes no focus, so the press leaves focus
-    // on <body>; the palette must not pull it back to the opener. Production's
-    // own finalFocus reaches Base UI here, so its suppression is what's tested.
-    // Base UI returns focus on an outside press from a nested popup or a
+    // This press targets the modal palette's backdrop (Base UI's dialog
+    // outsidePress). The backdrop takes no focus, so the press leaves focus
+    // on <body> and the palette must not pull it back to the opener. Production's
+    // own finalFocus reaches Base UI here. Skip React's bare autoFocus call
+    // so Base UI records the connected opener before its own initial focus
+    // moves to Search. Without suppression it would return to that button.
+    // Base UI permits focus return on a nested popup's outside press or a
     // virtual press, and otherwise only where focus() reads `preventScroll`
-    // (FloatingFocusManager, 1.9.0). This press is top-level and, under jsdom,
-    // never virtual, so the spy that reads the option is what turns it on.
+    // (FloatingFocusManager, 1.9.0). The return still depends on finalFocus,
+    // the target and the active element. This press is top-level and, under
+    // jsdom, never virtual, so the spy reads the option to permit the return.
     baseUiReturn.off = false;
     const focus = HTMLElement.prototype.focus;
     const spy = vi
       .spyOn(HTMLElement.prototype, "focus")
       .mockImplementation(function (this: HTMLElement, options?: FocusOptions) {
+        if (this instanceof HTMLInputElement && options === undefined) return;
         void options?.preventScroll;
         focus.call(this, options);
       });
@@ -382,8 +387,9 @@ describe("a held key that closed the palette never reaches the opener", () => {
       await screen.findByRole("button", { name: /Open settings/ }),
     );
     expect(document.activeElement).toBe(field);
+    expect(keyDown(field, "s", true)).toBe(true);
     expect(enterDown(field, true)).toBe(true);
-    expect(seen).toHaveBeenCalledTimes(1);
+    expect(seen).toHaveBeenCalledTimes(2);
     await paletteClosed();
   });
 });

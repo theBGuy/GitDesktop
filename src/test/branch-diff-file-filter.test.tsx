@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -14,7 +14,12 @@ import {
 } from "@/lib/git/api";
 import type { DiffStatEntry, FileDiff } from "@/lib/git/types";
 import { useHotkeysListener } from "@/lib/hotkeys/hotkeys";
-import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
+import {
+  type AppSettings,
+  loadSettings,
+  saveSettingsMerged,
+  saveSettingsPatch,
+} from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { unmockedCommands } from "./setup";
 
@@ -28,6 +33,7 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
   saveSettingsMerged: vi.fn(),
+  saveSettingsPatch: vi.fn(),
 }));
 // A wide row, so the rail is expanded and its field rendered.
 vi.mock("@/lib/use-container-width", () => ({
@@ -391,7 +397,7 @@ describe("BranchDiffView file filter", () => {
 });
 
 describe("BranchDiffView tree view", () => {
-  it("a pending read then the list arm in one instance: tree order, options, full-path names", async () => {
+  it("a pending read then the list arm in one instance: tree order, folder buttons, full-path names", async () => {
     vi.mocked(loadSettings).mockResolvedValue({
       ...DEFAULT_SETTINGS,
       fileListViewMode: "tree",
@@ -412,11 +418,91 @@ describe("BranchDiffView tree view", () => {
       ),
     ).toEqual(["a", "a/x.ts", "b", "b/y.ts", "z.ts"]);
     const folderRow = rail().querySelector('[data-tree-dir="a"]');
-    expect(folderRow).toHaveAttribute("role", "option");
-    expect(folderRow).toHaveAttribute("aria-selected", "false");
-    expect(folderRow).not.toHaveAttribute("aria-expanded");
+    expect(folderRow?.tagName).toBe("BUTTON");
+    expect(folderRow).not.toHaveAttribute("role");
+    expect(folderRow).not.toHaveAttribute("aria-selected");
+    expect(folderRow).toHaveAttribute("aria-expanded", "true");
     expect(
-      screen.getByRole("option", { name: /^b\/y\.ts.*\d/ }),
+      screen.getByRole("button", { name: /^b\/y\.ts.*\d/ }),
     ).toHaveAttribute("data-path", "b/y.ts");
+  });
+
+  it("tree mode leaves the listbox; flipping back to the list restores it", async () => {
+    let stored: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      fileListViewMode: "tree",
+    };
+    vi.mocked(loadSettings).mockImplementation(async () => stored);
+    vi.mocked(saveSettingsPatch).mockImplementation(async (patch) => {
+      stored = { ...stored, ...patch };
+      return stored;
+    });
+    lists.one = ["z.ts", "b/y.ts", "a/x.ts"];
+    const user = userEvent.setup();
+    renderView("one");
+    await expectOpen("a/x.ts");
+
+    // Tree: no listbox, no options; folders disclose, files mark the open one.
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.queryAllByRole("option")).toEqual([]);
+    expect(rail()).toHaveAccessibleName("Changed files");
+    const defaultRow = rail().querySelector('[data-path="a/x.ts"]');
+    expect(defaultRow).toHaveAttribute("aria-current", "true");
+    const folderA = screen.getByRole("button", { name: "a — 1 file" });
+    expect(folderA).toHaveAttribute("aria-expanded", "true");
+    expect(folderA).not.toHaveAttribute("role");
+    expect(folderA).not.toHaveAttribute("aria-selected");
+    await user.click(folderA);
+    expect(
+      screen.getByRole("button", { name: "a — 1 file", expanded: false }),
+    ).toBe(folderA);
+    await user.click(folderA);
+    const files = Array.from(
+      rail().querySelectorAll<HTMLElement>("[data-path]"),
+    );
+    expect(files.map((f) => f.dataset.path)).toEqual([
+      "a/x.ts",
+      "b/y.ts",
+      "z.ts",
+    ]);
+    for (const f of files) {
+      expect(f).not.toHaveAttribute("role");
+      expect(f).not.toHaveAttribute("aria-selected");
+    }
+    expect(
+      files.filter((f) => f.getAttribute("aria-current") === "true"),
+    ).toEqual([files[0]]);
+
+    await user.click(files[1]);
+    await expectOpen("b/y.ts");
+    expect(
+      Array.from(
+        rail().querySelectorAll<HTMLElement>('[aria-current="true"]'),
+        (el) => el.dataset.path,
+      ),
+    ).toEqual(["b/y.ts"]);
+
+    // Back to the list: the listbox and its options return.
+    await user.click(
+      screen.getByRole("button", { name: "Directory tree view" }),
+    );
+    const listbox = await screen.findByRole("listbox", {
+      name: "Changed files",
+    });
+    expect(rail()).toHaveAccessibleName("File list");
+    const options = within(listbox).queryAllByRole("option");
+    expect(options).toHaveLength(3);
+    expect(listbox.querySelector("[data-tree-dir]")).toBeNull();
+    expect(options.map((o) => o.getAttribute("data-path"))).toEqual([
+      "z.ts",
+      "b/y.ts",
+      "a/x.ts",
+    ]);
+    expect(options.map((o) => o.getAttribute("aria-selected"))).toEqual([
+      "false",
+      "true",
+      "false",
+    ]);
+    expect(listbox.querySelector("[aria-current]")).toBeNull();
   });
 });

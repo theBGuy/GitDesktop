@@ -90,10 +90,18 @@ export interface DetailRailFilter {
   active: boolean;
   matchCount: number;
   totalCount: number;
-  /** Path of the first rendered FILE row, or null when none is rendered; in
-   *  the tree view folder rows can still show (every folder folded). */
+  /** Files hidden by this entity's kept folds in tree view (`defaultHidden`).
+   *  Zero in list mode, while a query is set, and with no `defaultHidden`.
+   *  On a settled list with no query, this counts the files that folding
+   *  alone leaves unrendered. */
+  foldedCount: number;
+  /** Path of the first matching file before folds in `useFileListFilter`, or
+   *  the first rendered file row in `useFileListTree`. Null if none qualifies.
+   *  In tree view folder rows can still show (every folder folded). */
   firstPath: string | null;
-  /** The open file's path while its row is rendered, else null. */
+  /** The open file's path if it matches the filter before folds in
+   *  `useFileListFilter`, or if its row is rendered in `useFileListTree`.
+   *  Otherwise null. */
   openRowPath: string | null;
   /** A user pick made from the field (Enter, or Arrow Down onto a row that is not open). */
   onPick: (path: string) => void;
@@ -289,6 +297,10 @@ export function useFileListFilter<T extends { path: string }>({
       active,
       matchCount: visible.length,
       totalCount: files.length,
+      foldedCount:
+        active || hidden === undefined
+          ? 0
+          : files.reduce((n, f) => (hidden(f.path) ? n + 1 : n), 0),
       firstPath: visible[0]?.path ?? null,
       openRowPath: activeIndex === -1 ? null : openPath,
       onPick,

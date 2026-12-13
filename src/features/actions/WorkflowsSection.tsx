@@ -135,11 +135,11 @@ export function WorkflowsSection({
   // back to it; the header catches what would otherwise fall to <body>.
   const headerRef = useRef<HTMLButtonElement | null>(null);
   useFocusOnControlsSwap(collapsed, headerRef);
-  // The palette dispatches while still open, and its restore on unmount can't
-  // reach the opener: its autofocused input is what Base UI records as focused
-  // before open, so the restore falls back to an older popup's trigger. A toggle
-  // run from a dialog over this section moves whatever that restore lands to
-  // the header.
+  // If the palette can't refocus its opener before dispatch, its closing
+  // dialog can still hold focus. Base UI records the autofocused input as
+  // focused before open, so its return can fall back to an older popup's
+  // trigger. A toggle run from a dialog over this section moves whatever
+  // that restore lands to the header.
   const sectionFocus = useRef(false);
   const lastCollapsed = useRef(collapsed);
   useLayoutEffect(() => {

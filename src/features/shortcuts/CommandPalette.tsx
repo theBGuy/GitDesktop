@@ -86,9 +86,10 @@ export function CommandPalette({
   const bindings = useEffectiveBindings();
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(0);
-  // True once this close has put focus where it belongs, so Base UI's own
-  // return stays out of it. Base UI records its return target after the
-  // input's autoFocus already took focus, so on its own it lands nowhere.
+  // True after a successful return to the opener or an outside press, so
+  // Base UI leaves focus alone. By the time Base UI records its return target,
+  // autoFocus has moved focus to the input. With no opener recorded for this
+  // palette, Base UI can fall back to an earlier connected target.
   const [focusSettled, setFocusSettled] = useState(false);
   const listRef = useRef<HTMLUListElement>(null);
   // The key pressed inside the palette and not yet released there.

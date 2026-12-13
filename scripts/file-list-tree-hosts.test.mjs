@@ -3,13 +3,17 @@
 // `useFileListTree`, hands its result's `rail` to `<DetailRail filter>` and
 // renders `<FileTreeRows` for it (itself, or the child a host hands its filter
 // to), and the host calls `useFoldHidden` (useFileListTree's development check
-// proves the filter carries a fold identity with the same key and entity;
-// nothing checks its `hidden` predicate). A host makes exactly one filter
-// call, the one the table pairs. A closure over every .ts/.tsx under src/
-// (src/test/ excluded) keeps a new filter caller from hiding; only the file
-// declaring `export function useFileListFilter` is skipped, so a call in any
-// other file counts. Scans run on `maskNonCode`'s output, so comments and
-// string text never count. Not covered: a call through an alias or a re-export
+// proves the filter carries a fold identity with the same key and entity).
+// Neither this scan nor the development check validates the `hidden` predicate.
+// A host makes exactly one filter call, the one the table pairs. The caller
+// scan covers every .ts/.tsx under src/ (src/test/ excluded), skipping only
+// the file declaring `export function useFileListFilter`. It counts calls in
+// `maskNonCode`'s output. The masker can mistake division for a regex and hide
+// a direct call in `i++ / useFileListFilter(opts).visible.length / 2`.
+// Comments and string text normally disappear, but JSX type arguments keep
+// both. The scan counts a spurious call in each of
+// `<X</* useFileListFilter() */ number> />` and `<X<"useFileListFilter()"> />`.
+// Not covered: a call through an alias or a re-export
 // under another name, a member call through a namespace import
 // (`filters.useFileListFilter(...)`), a call through the hook's own `call` or
 // `apply` (`useFileListFilter.call(undefined, options)`), a parenthesized
@@ -28,6 +32,9 @@
 // alone, so `tree={{ ...tree, rows: tree.rows.filter(…) }}` passes.
 // The component-name checks also accept JSX member expressions, so a host
 // rendering `<FileTreeRows.Flat …>` passes.
+// The caller inventory also misses an immediately invoked bound hook
+// (`useFileListFilter.bind(undefined)(options)`) and a call through
+// `Reflect.apply(useFileListFilter, undefined, [options])`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";

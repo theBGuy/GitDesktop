@@ -1050,8 +1050,8 @@ export function ChangesPanel({
       from !== null &&
       rowKeyOf(from.row) === pendingFocusSource.current;
     if (!focusIsOrphaned() && !atSource) {
-      // A flip's claim waits out the dialog holding focus (the palette closing
-      // after dispatch) instead of retiring. Its source is dropped, so focus
+      // A flip's claim waits out the dialog holding focus (a palette with no
+      // opener to refocus) instead of retiring. Its source is dropped, so focus
       // the dialog hands back to that row never reads as "never moved": the
       // kept claim lands only on orphaned focus. Other claims retire as before.
       if (pendingFocusFromFlip.current && waitingFocus() === "dialog") {
@@ -1882,8 +1882,8 @@ export function ChangesPanel({
    *  CLEARS it, because a file cursor IS the shown-diff selection and selecting
    *  on focus would make Tab clobber the open diff. Delegated over the list, so
    *  no row kind can miss it and a row's own controls count too (React's
-   *  `onFocus` is `focusin`, which bubbles); focus outside a row — the filter, a
-   *  palette dispatch — must leave the cursor where the flip arms read it. */
+   *  `onFocus` is `focusin`, which bubbles); focus outside a row — the filter, the
+   *  palette input — must leave the cursor where the flip arms read it. */
   function handleRowFocus(e: FocusEvent) {
     if (!(e.target instanceof HTMLElement)) return;
     const key = e.target.closest("[data-row]")?.getAttribute("data-row");

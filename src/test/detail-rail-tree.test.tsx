@@ -2,7 +2,7 @@
 // rows, keys, folds and order, and where focus lands after a flip. A harness
 // rail is a consumer in miniature: useFileListOrder -> useFileListFilter ->
 // useFileListTree -> FileTreeRows, its rows rendered through FileRowPath.
-// Folder state in a non-listbox rail is read from `aria-expanded`.
+// Folder state is read from `aria-expanded`.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -13,7 +13,13 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import {
+  Profiler,
+  type ReactNode,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DetailRail,
@@ -95,8 +101,6 @@ interface RailProps {
   entity?: string;
   kind?: FileTreeKind;
   scope?: string;
-  /** BranchDiffView's arm: a listbox of options. */
-  option?: boolean;
   panelActive?: boolean;
   /** Hands the rail `filter.rail` (no tree) instead of `tree.rail`. */
   plain?: boolean;
@@ -124,7 +128,6 @@ function TreeRail({
   entity = "one",
   kind = "branch-diff",
   scope,
-  option = false,
   panelActive = true,
   plain = false,
   repark = false,
@@ -160,23 +163,17 @@ function TreeRail({
         <DetailRailRow>
           <DetailRail
             ariaLabel={`Changed files ${name}`}
-            role={option ? "listbox" : undefined}
             filter={plain ? filter.rail : tree.rail}
           >
             <div data-rows="" onKeyDown={tree.onKeyDown}>
               <FileTreeRows
                 tree={tree}
-                option={option}
                 renderFile={(f, slot) => (
                   <button
                     type="button"
                     data-path={f.path}
-                    role={option ? "option" : undefined}
-                    aria-selected={
-                      option ? f.path === filter.openPath : undefined
-                    }
                     aria-current={
-                      !option && f.path === filter.openPath ? "true" : undefined
+                      f.path === filter.openPath ? "true" : undefined
                     }
                     style={slot.style}
                     className="flex w-full px-3 py-1.5 text-left text-xs"
@@ -461,28 +458,21 @@ describe("tree rows", () => {
     expect(src).not.toHaveAttribute("aria-label");
   });
 
-  it("a non-listbox folder carries aria-expanded and a stateless label", () => {
+  it("a folder row is a disclosure button with a stateless label", () => {
     stored = TREE;
     renderTree(<TreeRail files={ABZ} />);
     const a = folder("a") as HTMLElement;
+    // A native button: the role comes from the element, not an attribute.
+    expect(a.tagName).toBe("BUTTON");
+    const byRole = within(railEl()).getByRole("button", { name: "a — 1 file" });
+    expect(byRole).toBe(a);
     expect(a).toHaveAttribute("aria-expanded", "true");
     expect(a).not.toHaveAttribute("role");
+    expect(a).not.toHaveAttribute("aria-selected");
     expect(a).toHaveAttribute("aria-label", "a — 1 file");
     fireEvent.click(a);
     expect(folder("a")).toHaveAttribute("aria-expanded", "false");
     expect(folder("a")).toHaveAttribute("aria-label", "a — 1 file");
-  });
-
-  it("a listbox folder is an unselected option whose label carries the state", () => {
-    stored = TREE;
-    renderTree(<TreeRail files={ABZ} option />);
-    const a = folder("a") as HTMLElement;
-    expect(a).toHaveAttribute("role", "option");
-    expect(a).toHaveAttribute("aria-selected", "false");
-    expect(a).not.toHaveAttribute("aria-expanded");
-    expect(a).toHaveAttribute("aria-label", "a — 1 file, expanded");
-    fireEvent.click(a);
-    expect(folder("a")).toHaveAttribute("aria-label", "a — 1 file, collapsed");
   });
 });
 
@@ -690,6 +680,67 @@ describe("the filter over a tree", () => {
   });
 });
 
+describe("the status after a clear counts files hidden by kept folds", () => {
+  const status = () =>
+    railEl().querySelector("[data-file-filter-status]")?.textContent;
+  const typeThenClear = async (text: string) => {
+    const user = userEvent.setup();
+    await user.type(fieldOf(), text);
+    await user.clear(fieldOf());
+  };
+
+  it("one file under a fold", async () => {
+    stored = TREE;
+    renderTree(<TreeRail files={F("a/x.ts")} />);
+    fireEvent.click(folder("a") as HTMLElement);
+    await typeThenClear("x");
+    expect(status()).toBe("1 file, in a collapsed folder");
+  });
+
+  it("one of several files folded; an expand blanks the held text", async () => {
+    stored = TREE;
+    renderTree(<TreeRail files={ABZ} />);
+    fireEvent.click(folder("a") as HTMLElement);
+    await typeThenClear("y");
+    expect(status()).toBe("3 files, 1 in a collapsed folder");
+    fireEvent.click(folder("a") as HTMLElement);
+    expect(status()).toBe("");
+  });
+
+  it("several files folded; a placeholder holds the text, a new total blanks it", async () => {
+    stored = TREE;
+    const { rerender } = renderTree(<TreeRail files={NESTED} />);
+    fireEvent.click(folder("src") as HTMLElement);
+    await typeThenClear("x");
+    expect(status()).toBe("4 files, 3 in collapsed folders");
+    const more = [...NESTED, { path: "y.ts" }];
+    rerender(<TreeRail files={more} settled={false} />);
+    expect(status()).toBe("4 files, 3 in collapsed folders");
+    rerender(<TreeRail files={more} />);
+    expect(status()).toBe("");
+  });
+
+  it("nothing folded in tree mode, and list mode over kept folds: the plain text", async () => {
+    stored = TREE;
+    const { unmount } = renderTree(<TreeRail files={ABZ} />);
+    await typeThenClear("y");
+    expect(status()).toBe("Showing all 3 files");
+    unmount();
+    stored = DEFAULT_SETTINGS;
+    useFileTreeStore.setState({
+      folds: {
+        [fileTreeKey("branch-diff", "rail-a")]: {
+          entity: "one",
+          dirs: new Set(["a"]),
+        },
+      },
+    });
+    renderTree(<TreeRail files={ABZ} />);
+    await typeThenClear("y");
+    expect(status()).toBe("Showing all 3 files");
+  });
+});
+
 describe("folds per entity and per kind", () => {
   const SRC = F("src/a.ts", "src/b.ts", "lib/c.ts");
 
@@ -814,10 +865,18 @@ describe("tree order", () => {
   it("another entity's folds and an unsettled list leave the first file", () => {
     stored = TREE;
     foldA("other");
-    const v = renderTree(<TreeRail files={F("a/x.ts", "z.ts")} />);
+    // The layout effect drops the other entity's folds after the first render.
+    const committed: ReturnType<typeof openPath>[] = [];
+    const at = (settled: boolean) => (
+      <Profiler id="rail" onRender={() => committed.push(openPath())}>
+        <TreeRail files={F("a/x.ts", "z.ts")} settled={settled} />
+      </Profiler>
+    );
+    const v = renderTree(at(true));
+    expect(committed[0]).toBe("a/x.ts");
     expect(openPath()).toBe("a/x.ts");
     foldA();
-    v.rerender(<TreeRail files={F("a/x.ts", "z.ts")} settled={false} />);
+    v.rerender(at(false));
     expect(openPath()).toBe("a/x.ts");
   });
 

@@ -1,5 +1,7 @@
-// Pins App.tsx's command-palette opener wiring, which no component test mounts:
-// the `useHotkeyAction("command-palette", …)` callback assigns
+// No component test exercises the opener through App's real command palette.
+// app-cycle-theme.test.tsx mounts App with a stubbed palette. This scan
+// pins App.tsx's opener wiring. The callback registered through
+// `useHotkeyAction("command-palette", …)` assigns
 // `paletteOpenerRef.current` from `readPaletteOpener()` (the helper the palette's
 // tests exercise) once, as a direct statement of the callback's block that no
 // condition governs, ahead of `setPaletteOpen(true)`; that read is the only
@@ -8,18 +10,26 @@
 // one `<CommandPalette>` element passes that same ref as `openerRef`.
 // Not covered: what the helper reads (src/test/command-palette-focus-return.test.tsx),
 // a registration whose action id isn't a plain string literal, a callback passed
-// by name rather than written inline, and the assignment or the open reached
-// through a helper or an alias of the ref; a write through such a helper or
-// alias also escapes the whole-file count, and so does a bracket-access write
-// (`paletteOpenerRef["current"] = null`). The read or the open reshaped those
-// ways fails closed, each costing one edit here. It does not see an early
-// `return` ahead of the read that opens the palette by another expression
+// by name rather than written inline, and writes through an alias of the ref.
+// The whole-file count includes a helper in App.tsx that writes directly to
+// `paletteOpenerRef.current`. It misses writes through a differently named
+// parameter or alias, writes outside App.tsx and bracket-access writes
+// (`paletteOpenerRef["current"] = null`). Moving the only read or the only
+// `setPaletteOpen(true)` into a helper outside the registration fails closed,
+// each costing one edit here. The open check ignores nesting, so an inline
+// helper containing `setPaletteOpen(true)` after the read passes even if
+// never called. The scan also misses an early `return` ahead of the read
+// that opens the palette by another expression
 // (`return setPaletteOpen(!paletteOpen);`): the read stays a direct statement
 // and a later `setPaletteOpen(true)` still follows it, so the pin passes.
 //
 // The registration scan reads the raw argument, so a comment before the
 // action literal hides a second registration and the pin passes
 // (`useHotkeyAction(/* show */ "command-palette", …)`).
+// The count requires a double-quoted literal followed by optional whitespace
+// and a comma. A single-quoted literal (`useHotkeyAction('command-palette', …)`)
+// or a comment between the literal and the comma escapes the count.
+// It also misses an optional call (`useHotkeyAction?.("command-palette", …)`).
 // The assignment and prop checks match the spelling of `paletteOpenerRef`
 // without resolving its binding, so a local declaration in the callback
 // passes (`const paletteOpenerRef = { current: … }`).
@@ -27,8 +37,14 @@
 // The whole-file assignment count also misses a destructuring assignment
 // targeting `paletteOpenerRef.current` (`[paletteOpenerRef.current] = [null]`)
 // and a parenthesized target (`(paletteOpenerRef.current) = null`).
+// Parentheses around just the receiver (`(paletteOpenerRef).current = null`)
+// also escape the count.
 // It also misses a member target in a for-of loop
 // (`for (paletteOpenerRef.current of [null]) {}`).
+// A mutation through `Object.assign(paletteOpenerRef, { current: null })`
+// escapes the assignment count.
+// The count also misses a type assertion on the ref receiver
+// (`(paletteOpenerRef as { current: PaletteOpener | null }).current = null`).
 // Both assignment checks miss a space before the dot
 // (`paletteOpenerRef .current = null`), whitespace or a comment after the dot
 // (`paletteOpenerRef./* clear */current = null`), and a non-null assertion

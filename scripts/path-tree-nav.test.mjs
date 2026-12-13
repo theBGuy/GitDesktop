@@ -11,6 +11,7 @@ import {
   folderChainHead,
   folderRowLabel,
   hidingFolder,
+  pathBasename,
   TREE_INDENT_PX,
   treeArrowStep,
   treeFileOrder,
@@ -374,4 +375,61 @@ test("treeFileOrder is the unfolded tree's leaf order, idempotent and closed und
 test("treeFileOrder control: the given order is not tree order", () => {
   const given = items(ORDER_CORPUS.givenOrderDiffers);
   assert.throws(() => assert.deepEqual(treeFileOrder(given, getPath), given));
+});
+
+/** git status's untracked directories (a nested repository) end in "/". */
+const TRAILING_SLASH = ["a/x.ts", "a/sub/", "sub/", "z.ts"];
+
+const rowShape = (row) =>
+  row.kind === "folder"
+    ? ["folder", row.path, row.label, row.depth, row.fileCount]
+    : ["leaf", row.item.path, row.depth];
+
+test("a path ending in / is one leaf named with its slash, under its parent", () => {
+  const rows = flattenPathTree(items(TRAILING_SLASH), getPath, new Set());
+  assert.deepEqual(rows.map(rowShape), [
+    ["folder", "a", "a", 0, 2],
+    ["leaf", "a/sub/", 1],
+    ["leaf", "a/x.ts", 1],
+    ["leaf", "sub/", 0],
+    ["leaf", "z.ts", 0],
+  ]);
+  assert.equal(pathBasename("sub/"), "sub/");
+  assert.equal(pathBasename("a/sub/"), "sub/");
+  assert.equal(pathBasename("a/x.ts"), "x.ts");
+  assert.equal(pathBasename("x.ts"), "x.ts");
+});
+
+test("a collapsed parent hides a trailing-slash leaf", () => {
+  // A fold at the leaf's own path without its trailing slash never hides it.
+  const rows = flattenPathTree(items(TRAILING_SLASH), getPath, new Set(["a"]));
+  assert.deepEqual(rows.map(rowShape), [
+    ["folder", "a", "a", 0, 2],
+    ["leaf", "sub/", 0],
+    ["leaf", "z.ts", 0],
+  ]);
+  assert.equal(hidingFolder("a/sub/", new Set(["a"])), "a");
+  assert.equal(hidingFolder("a/sub/", new Set(["a/sub"])), null);
+  assert.equal(hidingFolder("sub/", new Set(["sub"])), null);
+});
+
+test("a trailing-slash leaf and a real folder of the same name are two rows", () => {
+  const rows = flattenPathTree(items(["sub/", "sub/x.ts"]), getPath, new Set());
+  assert.deepEqual(rows.map(rowShape), [
+    ["folder", "sub", "sub", 0, 1],
+    ["leaf", "sub/x.ts", 1],
+    ["leaf", "sub/", 0],
+  ]);
+});
+
+test("a trailing-slash leaf compacts like a file: a lone chain above it merges", () => {
+  const rows = flattenPathTree(items(["a/b/sub/"]), getPath, new Set());
+  assert.deepEqual(rows.map(rowShape), [
+    ["folder", "a/b", "a/b", 0, 1],
+    ["leaf", "a/b/sub/", 1],
+  ]);
+  assert.deepEqual(
+    treeFileOrder(items(["z.ts", "sub/", "a/sub/"]), getPath).map(getPath),
+    ["a/sub/", "sub/", "z.ts"],
+  );
 });

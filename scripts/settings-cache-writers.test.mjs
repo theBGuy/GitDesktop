@@ -4,8 +4,7 @@
 // unseen. What a write puts in the cache is owned by the writer's behaviour
 // tests (src/test/settings-rollback-field-only.test.tsx and
 // src/test/settings-patch-owned-fields.test.tsx), not by this table. The scan reads
-// `maskNonCode`'s output (comments and string text never count) and matches
-// exactly these spellings, nothing else:
+// `maskNonCode`'s output and matches exactly these spellings, nothing else:
 // - the call: `setQueryData` or `setQueriesData`, bare or as a member, with an
 //   optional type argument holding no `(`, then `(`;
 // - its first argument, after any whitespace or comment, followed by `,` or `)`,
@@ -19,6 +18,12 @@
 //   literal still count).
 // The table is compared whole, so a new writer, a changed count and a stale row
 // each fail by name.
+// The masker can mistake division after a postfix increment for a regex
+// opener. A later slash on the same line closes it, hiding the direct write in
+// `i++ / 2; qc.setQueryData(settingsKeys.settings, previous); n / 2`.
+// Comments and string text normally disappear, but JSX type arguments keep
+// both. The scan counts one spurious write in
+// `<Widget</* qc.setQueryData(settingsKeys.settings, previous) */ number> />`.
 // Every other spelling is outside the scan and is not pinned, among them:
 // `settingsKeys /* c */ .settings` or any other interior space or comment;
 // `["settings",]` (a trailing comma); `{ "queryKey": … }`, a shorthand

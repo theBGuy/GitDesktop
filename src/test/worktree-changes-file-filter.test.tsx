@@ -461,6 +461,63 @@ describe("WorktreeChangesView tree view", () => {
     await user.keyboard("{ArrowDown}");
     expect(document.activeElement?.getAttribute("data-path")).toBe("z.ts");
   });
+
+  it("an untracked directory (a path ending in /) is one row named with its slash", async () => {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      fileListViewMode: "tree",
+    });
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: null,
+      entries: [
+        { path: "a/x.ts", staged: null, unstaged: "modified" },
+        { path: "a/sub/", staged: null, unstaged: "untracked" },
+        { path: "sub/", staged: null, unstaged: "untracked" },
+      ],
+    } as unknown as RepoStatus);
+    const user = userEvent.setup();
+    renderView();
+    await expectOpen("a/sub/");
+    expect(
+      Array.from(
+        rail().querySelectorAll<HTMLElement>("[data-tree-dir],[data-path]"),
+        (el) => el.dataset.treeDir ?? el.dataset.path,
+      ),
+    ).toEqual(["a", "a/sub/", "a/x.ts", "sub/"]);
+    for (const [path, name] of [
+      ["a/sub/", /^a\/sub\/\s*new$/],
+      ["sub/", /^sub\/\s*new$/],
+    ] as const) {
+      const row = rail().querySelector<HTMLElement>(
+        `[data-path="${CSS.escape(path)}"]`,
+      );
+      expect(row).toHaveAccessibleName(name);
+      expect(row?.querySelector("[aria-hidden]")?.textContent).toBe("sub/");
+    }
+    const x = rail().querySelector<HTMLElement>('[data-path="a/x.ts"]');
+    await user.click(x as HTMLElement);
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement?.getAttribute("data-path")).toBe("sub/");
+    await expectOpen("sub/");
+  });
+
+  it("list mode shows a nested untracked directory's full path with its trailing slash", async () => {
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: null,
+      entries: [
+        { path: "a/x.ts", staged: null, unstaged: "modified" },
+        { path: "a/sub/", staged: null, unstaged: "untracked" },
+      ],
+    } as unknown as RepoStatus);
+    renderView();
+    await expectOpen("a/x.ts");
+    expect(document.querySelector("[data-tree-dir]")).toBeNull();
+    expect(rendered()).toEqual(["a/x.ts", "a/sub/"]);
+    const row = rail().querySelector('[data-path="a/sub/"]') as HTMLElement;
+    expect(row).toHaveAccessibleName(/^a\/sub\/\s*new$/);
+    const spans = row.querySelectorAll("[aria-hidden]");
+    expect(Array.from(spans, (el) => el.textContent).join("")).toBe("a/sub/");
+  });
 });
 
 describe("mergeSamePathEntries", () => {

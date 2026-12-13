@@ -841,6 +841,20 @@ interface FilterStatusState {
   active: boolean;
   /** The list total at the last settled render. */
   total: number;
+  /** The count of files hidden by kept folds at the last settled render.
+   *  The blank arm keeps the previous count. */
+  folded: number;
+}
+
+/** A clear's text: kept folds come back with it, so it says how many files
+ *  they hide rather than claiming every file shows. */
+function clearedText(total: number, folded: number): string {
+  if (folded === 0)
+    return total === 1 ? "Showing 1 file" : `Showing all ${total} files`;
+  if (total === 1) return "1 file, in a collapsed folder";
+  return folded === 1
+    ? `${total} files, 1 in a collapsed folder`
+    : `${total} files, ${folded} in collapsed folders`;
 }
 
 function nextFilterStatus(
@@ -848,26 +862,24 @@ function nextFilterStatus(
   filter: DetailRailFilter,
 ): FilterStatusState {
   const total = filter.totalCount;
+  const folded = filter.foldedCount;
   // The empty arms show no field, so a persisted text there announces nothing.
-  if (total === 0) return { text: "", active: filter.active, total };
+  if (total === 0) return { text: "", active: filter.active, total, folded };
   if (filter.active) {
     return {
       text: `Showing ${filter.matchCount} of ${fileNoun(total)}`,
       active: true,
       total,
+      folded,
     };
   }
   if (prev.active) {
-    return {
-      text: total === 1 ? "Showing 1 file" : `Showing all ${total} files`,
-      active: false,
-      total,
-    };
+    return { text: clearedText(total, folded), active: false, total, folded };
   }
   // At rest: a clear's text holds until the next filter, but only while its
-  // count is still true; blanking a polite region announces nothing.
-  if (prev.total === total) return prev;
-  return { text: "", active: false, total };
+  // counts are still true; blanking a polite region announces nothing.
+  if (prev.total === total && prev.folded === folded) return prev;
+  return { text: "", active: false, total, folded };
 }
 
 /**
@@ -889,6 +901,7 @@ export function DetailRailFilterStatus({
     text: "",
     active: false,
     total: 0,
+    folded: 0,
   });
   // Guarded render-time adjustment, recomputed only on a settled list: a
   // placeholder's rows are another identity's, so its counts are never
@@ -896,12 +909,13 @@ export function DetailRailFilterStatus({
   // The guard compares every field, so the render after a store stores nothing.
   if (blank || filter.settled) {
     const next = blank
-      ? { text: "", active: false, total: status.total }
+      ? { text: "", active: false, total: status.total, folded: status.folded }
       : nextFilterStatus(status, filter);
     if (
       next.text !== status.text ||
       next.active !== status.active ||
-      next.total !== status.total
+      next.total !== status.total ||
+      next.folded !== status.folded
     )
       setStatus(next);
   }

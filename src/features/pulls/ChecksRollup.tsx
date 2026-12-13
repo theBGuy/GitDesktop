@@ -1223,8 +1223,8 @@ export function ChecksRollup({
   async function rerunOfferedRuns() {
     if (writeBlocked || stale || held || rerunBusy || batchPending) return;
     // Read before the first await: the button may be gone by the end of the
-    // batch, and `activeElement` then reads `<body>` for a palette run and a
-    // button run alike.
+    // batch, and `activeElement` can then read `<body>` whether the button
+    // held focus directly or the palette returned focus to it before dispatch.
     const fromButton =
       rerunButtonRef.current !== null &&
       document.activeElement === rerunButtonRef.current;

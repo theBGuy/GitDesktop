@@ -346,6 +346,51 @@ describe("the Changes tree's shared row spelling", () => {
     await user.keyboard("{ArrowLeft}");
     expect(document.activeElement).toBe(root);
   });
+
+  it("an untracked directory (a path ending in /) is one file row named with its slash", async () => {
+    vi.mocked(gitStatus).mockImplementation(
+      async (): Promise<RepoStatus> => ({
+        branch: {} as RepoStatus["branch"],
+        entries: [
+          modified("src/b.ts"),
+          modified("z.ts"),
+          { path: "sub/", staged: null, unstaged: "untracked" } as FileEntry,
+        ],
+      }),
+    );
+    const user = userEvent.setup();
+    renderPanel();
+    await mounted("src");
+    await waitFor(() => expect(fileRow("sub/")).not.toBeNull());
+    expect(folderRow("sub")).toBeNull();
+    expect(
+      Array.from(
+        document.querySelectorAll<HTMLElement>(
+          '[data-row^="folder:unstaged:"]',
+        ),
+        (el) => el.dataset.row,
+      ),
+    ).toEqual(["folder:unstaged:src"]);
+    // Every file row's visible name is non-empty; the leaf's keeps its slash.
+    const names = Array.from(
+      document.querySelectorAll<HTMLElement>('[data-row^="unstaged:"]'),
+      (row) => [
+        row.dataset.row,
+        row.querySelector("span[aria-hidden][title]")?.textContent,
+      ],
+    );
+    expect(names).toEqual([
+      ["unstaged:src/b.ts", "b.ts"],
+      ["unstaged:sub/", "sub/"],
+      ["unstaged:z.ts", "z.ts"],
+    ]);
+    const sub = fileRow("sub/") as HTMLElement;
+    expect(sub.style.paddingLeft).toBe("8px");
+    // ArrowDown steps from the cursor, which a click sets.
+    await user.click(fileRow("src/b.ts") as HTMLElement);
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() => expect(document.activeElement).toBe(sub));
+  });
 });
 
 describe("the layout toggle", () => {
@@ -1263,6 +1308,62 @@ describe("a flip while a popup holds focus", () => {
       expect(document.activeElement).toBe(folderRow("src/a"));
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("an older flip's poll leaves a newer flip's claim to its own loop", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel();
+    const a = await mounted("src/a");
+    await user.click(fileRow("src/a/x.ts") as HTMLElement);
+    act(() => a.focus());
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
+    const close = popupHoldingFocus("menu");
+    const menu = screen.getByRole("menu");
+    vi.useFakeTimers({
+      toFake: [
+        "requestAnimationFrame",
+        "cancelAnimationFrame",
+        "setTimeout",
+        "clearTimeout",
+        "performance",
+      ],
+    });
+    // The first frame starts each flip's 100 ms poll. Keep the menu open
+    // through all three cursor attempts so only the polls can land focus.
+    const exhaustCursorAttempts = () =>
+      act(() => {
+        for (let i = 0; i < 3; i++) vi.advanceTimersToNextFrame();
+      });
+    try {
+      flip();
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(fileRow("src/a/x.ts")).not.toBeNull();
+      exhaustCursorAttempts();
+
+      flip();
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(folderRow("src/a")).not.toBeNull();
+      expect(fileRow("src/a/x.ts")).toBeNull();
+      exhaustCursorAttempts();
+      expect(menu.contains(document.activeElement)).toBe(true);
+      close();
+      expect(document.activeElement).toBe(document.body);
+
+      // The menu closes at 96 ms. The polls fall at 116 and 164 ms.
+      act(() => {
+        vi.advanceTimersByTime(21);
+      });
+      expect(document.activeElement).toBe(document.body);
+      act(() => {
+        vi.advanceTimersByTime(48);
+      });
+      expect(document.activeElement).toBe(folderRow("src/a"));
+    } finally {
+      vi.useRealTimers();
+      close();
     }
   });
 

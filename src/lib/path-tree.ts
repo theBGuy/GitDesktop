@@ -29,10 +29,19 @@ export type PathTreeRow<T> = PathTreeFolderRow | PathTreeLeafRow<T>;
  * both as separators because they keep both sides. `checkout-copy.ts`'s
  * `baseName` splits the same way for its own domain (git-reported worktree
  * paths) — a shared spelling, not a shared contract, so keep them separate.
+ * A path ending in "/" (git status's untracked directory, such as a nested
+ * repository) is one leaf whose name keeps the slash: "a/sub/" → "sub/".
  */
 export function pathBasename(path: string): string {
-  const cut = path.lastIndexOf("/");
+  const cut = path.lastIndexOf("/", path.length - 2);
   return cut === -1 ? path : path.slice(cut + 1);
+}
+
+/** The directories a leaf sits under, outermost first; a trailing "/" belongs
+ *  to the leaf's own name, never to a directory of its own. */
+function leafDirs(path: string): string[] {
+  const body = path.endsWith("/") ? path.slice(0, -1) : path;
+  return body.split("/").slice(0, -1);
 }
 
 /** Hoisted: a per-comparison collator is the expensive half of a sort this size. */
@@ -77,10 +86,9 @@ export function flattenPathTree<T>(
     count: 0,
   };
   for (const item of items) {
-    const segments = getPath(item).split("/");
     let node = root;
     node.count++;
-    for (const name of segments.slice(0, -1)) {
+    for (const name of leafDirs(getPath(item))) {
       let child = node.dirs.get(name);
       if (!child) {
         child = {
@@ -193,16 +201,15 @@ export function folderChainHead(row: { path: string; label: string }): string {
 }
 
 /** The collapsed folder ROW hiding `path`: its outermost collapsed ancestor
- *  directory, else null. */
+ *  directory, else null. A leaf "a/sub/" sits under "a" alone. */
 export function hidingFolder(
   path: string,
   collapsed: ReadonlySet<string>,
 ): string | null {
-  let cut = path.indexOf("/");
-  while (cut !== -1) {
-    const dir = path.slice(0, cut);
+  let dir = "";
+  for (const name of leafDirs(path)) {
+    dir = dir ? `${dir}/${name}` : name;
     if (collapsed.has(dir)) return dir;
-    cut = path.indexOf("/", cut + 1);
   }
   return null;
 }

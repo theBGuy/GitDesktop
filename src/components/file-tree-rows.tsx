@@ -52,20 +52,18 @@ export function FileRowPath({
 const LIST_SLOT: FileRowSlot = { style: undefined, tree: false };
 
 /**
- * A rail's rows in either view mode. Folder rows are buttons (or, under a
- * listbox, options) keyed on their chain head, so a row keeps its DOM node and
- * focus as the chain grows or shrinks below its head. When a parent absorbs
- * the head, the key changes and the focused node leaves the DOM. Each file row
- * is the consumer's own, keyed on its path in both modes.
+ * A rail's rows in either view mode. Folder rows are disclosure buttons, never
+ * listbox options (they fold, so they can't be selected), keyed on their chain
+ * head, so a row keeps its DOM node and focus as the chain grows or shrinks
+ * below its head. When a parent absorbs the head, the key changes and the
+ * focused node leaves the DOM. Each file row is the consumer's own, keyed on
+ * its path in both modes.
  */
 export function FileTreeRows<T extends { path: string }>({
   tree,
-  option = false,
   renderFile,
 }: {
   tree: FileListTree<T>;
-  /** The rows are `role="option"` children of a listbox. */
-  option?: boolean;
   renderFile: (file: T, slot: FileRowSlot) => ReactNode;
 }) {
   const treeMode = tree.mode === "tree";
@@ -83,29 +81,19 @@ export function FileTreeRows<T extends { path: string }>({
         </Fragment>
       );
     }
-    // An option has no expanded state (ARIA 1.2), so there the label carries
-    // it; elsewhere `aria-expanded` does, and the label drops it.
-    const state = option
-      ? {
-          role: "option",
-          "aria-selected": false,
-          "aria-label": folderRowLabel(row.path, row.fileCount, row.collapsed),
-        }
-      : {
-          "aria-expanded": !row.collapsed,
-          "aria-label": folderRowLabel(
-            row.path,
-            row.fileCount,
-            row.collapsed,
-            false,
-          ),
-        };
+    // `aria-expanded` carries the fold state, so the label leaves it out.
     return (
       <button
         key={`dir:${row.head}`}
         type="button"
         data-tree-dir={row.path}
-        {...state}
+        aria-expanded={!row.collapsed}
+        aria-label={folderRowLabel(
+          row.path,
+          row.fileCount,
+          row.collapsed,
+          false,
+        )}
         className={cn(
           pathTreeFolderRowClass("py-1.5", "pr-3"),
           "w-full text-left",
