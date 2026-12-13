@@ -237,7 +237,7 @@ export const capabilities: Capability[] = [
   {
     group: "Rewrite & recovery",
     label:
-      "Merge preview — fast-forward / already up to date / clean / which files conflict, before you merge",
+      "Merge preview — fast-forward / already up to date / clean / which files conflict / no shared history, before you merge",
     highlight: true,
   },
   {
@@ -699,7 +699,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Fork-point guard — a rebase pull asks before an upstream rewrite drops your commits",
+      "Fork-point guard — a rebase pull asks before an upstream rewrite drops your commits, or before replaying them onto unrelated history it can't trace",
     highlight: true,
   },
   {
@@ -735,6 +735,11 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label: "Themes — System, Light, Dark & a softer Slate",
+  },
+  {
+    group: "Repository & workspace",
+    label:
+      "Choose the three tabs in the repository sidebar's row, and their order",
   },
   {
     group: "Repository & workspace",
@@ -847,7 +852,7 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "Lists follow the references you open — a #123 or !123 that opens in the app switches the issue or pull request list to the matching state tab and scrolls to its row when the list shows it",
+      "Lists follow the references you open — a #123, a !123 or a linked Jira project's issue key that opens in the app switches the issue or pull request list to the matching state tab and scrolls to its row when the list shows it; an issue or local pull request that opens after you create it, and the issue or pull request a promote opens, do the same",
   },
   {
     group: "Keyboard & Markdown",

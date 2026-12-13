@@ -143,7 +143,7 @@ export function ignoreToast(
 function showErrorToast(e: unknown, note: string | undefined) {
   const presentation = presentError(e);
   toast.error(presentation.summary, {
-    description: note,
+    description: note ?? presentation.hint,
     duration: 8000,
     action: errorToastAction(presentation),
   });

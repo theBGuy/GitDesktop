@@ -792,9 +792,12 @@ test("async-settings-rollback needs BOTH halves, in the same file", () => {
   assert.deepEqual(settingsRollback(onSuccess), []);
 });
 
-test("async-settings-rollback leaves the guarded synchronous restore alone", () => {
-  // A whole-snapshot restore in its onError spelling: the check holds only that
-  // no refetch does the rollback (useSettingsFieldFlip restores the field alone).
+const wholeSnapshot = scanner("settings-whole-snapshot-rollback");
+
+test("a guarded onError restore of the whole snapshot is synchronous but reverts other fields", () => {
+  // Synchronous, so the refetch rule leaves it alone; the captured snapshot
+  // written back also reverts every field changed since the capture, so the
+  // whole-snapshot rule reports its restore line (never the optimistic write).
   const fixed = [
     "queryClient.setQueryData(settingsKeys.settings, updated);",
     "saveSettings.mutate(updated, {",
@@ -805,7 +808,23 @@ test("async-settings-rollback leaves the guarded synchronous restore alone", () 
     "  },",
     "});",
   ].join("\n");
+  assert.deepEqual(wholeSnapshot(fixed), [6]);
   assert.deepEqual(settingsRollback(fixed), []);
+});
+
+test("both rollback rules leave the guarded field-only onError restore alone", () => {
+  const fieldOnly = [
+    "queryClient.setQueryData(settingsKeys.settings, updated);",
+    "saveSettings.mutate(updated, {",
+    "  onError: () => {",
+    "    const latest = queryClient.getQueryData(settingsKeys.settings);",
+    "    if (latest?.theme !== next) return;",
+    "    queryClient.setQueryData(settingsKeys.settings, { ...latest, theme: current.theme });",
+    "  },",
+    "});",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(fieldOnly), []);
+  assert.deepEqual(settingsRollback(fieldOnly), []);
 });
 
 test("async-settings-rollback flags the awaited catch form's refetch", () => {
@@ -829,9 +848,7 @@ test("async-settings-rollback flags the awaited catch form's refetch", () => {
   assert.deepEqual(settingsRollback(block), [4]);
 });
 
-test("async-settings-rollback leaves the catch form's snapshot restore alone", () => {
-  // The catch form of a synchronous whole-snapshot restore: the check holds only
-  // that no refetch does the rollback (useSettingsFieldFlip restores the field).
+test("a catch-form whole-snapshot restore is synchronous but reverts other fields", () => {
   const fixed = [
     "queryClient.setQueryData(settingsKeys.settings, updated);",
     "void saveSettings.mutateAsync(updated).catch(() => {",
@@ -840,7 +857,514 @@ test("async-settings-rollback leaves the catch form's snapshot restore alone", (
     "  queryClient.setQueryData(settingsKeys.settings, current);",
     "});",
   ].join("\n");
+  assert.deepEqual(wholeSnapshot(fixed), [5]);
   assert.deepEqual(settingsRollback(fixed), []);
+});
+
+test("both rollback rules leave the catch form's field-only restore alone", () => {
+  // A field-only restore in the supported `.catch` syntax; the second-argument
+  // `.then` form has its own fixtures.
+  const fieldOnly = [
+    "queryClient.setQueryData(settingsKeys.settings, updated);",
+    "void saveSettings.mutateAsync(updated).catch(() => {",
+    "  const latest = queryClient.getQueryData(settingsKeys.settings);",
+    "  if (latest?.theme !== next) return;",
+    "  queryClient.setQueryData(settingsKeys.settings, { ...latest, theme: current.theme });",
+    "});",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(fieldOnly), []);
+  assert.deepEqual(settingsRollback(fieldOnly), []);
+});
+
+test("settings-whole-snapshot-rollback follows one level of same-file delegation", () => {
+  // A helper declared above and called from the catch (the detail rail's shape).
+  const called = [
+    "const rollback = useEffectEvent((previous: AppSettings) => {",
+    "  const latest = queryClient.getQueryData(settingsKeys.settings);",
+    "  if (latest?.x !== next) return;",
+    "  queryClient.setQueryData(settingsKeys.settings, previous);",
+    "});",
+    "queryClient.setQueryData(settingsKeys.settings, updated);",
+    "void save.mutateAsync(updated).catch(() => rollback(current));",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(called), [4]);
+  // A helper passed by reference, in function-declaration form.
+  const byRef = [
+    "function restore() {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+    "}",
+    "void save.mutateAsync(updated).catch(restore);",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(byRef), [2]);
+  // A helper the arm never reaches stays quiet.
+  const unrelated = [
+    "function restore() {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+    "}",
+    "void save.mutateAsync(updated).catch(toastError);",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(unrelated), []);
+});
+
+test("settings-whole-snapshot-rollback counts a helper passed as an argument inside an arm as run", () => {
+  const withArm = (arm) =>
+    [
+      "function rollback() {",
+      "  queryClient.setQueryData(settingsKeys.settings, current);",
+      "}",
+      `void save.mutateAsync(updated).catch(${arm});`,
+    ].join("\n");
+  // A deferred call runs the helper.
+  assert.deepEqual(wholeSnapshot(withArm("() => setTimeout(rollback)")), [2]);
+  assert.deepEqual(
+    wholeSnapshot(withArm("() => queueMicrotask(rollback)")),
+    [2],
+  );
+  // The named false alarm: passed along, never run, still reported.
+  assert.deepEqual(
+    wholeSnapshot(withArm("(e) => console.error(e, rollback)")),
+    [2],
+  );
+  assert.deepEqual(wholeSnapshot(withArm("toastError")), []);
+});
+
+test("settings-whole-snapshot-rollback follows an onError handler passed by reference", () => {
+  const helper = [
+    "function rollback() {",
+    "  queryClient.setQueryData(settingsKeys.settings, previous);",
+    "}",
+  ];
+  // The value ends the object, then leads it.
+  const last = [
+    ...helper,
+    "useMutation({ mutationFn: f, onError: rollback });",
+  ];
+  assert.deepEqual(wholeSnapshot(last.join("\n")), [2]);
+  const first = [
+    ...helper,
+    "useMutation({ onError: rollback, mutationFn: f });",
+  ];
+  assert.deepEqual(wholeSnapshot(first.join("\n")), [2]);
+  // Shorthand properties name a same-file `onError`, either declaration form.
+  const shorthandConst = [
+    "const onError = () => {",
+    "  queryClient.setQueryData(settingsKeys.settings, previous);",
+    "};",
+    "useMutation({ mutationFn, onError });",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(shorthandConst), [2]);
+  const shorthandFunction = [
+    "function onError() {",
+    "  queryClient.setQueryData(settingsKeys.settings, previous);",
+    "}",
+    "useMutation({ onError, mutationFn });",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(shorthandFunction), [2]);
+  // A success handler is no failure arm.
+  const success = [...helper, "useMutation({ onSuccess: rollback });"];
+  assert.deepEqual(wholeSnapshot(success.join("\n")), []);
+});
+
+test("settings-whole-snapshot-rollback reads every call spelling in an arm", () => {
+  const expression = [
+    "void save.mutateAsync(updated).catch(() => queryClient.setQueryData(settingsKeys.settings, current));",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(expression), [1]);
+  const typed = [
+    "void save.mutateAsync(updated).catch(function () {",
+    "  queryClient.setQueryData<AppSettings>(settingsKeys.settings, current);",
+    "});",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(typed), [2]);
+  const wrapped = [
+    "save.mutate(updated, {",
+    "  onError(e) {",
+    "    queryClient.setQueryData(",
+    "      settingsKeys.settings,",
+    "      current,",
+    "    );",
+    "  },",
+    "});",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(wrapped), [3]);
+});
+
+test("settings-whole-snapshot-rollback passes writes outside a failure arm", () => {
+  const afterCatch = [
+    "void save.mutateAsync(updated).catch(() => toastError(e));",
+    "queryClient.setQueryData(settingsKeys.settings, current);",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(afterCatch), []);
+  const updater = [
+    "void save.mutateAsync(updated).catch(() => {",
+    "  queryClient.setQueryData(settingsKeys.settings, (old) => old && { ...old, theme: prev });",
+    "});",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(updater), []);
+  const optimisticOnly =
+    "queryClient.setQueryData(settingsKeys.settings, updated);";
+  assert.deepEqual(wholeSnapshot(optimisticOnly), []);
+});
+
+test("settings-whole-snapshot-rollback fails closed on an arm that never closes", () => {
+  const unclosed = [
+    "void save.mutateAsync(updated).catch(() => {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+  ].join("\n");
+  assert.throws(
+    () => wholeSnapshot(unclosed),
+    /settings-whole-snapshot-rollback/,
+  );
+  const unclosedProperty = "useMutation({ onError: () => {";
+  assert.throws(
+    () => wholeSnapshot(unclosedProperty),
+    /unclosed `onError:` handler/,
+  );
+});
+
+test("settings-whole-snapshot-rollback reads a ternary or case `onError` as no arm", () => {
+  // Valid code with no `;` before the end of the file, never a throw.
+  assert.deepEqual(
+    wholeSnapshot("export const h = cond ? onError : fallback"),
+    [],
+  );
+  const caseLabel = [
+    "switch (k) {",
+    "  case onError:",
+    "    queryClient.setQueryData(settingsKeys.settings, current);",
+    "    break;",
+    "}",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(caseLabel), []);
+});
+
+test("settings-whole-snapshot-rollback reads a snapshot off a member chain", () => {
+  // TanStack's onMutate-context rollback.
+  const context = [
+    "useMutation({",
+    "  onError: (_e, _v, ctx) => {",
+    "    queryClient.setQueryData(settingsKeys.settings, ctx.previous);",
+    "  },",
+    "});",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(context), [3]);
+  const optional = context.replace("ctx.previous", "ctx?.previous");
+  assert.deepEqual(wholeSnapshot(optional), [3]);
+});
+
+test("settings-whole-snapshot-rollback peels TypeScript wrappers and options off the value", () => {
+  const inCatch = (value, call = "queryClient.setQueryData") =>
+    [
+      "void save.mutateAsync(updated).catch(() => {",
+      `  ${call}(settingsKeys.settings, ${value});`,
+      "});",
+    ].join("\n");
+  for (const value of [
+    "current as AppSettings",
+    "current satisfies AppSettings",
+    "current!",
+    "(current)",
+    "(current as AppSettings)!",
+    "current, { updatedAt: 1 }",
+  ])
+    assert.deepEqual(wholeSnapshot(inCatch(value)), [2], value);
+  assert.deepEqual(
+    wholeSnapshot(inCatch("current", "queryClient.setQueryData?.")),
+    [2],
+  );
+  // Literals and updaters still pass, wrapped or not.
+  for (const value of [
+    "{ ...latest, theme: prev }",
+    "(old) => old && { ...old, theme: prev }",
+    "() => current",
+    "(() => current) as Updater",
+    "null as unknown as AppSettings",
+    "structuredClone(current)",
+  ])
+    assert.deepEqual(wholeSnapshot(inCatch(value)), [], value);
+});
+
+test("settings-whole-snapshot-rollback follows optional and wrapped delegation", () => {
+  const helper = [
+    "function rollback() {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+    "}",
+  ];
+  for (const use of [
+    "void save.mutateAsync(updated).catch(() => rollback?.());",
+    "useMutation({ mutationFn: f, onError: rollback as any });",
+    "useMutation({ onError: rollback!, mutationFn: f });",
+  ])
+    assert.deepEqual(wholeSnapshot([...helper, use].join("\n")), [2], use);
+});
+
+test("settings-whole-snapshot-rollback reports every arm spelling and passes its field-only twin", () => {
+  const write = (value) =>
+    `  queryClient.setQueryData(settingsKeys.settings, ${value});`;
+  const helper = (name, value) => [
+    `function ${name}(current) {`,
+    write(value),
+    "}",
+  ];
+  const spellings = {
+    "catch inline": (v) => [
+      "void save.mutateAsync(u).catch(() => {",
+      write(v),
+      "});",
+    ],
+    "catch by reference": (v) => [
+      ...helper("restore", v),
+      "void save.mutateAsync(u).catch(restore);",
+    ],
+    "onError property": (v) => [
+      "useMutation({",
+      "  onError: () => {",
+      write(v),
+      "  },",
+      "});",
+    ],
+    "onError shorthand": (v) => [
+      "const onError = () => {",
+      write(v),
+      "};",
+      "useMutation({ mutationFn, onError });",
+    ],
+    "onError method": (v) => [
+      "useMutation({",
+      "  onError(e) {",
+      write(v),
+      "  },",
+      "});",
+    ],
+    "delegated call": (v) => [
+      ...helper("rollback", v),
+      "void save.mutateAsync(u).catch(() => rollback(current));",
+    ],
+    "optional delegated call": (v) => [
+      ...helper("rollback", v),
+      "void save.mutateAsync(u).catch(() => rollback?.(current));",
+    ],
+    "wrapped delegation": (v) => [
+      ...helper("rollback", v),
+      "useMutation({ mutationFn: f, onError: rollback as any });",
+    ],
+    "then second argument": (v) => [
+      "void save.mutateAsync(u).then(() => done(), () => {",
+      write(v),
+      "});",
+    ],
+    "then second argument by reference": (v) => [
+      ...helper("restore", v),
+      "void save.mutateAsync(u).then(undefined, restore);",
+    ],
+    "typed delegated call": (v) => [
+      ...helper("rollback", v),
+      "void save.mutateAsync(u).catch(() => rollback<AppSettings>(current));",
+    ],
+    "typed optional delegated call": (v) => [
+      ...helper("rollback", v),
+      "void save.mutateAsync(u).catch(() => rollback?.<AppSettings>(current));",
+    ],
+  };
+  for (const [name, build] of Object.entries(spellings)) {
+    const whole = build("current");
+    const line = whole.findIndex((l) => l.includes("setQueryData")) + 1;
+    assert.deepEqual(wholeSnapshot(whole.join("\n")), [line], name);
+    const fieldOnly = build("{ ...latest, theme: current.theme }").join("\n");
+    assert.deepEqual(wholeSnapshot(fieldOnly), [], `${name} (field-only)`);
+  }
+});
+
+test("settings-whole-snapshot-rollback reads a snapshot off an asserted receiver", () => {
+  const inOnError = (value) =>
+    [
+      "useMutation({ onError: (_e, _v, ctx) =>",
+      `  queryClient.setQueryData(settingsKeys.settings, ${value}) });`,
+    ].join("\n");
+  for (const value of [
+    "(ctx as SaveContext).previous",
+    "(ctx!).previous",
+    "ctx!.previous",
+    "(ctx satisfies Context).previous",
+    "(ctx as SaveContext)?.previous",
+    "(ctx as SaveContext)!.previous",
+    "((ctx as SaveContext)!)?.previous",
+    "(ctx?.saved as SaveContext)?.previous as AppSettings",
+  ])
+    assert.deepEqual(wholeSnapshot(inOnError(value)), [2], value);
+  for (const value of [
+    "{ ...latest, theme: (ctx as SaveContext).previous.theme }",
+    "(ctx as SaveContext).previous()",
+    "(ok ? ctx : other).previous",
+  ])
+    assert.deepEqual(wholeSnapshot(inOnError(value)), [], value);
+});
+
+test("settings-whole-snapshot-rollback cannot see a snapshot read by element access", () => {
+  // A named contract gap: element access is no member chain, so these whole
+  // snapshot writes pass. Teaching the scanner the shape flips this pin.
+  for (const value of [
+    "ctx[key]",
+    "(ctx as SaveContext)[key]",
+    "ctx?.[key]",
+  ]) {
+    const source = [
+      "useMutation({ onError: (_e, _v, ctx) =>",
+      `  queryClient.setQueryData(settingsKeys.settings, ${value}) });`,
+    ].join("\n");
+    assert.deepEqual(wholeSnapshot(source), [], value);
+  }
+});
+
+test("settings-whole-snapshot-rollback reads a typed call, never a comparison", () => {
+  const helper = [
+    "function rollback() {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+    "}",
+  ];
+  const nested =
+    "void save.mutateAsync(u).catch(() => rollback<Record<string, Map<K, V>>>(x));";
+  assert.deepEqual(wholeSnapshot([...helper, nested].join("\n")), [2]);
+  for (const use of [
+    "void save.mutateAsync(u).catch(() => { if (rollback < limit || total > (cap)) log(); });",
+    "void save.mutateAsync(u).catch(() => { if (rollback < limit && total > (cap)) log(); });",
+    "void save.mutateAsync(u).catch(() => log(rollback < a ? b : c > (d)));",
+  ])
+    assert.deepEqual(wholeSnapshot([...helper, use].join("\n")), [], use);
+});
+
+test("settings-whole-snapshot-rollback reads only `.then`'s second argument as a failure arm", () => {
+  // A whole-snapshot write on the SUCCESS path is no rollback.
+  const success = [
+    "void save.mutateAsync(u).then(() => {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+    "}, () => toastError(e));",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(success), []);
+  const single = [
+    "void save.mutateAsync(u).then(() =>",
+    "  queryClient.setQueryData(settingsKeys.settings, current),",
+    ");",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(single), []);
+  const delegated = [
+    "function rollback() {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+    "}",
+    "void save.mutateAsync(u).then(ok, () => rollback());",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(delegated), [2]);
+  assert.throws(
+    () => wholeSnapshot("void save.mutateAsync(u).then(ok, () => {"),
+    /unclosed `\.then\(` argument/,
+  );
+});
+
+test("settings-whole-snapshot-rollback passes a field-only literal built in the arm's own block", () => {
+  const inCatch = (...body) =>
+    ["void save.mutateAsync(u).catch(() => {", ...body, "});"].join("\n");
+  const restore =
+    "  queryClient.setQueryData(settingsKeys.settings, restored);";
+  for (const decl of [
+    "  const restored = { ...latest, theme: current.theme };",
+    "  const restored: AppSettings = { ...latest, theme: current.theme };",
+    "  const restored = { ...latest, theme: current.theme } as AppSettings;",
+  ])
+    assert.deepEqual(wholeSnapshot(inCatch(decl, restore)), [], decl);
+  // Fail closed: a reassignable binding, a snapshot initializer, a declaration
+  // in another block, a shadowing parameter, or one built before the arm.
+  const cases = {
+    let: inCatch(
+      "  let restored = { ...latest, theme: current.theme };",
+      "  restored = current;",
+      restore,
+    ),
+    snapshot: inCatch("  const restored = current;", restore),
+    member: inCatch("  const restored = ctx.previous;", restore),
+    nested: inCatch(
+      "  { const restored = { ...latest, theme: current.theme }; }",
+      restore,
+    ),
+    shadowed: inCatch(
+      "  const restored = { ...latest, theme: current.theme };",
+      "  list.forEach((restored) => queryClient.setQueryData(settingsKeys.settings, restored));",
+    ),
+    beforeArm: [
+      "const restored = { ...latest, theme: current.theme };",
+      "const rollback = () => queryClient.setQueryData(settingsKeys.settings, restored);",
+      "void save.mutateAsync(u).catch(rollback);",
+    ].join("\n"),
+  };
+  for (const [name, source] of Object.entries(cases))
+    assert.notDeepEqual(wholeSnapshot(source), [], name);
+});
+
+test("settings-whole-snapshot-rollback fails closed on an unclosed method or helper", () => {
+  assert.throws(
+    () => wholeSnapshot("useMutation({ onError(e) {"),
+    /unclosed `onError\(` method body/,
+  );
+  const unclosedFunction = [
+    "void save.mutateAsync(u).catch(() => rollback());",
+    "function rollback() {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+  ].join("\n");
+  assert.throws(
+    () => wholeSnapshot(unclosedFunction),
+    /unclosed function rollback body/,
+  );
+  const unclosedConst = [
+    "void save.mutateAsync(u).catch(() => rollback());",
+    "const rollback = () => {",
+    "  queryClient.setQueryData(settingsKeys.settings, current);",
+  ].join("\n");
+  assert.throws(
+    () => wholeSnapshot(unclosedConst),
+    /unclosed declaration of rollback/,
+  );
+});
+
+test("settings-whole-snapshot-rollback ends a declaration's initializer search at its container", () => {
+  // `item` has no initializer: the search must not run past the loop head
+  // into the body's `const run = …`.
+  const loop = [
+    "for (const item of items) {",
+    "  const run = () => {",
+    "    queryClient.setQueryData(settingsKeys.settings, current);",
+    "  };",
+    "}",
+    "void save.mutateAsync(updated).catch(() => log(item));",
+  ].join("\n");
+  assert.deepEqual(wholeSnapshot(loop), []);
+  // The body's own declaration is still followed when the arm calls it.
+  const called = loop.replace("log(item)", "run()");
+  assert.deepEqual(wholeSnapshot(called), [3]);
+});
+
+test("settings-whole-snapshot-rollback holds on the real tree with no exception", () => {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const check = CHECKS.find(
+    (c) => c.name === "settings-whole-snapshot-rollback",
+  );
+  const files = [
+    "src/lib/settings/queries.ts",
+    "src/features/repository/RepositoryView.tsx",
+    "src/features/conversations/useComposerCollapsed.ts",
+    "src/lib/settings/hide-whitespace.ts",
+    "src/features/history/EditHistoryDialog.tsx",
+    "src/lib/settings/sidebar-tabs.ts",
+    "src/components/detail-rail.tsx",
+    "src/lib/settings/file-list-view-mode.ts",
+    "src/features/diff/DiffSurface.tsx",
+    "src/features/repository/ChangesPanel.tsx",
+  ];
+  const views = new Map(
+    files.map((f) => [f, view(readFileSync(join(root, f), "utf8"))]),
+  );
+  const { violations, stale } = runCheck(check, files, views);
+  assert.deepEqual(violations, []);
+  assert.deepEqual(stale, []);
+  assert.deepEqual(check.allowlist, []);
 });
 
 test("bare-mutate flags every way a call reaches its callbacks", () => {
@@ -6788,14 +7312,23 @@ test("merge guard allowlists only the named non-argv const item", () => {
   assert.equal(fnHits[0].allowlisted, false);
 });
 
-test("merge guard accepts a checked function and both literal exemptions", () => {
+test("merge guard accepts a checked function and the control-op exemption", () => {
   for (const src of [
     'async fn guarded() { ignored_files_in_the_way(repo, sha, timeout).await?; run(&["merge", sha]); }',
     'fn abort() { run(&["merge", "--abort"]); }',
-    'fn ff() { run(&["merge", "--ff-only", "--no-overwrite-ignore", sha]); }',
   ]) {
     assert.deepEqual(mergeGuardHits(src), []);
   }
+});
+
+test("merge guard flags an ff-only merge with no guard call", () => {
+  const hits = mergeGuardHits(
+    'fn ff() { run(&["merge", "--ff-only", "--no-overwrite-ignore", sha]); }',
+  );
+  assert.deepEqual(
+    hits.map((h) => [h.fn, h.allowlisted]),
+    [["ff", false]],
+  );
 });
 
 test("merge guard requires its own executable guard call", () => {
@@ -6958,7 +7491,7 @@ test("merge guard ignores builder prose and declarations", () => {
   assert.deepEqual(mergeGuardHits(src), []);
 });
 
-test("merge guard limits fast-forward exemptions and skips control ops", () => {
+test("merge guard flags ff-only merges and pulls and skips control ops", () => {
   assert.equal(
     mergeGuardHits(
       'fn pull() { run(&["pull", "--ff-only", ' +
@@ -6977,12 +7510,12 @@ test("merge guard limits fast-forward exemptions and skips control ops", () => {
       );
     }
   }
-  assert.deepEqual(
+  assert.equal(
     mergeGuardHits(
       'fn ff() { run(&["-c", "a=b", "merge", "--ff-only", ' +
         '"--no-overwrite-ignore"]); }',
-    ),
-    [],
+    ).length,
+    1,
   );
 });
 
@@ -7338,33 +7871,46 @@ test("merge guard finds arrays wherever they sit", () => {
   }
 });
 
-test("merge guard voids the ff-only exemption beside an --overwrite-ignore", () => {
-  const ff = 'run(&["merge", "--ff-only", "--no-overwrite-ignore", sha]);';
-  assert.deepEqual(mergeGuardHits(unguarded(ff)), []);
-  for (const extra of [
-    'let flag = "--overwrite-ignore";',
-    'other.arg("--overwrite-ignore");',
-    'let raw = r"--overwrite-ignore";',
+test("merge guard flags an unguarded ff-only merge in every spelling", () => {
+  const ff = '"merge", "--ff-only", "--no-overwrite-ignore", sha';
+  const OW = 'const OW: &str = "--overwrite-ignore";\n';
+  for (const [pre, body] of [
+    ["", "run(&[" + ff + "]);"],
+    ["", "let a = vec![" + ff + "];\nrun(&a);"],
+    ["", 'run(&["-c", "a=b", ' + ff + "]);"],
+    ["", 'let flag = "--overwrite-ignore";\nrun(&[' + ff + "]);"],
+    [
+      "",
+      'Command::new("git").arg("merge").arg("--ff-only").arg("--no-overwrite-ignore");',
+    ],
+    [
+      "",
+      'let mut a = vec!["merge"]; a.push("--ff-only"); a.push("--no-overwrite-ignore");',
+    ],
+    ["", "let mut a = vec![" + ff + '];\na.push("--no-ff");'],
+    [
+      "",
+      'run(&["merge", "--no-ff", "--ff-only", "--no-overwrite-ignore", sha]);',
+    ],
+    ["", "let mut a = vec![" + ff + "];\na.extend(extra);"],
+    [OW, "let mut a = vec![" + ff + "];\na.push(OW);"],
+    [OW, 'run(&["merge", OW, "--ff-only", "--no-overwrite-ignore", sha]);'],
   ]) {
-    assert.equal(mergeGuardHits(unguarded(extra + "\n" + ff)).length, 1, extra);
+    const hits = mergeGuardHits(pre + unguarded(body));
+    assert.deepEqual(
+      hits.map((h) => [h.fn, h.allowlisted]),
+      [["unsafe_merge", false]],
+      body,
+    );
+    assert.deepEqual(
+      mergeGuardHits(
+        pre + unguarded("ignored_files_in_the_way(r, s, t);\n" + body),
+      ),
+      [],
+      body,
+    );
   }
-  assert.equal(
-    mergeGuardHits(
-      unguarded(
-        'Command::new("git").arg("merge").arg("--ff-only").arg("--no-overwrite-ignore");',
-      ),
-    ).length,
-    1,
-  );
-  // Flags in a separate push may be conditional, so they grant nothing.
-  assert.equal(
-    mergeGuardHits(
-      unguarded(
-        'let mut a = vec!["merge"]; a.push("--ff-only"); a.push("--no-overwrite-ignore");',
-      ),
-    ).length,
-    1,
-  );
+  // A control flag in a separate push may be conditional, so it grants nothing.
   assert.equal(
     mergeGuardHits(
       unguarded('let mut a = vec!["merge"]; if stop { a.push("--abort"); }'),
@@ -7432,6 +7978,8 @@ test("merge guard states its function scope and its blind spots", () => {
   assert.match(hit.fix, /no dominance/);
   assert.match(hit.fix, /pre-authorizes/);
   assert.match(MERGE_GUARD_NOTE, /^Not seen: /);
+  // No fast-forward exemption is left for a blind spot to void.
+  assert.doesNotMatch(MERGE_GUARD_NOTE, /ff-only|overwrite-ignore|--no-ff/);
 });
 
 test("merge guard resolves a verb through same-name shadowing", () => {
@@ -7558,62 +8106,6 @@ test("merge guard reads insert as argv only on an argv-shaped receiver", () => {
   ]) {
     assert.equal(mergeGuardHits(unguarded(body)).length, 1, body);
   }
-});
-
-test("merge guard voids the ff-only exemption on a later fast-forward flag", () => {
-  const ff = '"merge", "--ff-only", "--no-overwrite-ignore", sha';
-  for (const body of [
-    "let mut a = vec![" + ff + '];\na.push("--no-ff");',
-    "let mut a = vec![" + ff + '];\na.push("--ff");',
-    'run(&["merge", "--ff-only", "--no-overwrite-ignore", "--no-ff", sha]);',
-    "let mut a = vec![" + ff + "];\na.extend(extra);",
-    "let mut a = vec![" + ff + "];\na.extend_from_slice(&flags);",
-    'let f = if x { "--ff" } else { "--stat" };\nlet mut a = vec![' +
-      ff +
-      "];\na.push(f);",
-  ]) {
-    assert.equal(mergeGuardHits(unguarded(body)).length, 1, body);
-  }
-  // A fast-forward flag BEFORE --ff-only loses to it.
-  assert.deepEqual(
-    mergeGuardHits(
-      unguarded(
-        'run(&["merge", "--no-ff", "--ff-only", "--no-overwrite-ignore", sha]);',
-      ),
-    ),
-    [],
-  );
-});
-
-test("merge guard voids the ff-only exemption on a resolved --overwrite-ignore", () => {
-  for (const src of [
-    [
-      'const OW: &str = "--overwrite-ignore";',
-      unguarded(
-        'let mut a = vec!["merge", "--ff-only", "--no-overwrite-ignore", sha];\na.push(OW);',
-      ),
-    ].join("\n"),
-    [
-      'const OW: &str = "--overwrite-ignore";',
-      unguarded(
-        'run(&["merge", "--ff-only", "--no-overwrite-ignore", OW, sha]);',
-      ),
-    ].join("\n"),
-  ]) {
-    assert.equal(mergeGuardHits(src).length, 1, src);
-  }
-  // An --overwrite-ignore BEFORE the last --no-overwrite-ignore loses to it.
-  assert.deepEqual(
-    mergeGuardHits(
-      [
-        'const OW: &str = "--overwrite-ignore";',
-        unguarded(
-          'run(&["merge", OW, "--ff-only", "--no-overwrite-ignore", sha]);',
-        ),
-      ].join("\n"),
-    ),
-    [],
-  );
 });
 
 test("merge guard skips --shallow-file and its value before the verb", () => {
@@ -7893,24 +8385,19 @@ test("merge guard resets a receiver at a collection-removal call", () => {
   }
 });
 
-test("merge guard bounds later flags at a reset that runs first", () => {
-  const safe =
+test("merge guard flags an ff-only merge whatever follows its run", () => {
+  const ffOnly =
     'let mut a = vec!["merge", "--ff-only", "--no-overwrite-ignore", sha];\nrun(&a);\n';
   for (const body of [
-    safe + 'a = vec!["log"];\na.push("--no-ff");',
+    ffOnly + 'a = vec!["log"];\na.push("--no-ff");',
     'let mut a = vec!["merge", "--ff-only", "--no-overwrite-ignore"];\nrun(&a);\na = vec!["status"];\na.push("--ff");',
-    safe + 'a.clear();\na.push("--no-ff");',
-    safe + 'let a = vec!["log", "--no-ff"];\nrun(&a);',
-    safe + 'a = vec!["log", "--no-ff"];',
-  ]) {
-    assert.deepEqual(mergeGuardHits(unguarded(body)), [], body);
-  }
-  // A bound that may not run, or a partial removal, ends nothing.
-  for (const body of [
-    safe + 'if x { a = vec!["log"]; }\na.push("--no-ff");\nrun(&a);',
-    safe + 'if x { a.clear(); }\na.push("--no-ff");\nrun(&a);',
-    safe + 'a.pop();\na.push("--no-ff");',
-    safe + 'a.push("--no-ff");\na = vec!["log"];',
+    ffOnly + 'a.clear();\na.push("--no-ff");',
+    ffOnly + 'let a = vec!["log", "--no-ff"];\nrun(&a);',
+    ffOnly + 'a = vec!["log", "--no-ff"];',
+    ffOnly + 'if x { a = vec!["log"]; }\na.push("--no-ff");\nrun(&a);',
+    ffOnly + 'if x { a.clear(); }\na.push("--no-ff");\nrun(&a);',
+    ffOnly + 'a.pop();\na.push("--no-ff");',
+    ffOnly + 'a.push("--no-ff");\na = vec!["log"];',
   ]) {
     assert.equal(mergeGuardHits(unguarded(body)).length, 1, body);
   }
@@ -7920,9 +8407,10 @@ test("merge guard keeps its exemptions and flag non-hits under the new passes", 
   for (const body of [
     'let mut args = vec!["merge", "--no-overwrite-ignore"];\nargs.extend(["-X", "ours"]);\nignored_files_in_the_way(r, s, t);',
     'let mut args: Vec<&str> = Vec::new();\nargs.extend(["-X", "ours"]);',
-    'run(&["merge", "--ff-only", "--no-overwrite-ignore", sha]);',
-    'let a = vec!["merge", "--ff-only", "--no-overwrite-ignore", sha];\nrun(&a);',
-    'run(&["-c", "a=b", "merge", "--ff-only", "--no-overwrite-ignore", sha]);',
+    'run(&["merge", "--abort"]);',
+    'let a = vec!["merge", "--continue"];\nrun(&a);',
+    'run(&["-c", "a=b", "merge", "--quit"]);',
+    'let a = vec!["merge", "--ff-only", "--no-overwrite-ignore", sha];\nrun(&a);\nignored_files_in_the_way(r, s, t);',
     'let mut a = vec!["merge"];\nif stop { a.push("--abort"); }\nignored_files_in_the_way(r, s, t);',
   ]) {
     assert.deepEqual(mergeGuardHits(unguarded(body)), [], body);

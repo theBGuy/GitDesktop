@@ -47,6 +47,7 @@ import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
+import { toastError } from "@/lib/toast";
 import { unmockedCommands } from "./setup";
 
 // Characterizes the Changes list's tree mode at the sites that share their
@@ -58,6 +59,10 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
   saveSettingsPatch: vi.fn(),
+}));
+vi.mock("@/lib/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/toast")>()),
+  toastError: vi.fn(),
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -371,7 +376,7 @@ describe("the layout toggle", () => {
         [{ changesViewMode: "list" }],
       ]),
     );
-    // The failure's re-read never lands, so the tree comes back by the restore.
+    // No settings read lands, so the tree comes back by the restore.
     vi.mocked(loadSettings).mockImplementation(
       () => new Promise(() => undefined),
     );
@@ -424,7 +429,7 @@ describe("the layout toggle", () => {
   // Kills: a restore that arms no focus, which unmounts the focused folder row.
   it("a failed flip's restore re-homes focus off the folder row it unmounts", async () => {
     const reject = await parkedOnCollapsedFolder();
-    // The failure's re-read never lands, so the list comes back by the restore.
+    // No settings read lands, so the list comes back by the restore.
     vi.mocked(loadSettings).mockImplementation(
       () => new Promise(() => undefined),
     );
@@ -437,12 +442,29 @@ describe("the layout toggle", () => {
     );
   });
 
+  // Kills: a failure that never toasts, or toasts again on the restore.
+  it("a failed flip toasts once, re-reads nothing and restores the list with focus re-homed", async () => {
+    vi.mocked(toastError).mockClear();
+    const reject = await parkedOnCollapsedFolder();
+    const reads = vi.mocked(loadSettings).mock.calls.length;
+    await act(async () => {
+      reject(new Error("disk"));
+    });
+    await waitFor(() => expect(folderRow("src/a")).toBeNull());
+    await waitFor(() =>
+      expect(document.activeElement).toBe(fileRow("src/a/x.ts")),
+    );
+    await settle();
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(loadSettings).mock.calls.length).toBe(reads);
+  });
+
   it("a failed flip's restore leaves focus outside the panel alone", async () => {
     const reject = await parkedOnCollapsedFolder();
     const outside = document.createElement("button");
     document.body.append(outside);
     act(() => outside.focus());
-    // The failure's re-read never lands, so the list comes back by the restore.
+    // No settings read lands, so the list comes back by the restore.
     vi.mocked(loadSettings).mockImplementation(
       () => new Promise(() => undefined),
     );
@@ -474,7 +496,7 @@ describe("the layout toggle", () => {
     await waitFor(() =>
       expect(document.activeElement).toBe(fileRow("src/a/x.ts")),
     );
-    // The failure's re-read never lands, so the tree comes back by the restore.
+    // No settings read lands, so the tree comes back by the restore.
     vi.mocked(loadSettings).mockImplementation(
       () => new Promise(() => undefined),
     );
@@ -927,55 +949,6 @@ describe("the layout toggle", () => {
     await paletteFlipFrom(sectionToggle() as HTMLElement);
     expect(document.activeElement).toBe(sectionToggle());
   });
-
-  // Kills: a restore that prunes at arm time, before the re-read that
-  // supersedes it keeps the list on screen.
-  it("a failed flip whose re-read keeps the list keeps its whole selection", async () => {
-    const user = userEvent.setup();
-    const reject = holdWrites();
-    renderPanel();
-    const a = await mounted("src/a");
-    act(() => a.focus());
-    await user.keyboard("{ArrowLeft}");
-    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
-    act(() => toggle().click());
-    await waitFor(() => expect(fileRow("src/a/x.ts")).not.toBeNull());
-    await user.click(fileRow("root.ts") as HTMLElement);
-    await ctrlClick(user, fileRow("src/a/x.ts") as HTMLElement);
-    onDisk("list");
-    await act(async () => {
-      reject(new Error("disk"));
-    });
-    await settle();
-    expect(fileRow("src/a/x.ts")).not.toBeNull();
-    await stagesOnly(["src/a/x.ts", "root.ts"]);
-  });
-
-  // Kills: a folder cursor the restore toward tree parks, left in list mode
-  // when the re-read keeps the list, so Down starts over from the first row.
-  it("a failed flip whose re-read keeps the list leaves no folder cursor behind", async () => {
-    const user = userEvent.setup();
-    const reject = holdWrites();
-    renderPanel();
-    await mounted("src/a");
-    await user.click(fileRow("src/a/x.ts") as HTMLElement);
-    act(() => folderRow("src/a")?.focus());
-    await user.keyboard("{ArrowLeft}");
-    await waitFor(() => expect(fileRow("src/a/x.ts")).toBeNull());
-    act(() => toggle().click());
-    await waitFor(() =>
-      expect(document.activeElement).toBe(fileRow("src/a/x.ts")),
-    );
-    onDisk("list");
-    await act(async () => {
-      reject(new Error("disk"));
-    });
-    await settle();
-    expect(folderRow("src/a")).toBeNull();
-    expect(document.activeElement).toBe(fileRow("src/a/x.ts"));
-    await user.keyboard("{ArrowDown}");
-    expect(document.activeElement).toBe(fileRow("src/a/y.ts"));
-  });
 });
 
 describe("a flip while a popup holds focus", () => {
@@ -1103,7 +1076,7 @@ describe("a flip while a popup holds focus", () => {
     await user.click(fileRow("src/a/x.ts") as HTMLElement);
     const close = popupHoldingFocus("dialog");
     heldClock();
-    // The failure's re-read never lands, so the tree comes back by the restore.
+    // No settings read lands, so the tree comes back by the restore.
     vi.mocked(loadSettings).mockImplementation(
       () => new Promise(() => undefined),
     );
@@ -1349,8 +1322,7 @@ function holdWrites() {
   return (e: Error) => reject(e);
 }
 
-/** The layout the settings file holds, which the flip's post-failure re-read
- *  lands. */
+/** The layout the settings file holds, which a settings read lands. */
 function onDisk(mode: "list" | "tree") {
   vi.mocked(loadSettings).mockImplementation(async () => ({
     ...structuredClone(TREE_SETTINGS),

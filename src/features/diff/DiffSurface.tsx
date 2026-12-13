@@ -72,9 +72,10 @@ import {
   useHideWhitespace,
   useSetHideWhitespace,
 } from "@/lib/settings/hide-whitespace";
-import { useSettings, useSettingsFieldFlip } from "@/lib/settings/queries";
+import { useSettings, useSettingsFieldWriter } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { useEffectiveSyntax } from "@/lib/syntax/queries";
+import { toastError } from "@/lib/toast";
 import { useContainerWidth } from "@/lib/use-container-width";
 import {
   ARIA_DISABLED_CLASS,
@@ -520,15 +521,15 @@ export function useDiffViewMode(splitDisabled: boolean): {
   write: (value: DiffViewMode) => void;
 } {
   const settings = useSettings();
-  const flipViewMode = useSettingsFieldFlip("diffViewMode", {
-    toastFailure: true,
+  const writeViewMode = useSettingsFieldWriter("diffViewMode", {
+    onError: toastError,
   });
   const effective = splitDisabled
     ? "unified"
     : (settings.data?.diffViewMode ?? "unified");
   const write = (value: DiffViewMode) => {
     if (splitDisabled || !settings.data) return;
-    flipViewMode(value);
+    writeViewMode(value);
   };
   return { effective, write };
 }

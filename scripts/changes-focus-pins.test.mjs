@@ -301,17 +301,16 @@ function directStatementOf(src, decl, at) {
 /** Failures for the two routes into the flip arms (empty = pinned): the
  *  toggle arms through `armFlipFocus` before it flips, whatever holds focus
  *  (each arm reads the dialog state itself), and a failed write's
- *  restore (`armRestoreFocus`, the flip's onRollback) arms through it too. */
+ *  restore (`armRestoreFocus`, the changesViewMode writer's onRestore) arms
+ *  through it too. */
 function flipRouteFailures(panel) {
   const failures = [];
   const toggle = functionBody(panel, "toggleViewMode");
   if (!toggle) return ["no toggleViewMode function"];
   const arm = codeSearch(panel, "armFlipFocus(nextMode);", ...toggle);
-  const flip = codeSearch(panel, "flipChangesViewMode(nextMode,", ...toggle);
+  const flip = codeSearch(panel, "flipChangesViewMode(nextMode);", ...toggle);
   if (flip === -1)
-    failures.push(
-      "toggleViewMode's flip call isn't flipChangesViewMode(nextMode, {...})",
-    );
+    failures.push("toggleViewMode's flip call isn't flipChangesViewMode(nextMode)");
   else if (arm === -1 || arm > flip)
     failures.push(
       "toggleViewMode doesn't arm through armFlipFocus before its flip",
@@ -320,15 +319,23 @@ function flipRouteFailures(panel) {
     failures.push(
       "toggleViewMode's armFlipFocus(nextMode) isn't a direct, unconditional statement of its body",
     );
+  const writerAt = codeSearch(
+    panel,
+    'const flipChangesViewMode = useSettingsFieldWriter("changesViewMode",',
+  );
+  const writerOpen = panel.masked.indexOf("(", writerAt);
+  const writer = [writerOpen, matchBrace(panel.masked, writerOpen)];
   if (
+    writerAt === -1 ||
+    writer[1] === -1 ||
     codeSearch(
       panel,
-      "onRollback: (restored) => armRestoreFocus(restored)",
-      ...toggle,
+      "onRestore: (restored) => armRestoreFocus(restored)",
+      ...writer,
     ) === -1
   )
     failures.push(
-      "toggleViewMode's flip doesn't pass armRestoreFocus as onRollback",
+      "the changesViewMode writer doesn't pass armRestoreFocus as onRestore",
     );
   const restoreAt = codeSearch(
     panel,
@@ -894,12 +901,18 @@ test("flip pins reject a restore that skips armFlipFocus, by name", () => {
     "armRestoreFocus doesn't arm through armFlipFocus",
   ]);
   const unwired = mutatedPanel(
-    /flipChangesViewMode\(nextMode, \{[^}]*\}\);/,
-    "flipChangesViewMode(nextMode);",
+    "onRestore: (restored) => armRestoreFocus(restored),",
+    "",
   );
   assert.deepEqual(flipRouteFailures(unwired), [
-    "toggleViewMode's flip call isn't flipChangesViewMode(nextMode, {...})",
-    "toggleViewMode's flip doesn't pass armRestoreFocus as onRollback",
+    "the changesViewMode writer doesn't pass armRestoreFocus as onRestore",
+  ]);
+  const moved = mutatedPanel(
+    "flipChangesViewMode(nextMode);",
+    "flipChangesViewMode(nextMode === nextMode ? nextMode : nextMode);",
+  );
+  assert.deepEqual(flipRouteFailures(moved), [
+    "toggleViewMode's flip call isn't flipChangesViewMode(nextMode)",
   ]);
 });
 

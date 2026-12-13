@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppearanceSection } from "@/features/settings/AppearanceSection";
@@ -72,10 +72,9 @@ const reasonOf = (button: HTMLElement) => {
 describe("Settings → Appearance interface zoom", () => {
   it("names the stepper group by its label and reads the level politely", async () => {
     await renderSection({ level: 1.25, max: 2 });
-    expect(
-      screen.getByRole("group", { name: "Interface zoom" }),
-    ).toBeInTheDocument();
-    const readout = screen.getByRole("status");
+    const group = screen.getByRole("group", { name: "Interface zoom" });
+    // Scoped: the section holds the Sidebar tabs status line too.
+    const readout = within(group).getByRole("status");
     expect(readout).toHaveTextContent("Zoom 125%");
     expect(readout).toHaveClass("tabular-nums", "min-w-16");
     expect(readout).not.toHaveAttribute("tabindex");
@@ -148,7 +147,7 @@ describe("Settings → Appearance interface zoom", () => {
     { level: 0.8, max: 2 },
   ])("tabs −, +, Reset after the theme select at %o", async (zoom) => {
     const user = await renderSection(zoom);
-    screen.getByRole("combobox").focus();
+    screen.getByRole("combobox", { name: "Theme" }).focus();
     await user.tab();
     expect(zoomOut()).toHaveFocus();
     await user.tab();

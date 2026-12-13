@@ -21,6 +21,24 @@ pub enum AppError {
     /// would push every `AppResult` in the crate past clippy's `result_large_err`.
     #[error("{}", .0.message)]
     PullRebaseWouldDrop(Box<crate::git::pull_guard::WouldDrop>),
+    /// A rebase-mode pull stopped before anything moved: the upstream shares no commit
+    /// with the branch and has no fork point, so bare pull would replay every local
+    /// commit onto it. Carries the SHAs a confirmed replay pins. Boxed for the same
+    /// `result_large_err` reason as `PullRebaseWouldDrop`.
+    #[error("{}", .0.message)]
+    PullRebaseWouldReplay(Box<crate::git::pull_guard::WouldReplay>),
+    /// Git refused a merge-family operation because `branch` and `other` have no
+    /// common commit (`merge-base` exit 1). `remote` names `other`'s remote when it is
+    /// a remote-tracking ref, `shallow` says the clone may be hiding the shared commit,
+    /// and `stderr` is git's own report.
+    #[error("{}", unrelated_message(branch, other, stderr))]
+    UnrelatedHistories {
+        branch: String,
+        other: String,
+        remote: Option<String>,
+        shallow: bool,
+        stderr: String,
+    },
     /// A bounded wait for one of a repo's locks expired. `holder` names what was
     /// running in the user's terms ("a worktree removal"), never the lock itself.
     #[error("{}", busy_message(holder))]
@@ -200,6 +218,18 @@ fn push_head_moved_message(expected: &str) -> String {
     }
 }
 
+/// Line 1 is the whole title the frontend falls back to (`firstMeaningfulLine`); git's
+/// own report follows so every non-presenting reader (MCP, the oplog) still has it.
+fn unrelated_message(branch: &str, other: &str, stderr: &str) -> String {
+    let title = format!("{branch} and {other} share no history");
+    let report = stderr.trim();
+    if report.is_empty() {
+        title
+    } else {
+        format!("{title}\n{report}")
+    }
+}
+
 fn git_message(code: i32, stderr: &str) -> String {
     let trimmed = stderr.trim();
     if trimmed.is_empty() {
@@ -247,6 +277,10 @@ impl Serialize for AppError {
             // Stable serialized kind — the frontend branches on it to open the
             // keep-or-drop decision instead of presenting an error.
             AppError::PullRebaseWouldDrop(_) => "pullRebaseWouldDrop",
+            // Stable serialized kinds: the frontend asks before a replay on the first
+            // and names both branches with a next step on the second.
+            AppError::PullRebaseWouldReplay(_) => "pullRebaseWouldReplay",
+            AppError::UnrelatedHistories { .. } => "unrelatedHistories",
             AppError::Busy { .. } => "busy",
             AppError::BranchHeld { .. } => "branchHeld",
             AppError::PushUpstreamNameMismatch { .. } => "pushUpstreamNameMismatch",
@@ -373,6 +407,30 @@ impl Serialize for AppError {
                 map.serialize_entry("forkPoint", &d.fork_point)?;
                 map.serialize_entry("commits", &d.commits)?;
             }
+            // Hand-written for the same reason; the confirmed replay hands `branchTip`
+            // and `newTip` straight back to `git_pull_rebase_decided`.
+            AppError::PullRebaseWouldReplay(r) => {
+                map.serialize_entry("branch", &r.branch)?;
+                map.serialize_entry("upstream", &r.upstream)?;
+                map.serialize_entry("remoteUrl", &r.remote_url)?;
+                map.serialize_entry("branchTip", &r.branch_tip)?;
+                map.serialize_entry("newTip", &r.new_tip)?;
+                map.serialize_entry("count", &r.count)?;
+                map.serialize_entry("shallow", &r.shallow)?;
+            }
+            AppError::UnrelatedHistories {
+                branch,
+                other,
+                remote,
+                shallow,
+                stderr,
+            } => {
+                map.serialize_entry("branch", branch)?;
+                map.serialize_entry("other", other)?;
+                map.serialize_entry("remote", remote)?;
+                map.serialize_entry("shallow", shallow)?;
+                map.serialize_entry("stderr", stderr)?;
+            }
             AppError::PushRemoteUnusable { branch, key, value } => {
                 map.serialize_entry("branch", branch)?;
                 map.serialize_entry("key", key)?;
@@ -493,6 +551,80 @@ mod tests {
             .unwrap(),
             r#"{"kind":"pullRebaseWouldDrop","message":"Pulling with rebase would drop 2 commits that origin/main no longer contains.","branch":"main","upstream":"origin/main","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","mergeBase":"4444444444444444444444444444444444444444","forkPoint":"1111111111111111111111111111111111111111","commits":[{"sha":"1111111111111111111111111111111111111111","subject":"V the victim","author":"Ada","authorDate":"2026-08-28T23:37:38-04:00"},{"sha":"2222222222222222222222222222222222222222","subject":"also doomed","author":"Bob","authorDate":"2026-08-27T10:00:00+00:00"}]}"#
         );
+    }
+
+    /// The toast reads every key by name, and `remote` / `shallow` choose its next-step
+    /// line, so a null `remote` and both booleans are pinned byte-for-byte.
+    #[test]
+    fn unrelated_histories_serializes_to_the_pinned_wire_shape() {
+        let err = |branch: &str, other: &str, remote: Option<&str>, shallow: bool| {
+            AppError::UnrelatedHistories {
+                branch: branch.to_string(),
+                other: other.to_string(),
+                remote: remote.map(str::to_string),
+                shallow,
+                stderr: "fatal: refusing to merge unrelated histories".to_string(),
+            }
+        };
+        assert_eq!(
+            serde_json::to_string(&err("main", "origin/main", Some("origin"), false)).unwrap(),
+            r#"{"kind":"unrelatedHistories","message":"main and origin/main share no history\nfatal: refusing to merge unrelated histories","branch":"main","other":"origin/main","remote":"origin","shallow":false,"stderr":"fatal: refusing to merge unrelated histories"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&err("feature", "alien", None, true)).unwrap(),
+            r#"{"kind":"unrelatedHistories","message":"feature and alien share no history\nfatal: refusing to merge unrelated histories","branch":"feature","other":"alien","remote":null,"shallow":true,"stderr":"fatal: refusing to merge unrelated histories"}"#
+        );
+        // An empty report leaves line 1 alone, with no trailing newline.
+        let bare = AppError::UnrelatedHistories {
+            branch: "a".to_string(),
+            other: "b".to_string(),
+            remote: None,
+            shallow: false,
+            stderr: "  \n".to_string(),
+        };
+        assert_eq!(bare.to_string(), "a and b share no history");
+    }
+
+    /// The confirmed replay hands `branchTip` and `newTip` back to the decided rebase,
+    /// so a casing slip would pin nothing. Pinned for one commit, for twelve, and with
+    /// no remote URL in a shallow clone; the snake_case spellings must never reach the wire.
+    #[test]
+    fn pull_rebase_would_replay_serializes_to_the_pinned_wire_shape() {
+        use crate::git::pull_guard::{would_replay_message, WouldReplay};
+
+        let err = |count: usize, remote_url: Option<&str>, shallow: bool| {
+            AppError::PullRebaseWouldReplay(Box::new(WouldReplay {
+                message: would_replay_message(count, "origin/main", "main"),
+                branch: "main".to_string(),
+                upstream: "origin/main".to_string(),
+                remote_url: remote_url.map(str::to_string),
+                branch_tip: "1111111111111111111111111111111111111111".to_string(),
+                new_tip: "3333333333333333333333333333333333333333".to_string(),
+                count,
+                shallow,
+            }))
+        };
+        let cases = [
+            (
+                err(12, Some("https://github.com/acme/app.git"), false),
+                r#"{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12,"shallow":false}"#,
+            ),
+            (
+                err(1, Some("https://github.com/acme/app.git"), false),
+                r#"{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 1 local commit onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":1,"shallow":false}"#,
+            ),
+            (
+                err(12, None, true),
+                r#"{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":null,"branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12,"shallow":true}"#,
+            ),
+        ];
+        for (err, wire) in cases {
+            let json = serde_json::to_string(&err).unwrap();
+            assert_eq!(json, wire);
+            for snake in ["remote_url", "branch_tip", "new_tip"] {
+                assert!(!json.contains(snake), "{snake} leaked: {json}");
+            }
+        }
     }
 
     /// The frontend renders line 1 of `message` as the toast title, so the whole

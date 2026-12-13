@@ -1,5 +1,5 @@
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
-import { useSettings, useSettingsFieldFlip } from "@/lib/settings/queries";
+import { useSettings, useSettingsFieldWriter } from "@/lib/settings/queries";
 
 /**
  * Global, persisted collapse state for the docked comment composer, shared by
@@ -21,23 +21,22 @@ export function useComposerCollapsed(
   onRollback: (restoredCollapsed: boolean) => void,
 ) {
   const settings = useSettings();
-  const flipCollapsed = useSettingsFieldFlip("commentComposerCollapsed");
   const collapsed = settings.data?.commentComposerCollapsed ?? false;
-
-  /** @returns whether a transition to `next` is pending — false while settings
-   *  are still loading, or when the rendered preference already holds `next`.
-   *  Callers that arm follow-up work on the transition gate on it. */
+  const write = useSettingsFieldWriter("commentComposerCollapsed", {
+    onRestore: onRollback,
+  });
+  /** Patches the cache before the write: an expand focuses the editor one frame
+   *  later, which the settings round-trip would not have landed in time for. A
+   *  refused write restores synchronously, with `onRollback` armed first, so the
+   *  caller's re-homing rides that very commit.
+   *  @returns whether a transition to `next` is pending: the writer wrote, or
+   *  the cache already holds `next` (an earlier request's commit hasn't
+   *  rendered) and the rendered preference doesn't yet. Callers that arm
+   *  follow-up work on the transition gate on it. */
   function setCollapsed(next: boolean): boolean {
-    const current = settings.data;
-    if (!current || current.commentComposerCollapsed === next) return false;
-    // The cache is patched before persisting: an expand focuses the editor one
-    // frame later, which the settings round-trip would not have landed in time
-    // for. Past the guard a transition is pending even when the helper writes
-    // nothing (an earlier flip's commit hasn't rendered). The latest flip's
-    // failure restores the settled value while the cache still shows that flip,
-    // `onRollback` armed just before it so the re-homing rides that commit.
-    flipCollapsed(next, { onRollback });
-    return true;
+    if (write(next)) return true;
+    const shown = settings.data?.commentComposerCollapsed;
+    return shown !== undefined && shown !== next;
   }
 
   function toggle() {

@@ -199,34 +199,19 @@ describe("useToggleFileListViewMode", () => {
     expect(saveSettingsMerged).not.toHaveBeenCalled();
   });
 
-  it("restores only its field on a rejection, and toasts", async () => {
+  it("restores only its field on a rejection, toasts, and re-reads nothing", async () => {
     holdWrites();
     const { hook, client, cachedMode } = setup(DEFAULT_SETTINGS);
     act(() => {
       hook.result.current.toggle();
     });
     await waitFor(() => expect(held).toHaveLength(1));
-    // A concurrent settings change the rollback must keep; it is on disk too,
-    // so the failure's re-read keeps it as well.
-    disk.state.settings = {
-      ...(disk.state.settings as AppSettings),
-      diffFileListCollapsed: true,
-    };
+    // A concurrent settings change the restore must keep.
     act(() => {
       client.setQueryData<AppSettings>(settingsKeys.settings, (s) =>
         s === undefined ? s : { ...s, diffFileListCollapsed: true },
       );
     });
-    // The failure's re-read is held, so the cache read next is the restore's
-    // own: a whole-snapshot restore would drop the concurrent change here.
-    let landRead: (() => void) | undefined;
-    vi.mocked(loadSettings).mockImplementation(
-      () =>
-        new Promise((res) => {
-          landRead = () =>
-            res(healLoadedSettings(disk.state.settings as AppSettings));
-        }),
-    );
     const reads = vi.mocked(loadSettings).mock.calls.length;
     const collapsed = () =>
       client.getQueryData<AppSettings>(settingsKeys.settings)
@@ -234,18 +219,17 @@ describe("useToggleFileListViewMode", () => {
     await act(async () => {
       held.shift()?.reject(new Error("disk full"));
     });
-    expect(vi.mocked(loadSettings).mock.calls.length).toBe(reads + 1);
     expect(cachedMode()).toBe("list");
     expect(collapsed()).toBe(true);
     expect(toastError).toHaveBeenCalledTimes(1);
     await act(async () => {
-      landRead?.();
+      await new Promise((r) => setTimeout(r, 0));
     });
+    expect(vi.mocked(loadSettings).mock.calls.length).toBe(reads);
     expect(cachedMode()).toBe("list");
-    expect(collapsed()).toBe(true);
   });
 
-  it("older flips' rejections after a newer flip change nothing", async () => {
+  it("older flips' rejections after a newer flip keep its value, and each toasts", async () => {
     holdWrites();
     const { hook, cachedMode } = setup(DEFAULT_SETTINGS);
     for (let i = 0; i < 3; i++)
@@ -260,20 +244,20 @@ describe("useToggleFileListViewMode", () => {
       { fileListViewMode: "list" },
       { fileListViewMode: "tree" },
     ]);
-    // A superseded rejection neither toasts nor re-reads the settings.
+    // A superseded rejection restores nothing and re-reads nothing.
     const reads = vi.mocked(loadSettings).mock.calls.length;
     await act(async () => {
       held.shift()?.reject(new Error("first"));
       await new Promise((r) => setTimeout(r, 0));
     });
-    expect(toastError).not.toHaveBeenCalled();
+    expect(toastError).toHaveBeenCalledTimes(1);
     expect(vi.mocked(loadSettings).mock.calls.length).toBe(reads);
     expect(cachedMode()).toBe("tree");
     await act(async () => {
       held.shift()?.reject(new Error("second"));
       await new Promise((r) => setTimeout(r, 0));
     });
-    expect(toastError).not.toHaveBeenCalled();
+    expect(toastError).toHaveBeenCalledTimes(2);
     expect(vi.mocked(loadSettings).mock.calls.length).toBe(reads);
     expect(cachedMode()).toBe("tree");
     await act(async () => {

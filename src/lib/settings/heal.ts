@@ -7,6 +7,7 @@ import { REVIEW_CONTEXT_SIZES } from "@/lib/ai/review-context-size";
 import { REVIEW_EFFORTS } from "@/lib/ai/review-effort";
 import { REVIEW_TIMEOUTS } from "@/lib/ai/review-timeout";
 import type { AiSettings } from "@/lib/ai/types";
+import { DEFAULT_SIDEBAR_TABS, healSidebarTabs } from "@/lib/sidebar-tabs";
 import type { ThemeSetting } from "@/lib/theme";
 import { healZoom, ZOOM_DEFAULT } from "@/lib/zoom/steps";
 import type {
@@ -209,6 +210,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   commentComposerCollapsed: false,
   diffFileListCollapsed: false,
   sidebarCollapsed: false,
+  sidebarTabs: DEFAULT_SIDEBAR_TABS,
   bitbucketTokenExpiresAt: null,
 };
 
@@ -431,6 +433,7 @@ function healEnumerated(settings: AppSettings): AppSettings {
     ),
     theme: pick(settings.theme, THEMES, DEFAULT_SETTINGS.theme),
     zoom: healZoom(settings.zoom),
+    sidebarTabs: healSidebarTabs(settings.sidebarTabs),
     diffViewMode: pick(
       settings.diffViewMode,
       DIFF_VIEW_MODES,
@@ -582,7 +585,7 @@ export function settingsSeedCallbacks(
       return;
     }
     // Only a FETCHED success retires the debt: the invalidate resolves just
-    // the same when a cancel (any field flip's) reverts the read to the old
+    // the same when a cancel reverts the read to the old
     // data or the read fails, and a patch's `manual` success is no read.
     const paying = owedGen;
     const stop = cache.subscribe((event) => {

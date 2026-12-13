@@ -2,60 +2,31 @@ import { formOptions } from "@tanstack/react-form";
 import {
   type AppSettings,
   DEFAULT_SETTINGS,
-  type FlipOwnedField,
+  PATCH_OWNED_SETTINGS,
 } from "@/lib/settings/api";
+
+/** Fields the Save bar never drafts: app state owned by other surfaces, and
+ *  every patch-owned field (apply-on-change, owned by its own control).
+ *  defaultBranch lives in global git config, edited by its own form in
+ *  GitSection. */
+const NOT_DRAFTED = [
+  "recentRepos",
+  "defaultBranch",
+  ...PATCH_OWNED_SETTINGS,
+] as const;
 
 /**
  * The slice of AppSettings edited on the settings screen. Drafted in a
- * TanStack form and written once via the Save bar. Other surfaces own the
- * omitted fields: recents, `defaultBranch` and the apply-on-change fields
- * (every `FLIP_OWNED_FIELDS` member, theme among them, plus `zoom` and
- * `editHistoryOrder`).
+ * TanStack form and written once via the Save bar.
  */
-export type SettingsDraft = Omit<
-  AppSettings,
-  | "recentRepos"
-  | "diffViewMode"
-  | "diffHideWhitespace"
-  | "changesViewMode"
-  | "fileListViewMode"
-  | "editHistoryOrder"
-  | "defaultBranch"
-  | "theme"
-  | "zoom"
-  | "diffFileListCollapsed"
-  | "sidebarCollapsed"
-  | "commentComposerCollapsed"
->;
+export type SettingsDraft = Omit<AppSettings, (typeof NOT_DRAFTED)[number]>;
 
-/** `saveSettingsMerged` re-pins every flip-owned field from disk, so one left in
- *  the draft would have Save drop the user's edit of it: this fails `tsc -b`. */
-type NoDraftKey<K extends never> = K;
-export type DraftOmitsFlipOwnedFields = NoDraftKey<
-  Extract<keyof SettingsDraft, FlipOwnedField>
->;
+const notDrafted = new Set<string>(NOT_DRAFTED);
 
 export function toDraft(settings: AppSettings): SettingsDraft {
-  // defaultBranch is dropped: it now lives in global git config, edited by its
-  // own form in GitSection, not the bulk Save bar. theme, zoom, diffViewMode,
-  // diffHideWhitespace, changesViewMode, fileListViewMode, editHistoryOrder, and
-  // the three collapse prefs are apply-on-change, owned by their own controls.
-  const {
-    recentRepos,
-    diffViewMode,
-    diffHideWhitespace,
-    changesViewMode,
-    fileListViewMode,
-    editHistoryOrder,
-    defaultBranch,
-    theme,
-    zoom,
-    diffFileListCollapsed,
-    sidebarCollapsed,
-    commentComposerCollapsed,
-    ...draft
-  } = settings;
-  return draft;
+  return Object.fromEntries(
+    Object.entries(settings).filter(([key]) => !notDrafted.has(key)),
+  ) as SettingsDraft;
 }
 
 /**

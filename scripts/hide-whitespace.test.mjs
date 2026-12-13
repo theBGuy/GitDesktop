@@ -1607,15 +1607,12 @@ const SETTING_READERS = [
   "src/lib/git/queries/stashes.ts",
   "src/lib/git/queries/workingtree.ts",
 ];
-// The hook's own module names both. The settings shape, its heal and the
-// Settings form (which keeps it out of the draft) name the FIELD only: a
-// hook name there still makes the file a reader.
+// The hook's own module names both. The settings shape (with its
+// patch-owned list, which also keeps the field out of the Settings draft) and
+// its heal name the FIELD only: a hook name there still makes the file a
+// reader.
 const SETTING_HOOK_HOME = "src/lib/settings/hide-whitespace.ts";
-const FIELD_PLUMBING = [
-  "src/lib/settings/api.ts",
-  "src/lib/settings/heal.ts",
-  "src/features/settings/settings-form.ts",
-];
+const FIELD_PLUMBING = ["src/lib/settings/api.ts", "src/lib/settings/heal.ts"];
 const NAMES_HOOK = /(?<![\w$])useHideWhitespace(?![\w$])/;
 const NAMES_FIELD = /(?<![\w$])diffHideWhitespace(?![\w$])/;
 // The field is also named by a whole string literal of its exact text (a
@@ -1703,12 +1700,12 @@ test("only view producers and controls read the Hide whitespace setting", () => 
     pinSettingReaders(inert);
   }
   const plumbingHook = new Map(files);
-  const form = "src/features/settings/settings-form.ts";
+  const plumbing = "src/lib/settings/heal.ts";
   plumbingHook.set(
-    form,
-    `${files.get(form)}\nimport { useHideWhitespace } from "@/lib/settings/hide-whitespace";\nconst hidden = () => useHideWhitespace();\n`,
+    plumbing,
+    `${files.get(plumbing)}\nimport { useHideWhitespace } from "@/lib/settings/hide-whitespace";\nconst hidden = () => useHideWhitespace();\n`,
   );
-  red(pinSettingReaders, plumbingHook, "the Settings form calls the hook");
+  red(pinSettingReaders, plumbingHook, "the settings heal calls the hook");
   const dropped = new Map(files);
   const history = "src/lib/git/queries/history.ts";
   dropped.set(
@@ -1718,8 +1715,8 @@ test("only view producers and controls read the Hide whitespace setting", () => 
   red(pinSettingReaders, dropped, "a roster file that no longer reads it");
   const stale = new Map(files);
   stale.set(
-    form,
-    files.get(form).replaceAll("diffHideWhitespace", "diffOther"),
+    plumbing,
+    files.get(plumbing).replaceAll("diffHideWhitespace", "diffOther"),
   );
   red(pinSettingReaders, stale, "a plumbing row that no longer names it");
 });

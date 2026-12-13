@@ -1318,7 +1318,7 @@ describe("the setting", () => {
     expect("diffHideWhitespace" in toDraft(DEFAULT_SETTINGS)).toBe(false);
   });
 
-  it("the setter: guards, cancel-then-patch, field-only write, scoped rollback", async () => {
+  it("the setter: guards, no read cancelled, field-only write, scoped restore", async () => {
     const empty = newClient(null);
     const bare = renderHook(() => useSetHideWhitespace(), {
       wrapper: wrap(empty),
@@ -1333,20 +1333,11 @@ describe("the setting", () => {
     result.current(false);
     expect(flips()).toEqual([]);
 
-    let seenAtCancel: boolean | undefined;
-    const cancel = vi
-      .spyOn(client, "cancelQueries")
-      .mockImplementation(async () => {
-        seenAtCancel = client.getQueryData<AppSettings>(
-          settingsKeys.settings,
-        )?.diffHideWhitespace;
-      });
+    // A running settings read may be another view's refresh; the writer's
+    // hold keeps the field instead.
+    const cancel = vi.spyOn(client, "cancelQueries");
     result.current(true);
-    expect(cancel).toHaveBeenCalledWith({
-      queryKey: settingsKeys.settings,
-      exact: true,
-    });
-    expect(seenAtCancel).toBe(false);
+    expect(cancel).not.toHaveBeenCalled();
     expect(
       client.getQueryData<AppSettings>(settingsKeys.settings)
         ?.diffHideWhitespace,
@@ -1388,8 +1379,8 @@ describe("the setting", () => {
     await waitFor(() => expect(stored.diffHideWhitespace).toBe(false));
     rejectFirst(new Error("late"));
     await new Promise((r) => setTimeout(r, 0));
-    // A superseded flip's failure neither toasts nor restores.
-    expect(toastError).toHaveBeenCalledTimes(1);
+    // A superseded flip's failure toasts and restores nothing.
+    expect(toastError).toHaveBeenCalledTimes(2);
     expect(
       client.getQueryData<AppSettings>(settingsKeys.settings)
         ?.diffHideWhitespace,
@@ -1428,9 +1419,9 @@ describe("the setting", () => {
     return { land: () => answer?.(), startedOver };
   }
 
-  // Kills: a failure that skips the restore and leaves it to the re-read, one
-  // that re-reads before it restores, and one that never re-reads.
-  it("the setter: the latest of three failing flips restores the settled value before its one re-read", async () => {
+  // Kills: a failure that skips the restore, one that restores a superseded
+  // flip's value, and one that re-reads the settings.
+  it("the setter: the latest of three failing flips restores the settled value and re-reads nothing", async () => {
     const client = newClient(false);
     const held = heldWrites();
     // A mounted settings observer, so a re-read is a real settings read.
@@ -1450,25 +1441,21 @@ describe("the setting", () => {
     await new Promise((r) => setTimeout(r, 0));
     held[1]?.reject(new Error("second"));
     await new Promise((r) => setTimeout(r, 0));
-    // Stale rejections neither toast, restore nor re-read.
-    expect(toastError).not.toHaveBeenCalled();
+    // Superseded rejections toast, but neither restore nor re-read.
+    expect(toastError).toHaveBeenCalledTimes(2);
     expect(cached(client)).toBe(true);
     expect(vi.mocked(loadSettings).mock.calls.length).toBe(before);
 
     held[2]?.reject(new Error("third"));
-    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
-    // The re-read is still held, so this is the failure's own restore: the
-    // settled value (disk's), never the latest flip's optimistic `true`.
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(3));
+    // The failure's own restore: the settled value (disk's), never the latest
+    // flip's optimistic `true`.
     expect(cached(client)).toBe(false);
-    await waitFor(() =>
-      expect(vi.mocked(loadSettings).mock.calls.length).toBe(before + 1),
-    );
-    // The re-read starts over the restore, never over the optimistic `true`.
-    expect(reads.startedOver).toEqual([false]);
-    await act(async () => reads.land());
     await new Promise((r) => setTimeout(r, 0));
-    expect(vi.mocked(loadSettings).mock.calls.length).toBe(before + 1);
-    expect(toastError).toHaveBeenCalledTimes(1);
+    // No settings read started over the restore or the optimistic `true`.
+    expect(reads.startedOver).toEqual([]);
+    expect(vi.mocked(loadSettings).mock.calls.length).toBe(before);
+    expect(toastError).toHaveBeenCalledTimes(3);
     expect(result.current.shown).toBe(false);
   });
 
@@ -2359,14 +2346,14 @@ describe("an editor open in a diff anchor holds the layout writers", () => {
 
 describe("the view mode writer", () => {
   // Kills: a whole-snapshot save of the view mode, a failure that keeps the
-  // refused mode cached, and one that re-reads before it restores.
+  // refused mode cached, and one that re-reads the settings.
   it("flips only diffViewMode and restores it when the write fails", async () => {
     const client = newClient(false);
     const { result } = renderHook(() => useDiffViewMode(false), {
       wrapper: wrap(client),
     });
     vi.mocked(saveSettingsPatch).mockRejectedValueOnce(new Error("disk"));
-    // The failure's re-read never lands, so unified comes back by the restore.
+    // Any settings read never lands, so unified comes back by the restore.
     const startedOver: (string | undefined)[] = [];
     vi.mocked(loadSettings).mockImplementation(() => {
       startedOver.push(
@@ -2387,6 +2374,6 @@ describe("the view mode writer", () => {
     expect(
       client.getQueryData<AppSettings>(settingsKeys.settings)?.diffViewMode,
     ).toBe("unified");
-    expect(startedOver).toEqual(["unified"]);
+    expect(startedOver).toEqual([]);
   });
 });

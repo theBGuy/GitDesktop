@@ -178,6 +178,56 @@ describe("Jira mention extraction", () => {
     );
     expect(jiraIssueView).toHaveBeenCalledTimes(2);
   });
+
+  it.each([
+    { answered: "PROJ-8", chips: [] },
+    { answered: "proj-7", chips: ["proj-7"] },
+  ])(
+    "a probe answered under $answered adds the chips $chips",
+    async ({ answered, chips }) => {
+      vi.mocked(jiraIssueView).mockResolvedValue({
+        ...jiraProbed,
+        key: answered,
+      });
+      const { result } = renderJiraChips();
+      await waitFor(() => expect(jiraIssueView).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(jiraIssueView).mock.calls[0][1]).toBe("PROJ-7");
+      await act(async () => {
+        await vi.mocked(jiraIssueView).mock.results[0].value;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(result.current.chips.map((c) => c.key)).toEqual(chips);
+    },
+  );
+
+  // A chip the text named keeps its key whatever the probe answers.
+  it.each([
+    { answered: "PROJ-6", summary: "" },
+    { answered: "proj-5", summary: "Fix the thing" },
+  ])(
+    "a summary probe answered under $answered gives the chip the summary $summary",
+    async ({ answered, summary }) => {
+      vi.mocked(jiraIssueView).mockImplementation(async (_site, key) =>
+        key === "PROJ-5" ? { ...jiraProbed, key: answered } : jiraProbed,
+      );
+      const { result } = renderJiraChips();
+      await act(async () => result.current.resetWith(["PROJ-5"]));
+      await waitFor(() =>
+        expect(jiraIssueView).toHaveBeenCalledWith(
+          "acme.atlassian.net",
+          "PROJ-5",
+        ),
+      );
+      await act(async () => {
+        await Promise.all(
+          vi.mocked(jiraIssueView).mock.results.map((r) => r.value),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      const chip = result.current.chips.find((c) => c.key === "PROJ-5");
+      expect(chip?.summary).toBe(summary);
+    },
+  );
 });
 
 function deferredOf<T>() {

@@ -39,6 +39,7 @@ import {
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
+import { toastError } from "@/lib/toast";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -46,6 +47,10 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   loadSettings: vi.fn(),
   saveSettingsMerged: vi.fn(),
   saveSettingsPatch: vi.fn(),
+}));
+vi.mock("@/lib/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/toast")>()),
+  toastError: vi.fn(),
 }));
 
 /** The width every measured row reports; null = not yet measured. */
@@ -1090,7 +1095,10 @@ describe("focus landings", () => {
     expect(document.activeElement).toBe(diffButton);
   });
 
-  it("a failed expand that never rendered leaves no claim behind", async () => {
+  // Kills: a restore that leaves the field claim armed, which the next
+  // expanding commit would spend on a focus move the user never asked for.
+  it("a failed expand that never rendered toasts once and leaves no claim behind", async () => {
+    vi.mocked(toastError).mockClear();
     stored = { ...DEFAULT_SETTINGS, diffFileListCollapsed: true };
     let rejectWrite: (e: Error) => void = () => undefined;
     vi.mocked(saveSettingsPatch).mockImplementation(
@@ -1102,25 +1110,26 @@ describe("focus landings", () => {
     const { client } = renderRail({ files: THIRTEEN, claim: true });
     const outside = screen.getByRole("button", { name: "Outside" });
     await focusOn(outside);
-    // The expand is patched and un-patched before React commits it, so the
-    // claim stays armed with no expanding commit to consume it.
-    act(() => {
+    // The write fails and restores the collapse in microtasks, before
+    // react-query's batched notify renders the expand, so no expanding commit
+    // consumes the claim.
+    const ticks = async (n: number) => {
+      for (let i = 0; i < n; i++) await Promise.resolve();
+    };
+    await act(async () => {
       dispatchAction("focus-filter");
-      client.setQueryData(settingsKeys.settings, {
-        ...stored,
-        diffFileListCollapsed: true,
-      });
-    });
-    // The mutation starts its write a few microtasks after the press.
-    await waitFor(() =>
+      await ticks(50);
       expect(saveSettingsPatch).toHaveBeenCalledWith({
         diffFileListCollapsed: false,
-      }),
-    );
-    // The cache already reads the settled value, so no rollback commit runs.
-    await act(async () => {
+      });
       rejectWrite(new Error("disk full"));
+      await ticks(50);
+      expect(
+        client.getQueryData<AppSettings>(settingsKeys.settings)
+          ?.diffFileListCollapsed,
+      ).toBe(true);
     });
+    expect(toastError).toHaveBeenCalledTimes(1);
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });

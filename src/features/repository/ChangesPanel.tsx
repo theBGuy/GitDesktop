@@ -96,7 +96,7 @@ import {
   useReviewConfigured,
   useSaveSettings,
   useSettings,
-  useSettingsFieldFlip,
+  useSettingsFieldWriter,
 } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
@@ -620,7 +620,11 @@ export function ChangesPanel({
   const settings = useSettings();
   const editorPath = (settings.data?.externalEditor ?? "").trim();
   const saveSettings = useSaveSettings();
-  const flipChangesViewMode = useSettingsFieldFlip("changesViewMode");
+  // An arrow: armRestoreFocus is declared further down.
+  const flipChangesViewMode = useSettingsFieldWriter("changesViewMode", {
+    onRestore: (restored) => armRestoreFocus(restored),
+    onError: toastError,
+  });
   const stashCount = useStashCount(repoPath);
   const portalContainer = usePanelPortalContainer();
   // A confirm dialog is open when its scope is non-null. "files" covers a
@@ -2149,9 +2153,7 @@ export function ChangesPanel({
     if (!settings.data) return;
     const nextMode = treeMode ? "list" : "tree";
     armFlipFocus(nextMode);
-    flipChangesViewMode(nextMode, {
-      onRollback: (restored) => armRestoreFocus(restored),
-    });
+    flipChangesViewMode(nextMode);
   }
 
   // A failed write's restore flips the layout back, so it arms focus the way a

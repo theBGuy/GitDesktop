@@ -1,6 +1,7 @@
 import {
   type MutationCache,
   type QueryClient,
+  queryOptions,
   type UseQueryResult,
   useQueries,
   useQuery,
@@ -15,7 +16,12 @@ import {
 import { reloadReviewNotes } from "@/lib/review-notes/store";
 import { useUiStore } from "@/lib/stores/ui";
 import * as api from "../api";
-import type { Branch, BranchRewriteStatus, RepoStatus } from "../types";
+import type {
+  Branch,
+  BranchRewriteStatus,
+  RebasePin,
+  RepoStatus,
+} from "../types";
 import { repoKeys, settlesOnRepoWrite, useRepoIdentity } from "./core";
 import { useMutationCacheSnapshot, useRepoMutation } from "./internal";
 import { localPrWriteKey } from "./pr-writes";
@@ -429,29 +435,103 @@ export function useMergeBranch(repo: string) {
   );
 }
 
-/** Predicts a merge's outcome (fast-forward / clean / conflict / …) in memory,
- *  for the merge picker. Strategy-aware — re-runs when the conflict strategy
- *  changes so the prediction matches what the merge will actually do. Enabled
- *  only while the picker is open with a branch. */
+/** The picker's merge preview read, shared by its hook and the picker's
+ *  fire-time `fetchQuery` so both read under one key and one `networkMode`.
+ *  Strategy-aware, so the prediction matches what the merge will actually do.
+ *  The key carries HEAD's branch and commit: a verdict renders only for the HEAD
+ *  it was read under. A cached "unrelated" is always stale, so a reopen, a
+ *  returning pick or a refocus re-reads it; until the fresh answer lands the
+ *  picker shows the cached one, held or free as it says. */
+export function mergePreviewOptions(
+  repo: string,
+  branch: string,
+  strategy: api.MergeConflictStrategy,
+  head: { name: string | null; oid: string | null },
+) {
+  return queryOptions({
+    queryKey: [
+      "repo",
+      repo,
+      "merge-preview",
+      branch,
+      strategy,
+      head.name,
+      head.oid,
+    ] as const,
+    queryFn: () => api.gitMergePreview(repo, branch, strategy),
+    staleTime: (query) =>
+      query.state.data?.status === "unrelated" ? 0 : 15_000,
+    networkMode: "always",
+  });
+}
+
+/** Predicts a merge's outcome (fast-forward / clean / conflict / unrelated / …)
+ *  in memory, for the merge picker. Enabled only while the picker is open with
+ *  a branch and HEAD's status has been read. */
 export function useMergePreview(
   repo: string,
   branch: string,
   strategy: api.MergeConflictStrategy,
+  head: { name: string | null; oid: string | null } | undefined,
   enabled: boolean,
 ) {
   return useQuery({
-    queryKey: ["repo", repo, "merge-preview", branch, strategy] as const,
-    queryFn: () => api.gitMergePreview(repo, branch, strategy),
-    enabled: enabled && branch !== "",
-    staleTime: 15_000,
+    ...mergePreviewOptions(
+      repo,
+      branch,
+      strategy,
+      head ?? { name: null, oid: null },
+    ),
+    enabled: enabled && branch !== "" && head !== undefined,
+  });
+}
+
+/** The picker's Rebase read: whether HEAD and `branch` share history, with no
+ *  merge prediction. Shared by its hook and the Rebase press's `fetchQuery`.
+ *  Keyed inside the merge-preview family, with "ancestry" in the slot that holds
+ *  a merge strategy (which no strategy spells), so every invalidation of the
+ *  preview, prefix or whole-repo, covers it. Stale like the preview. */
+export function mergeAncestryOptions(
+  repo: string,
+  branch: string,
+  head: { name: string | null; oid: string | null },
+) {
+  return queryOptions({
+    queryKey: [
+      "repo",
+      repo,
+      "merge-preview",
+      branch,
+      "ancestry",
+      head.name,
+      head.oid,
+    ] as const,
+    queryFn: () => api.gitMergeAncestry(repo, branch),
+    staleTime: (query) =>
+      query.state.data?.status === "unrelated" ? 0 : 15_000,
     networkMode: "always",
+  });
+}
+
+/** `mergeAncestryOptions` for the open Rebase picker, gated like
+ *  `useMergePreview`. */
+export function useMergeAncestry(
+  repo: string,
+  branch: string,
+  head: { name: string | null; oid: string | null } | undefined,
+  enabled: boolean,
+) {
+  return useQuery({
+    ...mergeAncestryOptions(repo, branch, head ?? { name: null, oid: null }),
+    enabled: enabled && branch !== "" && head !== undefined,
   });
 }
 
 export function useRebaseBranch(repo: string) {
   return useRepoMutation(
     repo,
-    (branch: string) => api.gitRebase(repo, branch),
+    (v: { branch: string; pin?: RebasePin }) =>
+      api.gitRebase(repo, v.branch, v.pin),
     {
       // Local branch write — never park it offline.
       networkMode: "always",

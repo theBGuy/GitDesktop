@@ -1,6 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
+import { toastError } from "@/lib/toast";
 import type { AppSettings, FILE_LIST_VIEW_MODES } from "./api";
-import { settingsKeys, useSettings, useSettingsFieldFlip } from "./queries";
+import { settingsKeys, useSettings, useSettingsFieldWriter } from "./queries";
 
 export type FileListViewMode = (typeof FILE_LIST_VIEW_MODES)[number];
 
@@ -17,7 +18,9 @@ export function useFileListViewMode(): FileListViewMode {
  *  settings cache is empty. */
 export function useToggleFileListViewMode(): () => FileListViewMode | null {
   const queryClient = useQueryClient();
-  const flip = useSettingsFieldFlip("fileListViewMode", { toastFailure: true });
+  const write = useSettingsFieldWriter("fileListViewMode", {
+    onError: toastError,
+  });
   return () => {
     const current = queryClient.getQueryData<AppSettings>(
       settingsKeys.settings,
@@ -25,7 +28,7 @@ export function useToggleFileListViewMode(): () => FileListViewMode | null {
     if (current === undefined) return null;
     const next: FileListViewMode =
       current.fileListViewMode === "tree" ? "list" : "tree";
-    flip(next);
+    write(next);
     return next;
   };
 }

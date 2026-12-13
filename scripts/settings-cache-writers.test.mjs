@@ -1,8 +1,9 @@
 // Every write of the settings cache entry outside src/test/ that this scan can
 // see is pinned here: where the writes are and how many, so a whole-snapshot
 // `setQueryData(settingsKeys.settings, previous)` rollback can't come back
-// unseen. What a write puts in the cache is owned by the helper's behaviour tests
-// (src/test/settings-field-flip.test.tsx), not by this table. The scan reads
+// unseen. What a write puts in the cache is owned by the writer's behaviour
+// tests (src/test/settings-rollback-field-only.test.tsx and
+// src/test/settings-patch-owned-fields.test.tsx), not by this table. The scan reads
 // `maskNonCode`'s output (comments and string text never count) and matches
 // exactly these spellings, nothing else:
 // - the call: `setQueryData` or `setQueriesData`, bare or as a member, with an
@@ -48,8 +49,9 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 const WRITERS = {
   "src/lib/settings/queries.ts": {
-    count: 2,
-    reason: "useSettingsFieldFlip: the field-only patch and its restore",
+    count: 3,
+    reason:
+      "useSettingsFieldWriter: the hold's put-back, the field-only patch and its restore",
   },
   "src/features/history/EditHistoryDialog.tsx": {
     count: 2,

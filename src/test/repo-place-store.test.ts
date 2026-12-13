@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RemoteLens } from "@/lib/git/types";
-import type { RepoTabEntry } from "@/lib/repo-tabs/store";
+import type { RepoTabEntry, RetargetPlan } from "@/lib/repo-tabs/store";
 import {
   __resetNavHistoryForTests,
   type BoardAnchor,
@@ -591,6 +591,91 @@ describe("AC3: a plain return restores the place it was left in", () => {
       "changes",
     ]);
   });
+
+  it("a return to a hidden sidebar tab lands on the row's first shown tab", () => {
+    buildPlace();
+    st().setRepoTab("agent");
+    enter(U);
+    st().setSidebarTabs(["agent", "changes", "history"]);
+    st().setNavHiddenTabs(["agent"]);
+    enter(A);
+    // The Agent slot shows its stand-in, Pull Requests, so that is the first slot.
+    expect(st().repoTab).toBe("pulls");
+    expect(st().listFilters).toEqual(LISTS);
+    expect(currentEntry(st().navHistory)?.tab).toBe("pulls");
+    expect(currentSegment(st().navHistory)?.entries.map((e) => e.tab)).toEqual([
+      "changes",
+      "history",
+      "issues",
+      "pulls",
+    ]);
+  });
+
+  it("a return to a place whose tab is shown keeps that tab whatever the slots", () => {
+    buildPlace();
+    enter(U);
+    st().setSidebarTabs(["history", "changes", "pulls"]);
+    enter(A);
+    expect(st().repoTab).toBe("issues");
+  });
+});
+
+describe("landings with no place go to the row's first shown tab", () => {
+  const REPOINT: RetargetPlan = {
+    settled: Promise.resolve(),
+    entry: () => null,
+    land: () => true,
+  };
+
+  it("an untabbed open lands on the first slot, read at the landing", () => {
+    st().setSidebarTabs(["history", "changes", "pulls"]);
+    enter(U);
+    expect(st().repoTab).toBe("history");
+    expect(currentEntry(st().navHistory)?.tab).toBe("history");
+  });
+
+  it("a first slot saved as a hidden Agent lands on its stand-in", () => {
+    st().setSidebarTabs(["agent", "changes", "history"]);
+    st().setNavHiddenTabs(["agent"]);
+    enter(U);
+    expect(st().repoTab).toBe("pulls");
+  });
+
+  it("the open untabbed folder re-opened lands on the first slot again", () => {
+    st().setSidebarTabs(["history", "changes", "pulls"]);
+    enter(U);
+    st().setRepoTab("issues");
+    enter(U);
+    expect(st().repoTab).toBe("history");
+  });
+
+  it("the open tabbed repository re-opened keeps the live tab", () => {
+    enter(A);
+    st().setSidebarTabs(["history", "changes", "pulls"]);
+    st().setRepoTab("issues");
+    enter(A);
+    expect(st().repoTab).toBe("issues");
+  });
+
+  it("the open tabbed folder re-opened under another spelling lands on the first slot", () => {
+    enter(A);
+    st().setSidebarTabs(["history", "changes", "pulls"]);
+    st().setRepoTab("issues");
+    enter(A_SLASHED);
+    expect(st().repoPath).toBe(A_SLASHED);
+    expect(st().repoTab).toBe("history");
+  });
+
+  it("a re-pointed tab lands on the first slot", () => {
+    buildPlace(B);
+    enter(A);
+    st().setSidebarTabs(["history", "changes", "pulls"]);
+    st().setRepoTab("issues");
+    // B has a saved place, but a re-point takes none.
+    st().openRepo({ root: B, name: "beta" }, { retarget: REPOINT });
+    expect(st().repoPath).toBe(B);
+    expect(st().repoTab).toBe("history");
+  });
 });
 
 describe("list offsets are kept per tab", () => {
@@ -1111,6 +1196,56 @@ describe("AC5: a target wins and the place stays beneath it", () => {
     expect(st().repoTab).toBe("changes");
     expect(currentEntry(st().navHistory)?.tab).toBe("changes");
     expect(st().selectedIssue).toEqual(issue(5));
+  });
+
+  it("an openRepoView naming no tab lands on the first shown slot when the place's tab is hidden", () => {
+    lensOf = { [A]: "origin", [B]: "origin" };
+    buildPlace();
+    st().setRepoTab("agent");
+    enter(B);
+    st().setSidebarTabs(["agent", "changes", "history"]);
+    st().setNavHiddenTabs(["agent"]);
+    st().setRepoTab("history");
+    st().openRepoView({ repoPath: A, repoName: "alpha" });
+    expect(st().repoTab).toBe("pulls");
+    expect(currentEntry(st().navHistory)?.tab).toBe("pulls");
+  });
+
+  describe("with slots [history, changes, pulls]", () => {
+    beforeEach(() => {
+      st().setSidebarTabs(["history", "changes", "pulls"]);
+    });
+
+    it("a move to a repository with no place and no tab named lands on the first slot", () => {
+      enter(A);
+      st().setRepoTab("issues");
+      st().openRepoView({ repoPath: U, repoName: "u" });
+      expect(st().repoPath).toBe(U);
+      expect(st().repoTab).toBe("history");
+    });
+
+    it("a named tab wins", () => {
+      enter(A);
+      st().openRepoView({ repoPath: U, repoName: "u", tab: "tasks" });
+      expect(st().repoTab).toBe("tasks");
+    });
+
+    it("a saved place wins", () => {
+      lensOf = { [A]: "origin", [B]: "origin" };
+      buildPlace();
+      enter(B);
+      st().openRepoView({ repoPath: A, repoName: "alpha" });
+      expect(st().repoTab).toBe("issues");
+    });
+
+    it("the open repository, under any spelling, keeps the live tab", () => {
+      enter(A);
+      st().setRepoTab("issues");
+      st().openRepoView({ repoPath: A, repoName: "alpha" });
+      expect(st().repoTab).toBe("issues");
+      st().openRepoView({ repoPath: A_SLASHED, repoName: "alpha" });
+      expect(st().repoTab).toBe("issues");
+    });
   });
 
   it("a place saved in another checkout leaves the landing as today", () => {

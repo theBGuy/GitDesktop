@@ -1,21 +1,21 @@
 import {
+  hashKey,
   type QueryClient,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useLayoutEffect, useMemo } from "react";
+import { useLayoutEffect, useMemo } from "react";
 import { PROVIDERS_REQUIRING_KEY } from "@/lib/ai/providers";
 import type { AiProviderId } from "@/lib/ai/types";
 import { getSecret } from "@/lib/git/api";
 import { repoIdentityQueryOptions } from "@/lib/git/repo-identity-query";
 import { useMutation } from "@/lib/started-mutation";
 import { appliedTheme, commitTheme, type ThemeSetting } from "@/lib/theme";
-import { toastError } from "@/lib/toast";
 import {
   type AppSettings,
   addRecentRepo,
-  type FlipOwnedField,
   loadSettings,
+  type PATCH_OWNED_SETTINGS,
   persistRepoOwners,
   relocateRecentRepo,
   removeRecentRepo,
@@ -147,140 +147,241 @@ export function useSaveSettingsPatch() {
   });
 }
 
-interface FieldFlipCounters {
-  /** Bumped by every flip, so only the field's latest flip acts on a failure. */
+/** A field outside the list fails here, so no whole-snapshot save can write it. */
+type WriterField = (typeof PATCH_OWNED_SETTINGS)[number];
+
+interface FieldWrites {
+  /** Bumped by every write of the field. */
   seq: number;
-  /** Flips whose write hasn't settled yet. */
-  inFlight: number;
+  /** Writes not yet settled, oldest first. */
+  pending: { seq: number; value: unknown }[];
+  /** Disk's value as far as this window knows: re-based from the cache when
+   *  the field is not held, then advanced by each success no newer success has
+   *  advanced it past. Writes land on disk in start order (the serialized
+   *  settings chain), but their promises can resolve out of it. */
+  settled: unknown;
+  settledSeq: number;
+  /** The settings read in flight when the field's last write settled (its
+   *  retryer promise), or null. It may carry a value from before that settle,
+   *  a staged write's included, so the field stays held until it lands. */
+  awaitedRead: Promise<unknown> | null;
+  read: (settings: AppSettings) => unknown;
+  same: (a: unknown, b: unknown) => boolean;
 }
 
-interface FieldFlips {
-  counters: Partial<Record<FlipOwnedField, FieldFlipCounters>>;
-  /** What a failure restores, per field. With no flip of a field in flight in
-   *  this window, the cached value is the last one this window read or wrote;
-   *  another window's write is not seen until a settings re-read. Writes ride
-   *  the serialized chain and land in flip order, so every own success
-   *  advances it. */
-  settled: Partial<Pick<AppSettings, FlipOwnedField>>;
+interface ClientWrites {
+  fields: Map<WriterField, FieldWrites>;
+  stop: (() => void) | null;
 }
 
-/** Per QueryClient, so a client's flips never share a sequence with
- *  another's. */
-const fieldFlips = new WeakMap<QueryClient, FieldFlips>();
+function isHeld(field: FieldWrites): boolean {
+  return field.pending.length > 0 || field.awaitedRead !== null;
+}
 
-function fieldFlipsOf(client: QueryClient): FieldFlips {
-  let flips = fieldFlips.get(client);
-  if (flips === undefined) {
-    flips = { counters: {}, settled: {} };
-    fieldFlips.set(client, flips);
+/** Per QueryClient, so a test's fresh client starts clean. */
+const fieldWrites = new WeakMap<QueryClient, ClientWrites>();
+
+function clientWrites(queryClient: QueryClient): ClientWrites {
+  let writes = fieldWrites.get(queryClient);
+  if (writes === undefined) {
+    writes = { fields: new Map(), stop: null };
+    fieldWrites.set(queryClient, writes);
   }
-  return flips;
+  return writes;
 }
 
-/** The client's flips whose write hasn't settled, every field. */
-function flipsInFlight(flips: FieldFlips): number {
-  let n = 0;
-  for (const c of Object.values(flips.counters)) n += c?.inFlight ?? 0;
-  return n;
+/** The value the cache owes a field: its newest pending write's, unless a
+ *  newer write already succeeded, else the settled one. */
+function owedValue(field: FieldWrites): unknown {
+  const newest = field.pending.at(-1);
+  return newest !== undefined && newest.seq > field.settledSeq
+    ? newest.value
+    : field.settled;
+}
+
+const SETTINGS_HASH = hashKey(settingsKeys.settings);
+
+/** The settings read in flight right now, or null. */
+function readInFlight(queryClient: QueryClient): Promise<unknown> | null {
+  const query = queryClient.getQueryCache().get<AppSettings>(SETTINGS_HASH);
+  if (query === undefined || query.state.fetchStatus === "idle") return null;
+  return query.promise ?? null;
+}
+
+/** While any field is held, every settings cache update (a read, another
+ *  writer's seed or patch) gets each held field's owed value put back inside
+ *  the same notify batch, so no observer renders the value it carried. A
+ *  field's awaited read retires once the query is idle or fetching another
+ *  read (a cancel-and-refetch drops the awaited one's data unread). */
+function holdFields(queryClient: QueryClient, writes: ClientWrites) {
+  if (writes.stop !== null) return;
+  // The put-backs below notify this listener again; the outer pass re-reads
+  // the cache per field, so a nested pass would only release fields early.
+  let applying = false;
+  writes.stop = queryClient.getQueryCache().subscribe((event) => {
+    if (applying || event.query.queryHash !== SETTINGS_HASH) return;
+    if (event.type === "removed") {
+      for (const field of writes.fields.values()) field.awaitedRead = null;
+      releaseIfIdle(writes);
+      return;
+    }
+    if (event.type !== "updated") return;
+    applying = true;
+    try {
+      putBack(queryClient, writes);
+    } finally {
+      applying = false;
+    }
+    const inFlight = readInFlight(queryClient);
+    for (const field of writes.fields.values())
+      if (field.awaitedRead !== null && field.awaitedRead !== inFlight)
+        field.awaitedRead = null;
+    releaseIfIdle(writes);
+  });
+}
+
+function putBack(queryClient: QueryClient, writes: ClientWrites) {
+  for (const [name, field] of writes.fields) {
+    if (!isHeld(field)) continue;
+    const data = queryClient.getQueryData<AppSettings>(settingsKeys.settings);
+    if (data === undefined) return;
+    const value = owedValue(field);
+    if (field.same(field.read(data), value)) continue;
+    queryClient.setQueryData(settingsKeys.settings, {
+      ...data,
+      [name]: value,
+    });
+  }
+}
+
+function releaseIfIdle(writes: ClientWrites) {
+  for (const field of writes.fields.values()) if (isHeld(field)) return;
+  writes.stop?.();
+  writes.stop = null;
+}
+
+export interface SettingsFieldWriterOptions<K extends WriterField> {
+  /** The field as its readers see it (healed). Defaults to the raw value. */
+  read?: (settings: AppSettings) => AppSettings[K];
+  /** Defaults to `Object.is`. */
+  same?: (a: AppSettings[K], b: AppSettings[K]) => boolean;
+  /** Runs once the write goes ahead, before the cache patch. */
+  onApply?: (next: AppSettings[K]) => void;
+  /** Runs with the value a failed write restores, before the restore's cache
+   *  write, so work armed for that commit rides it. */
+  onRestore?: (restored: AppSettings[K]) => void;
+  onError?: (e: unknown) => void;
 }
 
 /**
- * Flips one apply-on-change settings field: cancels a settings read in flight,
- * patches only the field in the cache, then writes only the field. Returns
- * false, writing nothing, while the cache is empty or already holds `next`.
+ * An optimistic writer for one app-wide settings field: it patches the cache,
+ * then writes only the field ({@link useSaveSettingsPatch}). Until the field's
+ * last write settles and the settings read running at that settle lands, the
+ * cache keeps the field's owed value whatever lands there (the newest pending
+ * write's unless a newer write succeeded, else the settled one), so every
+ * reader and the next write derive from it. A failure restores that value,
+ * synchronously and onto the cache's latest snapshot, never by a refetch: an
+ * older write still pending when a newer one fails is that value, unless a
+ * write newer than it succeeded. The field must be in
+ * `PATCH_OWNED_SETTINGS` (api.ts), so no whole-snapshot save writes it.
  *
- * Only the field's latest flip acts on a failure, so a superseded one neither
- * toasts nor restores. The latest restores the field alone to its settled value,
- * synchronously, only while the cache still shows that flip's value and it
- * differs from the settled one: a re-read that landed another value keeps it,
- * while one that confirmed `next` is restored away until the re-read below
- * lands. It then re-reads settings once, so disk wins (the screen can change
- * once more when that read lands); while another flip is in flight, that flip's
- * settle reconciles instead. `onFailed` gets the value the cache shows once the
- * failure is handled (the settled value when the cache is empty), and
- * `onRollback` runs with the restored value just before a restore (a focus arm
- * rides that commit).
- *
- * Contract: after a failed write the window settles on what's on disk at its
- * next successful settings read. Until then a restore can show an older value,
- * and a caller's follow-up arm can fire on a later transition. While a write is
- * in flight, a settings read another surface starts (an invalidate after the
- * cancel above ran) can land the older value until the write settles.
+ * @returns a setter answering whether it wrote: false while no settings are
+ *   cached or when the field already reads `next`.
  */
-export function useSettingsFieldFlip<K extends FlipOwnedField>(
-  field: K,
-  config?: { toastFailure?: boolean },
-): (
-  next: AppSettings[K],
-  options?: {
-    onRollback?: (restored: AppSettings[K]) => void;
-    onFailed?: (shown: AppSettings[K]) => void;
-  },
-) => boolean {
+export function useSettingsFieldWriter<K extends WriterField>(
+  name: K,
+  options: SettingsFieldWriterOptions<K> = {},
+): (next: AppSettings[K]) => boolean {
   const queryClient = useQueryClient();
   const save = useSaveSettingsPatch();
-  const toastFailure = config?.toastFailure ?? false;
-  return (next, options) => {
-    const cache = queryClient.getQueryData<AppSettings>(settingsKeys.settings);
-    if (cache === undefined) return false;
-    const previous = cache[field];
-    if (Object.is(previous, next)) return false;
-    const flips = fieldFlipsOf(queryClient);
-    const { settled: settledValues } = flips;
-    const flip: FieldFlipCounters = flips.counters[field] ?? {
+  const read = (options.read ?? ((s: AppSettings) => s[name])) as (
+    settings: AppSettings,
+  ) => unknown;
+  const same = (options.same ?? Object.is) as (
+    a: unknown,
+    b: unknown,
+  ) => boolean;
+  const { onApply, onRestore, onError } = options;
+  return (next) => {
+    const current = queryClient.getQueryData<AppSettings>(
+      settingsKeys.settings,
+    );
+    if (current === undefined) return false;
+    const previous = read(current);
+    if (same(previous, next)) return false;
+    const writes = clientWrites(queryClient);
+    const field: FieldWrites = writes.fields.get(name) ?? {
       seq: 0,
-      inFlight: 0,
+      pending: [],
+      settled: previous,
+      settledSeq: 0,
+      awaitedRead: null,
+      read,
+      same,
     };
-    flips.counters[field] = flip;
-    if (flip.inFlight === 0) settledValues[field] = previous;
-    const seq = ++flip.seq;
-    flip.inFlight++;
-    // A settings read already running would land the old value over the patch.
-    void queryClient.cancelQueries({
-      queryKey: settingsKeys.settings,
-      exact: true,
+    writes.fields.set(name, field);
+    field.read = read;
+    field.same = same;
+    // Unheld, the cache holds disk's value unless another window wrote the
+    // field.
+    if (!isHeld(field)) {
+      field.settled = previous;
+      field.settledSeq = field.seq;
+    }
+    const seq = ++field.seq;
+    field.pending.push({ seq, value: next });
+    // This writer cancels no running settings read: it may be another view's
+    // refresh, whose other fields must land; the hold puts this one back. The
+    // newest write's success re-read (the seed's invalidate) does replace it.
+    holdFields(queryClient, writes);
+    onApply?.(next);
+    queryClient.setQueryData(settingsKeys.settings, {
+      ...current,
+      [name]: next,
     });
-    const patched: AppSettings = { ...cache };
-    patched[field] = next;
-    queryClient.setQueryData(settingsKeys.settings, patched);
+    const settle = () => {
+      field.pending = field.pending.filter((p) => p.seq !== seq);
+      // A read started after this settle reads committed disk; one already
+      // running may not have, so the field stays held until it lands.
+      if (field.pending.length === 0)
+        field.awaitedRead = readInFlight(queryClient);
+    };
     // Only the field: the cached snapshot's other fields can be older than disk.
-    void save
-      .mutateAsync({ [field]: next } as SettingsPatch)
-      .then(() => {
-        settledValues[field] = next;
-      })
-      .catch((e: unknown) => {
-        if (seq !== flip.seq) return;
-        if (toastFailure) toastError(e);
-        const settled = settledValues[field] ?? previous;
+    void save.mutateAsync({ [name]: next } as SettingsPatch).then(
+      () => {
+        if (seq > field.settledSeq) {
+          field.settled = next;
+          field.settledSeq = seq;
+        }
+        settle();
+        releaseIfIdle(writes);
+      },
+      (e: unknown) => {
+        const owedBefore = owedValue(field);
+        settle();
+        onError?.(e);
+        const restored = owedValue(field);
         const latest = queryClient.getQueryData<AppSettings>(
           settingsKeys.settings,
         );
-        const restore =
-          latest !== undefined &&
-          Object.is(latest[field], next) &&
-          !Object.is(next, settled);
-        options?.onFailed?.(
-          restore || latest === undefined ? settled : latest[field],
-        );
-        if (restore) {
-          options?.onRollback?.(settled);
-          const restored: AppSettings = { ...latest };
-          restored[field] = settled;
-          queryClient.setQueryData(settingsKeys.settings, restored);
+        // With no cached settings (removed or reset), the side effects still
+        // follow what the field owed, and the next read brings disk's value; a
+        // cache write here would recreate the query.
+        const shown = latest === undefined ? owedBefore : read(latest);
+        if (same(shown, restored)) {
+          releaseIfIdle(writes);
+          return;
         }
-        // Disk wins over the settled value, which can predate another window's
-        // write. A read landing now would revert another flip's pending patch,
-        // so while one is in flight its own settle reconciles instead.
-        if (flipsInFlight(flips) > 1) return;
-        void queryClient.invalidateQueries(
-          { queryKey: settingsKeys.settings, exact: true },
-          { cancelRefetch: false },
-        );
-      })
-      .finally(() => {
-        flip.inFlight--;
-      });
+        onRestore?.(restored as AppSettings[K]);
+        // Only this field: a concurrent settings change keeps its own value.
+        if (latest !== undefined)
+          queryClient.setQueryData(settingsKeys.settings, {
+            ...latest,
+            [name]: restored,
+          });
+        releaseIfIdle(writes);
+      },
+    );
     return true;
   };
 }
@@ -288,27 +389,27 @@ export function useSettingsFieldFlip<K extends FlipOwnedField>(
 /**
  * Apply a theme change from any entry point — the Appearance picker and the
  * `cycle-theme` command both go through this, so the two paths can't drift. It
- * flips the field through {@link useSettingsFieldFlip} and applies the theme in
- * the same task, so no frame paints the old one; everything else the cache
- * shows reaches the document through {@link useThemeFollowsSettings}.
+ * optimistically patches the settings cache (so a bound `<Select>` reflects the
+ * choice immediately, not a refetch later), writes only the theme, and applies
+ * the DOM class; a failed write restores the field and the class to the value
+ * {@link useSettingsFieldWriter} restores. Answers whether it wrote: false
+ * while no settings are cached or when the theme already reads `next`.
  */
 export function useApplyTheme() {
-  const flipTheme = useSettingsFieldFlip("theme");
-  return useCallback(
-    (current: AppSettings, next: ThemeSetting) => {
-      if (next === current.theme) return;
-      if (flipTheme(next)) commitTheme(next);
-    },
-    [flipTheme],
-  );
+  const write = useSettingsFieldWriter("theme", {
+    onApply: commitTheme,
+    onRestore: commitTheme,
+  });
+  return (next: ThemeSetting): boolean => write(next);
 }
 
 /**
  * Applies every change of the theme the settings cache holds, in a layout
- * effect: a failed flip's restore and every re-read (another window's change
- * included); boot's own settings read reconciles the mirror once in `main.tsx`.
- * A flip applies itself first, so the follower skips a theme already applied.
- * Mounted once per window, at the app root, above every early return.
+ * effect: every re-read (another window's change included); boot's own
+ * settings read reconciles the mirror once in `main.tsx`. {@link useApplyTheme}
+ * applies its own write and restore first, so the follower skips a theme
+ * already applied. Mounted once per window, at the app root, above every early
+ * return.
  */
 export function useThemeFollowsSettings() {
   const theme = useSettings().data?.theme;

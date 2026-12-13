@@ -10,6 +10,7 @@ import {
 } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { rehomeServerRepoKeys } from "@/lib/settings/mcp";
+import type { SidebarTabs } from "@/lib/sidebar-tabs";
 import type { ThemeSetting } from "@/lib/theme";
 import {
   type AGENT_ISOLATIONS,
@@ -412,6 +413,10 @@ export interface AppSettings {
   /** Collapse the repository view's left sidebar down to an icon rail. User-toggled
    *  only — the app never collapses or expands it on the user's behalf. */
   sidebarCollapsed: boolean;
+  /** The repository sidebar's three row tabs, in slot order (Settings →
+   *  Appearance); every other tab sits in More. Applied outside the bulk
+   *  settings form (apply-on-change), like theme. */
+  sidebarTabs: SidebarTabs;
   /** ISO-8601 expiry the user optionally entered for a Bitbucket (Atlassian) API token —
    *  Bitbucket never reports one, so it's user-supplied. null = not provided; cleared on
    *  disconnect. */
@@ -866,13 +871,13 @@ export function setBitbucketTokenExpiresAt(
  * Saves a whole settings object built by the UI (which holds a snapshot from before the
  * user started editing) without losing what the chained writers changed meanwhile.
  *
- * Re-pinned from a read taken INSIDE the critical section, so the caller's copy never
- * persists: `recentRepos` and `bitbucketTokenExpiresAt`, which the chained writers own (the
- * caller's snapshot of them is stale by definition), and every {@link FLIP_OWNED_FIELDS}
- * member, which only its field-only flip writes (a snapshot's optimistic copy must never
- * persist past that flip's own failure). Every other field is the user's intent.
- * `mcpServers`, which `relocateRecentRepo` also rewrites, stays the caller's: the user edits
- * it here, and an open form re-homes its draft copy via {@link subscribeMcpRehome}.
+ * Fields owned by other writers are re-pinned from a read taken INSIDE the critical
+ * section, since the caller's copy of them is stale by definition: `recentRepos` and
+ * `bitbucketTokenExpiresAt` (the chained writers), and every {@link PATCH_OWNED_SETTINGS}
+ * field (its field-only patch writer's, so a snapshot's optimistic or failed copy never
+ * reaches disk). Every other field is the user's intent. `mcpServers`, which
+ * `relocateRecentRepo` also rewrites, stays the caller's: the user edits it here, and an
+ * open form re-homes its draft copy via {@link subscribeMcpRehome}.
  */
 export function saveSettingsMerged(
   settings: AppSettings,
@@ -884,34 +889,37 @@ export function saveSettingsMerged(
       recentRepos: fresh.recentRepos,
       bitbucketTokenExpiresAt: fresh.bitbucketTokenExpiresAt,
     };
-    for (const field of FLIP_OWNED_FIELDS) repinField(committed, fresh, field);
+    for (const name of PATCH_OWNED_SETTINGS) pinField(committed, fresh, name);
     await saveSettings(committed);
     return healLoadedSettings(committed);
   });
 }
 
-/** The apply-on-change fields written only by `useSettingsFieldFlip`
- *  (queries.ts). `saveSettingsMerged` re-pins each from disk, so none may sit
- *  in the Settings draft (settings-form.ts asserts it). */
-export const FLIP_OWNED_FIELDS = [
+/**
+ * Every field a field-only patch writer ({@link saveSettingsPatch}: `useSettingsFieldWriter`,
+ * zoom, the Edit history order) owns. No whole-snapshot save writes
+ * one (saveSettingsMerged re-pins them from disk), and the Settings draft omits them.
+ */
+export const PATCH_OWNED_SETTINGS = [
+  "theme",
+  "sidebarTabs",
+  "sidebarCollapsed",
+  "commentComposerCollapsed",
+  "zoom",
+  "editHistoryOrder",
   "diffHideWhitespace",
   "fileListViewMode",
-  "theme",
-  "commentComposerCollapsed",
-  "sidebarCollapsed",
   "diffFileListCollapsed",
   "diffViewMode",
   "changesViewMode",
-] as const satisfies readonly (keyof SettingsPatch)[];
+] as const satisfies readonly (keyof AppSettings)[];
 
-export type FlipOwnedField = (typeof FLIP_OWNED_FIELDS)[number];
-
-function repinField<K extends FlipOwnedField>(
-  target: AppSettings,
-  source: AppSettings,
-  field: K,
+function pinField<K extends keyof AppSettings>(
+  into: AppSettings,
+  from: AppSettings,
+  name: K,
 ) {
-  target[field] = source[field];
+  into[name] = from[name];
 }
 
 /** What {@link saveSettingsPatch} may write. `recentRepos` and

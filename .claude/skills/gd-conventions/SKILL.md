@@ -937,6 +937,21 @@ chords).
   its cancel (a view act: the browser took the gesture over), or at a later
   key other than a bare modifier, an edit, a wheel or a press. It measures the
   line once per shrink.
+- A popup that renders a `<Markdown>` body directly (a vendored
+  `DialogContent`, `SheetContent` or `PopoverContent`, or a raw Base UI
+  Dialog, AlertDialog or Popover `.Popup`, in the same file) names its
+  `initialFocus`, so opening it never lands on a link in the body and a
+  reflexive Enter can't follow one: a dismiss button (What's new), the body's
+  scroll viewport (the automation result), or the popup itself (a draft's
+  notes). `scripts/markdown-popup-initial-focus.test.mjs` pins the hosts; its
+  header lists what it can't see (a body reached through another component).
+  The body's preview card ignores a focus that a popup's own focus management
+  puts on an anchor (its opening focus, a focus return): `onFocusCapture` in
+  `src/components/markdown/markdown.tsx` opens the card only for a move from
+  inside the same popup or from a Base UI focus guard (a Tab wrap), or for a
+  focus nested inside a guard's own focus dispatch (a Tab or VoiceOver's
+  cursor reaching a popover trigger's guard), since that guard unmounts before
+  it focuses onward and the focus lands with no `relatedTarget`.
 
 **Layout gotchas.** `DialogContent` is a grid — truncating flex content needs
 `min-w-0` on the grid item; cap tall dialogs at `max-h-[85vh]`. A Dialog/Sheet
@@ -964,6 +979,14 @@ A scroller holding a Checkbox, Radio or Switch anywhere keeps at least
 padding (a stretched flex-row scroller takes `mb-0`), and other scrollers pad
 themselves; the ratchet is `scripts/scroller-toggle-bleed.test.mjs`, whose
 header lists what it can't see.
+A `ScrollArea` in a `flex flex-col` DialogContent capped by `max-h-*` alone
+takes `DIALOG_SCROLL_AREA_FILL` (same module) as its whole className or the
+first argument of a single `cn()` call (the fill shrinks only in a flex column,
+so a capped dialog without both classes flags even with it): the vendored
+viewport's `size-full` never resolves against an indefinite height, so without
+it the body spills past the dialog and nothing scrolls (`overflow-hidden` only
+clips it); the Fill and fillColumn arms of
+`scripts/popup-scroller-containment.test.mjs` are the ratchet.
 An `sr-only` copy is `position: absolute`, so in a body-portaled popup it escapes
 a scroller that isn't positioned and grows the document (a window scrollbar over
 empty space): a scroller inside a popup carries `relative`, and every
@@ -1006,11 +1029,13 @@ the ratchet is `scripts/popup-scroller-containment.test.mjs`.
   LANDS (a read-mark, an analytics event) rides the navigator's `onApplied`,
   run inside the transition callback after the landing's set: `openPr`,
   `openRun`, `openAgentTab` and `openRepoView` skip it on a stillValid-refused
-  landing and on a cross-repo landing superseded during its warm-up
-  (`openIssue` takes none). Those five navigators' cross-repo arms hold on that
-  warm-up, so they apply up to its budget (250 ms) after the request, or up to
-  `RETARGET_LOOKUP_BOUND_MS` (1000 ms) when the warm-up also plans a tab
-  re-point (`claimWarmRepoShell`; see "Held repo navigation").
+  landing and on a cross-repo landing superseded during its warm-up, and
+  `openAgentTab` and `openRepoView`'s named tab skip it on a landing
+  redirected to the first shown tab (`openIssue` takes none). Those five
+  navigators' cross-repo arms hold on that warm-up, so they apply up to its
+  budget (250 ms) after the request, or up to `RETARGET_LOOKUP_BOUND_MS`
+  (1000 ms) when the warm-up also plans a tab re-point (`claimWarmRepoShell`;
+  see "Held repo navigation").
   `openRepo` applies every call that reaches its callback (a skipped view
   transition still runs its update), so its callers gate with
   `claimRepoOpen`/`repoOpenWatermark` before calling. `onApplied` itself never
@@ -1168,6 +1193,16 @@ Wiring a NEW call site onto one of these surfaces means the governing idiom
 applies — cite it in the spec or record "none applies"; the canonical site is
 one grep away on the named symbol. Grows via Conventions-sync.
 
+- **Sidebar tabs** — `src/lib/sidebar-tabs.ts` is the one catalog of
+  repository sidebar tabs and the one slot rule. A new `RepoTab` joins four
+  maps, each total over the union: its catalog (`CATALOG`, a mapped type),
+  `SIDEBAR_TAB_ICON` (`src/features/repository/sidebar-tab-icons.ts`),
+  `REPO_TAB_KEYS` (`src/lib/stores/ui.ts`) and `NAV_SELECTION_FIELDS`
+  (`src/lib/stores/nav-history.ts`). The row, the collapsed rail, the More
+  menus and the landing read `shownSidebarTabs`, never a local list. The
+  Appearance pickers read the SAVED triple and the catalog (`SIDEBAR_TAB_DEFS`
+  less `hiddenSidebarTabs`), never `shownSidebarTabs`: a picker bound to the
+  shown triple would write the AI-off stand-in over a saved Agent.
 - **Hotkey dispatch: who answers a key** — every route that is not a press on
   a visible control (the window listener, a palette pick, the macOS menu, the
   mouse side buttons) calls `dispatchShortcut`
@@ -1372,8 +1407,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `rereadAfterAlign` in `src/features/conversations/useOpenAlign.ts`;
   `useOpenAlignRead`'s `answered` already waits for a forge answer read
   after the arm, so a list adds no check of its own; a list that gains an
-  align adopts them, never a copy of a panel's), and an explicit commit
-  open (`openCommit`, from Blame or History's own off-branch **Open
+  align adopts them, never a copy of a panel's; the Issues list's Jira arm reads
+  its state through a panel-local detail read, by owner ruling (the pull request
+  list's merge-state probe is the other panel-local read): it settles on the Jira
+  detail at rest, and its timing limits are recorded, not fixed), and an explicit
+  commit open (`openCommit`, from Blame or History's own off-branch **Open
   commit**), which arms `pendingCommitReveal` for History's reveal to consume
   through `settleCommitReveal`. The reveal runs even for an unchanged selection,
   since a return restores it, and an armed one waits for the scroller to
@@ -2177,26 +2215,25 @@ one grep away on the named symbol. Grows via Conventions-sync.
   its committed snapshot cached even when the re-read fails, unless a newer
   settings mutation started. Raw api writers that bypass the hooks invalidate
   the cache themselves. The queries.ts pin in
-  `scripts/settings-cache-seed.test.mjs` enforces the spread.
-- **Single-field settings flips** — the eight `FLIP_OWNED_FIELDS` fields
-  (`src/lib/settings/api.ts`) flip only through `useSettingsFieldFlip`
-  (`src/lib/settings/queries.ts`): field-only cache patch, field-only write,
-  per-field supersession, and on the latest flip's failure a synchronous
-  restore of the field's settled value, only while the cache still shows that
-  flip, then one settings re-read so disk wins (deferred to another flip's
-  settle while one is in flight); after a failed write the window settles on
-  disk at its next successful settings read, and until then a restore can show
-  an older value. While a write is in flight, a settings read another surface
-  starts (an invalidate after the flip's cancel ran) can land the older value
-  until the write settles. `saveSettingsMerged` re-pins each from disk, so
-  none may sit in the Settings draft. `editHistoryOrder` and `zoom` keep
-  field-only writers of their own. A theme flip (`useApplyTheme`) applies the
-  theme in the same task; boot reconciles the mirror once (`main.tsx`'s
-  settings read), and the root follower `useThemeFollowsSettings` applies
-  every later change the cache shows (a restore, a re-read). Never a
-  whole-snapshot `setQueryData(settingsKeys.settings, previous)`;
-  `scripts/settings-cache-writers.test.mjs` pins where that cache entry is
-  written.
+  `scripts/settings-cache-seed.test.mjs` enforces the spread. Every optimistic
+  single-field settings writer goes through `useSettingsFieldWriter` (same
+  file); `zoom` and `editHistoryOrder` keep field-only patch writers of their
+  own. Each such field is in `PATCH_OWNED_SETTINGS` (`src/lib/settings/api.ts`),
+  which `saveSettingsMerged` re-pins from disk and the Settings draft omits, so
+  no whole-snapshot save writes it; a new field joins that list. The writer
+  keeps the field's owed value in the cache until its last write settles and
+  the settings read running at that settle lands. It cancels no running read
+  itself; the newest write's success re-read (the seed's invalidate) replaces
+  one still running. On failure it restores only its own field onto the
+  cache's latest value: the field's owed value, which is the newest pending
+  write when it is newer than the last write that succeeded, else the settled
+  value, never a whole pre-write snapshot (guard
+  `settings-whole-snapshot-rollback`). A theme write (`useApplyTheme`) applies
+  the theme in the same task, and its restore too; boot reconciles the mirror
+  once (`main.tsx`'s settings read), and the root follower
+  `useThemeFollowsSettings` applies every later change the cache shows (a
+  re-read, another window's included). `scripts/settings-cache-writers.test.mjs`
+  pins where that cache entry is written.
 - **Per-record repo scope** — a record offered per-repo-or-globally carries a
   `scope` string: the `"global"` sentinel (also the absent-value default) or
   an identity key. Reads match BOTH key forms (raw + identity, most-preferred
@@ -2672,10 +2709,32 @@ one grep away on the named symbol. Grows via Conventions-sync.
   frontend's dirty-tree and conflict markers. It may step aside where git
   refuses on its own (unmerged entries, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, an
   unresolvable target or missing upstream, a non-fast-forward `--ff-only` pull,
-  unrelated histories). Exempt: a `merge` argv whose own literal carries
-  `--ff-only --no-overwrite-ignore` (git refuses natively) and fresh throwaway
-  checkouts. A caller of an argv builder runs the guard itself (guard:
-  check-rust-invariants check H, per function).
+  unrelated histories) and where nothing is incoming: a site that reads the
+  pair skips the check for a target HEAD already holds (the fast-forward sites
+  by `fast_forward_relation`; the pull's own merge and the check before a bare
+  pull by that relation in fast-forward-only mode and by containment in merge
+  mode; Update of a branch held in another worktree by containment). The
+  PR-checkout and finalize fast-forwards that find the pair up to date return
+  without the merge only when `up_to_date_is_settled` finds none of the three
+  states git's merge refuses on: unmerged entries, `MERGE_HEAD` (an lstat in
+  git's admin dir) and `CHERRY_PICK_HEAD` (asked of git: a reftable repository
+  keeps it out of the git dir). Git's "Already up to date" merge would still
+  rewrite `ORIG_HEAD` and delete `MERGE_MSG`; in any of the three states, or
+  when a read cannot answer, the site runs the merge and git answers. That check
+  is not an idleness gate: a rebase, a revert or a pick only the sequencer
+  records may be in progress.
+  A `merge --ff-only` checks too: a never-fast-forward strategy turns it into a
+  merge. Every guarded merge, like every rebase-mode pull, refuses under a
+  subtree strategy or option configured in `pull.twohead` or the branch's merge
+  options, since the check cannot follow where a subtree merge writes
+  (`pull.octopus` is not read: git never runs a subtree merge of more than
+  two heads; it fails, or a later strategy in the configured list merges
+  them). The sites that read the pair first skip that refusal as well when
+  nothing is incoming; the check before a bare pull refuses before that pull's
+  own fetch, and every rebase-mode pull before any fetch, whatever the pair;
+  the Merge dialog's merge, its stash route and Update in place refuse without
+  reading it. Exempt: fresh throwaway checkouts. A caller of an argv builder
+  runs the guard itself (guard: check-rust-invariants check H, per function).
 - Test-side update-marker holders under the process-wide root override use
   branch names no other test uses (guard: check-rust-invariants check I for
   `UpdateMarker::create_for` calls in test modules, following one level of

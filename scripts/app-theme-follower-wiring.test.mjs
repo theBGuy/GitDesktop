@@ -2,7 +2,7 @@
 // calls `useThemeFollowsSettings()` exactly once, directly in its own body and
 // ahead of its first early return, so every window applies the theme its
 // settings cache holds (the first read at boot included) whatever screen it
-// shows. Not covered: what the hook does (src/test/settings-field-flip.test.tsx),
+// shows. Not covered: what the hook does (src/test/settings-patch-owned-fields.test.tsx),
 // an early return spelled other than as an `if` statement in App's own body,
 // one in an `else` branch ahead of the call, and an unbraced `if (…)`, `for` or
 // `while` statement directly above the call or a short-circuit or conditional

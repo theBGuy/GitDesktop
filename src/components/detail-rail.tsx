@@ -52,8 +52,9 @@ import {
 import {
   settingsKeys,
   useSettings,
-  useSettingsFieldFlip,
+  useSettingsFieldWriter,
 } from "@/lib/settings/queries";
+import { toastError } from "@/lib/toast";
 import { useContainerWidth } from "@/lib/use-container-width";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
@@ -209,7 +210,16 @@ export function DetailRail({
   const rowWidth = useContext(RailWidthContext);
   const registerFocusFilter = useContext(RailFocusFilterContext);
   const settings = useSettings();
-  const flipCollapsed = useSettingsFieldFlip("diffFileListCollapsed");
+  // A failed write that restores kills a field claim: no later expand is the
+  // one the claim waited for. The callbacks read refs and an effect event
+  // declared below, so each stays an arrow.
+  const flipCollapsed = useSettingsFieldWriter("diffFileListCollapsed", {
+    onRestore: (restored) => {
+      fieldClaim.current = null;
+      rollbackCollapsePref(restored);
+    },
+    onError: toastError,
+  });
   const queryClient = useQueryClient();
   const panelActive = usePanelActive();
   const [transientExpand, setTransientExpand] = useState(false);
@@ -228,7 +238,7 @@ export function DetailRail({
   // "Focus the field once the expanding commit renders it": its own slot, never
   // a second meaning of `refocus`. Armed only by a "focus the filter" pressed
   // while the rail is collapsed (a persisted flip, or a narrow row's transient
-  // expand); cleared by the caret, the latest flip's failed write and the
+  // expand); cleared by the caret, a failed write's restore and the
   // hide/unmount cleanup; consumed by the same commits as `refocus`.
   // It holds the element focused at the press, and the field takes focus only
   // from that element or from <body> (the expansion removed it): a focus move
@@ -280,15 +290,7 @@ export function DetailRail({
     const current = settings.data;
     if (!current) return;
     refocus.current = held ? current.diffFileListCollapsed : null;
-    flipCollapsed(!current.diffFileListCollapsed, {
-      onRollback: (restored) => rollbackCollapsePref(restored),
-      // The latest flip's failed write (`onFailed` runs for it alone) kills a
-      // field claim whether or not the cache still shows its expand: no later
-      // expand is the one the claim waited for.
-      onFailed: () => {
-        fieldClaim.current = null;
-      },
-    });
+    flipCollapsed(!current.diffFileListCollapsed);
   };
 
   const toggle = () => {

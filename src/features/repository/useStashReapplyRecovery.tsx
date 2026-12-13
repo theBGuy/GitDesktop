@@ -17,7 +17,7 @@ import {
   useRebaseAutostash,
   useRebaseOntoAutostash,
 } from "@/lib/git/queries";
-import type { Branch } from "@/lib/git/types";
+import type { Branch, RebasePin } from "@/lib/git/types";
 import { refuseWhileOffline } from "@/lib/offline-writes";
 import { useSaveSettings, useSettings } from "@/lib/settings/queries";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
@@ -143,7 +143,9 @@ export function reportAutostashOutcome(
 export type StashReapplyRun =
   | { op: "pull"; mode: PullMode }
   | { op: "merge"; ref: string }
-  | { op: "rebase"; ref: string }
+  // `pin` is the confirmed Rebase's, re-checked by the backend when the
+  // compound starts, before its stash.
+  | { op: "rebase"; ref: string; pin?: RebasePin }
   | { op: "rebaseOnto"; newBase: string; oldBase: string }
   // Carries the SHAs verbatim from the guard that asked the question: the
   // dirty-tree retry has to answer about the same state the user decided on.
@@ -254,7 +256,7 @@ export function useStashReapplyRecovery(repoPath: string) {
       case "merge":
         return mergeAutostash.mutateAsync(run.ref);
       case "rebase":
-        return rebaseAutostash.mutateAsync(run.ref);
+        return rebaseAutostash.mutateAsync({ branch: run.ref, pin: run.pin });
       case "rebaseOnto":
         return rebaseOntoAutostash.mutateAsync({
           newBase: run.newBase,

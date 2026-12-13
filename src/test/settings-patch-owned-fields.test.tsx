@@ -1,8 +1,11 @@
-// The field-only flip the FLIP_OWNED_FIELDS ride (useSettingsFieldFlip):
-// per-field supersession, a rollback to the field's settled value only, the
-// root theme follower, and the merged save's re-pin of every flip-owned field.
-// Runs the REAL queries.ts hooks over an in-memory settings.json; each write is
-// held until the test settles it.
+// The PATCH_OWNED_SETTINGS fields over useSettingsFieldWriter: two fields'
+// writes in flight at once, a failure that restores its field with no settings
+// read, the root theme follower, and the merged save's re-pin of every
+// patch-owned field. The writer's generic behaviour on one field (supersession,
+// the hold over a landing read, the settled value across settlements, an empty
+// cache) is pinned in settings-rollback-field-only.test.tsx. Runs the REAL
+// queries.ts hooks over an in-memory settings.json; each write is held until
+// the test settles it.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
@@ -10,9 +13,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toDraft } from "@/features/settings/settings-form";
 import {
   type AppSettings,
-  FLIP_OWNED_FIELDS,
-  type FlipOwnedField,
   loadSettings,
+  PATCH_OWNED_SETTINGS,
   saveSettingsMerged,
   saveSettingsPatch,
 } from "@/lib/settings/api";
@@ -22,11 +24,13 @@ import {
   settingsKeys,
   useApplyTheme,
   useSettings,
-  useSettingsFieldFlip,
+  useSettingsFieldWriter,
   useThemeFollowsSettings,
 } from "@/lib/settings/queries";
 import { commitTheme } from "@/lib/theme";
 import { toastError } from "@/lib/toast";
+
+type PatchOwned = (typeof PATCH_OWNED_SETTINGS)[number];
 
 /** The theme classes the document carries. */
 const docTheme = () => {
@@ -131,6 +135,12 @@ async function settle(w: Held | undefined, ok: boolean) {
 }
 const settleNext = (ok: boolean) => settle(held.shift(), ok);
 
+/** The theme writer's callbacks, re-pointed per test. */
+const themeHooks = {
+  onRestore: vi.fn<(restored: AppSettings["theme"]) => void>(),
+  onError: vi.fn<(e: unknown) => void>(),
+};
+
 function setup(cached: AppSettings | undefined) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -142,28 +152,40 @@ function setup(cached: AppSettings | undefined) {
   );
   const hook = renderHook(
     () => ({
-      theme: useSettingsFieldFlip("theme", { toastFailure: true }),
-      tree: useSettingsFieldFlip("fileListViewMode"),
+      theme: useSettingsFieldWriter("theme", {
+        onRestore: (restored) => themeHooks.onRestore(restored),
+        onError: (e) => themeHooks.onError(e),
+      }),
+      tree: useSettingsFieldWriter("fileListViewMode"),
+      changes: useSettingsFieldWriter("changesViewMode"),
       applyTheme: useApplyTheme(),
       toggle: useToggleFileListViewMode(),
     }),
     { wrapper },
   );
-  // An invalidate refetches only an observed query, so re-read counts need one.
+  // A refetch or invalidate reads only an observed query, so read counts
+  // need one.
   const observe = () => renderHook(() => useSettings(), { wrapper });
   // The app root's theme follower; it observes the settings query too.
   const follow = () => renderHook(() => useThemeFollowsSettings(), { wrapper });
   const cachedNow = () =>
     client.getQueryData<AppSettings>(settingsKeys.settings);
-  // Structural sharing keeps the cached reference for an equal write, so the
-  // entry's update count, not the data's identity, tells whether one happened.
-  const writes = () =>
-    client.getQueryState(settingsKeys.settings)?.dataUpdateCount;
-  return { client, hook, observe, follow, cached: cachedNow, writes };
+  return { client, hook, observe, follow, cached: cachedNow };
 }
 
 const onDisk = () => disk.state.settings as AppSettings;
 const reads = () => vi.mocked(loadSettings).mock.calls.length;
+
+/** Another window's write, which this window sees only through a read. */
+async function otherWindowWrites(
+  client: QueryClient,
+  patch: Partial<AppSettings>,
+) {
+  disk.state.settings = { ...onDisk(), ...patch };
+  await act(async () => {
+    await client.refetchQueries({ queryKey: settingsKeys.settings });
+  });
+}
 
 beforeEach(() => {
   held = [];
@@ -173,6 +195,8 @@ beforeEach(() => {
     healLoadedSettings(disk.state.settings as AppSettings),
   );
   vi.mocked(toastError).mockClear();
+  themeHooks.onRestore.mockReset();
+  themeHooks.onError.mockReset();
   commitTheme("system");
   vi.mocked(saveSettingsMerged).mockReset();
   vi.mocked(saveSettingsPatch).mockReset();
@@ -184,88 +208,24 @@ afterEach(async () => {
   });
 });
 
-describe("three outstanding flips of one field", () => {
-  it.each([
-    [[true, false, false], "light", 1],
-    [[false, false, false], "system", 1],
-    [[false, true, false], "dark", 1],
-    [[false, false, true], "slate", 0],
-    [[true, true, false], "dark", 1],
-  ] as const)("settled %j land %s", async (outcomes, landed, rollbacks) => {
-    holdWrites();
-    const { hook, cached } = setup(DEFAULT_SETTINGS);
-    const onRollback = vi.fn();
-    for (const next of ["light", "dark", "slate"] as const)
-      act(() => {
-        hook.result.current.theme(next, { onRollback });
-      });
-    await waitFor(() => expect(held).toHaveLength(3));
-    expect(held.map((w) => w.patch)).toEqual([
-      { theme: "light" },
-      { theme: "dark" },
-      { theme: "slate" },
-    ]);
-    for (const ok of outcomes) await settleNext(ok);
-    expect(cached()?.theme).toBe(landed);
-    expect(onDisk().theme).toBe(landed);
-    expect(onRollback).toHaveBeenCalledTimes(rollbacks);
-  });
-
-  // Kills: the sequence guard.
-  it("a superseded failure while a newer flip is pending restores nothing", async () => {
-    holdWrites();
-    const { hook, cached } = setup(DEFAULT_SETTINGS);
-    const onRollback = vi.fn();
-    const onFailed = vi.fn();
-    for (const next of ["light", "dark", "slate"] as const)
-      act(() => {
-        hook.result.current.theme(next, { onRollback, onFailed });
-      });
-    await waitFor(() => expect(held).toHaveLength(3));
-    await settleNext(true);
-    await settleNext(false);
-    expect(cached()?.theme).toBe("slate");
-    expect(toastError).not.toHaveBeenCalled();
-    expect(onRollback).not.toHaveBeenCalled();
-    expect(onFailed).not.toHaveBeenCalled();
-    await settleNext(true);
-    expect(cached()?.theme).toBe("slate");
-  });
-
-  // Kills: a toast ahead of the sequence guard.
-  it("only the latest flip's failure toasts, once", async () => {
-    holdWrites();
-    const { hook } = setup(DEFAULT_SETTINGS);
-    for (const next of ["light", "dark"] as const)
-      act(() => {
-        hook.result.current.theme(next);
-      });
-    await waitFor(() => expect(held).toHaveLength(2));
-    await settleNext(false);
-    expect(toastError).not.toHaveBeenCalled();
-    await settleNext(false);
-    expect(toastError).toHaveBeenCalledTimes(1);
-  });
-});
-
 describe("two fields in flight at once", () => {
-  // Kills: a rollback that restores a whole snapshot.
+  // Kills: a restore that writes a whole snapshot.
   it("each failure restores its own field only", async () => {
     holdWrites();
     const { hook, cached } = setup(DEFAULT_SETTINGS);
     act(() => {
-      hook.result.current.theme("dark");
+      hook.result.current.tree("tree");
     });
     act(() => {
-      hook.result.current.tree("tree");
+      hook.result.current.changes("tree");
     });
     await waitFor(() => expect(held).toHaveLength(2));
     await settleNext(false);
-    expect(cached()?.theme).toBe("system");
-    expect(cached()?.fileListViewMode).toBe("tree");
-    await settleNext(false);
-    expect(cached()?.theme).toBe("system");
     expect(cached()?.fileListViewMode).toBe("list");
+    expect(cached()?.changesViewMode).toBe("tree");
+    await settleNext(false);
+    expect(cached()?.fileListViewMode).toBe("list");
+    expect(cached()?.changesViewMode).toBe("list");
   });
 
   it.each([
@@ -275,7 +235,7 @@ describe("two fields in flight at once", () => {
     "a theme change and a tree flip both refused: %s",
     async (_, order) => {
       holdWrites();
-      const { client, hook, observe, follow, cached } = setup(DEFAULT_SETTINGS);
+      const { hook, observe, follow, cached } = setup(DEFAULT_SETTINGS);
       observe();
       follow();
       const before = reads();
@@ -283,21 +243,13 @@ describe("two fields in flight at once", () => {
         hook.result.current.toggle();
       });
       act(() => {
-        hook.result.current.applyTheme(
-          client.getQueryData<AppSettings>(
-            settingsKeys.settings,
-          ) as AppSettings,
-          "dark",
-        );
+        hook.result.current.applyTheme("dark");
       });
       await waitFor(() => expect(held).toHaveLength(2));
       expect(docTheme()).toBe("dark");
       const writes = [...held];
       held = [];
       await settle(writes[order[0]], false);
-      // Kills: a re-read while the other flip is in flight, which would land
-      // disk's value over that flip's patch.
-      expect(reads()).toBe(before);
       expect(cached()?.theme).toBe(order[0] === 0 ? "dark" : "system");
       expect(cached()?.fileListViewMode).toBe(order[0] === 0 ? "list" : "tree");
       await settle(writes[order[1]], false);
@@ -306,31 +258,12 @@ describe("two fields in flight at once", () => {
       expect(onDisk().theme).toBe("system");
       expect(onDisk().fileListViewMode).toBe("list");
       expect(docTheme()).toBe("not dark");
-      await waitFor(() => expect(reads()).toBe(before + 1));
+      // Kills: a failure that re-reads settings, which could land disk's value
+      // over the other field's pending write.
+      await drain();
+      expect(reads()).toBe(before);
     },
   );
-
-  it("a theme failure that finds the settled theme cached leaves the document on it", async () => {
-    holdWrites();
-    const { client, hook, follow } = setup(DEFAULT_SETTINGS);
-    follow();
-    act(() => {
-      hook.result.current.applyTheme(
-        client.getQueryData<AppSettings>(settingsKeys.settings) as AppSettings,
-        "dark",
-      );
-    });
-    await waitFor(() => expect(held).toHaveLength(1));
-    expect(docTheme()).toBe("dark");
-    act(() => {
-      client.setQueryData<AppSettings>(settingsKeys.settings, (s) =>
-        s === undefined ? s : { ...s, theme: "system" },
-      );
-    });
-    await waitFor(() => expect(docTheme()).toBe("not dark"));
-    await settleNext(false);
-    expect(docTheme()).toBe("not dark");
-  });
 });
 
 describe("the root theme follower", () => {
@@ -347,37 +280,31 @@ describe("the root theme follower", () => {
     await waitFor(() => expect(docTheme()).toBe("slate"));
   });
 
-  it("applies a flip before its write settles", async () => {
+  it("applies a write before it settles", async () => {
     holdWrites();
-    const { client, hook, follow } = setup(DEFAULT_SETTINGS);
+    const { hook, follow } = setup(DEFAULT_SETTINGS);
     follow();
     act(() => {
-      hook.result.current.applyTheme(
-        client.getQueryData<AppSettings>(settingsKeys.settings) as AppSettings,
-        "dark",
-      );
+      hook.result.current.theme("dark");
     });
     await waitFor(() => expect(docTheme()).toBe("dark"));
     expect(held).toHaveLength(1);
   });
 
-  // Kills: a flip that leaves the document to the follower, which waits for
-  // react-query's batched notification, so a frame can paint the old theme.
-  it("a flip applies the theme before its call returns, ahead of the batched re-render", () => {
+  // Kills: a theme write that leaves the document to the follower, which waits
+  // for react-query's batched notification, so a frame can paint the old theme.
+  it("useApplyTheme applies the theme before its call returns, ahead of the batched re-render", () => {
     holdWrites();
-    const { client, hook } = setup(DEFAULT_SETTINGS);
+    const { hook } = setup(DEFAULT_SETTINGS);
     let seen: string | undefined;
     act(() => {
-      hook.result.current.applyTheme(
-        client.getQueryData<AppSettings>(settingsKeys.settings) as AppSettings,
-        "dark",
-      );
+      hook.result.current.applyTheme("dark");
       seen = docTheme();
     });
     expect(seen).toBe("dark");
   });
 
-  it("applies a failed flip's restore", async () => {
+  it("applies a failed write's restore", async () => {
     holdWrites();
     disk.state.settings = { ...onDisk(), theme: "slate" };
     const { hook, follow } = setup({ ...DEFAULT_SETTINGS, theme: "slate" });
@@ -387,17 +314,18 @@ describe("the root theme follower", () => {
       hook.result.current.theme("dark");
     });
     await waitFor(() => expect(docTheme()).toBe("dark"));
-    // The failure's re-read never lands, so slate comes back by the restore.
-    vi.mocked(loadSettings).mockImplementation(
-      () => new Promise(() => undefined),
-    );
+    const before = reads();
     await settleNext(false);
     await waitFor(() => expect(docTheme()).toBe("slate"));
+    expect(reads()).toBe(before);
   });
 });
 
-describe("a failure after an older success", () => {
-  it("restores disk's value, then one owed re-read lands the healed disk", async () => {
+describe("a failure's restore, which starts no settings read of its own", () => {
+  // The one read here is the superseded success's owed re-read
+  // (settingsSeedCallbacks), which the failure's settle pays; the restore
+  // itself reads nothing and lands first.
+  it("after an older success: restores that success, then the success's owed re-read lands disk", async () => {
     holdWrites();
     const { hook, observe, cached } = setup(DEFAULT_SETTINGS);
     observe();
@@ -410,7 +338,6 @@ describe("a failure after an older success", () => {
     // A write this window never saw, which only the owed re-read brings in.
     disk.state.settings = { ...onDisk(), hideAi: true };
     const before = reads();
-    // The owed re-read is held, so the restore is seen on its own first.
     let releaseRead: () => void = () => undefined;
     vi.mocked(loadSettings).mockImplementationOnce(
       () =>
@@ -429,22 +356,10 @@ describe("a failure after an older success", () => {
     await drain();
     expect(reads()).toBe(before + 1);
   });
-});
 
-describe("a failed latest flip re-reads settings", () => {
-  /** Another window's write, which this window sees only through a read. */
-  async function otherWindowWrites(
-    client: QueryClient,
-    patch: Partial<AppSettings>,
-  ) {
-    disk.state.settings = { ...onDisk(), ...patch };
-    await act(async () => {
-      await client.refetchQueries({ queryKey: settingsKeys.settings });
-    });
-  }
-
-  // Kills: a failure that restores the settled value and stops there.
-  it("lands disk's tree after a read confirmed the failed flip's value", async () => {
+  // The accepted cost of a read-free restore: another window's value for the
+  // field shows only once a later read brings it in.
+  it("restores the settled list over another window's tree", async () => {
     holdWrites();
     const { client, hook, observe, cached } = setup(DEFAULT_SETTINGS);
     observe();
@@ -456,12 +371,13 @@ describe("a failed latest flip re-reads settings", () => {
     expect(cached()?.fileListViewMode).toBe("tree");
     const before = reads();
     await settleNext(false);
-    await waitFor(() => expect(reads()).toBe(before + 1));
-    await waitFor(() => expect(cached()?.fileListViewMode).toBe("tree"));
+    expect(cached()?.fileListViewMode).toBe("list");
+    await drain();
+    expect(reads()).toBe(before);
     expect(onDisk().fileListViewMode).toBe("tree");
   });
 
-  it("lands disk's slate after two overlapping flips both fail", async () => {
+  it("restores the settled theme when two overlapping writes both fail over another window's slate", async () => {
     holdWrites();
     const { client, hook, observe, follow, cached } = setup(DEFAULT_SETTINGS);
     observe();
@@ -471,161 +387,83 @@ describe("a failed latest flip re-reads settings", () => {
     });
     await waitFor(() => expect(held).toHaveLength(1));
     await otherWindowWrites(client, { theme: "slate" });
-    expect(cached()?.theme).toBe("slate");
+    // The hold puts the pending write's value back over the read.
+    expect(cached()?.theme).toBe("light");
     act(() => {
       hook.result.current.theme("dark");
     });
     await waitFor(() => expect(held).toHaveLength(2));
+    const before = reads();
     await settleNext(false);
+    expect(cached()?.theme).toBe("dark");
     await settleNext(false);
-    await waitFor(() => expect(cached()?.theme).toBe("slate"));
-    await waitFor(() => expect(docTheme()).toBe("slate"));
+    expect(cached()?.theme).toBe("system");
+    await waitFor(() => expect(docTheme()).toBe("not dark"));
+    await drain();
+    expect(reads()).toBe(before);
     expect(onDisk().theme).toBe("slate");
   });
 });
 
 describe("the failure callbacks", () => {
-  it("a failure that finds the settled value cached restores nothing and still reports", async () => {
+  // Kills: an error report gated on the failed write still being the newest.
+  it("every failure reports its error, a superseded one included", async () => {
     holdWrites();
-    const { client, hook, cached, writes } = setup(DEFAULT_SETTINGS);
-    const onRollback = vi.fn();
-    const onFailed = vi.fn();
-    act(() => {
-      hook.result.current.theme("light", { onRollback, onFailed });
-    });
-    await waitFor(() => expect(held).toHaveLength(1));
-    act(() => {
-      client.setQueryData<AppSettings>(settingsKeys.settings, (s) =>
-        s === undefined ? s : { ...s, theme: "system" },
-      );
-    });
-    const before = cached();
-    const written = writes();
+    const { hook } = setup(DEFAULT_SETTINGS);
+    for (const next of ["light", "dark"] as const)
+      act(() => {
+        hook.result.current.theme(next);
+      });
+    await waitFor(() => expect(held).toHaveLength(2));
     await settleNext(false);
-    expect(onRollback).not.toHaveBeenCalled();
-    expect(writes()).toBe(written);
-    expect(cached()).toBe(before);
-    expect(onFailed).toHaveBeenCalledWith("system");
+    expect(themeHooks.onError).toHaveBeenCalledTimes(1);
+    expect(themeHooks.onRestore).not.toHaveBeenCalled();
+    await settleNext(false);
+    expect(themeHooks.onError).toHaveBeenCalledTimes(2);
+    expect(themeHooks.onRestore).toHaveBeenCalledTimes(1);
   });
 
-  // Kills: a restore ahead of onRollback.
-  it("onRollback runs with the restored value while the failed one is still cached", async () => {
+  // Kills: a restore ahead of onRestore.
+  it("onRestore runs with the restored value while the failed one is still cached", async () => {
     holdWrites();
     const { hook, cached } = setup(DEFAULT_SETTINGS);
     const seen: unknown[] = [];
+    themeHooks.onRestore.mockImplementation((restored) => {
+      seen.push([restored, cached()?.theme]);
+    });
     act(() => {
-      hook.result.current.theme("light", {
-        onRollback: (restored) => seen.push([restored, cached()?.theme]),
-      });
+      hook.result.current.theme("light");
     });
     await waitFor(() => expect(held).toHaveLength(1));
     await settleNext(false);
     expect(seen).toEqual([["system", "light"]]);
     expect(cached()?.theme).toBe("system");
   });
-
-  // Kills: a restore guarded only on the cache differing from the settled value.
-  it("a value a re-read landed stays through the failure", async () => {
-    holdWrites();
-    const { client, hook, cached } = setup({
-      ...DEFAULT_SETTINGS,
-      theme: "light",
-    });
-    const onRollback = vi.fn();
-    const onFailed = vi.fn();
-    act(() => {
-      hook.result.current.theme("slate", { onRollback, onFailed });
-    });
-    await waitFor(() => expect(held).toHaveLength(1));
-    act(() => {
-      client.setQueryData<AppSettings>(settingsKeys.settings, (s) =>
-        s === undefined ? s : { ...s, theme: "dark" },
-      );
-    });
-    await settleNext(false);
-    expect(cached()?.theme).toBe("dark");
-    expect(onRollback).not.toHaveBeenCalled();
-    expect(onFailed).toHaveBeenCalledWith("dark");
-  });
-
-  it("an A-B-A burst whose latest flip fails over the settled value restores nothing", async () => {
-    holdWrites();
-    const { hook, cached, writes } = setup(DEFAULT_SETTINGS);
-    const onRollback = vi.fn();
-    const onFailed = vi.fn();
-    for (const next of ["light", "system"] as const)
-      act(() => {
-        hook.result.current.theme(next, { onRollback, onFailed });
-      });
-    await waitFor(() => expect(held).toHaveLength(2));
-    const before = cached();
-    const written = writes();
-    await settleNext(false);
-    await settleNext(false);
-    expect(writes()).toBe(written);
-    expect(cached()).toBe(before);
-    expect(cached()?.theme).toBe("system");
-    expect(onRollback).not.toHaveBeenCalled();
-    expect(onFailed).toHaveBeenCalledTimes(1);
-    expect(onFailed).toHaveBeenCalledWith("system");
-  });
 });
 
 describe("guards", () => {
-  it("an empty cache or an equal value writes nothing", async () => {
-    const empty = setup(undefined);
+  // An empty cache: settings-rollback-field-only.test.tsx, "writes nothing and
+  // answers false while no settings are cached".
+  it("an equal value writes nothing", async () => {
+    const { hook, client, cached } = setup(DEFAULT_SETTINGS);
+    const before = cached();
+    const written = client.getQueryState(
+      settingsKeys.settings,
+    )?.dataUpdateCount;
     let wrote: boolean | undefined;
     act(() => {
-      wrote = empty.hook.result.current.theme("dark");
+      wrote = hook.result.current.tree("list");
     });
     expect(wrote).toBe(false);
-    expect(empty.cached()).toBeUndefined();
-    const loaded = setup(DEFAULT_SETTINGS);
-    const before = loaded.cached();
-    const written = loaded.writes();
-    act(() => {
-      wrote = loaded.hook.result.current.theme("system");
-    });
-    expect(wrote).toBe(false);
-    expect(loaded.writes()).toBe(written);
-    expect(loaded.cached()).toBe(before);
+    expect(client.getQueryState(settingsKeys.settings)?.dataUpdateCount).toBe(
+      written,
+    );
+    expect(cached()).toBe(before);
     await drain();
     expect(saveSettingsPatch).not.toHaveBeenCalled();
   });
 
-  // Kills: a flip that leaves a settings read in flight to land over its patch.
-  it("cancels a settings read in flight before patching", async () => {
-    holdWrites();
-    const { client, hook, observe, cached } = setup(DEFAULT_SETTINGS);
-    observe();
-    let releaseRead: () => void = () => undefined;
-    vi.mocked(loadSettings).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          const old = healLoadedSettings(onDisk());
-          releaseRead = () => resolve(old);
-        }),
-    );
-    act(() => {
-      void client.refetchQueries({ queryKey: settingsKeys.settings });
-    });
-    await waitFor(() =>
-      expect(client.isFetching({ queryKey: settingsKeys.settings })).toBe(1),
-    );
-    let wrote: boolean | undefined;
-    act(() => {
-      wrote = hook.result.current.theme("dark");
-    });
-    expect(wrote).toBe(true);
-    await act(async () => {
-      releaseRead();
-    });
-    await drain();
-    expect(cached()?.theme).toBe("dark");
-    await waitFor(() => expect(held).toHaveLength(1));
-  });
-
-  it("a flip pending on one client leaves another client's settled value alone", async () => {
+  it("a write pending on one client leaves another client's settled value alone", async () => {
     holdWrites();
     const a = setup(DEFAULT_SETTINGS);
     const b = setup({ ...DEFAULT_SETTINGS, theme: "slate" });
@@ -644,24 +482,49 @@ describe("guards", () => {
 
 /** A value of the field's own kind that differs from `value`; a string field
  *  takes one no heal accepts, which only a re-pin keeps off disk. */
-const otherThan = (value: unknown) =>
-  typeof value === "boolean" ? !value : `${String(value)}-optimistic`;
+const otherThan = (value: unknown): unknown => {
+  if (typeof value === "boolean") return !value;
+  if (typeof value === "number") return value + 0.25;
+  if (Array.isArray(value)) return [...value].reverse();
+  return `${String(value)}-optimistic`;
+};
 
-/** Disk's flip-owned fields, each off its default, so a re-pin from anything
+/** Disk's patch-owned fields, each off its default, so a re-pin from anything
  *  but disk lands a different value. */
-const DISK_FLIPPED: Pick<AppSettings, FlipOwnedField> = {
+const DISK_FLIPPED: Pick<AppSettings, PatchOwned> = {
+  theme: "dark",
+  sidebarTabs: ["compare", "tags", "tasks"],
+  sidebarCollapsed: true,
+  commentComposerCollapsed: true,
+  zoom: 1.5,
+  editHistoryOrder: "oldest-first",
   diffHideWhitespace: true,
   fileListViewMode: "tree",
-  theme: "dark",
-  commentComposerCollapsed: true,
-  sidebarCollapsed: true,
   diffFileListCollapsed: true,
   diffViewMode: "split",
   changesViewMode: "tree",
 };
 
 describe("the merged save and the Settings draft", () => {
-  it.each(FLIP_OWNED_FIELDS)(
+  it("owns exactly the eleven fields the optimistic writers write", () => {
+    expect([...PATCH_OWNED_SETTINGS].sort()).toEqual(
+      [
+        "theme",
+        "sidebarTabs",
+        "sidebarCollapsed",
+        "commentComposerCollapsed",
+        "zoom",
+        "editHistoryOrder",
+        "diffHideWhitespace",
+        "fileListViewMode",
+        "diffFileListCollapsed",
+        "diffViewMode",
+        "changesViewMode",
+      ].sort(),
+    );
+  });
+
+  it.each(PATCH_OWNED_SETTINGS)(
     "a merged save lands disk's %s and the caller's other fields",
     async (field) => {
       const save = realApi.saveSettingsMerged;
@@ -675,18 +538,18 @@ describe("the merged save and the Settings draft", () => {
         ...structuredClone(DEFAULT_SETTINGS),
         [field]: otherThan(DISK_FLIPPED[field]),
         hideAi: true,
-        editHistoryOrder: "oldest-first",
+        createPrsAsDraft: true,
       } as AppSettings;
       expect(snapshot[field]).not.toEqual(DISK_FLIPPED[field]);
       await save(snapshot);
-      for (const f of FLIP_OWNED_FIELDS)
-        expect(onDisk()[f]).toEqual(DISK_FLIPPED[f]);
+      for (const f of PATCH_OWNED_SETTINGS)
+        expect(onDisk()[f], f).toEqual(DISK_FLIPPED[f]);
       expect(onDisk().hideAi).toBe(true);
-      expect(onDisk().editHistoryOrder).toBe("oldest-first");
+      expect(onDisk().createPrsAsDraft).toBe(true);
     },
   );
 
-  it.each(FLIP_OWNED_FIELDS)("the Settings draft carries no %s", (field) => {
+  it.each(PATCH_OWNED_SETTINGS)("the Settings draft carries no %s", (field) => {
     expect(Object.hasOwn(toDraft(DEFAULT_SETTINGS), field)).toBe(false);
   });
 });

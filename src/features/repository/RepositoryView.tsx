@@ -3,7 +3,6 @@ import {
   ChatCircleIcon,
   CircleDashedIcon,
   DotsThreeIcon,
-  FilesIcon,
   GitBranchIcon,
   GitCommitIcon,
   GitPullRequestIcon,
@@ -32,6 +31,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
@@ -75,6 +75,7 @@ import { FindingDetailView } from "@/features/security-findings/FindingDetailVie
 import { FindingsPanel } from "@/features/security-findings/FindingsPanel";
 import { TagDetailView } from "@/features/tags/TagDetailView";
 import { TagsPanel } from "@/features/tags/TagsPanel";
+import { clipTitleFromText } from "@/lib/clip-title";
 import {
   forgeFeatureReady,
   useForgeSessionHealth,
@@ -97,8 +98,18 @@ import {
   useAiEnabled,
   useRepoAlias,
   useSettings,
-  useSettingsFieldFlip,
+  useSettingsFieldWriter,
 } from "@/lib/settings/queries";
+import { useSidebarTabs } from "@/lib/settings/sidebar-tabs";
+import {
+  hiddenSidebarTabs,
+  moreTabRows,
+  type SidebarSlot,
+  type SidebarTabDef,
+  type SidebarTabs,
+  shownSidebarTabs,
+  sidebarTabDef,
+} from "@/lib/sidebar-tabs";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { runForFolder, useTaskRunStore } from "@/lib/stores/taskRun";
 import {
@@ -114,7 +125,7 @@ import { OpRecoveryBanner } from "./OpRecoveryBanner";
 import { PrCreateBanner } from "./PrCreateBanner";
 import { PublishPendingBanner } from "./PublishPendingBanner";
 import { RepoHeader } from "./RepoHeader";
-import { secondaryTabRows } from "./secondary-tabs";
+import { SIDEBAR_TAB_ICON } from "./sidebar-tab-icons";
 import { TabPanel } from "./TabPanel";
 import { useNavLensSync } from "./use-nav-lens-sync";
 import { useRepoDeferred } from "./use-repo-deferred";
@@ -129,7 +140,7 @@ const APP_TITLE = import.meta.env.DEV ? "GitDesktop (Dev)" : "GitDesktop";
 
 // The vendored popup pins its width to the anchor and clips overflow-x, so a
 // long rebound shortcut label would clip; size to content within the viewport.
-const SECONDARY_MENU_CLASS = "w-auto max-w-(--available-width) min-w-44";
+const MORE_MENU_CLASS = "w-auto max-w-(--available-width) min-w-44";
 
 // The Insights board pulls in Recharts; lazy-load it so that chunk stays off
 // the boot path and only loads once the user first opens the Insights tab.
@@ -185,24 +196,6 @@ function findingKey(f: SelectedFinding): string {
   return (FINDING_KEY[f.type] as (finding: SelectedFinding) => string)(f);
 }
 
-// The collapsed sidebar's icon rail. Icons follow the surfaces' house pairings:
-// the changes list is FilesIcon (ComparePanel's "All changes" row), a commit is
-// GitCommitIcon, a pull request GitPullRequestIcon — the same glyphs the detail
-// placeholders in this file use.
-const RAIL_TABS: {
-  id: "changes" | "history" | "pulls";
-  label: string;
-  icon: typeof FilesIcon;
-}[] = [
-  { id: "changes", label: "Changes", icon: FilesIcon },
-  { id: "history", label: "History", icon: GitCommitIcon },
-  { id: "pulls", label: "PRs", icon: GitPullRequestIcon },
-];
-
-type RailId = (typeof RAIL_TABS)[number]["id"] | "more";
-
-const RAIL_IDS: RailId[] = ["changes", "history", "pulls", "more"];
-
 const RAIL_BUTTON_CLASS =
   "relative flex h-9 w-full shrink-0 items-center justify-center outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset";
 // Active carries a shape cue as well as the tokens — the edge bar is the
@@ -212,47 +205,142 @@ const RAIL_ACTIVE_CLASS =
 const RAIL_IDLE_CLASS =
   "text-muted-foreground hover:bg-muted/60 hover:text-foreground";
 
+// A running task marks the one control the Tasks tab sits behind: its own row
+// trigger or rail button, else More. Both modes' strings and dots live here so
+// More and the Tasks control can't drift apart.
+const TASK_RUNNING_TITLE = "A task is running";
+function railTitle(label: string, taskRunning: boolean): string {
+  return taskRunning ? `${label} — a task is running` : label;
+}
+const ROW_TASK_DOT = (
+  <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-hidden />
+);
+const RAIL_TASK_DOT = (
+  <span
+    className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-primary ring-2 ring-background"
+    aria-hidden
+  />
+);
+
+/** A rail roving stop: a slot of the row, or More. Keyed by slot so a slot
+ *  change re-targets the focused button in place instead of stranding focus. */
+type RailStop = SidebarSlot | "more";
+const RAIL_STOPS: RailStop[] = [0, 1, 2, "more"];
+
+type MoreTabRow = SidebarTabDef & { binding: string | null };
+
+/** The More trigger's accessible name in both modes: the active overflow
+ *  tab's label first (it is what the trigger shows), then what it opens. */
+function moreTabsName(activeLabel: string | null): string {
+  return activeLabel === null ? "More tabs" : `${activeLabel}, more tabs`;
+}
+
+/** The More menu's rows, then the way to change which tabs sit in the row. */
+function MoreMenuItems({
+  rows,
+  repoTab,
+  onSelect,
+  onCustomize,
+  customizeBinding,
+}: {
+  rows: MoreTabRow[];
+  repoTab: RepoTab;
+  onSelect: (tab: RepoTab) => void;
+  onCustomize: () => void;
+  /** The effective binding of Customize tabs (null = unbound). */
+  customizeBinding: string | null;
+}) {
+  return (
+    <>
+      {rows.map(({ tab, label, binding }) => (
+        <DropdownMenuItem
+          key={tab}
+          onClick={() => onSelect(tab)}
+          aria-current={repoTab === tab ? "page" : undefined}
+          aria-keyshortcuts={
+            binding === null ? undefined : bindingToAriaKeyshortcuts(binding)
+          }
+          className={cn(repoTab === tab && "bg-accent text-accent-foreground")}
+        >
+          {label}
+          {binding !== null && (
+            <DropdownMenuShortcut aria-hidden>
+              {formatBinding(binding)}
+            </DropdownMenuShortcut>
+          )}
+        </DropdownMenuItem>
+      ))}
+      <DropdownMenuSeparator />
+      <DropdownMenuItem
+        onClick={onCustomize}
+        aria-keyshortcuts={
+          customizeBinding === null
+            ? undefined
+            : bindingToAriaKeyshortcuts(customizeBinding)
+        }
+      >
+        Customize tabs…
+        {customizeBinding !== null && (
+          <DropdownMenuShortcut aria-hidden>
+            {formatBinding(customizeBinding)}
+          </DropdownMenuShortcut>
+        )}
+      </DropdownMenuItem>
+    </>
+  );
+}
+
 /**
- * The four tab affordances of the collapsed sidebar: the three primary tabs plus
- * the same More overflow menu. Module scope (like TabPanel) so it isn't a fresh
- * component type each render. Selection stays in settings/ui state; the rail only
- * owns which of its buttons the roving tabindex sits on.
+ * The collapsed sidebar: the row's three shown tabs as icons, then the same
+ * More menu. Module scope (like TabPanel) so it isn't a fresh component type
+ * each render. Selection stays in settings/ui state; the rail only owns which
+ * of its buttons the roving tabindex sits on.
  */
 function SidebarRail({
   repoTab,
+  shown,
   onChangeTab,
-  onSelectSecondary,
-  secondaryTabs,
-  activeSecondaryLabel,
+  onSelectMore,
+  onCustomize,
+  customizeBinding,
+  moreTabs,
+  activeMoreLabel,
   taskRunning,
   toggle,
 }: {
   repoTab: RepoTab;
+  shown: SidebarTabs;
   onChangeTab: (tab: RepoTab) => void;
-  /** Picking a secondary tab also expands the sidebar — its list is the surface. */
-  onSelectSecondary: (tab: RepoTab) => void;
-  secondaryTabs: { tab: RepoTab; label: string; binding: string | null }[];
-  activeSecondaryLabel: string | null;
+  /** Picking a More tab also expands the sidebar — its list is the surface. */
+  onSelectMore: (tab: RepoTab) => void;
+  onCustomize: () => void;
+  customizeBinding: string | null;
+  moreTabs: MoreTabRow[];
+  activeMoreLabel: string | null;
+  /** A task runs in the open folder and the open tab isn't Tasks. */
   taskRunning: boolean;
   /** The expand control, pinned to the rail's head above the tabs. An action,
    *  not a tab: it stays out of the arrow-key order and is reached by Tab. */
   toggle: ReactNode;
 }) {
-  const activeId: RailId =
-    RAIL_TABS.find((t) => t.id === repoTab)?.id ?? "more";
-  // The roving target follows the active surface until an arrow key moves it:
-  // More opens a menu rather than switching tabs, so focus there has no
-  // selection to derive itself from.
-  const [focusedId, setFocusedId] = useState<RailId | null>(null);
-  const currentId = focusedId ?? activeId;
-  const railNav = listKeyboardNav<RailId>({
-    items: RAIL_IDS,
-    activeIndex: RAIL_IDS.indexOf(currentId),
-    onActivate: (id) => {
-      setFocusedId(id);
-      if (id !== "more") onChangeTab(id);
+  const shownIndex = shown.indexOf(repoTab);
+  const activeStop: RailStop =
+    shownIndex === -1 ? "more" : (shownIndex as SidebarSlot);
+  // The roving target is the stop that last took focus (Tab, click or arrow),
+  // so a row change under a focused button never moves the stop away from it;
+  // before any focus it follows the active surface. More opens a menu rather
+  // than switching tabs, so focus there has no selection to derive itself from.
+  const [focusedStop, setFocusedStop] = useState<RailStop | null>(null);
+  const currentStop = focusedStop ?? activeStop;
+  const railNav = listKeyboardNav<RailStop>({
+    items: RAIL_STOPS,
+    activeIndex: RAIL_STOPS.indexOf(currentStop),
+    onActivate: (stop) => {
+      setFocusedStop(stop);
+      if (stop !== "more") onChangeTab(shown[stop]);
     },
-    rowKey: (id) => id,
+    // The helper focuses the button whose `data-rail-tab` equals this key.
+    rowKey: (stop) => (stop === "more" ? "more" : shown[stop]),
     rowAttr: "data-rail-tab",
   });
   // Capture phase: the More button is a Base UI menu trigger, which opens the
@@ -270,92 +358,94 @@ function SidebarRail({
     railNav(e);
   }
 
-  const moreLabel = activeSecondaryLabel ?? "More tabs";
-  const moreRunning = taskRunning && repoTab !== "tasks";
+  const moreLabel = activeMoreLabel ?? "More tabs";
+  const moreRunning = taskRunning && !shown.includes("tasks");
 
   return (
     <nav
       aria-label="Repository tabs"
       className="flex min-h-0 flex-1 flex-col overflow-y-auto"
       onKeyDownCapture={onKeyDownCapture}
+      // Focus leaving the roving buttons (for the expand control, or the More
+      // menu's portaled popup) drops the roving stop, so the next Tab in lands
+      // on the active surface.
+      onBlur={(e) => {
+        const to = e.relatedTarget;
+        if (
+          !(to instanceof Element) ||
+          !e.currentTarget.contains(to) ||
+          to.closest("[data-rail-tab]") === null
+        )
+          setFocusedStop(null);
+      }}
     >
       {toggle}
       {/* Separates the action from the tab icons so it doesn't read as a
           fourth tab; sitting at the head keeps it at the top in both modes. */}
       <div aria-hidden className="mx-3 my-1 h-px shrink-0 bg-border" />
-      {RAIL_TABS.map(({ id, label, icon: Icon }) => (
-        <button
-          key={id}
-          type="button"
-          data-rail-tab={id}
-          tabIndex={id === currentId ? 0 : -1}
-          aria-current={id === activeId ? "page" : undefined}
-          aria-label={label}
-          title={label}
-          onClick={() => {
-            setFocusedId(id);
-            onChangeTab(id);
-          }}
-          className={cn(
-            RAIL_BUTTON_CLASS,
-            id === activeId ? RAIL_ACTIVE_CLASS : RAIL_IDLE_CLASS,
-          )}
-        >
-          <Icon className="size-4" />
-        </button>
-      ))}
+      {shown.map((tab, i) => {
+        const slot = i as SidebarSlot;
+        const Icon = SIDEBAR_TAB_ICON[tab];
+        const { rowLabel } = sidebarTabDef(tab);
+        const running = taskRunning && tab === "tasks";
+        return (
+          <button
+            key={slot}
+            type="button"
+            data-rail-tab={tab}
+            tabIndex={slot === currentStop ? 0 : -1}
+            aria-current={slot === activeStop ? "page" : undefined}
+            aria-label={rowLabel}
+            title={railTitle(rowLabel, running)}
+            onFocus={() => setFocusedStop(slot)}
+            onClick={() => {
+              setFocusedStop(slot);
+              onChangeTab(tab);
+            }}
+            className={cn(
+              RAIL_BUTTON_CLASS,
+              slot === activeStop ? RAIL_ACTIVE_CLASS : RAIL_IDLE_CLASS,
+            )}
+          >
+            <Icon className="size-4" />
+            {running && RAIL_TASK_DOT}
+          </button>
+        );
+      })}
       <DropdownMenu>
         <DropdownMenuTrigger
-          title={moreRunning ? `${moreLabel} — a task is running` : moreLabel}
+          title={railTitle(moreLabel, moreRunning)}
           render={
             <button
               type="button"
               data-rail-tab="more"
-              tabIndex={currentId === "more" ? 0 : -1}
-              aria-current={activeId === "more" ? "page" : undefined}
-              aria-label={moreLabel}
-              onClick={() => setFocusedId("more")}
+              tabIndex={currentStop === "more" ? 0 : -1}
+              aria-current={activeStop === "more" ? "page" : undefined}
+              aria-label={moreTabsName(activeMoreLabel)}
+              onFocus={() => setFocusedStop("more")}
+              onClick={() => setFocusedStop("more")}
               className={cn(
                 RAIL_BUTTON_CLASS,
-                activeId === "more" ? RAIL_ACTIVE_CLASS : RAIL_IDLE_CLASS,
+                activeStop === "more" ? RAIL_ACTIVE_CLASS : RAIL_IDLE_CLASS,
               )}
             />
           }
         >
           <DotsThreeIcon className="size-4" weight="bold" />
-          {moreRunning && (
-            <span
-              className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-primary ring-2 ring-background"
-              aria-hidden
-            />
-          )}
+          {moreRunning && RAIL_TASK_DOT}
         </DropdownMenuTrigger>
         <DropdownMenuContent
           align="start"
           side="right"
-          className={SECONDARY_MENU_CLASS}
+          className={MORE_MENU_CLASS}
         >
-          {secondaryTabs.map(({ tab, label, binding }) => (
-            <DropdownMenuItem
-              key={tab}
-              onClick={() => onSelectSecondary(tab)}
-              aria-keyshortcuts={
-                binding === null
-                  ? undefined
-                  : bindingToAriaKeyshortcuts(binding)
-              }
-              className={cn(
-                repoTab === tab && "bg-accent text-accent-foreground",
-              )}
-            >
-              {label}
-              {binding !== null && (
-                <DropdownMenuShortcut aria-hidden>
-                  {formatBinding(binding)}
-                </DropdownMenuShortcut>
-              )}
-            </DropdownMenuItem>
-          ))}
+          <MoreMenuItems
+            rows={moreTabs}
+            repoTab={repoTab}
+            onSelect={onSelectMore}
+            onCustomize={onCustomize}
+            customizeBinding={customizeBinding}
+          />
         </DropdownMenuContent>
       </DropdownMenu>
     </nav>
@@ -418,6 +508,8 @@ export function RepositoryView() {
   const alias = useRepoAlias(repoPath);
   // The write-capable agent is an AI feature — hide its tab when AI is hidden.
   const aiEnabled = useAiEnabled();
+  const hiddenTabs = hiddenSidebarTabs(aiEnabled);
+  const shownTabs = shownSidebarTabs(useSidebarTabs(), hiddenTabs);
   const branchHead = status.data?.branch;
   const currentName = branchHead?.name ?? null;
   // A detached HEAD (mid-rebase, or a raw `git checkout <sha>`) has no branch
@@ -476,15 +568,14 @@ export function RepositoryView() {
   const hasTasks =
     taskKeysSettled &&
     (scripts.data?.tasks ?? []).some((t) => taskInScope(t, taskRepoKeys));
-  // A task running in the open folder shows a dot on the "More" trigger when
-  // you're on another tab; runs in other folders don't.
+  // A task running in the open folder shows a dot on the control holding the
+  // Tasks tab while you're on another tab; runs in other folders don't.
   const taskRunning = useTaskRunStore(
     (s) => runForFolder(s, repoPath)?.status === "running",
   );
   // Sidebar collapse: persisted, and only ever flipped by the user (the toggle,
   // the shortcut, or the palette) — the app never collapses it on their behalf.
   const settings = useSettings();
-  const flipSidebarCollapsed = useSettingsFieldFlip("sidebarCollapsed");
   const sidebarCollapsed = settings.data?.sidebarCollapsed ?? false;
   // The empty PR and run panes' nouns name the saved provider until the probe
   // answers.
@@ -526,41 +617,36 @@ export function RepositoryView() {
     startTabTransition(() => setRepoTab(tab));
   }
 
-  /** The one writer for the collapse preference.
-   *  @returns whether a transition to `next` is pending — false while settings
-   *  are still loading, or when the rendered preference already holds `next`.
-   *  Callers arming follow-up work on the transition gate on it. */
-  function setSidebarCollapsed(next: boolean): boolean {
-    const current = settings.data;
-    if (!current || current.sidebarCollapsed === next) return false;
-    // Focus sitting in the sidebar (or in flight to it, mid hand-off) is about
-    // to be hidden (the panels) or unmounted (this mode's toggle, the rail), so
-    // it can't be re-homed until the new mode has rendered its own toggle — arm
-    // the hand-off for that commit rather than focusing a node this flip is
-    // about to take away.
+  // Focus sitting in the sidebar (or in flight to it, mid hand-off) is about to
+  // be hidden (the panels) or unmounted (this mode's toggle, the rail), so it
+  // can't be re-homed until the new mode has rendered its own toggle — arm the
+  // hand-off for that commit rather than focusing a node this flip is about to
+  // take away. A failed write restores synchronously, so the hand-off rides
+  // the rollback's own commit too.
+  const armSidebarHandoff = (collapsed: boolean) => {
     if (
       handoffRef.current ||
       sidebarRef.current?.contains(document.activeElement)
     ) {
-      refocusToggleRef.current = next;
+      refocusToggleRef.current = collapsed;
     }
-    // The cache is patched before persisting: a second press before the
-    // re-render asks for the value already cached, so the helper writes
-    // nothing. The latest flip's failure restores the field's settled value,
-    // only while the cache still shows that flip, and the rollback arms the
-    // hand-off just before it, so the hand-off rides that commit. Past the
-    // guard above a transition is pending even when the helper writes nothing
-    // (an earlier flip's commit hasn't rendered), so the arm stays for it.
-    flipSidebarCollapsed(next, {
-      onRollback: (restored) => {
-        if (
-          handoffRef.current ||
-          sidebarRef.current?.contains(document.activeElement)
-        ) {
-          refocusToggleRef.current = restored;
-        }
-      },
-    });
+  };
+  const writeSidebarCollapsed = useSettingsFieldWriter("sidebarCollapsed", {
+    onApply: armSidebarHandoff,
+    onRestore: armSidebarHandoff,
+  });
+  /** The one writer for the collapse preference. A second press before the
+   *  re-render asks for the value the first press already patched into the
+   *  cache, so the writer writes nothing (one flip, not two), yet the first
+   *  press's transition is still pending, so the hand-off is armed for it.
+   *  @returns whether a transition to `next` is pending: the writer wrote, or
+   *  the cache already holds `next` and the rendered preference doesn't yet.
+   *  Callers arming follow-up work on the transition gate on it. */
+  function setSidebarCollapsed(next: boolean): boolean {
+    if (writeSidebarCollapsed(next)) return true;
+    const shown = settings.data?.sidebarCollapsed;
+    if (shown === undefined || shown === next) return false;
+    armSidebarHandoff(next);
     return true;
   }
 
@@ -568,13 +654,17 @@ export function RepositoryView() {
     setSidebarCollapsed(!sidebarCollapsed);
   }
 
-  // A secondary tab's own list IS the sidebar, so picking one from the collapsed
+  // A More tab's own list IS the sidebar, so picking one from the collapsed
   // rail expands it — selecting into a hidden list would be a dead end. The menu
   // returns focus to the rail trigger it is about to unmount, so the toggle
   // claims it instead.
-  function selectSecondaryFromRail(tab: RepoTab) {
+  function selectMoreFromRail(tab: RepoTab) {
     changeTab(tab);
     if (setSidebarCollapsed(false)) refocusToggleRef.current = false;
+  }
+
+  function customizeTabs() {
+    openSettings("appearance", "sidebar-tabs");
   }
 
   // Tab switching mirrors GitHub Desktop's Ctrl+1–4 by default.
@@ -735,8 +825,10 @@ export function RepositoryView() {
   // even a disabled one, keeps its chord from the webview.
   if (!repoPath) return <AppCreateHotkeys repoPath={null} />;
 
-  const secondaryTabs = secondaryTabRows(aiEnabled, bindings);
-  const activeSecondary = secondaryTabs.find((t) => t.tab === repoTab);
+  const moreTabs = moreTabRows(shownTabs, hiddenTabs, bindings);
+  const activeMore = moreTabs.find((t) => t.tab === repoTab);
+  const customizeBinding = bindings.get("customize-sidebar-tabs") ?? null;
+  const tasksDot = taskRunning && repoTab !== "tasks";
   // Tooltip = the action with its effective shortcut appended, e.g. "Collapse
   // sidebar (Ctrl+Shift+B)"; unbound leaves the bare label. `aria-keyshortcuts`
   // carries the chord on the ARIA channel so it stays out of the button's name.
@@ -813,11 +905,14 @@ export function RepositoryView() {
           {sidebarCollapsed && (
             <SidebarRail
               repoTab={repoTab}
+              shown={shownTabs}
               onChangeTab={changeTab}
-              onSelectSecondary={selectSecondaryFromRail}
-              secondaryTabs={secondaryTabs}
-              activeSecondaryLabel={activeSecondary?.label ?? null}
-              taskRunning={taskRunning}
+              onSelectMore={selectMoreFromRail}
+              onCustomize={customizeTabs}
+              customizeBinding={customizeBinding}
+              moreTabs={moreTabs}
+              activeMoreLabel={activeMore?.label ?? null}
+              taskRunning={tasksDot}
               toggle={sidebarToggleButton(
                 cn(RAIL_BUTTON_CLASS, RAIL_IDLE_CLASS),
               )}
@@ -839,70 +934,60 @@ export function RepositoryView() {
               onValueChange={(value) => changeTab(value as RepoTab)}
             >
               <TabsList className="w-full" data-repo-sidebar-tabs>
-                <TabsTrigger value="changes" className="min-w-0 flex-1">
-                  <span className="min-w-0 truncate">Changes</span>
-                </TabsTrigger>
-                <TabsTrigger value="history" className="min-w-0 flex-1">
-                  <span className="min-w-0 truncate">History</span>
-                </TabsTrigger>
-                <TabsTrigger value="pulls" className="min-w-0 flex-1">
-                  <span className="min-w-0 truncate">PRs</span>
-                </TabsTrigger>
+                {/* Keyed by slot: a slot change re-targets the trigger in
+                    place, so focus on it stays put. */}
+                {shownTabs.map((tab, slot) => {
+                  const running = tasksDot && tab === "tasks";
+                  return (
+                    <TabsTrigger
+                      key={slot}
+                      value={tab}
+                      title={running ? TASK_RUNNING_TITLE : undefined}
+                      className="min-w-0 flex-1"
+                    >
+                      {running && ROW_TASK_DOT}
+                      <span
+                        className="min-w-0 truncate"
+                        onMouseEnter={clipTitleFromText}
+                      >
+                        {sidebarTabDef(tab).rowLabel}
+                      </span>
+                    </TabsTrigger>
+                  );
+                })}
                 <DropdownMenu>
                   <DropdownMenuTrigger
                     title={
-                      taskRunning && repoTab !== "tasks"
-                        ? "A task is running"
+                      tasksDot && !shownTabs.includes("tasks")
+                        ? TASK_RUNNING_TITLE
                         : undefined
                     }
                     render={
                       <button
                         type="button"
-                        aria-label="More tabs"
+                        aria-label={moreTabsName(activeMore?.label ?? null)}
                         className={cn(
                           "relative inline-flex h-[calc(100%-1px)] shrink-0 items-center justify-center gap-1 rounded-none border border-transparent px-2 text-xs font-medium whitespace-nowrap text-foreground/60 transition-all hover:text-foreground data-popup-open:text-foreground dark:text-muted-foreground dark:hover:text-foreground [&_svg]:size-4 [&_svg]:shrink-0",
-                          activeSecondary &&
+                          activeMore &&
                             "bg-background text-foreground dark:border-input dark:bg-input/30 dark:text-foreground",
                         )}
                       />
                     }
                   >
-                    {taskRunning && repoTab !== "tasks" && (
-                      <span
-                        className="size-1.5 shrink-0 rounded-full bg-primary"
-                        aria-hidden
-                      />
-                    )}
+                    {tasksDot && !shownTabs.includes("tasks") && ROW_TASK_DOT}
                     <span className="max-w-24 truncate">
-                      {activeSecondary?.label ?? "More"}
+                      {activeMore?.label ?? "More"}
                     </span>
                     <CaretDownIcon data-icon="inline-end" />
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent
-                    align="end"
-                    className={SECONDARY_MENU_CLASS}
-                  >
-                    {secondaryTabs.map(({ tab, label, binding }) => (
-                      <DropdownMenuItem
-                        key={tab}
-                        onClick={() => changeTab(tab)}
-                        aria-keyshortcuts={
-                          binding === null
-                            ? undefined
-                            : bindingToAriaKeyshortcuts(binding)
-                        }
-                        className={cn(
-                          repoTab === tab && "bg-accent text-accent-foreground",
-                        )}
-                      >
-                        {label}
-                        {binding !== null && (
-                          <DropdownMenuShortcut aria-hidden>
-                            {formatBinding(binding)}
-                          </DropdownMenuShortcut>
-                        )}
-                      </DropdownMenuItem>
-                    ))}
+                  <DropdownMenuContent align="end" className={MORE_MENU_CLASS}>
+                    <MoreMenuItems
+                      rows={moreTabs}
+                      repoTab={repoTab}
+                      onSelect={changeTab}
+                      onCustomize={customizeTabs}
+                      customizeBinding={customizeBinding}
+                    />
                   </DropdownMenuContent>
                 </DropdownMenu>
                 {/* Rides the tab row rather than a strip of its own: the three

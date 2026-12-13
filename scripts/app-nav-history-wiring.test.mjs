@@ -107,13 +107,18 @@ const mutate = (from, to) => {
 };
 const NAV = "  useNavHistoryActions();\n";
 const SIDE = "  useSideButtonNavigation();\n";
+// The effect is found from its one setNavHiddenTabs call back to the
+// `useEffect(` opening it, so a comment inside it never moves the anchor.
 const withoutHiddenTabsEffect = () => {
-  const start = real.indexOf(
-    "  useEffect(() => {\n    useUiStore\n      .getState()\n      .setNavHiddenTabs(",
-  );
+  const call = ".setNavHiddenTabs(";
+  assert.equal(real.split(call).length - 1, 1, "hidden-tabs call present once");
+  const start = real.lastIndexOf("  useEffect(() => {\n", real.indexOf(call));
   const close = "  }, [hideAi]);\n";
   const end = real.indexOf(close, start);
-  assert.ok(start >= 0 && end > start, "hidden-tabs effect present once");
+  assert.ok(
+    start >= 0 && end > real.indexOf(call),
+    "hidden-tabs effect present once",
+  );
   return real.slice(0, start) + real.slice(end + close.length);
 };
 

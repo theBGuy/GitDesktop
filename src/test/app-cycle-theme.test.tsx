@@ -1,0 +1,222 @@
+// App's `cycle-theme` handler toasts only a theme it actually wrote.
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { toast } from "sonner";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "@/App";
+import { dispatchAction } from "@/lib/hotkeys/handler-registry";
+import {
+  type AppSettings,
+  DEFAULT_SETTINGS,
+  loadSettings,
+  saveSettingsPatch,
+} from "@/lib/settings/api";
+import { settingsKeys } from "@/lib/settings/queries";
+import { useUiStore } from "@/lib/stores/ui";
+import { commitTheme } from "@/lib/theme";
+
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: vi.fn(),
+  saveSettingsPatch: vi.fn(),
+  saveSettingsMerged: vi.fn(),
+}));
+vi.mock("@/lib/theme", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/theme")>()),
+  commitTheme: vi.fn(),
+}));
+vi.mock("sonner", async (importOriginal) => {
+  const toast = Object.assign(vi.fn(), { success: vi.fn() });
+  return {
+    ...(await importOriginal<typeof import("sonner")>()),
+    toast,
+  };
+});
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  invoke: vi.fn(async () => undefined),
+}));
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    onFocusChanged: async () => () => undefined,
+  }),
+}));
+vi.mock("@/lib/git/queries", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/queries")>()),
+  useGitInstalled: () => ({
+    isPending: false,
+    isError: false,
+    isSuccess: true,
+    refetch: vi.fn(),
+  }),
+  usePrefetchMyWorkSources: () => undefined,
+  refreshRepoOnFocus: () => undefined,
+}));
+vi.mock("@/lib/repo-tabs/hooks", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/repo-tabs/hooks")>()),
+  useRepoTabsLoaded: () => true,
+}));
+vi.mock("@/lib/repo-tabs/subscribe", () => ({}));
+vi.mock("@/lib/last-checkout/subscribe", () => ({}));
+vi.mock("@/lib/analytics", () => ({
+  syncAnalytics: vi.fn(async () => undefined),
+  track: vi.fn(),
+}));
+vi.mock("@/lib/parked-writes", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/parked-writes")>()),
+  useQuitGuard: () => undefined,
+}));
+vi.mock("@/lib/automations/useBackgroundPrSync", () => ({
+  useBackgroundPrSync: () => undefined,
+}));
+vi.mock("@/features/app-menu/useMacAppMenu", () => ({
+  useMacAppMenu: () => undefined,
+}));
+vi.mock("@/features/welcome/useRepoDrop", () => ({
+  useRepoDrop: () => undefined,
+}));
+vi.mock("@/features/repository/useOpenRepoByPath", () => ({
+  usePickAndOpenRepo: () => vi.fn(),
+}));
+// Every surface App renders is a stand-in; the welcome screen marks that
+// startup has finished.
+const { stub } = vi.hoisted(() => ({ stub: () => null }));
+vi.mock("@/components/app-announcer", () => ({ AppAnnouncer: stub }));
+vi.mock("@/components/confirm-dialog-host", () => ({
+  ConfirmDialogHost: stub,
+}));
+vi.mock("@/features/accounts/ReconnectDialog", () => ({
+  ReconnectDialog: stub,
+}));
+vi.mock("@/features/activity/ActivityDock", () => ({ ActivityStrip: stub }));
+vi.mock("@/features/automations/AutomationHistoryDialog", () => ({
+  AutomationHistoryDialogHost: stub,
+}));
+vi.mock("@/features/automations/AutomationResultDialog", () => ({
+  AutomationResultDialog: stub,
+}));
+vi.mock("@/features/explore/ExploreScreen", () => ({ ExploreScreen: stub }));
+vi.mock("@/features/help/HelpScreen", () => ({ HelpScreen: stub }));
+vi.mock("@/features/mywork/MyWorkScreen", () => ({ MyWorkScreen: stub }));
+vi.mock("@/features/notifications/RepoNotificationsDialog", () => ({
+  RepoNotificationsDialogHost: stub,
+}));
+vi.mock("@/features/repo-tabs/HiddenTabWatchers", () => ({
+  HiddenTabWatchers: stub,
+}));
+vi.mock("@/features/repo-tabs/RepoTabActions", () => ({
+  RepoTabActions: stub,
+}));
+vi.mock("@/features/repo-tabs/RepoTabStrip", () => ({ RepoTabStrip: stub }));
+vi.mock("@/features/repository/OpenRepoLensKeeper", () => ({
+  OpenRepoLensKeeper: stub,
+}));
+vi.mock("@/features/repository/RepositoryView", () => ({
+  RepositoryView: stub,
+}));
+vi.mock("@/features/settings/SettingsScreen", () => ({
+  SettingsScreen: stub,
+}));
+vi.mock("@/features/shortcuts/CommandPalette", () => ({
+  CommandPalette: stub,
+}));
+vi.mock("@/features/shortcuts/ShortcutsDialog", () => ({
+  ShortcutsDialog: stub,
+}));
+vi.mock("@/features/updates/UpdateChecker", () => ({ UpdateChecker: stub }));
+vi.mock("@/features/updates/WhatsNew", () => ({ WhatsNew: stub }));
+vi.mock("@/features/welcome/CloneRepoDialog", () => ({
+  CloneRepoDialog: stub,
+}));
+vi.mock("@/features/welcome/CreateRepoDialog", () => ({
+  CreateRepoDialog: stub,
+}));
+vi.mock("@/features/welcome/GitMissingScreen", () => ({
+  GitMissingScreen: stub,
+}));
+vi.mock("@/features/welcome/WelcomeScreen", () => ({
+  WelcomeScreen: () => <div data-testid="welcome" />,
+}));
+
+let stored: AppSettings;
+let client: QueryClient;
+
+beforeEach(() => {
+  stored = {
+    ...structuredClone(DEFAULT_SETTINGS),
+    seenAnalyticsNotice: true,
+  };
+  vi.mocked(loadSettings).mockReset();
+  vi.mocked(loadSettings).mockImplementation(async () =>
+    structuredClone(stored),
+  );
+  vi.mocked(saveSettingsPatch).mockReset();
+  vi.mocked(saveSettingsPatch).mockImplementation(async (patch) => {
+    stored = { ...stored, ...structuredClone(patch) };
+    return structuredClone(stored);
+  });
+  vi.mocked(toast).mockClear();
+  vi.mocked(toast.success).mockClear();
+  vi.mocked(commitTheme).mockClear();
+  useUiStore.setState(useUiStore.getInitialState(), true);
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+});
+afterEach(() => {
+  cleanup();
+  client.clear();
+});
+
+function mountApp() {
+  return render(
+    <QueryClientProvider client={client}>
+      <App />
+    </QueryClientProvider>,
+  );
+}
+
+/** Startup doesn't wait on settings, so a press waits for the read itself. */
+async function mountLoaded() {
+  mountApp();
+  await screen.findByTestId("welcome");
+  await waitFor(() =>
+    expect(client.getQueryState(settingsKeys.settings)?.status).toBe("success"),
+  );
+}
+
+describe("cycle-theme", () => {
+  it("toasts the theme it wrote", async () => {
+    await mountLoaded();
+    act(() => {
+      dispatchAction("cycle-theme");
+    });
+    await waitFor(() => expect(stored.theme).toBe("light"));
+    expect(vi.mocked(toast.success).mock.calls).toEqual([["Theme: Light"]]);
+    expect(vi.mocked(commitTheme).mock.lastCall).toEqual(["light"]);
+  });
+
+  it("toasts nothing for a press that wrote nothing", async () => {
+    await mountLoaded();
+    // The second press reads the same render, so it asks for the theme the
+    // first press already wrote: the writer declines it.
+    act(() => {
+      dispatchAction("cycle-theme");
+      dispatchAction("cycle-theme");
+    });
+    await waitFor(() => expect(stored.theme).toBe("light"));
+    expect(vi.mocked(saveSettingsPatch)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(toast.success).mock.calls).toEqual([["Theme: Light"]]);
+  });
+
+  it("toasts nothing while settings are still loading", async () => {
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise<AppSettings>(() => undefined),
+    );
+    mountApp();
+    await screen.findByTestId("welcome");
+    act(() => {
+      dispatchAction("cycle-theme");
+    });
+    expect(vi.mocked(saveSettingsPatch)).not.toHaveBeenCalled();
+    expect(vi.mocked(toast.success)).not.toHaveBeenCalled();
+  });
+});

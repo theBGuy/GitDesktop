@@ -1,12 +1,14 @@
 // RepositoryView's collapsed rail: picking a secondary tab from its More menu
 // expands the sidebar and hands focus to the expanded toggle, even when an
-// earlier expansion is already cached but not yet rendered (the flip helper
-// then writes nothing and answers false).
+// earlier expansion is already cached but not yet rendered (the real field
+// writer then writes nothing and answers false).
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RepositoryView } from "@/features/repository/RepositoryView";
+import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 
 /** A module whose every export is an inert component or hook; `sidebar`
@@ -30,8 +32,6 @@ vi.mock("@tauri-apps/api/window", () => ({
 vi.mock("@/lib/settings/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/queries")>()),
   useSettings: () => ({ data: { sidebarCollapsed: sidebar.collapsed } }),
-  // The cache already holds the expansion, so the helper writes nothing.
-  useSettingsFieldFlip: () => () => false,
   useAiEnabled: () => false,
   useRepoAlias: () => null,
   useSaveSettings: () => ({ mutateAsync: async () => undefined }),
@@ -99,8 +99,14 @@ describe("RepositoryView: a rail pick over a pending expansion", () => {
         repoTab: "changes",
       });
     });
+    // The cache already holds the expansion, so the writer writes nothing.
+    const client = new QueryClient();
+    client.setQueryData(settingsKeys.settings, {
+      ...DEFAULT_SETTINGS,
+      sidebarCollapsed: false,
+    });
     render(
-      <QueryClientProvider client={new QueryClient()}>
+      <QueryClientProvider client={client}>
         <RepositoryView />
       </QueryClientProvider>,
     );

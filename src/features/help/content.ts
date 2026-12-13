@@ -37,7 +37,7 @@ fundamentals — status, staging, branches, history, diffs, sync — plus the fu
 pull-request lifecycle, GitHub Actions, issues, discussions, releases, repository
 insights{{ai}}, and write-capable AI agent sessions{{/ai}}, all in one app.
 
-A few things worth knowing up front:
+A few things to know up front:
 
 - **Git is required.** GitDesktop drives your system \`git\`, so anything it does is
   standard Git you could do on the command line.
@@ -56,9 +56,10 @@ A few things worth knowing up front:
   API token** (created at id.atlassian.com, used with your Atlassian account email) —
   the token is stored in your OS keychain. Then browse & clone your repositories, and
   read and act on pull requests and Pipelines. (See **Bitbucket repositories** below.)
-- **Make it yours.** Pick a theme — **System**, **Light**, **Dark**, or a softer
-  **Slate** that's easier on the eyes — in **Settings → Appearance**, or cycle
-  themes from the command palette ({{kbd:command-palette}}).
+- **Make it yours.** Pick a theme (**System**, **Light**, **Dark**, or a softer
+  **Slate** that's easier on the eyes) in **Settings → Appearance**, or cycle
+  themes from the command palette ({{kbd:command-palette}}). Choose which three tabs
+  sit in the repository sidebar's row, and in what order, under **Sidebar tabs**.
 {{ai}}- **AI is optional.** Commit messages, PR descriptions, reviews, CI debugging, and
   agent sessions can use Anthropic, OpenAI, Google AI Studio, OpenRouter, Ollama
   (local or cloud), an OpenAI-compatible endpoint, or the Claude Code / Codex /
@@ -85,19 +86,22 @@ dialog is open.
 
 ## Finding your way around
 
-Once a repo is open you land on the **Changes** tab. The header's tab rail holds the
-three primary views — **Changes**, **History**, and **Pull Requests** — and a
-**More ▾** menu holds the rest: **Actions**, {{ai}}**Agent**, {{/ai}}**Code TODOs**,
+The sidebar's tab row holds three tabs you choose in **Settings → Appearance → Sidebar
+tabs** (**Changes**, **History**, and **Pull Requests** to start), and a **More ▾** menu
+holds the rest (to start, **Actions**, {{ai}}**Agent**, {{/ai}}**Code TODOs**,
 **Compare**, **Discussions**, **Findings**, **Insights**, **Issues**, **Projects**,
-**Tags**, and **Tasks**, each showing its shortcut when it has one. The More button shows
-the active secondary tab's name, so the rail always says where you are.
+**Tags**, and **Tasks**), each showing its shortcut when it has one. When the open tab
+isn't in the row, the More button shows its name, so the sidebar always says where you
+are. **Customize tabs…** at the bottom of the More menu goes straight to the setting.
+A repository opens on the first tab in the row, unless GitDesktop remembers where you
+left it; opening a pull request, issue, run or task still takes you to its own tab.
 
-The lists those tabs open (changes, commits, pull requests) fill the **sidebar** down
-the left. It narrows as you narrow the window, and collapses to a strip of tab icons:
-use the button at the end of the tab row, {{kbd:toggle-sidebar}}, or the command
-palette. Collapsed, that same button sits at the top of the icon strip, the detail pane
-takes the full width, and the icons still switch tabs; your filters, selections, and
-scroll position are all where you left them when you expand it again.
+The lists those tabs open (by default changes, commits, pull requests) fill the
+**sidebar** down the left. It narrows as you narrow the window, and collapses to a strip
+of tab icons: use the button at the end of the tab row, {{kbd:toggle-sidebar}}, or the
+command palette. Collapsed, that same button sits at the top of the icon strip, the
+detail pane takes the full width, and the icons still switch tabs; your filters,
+selections, and scroll position are all where you left them when you expand it again.
 
 Switch tabs with the number keys ({{kbd:tab-changes}} through {{kbd:tab-insights}}; see
 *Keyboard & navigation*). Issues, Discussions, Actions, and Tags need \`gh\` and a
@@ -133,12 +137,13 @@ location{{ai}}, as do its automations and MCP server settings{{/ai}}.
 
 Keep the repositories you're working in as **tabs** in a strip above every screen, the
 welcome screen included. The strip appears with your first tab and goes when you close the
-last one. Click a tab to open its repository where you left it (on **Changes** after a
-restart); a click on the tab you're on does nothing in the repository itself, and from
-**My work**, **Settings** or another screen takes you back to it. Step through your tabs
-with {{kbd:next-repo-tab}} and {{kbd:previous-repo-tab}}; they wrap around at the ends,
-and from a repository without a tab they go to the first or the last tab. *Go to
-repository tab 1* to *9* are in the command palette, ready for a key of your own.
+last one. Click a tab to open its repository where you left it (after a restart, on the
+first tab in the sidebar's row); a click on the tab you're on does nothing in the
+repository itself, and from **My work**, **Settings** or another screen takes you back to
+it. Step through your tabs with {{kbd:next-repo-tab}} and {{kbd:previous-repo-tab}}; they
+wrap around at the ends, and from a repository without a tab they go to the first or the
+last tab. *Go to repository tab 1* to *9* are in the command palette, ready for a key of
+your own.
 
 **Adding tabs.** **+** at the end of the strip opens your repository list, and the one you
 pick opens in a new tab; one that already has a tab switches to it. A repository's
@@ -170,18 +175,21 @@ filters, the **Insights** period and how far the pull request, issue, discussion
 comes back scrolled where you left it, after a trip to **Settings**, **My work**,
 **Explore** or **Help** too. **History** and **Actions** come back only as far down as
 the commits and runs they still have loaded. A pull request opened from elsewhere in
-the app, such as a notification or **My work**, scrolls the list to it instead, when the
-list shows it; an issue opened from **My work**, a board card or a link does so in the
-issue list. A commit opened from **Blame** scrolls **History** to it the same way, when
-**History** shows it. When {{kbd:go-back}} or {{kbd:go-forward}} takes the tab back to a
+the app, such as a notification or **My work**, scrolls the list to it instead,
+when the list shows it; an issue opened from **My work**, a board card, a link
+or a Jira key does so in the issue list. An issue that opens after you create
+it or promote a local issue, a local pull request that opens after you create
+it, and the pull request a promote opens are scrolled to the same way. A commit
+opened from **Blame** scrolls **History** to it the same way, when **History**
+shows it. When {{kbd:go-back}} or {{kbd:go-forward}} takes the tab back to a
 repository it showed before, that repository's list filters and scroll positions come back
 too. A repository without a tab starts its lists at the top and on the default filters
 each time it opens (**Open**, no searches or picks, archived local pull requests and
 issues hidden), apart from the **Mine** rows and the **Needs review** grouping each
 repository remembers (see *GitHub PRs*). Your tabs and their order are kept across
-restarts, and after a restart each tab opens on **Changes** in the checkout it last used,
-its lists back at the top and on those starting filters. At launch nothing opens until you
-pick a tab.
+restarts, and after a restart each repository tab opens its repository on the first tab
+in the sidebar's row, in the checkout it last used, its lists back at the top and on those
+starting filters. At launch nothing opens until you pick a tab.
 
 **What a tab you aren't on shows.** A tab you aren't on keeps watching its repository, in
 the checkout it would open in. A number shows how many files have changed there (staged,
@@ -1465,7 +1473,14 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   same name (a pull request fetched as \`origin/pr/5\`, for example).
 - The **Merge** dialog previews the result before you commit to it — *fast-forward*, *already
   up to date*, *clean merge*, or *which files will conflict* — worked out in memory without
-  touching your files.
+  touching your files. When the picked branch shares no history with yours, the dialog says
+  so and holds **Merge**, with the reason on the button. The hold lifts only when your
+  branch's merge options (\`branch.<name>.mergeoptions\`) allow unrelated histories and the
+  merge isn't limited to fast-forwards, and the dialog then says Git will join the two. When
+  only a fast-forward-only setting keeps the hold, ticking **Always create a merge commit**
+  lifts it. **Rebase** onto such a branch warns the same way and asks before it replays every
+  commit, with **Cancel** focused. A **Rebase** whose history check can't answer runs
+  nothing and asks you to try again.
   Two options sit alongside: **Always create a merge commit** (no fast-forward), and an **On
   conflict** strategy — *Stop and let me resolve* (default), or *Prefer current* / *Prefer
   incoming* to auto-resolve conflicting changes in one branch's favor (the other side's
@@ -1523,19 +1538,19 @@ orphaned changes, or dismiss the notice.
 
 ## Compare
 
-The **Compare** tab (in the **More ▾** menu, or {{kbd:tab-compare}}) lets you pick a base
-branch, local or on a remote, and see what the current branch adds: the commits ahead and
-behind, and the full three-dot diff a PR would show. The base-branch picker is searchable
-(type to filter) and lists your **Local** branches, then a **Remote** group with every
-remote's branches: \`upstream\` first, then \`origin\`, then any others. It hides archived
-branches, and shows which local branches live in other worktrees plus, when one has
-diverged, how far it is ahead of and behind your current branch. A local branch named like
-a remote branch (such as \`origin/x\`) is listed as well as that remote branch, each in its
-own group, and the closed picker tells the two apart with a **local** or **remote** mark
-after the name (the **local** mark shows once that remote branch is listed). A local branch
-whose name starts with \`refs/remotes/\` is listed but can't be picked there. The picker
-re-reads your remotes and their branches each time it opens. From here you can jump
-straight to opening a pull request.
+The **Compare** tab (in the **More ▾** menu by default, or {{kbd:tab-compare}}) lets you
+pick a base branch, local or on a remote, and see what the current branch adds: the
+commits ahead and behind, and the full three-dot diff a PR would show. The base-branch
+picker is searchable (type to filter) and lists your **Local** branches, then a **Remote**
+group with every remote's branches: \`upstream\` first, then \`origin\`, then any others.
+It hides archived branches, and shows which local branches live in other worktrees plus,
+when one has diverged, how far it is ahead of and behind your current branch. A local
+branch named like a remote branch (such as \`origin/x\`) is listed as well as that remote
+branch, each in its own group, and the closed picker tells the two apart with a **local**
+or **remote** mark after the name (the **local** mark shows once that remote branch is
+listed). A local branch whose name starts with \`refs/remotes/\` is listed but can't be
+picked there. The picker re-reads your remotes and their branches each time it opens. From
+here you can jump straight to opening a pull request.
 
 Picking a remote branch fetches that remote once, with a status line across the panel
 ("Fetching origin…") while it runs. If the fetch fails, or you're offline, a branch
@@ -1789,8 +1804,32 @@ Ignored files are handled differently. When a pull that merges or fast-forwards,
 or an update of the branch you're on would replace a file Git ignores (a private config
 or local build output, say), GitDesktop stops before touching your branch or files and
 names the files in the way (the first few, with a count of the rest): move them aside,
-then run it again. No stash prompt appears for this, because the stash GitDesktop makes
-leaves ignored files where they are.
+then run it again. Where Git has to run the whole pull itself (with a remote set up to
+fetch straight into your local branches, say), the check covers your upstream branch as it
+was last fetched, and commits that arrive during that pull aren't checked. No stash prompt
+appears for this, because the stash GitDesktop makes leaves ignored files where they are.
+
+When your Git settings choose a subtree merge (\`pull.twohead\`, or a subtree strategy or
+option in the branch's merge options), GitDesktop can't tell which files that merge would
+write. **Pull with rebase**, **Merge**, **Update from** on the branch you have checked out,
+and a pull Git has to run whole then stop whenever the setting is on. Other pulls,
+**Update from** on a branch checked out in another worktree, and the fast-forward that
+finishes a local pull request's merge or brings a GitLab or Bitbucket pull request's branch
+up to date stop when there are changes to bring in. Your branch and files stay unchanged
+either way; run it with Git in a terminal if you still want the subtree merge.
+
+## Branches with no shared history
+
+When Git refuses a pull without rebase, a merge or **Update from** another branch because
+the two histories have no commit in common, a toast names both branches and says what to do
+next. Some pulls that Git has to run whole keep Git's own message instead. A merge picked
+in the **Merge** dialog is held there, before it runs, unless your branch's merge
+options allow unrelated histories and the merge isn't fast-forward only. When it's the
+wrong repository, fix \`origin\` under the repository menu's **Change remote URL…**, or
+check any other remote's URL with \`git remote -v\`. To join two histories on purpose,
+merge in a terminal with \`--allow-unrelated-histories\`. In a shallow clone the toast
+points to \`git fetch --unshallow\` first, because the missing history can hold the shared
+commit. Git's own message stays under **Details**.
 
 ## Safer pull with rebase
 
@@ -1799,12 +1838,20 @@ of the upstream's. Before it runs, GitDesktop checks whether the upstream's hist
 rewritten past commits that are still on your branch, which is the case where Git's own
 fork-point rule replays them away with no conflict to stop it. When there are any, the pull
 stops, names those commits, and asks whether to keep or drop them: keeping replays them on
-top of the new upstream tip, dropping leaves them behind. Nothing moves until you answer,
-uncommitted changes included (the check runs before any stash), so cancelling leaves the
-branch exactly as it was. A drop is recorded in **Operation history**, along with the commit
-your branch was on before it ran. Rebase pulls with nothing at risk never ask. And if your
-branch moves while the question is open (a commit made in another window, say), answering
-is refused so you can pull again and see where things stand.
+top of the new upstream tip (Git skips any whose change the upstream already holds),
+dropping leaves them behind. Nothing moves until you answer, uncommitted changes included
+(the check runs before any stash), so cancelling leaves the branch exactly as it was. A drop
+is recorded in **Operation history**, along with the commit your branch was on before it
+ran. Rebase pulls with nothing at risk never ask this question. And if your branch moves
+while the question is open (a commit made in another window, say), answering is refused so
+you can pull again and see where things stand.
+
+When the upstream shares no history with your branch and Git has no record of where your
+work started on it, the pull stops before your branch changes and asks, naming the upstream,
+its remote URL when it has one, and how many local commits would be replayed. The count is
+the most Git would replay: it skips any commit whose change the upstream already holds.
+**Cancel** has the focus. When Git can still trace where your work started on an upstream
+with no shared history, the pull replays only your own commits, without asking.
 
 ## Update a fork from upstream
 
@@ -2006,8 +2053,9 @@ excludes the PR author, whom GitHub won't let you request), flip a PR between
 message you can edit first; see *Merge commit message* below), and **close**.
 A pull request opened from outside the list (from a notification, **My work**, a board
 card or a link) switches the list to the **Open**, **Merged** or **Closed** tab that
-lists it and scrolls to its row when the list shows it. Within a repository,
-{{kbd:go-back}} and {{kbd:go-forward}} leave the list on the tab it had.
+lists it and scrolls to its row when the list shows it. A local pull request that opens
+after you create it, and the pull request a promote opens, do the same. Within a
+repository, {{kbd:go-back}} and {{kbd:go-forward}} leave the list on the tab it had.
 The **Assignees** and **Reviewers** pickers filter as you type and list the people
 already selected first; a list that stops at its first 1,000 people says so.
 Closing asks first: everyone watching is notified, and reopening puts the pull request
@@ -3066,9 +3114,9 @@ than your signed-in \`glab\` account.{{/ai}}`,
     label: "Issues",
     body: `# Issues
 
-The **Issues** tab ({{kbd:tab-issues}}, in the More ▾ menu) manages GitHub issues, GitLab
-issues, and private local issues. (The **GitLab issues** section below covers exactly which
-GitLab actions are available.)
+The **Issues** tab ({{kbd:tab-issues}}, in the More ▾ menu by default) manages GitHub
+issues, GitLab issues, and private local issues. (The **GitLab issues** section below
+covers exactly which GitLab actions are available.)
 
 ## GitHub issues
 
@@ -3084,8 +3132,10 @@ search box, re-reads the list you're looking at along with your local issues and
 linked Jira project's list; it spins while the forge or Jira read is in flight.
 *Refresh issues* in the command palette does the same (palette-only by default — bind a
 key in **Settings → Keyboard**). An issue opened from outside the list (from **My work**,
-a board card, a \`#\` reference or another issue's links) switches the list to the
-**Open** or **Closed** tab that lists it and scrolls to its row when the list shows it.
+a board card, a \`#\` reference, another issue's links, or a Jira key of the linked
+project) switches the list to the **Open** or **Closed** tab that lists it and scrolls
+to its row when the list shows it. An issue that opens after you create it, or after you
+promote a local issue, does the same.
 {{kbd:go-back}}, {{kbd:go-forward}} and coming back to a repository tab leave the list on
 the tab it had. **Create** an issue, comment with the Markdown editor, edit,
 add labels, **close / reopen** (closing asks first; either way your drafted comment posts
@@ -3256,7 +3306,9 @@ it.
 commit detail view), or a pull request's title or description mentions one of the linked
 project's issue keys (e.g. \`PROJ-123\`), GitDesktop shows a compact **referenced Jira
 issues** row there. Click a key to jump to that issue in the **Jira** section of the Issues
-tab. Only the **linked project's** key is matched — no other project and no generic key
+tab. The issue list switches to the **Open** or **Closed** tab that lists it and scrolls
+to its row when the list shows it.
+Only the **linked project's** key is matched — no other project and no generic key
 pattern.
 
 You can also **promote a local issue to Jira.** When a repo is linked, the local issue's
@@ -3288,9 +3340,10 @@ that issue (see *Agent sessions*).{{/ai}}`,
     label: "Project boards",
     body: `# Project boards
 
-The **Projects** tab (in the More ▾ menu; palette-only by default — bind a key in Settings)
-shows a **GitHub Project** as a board, so you can see where a whole piece of work stands
-without leaving the app, and move a card along its columns without switching to the browser.
+The **Projects** tab (in the More ▾ menu by default, with no key until you bind one in
+Settings) shows a **GitHub Project** as a board, so you can see where a whole piece of
+work stands without leaving the app, and move a card along its columns without switching
+to the browser.
 
 ## Picking a board and its columns
 
@@ -3888,8 +3941,9 @@ and posting, editing or deleting a status update) needs the full
     label: "Discussions",
     body: `# Discussions
 
-The **Discussions** tab ({{kbd:tab-discussions}}, in the More ▾ menu) browses and takes
-part in GitHub Discussions for the repo. (Discussions must be enabled on the repo.)
+The **Discussions** tab ({{kbd:tab-discussions}}, in the More ▾ menu by default) browses
+and takes part in GitHub Discussions for the repo. (Discussions must be enabled on the
+repo.)
 
 - Read **threaded conversations** — top-level comments with nested replies — and post,
   edit, delete, or hide comments with the Markdown editor. The comment box folds to a
@@ -3926,9 +3980,9 @@ part in GitHub Discussions for the repo. (Discussions must be enabled on the rep
     label: "Releases & tags",
     body: `# Releases & tags
 
-The **Tags** tab ({{kbd:tab-tags}}, in the More ▾ menu) manages your repository's tags and
-releases — GitHub and **GitLab** releases both (the GitLab section below covers the
-provider differences).
+The **Tags** tab ({{kbd:tab-tags}}, in the More ▾ menu by default) manages your
+repository's tags and releases — GitHub and **GitLab** releases both (the GitLab section
+below covers the provider differences).
 
 - See every tag and **create a tag** (also available from a commit in History).
 - **Create a release** from a tag: set the title and notes, mark it a **pre-release** or
@@ -3962,9 +4016,9 @@ don't appear.`,
     label: "GitHub Actions",
     body: `# GitHub Actions
 
-The **Actions** tab ({{kbd:tab-actions}}, in the More ▾ menu) is a cockpit for your GitHub
-Actions workflow runs (needs \`gh\` + a GitHub remote). **GitLab** and **Bitbucket**
-pipelines show here too (see below).
+The **Actions** tab ({{kbd:tab-actions}}, in the More ▾ menu by default) is a cockpit for
+your GitHub Actions workflow runs (needs \`gh\` + a GitHub remote). **GitLab** and
+**Bitbucket** pipelines show here too (see below).
 
 - The list shows recent runs with live status, refreshing while any run is active;
   loading older runs pauses the auto-refresh, and **Refresh** updates everything
@@ -4054,9 +4108,9 @@ or only the successes
     label: "Findings",
     body: `# Findings
 
-The **Findings** tab (in the More ▾ menu; palette-only by default — bind a key in
-**Settings → Keyboard**) collects what your repository's security scanning has turned up, so you
-can read it without opening the browser. It covers **GitHub**, **GitLab**, and
+The **Findings** tab (in the More ▾ menu by default, with no key until you bind one in
+**Settings → Keyboard**) collects what your repository's security scanning has turned up,
+so you can read it without opening the browser. It covers **GitHub**, **GitLab**, and
 **Bitbucket** repositories, each read the way that host publishes results.
 
 ## On a GitHub repository
@@ -4267,8 +4321,8 @@ missing scopes — update it in **Settings → Accounts**.`,
     label: "Insights",
     body: `# Insights
 
-The **Insights** tab ({{kbd:tab-insights}}, in the More ▾ menu) is a dashboard of
-repository analytics, mixing local Git history with hosted data (GitHub, GitLab, or
+The **Insights** tab ({{kbd:tab-insights}}, in the More ▾ menu by default) is a dashboard
+of repository analytics, mixing local Git history with hosted data (GitHub, GitLab, or
 Bitbucket).
 
 - **Repository statistics** — commits, contributors, branch and tag counts, and sizes,
@@ -4317,7 +4371,7 @@ nothing loaded says it will load once you're back online.`,
     label: "Code TODOs",
     body: `# Code TODOs
 
-The **Code TODOs** tab (in the More ▾ menu; palette-only by default — bind a key in
+The **Code TODOs** tab (in the More ▾ menu by default, with no key until you bind one in
 Settings) scans your working tree for the TODO-style markers left in your code comments
 and gathers them in one place.
 
@@ -4906,7 +4960,7 @@ the small programs Git runs at points like *before commit* or *before push*. Whe
 
 Save your own scripts — a release or build flow, say — and run them from inside
 GitDesktop, without dropping to a terminal. Open the **Tasks** tab from the **More ▾**
-tab menu, or from the command palette ({{kbd:command-palette}}).
+tab menu (its place by default), or from the command palette ({{kbd:command-palette}}).
 
 - **Turn it on first.** Running scripts is off until you enable it — the Tasks tab has an
   **Enable task running** button. Your saved tasks live in GitDesktop's own data on this
@@ -5128,7 +5182,12 @@ Sections:
   project boards, tables and roadmaps), {{key:mod}}+scroll scrolls the list
   instead, so you can keep adding to a selection. While *Zoom in* keeps its default
   shortcut, the plus key ({{key:mod++}}, numpad included) zooms in too, unless you
-  bind that key to another action.
+  bind that key to another action. **Sidebar tabs** picks the three tabs in the
+  repository sidebar's row with the **First**, **Second**, and **Third** pickers; the
+  other tabs stay in the More ▾ menu, and each keeps its shortcut wherever it sits.
+  Picking a tab that's already in another slot swaps the two, and **Reset** returns to
+  Changes, History, and Pull Requests. *Customize sidebar tabs* in the command palette
+  opens it.
 {{ai}}- **AI** — providers, models, keys, instructions, and agent-session defaults: the
   default agent, isolation (worktree / container), and the container image.
 - **Slash commands** — manage built-in and custom agent commands.

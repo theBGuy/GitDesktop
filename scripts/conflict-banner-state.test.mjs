@@ -339,6 +339,58 @@ test("the op the banner names decides the line", () => {
   );
 });
 
+const IDLE_OP_STATE = {
+  merging: false,
+  rebasing: false,
+  cherryPicking: false,
+  reverting: false,
+  editPaused: false,
+  rebaseStop: null,
+};
+
+test("a rebase stopped at its own merge step names the rebase", () => {
+  const state = {
+    ...IDLE_OP_STATE,
+    merging: true,
+    rebasing: true,
+    rebaseStop: "merge",
+  };
+  assert.equal(state.merging && state.rebasing, true);
+  assert.equal(activeRepoOp(state), "rebase");
+});
+
+test("the merge-step stop reads as stopped, or counts its conflicts", () => {
+  const state = {
+    ...IDLE_OP_STATE,
+    merging: true,
+    rebasing: true,
+    rebaseStop: "merge",
+  };
+  const op = activeRepoOp(state);
+  assert.equal(op, "rebase");
+  assert.equal(opStatusText(op, 0, state.rebaseStop), STOPPED);
+  assert.equal(opStatusText(op, 2, state.rebaseStop), "Rebasing · 2 conflicts");
+});
+
+test("a merge started during any other rebase stop still names the merge", () => {
+  for (const rebaseStop of ["exec", "break", "edit", "pick", "other", null]) {
+    const state = {
+      ...IDLE_OP_STATE,
+      merging: true,
+      rebasing: true,
+      rebaseStop,
+    };
+    assert.equal(state.merging && state.rebasing, true, String(rebaseStop));
+    assert.equal(activeRepoOp(state), "merge", String(rebaseStop));
+  }
+});
+
+test("the merge-step stop names the rebase without MERGE_HEAD too", () => {
+  const state = { ...IDLE_OP_STATE, rebasing: true, rebaseStop: "merge" };
+  assert.equal(state.merging, false);
+  assert.equal(activeRepoOp(state), "rebase");
+});
+
 test("opStatusText counts conflicts, then defers to the stop line", () => {
   assert.equal(opStatusText("merge", 1, null), "Merging · 1 conflict");
   assert.equal(opStatusText("rebase", 3, "break"), "Rebasing · 3 conflicts");
