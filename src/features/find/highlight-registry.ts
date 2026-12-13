@@ -4,7 +4,8 @@ export const FIND_HIGHLIGHT = "gd-find";
 export const FIND_HIGHLIGHT_CURRENT = "gd-find-current";
 
 export interface HighlightPainter {
-  /** Replaces both entries: every match, and the current one on top. */
+  /** Sets the current match on top, and every match unless `all` is the array
+   *  painted since the last clear; a painted array is never mutated in place. */
   paint(all: readonly Range[], current: Range | null): void;
   /** Deletes both entries. */
   clear(): void;
@@ -25,14 +26,19 @@ export function highlightsSupported(): boolean {
 export function createPainter(): HighlightPainter | null {
   if (!highlightsSupported()) return null;
   const registry = CSS.highlights;
+  // A step passes the same array again; only a new one rebuilds every match.
+  let painted: readonly Range[] | null = null;
   return {
     paint(all, current) {
-      // add() per range: spreading thousands of ranges into the constructor
-      // can overflow the argument stack.
-      const every = new Highlight();
-      for (const range of all) every.add(range);
-      every.priority = 0;
-      registry.set(FIND_HIGHLIGHT, every);
+      if (all !== painted) {
+        // add() per range: spreading thousands of ranges into the constructor
+        // can overflow the argument stack.
+        const every = new Highlight();
+        for (const range of all) every.add(range);
+        every.priority = 0;
+        registry.set(FIND_HIGHLIGHT, every);
+        painted = all;
+      }
       if (current) {
         const top = new Highlight(current);
         top.priority = 1;
@@ -42,6 +48,7 @@ export function createPainter(): HighlightPainter | null {
       }
     },
     clear() {
+      painted = null;
       registry.delete(FIND_HIGHLIGHT);
       registry.delete(FIND_HIGHLIGHT_CURRENT);
     },

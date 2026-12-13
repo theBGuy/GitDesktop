@@ -1032,13 +1032,18 @@ export function FindingDetailView({
       !(pane === "error" && query.isError),
     rowPad: "px-4",
   });
+  const findPaneRef = find.paneRef;
+  const setPaneNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      hostRef(node);
+      findPaneRef(node);
+    },
+    [hostRef, findPaneRef],
+  );
   if (pane === "skeleton") {
     return (
       <div
-        ref={(node) => {
-          hostRef(node);
-          find.paneRef(node);
-        }}
+        ref={setPaneNode}
         tabIndex={-1}
         onKeyDown={find.onPaneKeyDown}
         className="space-y-3 p-4 outline-none"
@@ -1052,10 +1057,7 @@ export function FindingDetailView({
   if (pane === "offline") {
     return (
       <div
-        ref={(node) => {
-          hostRef(node);
-          find.paneRef(node);
-        }}
+        ref={setPaneNode}
         tabIndex={-1}
         onKeyDown={find.onPaneKeyDown}
         className="p-6 text-center text-sm text-muted-foreground outline-none"
@@ -1067,10 +1069,7 @@ export function FindingDetailView({
   if (pane === "error" && query.isError) {
     return (
       <div
-        ref={(node) => {
-          hostRef(node);
-          find.paneRef(node);
-        }}
+        ref={setPaneNode}
         tabIndex={-1}
         onKeyDown={find.onPaneKeyDown}
         className="flex flex-col items-center gap-3 p-6 text-center text-sm text-muted-foreground outline-none"
@@ -1092,10 +1091,7 @@ export function FindingDetailView({
   if (detail) {
     return (
       <div
-        ref={(node) => {
-          hostRef(node);
-          find.paneRef(node);
-        }}
+        ref={setPaneNode}
         tabIndex={-1}
         onKeyDown={find.onPaneKeyDown}
         className="flex h-full min-h-0 flex-col outline-none"
@@ -1123,10 +1119,7 @@ export function FindingDetailView({
 
   return (
     <div
-      ref={(node) => {
-        hostRef(node);
-        find.paneRef(node);
-      }}
+      ref={setPaneNode}
       tabIndex={-1}
       onKeyDown={find.onPaneKeyDown}
       className="p-6 text-center text-sm text-muted-foreground outline-none"

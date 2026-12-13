@@ -1080,6 +1080,12 @@ export const capabilities: Capability[] = [
   {
     group: "AI · agents & sessions",
     ai: true,
+    label:
+      "Find in page through an agent's replies in a session, plan or research run",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
     label: "Agent sessions — tabs, search & completion alerts",
   },
   {

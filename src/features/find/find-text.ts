@@ -44,6 +44,40 @@ export function isWordChar(codePoint: string): boolean {
 const FINAL_SIGMA = String.fromCodePoint(0x3c2);
 const SIGMA = String.fromCodePoint(0x3c3);
 
+/** Unicode simple case folds (CaseFolding.txt C + S) that `toLowerCase` misses,
+ *  each one UTF-16 unit to one: the micro sign folds to mu, long s to s. */
+export const SIMPLE_FOLDS: ReadonlyMap<string, string> = new Map(
+  [
+    [0xb5, 0x3bc],
+    [0x17f, 0x73],
+    [0x345, 0x3b9],
+    [0x3d0, 0x3b2],
+    [0x3d1, 0x3b8],
+    [0x3d5, 0x3c6],
+    [0x3d6, 0x3c0],
+    [0x3f0, 0x3ba],
+    [0x3f1, 0x3c1],
+    [0x3f5, 0x3b5],
+    [0x1c80, 0x432],
+    [0x1c81, 0x434],
+    [0x1c82, 0x43e],
+    [0x1c83, 0x441],
+    [0x1c84, 0x442],
+    [0x1c85, 0x442],
+    [0x1c86, 0x44a],
+    [0x1c87, 0x463],
+    [0x1c88, 0xa64b],
+    [0x1e9b, 0x1e61],
+    [0x1fbe, 0x3b9],
+    [0x1fd3, 0x390],
+    [0x1fe3, 0x3b0],
+    [0xfb05, 0xfb06],
+  ].map(([from, to]): [string, string] => [
+    String.fromCodePoint(from),
+    String.fromCodePoint(to),
+  ]),
+);
+
 /** Lower-cases code point by code point, keeping each one's length: a code
  *  point whose lower case has another length (U+0130) stays as it is, so every
  *  folded index still maps onto the same index of the text. Final sigma folds
@@ -51,7 +85,7 @@ const SIGMA = String.fromCodePoint(0x3c3);
 function fold(s: string): string {
   let out = "";
   for (const cp of s) {
-    const lower = cp.toLowerCase();
+    const lower = SIMPLE_FOLDS.get(cp) ?? cp.toLowerCase();
     if (lower === FINAL_SIGMA) out += SIGMA;
     else out += lower.length === cp.length ? lower : cp;
   }

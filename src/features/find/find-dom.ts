@@ -317,7 +317,9 @@ function separatesWords(el: Element, reader: StyleReader | null): boolean {
  *  Find never opens what hides text (closed `<details>`, `hidden="until-found"`).
  *  A `<br>` and every block entered or left start a new block, an empty one
  *  included; a drawn replaced element or form control (WORD_SEPARATOR_TAGS)
- *  breaks the text the same way on entry and exit. */
+ *  breaks the text the same way on entry and exit. Undrawn text that is not
+ *  blank is skipped and breaks the text too; undrawn blank text is read as
+ *  whitespace. */
 export function collectText(root: Element): CollectedText {
   return collect(root, false);
 }
@@ -381,12 +383,17 @@ function collect(root: Element, firstProse: boolean): CollectedText {
         if (el.localName === "pre") pre = true;
         if (invisible === null && !reader) invisible = inlineVisibility(el);
       }
+      // Undrawn non-blank text parts the words around it; an undrawn blank run
+      // is read as the whitespace it is.
       if (
-        reader
+        /\S/.test(text.data) &&
+        (reader
           ? !reader.drawsText(text.parentElement ?? body)
-          : (invisible ?? aboveInvisible)
-      )
+          : (invisible ?? aboveInvisible))
+      ) {
+        lineBreak = true;
         continue;
+      }
       if (firstProse && !/\S/.test(text.data)) continue;
       pieces.push({
         text: text.data,

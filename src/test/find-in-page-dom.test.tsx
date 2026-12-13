@@ -340,6 +340,44 @@ describe("where the webview has checkVisibility, the browser decides", () => {
     },
   );
 
+  it.each([
+    [
+      "the tag rules",
+      false,
+      'style="visibility: hidden"',
+      'style="visibility: visible"',
+      'style="display: none"',
+    ],
+    ["checkVisibility", true, 'class="vh"', 'class="vv"', 'class="nobox"'],
+  ])(
+    "invisible non-blank text parts the words around it (%s)",
+    (_, layout, hidden, visible, none) => {
+      if (layout) stubLayout();
+      const parted = rootWith(body(`<p>foo<span ${hidden}>gap</span>bar</p>`));
+      expect(found(parted, "foobar")).toEqual([]);
+      expect(found(parted, "foo")).toEqual(["foo"]);
+      expect(found(parted, "bar")).toEqual(["bar"]);
+      // A blank run is read as whitespace, beside other whitespace or alone.
+      for (const html of [
+        `<p>foo<span ${hidden}> </span>bar</p>`,
+        `<p>foo <span ${hidden}> </span>bar</p>`,
+      ]) {
+        const blank = rootWith(body(html));
+        expect(found(blank, "foo bar")).toHaveLength(1);
+        expect(found(blank, "foobar")).toEqual([]);
+      }
+      // Control: content with no box joins its neighbours.
+      const joined = rootWith(body(`<p>foo<span ${none}>gap</span>bar</p>`));
+      // The range spans the unrendered span, so its DOM text includes it.
+      expect(found(joined, "foobar")).toEqual(["foogapbar"]);
+      const nested = rootWith(
+        body(`<p>foo<span ${hidden}>gap<span ${visible}>mid</span></span></p>`),
+      );
+      expect(found(nested, "mid")).toEqual(["mid"]);
+      expect(found(nested, "foomid")).toEqual([]);
+    },
+  );
+
   it("skips text hidden by a class, a closed dialog or an HTML title", () => {
     const html = body(
       '<p>foo one</p><p class="nobox">foo two</p><dialog>foo three</dialog><title>foo four</title>',

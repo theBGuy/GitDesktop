@@ -26,7 +26,12 @@ import {
   resetFindStoreForTests,
   setPainterForTests,
 } from "@/features/find/find-store";
-import { highlightsSupported } from "@/features/find/highlight-registry";
+import {
+  createPainter,
+  FIND_HIGHLIGHT,
+  FIND_HIGHLIGHT_CURRENT,
+  highlightsSupported,
+} from "@/features/find/highlight-registry";
 import { useFindScope } from "@/features/find/use-find-scope";
 import { TabPanel } from "@/features/repository/TabPanel";
 import { CommandPalette } from "@/features/shortcuts/CommandPalette";
@@ -291,6 +296,56 @@ describe("find bar", () => {
     expect(status()).toHaveTextContent("3 of 3");
     await user.keyboard("{Enter}");
     expect(status()).toHaveTextContent("1 of 3");
+  });
+
+  it("a step repaints only the current match; a re-count or a reopen repaints every match", async () => {
+    class FakeHighlight extends Set<Range> {
+      priority = 0;
+      constructor(...ranges: Range[]) {
+        super(ranges);
+      }
+    }
+    const registry = { set: vi.fn(), delete: vi.fn() };
+    vi.stubGlobal("CSS", { highlights: registry });
+    vi.stubGlobal("Highlight", FakeHighlight);
+    try {
+      setPainterForTests(null);
+      let mark = 0;
+      const setsSinceMark = () => {
+        const names = registry.set.mock.calls.slice(mark).map((c) => c[0]);
+        mark = registry.set.mock.calls.length;
+        return new Set(names);
+      };
+      renderPane();
+      const user = await openWith("foo");
+      setsSinceMark();
+      await user.keyboard("{Enter}");
+      expect(status()).toHaveTextContent("2 of 3");
+      expect(setsSinceMark()).toEqual(new Set([FIND_HIGHLIGHT_CURRENT]));
+      await user.keyboard("{Backspace}");
+      expect(setsSinceMark()).toEqual(
+        new Set([FIND_HIGHLIGHT, FIND_HIGHLIGHT_CURRENT]),
+      );
+      await user.keyboard("{Escape}");
+      act(() => {
+        dispatchAction("find-in-page");
+      });
+      expect(setsSinceMark()).toEqual(
+        new Set([FIND_HIGHLIGHT, FIND_HIGHLIGHT_CURRENT]),
+      );
+      // The same array painted again after a clear repaints every match.
+      const painter = createPainter();
+      const ranges = [document.createRange()];
+      painter?.paint(ranges, ranges[0]);
+      painter?.clear();
+      setsSinceMark();
+      painter?.paint(ranges, ranges[0]);
+      expect(setsSinceMark()).toEqual(
+        new Set([FIND_HIGHLIGHT, FIND_HIGHLIGHT_CURRENT]),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("no matches and an empty query each disable previous / next with a reason", async () => {

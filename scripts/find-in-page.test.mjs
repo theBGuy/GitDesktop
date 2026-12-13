@@ -28,6 +28,7 @@ import {
   matchBrace,
   readable,
   srcEntries,
+  tagEnd,
 } from "./lib/ts-mask.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -355,6 +356,43 @@ test("control: an engine without the sigma fold misses final sigma", async () =>
   );
 });
 
+// Simple case folds toLowerCase misses: the micro sign and Greek mu, long s
+// and s.
+test("case folding: micro sign matches mu and long s matches s, Match case off only", () => {
+  for (const [text, query] of [
+    [cps(0x31, 0x30, 0xb5, 0x6d), cps(0x31, 0x30, 0x3bc, 0x6d)],
+    [cps(0x31, 0x30, 0x3bc, 0x6d), cps(0x31, 0x30, 0xb5, 0x6d)],
+    [cps(0x31, 0x30, 0xb5, 0x6d), cps(0x31, 0x30, 0x39c, 0x6d)],
+    [cps(0x6c, 0x61, 0x17f, 0x74), "last"],
+    ["LAST", cps(0x6c, 0x61, 0x17f, 0x74)],
+  ]) {
+    assert.equal(engine.findMatches(doc(block(text)), query, OFF).length, 1);
+    assert.equal(engine.findMatches(doc(block(text)), query, CASE).length, 0);
+  }
+});
+
+test("case folding: every simple-fold row keeps its length and offsets", () => {
+  assert.equal(engine.SIMPLE_FOLDS.size, 24);
+  for (const [from, to] of engine.SIMPLE_FOLDS) {
+    const name = from.codePointAt(0).toString(16);
+    assert.equal(from.length, 1, name);
+    assert.equal(to.length, 1, name);
+    assert.ok(new RegExp(to, "iu").test(from), name);
+    const spans = engine.findMatches(doc(block(`a${from}b`)), `a${to}b`, OFF);
+    assert.deepEqual(
+      spans,
+      [{ start: { piece: 0, offset: 0 }, end: { piece: 0, offset: 3 } }],
+      name,
+    );
+    const inner = engine.findMatches(doc(block(`x${from}y`)), to, OFF);
+    assert.deepEqual(
+      inner,
+      [{ start: { piece: 0, offset: 1 }, end: { piece: 0, offset: 2 } }],
+      name,
+    );
+  }
+});
+
 // The whitespace rule, each case with Match case off and on.
 const WHITESPACE_CASES = [
   ["two-space query, one-gap text", "foo bar", "foo  bar", 1],
@@ -549,15 +587,26 @@ function pinHighlightRules(registry, css) {
 }
 
 /** The selector is one class, and markdown.tsx carries it as a class token
- *  inside a string literal. */
+ *  inside a string literal in code: a hit counts only from a code string's
+ *  opening quote to its closing one. The mask keeps both quotes of every code
+ *  string and blanks the rest, so its quotes pair up in order. */
 function pinProseSelector(dom, markdown) {
   const selector = exportedString(dom, DOM_FILE, "FIND_PROSE_SELECTOR");
   const m = /^\.([A-Za-z][\w-]*)$/.exec(selector);
   assert.ok(m, `${DOM_FILE}: FIND_PROSE_SELECTOR must be one class`);
-  const token = new RegExp(`"(?:[^"\\n]*\\s)?${m[1]}(?:\\s[^"\\n]*)?"`);
-  assert.match(
-    markdown,
-    token,
+  const token = new RegExp(`"(?:[^"\\n]*\\s)?${m[1]}(?:\\s[^"\\n]*)?"`, "g");
+  const text = lf(markdown);
+  const quotes = [...maskNonCode(text, true).matchAll(/"/g)].map(
+    (q) => q.index,
+  );
+  assert.equal(quotes.length % 2, 0, `${MARKDOWN_FILE}: unpaired quote`);
+  const closeOf = new Map();
+  for (let i = 0; i < quotes.length; i += 2)
+    closeOf.set(quotes[i], quotes[i + 1]);
+  assert.ok(
+    [...text.matchAll(token)].some(
+      (hit) => closeOf.get(hit.index) === hit.index + hit[0].length - 1,
+    ),
     `${MARKDOWN_FILE}: no class string carries ${m[1]}`,
   );
 }
@@ -625,6 +674,18 @@ test("control: a renamed body class or selector fails the pin", () => {
   );
   assert.throws(() => pinProseSelector(dom, renamedClass));
   assert.throws(() => pinProseSelector(renamedSelector, markdown));
+  // The old name kept only in a comment does not count.
+  // A hit reaching from a code string's closing quote into a comment does not
+  // count either.
+  for (const tail of [
+    '// className="markdown-body"',
+    'const note = "x"; // was markdown-body "',
+    'f("x" /* markdown-body */ "y");',
+  ]) {
+    const inComment = `${renamedClass}\n${tail}\n`;
+    assert.ok(inComment.includes(tail), "control: no comment tail");
+    assert.throws(() => pinProseSelector(dom, inComment), tail);
+  }
 });
 
 test("an unreadable or empty source fails", () => {
@@ -758,30 +819,63 @@ function pinPaneHost(text, file) {
   assert.equal(calls.length, 1, `${file}: calls useFindScope( exactly once`);
   const bound = /\bconst\s+(\w+)\s*=\s*useFindScope\(/.exec(code);
   assert.ok(bound, `${file}: binds useFindScope's result`);
+  // The pane ref is read only on an element that also takes the pane keydown.
+  const paneTags = [
+    ...code.matchAll(
+      new RegExp(`\\bonKeyDown=\\{\\s*${bound[1]}\\.onPaneKeyDown\\s*\\}`, "g"),
+    ),
+  ].map((m) => {
+    const start = [...code.slice(0, m.index).matchAll(/<[A-Za-z][\w.]*/g)].at(
+      -1,
+    )?.index;
+    assert.ok(start !== undefined, `${file}: pane keydown outside a tag`);
+    return code.slice(start, tagEnd(code, start) + 1);
+  });
   for (const [member, wired] of Object.entries(wiringShapes(code, bound[1])))
     assert.ok(
-      wired.some((re) => re.test(code)),
+      (member === "paneRef" ? paneTags : [code]).some((text) =>
+        wired.some((re) => re.test(text)),
+      ),
       `${file}: .${member} is not wired`,
     );
 }
 
-/** Per member, the spellings that wire it (whitespace free): the pane ref as a
- *  JSX ref, or called inside a ref callback, directly or through one const
- *  alias; the search root as a JSX ref; the keydown as the pane's onKeyDown;
- *  the bar rendered as a JSX child. A bare read wires nothing. */
+/** Per member, the spellings that wire it (whitespace free): the pane ref
+ *  attached as a JSX ref, directly or through one const alias, or called with
+ *  its own parameter by an inline ref callback or by a `useCallback` const that
+ *  a JSX ref attaches; the search root as a JSX ref; the keydown as the pane's
+ *  onKeyDown; the bar rendered as a JSX child. A bare read or call wires
+ *  nothing. */
 function wiringShapes(code, find) {
   const alias = new RegExp(
     `\\bconst\\s+(\\w+)\\s*=\\s*${find}\\.paneRef\\s*;`,
   ).exec(code)?.[1];
-  const paneRef = [
-    new RegExp(`\\bref=\\{\\s*${find}\\.paneRef\\s*\\}`),
-    new RegExp(`\\b${find}\\.paneRef\\(`),
-  ];
-  if (alias)
-    paneRef.push(
-      new RegExp(`\\bref=\\{\\s*${alias}\\s*\\}`),
-      new RegExp(`\\b${alias}\\(`),
+  const target = alias ? `(?:${find}\\.paneRef|${alias})` : `${find}\\.paneRef`;
+  // A one-parameter arrow, its parameter the last capture group; its body
+  // starts right after the match.
+  const arrow = `\\(\\s*(\\w+)\\s*(?::[^)]*)?\\)\\s*=>\\s*`;
+  // Whether the arrow body at `at` calls the pane ref with `param`: anywhere in
+  // a braced body (bounded by brace matching), or as an expression body.
+  const passesParam = (text, at, param) => {
+    const call = `${target}\\(\\s*${param}\\s*\\)`;
+    if (text[at] !== "{") return new RegExp(`^${call}`).test(text.slice(at));
+    const close = matchBrace(text, at);
+    return close > at && new RegExp(`\\b${call}`).test(text.slice(at, close));
+  };
+  const arrows = (text, head) =>
+    [...text.matchAll(new RegExp(`${head}${arrow}`, "g"))].filter((m) =>
+      passesParam(text, m.index + m[0].length, m.at(-1)),
     );
+  const paneRef = [
+    new RegExp(`\\bref=\\{\\s*${target}\\s*\\}`),
+    { test: (text) => arrows(text, "\\bref=\\{\\s*").length > 0 },
+    {
+      test: (text) =>
+        arrows(code, "\\bconst\\s+(\\w+)\\s*=\\s*useCallback\\(\\s*").some(
+          (m) => new RegExp(`\\bref=\\{\\s*${m[1]}\\s*\\}`).test(text),
+        ),
+    },
+  ];
   return {
     paneRef,
     rootRef: [new RegExp(`\\bref=\\{\\s*${find}\\.rootRef\\s*\\}`)],
@@ -871,6 +965,42 @@ test("control: a host missing a member or the call, or an unwired input, fails",
     const mutated = replaceOnce(host, from, to);
     assert.throws(() => pinPaneHost(mutated, "control"), from);
   }
+  // A ref no longer attached fails though a standalone call remains: a direct
+  // ref, an inline ref callback, and a composed callback no ref attaches.
+  for (const [file, from, to] of [
+    [
+      "src/features/help/HelpScreen.tsx",
+      "ref={find.paneRef}",
+      "data-x={find.paneRef}",
+    ],
+    [
+      "src/features/issues/RemoteIssueView.tsx",
+      "ref={(node) => {",
+      "data-x={(node) => {",
+    ],
+    ["src/features/tags/TagDetailView.tsx", "ref={setReleaseRoot}", ""],
+  ]) {
+    const mutated = `${replaceOnce(readSource(file), from, to)}\nfind.paneRef(null);\n`;
+    assert.throws(() => pinPaneHost(mutated, file), file);
+  }
+  // The ref moved to an inner element, away from the pane keydown, fails.
+  const help = "src/features/help/HelpScreen.tsx";
+  const moved = replaceOnce(
+    replaceOnce(readSource(help), "ref={find.paneRef}", ""),
+    "{find.bar}",
+    "<div ref={find.paneRef} />{find.bar}",
+  );
+  assert.throws(() => pinPaneHost(moved, help), "ref on an inner element");
+  // Positive: a composed ref with an expression body, or with an inner block
+  // before the call, still wires.
+  const finding = "src/features/security-findings/FindingDetailView.tsx";
+  const composedBody =
+    "=> {\n      hostRef(node);\n      findPaneRef(node);\n    },";
+  for (const to of [
+    "=> findPaneRef(node),",
+    "=> {\n      if (node) {\n        hostRef(node);\n      }\n      findPaneRef(node);\n    },",
+  ])
+    pinPaneHost(replaceOnce(readSource(finding), composedBody, to), finding);
   for (const file of FILTER_INPUTS) {
     const mutated = replaceOnce(
       readSource(file),
