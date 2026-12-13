@@ -4,10 +4,18 @@ import {
   SparkleIcon,
 } from "@phosphor-icons/react";
 import { AnimatePresence, m } from "motion/react";
-import { useEffect, useRef, useState } from "react";
+import {
+  type MouseEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { quickTransition } from "@/lib/motion";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
 import { AgentNarration } from "./AgentNarration";
@@ -41,6 +49,7 @@ export function SessionConversation({
   const resume = useSessionsStore((s) => s.resume);
   const busy = useSessionsStore((s) => s.busyId === session.id);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const paneEl = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<SessionComposerHandle>(null);
   // With the terminal dock open below it, the bottom bar sits mid-window, clear
   // of the toasts' corner, so lifting them would only strand them.
@@ -58,6 +67,14 @@ export function SessionConversation({
   // its place around them, or its bottom while it sits there or `jumping`
   // animates it there (read from the column at the switch, never `stick`).
   const column = useColumnLayoutAnchor(scrollRef, jumping);
+  // One scope for the whole conversation, live while the agent streams: only
+  // the agent's rendered Markdown is searched, never the prompts or tool rows.
+  const visitKey = useRepoVisitKey(repoPath);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:${session.id}`,
+    available: true,
+    rowPad: "px-3",
+  });
 
   const last = session.turns[session.turns.length - 1];
   // A cheap signature of everything that grows during streaming, so the
@@ -66,17 +83,36 @@ export function SessionConversation({
   const streamSig = `${session.turns.length}:${last?.narration.length ?? 0}:${last?.segments?.length ?? 0}:${last?.statusText ?? ""}:${last?.status ?? ""}`;
   const prevLen = useRef(session.turns.length);
 
+  // The reader ends a find with the follow state of their last choice while the
+  // bar was open (Latest clicked = following), else the one they had at open,
+  // applied at the close; null while no bar has opened since the last close.
+  const followOnClose = useRef<boolean | null>(null);
+  // Where the close left the column: removing the bar grows the viewport, and
+  // the scroll event its clamp fires is not the reader's.
+  const closedTop = useRef<number | null>(null);
+
   const onScroll = () => {
     const el = scrollRef.current;
-    if (!el || jumping.current) return;
+    // While find is open the follow state stays as the bar found it: a
+    // match's reveal is not the reader choosing to follow or to stop.
+    if (!el || jumping.current || find.open) return;
+    const closed = closedTop.current;
+    closedTop.current = null;
+    if (closed === el.scrollTop) return;
     const bottom = atColumnBottom(el);
     stick.current = bottom;
     setAtBottom(bottom);
   };
 
-  const jumpToLatest = () => {
+  const jumpToLatest = (e: MouseEvent<HTMLButtonElement>) => {
+    // The button leaves with this click, so focus it held moves to the pane
+    // root, where the pane's keys (Escape closing find) still answer.
+    if (e.currentTarget.contains(document.activeElement)) {
+      paneEl.current?.focus({ preventScroll: true });
+    }
     const el = scrollRef.current;
     if (!el) return;
+    if (find.open) followOnClose.current = true;
     stick.current = true;
     setAtBottom(true);
     const reduce = window.matchMedia(
@@ -107,11 +143,44 @@ export function SessionConversation({
     prevLen.current = session.turns.length;
     // The jump to a new turn outranks a hold on the place the reader had.
     if (grew) column.release();
-    if (stick.current || grew) el.scrollTop = el.scrollHeight;
+    // A reader with find open is reading, not following: output streams in
+    // below without moving a revealed match until the bar closes.
+    if (grew || (stick.current && !find.open)) el.scrollTop = el.scrollHeight;
   }, [streamSig]);
 
+  // The open edge reads the follow state before the reveal scroll reaches
+  // onScroll; a following close scrolls to the bottom itself, since output that
+  // grew meanwhile fired no scroll to show Latest.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs on the bar's open and close edges only
+  useLayoutEffect(() => {
+    if (find.open) {
+      followOnClose.current = stick.current;
+      return;
+    }
+    const follow = followOnClose.current;
+    followOnClose.current = null;
+    const el = scrollRef.current;
+    if (follow === null || !el) return;
+    if (follow) {
+      column.release();
+      stick.current = true;
+      setAtBottom(true);
+      el.scrollTop = el.scrollHeight;
+    }
+    closedTop.current = el.scrollTop;
+  }, [find.open]);
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div
+      ref={(node) => {
+        paneEl.current = node;
+        find.paneRef(node);
+      }}
+      tabIndex={-1}
+      onKeyDown={find.onPaneKeyDown}
+      className="flex min-h-0 flex-1 flex-col outline-none"
+    >
+      {find.bar}
       <div className="relative min-h-0 flex-1">
         {/* Positioned: the column anchor measures step boxes by their offset
             chain up to this element, which must sit on that chain. */}
@@ -121,7 +190,10 @@ export function SessionConversation({
           className="relative h-full overflow-y-auto"
         >
           <ColumnLayoutAnchorContext value={column}>
-            <div className="mx-auto flex max-w-3xl flex-col gap-6 p-4">
+            <div
+              ref={find.rootRef}
+              className="mx-auto flex max-w-3xl flex-col gap-6 p-4"
+            >
               {session.turns.map((turn, i) => (
                 <TurnView
                   key={`${i}:${turn.prompt.slice(0, 32)}`}

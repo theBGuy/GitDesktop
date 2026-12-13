@@ -41,18 +41,22 @@ function readSource(rel) {
 
 const ENGINE_FILE = "src/features/find/find-text.ts";
 
-/** find-text.ts with `mutate` applied to its source, type-stripped and loaded
- *  as a data: module. */
+/** Line endings folded to LF, so a mutation anchor written with `\n` matches
+ *  a CRLF checkout too. */
+const lf = (text) => text.replace(/\r\n/g, "\n");
+
+/** find-text.ts with `mutate` applied to its LF-folded source, type-stripped
+ *  and loaded as a data: module. */
 async function mutatedEngine(mutate) {
-  const source = mutate(readSource(ENGINE_FILE));
+  const source = mutate(lf(readSource(ENGINE_FILE)));
   const js = stripTypeScriptTypes(source);
   return import(`data:text/javascript,${encodeURIComponent(js)}`);
 }
 
-/** Replaces exactly one occurrence of `from`; fails when there is none or
- *  more, so a control never runs against an unmutated engine. */
+/** Replaces exactly one occurrence of `from` in the LF-folded source; fails
+ *  when there is none or more, so a control never runs unmutated. */
 function replaceOnce(source, from, to) {
-  const parts = source.split(from);
+  const parts = lf(source).split(lf(from));
   assert.equal(parts.length, 2, `expected one "${from}" in the source`);
   return parts.join(to);
 }
@@ -276,6 +280,79 @@ test("whole word: a rejected candidate advances one code point", () => {
       .map((s) => s.start.offset),
     [5],
   );
+  // The valid match overlaps the rejected `xa-a` candidate's own text: an
+  // engine skipping the whole candidate never sees it.
+  assert.deepEqual(
+    engine
+      .findMatches(doc(block("xa-a-a")), "a-a", WORD)
+      .map((s) => s.start.offset),
+    [3],
+  );
+});
+
+test("control: skipping a whole rejected candidate misses the overlap", async () => {
+  const skipping = await mutatedEngine((source) =>
+    replaceOnce(
+      source,
+      "from = at + firstCodePoint(hay.slice(at, at + 2)).length;",
+      "from = end;",
+    ),
+  );
+  assert.equal(
+    skipping.findMatches(doc(block("xa-a-a")), "a-a", WORD).length,
+    0,
+  );
+});
+
+// Greek sigma: per-code-point lower-casing keeps final sigma apart.
+const CAP_SIGMA = cps(0x3a3);
+const FINAL = cps(0x3c2);
+const SMALL_SIGMA = cps(0x3c3);
+const LOGO = cps(0x3bb, 0x3bf, 0x3b3, 0x3bf);
+const CAP_LOGO = cps(0x39b, 0x39f, 0x393, 0x39f);
+
+test("case folding: final sigma matches capital and small sigma", () => {
+  for (const [text, query] of [
+    [`${CAP_LOGO}${CAP_SIGMA}`, `${LOGO}${FINAL}`],
+    [`${LOGO}${FINAL}`, `${CAP_LOGO}${CAP_SIGMA}`],
+    [`${LOGO}${SMALL_SIGMA}`, `${LOGO}${FINAL}`],
+  ])
+    assert.equal(
+      engine.findMatches(doc(block(text)), query, OFF).length,
+      1,
+      `${text} / ${query}`,
+    );
+  assert.equal(
+    engine.findMatches(
+      doc(block(`${LOGO}${SMALL_SIGMA}`)),
+      `${LOGO}${FINAL}`,
+      CASE,
+    ).length,
+    0,
+  );
+  assert.equal(
+    engine.findMatches(doc(block(`${LOGO}${FINAL}`)), `${LOGO}${FINAL}`, CASE)
+      .length,
+    1,
+  );
+});
+
+test("control: an engine without the sigma fold misses final sigma", async () => {
+  const plain = await mutatedEngine((source) =>
+    replaceOnce(
+      source,
+      "if (lower === FINAL_SIGMA) out += SIGMA;\n    else ",
+      "",
+    ),
+  );
+  assert.equal(
+    plain.findMatches(
+      doc(block(`${CAP_LOGO}${CAP_SIGMA}`)),
+      `${LOGO}${FINAL}`,
+      OFF,
+    ).length,
+    0,
+  );
 });
 
 // The whitespace rule, each case with Match case off and on.
@@ -401,6 +478,39 @@ test("revealDelta: zero inside, minimal outside, start first when too tall", () 
   assert.equal(engine.revealDelta(150, 400, 0, 100, 8), 142);
 });
 
+// [start, end, viewStart, viewEnd, margin] -> delta, then the shown span.
+const REVEAL_EDGES = [
+  // Fits, but not with the whole margin: the margin shrinks, never the match.
+  ["end clipped, room for 10 a side", [30, 110, 0, 100, 24], 20],
+  ["start clipped, room for 10 a side", [-50, 30, 0, 100, 24], -60],
+  ["exactly the view's height, below", [20, 120, 0, 100, 24], 20],
+  ["exactly the view's height, above", [-20, 80, 0, 100, 24], -20],
+  ["room for the whole margin", [150, 160, 0, 100, 24], 84],
+  ["an offset view", [230, 310, 200, 300, 24], 20],
+  // Taller than the view: its start lines up `margin` below the view's start.
+  ["taller, below", [150, 400, 0, 100, 24], 126],
+  ["taller, straddling", [-50, 150, 0, 100, 24], -74],
+  // A view shorter than two margins: the start lands half the view below its
+  // start, so it is never left outside.
+  ["taller than a short view, below it", [24, 111, 0, 20, 24], 14],
+  ["taller than a short view, above it", [-100, 50, 0, 20, 24], -110],
+];
+
+for (const [name, args, delta] of REVEAL_EDGES) {
+  test(`revealDelta: ${name}`, () => {
+    const [start, end, viewStart, viewEnd] = args;
+    const got = engine.revealDelta(...args);
+    assert.equal(got, delta);
+    if (end - start <= viewEnd - viewStart) {
+      assert.ok(start - got >= viewStart, "start shown");
+      assert.ok(end - got <= viewEnd, "end shown");
+    } else {
+      assert.ok(start - got >= viewStart, "start shown");
+      assert.ok(start - got < viewEnd, "start inside the view");
+    }
+  });
+}
+
 // ---------------------------------------------------------------- group 3
 
 const REGISTRY_FILE = "src/features/find/highlight-registry.ts";
@@ -421,8 +531,20 @@ function pinHighlightRules(registry, css) {
   const plainCss = css.replace(/\/\*[\s\S]*?\*\//g, "");
   for (const name of ["FIND_HIGHLIGHT", "FIND_HIGHLIGHT_CURRENT"]) {
     const value = exportedString(registry, REGISTRY_FILE, name);
-    const rules = plainCss.split(`::highlight(${value})`).length - 1;
-    assert.equal(rules, 1, `${CSS_FILE}: expected one ::highlight(${value})`);
+    const parts = plainCss.split(`::highlight(${value})`);
+    assert.equal(
+      parts.length - 1,
+      1,
+      `${CSS_FILE}: expected one ::highlight(${value})`,
+    );
+    // Every match carries a cue beyond colour: its rule draws an underline.
+    const body = /^\s*\{([^}]*)\}/.exec(parts[1]);
+    assert.ok(body, `${CSS_FILE}: ::highlight(${value}) needs a rule body`);
+    assert.match(
+      body[1],
+      /(?:^|[;\s])text-decoration\s*:\s*underline\b/,
+      `${CSS_FILE}: ::highlight(${value}) must underline`,
+    );
   }
 }
 
@@ -444,28 +566,47 @@ test("the highlight names match their App.css rules", () => {
   pinHighlightRules(readSource(REGISTRY_FILE), readSource(CSS_FILE));
 });
 
+test("control: a highlight rule without its underline fails the pin", () => {
+  const registry = readSource(REGISTRY_FILE);
+  const css = readSource(CSS_FILE);
+  for (const name of ["gd-find", "gd-find-current"]) {
+    const header = `::highlight(${name}) {`;
+    const at = css.indexOf(header);
+    assert.ok(at >= 0, `${CSS_FILE}: no ${header}`);
+    const close = css.indexOf("}", at);
+    const rule = css.slice(at, close);
+    assert.ok(rule.includes("text-decoration: underline;"), name);
+    const stripped = rule.replace("text-decoration: underline;", "");
+    assert.throws(
+      () =>
+        pinHighlightRules(
+          registry,
+          css.slice(0, at) + stripped + css.slice(close),
+        ),
+      name,
+    );
+  }
+});
+
 test("control: a renamed or commented-out rule fails the pin", () => {
   const registry = readSource(REGISTRY_FILE);
   const css = readSource(CSS_FILE);
-  assert.throws(() =>
-    pinHighlightRules(
-      registry,
-      replaceOnce(css, "::highlight(gd-find-current)", "::highlight(gd-other)"),
-    ),
+  // Each mutation is made (and asserted) outside the throws, so a missing
+  // anchor fails the control instead of passing it.
+  const renamed = replaceOnce(
+    css,
+    "::highlight(gd-find-current)",
+    "::highlight(gd-other)",
   );
-  assert.throws(() =>
-    pinHighlightRules(
-      registry,
-      replaceOnce(
-        css,
-        "::highlight(gd-find) {",
-        "/* ::highlight(gd-find) */ .x {",
-      ),
-    ),
+  const commented = replaceOnce(
+    css,
+    "::highlight(gd-find) {",
+    "/* ::highlight(gd-find) */ .x {",
   );
-  assert.throws(() =>
-    pinHighlightRules(replaceOnce(registry, '"gd-find"', '"gd-found"'), css),
-  );
+  const otherName = replaceOnce(registry, '"gd-find"', '"gd-found"');
+  assert.throws(() => pinHighlightRules(registry, renamed));
+  assert.throws(() => pinHighlightRules(registry, commented));
+  assert.throws(() => pinHighlightRules(otherName, css));
 });
 
 test("FIND_PROSE_SELECTOR matches the class markdown.tsx puts on its body", () => {
@@ -475,18 +616,15 @@ test("FIND_PROSE_SELECTOR matches the class markdown.tsx puts on its body", () =
 test("control: a renamed body class or selector fails the pin", () => {
   const dom = readSource(DOM_FILE);
   const markdown = readSource(MARKDOWN_FILE);
-  assert.throws(() =>
-    pinProseSelector(
-      dom,
-      markdown.replaceAll("markdown-body", "markdown-root"),
-    ),
+  const renamedClass = markdown.replaceAll("markdown-body", "markdown-root");
+  assert.notEqual(renamedClass, markdown, "markdown.tsx: no markdown-body");
+  const renamedSelector = replaceOnce(
+    dom,
+    '".markdown-body"',
+    '".markdown-bodies"',
   );
-  assert.throws(() =>
-    pinProseSelector(
-      replaceOnce(dom, '".markdown-body"', '".markdown-bodies"'),
-      markdown,
-    ),
-  );
+  assert.throws(() => pinProseSelector(dom, renamedClass));
+  assert.throws(() => pinProseSelector(renamedSelector, markdown));
 });
 
 test("an unreadable or empty source fails", () => {
@@ -529,6 +667,14 @@ function findKeyGuard(source) {
 function pinFindKeyGuard(source) {
   const { condition, block } = findKeyGuard(source);
   assert.match(condition, /\bisWindows\b/, "the guard is Windows only");
+  // `mod` also reads Meta: with the Windows key held the chord is not one of
+  // the webview's five.
+  assert.match(condition, /!\s*e\.metaKey\b/, "the guard needs Meta up");
+  assert.doesNotMatch(
+    condition,
+    /\|\|/,
+    "the guard's condition is one conjunction",
+  );
   assert.match(block, /\be\.preventDefault\(\)/, "the guard prevents");
   assert.doesNotMatch(
     `${condition}\n${block}`,
@@ -549,21 +695,27 @@ test("the find-key guard only prevents, over exactly the five find chords", () =
 
 test("control: a stop spelling, an early return or a changed key set fails", () => {
   const source = readSource(HOTKEYS_FILE);
-  const prevent = 'NATIVE_FIND_KEYS.has(eventToBinding(e) ?? "")) {';
+  // Inserts right after the guard's opening brace.
+  const at = source.indexOf("{", source.indexOf("NATIVE_FIND_KEYS.has(")) + 1;
+  assert.ok(at > 0, "control: the guard's block was not found");
   for (const insert of [
     "e.stopPropagation();",
     "e.cancelBubble = true;",
     "return;",
   ])
     assert.throws(() =>
-      pinFindKeyGuard(replaceOnce(source, prevent, `${prevent}\n${insert}`)),
+      pinFindKeyGuard(`${source.slice(0, at)}\n${insert}${source.slice(at)}`),
     );
-  assert.throws(() =>
-    pinFindKeyGuard(replaceOnce(source, '"mod+shift+g",', '"mod+shift+h",')),
-  );
-  assert.throws(() =>
-    pinFindKeyGuard(replaceOnce(source, "isWindows && NATIVE", "NATIVE")),
-  );
+  // The F7 guard above this one reads Meta too: the anchor takes the next line.
+  const meta = "!e.metaKey &&\n      NATIVE_FIND_KEYS.has(";
+  const mutations = [
+    ['"mod+shift+g",', '"mod+shift+h",'],
+    ["isWindows &&", ""],
+    [meta, "NATIVE_FIND_KEYS.has("],
+    [meta, "(!e.metaKey || e.ctrlKey) &&\n      NATIVE_FIND_KEYS.has("],
+  ].map(([from, to]) => replaceOnce(source, from, to));
+  for (const mutated of mutations)
+    assert.throws(() => pinFindKeyGuard(mutated));
 });
 
 // ---------------------------------------------------------------- group 2
@@ -583,11 +735,18 @@ const PANE_HOSTS = [
   "src/features/pulls/LocalPrView.tsx",
   "src/features/issues/LocalIssueView.tsx",
   "src/features/issues/JiraIssueView.tsx",
+  "src/features/explore/ExploreDetail.tsx",
+  "src/features/sessions/SessionConversation.tsx",
+  "src/features/security-findings/FindingDetailView.tsx",
+  "src/features/research/ResearchView.tsx",
+  "src/features/plan/PlanView.tsx",
 ];
 const FILTER_INPUTS = [
   "src/features/conversations/ConversationListPanel.tsx",
   "src/features/tags/TagsPanel.tsx",
   "src/features/discussions/DiscussionsPanel.tsx",
+  "src/features/security-findings/FindingsPanel.tsx",
+  "src/features/sessions/SessionList.tsx",
 ];
 const SCOPE_MEMBERS = ["paneRef", "rootRef", "onPaneKeyDown", "bar"];
 
@@ -599,12 +758,38 @@ function pinPaneHost(text, file) {
   assert.equal(calls.length, 1, `${file}: calls useFindScope( exactly once`);
   const bound = /\bconst\s+(\w+)\s*=\s*useFindScope\(/.exec(code);
   assert.ok(bound, `${file}: binds useFindScope's result`);
-  for (const member of SCOPE_MEMBERS)
-    assert.match(
-      code,
-      new RegExp(`\\b${bound[1]}\\.${member}\\b`),
-      `${file}: reads .${member}`,
+  for (const [member, wired] of Object.entries(wiringShapes(code, bound[1])))
+    assert.ok(
+      wired.some((re) => re.test(code)),
+      `${file}: .${member} is not wired`,
     );
+}
+
+/** Per member, the spellings that wire it (whitespace free): the pane ref as a
+ *  JSX ref, or called inside a ref callback, directly or through one const
+ *  alias; the search root as a JSX ref; the keydown as the pane's onKeyDown;
+ *  the bar rendered as a JSX child. A bare read wires nothing. */
+function wiringShapes(code, find) {
+  const alias = new RegExp(
+    `\\bconst\\s+(\\w+)\\s*=\\s*${find}\\.paneRef\\s*;`,
+  ).exec(code)?.[1];
+  const paneRef = [
+    new RegExp(`\\bref=\\{\\s*${find}\\.paneRef\\s*\\}`),
+    new RegExp(`\\b${find}\\.paneRef\\(`),
+  ];
+  if (alias)
+    paneRef.push(
+      new RegExp(`\\bref=\\{\\s*${alias}\\s*\\}`),
+      new RegExp(`\\b${alias}\\(`),
+    );
+  return {
+    paneRef,
+    rootRef: [new RegExp(`\\bref=\\{\\s*${find}\\.rootRef\\s*\\}`)],
+    onPaneKeyDown: [
+      new RegExp(`\\bonKeyDown=\\{\\s*${find}\\.onPaneKeyDown\\s*\\}`),
+    ],
+    bar: [new RegExp(`[>}\\s]\\{\\s*${find}\\.bar\\s*\\}`)],
+  };
 }
 
 function pinFilterInput(text, file) {
@@ -618,8 +803,9 @@ function pinFilterInput(text, file) {
   );
 }
 
-/** Files outside the find module and the tests that call either hook. */
-function hookCallers() {
+/** Files outside the find module and the tests that call either hook;
+ *  `overrides` swaps a file's text (a control's mutation). */
+function hookCallers(overrides = {}) {
   const found = [];
   let scanned = 0;
   for (const [rel, text] of srcEntries(
@@ -628,7 +814,10 @@ function hookCallers() {
       !rel.startsWith("src/features/find/") && !rel.startsWith("src/test/"),
   )) {
     scanned++;
-    const code = maskNonCode(readable(rel, text), rel.endsWith(".tsx"));
+    const code = maskNonCode(
+      readable(rel, overrides[rel] ?? text),
+      rel.endsWith(".tsx"),
+    );
     if (/\buseFind(?:Scope|FromFilter)\(/.test(code)) found.push(rel);
   }
   assert.ok(scanned > 100, `scanned only ${scanned} files under src/`);
@@ -649,25 +838,407 @@ test("no file outside the roster calls either hook", () => {
 
 test("control: a host missing a member or the call, or an unwired input, fails", () => {
   const host = readSource(PANE_HOSTS[0]);
-  for (const member of SCOPE_MEMBERS)
-    assert.throws(() =>
-      pinPaneHost(host.replaceAll(`find.${member}`, "find.other"), "control"),
+  for (const member of SCOPE_MEMBERS) {
+    const mutated = host.replaceAll(`find.${member}`, "find.other");
+    assert.notEqual(mutated, host, `control: no find.${member} to rename`);
+    assert.throws(() => pinPaneHost(mutated, "control"));
+  }
+  // A member still read but no longer wired fails, in every host.
+  const unwire = {
+    paneRef: [
+      [/\bref=\{(\s*(?:find\.paneRef|findPaneRef)\s*)\}/g, "data-x={$1}"],
+      [/\b(find\.paneRef|findPaneRef)\(/g, "void $1; ("],
+    ],
+    rootRef: [[/\bref=\{(\s*find\.rootRef\s*)\}/g, "data-x={$1}"]],
+    onPaneKeyDown: [
+      [/\bonKeyDown=\{(\s*find\.onPaneKeyDown\s*)\}/g, "onKeyUp={$1}"],
+    ],
+    bar: [[/\{(\s*find\.bar\s*)\}/g, "{void $1}"]],
+  };
+  for (const file of PANE_HOSTS) {
+    const text = readSource(file);
+    for (const member of SCOPE_MEMBERS) {
+      let mutated = text;
+      for (const [re, to] of unwire[member]) mutated = mutated.replace(re, to);
+      assert.notEqual(mutated, text, `${file}: no ${member} wiring to unwire`);
+      assert.throws(() => pinPaneHost(mutated, file), `${file}: ${member}`);
+    }
+  }
+  for (const [from, to] of [
+    ["useFindScope(", "useOtherScope("],
+    ["= useFindScope(", "= useOtherScope(\n// useFindScope("],
+  ]) {
+    const mutated = replaceOnce(host, from, to);
+    assert.throws(() => pinPaneHost(mutated, "control"), from);
+  }
+  for (const file of FILTER_INPUTS) {
+    const mutated = replaceOnce(
+      readSource(file),
+      "onKeyDown={findFromFilter}",
+      "",
     );
-  assert.throws(() =>
-    pinPaneHost(host.replace("useFindScope(", "useOtherScope("), "control"),
-  );
-  assert.throws(() =>
-    pinPaneHost(
-      host.replace("= useFindScope(", "= useOtherScope(\n// useFindScope("),
-      "control",
-    ),
-  );
-  const input = readSource(FILTER_INPUTS[0]);
-  assert.throws(() =>
-    pinFilterInput(
-      replaceOnce(input, "onKeyDown={findFromFilter}", ""),
-      "control",
-    ),
-  );
+    assert.throws(() => pinFilterInput(mutated, file), file);
+  }
   assert.throws(() => pinFilterInput("", "control"));
+});
+
+// Every file under src/ that imports the Markdown component (under any local
+// name, as a namespace, or through a re-export under another name) is a pane
+// host, sits under one (a host reaches it through its static or lazy imports),
+// or is a named non-adopter.
+const UNDER_HOST = {
+  "src/components/markdown-editor.tsx": "src/features/pulls/RemotePrView.tsx",
+  "src/features/conversations/LocalComment.tsx":
+    "src/features/pulls/LocalPrView.tsx",
+  "src/features/conversations/Thread.tsx":
+    "src/features/pulls/RemotePrView.tsx",
+  "src/features/pulls/PendingReviewBar.tsx":
+    "src/features/pulls/RemotePrView.tsx",
+  "src/features/pulls/PrReviewPanel.tsx": "src/features/pulls/RemotePrView.tsx",
+  "src/features/pulls/ReviewHistory.tsx": "src/features/pulls/RemotePrView.tsx",
+  "src/features/pulls/ReviewThreads.tsx": "src/features/pulls/RemotePrView.tsx",
+  "src/features/pulls/ThoughtsDisclosure.tsx":
+    "src/features/pulls/RemotePrView.tsx",
+  "src/features/sessions/AgentNarration.tsx":
+    "src/features/sessions/SessionConversation.tsx",
+  "src/features/sessions/AgentTranscript.tsx":
+    "src/features/sessions/SessionConversation.tsx",
+};
+const NON_ADOPTERS = {
+  "src/features/actions/DebugJobDialog.tsx": "a dialog over a CI log",
+  "src/features/automations/AutomationResultDialog.tsx":
+    "a dialog showing one automation result",
+  "src/features/diff/MarkdownPreview.tsx":
+    "the diff pane's preview; diff find is a separate surface",
+  "src/features/projects/BoardCard.tsx": "a board card, not a reading pane",
+  "src/features/projects/ProjectStatusStrip.tsx":
+    "a one-update strip over the board",
+  "src/features/projects/TableCell.tsx": "a table cell, not a reading pane",
+  "src/features/pulls/CommitComments.tsx":
+    "commit comments in History and Compare, beside a diff",
+  "src/features/updates/WhatsNew.tsx": "the release-notes dialog",
+};
+
+const NOT_MEMBER = "(?<![\\w$.])";
+const MODULE_STATEMENT = new RegExp(
+  `${NOT_MEMBER}(import|export)(?![\\w$])\\s*([\\w$\\s{},*]*?)\\s*\\bfrom\\s*(?=["'])`,
+  "g",
+);
+const SIDE_EFFECT_IMPORT = new RegExp(
+  `${NOT_MEMBER}import(?![\\w$])\\s*(?=["'])`,
+  "g",
+);
+const LOCAL_EXPORT = new RegExp(
+  `${NOT_MEMBER}export(?![\\w$])\\s*(type\\s+)?\\{([\\w$\\s,]*)\\}(?!\\s*from\\b)`,
+  "g",
+);
+const DYNAMIC_IMPORT = new RegExp(`${NOT_MEMBER}import\\s*\\(\\s*`, "g");
+
+/** `{ a, b as c, type d }` as `{ imported, local }` pairs, type-only ones
+ *  dropped. */
+function namedBindings(list) {
+  const out = [];
+  for (const part of list.split(",")) {
+    const words = part.trim().split(/\s+/).filter(Boolean);
+    if (!words.length || words[0] === "type") continue;
+    out.push({ imported: words[0], local: words.at(-1) });
+  }
+  return out;
+}
+
+/** An import or `export … from` clause: its named bindings, its namespace
+ *  name, and whether it is a bare `*`; null when the clause is type-only. */
+function clauseOf(clause) {
+  if (/^type\s+\S/.test(clause)) return null;
+  const braces = /\{([^}]*)\}/.exec(clause);
+  const names = braces ? namedBindings(braces[1]) : [];
+  const outside = clause.replace(/\{[^}]*\}/, "");
+  const namespace = /\*\s*as\s+([\w$]+)/.exec(outside)?.[1] ?? null;
+  const fallback = /^\s*([\w$]+)\s*(?:,|$)/.exec(outside)?.[1];
+  if (fallback) names.push({ imported: "default", local: fallback });
+  if (!names.length && !namespace && braces && /\btype\b/.test(braces[1]))
+    return null;
+  return { names, namespace, star: /\*/.test(outside) };
+}
+
+/** One file's imports and re-exports, read from its masked code (comments
+ *  and string bodies blanked, the quotes kept) with each specifier sliced from
+ *  the text at the same offsets. Type-only forms are dropped, and a dynamic
+ *  import whose path isn't one literal is reported, since it can't be followed. */
+function moduleRefs(rel, plain) {
+  const code = maskNonCode(plain, rel.endsWith(".tsx"));
+  const quoted = (at) => {
+    const end = code.indexOf(code[at], at + 1);
+    assert.ok(end > at, `${rel}: unclosed specifier at ${at}`);
+    return { spec: plain.slice(at + 1, end), end };
+  };
+  const refs = [];
+  for (const m of code.matchAll(MODULE_STATEMENT)) {
+    const clause = clauseOf(m[2].trim());
+    if (!clause) continue;
+    const { spec } = quoted(m.index + m[0].length);
+    refs.push({ kind: m[1], spec, ...clause });
+  }
+  for (const m of code.matchAll(SIDE_EFFECT_IMPORT)) {
+    const { spec } = quoted(m.index + m[0].length);
+    refs.push({
+      kind: "import",
+      spec,
+      names: [],
+      namespace: null,
+      star: false,
+    });
+  }
+  let variableImport = false;
+  for (const m of code.matchAll(DYNAMIC_IMPORT)) {
+    if (/\btypeof\s*$/.test(code.slice(0, m.index))) continue;
+    const at = m.index + m[0].length;
+    const { spec, end } = /["'`]/.test(code[at])
+      ? quoted(at)
+      : { spec: null, end: at };
+    const tail = /^\s*[),]/.test(code.slice(end + 1));
+    if (spec === null || spec.includes("${") || !tail) variableImport = true;
+    else refs.push({ kind: "import", spec, dynamic: true, names: [] });
+  }
+  const localExports = [];
+  for (const m of code.matchAll(LOCAL_EXPORT))
+    if (!m[1]) localExports.push(...namedBindings(m[2]));
+  return { refs, localExports, variableImport };
+}
+
+/** The src/ file a relative or `@/` specifier names, or null. */
+function resolveSpec(files, rel, spec) {
+  if (!/^(?:@\/|\.{1,2}\/)/.test(spec)) return null;
+  const base = spec.startsWith("@/")
+    ? `src/${spec.slice(2)}`
+    : join(dirname(rel), spec).split("\\").join("/");
+  // A `.js` / `.jsx` specifier names its TypeScript source, as tsc and Vite
+  // resolve it.
+  const source = base.replace(/\.jsx?$/, "");
+  const candidates = ["", ".tsx", ".ts", "/index.tsx", "/index.ts"].map(
+    (ext) => base + ext,
+  );
+  if (source !== base) candidates.push(`${source}.tsx`, `${source}.ts`);
+  return candidates.find((p) => files.has(p)) ?? null;
+}
+
+/** Files under src/ (outside the Markdown component, the find module and the
+ *  tests) that import the Markdown component, every file's resolved value
+ *  imports, and the files holding a dynamic import that can't be followed;
+ *  `overrides` swaps or adds a file's text. */
+function markdownCensus(overrides = {}) {
+  const files = new Map();
+  for (const [rel, text] of srcEntries(REPO_ROOT)) files.set(rel, text);
+  for (const [rel, text] of Object.entries(overrides)) files.set(rel, text);
+  assert.ok(files.size > 100, `read only ${files.size} files under src/`);
+  const parsed = new Map();
+  const imports = new Map();
+  const variableImports = new Set();
+  for (const [rel, text] of files) {
+    if (rel.startsWith("src/test/")) continue;
+    const info = moduleRefs(rel, readable(rel, text));
+    for (const ref of info.refs) ref.target = resolveSpec(files, rel, ref.spec);
+    parsed.set(rel, info);
+    imports.set(
+      rel,
+      new Set(info.refs.map((ref) => ref.target).filter(Boolean)),
+    );
+    if (info.variableImport) variableImports.add(rel);
+  }
+  // Export names that stand for the component, per module, to a fixpoint.
+  const denotes = new Map([[MARKDOWN_FILE, new Set(["Markdown"])]]);
+  const importers = new Set();
+  for (let grew = true; grew; ) {
+    grew = false;
+    const add = (rel, name) => {
+      const names = denotes.get(rel) ?? new Set();
+      denotes.set(rel, names);
+      if (names.has(name)) return;
+      names.add(name);
+      grew = true;
+    };
+    for (const [rel, { refs, localExports }] of parsed) {
+      const locals = new Set();
+      for (const ref of refs) {
+        const names = ref.target ? denotes.get(ref.target) : undefined;
+        if (!names?.size) continue;
+        const named = ref.names.filter((b) => names.has(b.imported));
+        if (ref.kind === "import") {
+          if (ref.dynamic || ref.namespace || named.length) importers.add(rel);
+          for (const b of named) locals.add(b.local);
+        } else {
+          if (ref.namespace) add(rel, ref.namespace);
+          else if (ref.star) for (const name of names) add(rel, name);
+          for (const b of named) add(rel, b.local);
+        }
+      }
+      for (const b of localExports)
+        if (locals.has(b.imported)) add(rel, b.local);
+    }
+  }
+  const renderers = [...importers].filter(
+    (rel) =>
+      !rel.startsWith("src/features/find/") &&
+      !rel.startsWith("src/components/markdown/"),
+  );
+  return { renderers: renderers.sort(), imports, variableImports };
+}
+
+/** Every file `from` reaches through the import graph, itself included. */
+function reachable(imports, from) {
+  const seen = new Set([from]);
+  const queue = [from];
+  while (queue.length)
+    for (const next of imports.get(queue.shift()) ?? [])
+      if (!seen.has(next)) {
+        seen.add(next);
+        queue.push(next);
+      }
+  return seen;
+}
+
+/** Whether `from` reaches `to` through the import graph. */
+const reaches = (imports, from, to) =>
+  from !== to && reachable(imports, from).has(to);
+
+function pinMarkdownCensus({ renderers, imports, variableImports }) {
+  for (const host of PANE_HOSTS)
+    for (const file of reachable(imports, host))
+      assert.ok(
+        !variableImports.has(file),
+        `${file}: a dynamic import under ${host} has a variable path the census can't follow`,
+      );
+  const listed = [
+    ...PANE_HOSTS.filter((f) => renderers.includes(f)),
+    ...Object.keys(UNDER_HOST),
+    ...Object.keys(NON_ADOPTERS),
+  ];
+  assert.deepEqual(
+    renderers.filter((f) => !listed.includes(f)),
+    [],
+    "renders Markdown but is no host, under none and not a named non-adopter",
+  );
+  assert.deepEqual(
+    [...Object.keys(UNDER_HOST), ...Object.keys(NON_ADOPTERS)].filter(
+      (f) => !renderers.includes(f),
+    ),
+    [],
+    "listed but renders no Markdown",
+  );
+  for (const [file, host] of Object.entries(UNDER_HOST)) {
+    assert.ok(PANE_HOSTS.includes(host), `${file}: ${host} is no pane host`);
+    assert.ok(
+      reaches(imports, host, file),
+      `${file}: ${host} never reaches it`,
+    );
+  }
+}
+
+test("every Markdown renderer under src/ is a host, under one, or named", () => {
+  const census = markdownCensus();
+  pinMarkdownCensus(census);
+  assert.equal(census.renderers.length, 29, census.renderers.join("\n"));
+});
+
+test("control: an unlisted Markdown renderer or a host-less entry fails", () => {
+  const stray = "src/features/zz-stray/StrayNote.tsx";
+  const withStray = markdownCensus({
+    [stray]:
+      'import { Markdown } from "@/components/markdown/markdown";\nexport const S = () => <Markdown source="x" />;\n',
+  });
+  assert.ok(withStray.renderers.includes(stray), "the stray file was read");
+  assert.throws(() => pinMarkdownCensus(withStray), /no host, under none/);
+  const census = markdownCensus();
+  census.imports.set(
+    "src/features/pulls/RemotePrView.tsx",
+    new Set(), // the host no longer imports anything
+  );
+  assert.throws(() => pinMarkdownCensus(census), /never reaches it/);
+});
+
+const STRAY_DIR = "src/features/zz-stray";
+const MD_SPEC = '"@/components/markdown/markdown"';
+
+test("the census finds a renderer by its import, whatever the local name", () => {
+  const files = {
+    [`${STRAY_DIR}/Alias.tsx`]: `import { Markdown as Md } from ${MD_SPEC};\nexport const A = () => <Md source="x" />;\n`,
+    [`${STRAY_DIR}/Ns.tsx`]:
+      'import * as M from "../../components/markdown/markdown";\nexport const N = () => <M.Markdown source="x" />;\n',
+    [`${STRAY_DIR}/index.ts`]: `export { Markdown as Prose } from ${MD_SPEC};\n`,
+    [`${STRAY_DIR}/ViaBarrel.tsx`]:
+      'import { Prose } from "./index";\nexport const B = () => <Prose source="x" />;\n',
+    [`${STRAY_DIR}/Local.tsx`]: `import { Markdown as L } from ${MD_SPEC};\nexport { L as Body };\n`,
+    [`${STRAY_DIR}/ViaLocal.tsx`]:
+      'import { Body } from "./Local";\nexport const C = () => <Body source="x" />;\n',
+    [`${STRAY_DIR}/JsExt.tsx`]:
+      'import { Markdown } from "@/components/markdown/markdown.js";\nexport const J = () => <Markdown source="x" />;\n',
+    [`${STRAY_DIR}/JsxExt.tsx`]:
+      'import { Markdown } from "../../components/markdown/markdown.jsx";\nexport const K = () => <Markdown source="x" />;\n',
+    [`${STRAY_DIR}/Lazy.tsx`]:
+      'const P = lazy(() => import("@/components/markdown/markdown").then((m) => ({ default: m.Markdown })));\n',
+  };
+  const { renderers } = markdownCensus(files);
+  for (const file of Object.keys(files))
+    assert.equal(
+      renderers.includes(file),
+      file !== `${STRAY_DIR}/index.ts`,
+      file,
+    );
+});
+
+test("type-only imports, comments and strings neither render nor link", () => {
+  const files = {
+    [`${STRAY_DIR}/TypeOnly.tsx`]: `import type { Markdown } from ${MD_SPEC};\nimport { type Markdown as M2 } from ${MD_SPEC};\nexport type T = typeof import(${MD_SPEC});\n`,
+    [`${STRAY_DIR}/Text.tsx`]: `// import { Markdown } from ${MD_SPEC};\nexport const s = 'import { Markdown } from ${MD_SPEC}';\nexport const t = "<Markdown x/>";\n`,
+  };
+  const { renderers, imports } = markdownCensus(files);
+  for (const file of Object.keys(files)) {
+    assert.equal(renderers.includes(file), false, file);
+    assert.deepEqual([...imports.get(file)], [], file);
+  }
+  // Control: the same specifier as a value import links and renders.
+  const plain = `${STRAY_DIR}/Plain.tsx`;
+  const census = markdownCensus({
+    [plain]: `import { Markdown } from ${MD_SPEC};\n`,
+  });
+  assert.ok(census.renderers.includes(plain));
+  assert.deepEqual([...census.imports.get(plain)], [MARKDOWN_FILE]);
+});
+
+test("a variable-path dynamic import under a host fails, naming the file", () => {
+  const dyn = `${STRAY_DIR}/Dyn.tsx`;
+  const host = "src/features/pulls/RemotePrView.tsx";
+  const dynText = "export const load = (p: string) => import(p);\n";
+  const hostText = readSource(host);
+  const linked = `${hostText}\nimport "@/features/zz-stray/Dyn";\n`;
+  const census = markdownCensus({ [dyn]: dynText, [host]: linked });
+  assert.ok(census.imports.get(host).has(dyn), "the host imports the file");
+  assert.ok(census.variableImports.has(dyn), "the import was read as variable");
+  assert.throws(
+    () => pinMarkdownCensus(census),
+    /zz-stray\/Dyn\.tsx: a dynamic import under .*RemotePrView/,
+  );
+  // Control: the same file reached by no host passes.
+  assert.doesNotThrow(() =>
+    pinMarkdownCensus(markdownCensus({ [dyn]: dynText })),
+  );
+  // A template with an interpolation is variable; a literal path is an edge.
+  for (const text of ["import(`./x/$" + "{n}`);\n", "import(base + 'x');\n"])
+    assert.ok(markdownCensus({ [dyn]: text }).variableImports.has(dyn), text);
+  const lit = markdownCensus({ [dyn]: `import(${MD_SPEC});\n` });
+  assert.equal(lit.variableImports.has(dyn), false);
+  assert.deepEqual([...lit.imports.get(dyn)], [MARKDOWN_FILE]);
+});
+
+test("control: a listed host without its useFindScope call fails the roster", () => {
+  const roster = [...PANE_HOSTS, ...FILTER_INPUTS].sort();
+  for (const file of PANE_HOSTS.slice(-5)) {
+    const mutated = replaceOnce(
+      readSource(file),
+      "useFindScope(",
+      "useOtherScope(",
+    );
+    const callers = hookCallers({ [file]: mutated });
+    assert.throws(() => assert.deepEqual(callers, roster), file);
+  }
 });

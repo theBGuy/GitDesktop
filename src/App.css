@@ -305,10 +305,15 @@
 
 /* Find in page (src/features/find/highlight-registry.ts registers the ranges;
    the names must match its constants). `::highlight()` cannot draw an outline,
-   so the current match adds an underline as its cue beyond colour. */
+   so every match carries an underline as its cue beyond colour (the tint alone
+   sits under 3:1 against the background); the current one differs by its fill
+   and a thicker line. */
 ::highlight(gd-find) {
   background-color: var(--accent);
   color: var(--accent-foreground);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--primary);
 }
 
 ::highlight(gd-find-current) {

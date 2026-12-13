@@ -1,7 +1,12 @@
 import { toast } from "sonner";
-import { isRendered } from "@/lib/focus-lost";
+import { focusIsLost, isRendered } from "@/lib/focus-lost";
 import { type Platform, platform } from "@/lib/hotkeys/binding";
-import { revealRange, searchProse } from "./find-dom";
+import {
+  FIND_PROSE_SELECTOR,
+  hasSearchableProse,
+  revealRange,
+  searchProse,
+} from "./find-dom";
 import { carryIndex, type FindOptions, stepIndex } from "./find-text";
 import {
   createPainter,
@@ -118,6 +123,18 @@ export function registerScope(id: string) {
   ensureScope(id);
 }
 
+/** Whether a Base UI floating layer is open and drawn anywhere in the
+ *  document: every popup mounts in a `data-base-ui-portal` node, whose
+ *  outermost state-marked element carries `data-open` while open. A layer left
+ *  open in a hidden `<Activity>` keeps its marks but is not rendered. */
+export function floatingLayerOpen(doc: Document): boolean {
+  for (const portal of doc.querySelectorAll("[data-base-ui-portal]")) {
+    const layer = portal.querySelector("[data-open],[data-closed]");
+    if (layer?.hasAttribute("data-open") && isRendered(layer)) return true;
+  }
+  return false;
+}
+
 /** Unmount or `<Activity>` hide: the pane is gone or hidden, so the close
  *  focuses nothing and the tab's own landings own focus. */
 export function unregisterScope(id: string) {
@@ -143,15 +160,42 @@ export function setScopeRoot(id: string, node: HTMLElement | null) {
   }
 }
 
+/** A scope can OPEN find only while its host says so AND the collector would
+ *  walk a body under its root right now (`hasSearchableProse`), so a host's
+ *  arm with no searchable prose falls through as no scope does. */
+function usable(scope: Scope | undefined): scope is Scope {
+  return !!scope?.available && !!scope.root && hasSearchableProse(scope.root);
+}
+
+/** Whether a route answers for this scope: its bar is open (a pane that lost
+ *  its body keeps the bar, reading no matches), or it can open. */
+export function scopeAnswers(id: string): boolean {
+  return snapshot.openOn === id || usable(scopes.get(id));
+}
+
+// Each scope answers F3 and the filter chord from its own document listener,
+// which is sound only while one scope is usable at a time: the guide and
+// the repository view never mount together (App.tsx), and a hidden tab's
+// <Activity> tears its scope down before the shown tab's registers.
+function assertOneUsable(id: string) {
+  for (const [other, s] of scopes)
+    if (other !== id && usable(s))
+      console.error(`find: scopes ${other} and ${id} are both available`);
+}
+
 export function setScopeAvailable(id: string, available: boolean) {
   const scope = scopes.get(id);
   if (scope) scope.available = available;
+  if (import.meta.env.DEV && usable(scope)) assertOneUsable(id);
 }
 
-/** The scope a list filter on this screen opens find on: an available one. */
+/** The scope a list filter on this screen opens find on: the open one, else
+ *  a usable one. */
 export function availableScope(): string | null {
+  if (snapshot.openOn !== null && scopes.has(snapshot.openOn))
+    return snapshot.openOn;
   let found: string | null = null;
-  for (const [id, scope] of scopes) if (scope.available) found = id;
+  for (const [id, scope] of scopes) if (usable(scope)) found = id;
   return found;
 }
 
@@ -187,15 +231,83 @@ function rerun(id: string, dir: 1 | -1) {
   reveal(id, current);
 }
 
+/** The attributes the collector's skip rules read (find-dom.ts). */
+const SKIP_RULE_ATTRS = ["hidden", "open", "style"];
+
+/** The Markdown body hides an image still waiting for its source, and a drawn
+ *  image parts the words around it, so its source attributes re-count too. */
+const IMAGE_SOURCE_ATTRS = ["src", "srcset"];
+const IMAGE_TAGS: ReadonlySet<string> = new Set(["IMG", "SOURCE"]);
+
+/** The inline style properties that decide whether text is drawn or where a
+ *  block starts; opacity, transform and the rest never re-count. */
+const DRAWN_STYLE_PROPS = ["display", "visibility", "content-visibility"];
+
+/** A custom property or var() can move any computed value, so a declaration
+ *  naming either is never compared, only re-counted. */
+const VARIABLE_STYLE = /--|var\(/i;
+
+let styleParser: HTMLElement | null = null;
+
+/** Whether a `style` attribute change may move what is drawn: anything with a
+ *  custom property or var() on either side, or a DRAWN_STYLE_PROPS value or
+ *  priority that differs. */
+function drawnStyleChanged(target: Element, oldValue: string | null): boolean {
+  const now = (target as Partial<ElementCSSInlineStyle>).style;
+  if (!now) return true;
+  if (
+    VARIABLE_STYLE.test(oldValue ?? "") ||
+    VARIABLE_STYLE.test(target.getAttribute("style") ?? "")
+  )
+    return true;
+  if (styleParser?.ownerDocument !== target.ownerDocument)
+    styleParser = target.ownerDocument.createElement("div");
+  styleParser.setAttribute("style", oldValue ?? "");
+  const before = styleParser.style;
+  return DRAWN_STYLE_PROPS.some(
+    (p) =>
+      now.getPropertyValue(p) !== before.getPropertyValue(p) ||
+      now.getPropertyPriority(p) !== before.getPropertyPriority(p),
+  );
+}
+
+/** Whether an attribute change can move what the collector reads: a skip-rule
+ *  attribute (a drawn-ness style property, for `style`) on a prose body,
+ *  inside one, or on an ancestor of one, or an image's source inside one.
+ *  Churn elsewhere never re-counts. */
+function attributeMatters(r: MutationRecord): boolean {
+  const target = r.target;
+  if (!(target instanceof Element)) return false;
+  if (
+    target.closest(FIND_PROSE_SELECTOR) === null &&
+    target.querySelector(FIND_PROSE_SELECTOR) === null
+  )
+    return false;
+  if (IMAGE_SOURCE_ATTRS.includes(r.attributeName ?? ""))
+    return IMAGE_TAGS.has(target.tagName);
+  return r.attributeName !== "style" || drawnStyleChanged(target, r.oldValue);
+}
+
+function onMutations(records: MutationRecord[]) {
+  for (const r of records) {
+    if (r.type !== "attributes" || attributeMatters(r)) {
+      queueRecount();
+      return;
+    }
+  }
+}
+
 function observe(root: HTMLElement | null) {
   if (observedRoot === root) return;
   disconnect();
   if (!root || typeof MutationObserver === "undefined") return;
-  observer = new MutationObserver(queueRecount);
+  observer = new MutationObserver(onMutations);
   observer.observe(root, {
     subtree: true,
     childList: true,
     characterData: true,
+    attributeFilter: [...SKIP_RULE_ATTRS, ...IMAGE_SOURCE_ATTRS],
+    attributeOldValue: true,
   });
   root.addEventListener("toggle", queueRecount, true);
   observedRoot = root;
@@ -226,11 +338,12 @@ function queueRecount() {
  * has mounted, revealed as Next reveals one, so a match in view never scrolls.
  */
 export function open(id: string, dir?: 1 | -1) {
-  if (!scopes.has(id)) return;
   if (snapshot.openOn === id) {
     set({ focusSeq: snapshot.focusSeq + 1 });
     return;
   }
+  if (!usable(scopes.get(id))) return;
+  if (import.meta.env.DEV) assertOneUsable(id);
   if (snapshot.openOn !== null) closeBar(false);
   painter()?.clear();
   const active = document.activeElement;
@@ -254,7 +367,9 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
   if (id === null) return;
   const pane = scopes.get(id)?.pane ?? null;
   const bar = pane?.querySelector(`[${FIND_BAR_ATTR}]`);
-  const heldFocus = !!bar && bar.contains(document.activeElement);
+  // A host arm that renders no row has already removed the bar, and the
+  // focus it held with it: lost focus then counts as the bar's.
+  const heldFocus = bar ? bar.contains(document.activeElement) : focusIsLost();
   disconnect();
   painter()?.clear();
   ranges = [];
@@ -269,11 +384,13 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
     if (heldFocus) pane.focus({ preventScroll: true });
     return;
   }
-  const target =
-    back instanceof HTMLElement && back.isConnected && isRendered(back)
-      ? back
-      : pane;
-  target.focus({ preventScroll: true });
+  if (back instanceof HTMLElement && back.isConnected && isRendered(back)) {
+    back.focus({ preventScroll: true });
+    // An opener that stopped being focusable (a temporary tabindex removed on
+    // blur) refuses silently: the pane takes focus instead.
+    if (document.activeElement === back) return;
+  }
+  pane.focus({ preventScroll: true });
 }
 
 /** Closes the bar wherever it is open. Escape and the close button return
@@ -308,7 +425,9 @@ export function step(dir: 1 | -1) {
   reveal(id, current);
 }
 
-/** Re-runs the search over changed content: keeps the ordinal, never scrolls. */
+/** Re-runs the search over changed content: keeps the ordinal, never scrolls.
+ *  Content with no body left keeps the bar open on no matches, so a body that
+ *  returns a frame later is counted again. */
 export function recount() {
   const id = snapshot.openOn;
   if (id === null) return;

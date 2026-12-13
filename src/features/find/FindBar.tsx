@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import {
   close,
   FIND_BAR_ATTR,
+  floatingLayerOpen,
   getSnapshot,
   setOption,
   setQuery,
@@ -35,7 +36,7 @@ const TOGGLES: readonly {
   { key: "wholeWord", name: "Match whole word", glyph: "ab" },
 ];
 
-/** Re-asserts the field's focus once after an open when something other than
+/** After an open, takes the field's focus back each time something other than
  *  the user takes it (a closing popup's focus return), until the user's next
  *  pointer press or key, the session's end, or one second. */
 function holdOpeningFocus(field: HTMLInputElement, session: object) {
@@ -100,6 +101,8 @@ export function FindBar({ scopeId }: { scopeId: string }) {
       return;
     }
     if (eventToBinding(e) === "escape") {
+      // An open floating layer's own dismissal takes it first, as in the pane.
+      if (floatingLayerOpen(e.currentTarget.ownerDocument)) return;
       // The guide closes itself on an unprevented Escape.
       e.preventDefault();
       e.stopPropagation();

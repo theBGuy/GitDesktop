@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildRanges,
   collectText,
+  hasSearchableProse,
   searchProse,
 } from "@/features/find/find-dom";
 import { findMatches } from "@/features/find/find-text";
@@ -33,6 +34,101 @@ function foundIn(root: Element, query: string): string[] {
 
 afterEach(() => {
   document.body.replaceChildren();
+});
+
+describe("a body's ancestors up to the search root", () => {
+  it.each([
+    ["a closed details", "<details><summary>s</summary>", "</details>"],
+    ["a hidden container", "<div hidden>", "</div>"],
+    ["an inline display: none", '<div style="display: none">', "</div>"],
+    [
+      "a hidden section two levels up",
+      "<section hidden><div>",
+      "</div></section>",
+    ],
+  ])("skip a body inside %s", (_, open, close) => {
+    const root = rootWith(`${open}${body("<p>foo hidden</p>")}${close}`);
+    expect(found(root, "foo")).toEqual([]);
+    // Control: the same body outside the wrapper is searched.
+    const shown = rootWith(body("<p>foo shown</p>"));
+    expect(found(shown, "foo")).toEqual(["foo"]);
+  });
+
+  it("stop at the search root: a hidden ancestor above it is not read", () => {
+    const outer = rootWith('<div class="root"><p>x</p></div>');
+    outer.setAttribute("hidden", "");
+    const root = outer.querySelector(".root") as HTMLElement;
+    root.innerHTML = body("<p>foo</p>");
+    expect(found(root, "foo")).toEqual(["foo"]);
+  });
+
+  it("an open details above the body is searched", () => {
+    const root = rootWith(
+      `<details open><summary>s</summary>${body("<p>foo</p>")}</details>`,
+    );
+    expect(found(root, "foo")).toEqual(["foo"]);
+  });
+});
+
+describe("inline style (DOMPurify keeps the style attribute)", () => {
+  it("skips text under display: none and visibility: hidden or collapse", () => {
+    const root = rootWith(
+      body(
+        '<p><span style="display:none">foo a</span><span style="visibility: hidden">foo b</span><span style="visibility:collapse">foo c</span><span>foo d</span></p>',
+      ),
+    );
+    expect(foundIn(root, "foo")).toEqual(["foo d"]);
+  });
+
+  it("a nearer visibility: visible shows its text again", () => {
+    const root = rootWith(
+      body(
+        '<div style="visibility:hidden"><p>foo hidden</p><p style="visibility:visible">foo shown</p></div>',
+      ),
+    );
+    expect(foundIn(root, "foo")).toEqual(["foo shown"]);
+  });
+
+  it("visibility: hidden above the body hides it, unless the body undoes it", () => {
+    const hidden = rootWith(
+      `<div style="visibility:hidden">${body("<p>foo</p>")}</div>`,
+    );
+    expect(found(hidden, "foo")).toEqual([]);
+    const undone = rootWith(
+      `<div style="visibility:hidden"><div class="markdown-body" style="visibility:visible"><p>foo</p></div></div>`,
+    );
+    expect(found(undone, "foo")).toEqual(["foo"]);
+  });
+});
+
+describe("hasSearchableProse", () => {
+  it("is false for a body holding only an image and whitespace", () => {
+    expect(
+      hasSearchableProse(rootWith(body('<p> <img alt="badge"> </p>\n'))),
+    ).toBe(false);
+    // Control: one character of text makes it searchable.
+    expect(
+      hasSearchableProse(rootWith(body('<p> <img alt="badge"> x</p>'))),
+    ).toBe(true);
+  });
+});
+
+describe("block boundaries", () => {
+  it.each([
+    ["an hr", "foo<hr>bar"],
+    ["an empty div", "foo<div></div>bar"],
+    ["an empty p", "foo<p></p>bar"],
+    ["a block holding text", "foo<p>x</p>bar"],
+  ])("%s between two text nodes is a boundary", (_, inner) => {
+    const root = rootWith(body(`<div>${inner}</div>`));
+    expect(found(root, "foobar")).toEqual([]);
+    expect(found(root, "foo")).toEqual(["foo"]);
+  });
+
+  it("control: an inline element between them is not", () => {
+    const root = rootWith(body("<div>foo<span></span>bar</div>"));
+    expect(found(root, "foobar")).toEqual(["foobar"]);
+  });
 });
 
 describe("collectText", () => {
@@ -150,5 +246,183 @@ describe("buildRanges", () => {
     expect(ranges.map((r) => r.toString())).toEqual(["bc", "bc"]);
     expect(ranges[0].startContainer).toBe(nodes[0]);
     expect(ranges[0].endContainer).toBe(nodes[1]);
+  });
+});
+
+describe("where the webview has checkVisibility, the browser decides", () => {
+  // A stand-in for layout: `nobox` is display: none (a stylesheet's hidden),
+  // `vh` / `vv` set visibility (inherited), `cvh` is content-visibility:
+  // hidden. Closed dialogs and titles are display: none, as Chromium's UA has.
+  const INLINE = new Set(["span", "em", "strong", "a", "code", "b"]);
+  const has = (el: Element, c: string) => el.classList.contains(c);
+  // `dib` / `dif` are inline-block / inline-flex (atomic, so containment
+  // applies), `dc` is display: contents (no box of its own).
+  const display = (el: Element) => {
+    if (has(el, "nobox")) return "none";
+    if (has(el, "dib")) return "inline-block";
+    if (has(el, "dif")) return "inline-flex";
+    if (has(el, "dc")) return "contents";
+    if (has(el, "di")) return "inline";
+    if (el.localName === "title") return "none";
+    if (el.localName === "dialog" && !el.hasAttribute("open")) return "none";
+    return INLINE.has(el.localName) ? "inline" : "block";
+  };
+  const contained = (el: Element) =>
+    has(el, "cvh") && !["inline", "contents"].includes(display(el));
+  const visibility = (el: Element): string => {
+    if (has(el, "vh")) return "hidden";
+    if (has(el, "vv")) return "visible";
+    return el.parentElement ? visibility(el.parentElement) : "visible";
+  };
+  let calls = { visibility: 0, style: 0, display: 0 };
+  let restore: () => void = () => undefined;
+  const proto = Element.prototype as { checkVisibility?: () => boolean };
+
+  function stubLayout() {
+    calls = { visibility: 0, style: 0, display: 0 };
+    // As Chromium answers: false for a boxless contents element, and for any
+    // element under one whose content-visibility: hidden applies.
+    proto.checkVisibility = function (this: Element) {
+      calls.visibility += 1;
+      if (display(this) === "contents") return false;
+      for (let el: Element | null = this; el; el = el.parentElement)
+        if (display(el) === "none") return false;
+      for (let el = this.parentElement; el; el = el.parentElement)
+        if (contained(el)) return false;
+      return true;
+    };
+    const spy = vi
+      .spyOn(window, "getComputedStyle")
+      .mockImplementation((el: Element) => {
+        calls.style += 1;
+        const cv = has(el, "cvh") ? "hidden" : "visible";
+        return {
+          get display() {
+            calls.display += 1;
+            return display(el);
+          },
+          visibility: visibility(el),
+          getPropertyValue: (p: string) =>
+            p === "content-visibility" ? cv : "",
+        } as unknown as CSSStyleDeclaration;
+      });
+    restore = () => {
+      delete proto.checkVisibility;
+      spy.mockRestore();
+    };
+  }
+  afterEach(() => restore());
+
+  it.each([
+    ["the tag rules", false],
+    ["checkVisibility", true],
+  ])(
+    "an inline image or control parts the words around it (%s)",
+    (_, layout) => {
+      if (layout) stubLayout();
+      const root = rootWith(
+        body(
+          '<p>build<img class="di" alt="badge">status</p><p>a<button class="di">btn</button>b</p><p>c<textarea class="di">x</textarea>d</p>',
+        ),
+      );
+      expect(found(root, "buildstatus")).toEqual([]);
+      expect(
+        searchProse(root, "build", { matchCase: false, wholeWord: true }),
+      ).toHaveLength(1);
+      expect(found(root, "abtn")).toEqual([]);
+      expect(found(root, "btnb")).toEqual([]);
+      expect(found(root, "btn")).toEqual(["btn"]);
+      expect(found(root, "cd")).toEqual([]);
+      // Control: an inline element that isn't replaced joins its words.
+      expect(
+        found(rootWith(body("<p>build<span>status</span></p>")), "buildstatus"),
+      ).toEqual(["buildstatus"]);
+    },
+  );
+
+  it("skips text hidden by a class, a closed dialog or an HTML title", () => {
+    const html = body(
+      '<p>foo one</p><p class="nobox">foo two</p><dialog>foo three</dialog><title>foo four</title>',
+    );
+    // Control: the tag rules alone count the class-hidden and dialog text.
+    expect(found(rootWith(html), "foo").length).toBeGreaterThan(1);
+    stubLayout();
+    expect(foundIn(rootWith(html), "foo")).toEqual(["foo one"]);
+  });
+
+  it("reads inherited visibility, undone by a visible child", () => {
+    stubLayout();
+    const root = rootWith(
+      body('<p class="vh">foo gone <span class="vv">foo back</span></p>'),
+    );
+    expect(foundIn(root, "foo")).toEqual(["foo back"]);
+  });
+
+  it("skips a block's content-visibility: hidden contents but not an inline's", () => {
+    stubLayout();
+    const root = rootWith(
+      body(
+        '<div class="cvh">foo block <em>foo nested</em></div><p><span class="cvh">foo inline</span></p>',
+      ),
+    );
+    expect(foundIn(root, "foo")).toEqual(["foo inline"]);
+  });
+
+  it("takes block boundaries from computed display, center included", () => {
+    const html = body("<div>foo<center>bar</center></div>");
+    // Control: the tag list has no center, so the fallback joins the lines.
+    expect(found(rootWith(html), "foobar")).toEqual(["foobar"]);
+    stubLayout();
+    expect(found(rootWith(html), "foobar")).toEqual([]);
+    expect(found(rootWith(body("<p>foo<em>bar</em></p>")), "foobar")).toEqual([
+      "foobar",
+    ]);
+  });
+
+  it("reads each element once per collect: 200 paragraphs", () => {
+    stubLayout();
+    const root = rootWith(body("<p>foo</p>".repeat(200)));
+    calls = { visibility: 0, style: 0, display: 0 };
+    expect(found(root, "foo")).toHaveLength(200);
+    // One box read each for the root, the body and the 200 paragraphs; one
+    // computed style and one display read each for the paragraphs.
+    expect(calls).toEqual({ visibility: 202, style: 200, display: 200 });
+  });
+
+  it("reads each display once per collect: 200 inline elements in one block", () => {
+    stubLayout();
+    const root = rootWith(body(`<p>${"<em>foo</em> ".repeat(200)}</p>`));
+    calls = { visibility: 0, style: 0, display: 0 };
+    expect(found(root, "foo")).toHaveLength(200);
+    expect(calls.display).toBe(calls.style);
+  });
+
+  it("content-visibility: hidden hides an inline-block's or inline-flex's contents, not an inline's", () => {
+    stubLayout();
+    const root = rootWith(
+      body(
+        '<p><span class="dib cvh">foo block</span> <span class="dif cvh">foo flex</span> <span class="cvh">foo inline</span></p>',
+      ),
+    );
+    expect(foundIn(root, "foo")).toEqual(["foo inline"]);
+  });
+
+  it("a contents element takes its parent's answer, never its own", () => {
+    stubLayout();
+    const root = rootWith(
+      body(
+        '<div class="cvh">foo hidden <span class="dc">foo wrapped</span></div><p><span class="dc cvh">foo own</span></p><p class="vh"><span class="dc">foo invisible</span></p>',
+      ),
+    );
+    expect(foundIn(root, "foo")).toEqual(["foo own"]);
+  });
+
+  it("never collects text in an svg's reference-only containers", () => {
+    const html = body(
+      "<svg><defs><text>foo defs</text></defs><symbol><text>foo symbol</text></symbol><clipPath><text>foo clip</text></clipPath><mask><text>foo mask</text></mask><pattern><text>foo pattern</text></pattern><marker><text>foo marker</text></marker><linearGradient><text>foo linear</text></linearGradient><radialGradient><text>foo radial</text></radialGradient><text>foo drawn</text></svg>",
+    );
+    expect(foundIn(rootWith(html), "foo")).toEqual(["foo drawn"]);
+    stubLayout();
+    expect(foundIn(rootWith(html), "foo")).toEqual(["foo drawn"]);
   });
 });

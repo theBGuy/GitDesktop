@@ -31,6 +31,7 @@ import {
 } from "@/components/ui/context-menu";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useFindFromFilter } from "@/features/find/use-find-scope";
 import { CreateLocalIssueDialog } from "@/features/issues/CreateLocalIssueDialog";
 import { type PlanRun, usePlanStore } from "@/features/plan/store";
 import { useReconcileLocalPrs } from "@/features/pulls/useReconcileLocalPrs";
@@ -593,6 +594,7 @@ export function SessionList({ repoPath }: { repoPath: string }) {
     setTab(NEXT_SESSION_TAB[useUiStore.getState().listFilters.sessionsTab]),
   );
   useHotkeyAction("focus-filter", () => searchRef.current?.focus());
+  const findFromFilter = useFindFromFilter();
 
   // Rows fade + collapse on add/remove so the list reflows calmly. Reduced
   // motion → opacity only (no height motion). py-2 (8px) is mirrored here because
@@ -708,6 +710,7 @@ export function SessionList({ repoPath }: { repoPath: string }) {
                 ref={searchRef}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={findFromFilter}
                 placeholder="Search research, plans & sessions"
                 aria-label="Search agent research, plans, and sessions"
                 autoComplete="off"

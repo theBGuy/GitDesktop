@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef } from "react";
+import { toast } from "sonner";
 import {
   afterAll,
   afterEach,
@@ -9,6 +10,7 @@ import {
   describe,
   expect,
   it,
+  type MockInstance,
   vi,
 } from "vitest";
 import {
@@ -279,15 +281,19 @@ describe("the filter chord routes by focus (A7, A8)", () => {
     expect(document.activeElement).toBe(filterInput());
   });
 
-  it("an unsupported webview leaves the chord to the filter", async () => {
-    vi.mocked(highlightsSupported).mockReturnValue(false);
+  it("rebound to F3, the pane arm opens find and the list keeps the body's press", async () => {
+    stored = {
+      ...DEFAULT_SETTINGS,
+      hotkeys: { "focus-filter": "f3" },
+    } as AppSettings;
     await renderScreen();
-    await chordOn(inPane());
+    await chordOn(inPane(), "{F3}");
+    expect(bar()).not.toBeNull();
+    expect(lastPrevented("F3")).toBe(true);
+    await userEvent.setup().keyboard("{Escape}");
+    await chordOn("body", "{F3}");
     expect(bar()).toBeNull();
     expect(document.activeElement).toBe(filterInput());
-    const user = userEvent.setup();
-    await user.keyboard(MOD_F);
-    expect(bar()).toBeNull();
   });
 
   it("the chord in the open bar's field keeps it open and selects the query", async () => {
@@ -328,6 +334,56 @@ describe("a screen with no live list filter", () => {
     await renderScreen({ filter: false, scope: false });
     await chordOn("body");
     expect(bar()).toBeNull();
+    expect(lastPrevented("f")).toBe(false);
+  });
+});
+
+describe("an unsupported webview shows the notice on every route that opens find", () => {
+  let info: MockInstance<typeof toast.info>;
+  beforeEach(() => {
+    vi.mocked(highlightsSupported).mockReturnValue(false);
+    info = vi.spyOn(toast, "info").mockImplementation(() => 0);
+  });
+  afterEach(() => info.mockRestore());
+
+  it("the pane arm takes the chord", async () => {
+    await renderScreen();
+    await chordOn(inPane());
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(lastPrevented("f")).toBe(true);
+    expect(document.activeElement).toBe(inPane());
+    expect(bar()).toBeNull();
+  });
+
+  it("control: an unavailable pane leaves it to the filter, no notice", async () => {
+    await renderScreen({ available: false });
+    await chordOn(inPane());
+    expect(info).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(filterInput());
+  });
+
+  it("the list keeps its first press; the filter arm's second press notices", async () => {
+    await renderScreen();
+    const user = await chordOn("body");
+    expect(document.activeElement).toBe(filterInput());
+    expect(info).not.toHaveBeenCalled();
+    await user.keyboard(MOD_F);
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(lastPrevented("f")).toBe(true);
+    expect(bar()).toBeNull();
+  });
+
+  it("a screen with no live filter notices from anywhere", async () => {
+    await renderScreen({ filter: false });
+    await chordOn("body");
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(lastPrevented("f")).toBe(true);
+  });
+
+  it("control: with no scope mounted nothing notices or takes the chord", async () => {
+    await renderScreen({ filter: false, scope: false });
+    await chordOn("body");
+    expect(info).not.toHaveBeenCalled();
     expect(lastPrevented("f")).toBe(false);
   });
 });

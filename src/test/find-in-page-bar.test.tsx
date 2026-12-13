@@ -1,3 +1,5 @@
+import { Menu } from "@base-ui/react/menu";
+import { PreviewCard } from "@base-ui/react/preview-card";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -26,6 +28,7 @@ import {
 } from "@/features/find/find-store";
 import { highlightsSupported } from "@/features/find/highlight-registry";
 import { useFindScope } from "@/features/find/use-find-scope";
+import { TabPanel } from "@/features/repository/TabPanel";
 import { CommandPalette } from "@/features/shortcuts/CommandPalette";
 import {
   dispatchAction,
@@ -109,12 +112,17 @@ function Pane({
   body = "three",
   hidden = false,
   tick = 0,
+  prose = true,
+  floating,
 }: {
   scopeKey?: string;
   available?: boolean;
   body?: keyof typeof BODIES;
   hidden?: boolean;
   tick?: number;
+  prose?: boolean;
+  /** A real Base UI floating layer, open from the first render. */
+  floating?: "preview" | "menu";
 }) {
   hostRenders.count += 1;
   useHotkeysListener();
@@ -141,11 +149,35 @@ function Pane({
         <header>Head</header>
         {find.bar}
         <div ref={(node) => find.rootRef(tick >= 0 ? node : null)}>
-          <div
-            className="markdown-body"
-            dangerouslySetInnerHTML={BODIES[body]}
-          />
+          {prose && (
+            <div
+              className="markdown-body"
+              dangerouslySetInnerHTML={BODIES[body]}
+            />
+          )}
           <textarea aria-label="reply" />
+          {floating === "preview" && (
+            <PreviewCard.Root defaultOpen>
+              <PreviewCard.Trigger href="#card">a link</PreviewCard.Trigger>
+              <PreviewCard.Portal>
+                <PreviewCard.Positioner>
+                  <PreviewCard.Popup>floating layer</PreviewCard.Popup>
+                </PreviewCard.Positioner>
+              </PreviewCard.Portal>
+            </PreviewCard.Root>
+          )}
+          {floating === "menu" && (
+            <Menu.Root defaultOpen>
+              <Menu.Trigger>more</Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Positioner>
+                  <Menu.Popup>
+                    <Menu.Item>floating layer</Menu.Item>
+                  </Menu.Popup>
+                </Menu.Positioner>
+              </Menu.Portal>
+            </Menu.Root>
+          )}
         </div>
       </div>
     </div>
@@ -529,6 +561,26 @@ describe("find bar", () => {
     fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await waitFor(() => expect(document.activeElement).toBe(field()));
+    // The palette's focus return to its opener lands after the bar's open.
+    act(() => opener.focus());
+    await waitFor(() => expect(document.activeElement).toBe(field()));
+  });
+
+  it("the field takes focus back on every steal until the user's own press", async () => {
+    renderPane();
+    act(() => {
+      dispatchAction("find-in-page");
+    });
+    const outside = screen.getByRole("button", { name: "outside" });
+    for (let i = 0; i < 2; i++) {
+      act(() => outside.focus());
+      await waitFor(() => expect(document.activeElement).toBe(field()));
+    }
+    // Control: after a pointer press of the user's, a move away stays.
+    fireEvent.pointerDown(outside);
+    act(() => outside.focus());
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(document.activeElement).toBe(outside);
   });
 
   it("an unsupported webview shows the notice once and opens nothing", () => {
@@ -569,6 +621,31 @@ describe("F3 and Shift+F3", () => {
       expect(press(el, "F3", { shiftKey: true }).defaultPrevented).toBe(false);
     }
     expect(status()).toHaveTextContent("1 of 3");
+  });
+
+  it("step from a radio or a checkbox, which take no typed text", async () => {
+    renderPane();
+    await openWith("foo");
+    const pane = screen.getByTestId("pane");
+    for (const type of ["radio", "checkbox"]) {
+      const input = document.createElement("input");
+      input.type = type;
+      pane.append(input);
+      expect(press(input, "F3").defaultPrevented).toBe(true);
+      input.remove();
+    }
+    expect(status()).toHaveTextContent("3 of 3");
+  });
+
+  it("step from a select, which takes no typed text", async () => {
+    renderPane();
+    await openWith("foo");
+    const select = document.createElement("select");
+    select.append(new Option("one"));
+    screen.getByTestId("pane").append(select);
+    expect(press(select, "F3").defaultPrevented).toBe(true);
+    expect(status()).toHaveTextContent("2 of 3");
+    select.remove();
   });
 
   it("with the bar closed open it on the last query at the first or last match", async () => {
@@ -613,6 +690,12 @@ describe("F3 and Shift+F3", () => {
     expect(screen.queryByRole("search")).toBeNull();
     // The window listener consumes a registered chord; find never did.
     expect(event.defaultPrevented).toBe(true);
+    // With the bar open the key still runs the action and never steps.
+    await openWith("foo");
+    expect(status()).toHaveTextContent("1 of 3");
+    press(screen.getByRole("button", { name: "outside" }), "F3");
+    expect(userAction).toHaveBeenCalledTimes(2);
+    expect(status()).toHaveTextContent("1 of 3");
   });
 
   it("do nothing under a modal, on an unavailable pane or as an IME key", () => {
@@ -639,5 +722,373 @@ describe("F3 and Shift+F3", () => {
     expect(info).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("search")).toBeNull();
     info.mockRestore();
+  });
+});
+
+describe("a scope whose root holds no Markdown body", () => {
+  it("answers no route: F3 and the action open nothing and leave the key alone", () => {
+    renderPane({ prose: false });
+    expect(press(document.body, "F3").defaultPrevented).toBe(false);
+    act(() => {
+      dispatchAction("find-in-page");
+    });
+    expect(screen.queryByRole("search")).toBeNull();
+  });
+
+  it("keeps an open bar on no matches while its body is gone, and counts again when one returns", async () => {
+    const { rerenderPane } = renderPane();
+    await openWith("foo");
+    const frames = holdFrames();
+    rerenderPane({ prose: false });
+    await deliverMutations();
+    await frames.flush();
+    expect(screen.queryByRole("search")).not.toBeNull();
+    expect(status()).toHaveTextContent("No matches");
+    expect(document.activeElement).toBe(field());
+    // F3 and Enter step nothing and keep the key from the page.
+    expect(press(field(), "F3").defaultPrevented).toBe(true);
+    press(field(), "Enter");
+    expect(field()).toHaveValue("foo");
+    rerenderPane({});
+    await deliverMutations();
+    await frames.flush();
+    expect(status()).toHaveTextContent("1 of 3");
+  });
+
+  it("a body that is hidden counts as none: F3 and the action open nothing", () => {
+    const { container } = renderPane();
+    act(() =>
+      container.querySelector(".markdown-body")?.setAttribute("hidden", ""),
+    );
+    expect(press(document.body, "F3").defaultPrevented).toBe(false);
+    act(() => {
+      dispatchAction("find-in-page");
+    });
+    expect(screen.queryByRole("search")).toBeNull();
+    // Control: the body shown again, the same press opens the bar.
+    act(() =>
+      container.querySelector(".markdown-body")?.removeAttribute("hidden"),
+    );
+    expect(press(document.body, "F3").defaultPrevented).toBe(true);
+    expect(screen.queryByRole("search")).not.toBeNull();
+  });
+
+  it("an open checks for a second usable scope, even one whose body arrived without an availability change", () => {
+    const error = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <Pane />
+        <SecondScope />
+      </QueryClientProvider>,
+    );
+    expect(error).not.toHaveBeenCalled();
+    const body = document.createElement("div");
+    body.className = "markdown-body";
+    body.textContent = "foo second";
+    act(() => screen.getByTestId("second-root").append(body));
+    act(() => {
+      dispatchAction("find-in-page");
+    });
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining("are both available"),
+    );
+    error.mockRestore();
+  });
+});
+
+function SecondScope() {
+  const find = useFindScope({ scopeKey: "s", available: true, rowPad: "px-3" });
+  return (
+    <div ref={find.paneRef} tabIndex={-1} onKeyDown={find.onPaneKeyDown}>
+      {find.bar}
+      <div ref={find.rootRef} data-testid="second-root" />
+    </div>
+  );
+}
+
+describe("attribute changes re-count only where the collector reads them", () => {
+  it("a hidden toggle in the prose re-counts; typing and style churn elsewhere do not", async () => {
+    renderPane();
+    const user = await openWith("foo");
+    const frames = holdFrames();
+    await user.type(field(), "{Backspace}o");
+    act(() =>
+      screen.getByLabelText("reply").setAttribute("style", "height: 40px"),
+    );
+    await deliverMutations();
+    expect(frames.pending()).toBe(0);
+    const first = document.querySelector(".markdown-body p") as HTMLElement;
+    act(() => first.setAttribute("hidden", ""));
+    await deliverMutations();
+    expect(frames.pending()).toBe(1);
+    await frames.flush();
+    expect(status()).toHaveTextContent("1 of 2");
+  });
+
+  it("a style change in the prose re-counts only when it changes what is drawn", async () => {
+    renderPane();
+    await openWith("foo");
+    const frames = holdFrames();
+    const first = document.querySelector(".markdown-body p") as HTMLElement;
+    act(() => first.setAttribute("style", "opacity: 0.5"));
+    act(() => first.setAttribute("style", "opacity: 0.4; transform: scale(1)"));
+    await deliverMutations();
+    expect(frames.pending()).toBe(0);
+    act(() => first.setAttribute("style", "opacity: 0.4; display: none"));
+    await deliverMutations();
+    expect(frames.pending()).toBe(1);
+    await frames.flush();
+    expect(status()).toHaveTextContent("1 of 2");
+  });
+
+  it("a priority change or anything naming a custom property re-counts", async () => {
+    renderPane();
+    await openWith("foo");
+    const frames = holdFrames();
+    const first = document.querySelector(".markdown-body p") as HTMLElement;
+    act(() => first.setAttribute("style", "display: block"));
+    await deliverMutations();
+    await frames.flush();
+    act(() => first.setAttribute("style", "display: block !important"));
+    await deliverMutations();
+    expect(frames.pending()).toBe(1);
+    await frames.flush();
+    act(() => first.setAttribute("style", "opacity: 0.5; --d: none"));
+    await deliverMutations();
+    expect(frames.pending()).toBe(1);
+    await frames.flush();
+    act(() => first.setAttribute("style", "opacity: var(--o)"));
+    await deliverMutations();
+    expect(frames.pending()).toBe(1);
+    await frames.flush();
+    act(() => first.setAttribute("style", "opacity: 0.3"));
+    await deliverMutations();
+    // Only the old value names a variable here.
+    expect(frames.pending()).toBe(1);
+    await frames.flush();
+    // Control: a plain opacity change on both sides still re-counts nothing.
+    act(() => first.setAttribute("style", "opacity: 0.2"));
+    await deliverMutations();
+    expect(frames.pending()).toBe(0);
+  });
+
+  it("an image's source arriving in the prose re-counts; one outside it does not", async () => {
+    renderPane();
+    await openWith("foo");
+    const first = document.querySelector(".markdown-body p") as HTMLElement;
+    const inside = document.createElement("img");
+    const outside = document.createElement("img");
+    const plain = document.createElement("span");
+    const frames = holdFrames();
+    act(() => {
+      first.append(inside, plain);
+      screen.getByLabelText("reply").before(outside);
+    });
+    await deliverMutations();
+    await frames.flush();
+    act(() => {
+      outside.setAttribute("src", "b.svg");
+      outside.setAttribute("srcset", "b.svg 2x");
+      plain.setAttribute("src", "b.svg");
+    });
+    await deliverMutations();
+    expect(frames.pending()).toBe(0);
+    act(() => inside.setAttribute("src", "b.svg"));
+    await deliverMutations();
+    expect(frames.pending()).toBe(1);
+    await frames.flush();
+    act(() => inside.setAttribute("srcset", "b.svg 2x"));
+    await deliverMutations();
+    expect(frames.pending()).toBe(1);
+  });
+});
+
+describe("Escape in the pane with the bar open", () => {
+  const passed: KeyboardEvent[] = [];
+  const onWindow = (e: KeyboardEvent) => {
+    passed.push(e);
+  };
+  beforeEach(() => {
+    passed.length = 0;
+    window.addEventListener("keydown", onWindow);
+  });
+  afterEach(() => window.removeEventListener("keydown", onWindow));
+
+  it("closes the bar and stops there", async () => {
+    renderPane();
+    await openWith("foo");
+    passed.length = 0;
+    const event = press(screen.getByLabelText("reply"), "Escape");
+    expect(screen.queryByRole("search")).toBeNull();
+    expect(event.defaultPrevented).toBe(true);
+    expect(passed).toEqual([]);
+    expect(document.activeElement).toBe(screen.getByTestId("pane"));
+  });
+
+  it("is left to a control that prevented it", async () => {
+    renderPane();
+    await openWith("foo");
+    const reply = screen.getByLabelText("reply");
+    const own = (e: KeyboardEvent) => e.preventDefault();
+    reply.addEventListener("keydown", own);
+    press(reply, "Escape");
+    expect(screen.queryByRole("search")).not.toBeNull();
+    reply.removeEventListener("keydown", own);
+    // Control: unprevented, the same press closes the bar.
+    press(reply, "Escape");
+    expect(screen.queryByRole("search")).toBeNull();
+  });
+
+  it("closes the bar from a control with a persistent hint or a tab panel outside the pane", async () => {
+    renderPane();
+    const hint = document.createElement("p");
+    hint.id = "find-test-hint";
+    hint.textContent = "Saved drafts stay on this device.";
+    document.body.append(hint);
+    const reply = screen.getByLabelText("reply");
+    for (const attr of ["aria-describedby", "aria-controls"]) {
+      if (attr === "aria-controls") reply.setAttribute("role", "tab");
+      reply.setAttribute(attr, "find-test-hint");
+      await openWith("foo");
+      act(() => reply.focus());
+      expect(press(reply, "Escape").defaultPrevented).toBe(true);
+      expect(screen.queryByRole("search")).toBeNull();
+      reply.removeAttribute(attr);
+    }
+    reply.removeAttribute("role");
+    hint.remove();
+  });
+
+  it.each([
+    ["a preview card opened by hover", "preview"],
+    ["a menu", "menu"],
+  ] as const)(
+    "is left to %s open anywhere, focus elsewhere in the pane",
+    async (_, kind) => {
+      const { rerenderPane } = renderPane();
+      await openWith("foo");
+      const reply = screen.getByLabelText("reply");
+      act(() => reply.focus());
+      // Opened after the bar took focus: an outside press would dismiss it.
+      rerenderPane({ floating: kind });
+      await screen.findByText("floating layer");
+      // The layer's own dismissal may prevent the key; the bar stays either way.
+      press(reply, "Escape");
+      expect(screen.queryByRole("search")).not.toBeNull();
+      // Control: once the layer has dismissed itself, Escape closes the bar.
+      await waitFor(() =>
+        expect(screen.queryByText("floating layer")).toBeNull(),
+      );
+      press(reply, "Escape");
+      expect(screen.queryByRole("search")).toBeNull();
+    },
+  );
+
+  it("is not left to a menu kept open in a hidden tab", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const tree = (mode: "visible" | "hidden") => (
+      <QueryClientProvider client={client}>
+        <Pane />
+        <TabPanel active={mode === "visible"}>
+          <Menu.Root defaultOpen>
+            <Menu.Trigger>tab menu</Menu.Trigger>
+            <Menu.Portal>
+              <Menu.Positioner>
+                <Menu.Popup>
+                  <Menu.Item>hidden tab layer</Menu.Item>
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.Root>
+        </TabPanel>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(tree("visible"));
+    await screen.findByText("hidden tab layer");
+    rerender(tree("hidden"));
+    await openWith("foo");
+    const reply = screen.getByLabelText("reply");
+    act(() => reply.focus());
+    // The hidden tab keeps its layer, open marks and all.
+    expect(
+      document.querySelector("[data-base-ui-portal] [data-open]"),
+    ).not.toBeNull();
+    expect(press(reply, "Escape").defaultPrevented).toBe(true);
+    expect(screen.queryByRole("search")).toBeNull();
+  });
+
+  it("in the field is left to a preview card open anywhere", async () => {
+    const { rerenderPane } = renderPane();
+    await openWith("foo");
+    rerenderPane({ floating: "preview" });
+    await screen.findByText("floating layer");
+    act(() => field().focus());
+    press(field(), "Escape");
+    expect(screen.queryByRole("search")).not.toBeNull();
+    // Control: once the card has dismissed itself, Escape closes the bar.
+    await waitFor(() =>
+      expect(screen.queryByText("floating layer")).toBeNull(),
+    );
+    press(field(), "Escape");
+    expect(screen.queryByRole("search")).toBeNull();
+  });
+
+  it("closes the bar from an expanded menu trigger whose popup is closed", async () => {
+    renderPane();
+    await openWith("foo");
+    const reply = screen.getByLabelText("reply");
+    reply.setAttribute("aria-haspopup", "menu");
+    reply.setAttribute("aria-expanded", "true");
+    expect(press(reply, "Escape").defaultPrevented).toBe(true);
+    expect(screen.queryByRole("search")).toBeNull();
+  });
+
+  it("closes the bar from an expanded disclosure, which has no Escape of its own", async () => {
+    renderPane();
+    await openWith("foo");
+    const reply = screen.getByLabelText("reply");
+    reply.setAttribute("aria-expanded", "true");
+    expect(press(reply, "Escape").defaultPrevented).toBe(true);
+    expect(screen.queryByRole("search")).toBeNull();
+  });
+
+  it("does nothing with the bar closed", () => {
+    renderPane();
+    const event = press(screen.getByLabelText("reply"), "Escape");
+    expect(event.defaultPrevented).toBe(false);
+    expect(passed).toHaveLength(1);
+  });
+});
+
+describe("the close's focus return", () => {
+  it("an opener that stopped being focusable hands focus to the pane", async () => {
+    renderPane();
+    const prose = document.querySelector(".markdown-body") as HTMLElement;
+    // As markdown.tsx's rescue does: a tabindex taken off again on blur.
+    prose.tabIndex = -1;
+    act(() => prose.focus());
+    prose.addEventListener("blur", () => prose.removeAttribute("tabindex"), {
+      once: true,
+    });
+    const user = await openWith("foo");
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(screen.getByTestId("pane"));
+  });
+
+  it("control: an opener still focusable gets focus back", async () => {
+    renderPane();
+    const prose = document.querySelector(".markdown-body") as HTMLElement;
+    prose.tabIndex = -1;
+    act(() => prose.focus());
+    const user = await openWith("foo");
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(prose);
   });
 });

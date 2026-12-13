@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   afterAll,
@@ -16,7 +16,11 @@ import {
 } from "@/features/find/find-store";
 import { highlightsSupported } from "@/features/find/highlight-registry";
 import { HelpScreen } from "@/features/help/HelpScreen";
-import { dispatchAction, useHotkeysListener } from "@/lib/hotkeys/hotkeys";
+import {
+  dispatchAction,
+  useEffectiveBindings,
+  useHotkeysListener,
+} from "@/lib/hotkeys/hotkeys";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
@@ -48,7 +52,13 @@ const closeHelp = vi.fn();
 
 function Guide() {
   useHotkeysListener();
-  return <HelpScreen />;
+  const filterBinding = useEffectiveBindings().get("focus-filter");
+  return (
+    <>
+      <span data-testid="filter-binding">{filterBinding ?? "unbound"}</span>
+      <HelpScreen />
+    </>
+  );
 }
 
 async function renderGuide() {
@@ -168,6 +178,38 @@ describe("find in the user guide", () => {
     expect(bar()).toBeNull();
     expect(column()).toHaveAttribute("tabindex", "-1");
     expect(document.activeElement).toBe(column());
+  });
+
+  it("Escape with focus in the text closes the bar, not the guide", async () => {
+    const user = await renderGuide();
+    act(() => {
+      dispatchAction("find-in-page");
+    });
+    // A press in the text: ends the opening focus hold, focuses the column.
+    await user.click(screen.getByRole("main"));
+    expect(column().contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(field());
+    await user.keyboard("{Escape}");
+    expect(bar()).toBeNull();
+    expect(closeHelp).not.toHaveBeenCalled();
+    // Control: with the bar closed the same key closes the guide.
+    await user.keyboard("{Escape}");
+    expect(closeHelp).toHaveBeenCalledTimes(1);
+  });
+
+  it("Focus filter rebound to F3 opens the bar from the body", async () => {
+    vi.mocked(loadSettings).mockImplementation(async () => ({
+      ...structuredClone(DEFAULT_SETTINGS),
+      hotkeys: { "focus-filter": "f3" },
+    }));
+    const user = await renderGuide();
+    await waitFor(() =>
+      expect(screen.getByTestId("filter-binding")).toHaveTextContent("f3"),
+    );
+    toBody();
+    await user.keyboard("{F3}");
+    expect(bar()).not.toBeNull();
+    expect(document.activeElement).toBe(field());
   });
 
   it("closed-bar F3 on the body opens the bar", async () => {

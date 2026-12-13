@@ -177,6 +177,22 @@ describe("Windows native find-key guard", () => {
     expect(userAction).toHaveBeenCalledTimes(1);
   });
 
+  // The guard is for the five physical chords: `mod` also reads Meta (the
+  // Windows key), and F3 carries no Ctrl, Alt or Meta. The Ctrl chords above
+  // are the controls.
+  it.each([
+    ["Meta+F", ["Meta"], "f"],
+    ["Meta+G", ["Meta"], "g"],
+    ["Meta+Shift+G", ["Meta", "Shift"], "G"],
+    ["Ctrl+Meta+F", ["Control", "Meta"], "f"],
+    ["Meta+F3", ["Meta"], "F3"],
+    ["Ctrl+F3", ["Control"], "F3"],
+    ["Alt+F3", ["Alt"], "F3"],
+  ])("%s keeps its default on Windows", async (_, mods, key) => {
+    renderHost();
+    expect((await pressChord(mods, key)).defaultPrevented).toBe(false);
+  });
+
   it.each(FIND_KEYS)("%s is left alone off Windows", async (_, mods, key) => {
     platformIs.windows = false;
     renderHost();

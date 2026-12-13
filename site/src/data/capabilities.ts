@@ -800,7 +800,7 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "Find in page — release notes, conversations and the guide, with Match case and Match whole word",
+      "Find in page — release notes, conversations, READMEs, Dependabot alerts, security advisories, GitLab findings and the guide, with Match case and Match whole word",
   },
   { group: "Keyboard & Markdown", label: "Generated shortcut cheat sheet" },
   { group: "Keyboard & Markdown", label: "GitHub-Desktop-compatible defaults" },

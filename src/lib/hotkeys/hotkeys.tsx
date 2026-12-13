@@ -132,7 +132,13 @@ export function useHotkeysListener() {
     }
     // The app's find bar is the only find: on Windows the webview's own find
     // keys are prevented everywhere, as the F7 guard does for caret browsing.
-    if (isWindows && NATIVE_FIND_KEYS.has(eventToBinding(e) ?? "")) {
+    // With Meta (the Windows key) up, `mod` is Ctrl and F3 carries no Ctrl,
+    // Alt or Meta: exactly the webview's five physical chords.
+    if (
+      isWindows &&
+      !e.metaKey &&
+      NATIVE_FIND_KEYS.has(eventToBinding(e) ?? "")
+    ) {
       e.preventDefault();
     }
     if (consumed || e.repeat) return;

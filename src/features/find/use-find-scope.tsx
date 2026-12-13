@@ -30,13 +30,16 @@ import { cn } from "@/lib/utils";
 import { FindBar } from "./FindBar";
 import {
   availableScope,
+  close,
   closeIfOpenOn,
   FIND_BAR_ATTR,
+  floatingLayerOpen,
   getSnapshot,
   highlightsSupported,
   open,
   registerScope,
   revealPending,
+  scopeAnswers,
   setScopeAvailable,
   setScopePane,
   setScopeRoot,
@@ -68,6 +71,8 @@ export interface FindScope {
   onPaneKeyDown: (e: ReactKeyboardEvent<HTMLElement>) => void;
   /** The open bar for this scope inside its own row, else null. */
   bar: ReactNode;
+  /** Whether the bar is open on this scope. */
+  open: boolean;
 }
 
 type ChordEvent = KeyboardEvent | ReactKeyboardEvent<HTMLElement>;
@@ -104,8 +109,47 @@ function takesFilterChord(
 }
 
 function openOrNotice(id: string, dir?: 1 | -1) {
+  if (!scopeAnswers(id)) return;
   if (highlightsSupported()) open(id, dir);
   else showUnsupportedNotice();
+}
+
+/** Input types that take no typed text: F3 steps from them. */
+const NON_TEXT_INPUTS: ReadonlySet<string> = new Set([
+  "button",
+  "checkbox",
+  "color",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
+/** A control the user types text into, where F3 is left alone. Narrower than
+ *  the shared `isEditableTarget`, which counts every input. */
+function isTextEntry(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (target instanceof HTMLInputElement)
+    return !NON_TEXT_INPUTS.has(target.type);
+  return target.tagName === "TEXTAREA";
+}
+
+/**
+ * Whether an Escape pressed in the pane (outside the bar, whose own handler
+ * runs first) closes the bar open on it. A press a control prevented (the
+ * line composers, the mention list, an inline editor) is that control's, and
+ * an open floating layer's own dismissal takes it first.
+ */
+function escapeClosesBar(
+  e: ReactKeyboardEvent<HTMLElement>,
+  id: string,
+): boolean {
+  if (e.defaultPrevented || getSnapshot().openOn !== id) return false;
+  return !floatingLayerOpen(e.currentTarget.ownerDocument);
 }
 
 /**
@@ -155,36 +199,40 @@ export function useFindScope({
     closeIfOpenOn(id);
   }, [id, scopeKey]);
 
+  // Each arm decides the key is its own before it asks the pane anything, so
+  // ordinary typing never reads the DOM.
   const onDocumentKeyDown = useEffectEvent((e: KeyboardEvent) => {
     if (e.defaultPrevented) return;
-    const chord = eventToBinding(e);
-    if (chord === "f3" || chord === "shift+f3") {
-      // A user binding owns the key: the window listener runs it.
-      if (chordOwners(bindings).has(chord)) return;
-      if (!available || anyOpenModal()) return;
-      const inBar =
-        e.target instanceof Element &&
-        e.target.closest(`[${FIND_BAR_ATTR}]`)?.getAttribute(FIND_BAR_ATTR) ===
-          id;
-      if (isEditableTarget(e.target) && !inBar) return;
-      const dir = chord === "f3" ? 1 : -1;
-      if (getSnapshot().openOn === id) {
-        e.preventDefault();
-        step(dir);
-        return;
-      }
-      if (e.repeat) return;
+    // A screen with no live list filter opens find on the filter chord from
+    // anywhere on it, whatever key the chord is bound to (F3 included).
+    if (
+      !hasLiveHandler("focus-filter") &&
+      takesFilterChord(e, binding, ownsChord)
+    ) {
+      if (anyOpenModal() || !scopeAnswers(id)) return;
       e.preventDefault();
-      openOrNotice(id, dir);
+      openOrNotice(id);
       return;
     }
-    // A screen with no live list filter opens find on the filter chord from
-    // anywhere on it.
-    if (!available || !highlightsSupported() || anyOpenModal()) return;
-    if (hasLiveHandler("focus-filter")) return;
-    if (!takesFilterChord(e, binding, ownsChord)) return;
+    const chord = eventToBinding(e);
+    if (chord !== "f3" && chord !== "shift+f3") return;
+    // Any action bound to the key owns it: the window listener runs it.
+    if (chordOwners(bindings).has(chord)) return;
+    const inBar =
+      e.target instanceof Element &&
+      e.target.closest(`[${FIND_BAR_ATTR}]`)?.getAttribute(FIND_BAR_ATTR) ===
+        id;
+    if (isTextEntry(e.target) && !inBar) return;
+    if (anyOpenModal() || !scopeAnswers(id)) return;
+    const dir = chord === "f3" ? 1 : -1;
+    if (getSnapshot().openOn === id) {
+      e.preventDefault();
+      step(dir);
+      return;
+    }
+    if (e.repeat) return;
     e.preventDefault();
-    open(id);
+    openOrNotice(id, dir);
   });
 
   useEffect(() => {
@@ -193,13 +241,26 @@ export function useFindScope({
   }, []);
 
   const onPaneKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
-    if (!available || !highlightsSupported() || anyOpenModal()) return;
+    if (!available) return;
     // React bubbles through portals: a dialog opened from the pane is not it.
     if (!(e.target instanceof Node) || !e.currentTarget.contains(e.target))
       return;
-    if (!takesFilterChord(e, binding, ownsChord)) return;
+    if (eventToBinding(e) === "escape") {
+      if (!escapeClosesBar(e, id) || anyOpenModal()) return;
+      // The guide closes itself on an unprevented Escape it hears.
+      e.preventDefault();
+      e.stopPropagation();
+      close("escape");
+      return;
+    }
+    if (
+      !takesFilterChord(e, binding, ownsChord) ||
+      anyOpenModal() ||
+      !scopeAnswers(id)
+    )
+      return;
     e.preventDefault();
-    open(id);
+    openOrNotice(id);
   };
 
   // Stable per scope: a ref callback that changed identity would detach and
@@ -217,6 +278,7 @@ export function useFindScope({
     paneRef,
     rootRef,
     onPaneKeyDown,
+    open: isOpen,
     bar: isOpen ? (
       <div className={cn("flex shrink-0 justify-end border-b py-1", rowPad)}>
         <FindBar scopeId={id} />
@@ -234,13 +296,12 @@ export function useFindFromFilter(): (
   const binding = bindings.get("focus-filter") ?? null;
   const ownsChord = useOwnsChord();
   return (e) => {
-    if (!highlightsSupported() || anyOpenModal()) return;
     if (!(e.target instanceof Node) || !e.currentTarget.contains(e.target))
       return;
+    if (!takesFilterChord(e, binding, ownsChord) || anyOpenModal()) return;
     const id = availableScope();
     if (id === null) return;
-    if (!takesFilterChord(e, binding, ownsChord)) return;
     e.preventDefault();
-    open(id);
+    openOrNotice(id);
   };
 }

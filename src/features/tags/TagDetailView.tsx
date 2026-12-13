@@ -377,9 +377,11 @@ export function TagDetailView({
   useFocusOnControlsSwap(phase === "plain", plainRootRef);
   useFocusOnControlsSwap(phase === "skeleton", skeletonRootRef);
   const visitKey = useRepoVisitKey(repoPath);
+  // The rendered tag lags the selection through a switch (a deferred value).
+  const liveTagShown = useUiStore((s) => s.selectedTag?.tag === tag);
   const find = useFindScope({
     scopeKey: `${visitKey}:${tag}`,
-    available: phase === "release" && !relStale,
+    available: liveTagShown && phase === "release" && !relStale,
     rowPad: "px-4",
   });
   const findPaneRef = find.paneRef;

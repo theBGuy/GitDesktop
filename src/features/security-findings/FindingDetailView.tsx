@@ -1,6 +1,12 @@
 import { ArrowSquareOutIcon } from "@phosphor-icons/react";
 import { notifyManager, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useCallback, useSyncExternalStore } from "react";
+import {
+  createContext,
+  type ReactNode,
+  use,
+  useCallback,
+  useSyncExternalStore,
+} from "react";
 import { Markdown } from "@/components/markdown/markdown";
 import { PathText } from "@/components/path-text";
 import { RelativeTime } from "@/components/relative-time";
@@ -18,6 +24,7 @@ import {
   refreshFailed,
   resolveDetailPane,
 } from "@/features/conversations/remote-section-state";
+import { type FindScope, useFindScope } from "@/features/find/use-find-scope";
 import type {
   BbAnnotationOut,
   BbReportOut,
@@ -61,6 +68,7 @@ import {
   useGitLabFindings,
 } from "@/lib/gitlab/security-findings";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import {
   type FindingsLimits,
   type SelectedFinding,
@@ -85,6 +93,24 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+/** The finding view's find row and search root, handed to whichever detail
+ *  renders the shell; the pane root is the view's own host div. */
+const FindSlotContext = createContext<Pick<FindScope, "rootRef" | "bar">>({
+  rootRef: () => undefined,
+  bar: null,
+});
+
+/** The kinds whose detail renders a Markdown description; the rest are plain
+ *  text, which find never searches. */
+const PROSE_KIND: Record<SelectedFinding["type"], boolean> = {
+  alert: true,
+  advisory: true,
+  glFinding: true,
+  codeScanning: false,
+  secretScanning: false,
+  bbFinding: false,
+};
+
 function DetailShell({
   title,
   chip,
@@ -108,6 +134,7 @@ function DetailShell({
   meta: ReactNode;
   children: ReactNode;
 }) {
+  const find = use(FindSlotContext);
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="border-b p-4">
@@ -132,10 +159,13 @@ function DetailShell({
           {meta}
         </dl>
       </div>
+      {find.bar}
       {/* overflow-hidden: the vendored ScrollArea Root is `relative`-only, so a
           fill-layout body would grow the pane past the viewport without it. */}
       <ScrollArea className="min-h-0 flex-1 overflow-hidden">
-        <div className="p-4">{children}</div>
+        <div ref={find.rootRef} className="p-4">
+          {children}
+        </div>
       </ScrollArea>
     </div>
   );
@@ -987,9 +1017,32 @@ export function FindingDetailView({
   const { hostRef, retryRef } = useRetryFocusRescue(
     pane === "error" && query.isError,
   );
+  // The host div is also the find pane root, one node across every arm; only
+  // a loaded finding of a kind with a Markdown description is searchable.
+  const visitKey = useRepoVisitKey(repoPath);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:${JSON.stringify(selectedFinding)}`,
+    available:
+      active &&
+      detail !== null &&
+      selectedFinding !== null &&
+      PROSE_KIND[selectedFinding.type] &&
+      pane !== "skeleton" &&
+      pane !== "offline" &&
+      !(pane === "error" && query.isError),
+    rowPad: "px-4",
+  });
   if (pane === "skeleton") {
     return (
-      <div ref={hostRef} tabIndex={-1} className="space-y-3 p-4 outline-none">
+      <div
+        ref={(node) => {
+          hostRef(node);
+          find.paneRef(node);
+        }}
+        tabIndex={-1}
+        onKeyDown={find.onPaneKeyDown}
+        className="space-y-3 p-4 outline-none"
+      >
         <Skeleton className="h-7 w-2/3" />
         <Skeleton className="h-4 w-1/2" />
         <Skeleton className="h-24 w-full" />
@@ -999,8 +1052,12 @@ export function FindingDetailView({
   if (pane === "offline") {
     return (
       <div
-        ref={hostRef}
+        ref={(node) => {
+          hostRef(node);
+          find.paneRef(node);
+        }}
         tabIndex={-1}
+        onKeyDown={find.onPaneKeyDown}
         className="p-6 text-center text-sm text-muted-foreground outline-none"
       >
         {offlinePendingMessage("this finding")}
@@ -1010,8 +1067,12 @@ export function FindingDetailView({
   if (pane === "error" && query.isError) {
     return (
       <div
-        ref={hostRef}
+        ref={(node) => {
+          hostRef(node);
+          find.paneRef(node);
+        }}
         tabIndex={-1}
+        onKeyDown={find.onPaneKeyDown}
         className="flex flex-col items-center gap-3 p-6 text-center text-sm text-muted-foreground outline-none"
       >
         <p>Couldn't load this finding.</p>
@@ -1031,8 +1092,12 @@ export function FindingDetailView({
   if (detail) {
     return (
       <div
-        ref={hostRef}
+        ref={(node) => {
+          hostRef(node);
+          find.paneRef(node);
+        }}
         tabIndex={-1}
+        onKeyDown={find.onPaneKeyDown}
         className="flex h-full min-h-0 flex-col outline-none"
       >
         <DegradedListNotice
@@ -1049,15 +1114,21 @@ export function FindingDetailView({
           onRetry={refreshFailed(query) ? () => query.refetch() : undefined}
           className="shrink-0 border-b px-4 py-1.5"
         />
-        <div className="min-h-0 flex-1">{detail}</div>
+        <div className="min-h-0 flex-1">
+          <FindSlotContext value={find}>{detail}</FindSlotContext>
+        </div>
       </div>
     );
   }
 
   return (
     <div
-      ref={hostRef}
+      ref={(node) => {
+        hostRef(node);
+        find.paneRef(node);
+      }}
       tabIndex={-1}
+      onKeyDown={find.onPaneKeyDown}
       className="p-6 text-center text-sm text-muted-foreground outline-none"
     >
       This finding is no longer in the list.

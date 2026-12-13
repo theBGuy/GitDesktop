@@ -10,8 +10,8 @@ import {
  *  under it. `scripts/find-in-page.test.mjs` pins it against markdown.tsx. */
 export const FIND_PROSE_SELECTOR = ".markdown-body";
 
-/** Tags that start a block of their own: a match never crosses one. Read by
- *  `localName`, not computed style, so the rule holds the same under jsdom. */
+/** Tags that start a block of their own: a match never crosses one. The
+ *  fallback where the webview can't say (no `checkVisibility`: jsdom). */
 const BLOCK_TAGS: ReadonlySet<string> = new Set([
   "address",
   "article",
@@ -65,14 +65,41 @@ const UNRENDERED_TAGS: ReadonlySet<string> = new Set([
   "textarea",
 ]);
 
-/** SVG elements whose text is never drawn (DOMPurify keeps title, desc,
- *  metadata and style inside an inline `<svg>`). */
+/** SVG elements whose text is never drawn: title, desc, metadata, style, and
+ *  the containers SVG only references (checkVisibility answers true there). */
 const UNRENDERED_SVG_TAGS: ReadonlySet<string> = new Set([
   "title",
   "desc",
   "metadata",
   "style",
   "script",
+  "defs",
+  "symbol",
+  "clipPath",
+  "mask",
+  "pattern",
+  "marker",
+  "linearGradient",
+  "radialGradient",
+]);
+
+/** Inline replaced elements and form controls: drawn, they part the words
+ *  around them (text never joins across one into a word or a match), though
+ *  they start no block. */
+const WORD_SEPARATOR_TAGS: ReadonlySet<string> = new Set([
+  "img",
+  "picture",
+  "svg",
+  "video",
+  "audio",
+  "canvas",
+  "iframe",
+  "object",
+  "embed",
+  "input",
+  "button",
+  "select",
+  "textarea",
 ]);
 
 export interface CollectedText {
@@ -91,13 +118,151 @@ function hiddenByClosedDetails(node: Node, parent: Element | null): boolean {
   return true;
 }
 
-function unrendered(el: Element): boolean {
+/** The element's inline style, or null without a `style` attribute: DOMPurify
+ *  keeps the attribute, and reading it never touches layout. */
+function inlineStyle(el: Element): CSSStyleDeclaration | null {
+  if (!el.hasAttribute("style")) return null;
+  return (el as Partial<ElementCSSInlineStyle>).style ?? null;
+}
+
+/** Whether the element's inline style hides it (`hidden` / `collapse`), shows
+ *  it (`visible` / `initial`), or leaves the inherited value (null). */
+function inlineVisibility(el: Element): boolean | null {
+  const value = inlineStyle(el)?.visibility;
+  if (value === "hidden" || value === "collapse") return true;
+  if (value === "visible" || value === "initial") return false;
+  return null;
+}
+
+/** What the webview draws, read once per element per collect (never cached
+ *  across collects). Null where `checkVisibility` is missing: the tag and
+ *  inline-style rules decide instead. */
+interface StyleReader {
+  /** The browser draws the element's subtree: its own box answers, and a
+   *  `display: contents` element takes its parent's contents' answer. */
+  hasBox(el: Element): boolean;
+  /** Text directly inside the element is drawn (computed `visibility`, and
+   *  the contents of the nearest box-generating element are drawn). */
+  drawsText(el: Element): boolean;
+  /** The element starts a block of its own: any display that isn't inline-level. */
+  isBlock(el: Element): boolean;
+}
+
+type CheckVisibility = (options?: { visibilityProperty?: boolean }) => boolean;
+
+function flowsInline(display: string): boolean {
   return (
+    display.startsWith("inline") ||
+    display.startsWith("ruby") ||
+    display === "contents"
+  );
+}
+
+/** Displays size containment, and so `content-visibility`, never applies to
+ *  (CSS Containment 2): no box, non-atomic inline, table and its internal
+ *  boxes, ruby's boxes. Every other box hides its contents under `hidden`. */
+const UNCONTAINED =
+  /^(contents|inline|ruby(-.+)?|inline-table|table(-(row|row-group|header-group|footer-group|cell|column|column-group))?)$/;
+
+/** `checkVisibility()` runs with its defaults, so `content-visibility: auto`
+ *  content off screen still counts: a reveal scrolls it into view. Computed
+ *  `display` is read once per element per collect. */
+function styleReader(doc: Document): StyleReader | null {
+  const view = doc.defaultView;
+  if (!view) return null;
+  const proto = view.Element.prototype as { checkVisibility?: unknown };
+  if (typeof proto.checkVisibility !== "function") return null;
+  const styles = new Map<Element, CSSStyleDeclaration>();
+  const displays = new Map<Element, string>();
+  const boxes = new Map<Element, boolean>();
+  const drawn = new Map<Element, boolean>();
+  const style = (el: Element) => {
+    let s = styles.get(el);
+    if (!s) {
+      s = view.getComputedStyle(el);
+      styles.set(el, s);
+    }
+    return s;
+  };
+  const display = (el: Element) => {
+    let d = displays.get(el);
+    if (d === undefined) {
+      d = style(el).display;
+      displays.set(el, d);
+    }
+    return d;
+  };
+  // A contents element generates no box: the parent's contents decide.
+  const hasBox = (el: Element): boolean => {
+    let box = boxes.get(el);
+    if (box === undefined) {
+      box = (
+        el as unknown as { checkVisibility: CheckVisibility }
+      ).checkVisibility();
+      if (!box && display(el) === "contents")
+        box = el.parentElement ? contentsDrawn(el.parentElement) : true;
+      boxes.set(el, box);
+    }
+    return box;
+  };
+  const contentsDrawn = (el: Element): boolean => {
+    let d = drawn.get(el);
+    if (d === undefined) {
+      const shown = display(el);
+      if (shown === "contents")
+        d = el.parentElement ? contentsDrawn(el.parentElement) : true;
+      else
+        d =
+          hasBox(el) &&
+          (UNCONTAINED.test(shown) ||
+            style(el).getPropertyValue("content-visibility") !== "hidden");
+      drawn.set(el, d);
+    }
+    return d;
+  };
+  return {
+    hasBox,
+    drawsText(el) {
+      return style(el).visibility === "visible" && contentsDrawn(el);
+    },
+    isBlock(el) {
+      return el.localName === "br" || !flowsInline(display(el));
+    },
+  };
+}
+
+function unrendered(el: Element, reader: StyleReader | null): boolean {
+  if (
     UNRENDERED_TAGS.has(el.localName) ||
     (el.namespaceURI === SVG_NS && UNRENDERED_SVG_TAGS.has(el.localName)) ||
-    el.hasAttribute("hidden") ||
     hiddenByClosedDetails(el, el.parentElement)
-  );
+  )
+    return true;
+  if (reader) return !reader.hasBox(el);
+  return el.hasAttribute("hidden") || inlineStyle(el)?.display === "none";
+}
+
+function isBlock(el: Element, reader: StyleReader | null): boolean {
+  return reader
+    ? reader.isBlock(el)
+    : el.localName === "br" || BLOCK_TAGS.has(el.localName);
+}
+
+/** Whether the elements from `body` up to `root`, both included, leave the
+ *  body unrendered by the walker's own rules, and (tag rules only) whether the
+ *  nearest inline `visibility` among them hides it. */
+function aboveBody(
+  body: Element,
+  root: Element,
+  reader: StyleReader | null,
+): { unrendered: boolean; invisible: boolean } {
+  let invisible: boolean | null = null;
+  for (let el: Element | null = body; el; el = el.parentElement) {
+    if (unrendered(el, reader)) return { unrendered: true, invisible: false };
+    if (invisible === null && !reader) invisible = inlineVisibility(el);
+    if (el === root) break;
+  }
+  return { unrendered: false, invisible: invisible ?? false };
 }
 
 /** Every prose body inside `root` (or `root` itself), outermost only, so a
@@ -110,15 +275,66 @@ function proseBodies(root: Element): Element[] {
   });
 }
 
+/** The bodies the collector walks: each outermost body whose own ancestry up
+ *  to `root` renders, with that ancestry's inline visibility (tag rules). */
+function* acceptedBodies(
+  root: Element,
+  reader: StyleReader | null,
+): Generator<{ body: Element; invisible: boolean }> {
+  for (const body of proseBodies(root)) {
+    const above = aboveBody(body, root, reader);
+    if (!above.unrendered) yield { body, invisible: above.invisible };
+  }
+}
+
+/** Whether the collector would take at least one non-whitespace text node
+ *  under `root` right now: the one test of "this pane has prose find can
+ *  search". Stops at the first. */
+export function hasSearchableProse(root: Element): boolean {
+  return collect(root, true).pieces.length > 0;
+}
+
+/** Whether a word-separating element is drawn, its ancestors being so. */
+function separatesWords(el: Element, reader: StyleReader | null): boolean {
+  if (
+    !WORD_SEPARATOR_TAGS.has(el.localName) ||
+    hiddenByClosedDetails(el, el.parentElement)
+  )
+    return false;
+  if (reader) return reader.hasBox(el);
+  return !el.hasAttribute("hidden") && inlineStyle(el)?.display !== "none";
+}
+
 /** The text a user sees in the prose under `root`, one piece per text node in
- *  document order. Skips what is not rendered (a closed `<details>` outside its
- *  summary, a `hidden` subtree, script / style / template) and never expands
- *  or otherwise touches the DOM. A `<br>` starts a new block. */
+ *  document order, judged on the body's ancestors up to `root` as below it.
+ *  Never searched: script / style / template / option / textarea, SVG title /
+ *  desc / metadata and reference-only containers (defs, symbol, gradients…),
+ *  and a closed `<details>` outside its summary. Where the
+ *  webview has `checkVisibility`, it decides what is drawn and computed
+ *  `display` decides blocks. Elsewhere a `hidden` subtree, an inline
+ *  `display: none` and an inline `visibility: hidden` / `collapse` that no
+ *  nearer inline `visible` undoes are skipped, and a tag list decides blocks.
+ *  Find never opens what hides text (closed `<details>`, `hidden="until-found"`).
+ *  A `<br>` and every block entered or left start a new block, an empty one
+ *  included; a drawn replaced element or form control (WORD_SEPARATOR_TAGS)
+ *  breaks the text the same way on entry and exit. */
 export function collectText(root: Element): CollectedText {
+  return collect(root, false);
+}
+
+function collect(root: Element, firstProse: boolean): CollectedText {
   const pieces: TextPiece[] = [];
   const nodes: Text[] = [];
   const doc = root.ownerDocument;
-  for (const body of proseBodies(root)) {
+  const reader = styleReader(doc);
+  for (const { body, invisible: aboveInvisible } of acceptedBodies(
+    root,
+    reader,
+  )) {
+    let prevBlock: Element | null = null;
+    let prevPre = false;
+    let prevSeparator: Element | null = null;
+    let lineBreak = false;
     const walker = doc.createTreeWalker(
       body,
       NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
@@ -129,16 +345,16 @@ export function collectText(root: Element): CollectedText {
               ? NodeFilter.FILTER_REJECT
               : NodeFilter.FILTER_ACCEPT;
           const el = node as Element;
-          if (unrendered(el)) return NodeFilter.FILTER_REJECT;
-          return el.localName === "br"
+          // Read in tree order, rejected or not (a textarea's text never is).
+          if (separatesWords(el, reader)) lineBreak = true;
+          if (unrendered(el, reader)) return NodeFilter.FILTER_REJECT;
+          // Accepted elements are boundaries; their children are still walked.
+          return isBlock(el, reader)
             ? NodeFilter.FILTER_ACCEPT
             : NodeFilter.FILTER_SKIP;
         },
       },
     );
-    let prevBlock: Element | null = null;
-    let prevPre = false;
-    let lineBreak = false;
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       if (node.nodeType !== Node.TEXT_NODE) {
         lineBreak = true;
@@ -149,25 +365,43 @@ export function collectText(root: Element): CollectedText {
       let block: Element = body;
       let blockFound = false;
       let pre = false;
+      let separator: Element | null = null;
+      let invisible: boolean | null = null;
       for (
         let el = text.parentElement;
         el && el !== body;
         el = el.parentElement
       ) {
-        if (!blockFound && BLOCK_TAGS.has(el.localName)) {
+        if (!blockFound && isBlock(el, reader)) {
           block = el;
           blockFound = true;
         }
+        if (separator === null && WORD_SEPARATOR_TAGS.has(el.localName))
+          separator = el;
         if (el.localName === "pre") pre = true;
+        if (invisible === null && !reader) invisible = inlineVisibility(el);
       }
+      if (
+        reader
+          ? !reader.drawsText(text.parentElement ?? body)
+          : (invisible ?? aboveInvisible)
+      )
+        continue;
+      if (firstProse && !/\S/.test(text.data)) continue;
       pieces.push({
         text: text.data,
         pre,
-        breakBefore: block !== prevBlock || pre !== prevPre || lineBreak,
+        breakBefore:
+          block !== prevBlock ||
+          pre !== prevPre ||
+          separator !== prevSeparator ||
+          lineBreak,
       });
       nodes.push(text);
+      if (firstProse) return { pieces, nodes };
       prevBlock = block;
       prevPre = pre;
+      prevSeparator = separator;
       lineBreak = false;
     }
   }

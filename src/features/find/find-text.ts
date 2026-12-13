@@ -41,14 +41,19 @@ export function isWordChar(codePoint: string): boolean {
   return WORD_CHAR.test(codePoint);
 }
 
+const FINAL_SIGMA = String.fromCodePoint(0x3c2);
+const SIGMA = String.fromCodePoint(0x3c3);
+
 /** Lower-cases code point by code point, keeping each one's length: a code
  *  point whose lower case has another length (U+0130) stays as it is, so every
- *  folded index still maps onto the same index of the text. */
+ *  folded index still maps onto the same index of the text. Final sigma folds
+ *  to sigma, the lower case a capital sigma takes out of context. */
 function fold(s: string): string {
   let out = "";
   for (const cp of s) {
     const lower = cp.toLowerCase();
-    out += lower.length === cp.length ? lower : cp;
+    if (lower === FINAL_SIGMA) out += SIGMA;
+    else out += lower.length === cp.length ? lower : cp;
   }
   return out;
 }
@@ -202,8 +207,10 @@ export function countLabel(current: number, count: number): string {
 }
 
 /** How far a scroller moves on one axis to show `[start, end]` inside
- *  `[viewStart, viewEnd]`, with `margin` of room: 0 when it is already inside.
- *  A match taller than the view lines up its start. */
+ *  `[viewStart, viewEnd]`: 0 when it is already inside. A match that fits is
+ *  shown whole, with `margin` of room or as much of it as the view leaves; one
+ *  taller than the view lines up its start `margin` below the view's start,
+ *  or half the view below it when the view is shorter than two margins. */
 export function revealDelta(
   start: number,
   end: number,
@@ -212,7 +219,10 @@ export function revealDelta(
   margin: number,
 ): number {
   if (start >= viewStart && end <= viewEnd) return 0;
-  const fits = end - start + 2 * margin <= viewEnd - viewStart;
-  if (start < viewStart || !fits) return start - margin - viewStart;
-  return end + margin - viewEnd;
+  const room = viewEnd - viewStart - (end - start);
+  if (room < 0)
+    return start - Math.min(margin, (viewEnd - viewStart) / 2) - viewStart;
+  const pad = Math.min(margin, room / 2);
+  if (start < viewStart) return start - pad - viewStart;
+  return end + pad - viewEnd;
 }
