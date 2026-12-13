@@ -70,7 +70,7 @@ export function AppearanceSection() {
   const theme = settings.data?.theme ?? "system";
 
   function selectTheme(next: ThemeSetting) {
-    if (settings.data) applyTheme(settings.data, next);
+    applyTheme(next);
   }
 
   return (
@@ -210,7 +210,7 @@ function SidebarTabsGroup() {
   function reset() {
     applyTabs(DEFAULT_SIDEBAR_TABS);
     setNote({
-      text: "Back to Changes, History, PRs.",
+      text: `Back to ${DEFAULT_SIDEBAR_TABS.map((t) => sidebarTabDef(t).label).join(", ")}.`,
       tabs: DEFAULT_SIDEBAR_TABS,
     });
   }

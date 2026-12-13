@@ -2192,11 +2192,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `PATCH_OWNED_SETTINGS` (`src/lib/settings/api.ts`), which `saveSettingsMerged`
   re-pins from disk and the Settings draft omits, so no whole-snapshot save
   writes it. The writer keeps the field's owed value in the cache until its last
-  write settles and the settings read running at that settle lands (no
-  `cancelQueries`), and on failure restores only its own field onto the cache's
-  latest value: the field's owed value, which is the newest pending write when
-  it is newer than the last write that succeeded, else the settled value, never
-  a whole pre-write snapshot (guard `settings-whole-snapshot-rollback`).
+  write settles and the settings read running at that settle lands. It cancels
+  no running read itself; the newest write's success re-read (the seed's
+  invalidate) replaces one still running. On failure it restores only its own
+  field onto the cache's latest value: the field's owed value, which is the
+  newest pending write when it is newer than the last write that succeeded,
+  else the settled value, never a whole pre-write snapshot (guard
+  `settings-whole-snapshot-rollback`).
 - **Per-record repo scope** — a record offered per-repo-or-globally carries a
   `scope` string: the `"global"` sentinel (also the absent-value default) or
   an identity key. Reads match BOTH key forms (raw + identity, most-preferred

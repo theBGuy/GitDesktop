@@ -906,6 +906,28 @@ test("settings-whole-snapshot-rollback follows one level of same-file delegation
   assert.deepEqual(wholeSnapshot(unrelated), []);
 });
 
+test("settings-whole-snapshot-rollback counts a helper passed as an argument inside an arm as run", () => {
+  const withArm = (arm) =>
+    [
+      "function rollback() {",
+      "  queryClient.setQueryData(settingsKeys.settings, current);",
+      "}",
+      `void save.mutateAsync(updated).catch(${arm});`,
+    ].join("\n");
+  // A deferred call runs the helper.
+  assert.deepEqual(wholeSnapshot(withArm("() => setTimeout(rollback)")), [2]);
+  assert.deepEqual(
+    wholeSnapshot(withArm("() => queueMicrotask(rollback)")),
+    [2],
+  );
+  // The named false alarm: passed along, never run, still reported.
+  assert.deepEqual(
+    wholeSnapshot(withArm("(e) => console.error(e, rollback)")),
+    [2],
+  );
+  assert.deepEqual(wholeSnapshot(withArm("toastError")), []);
+});
+
 test("settings-whole-snapshot-rollback follows an onError handler passed by reference", () => {
   const helper = [
     "function rollback() {",

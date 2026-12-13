@@ -303,8 +303,7 @@ function App() {
     const next = nextTheme(current.theme);
     // No write (settings unloaded, or already that theme), no toast, so the
     // toast always names the theme just applied.
-    if (applyTheme(current, next))
-      toast.success(`Theme: ${THEME_LABELS[next]}`);
+    if (applyTheme(next)) toast.success(`Theme: ${THEME_LABELS[next]}`);
   });
 
   // The webview stays "visible" when the window loses focus, so TanStack's

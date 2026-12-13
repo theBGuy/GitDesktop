@@ -215,7 +215,9 @@ describe("Settings → Appearance sidebar tabs", () => {
     expect(saveSettingsPatch).toHaveBeenCalledExactlyOnceWith({
       sidebarTabs: ["changes", "history", "pulls"],
     });
-    expect(status()).toHaveTextContent("Back to Changes, History, PRs.");
+    expect(status()).toHaveTextContent(
+      "Back to Changes, History, Pull Requests.",
+    );
     expect(resetButton()).toHaveFocus();
     expect(resetButton()).toHaveAttribute("aria-disabled", "true");
   });

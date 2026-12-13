@@ -285,8 +285,8 @@ export interface SettingsFieldWriterOptions<K extends WriterField> {
  * write newer than it succeeded. The field must be in
  * `PATCH_OWNED_SETTINGS` (api.ts), so no whole-snapshot save writes it.
  *
- * @returns a setter answering whether it wrote: false while settings load or
- *   when the field already reads `next`.
+ * @returns a setter answering whether it wrote: false while no settings are
+ *   cached or when the field already reads `next`.
  */
 export function useSettingsFieldWriter<K extends WriterField>(
   name: K,
@@ -331,8 +331,9 @@ export function useSettingsFieldWriter<K extends WriterField>(
     }
     const seq = ++field.seq;
     field.pending.push({ seq, value: next });
-    // No cancel of a settings read already running: it may be another view's
-    // refresh, whose other fields must land; the hold puts this one back.
+    // This writer cancels no running settings read: it may be another view's
+    // refresh, whose other fields must land; the hold puts this one back. The
+    // newest write's success re-read (the seed's invalidate) does replace it.
     holdFields(queryClient, writes);
     onApply?.(next);
     queryClient.setQueryData(settingsKeys.settings, {
@@ -392,16 +393,15 @@ export function useSettingsFieldWriter<K extends WriterField>(
  * optimistically patches the settings cache (so a bound `<Select>` reflects the
  * choice immediately, not a refetch later), writes only the theme, and applies
  * the DOM class; a failed write restores the field and the class to the value
- * {@link useSettingsFieldWriter} restores. `current` is the caller's snapshot:
- * the write compares against the cache's latest value instead. Answers whether
- * it wrote.
+ * {@link useSettingsFieldWriter} restores. Answers whether it wrote: false
+ * while no settings are cached or when the theme already reads `next`.
  */
 export function useApplyTheme() {
   const write = useSettingsFieldWriter("theme", {
     onApply: commitTheme,
     onRestore: commitTheme,
   });
-  return (_current: AppSettings, next: ThemeSetting): boolean => write(next);
+  return (next: ThemeSetting): boolean => write(next);
 }
 
 export function useAddRecentRepo() {

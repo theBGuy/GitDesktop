@@ -4060,7 +4060,12 @@ function armDeclarationRanges(masked, name) {
  *  `a++ / 2`, a `<<` shift in .tsx). A function the arm reaches that writes a
  *  snapshot on its success path reports too (a loud false positive, allowlist
  *  as remedy), and so does a field-only restore built by a named local updater
- *  function (`const restore = (latest) => …`): write the updater inline. */
+ *  function (`const restore = (latest) => …`): write the updater inline. A
+ *  same-file function passed as an argument anywhere in an arm counts as run,
+ *  since a deferred call (`setTimeout(rollback)`, `queueMicrotask(rollback)`)
+ *  runs it, so one the handler only passes along without running
+ *  (`console.error(e, rollback)`) reports too: a conservative false alarm,
+ *  not passing the helper or renaming it the remedy. */
 const wholeSnapshotRollback = ({ source }, file) => {
   let masked;
   try {
@@ -6023,7 +6028,7 @@ export const CHECKS = [
     ),
     allowlist: [],
     message:
-      "an optimistically patched settings write rolls back SYNCHRONOUSLY — read the cache's latest value and set only the field this writer owns back onto it, under a latest-write guard (model: useSetHideWhitespace, src/lib/settings/hide-whitespace.ts), never invalidateQueries: the refetch restores a commit or more later, so a collapse toggle's focus hand-off has nothing to ride and focus drops to <body>",
+      "an optimistically patched settings write rolls back SYNCHRONOUSLY — read the cache's latest value and set only the field this writer owns back onto it, under a latest-write guard (model: useSettingsFieldWriter, src/lib/settings/queries.ts), never invalidateQueries: the refetch restores a commit or more later, so a collapse toggle's focus hand-off has nothing to ride and focus drops to <body>",
   },
   {
     name: "settings-whole-snapshot-rollback",
@@ -6037,7 +6042,7 @@ export const CHECKS = [
       "src/components/detail-rail.tsx",
     ],
     message:
-      "a failed settings write restores ONLY its own field onto the cache's latest value ({ ...latest, field: owed }, where owed is the newest pending write newer than the last success, else the settled value; model: useSettingsFieldWriter, src/lib/settings/queries.ts), because a captured snapshot written back also reverts every other field changed since the capture. Reported though field-only: a restore built by a named local updater function (const restore = (latest) => …); write the updater inline. Not seen: a settings key read through a local alias (const key = settingsKeys.settings), a helper's scope (a delegation name resolves to every same-named declaration in the file, so an unrelated helper sharing the name reports too: a conservative false alarm, renaming it the remedy), a try/catch block, a helper more than one call away or in another file, a snapshot re-spread into a literal ({ ...current }), a snapshot read by element access (ctx[key], (ctx as T)[key]), a helper declared by destructuring, as a parameter or after a statement's first declarator, a .bind(…) handler, .catch<T>(…) or .then<T>(…), a settings key spelled with whitespace or a comment around its dot (settingsKeys .settings), a quoted or computed onError key, an arm or helper cut short by a top-level comma in type arguments or by a return type holding a brace or a comma, and code the shared lexer misreads (a regex after a brace-less if (…), a++ / 2, << in .tsx)",
+      "a failed settings write restores ONLY its own field onto the cache's latest value ({ ...latest, field: owed }, where owed is the newest pending write newer than the last success, else the settled value; model: useSettingsFieldWriter, src/lib/settings/queries.ts), because a captured snapshot written back also reverts every other field changed since the capture. Reported though field-only: a restore built by a named local updater function (const restore = (latest) => …); write the updater inline. Reported though never run: a same-file function passed as an argument anywhere in a failure arm counts as run, since a deferred call (setTimeout(rollback), queueMicrotask(rollback)) runs it, so one the handler only passes along without running (console.error(e, rollback)) reports too: a conservative false alarm, not passing the helper or renaming it the remedy. Not seen: a settings key read through a local alias (const key = settingsKeys.settings), a helper's scope (a delegation name resolves to every same-named declaration in the file, so an unrelated helper sharing the name reports too: a conservative false alarm, renaming it the remedy), a try/catch block, a helper more than one call away or in another file, a snapshot re-spread into a literal ({ ...current }), a snapshot read by element access (ctx[key], (ctx as T)[key]), a helper declared by destructuring, as a parameter or after a statement's first declarator, a .bind(…) handler, .catch<T>(…) or .then<T>(…), a settings key spelled with whitespace or a comment around its dot (settingsKeys .settings), a quoted or computed onError key, an arm or helper cut short by a top-level comma in type arguments or by a return type holding a brace or a comma, and code the shared lexer misreads (a regex after a brace-less if (…), a++ / 2, << in .tsx)",
   },
   {
     name: "bare-mutate",

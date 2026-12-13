@@ -265,7 +265,7 @@ describe("useApplyTheme's rollback", () => {
     const { c, wrapper, cached } = client();
     const { result } = renderHook(() => useApplyTheme(), { wrapper });
     const reject = deferredReject();
-    await act(async () => result.current(cached() as AppSettings, "dark"));
+    await act(async () => result.current("dark"));
     expect(cached()?.theme).toBe("dark");
     pickTabs(c);
     await reject(new Error("disk"));
@@ -278,12 +278,22 @@ describe("useApplyTheme's rollback", () => {
     const { wrapper, cached } = client();
     const { result } = renderHook(() => useApplyTheme(), { wrapper });
     const reject = deferredReject();
-    await act(async () => result.current(cached() as AppSettings, "dark"));
-    await act(async () => result.current(cached() as AppSettings, "light"));
+    await act(async () => result.current("dark"));
+    await act(async () => result.current("light"));
     await waitFor(() => expect(stored.theme).toBe("light"));
     await reject(new Error("disk"));
     expect(cached()?.theme).toBe("light");
     expect(vi.mocked(commitTheme).mock.lastCall).toEqual(["light"]);
+  });
+
+  it("writes nothing and answers false while no settings are cached", () => {
+    const { c, wrapper, cached } = client();
+    c.removeQueries({ queryKey: settingsKeys.settings });
+    const { result } = renderHook(() => useApplyTheme(), { wrapper });
+    const applied = vi.mocked(commitTheme).mock.calls.length;
+    expect(result.current("dark")).toBe(false);
+    expect(cached()).toBeUndefined();
+    expect(vi.mocked(commitTheme).mock.calls.length).toBe(applied);
   });
 });
 
@@ -353,9 +363,7 @@ describe("useApplyTheme's pending value", () => {
   it("survives a read landing mid-write, then holds the written value", async () => {
     const { c, cached, result, seen } = themeHook();
     const write = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     await waitFor(() => expect(result.current.theme).toBe("dark"));
     await readLands(c);
     expect(cached()?.theme).toBe("dark");
@@ -370,13 +378,9 @@ describe("useApplyTheme's pending value", () => {
   it("restores disk's theme after two writes reject in start order", async () => {
     const { cached, result } = themeHook();
     const first = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     const second = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "light"),
-    );
+    await act(async () => result.current.apply("light"));
     await first.reject(new Error("disk"));
     expect(cached()?.theme).toBe("light");
     await second.reject(new Error("disk"));
@@ -387,13 +391,9 @@ describe("useApplyTheme's pending value", () => {
   it("keeps a newer success when an older write rejects after it (an order only an unserialized save produces)", async () => {
     const { cached, result } = themeHook();
     const first = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     const second = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "slate"),
-    );
+    await act(async () => result.current.apply("slate"));
     await second.resolve();
     await first.reject(new Error("disk"));
     expect(cached()?.theme).toBe("slate");
@@ -403,13 +403,9 @@ describe("useApplyTheme's pending value", () => {
   it("restores the older success when the newer write rejects", async () => {
     const { cached, result } = themeHook();
     const first = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     const second = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "slate"),
-    );
+    await act(async () => result.current.apply("slate"));
     await first.resolve();
     await second.reject(new Error("disk"));
     expect(stored.theme).toBe("dark");
@@ -500,13 +496,11 @@ describe("the field writer against the rest of the settings traffic", () => {
   it("keeps a failed theme off disk when a Settings Save lands while it is pending", async () => {
     const { cached, result, seen, lastTheme } = twoFields();
     const write = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     await waitFor(() => expect(result.current.theme).toBe("dark"));
     const beforeSave = seen.length;
     await settingsSave(result.current.save, cached() as AppSettings);
-    expect(seen.length).toBeGreaterThan(beforeSave);
+    await waitFor(() => expect(seen.length).toBeGreaterThan(beforeSave));
     expect(seen.slice(beforeSave)).not.toContain("system");
     expect(stored.createPrsAsDraft).toBe(true);
     expect(stored.theme).toBe("system");
@@ -522,9 +516,7 @@ describe("the field writer against the rest of the settings traffic", () => {
   it("holds a success over a read that started before it while another field is pending", async () => {
     const { c, cached, result, seen, seenCollapsed, lastTheme } = twoFields();
     const dark = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     const collapse = held();
     await act(async () => {
       result.current.composer.setCollapsed(true);
@@ -544,15 +536,13 @@ describe("the field writer against the rest of the settings traffic", () => {
     expect(result.current.theme).toBe("dark");
     // The next write's rollback baseline is the success, not the old read.
     const light = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "light"),
-    );
+    await act(async () => result.current.apply("light"));
     await light.reject(new Error("disk"));
     await collapse.reject(new Error("disk"));
     expect(stored.theme).toBe("dark");
     expect(cached()?.theme).toBe("dark");
     expect(cached()?.commentComposerCollapsed).toBe(false);
-    expect(result.current.theme).toBe("dark");
+    await waitFor(() => expect(result.current.theme).toBe("dark"));
     expect(lastTheme()).toBe("dark");
   });
 
@@ -567,9 +557,7 @@ describe("the field writer against the rest of the settings traffic", () => {
     await waitFor(() => expect(c.isMutating()).toBe(0));
     await waitFor(() => expect(c.isFetching()).toBe(0));
     const write = staged();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     await waitFor(() => expect(stored.theme).toBe("dark"));
     // Captures the staged Dark.
     const read = heldRead();
@@ -599,13 +587,11 @@ describe("the field writer against the rest of the settings traffic", () => {
     startRead(c);
     await waitFor(() => expect(read.started()).toBe(true));
     const write = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     await waitFor(() => expect(result.current.theme).toBe("dark"));
     const beforeRead = seen.length;
     await read.deliver();
-    expect(seen.length).toBeGreaterThan(beforeRead);
+    await waitFor(() => expect(seen.length).toBeGreaterThan(beforeRead));
     expect(seen.slice(beforeRead)).not.toContain("system");
     expect(cached()?.createPrsAsDraft).toBe(true);
     expect(cached()?.theme).toBe("dark");
@@ -618,13 +604,9 @@ describe("the field writer against the rest of the settings traffic", () => {
   it("never puts an older pending write over a newer success when a read lands", async () => {
     const { c, cached, result, seen, lastTheme } = twoFields();
     const first = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     const second = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "slate"),
-    );
+    await act(async () => result.current.apply("slate"));
     await second.resolve();
     await waitFor(() => expect(result.current.theme).toBe("slate"));
     const beforeRead = seen.length;
@@ -638,11 +620,9 @@ describe("the field writer against the rest of the settings traffic", () => {
   });
 
   it("restores the theme's side effects when the settings query was removed", async () => {
-    const { c, cached, result, unmount, lastTheme } = twoFields();
+    const { c, result, unmount, lastTheme } = twoFields();
     const write = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     expect(lastTheme()).toBe("dark");
     unmount();
     act(() => c.removeQueries({ queryKey: settingsKeys.settings }));
@@ -656,9 +636,7 @@ describe("the field writer against the rest of the settings traffic", () => {
   it("restores the theme's side effects when the settings query was reset", async () => {
     const { c, cached, result, lastTheme } = twoFields();
     const write = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     const read = heldRead();
     act(() => {
       void c.resetQueries({ queryKey: settingsKeys.settings });
@@ -669,7 +647,7 @@ describe("the field writer against the rest of the settings traffic", () => {
     expect(lastTheme()).toBe("system");
     await read.deliver();
     expect(cached()?.theme).toBe("system");
-    expect(result.current.theme).toBe("system");
+    await waitFor(() => expect(result.current.theme).toBe("system"));
   });
 });
 
@@ -690,23 +668,17 @@ describe("the theme writer's settled value across settlements", () => {
     const { cached } = h;
     const { result } = hook;
     const first = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     const firstReread = heldRead();
     await first.resolve();
     await waitFor(() => expect(firstReread.started()).toBe(true));
     const second = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "light"),
-    );
+    await act(async () => result.current.apply("light"));
     const secondReread = heldRead();
     await second.resolve();
     await waitFor(() => expect(secondReread.started()).toBe(true));
     const third = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "slate"),
-    );
+    await act(async () => result.current.apply("slate"));
     await secondReread.deliver();
     // Both successes resolved; the third write is still pending.
     await waitFor(() => expect(h.c.isMutating()).toBe(1));
@@ -756,9 +728,7 @@ describe("the field hold's own bookkeeping", () => {
       { wrapper: h.wrapper },
     );
     const theme = held();
-    await act(async () =>
-      result.current.theme(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.theme("dark"));
     const collapse = held();
     await act(async () => {
       result.current.collapse(true);
@@ -790,7 +760,7 @@ describe("the field hold's own bookkeeping", () => {
   });
 
   it("stops listening when the settings query is removed under a held read", async () => {
-    const { c, cached, result, unmount } = (() => {
+    const { c, result, unmount } = (() => {
       const h = client();
       const hook = renderHook(
         () => ({
@@ -809,9 +779,7 @@ describe("the field hold's own bookkeeping", () => {
     await waitFor(() => expect(c.isMutating()).toBe(0));
     await waitFor(() => expect(c.isFetching()).toBe(0));
     const write = held();
-    await act(async () =>
-      result.current.apply(cached() as AppSettings, "dark"),
-    );
+    await act(async () => result.current.apply("dark"));
     const read = heldRead();
     startRead(c);
     await waitFor(() => expect(read.started()).toBe(true));
