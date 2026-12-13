@@ -286,12 +286,15 @@ function press(target: EventTarget, key: string, init: KeyboardEventInit = {}) {
 const field = () => screen.getByRole("textbox", { name: "Find" });
 const status = () => screen.getByRole("status");
 
+/** Wait one frame so any re-count queued by opening or typing runs before
+ *  the test holds frames or starts tracking paints. */
 async function openWith(query: string) {
   act(() => {
     dispatchAction("find-in-page");
   });
   const user = userEvent.setup();
   await user.type(field(), query);
+  await act(() => new Promise((r) => requestAnimationFrame(() => r(null))));
   return user;
 }
 
