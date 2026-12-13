@@ -47,6 +47,10 @@ When a change alters **existing** behavior, grep README / site / help for the ol
 wording (e.g. the feature's old phrase) rather than updating spots from memory — stale
 copies of the same claim hide across all three surfaces.
 
+When a change adds a prompt, question or step to an existing flow, also re-read that
+section's universal sentences ("never asks", "only when", "always") in README, site and
+guide: the new behavior can make a sentence false that no old-wording grep will find.
+
 If a feature is too minor for the README / site / guide, it's fine to add only the
 capability line + changelog fragment — but make the call deliberately, don't skip silently.
 
