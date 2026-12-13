@@ -1333,8 +1333,33 @@ describe("the setting", () => {
     result.current(false);
     expect(flips()).toEqual([]);
 
-    // A running settings read may be another view's refresh; the writer's
-    // hold keeps the field instead.
+    // A running settings read may be another view's refresh: the flip leaves
+    // it running, and the writer's hold keeps the field when it lands.
+    const observer = renderHook(() => useHideWhitespace(), {
+      wrapper: wrap(client),
+    });
+    const settingsReads = () =>
+      client.isFetching({ queryKey: settingsKeys.settings });
+    let landRead: (s: AppSettings) => void = () => undefined;
+    vi.mocked(loadSettings).mockImplementationOnce(
+      () =>
+        new Promise<AppSettings>((resolve) => {
+          landRead = resolve;
+        }),
+    );
+    void client.refetchQueries({ queryKey: settingsKeys.settings });
+    expect(settingsReads()).toBe(1);
+    // The write is held too, so its success re-read can't replace the read.
+    let landWrite: () => void = () => undefined;
+    vi.mocked(saveSettingsPatch).mockImplementationOnce(
+      (patch) =>
+        new Promise<AppSettings>((resolve) => {
+          landWrite = () => {
+            stored = { ...stored, ...patch };
+            resolve(stored);
+          };
+        }),
+    );
     const cancel = vi.spyOn(client, "cancelQueries");
     result.current(true);
     expect(cancel).not.toHaveBeenCalled();
@@ -1342,11 +1367,36 @@ describe("the setting", () => {
       client.getQueryData<AppSettings>(settingsKeys.settings)
         ?.diffHideWhitespace,
     ).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(settingsReads()).toBe(1);
+    const marker = !stored.diffFileListCollapsed;
+    landRead({ ...stored, diffFileListCollapsed: marker });
+    await waitFor(() =>
+      expect(
+        client.getQueryData<AppSettings>(settingsKeys.settings)
+          ?.diffFileListCollapsed,
+      ).toBe(marker),
+    );
+    expect(
+      client.getQueryData<AppSettings>(settingsKeys.settings)
+        ?.diffHideWhitespace,
+    ).toBe(true);
+    landWrite();
     // Exactly one write so far, so neither guarded call above wrote.
     await waitFor(() =>
       expect(flips()).toEqual([{ diffHideWhitespace: true }]),
     );
     await waitFor(() => expect(stored.diffHideWhitespace).toBe(true));
+    // The write's success re-read lands before the observer leaves, so no
+    // read is running under the steps below.
+    await waitFor(() =>
+      expect(
+        client.getQueryData<AppSettings>(settingsKeys.settings)
+          ?.diffFileListCollapsed,
+      ).toBe(stored.diffFileListCollapsed),
+    );
+    await waitFor(() => expect(settingsReads()).toBe(0));
+    observer.unmount();
 
     vi.mocked(saveSettingsPatch).mockRejectedValueOnce(new Error("disk"));
     const before = client.getQueryData<AppSettings>(settingsKeys.settings);

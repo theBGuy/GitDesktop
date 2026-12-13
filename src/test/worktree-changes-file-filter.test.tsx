@@ -5,8 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useFileFilterStore } from "@/components/use-file-list-filter";
 import { STATUS_READ_FAILED_REASON } from "@/features/repository/sync-controls-state";
 import { WorktreeChangesView } from "@/features/sessions/WorktreeChangesView";
+import { mergeSamePathEntries } from "@/features/sessions/worktree-entries";
 import { gitDiffFile, gitStatus } from "@/lib/git/api";
-import type { FileDiff, RepoStatus } from "@/lib/git/types";
+import type {
+  ChangeKind,
+  FileDiff,
+  FileEntry,
+  RepoStatus,
+} from "@/lib/git/types";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { unmockedCommands } from "./setup";
@@ -416,8 +422,101 @@ describe("WorktreeChangesView tree view", () => {
       ),
     ).toEqual(["a", "a/x.ts", "b", "b/y.ts", "z.ts"]);
     // The row's name is its full path, then its right cell's kind text.
-    const row = rail().querySelector<HTMLElement>('[data-path="b/y.ts"]');
-    expect(row).toHaveAccessibleName(/^b\/y\.ts\s*\S+/);
-    expect(row).not.toHaveAttribute("aria-label");
+    for (const path of ["a/x.ts", "b/y.ts", "z.ts"]) {
+      const row = rail().querySelector<HTMLElement>(`[data-path="${path}"]`);
+      expect(row).toHaveAccessibleName(
+        new RegExp(`^${path.replaceAll(".", "\\.")}\\s*edit$`),
+      );
+      expect(row).not.toHaveAttribute("aria-label");
+    }
+  });
+
+  it("a staged deletion re-created untracked is one new row the arrows step past", async () => {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      fileListViewMode: "tree",
+    });
+    // git status order: tracked records first, untracked after them.
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: null,
+      entries: [
+        { path: "src/a.ts", staged: "deleted", unstaged: null },
+        { path: "z.ts", staged: null, unstaged: "modified" },
+        { path: "src/a.ts", staged: null, unstaged: "untracked" },
+      ],
+    } as unknown as RepoStatus);
+    const user = userEvent.setup();
+    renderView();
+    await expectOpen("src/a.ts");
+    expect(rendered()).toEqual(["src/a.ts", "z.ts"]);
+    const row = rail().querySelector<HTMLElement>('[data-path="src/a.ts"]');
+    expect(row).toHaveAccessibleName(/^src\/a\.ts\s*new$/);
+    expect(
+      vi.mocked(gitDiffFile).mock.calls.some(([, path, , untracked]) => {
+        return path === "src/a.ts" && untracked === true;
+      }),
+    ).toBe(true);
+    await user.click(row as HTMLElement);
+    expect(document.activeElement).toBe(row);
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement?.getAttribute("data-path")).toBe("z.ts");
+  });
+});
+
+describe("mergeSamePathEntries", () => {
+  const e = (
+    path: string,
+    staged: ChangeKind | null,
+    unstaged: ChangeKind | null,
+    extra: Partial<FileEntry> = {},
+  ): FileEntry => ({ path, staged, unstaged, ...extra });
+
+  it("folds two records of one path into one, at the first record's place", () => {
+    expect(
+      mergeSamePathEntries([
+        e("b.ts", null, "modified"),
+        e("src/a.ts", "deleted", null),
+        e("z.ts", "modified", null),
+        e("src/a.ts", null, "untracked"),
+      ]),
+    ).toEqual([
+      e("b.ts", null, "modified"),
+      e("src/a.ts", "deleted", "untracked"),
+      e("z.ts", "modified", null),
+    ]);
+  });
+
+  it("leaves unrelated paths as they came, the same objects", () => {
+    const list = [e("a.ts", null, "modified"), e("b.ts", "added", null)];
+    const merged = mergeSamePathEntries(list);
+    expect(merged).toEqual(list);
+    expect(merged[0]).toBe(list[0]);
+    expect(merged[1]).toBe(list[1]);
+  });
+
+  it("keeps an origPath or submodule from whichever record carries it", () => {
+    const submodule = { commitChanged: true } as FileEntry["submodule"];
+    expect(
+      mergeSamePathEntries([
+        e("n.ts", "renamed", null),
+        e("n.ts", null, "untracked", { origPath: "o.ts", submodule }),
+      ]),
+    ).toEqual([
+      e("n.ts", "renamed", "untracked", { origPath: "o.ts", submodule }),
+    ]);
+    expect(
+      mergeSamePathEntries([
+        e("n.ts", "renamed", null, { origPath: "o.ts", submodule }),
+        e("n.ts", null, "untracked"),
+      ]),
+    ).toEqual([
+      e("n.ts", "renamed", "untracked", { origPath: "o.ts", submodule }),
+    ]);
+    expect(
+      mergeSamePathEntries([
+        e("p.ts", "deleted", null),
+        e("p.ts", null, "untracked"),
+      ])[0],
+    ).not.toHaveProperty("origPath");
   });
 });

@@ -12,6 +12,9 @@
 // panel only runs inside a React render; string comparisons read the source at
 // the same offsets. Every lookup that finds nothing fails, and each behavior
 // pin carries an in-memory mutation control proving it rejects the old shape.
+// The newer-claim pin checks retirement order only against `dialogClaimStep`.
+// It misses an extra path that, when `armed === null`, focuses the toggle and
+// returns before the `newerClaim` guard.
 //
 // Runs in CI's installless `guards` job, so node built-ins ONLY.
 import assert from "node:assert/strict";
@@ -310,7 +313,9 @@ function flipRouteFailures(panel) {
   const arm = codeSearch(panel, "armFlipFocus(nextMode);", ...toggle);
   const flip = codeSearch(panel, "flipChangesViewMode(nextMode);", ...toggle);
   if (flip === -1)
-    failures.push("toggleViewMode's flip call isn't flipChangesViewMode(nextMode)");
+    failures.push(
+      "toggleViewMode's flip call isn't flipChangesViewMode(nextMode)",
+    );
   else if (arm === -1 || arm > flip)
     failures.push(
       "toggleViewMode doesn't arm through armFlipFocus before its flip",
@@ -345,6 +350,9 @@ function flipRouteFailures(panel) {
   const restore = [paren, matchBrace(panel.masked, paren)];
   if (restoreAt === -1 || restore[1] === -1)
     failures.push("no armRestoreFocus effect event");
+  // Not its `restored !== viewMode` condition: reversing it reds "a failed
+  // flip's restore re-homes focus off the folder row it unmounts" and four
+  // more restore cases in src/test/changes-tree-characterization.test.tsx.
   else if (codeSearch(panel, "armFlipFocus(restored);", ...restore) === -1)
     failures.push("armRestoreFocus doesn't arm through armFlipFocus");
   return failures;

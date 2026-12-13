@@ -1050,8 +1050,8 @@ describe("focus landings", () => {
     await waitFor(() =>
       expect(document.activeElement).toBe(caret("Expand file list")),
     );
-    // The failure's re-read never lands, so the expansion comes back by the
-    // restore.
+    // Any settings read hangs, so the expansion comes back by the writer's
+    // own restore.
     vi.mocked(loadSettings).mockImplementation(
       () => new Promise(() => undefined),
     );
@@ -1070,8 +1070,8 @@ describe("focus landings", () => {
     const { client } = renderRail({ files: THIRTEEN });
     const diffButton = screen.getByRole("button", { name: "Diff action" });
     await focusOn(diffButton);
-    // The failure's re-read never lands, so the collapse comes back by the
-    // restore.
+    // Any settings read hangs, so the collapse comes back by the writer's
+    // own restore.
     vi.mocked(loadSettings).mockImplementation(
       () => new Promise(() => undefined),
     );

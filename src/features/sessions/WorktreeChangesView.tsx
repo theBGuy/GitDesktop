@@ -41,6 +41,7 @@ import type { ChangeKind, FileEntry } from "@/lib/git/types";
 import { readViewDiff } from "@/lib/git/whitespace-diff";
 import { useHideWhitespace } from "@/lib/settings/hide-whitespace";
 import { cn } from "@/lib/utils";
+import { mergeSamePathEntries } from "./worktree-entries";
 
 /** The working-tree change a session turn is mid-way through making. */
 function entryKind(e: FileEntry): ChangeKind {
@@ -82,7 +83,7 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
   // Anything the agent touched: it writes into the working tree (unstaged) and
   // creates new (untracked) files; it never stages, but include staged
   // defensively so nothing is hidden.
-  const entries = (status.data?.entries ?? []).filter(
+  const entries = mergeSamePathEntries(status.data?.entries ?? []).filter(
     (e) => e.unstaged || e.staged,
   );
   const [selectedPath, setSelectedPath] = useState<string | null>(null);

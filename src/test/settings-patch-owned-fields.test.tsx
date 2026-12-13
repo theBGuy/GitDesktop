@@ -163,8 +163,9 @@ function setup(cached: AppSettings | undefined) {
     }),
     { wrapper },
   );
-  // A refetch or invalidate reads only an observed query, so read counts
-  // need one.
+  // By default, refetchQueries includes inactive matches, but invalidateQueries
+  // refetches only active queries. Tests counting reads from invalidation
+  // need an observer.
   const observe = () => renderHook(() => useSettings(), { wrapper });
   // The app root's theme follower; it observes the settings query too.
   const follow = () => renderHook(() => useThemeFollowsSettings(), { wrapper });
@@ -258,8 +259,9 @@ describe("two fields in flight at once", () => {
       expect(onDisk().theme).toBe("system");
       expect(onDisk().fileListViewMode).toBe("list");
       expect(docTheme()).toBe("not dark");
-      // Kills: a failure that re-reads settings, which could land disk's value
-      // over the other field's pending write.
+      // Kills: a failure that starts a settings read of its own. The other
+      // field's pending write is kept by its writer's hold, which puts the owed
+      // value back over any landing, a settings read included.
       await drain();
       expect(reads()).toBe(before);
     },
@@ -267,16 +269,12 @@ describe("two fields in flight at once", () => {
 });
 
 describe("the root theme follower", () => {
-  // Kills: a follower that applies nothing (or isn't mounted).
+  // Kills: a follower that applies nothing.
   it("applies a theme a re-read lands in the cache", async () => {
     const { client, follow } = setup(DEFAULT_SETTINGS);
     follow();
     expect(docTheme()).toBe("not dark");
-    act(() => {
-      client.setQueryData<AppSettings>(settingsKeys.settings, (s) =>
-        s === undefined ? s : { ...s, theme: "slate" },
-      );
-    });
+    await otherWindowWrites(client, { theme: "slate" });
     await waitFor(() => expect(docTheme()).toBe("slate"));
   });
 

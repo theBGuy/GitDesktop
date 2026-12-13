@@ -299,7 +299,7 @@ test("the end-to-end premise pin fails when startedMutationOptions is bypassed",
   );
 });
 
-// Representative fields of the one optimistic writer, useSettingsFieldWriter
+// Representative fields of the shared optimistic writer, useSettingsFieldWriter
 // (a string field and three boolean ones): it patches the cache and then calls
 // mutateAsync, so its onMutate runs after the patch.
 const WRITER_SHAPES = [

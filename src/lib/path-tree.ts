@@ -181,8 +181,9 @@ export function treeArrowStep(
 
 /**
  * The shallowest directory of a folder row's compacted chain: `path` with
- * `label`'s extra segments removed. Stable while compaction changes, so it is
- * the row's React key.
+ * `label`'s extra segments removed. The head is the row's React key because
+ * it stays stable as the chain grows or shrinks below it. It changes when
+ * compaction absorbs the head into its parent.
  */
 export function folderChainHead(row: { path: string; label: string }): string {
   const extra = row.label.split("/").length - 1;

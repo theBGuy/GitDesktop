@@ -911,7 +911,10 @@ describe("where focus lands", () => {
         </TabPanel>
       </>
     );
-    const v = renderTree(at(false));
+    const v = renderTree(at(true));
+    expect(folder("a", "b")).not.toBeNull();
+    probe.mockClear();
+    v.rerender(at(false));
     expect(probe).not.toHaveBeenCalled();
     await user.click(toggleOf("a"));
     await waitFor(() => expect(folder("a", "a")).toBeNull());
@@ -1293,7 +1296,7 @@ describe("order, rollback and filter edits", () => {
     await waitFor(() => expect(folder("a")).not.toBeNull());
     expect(openPath()).toBe("z.ts");
     await waitFor(() => expect(saveSettingsPatch).toHaveBeenCalledTimes(1));
-    // The failure's re-read never lands, so the list comes back by the restore.
+    // Any settings read hangs, so the list comes back by the writer's restore.
     vi.mocked(loadSettings).mockImplementation(
       () => new Promise(() => undefined),
     );

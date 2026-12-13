@@ -939,11 +939,11 @@ the last list up, with a line above it saying it couldn't refresh.
   when the filter clears. Folds belong to the list on screen: a list that shows
   a different commit, comparison, stash or pull request{{ai}}, or another agent
   session,{{/ai}} starts unfolded, and switching repositories clears them all.
-  The view you pick is remembered for every file list beside a diff, separately
-  from the Changes list's. *Toggle directory tree view in file lists*
-  in the command palette ({{kbd:command-palette}}) flips it too, except while a
-  dialog such as **View stashes** is open (palette-only by default; bind a key in
-  **Settings → Keyboard**).
+  GitDesktop remembers one view for the file lists above and a separate one for
+  the Changes list. Run *Toggle directory tree view in file lists* from the
+  command palette ({{kbd:command-palette}}). To use it in a dialog such as
+  **View stashes**, where the palette can't open, assign it a key binding in
+  **Settings → Keyboard** (it has none by default).
 
 ## Committing
 

@@ -10,11 +10,22 @@
 // a registration whose action id isn't a plain string literal, a callback passed
 // by name rather than written inline, and the assignment or the open reached
 // through a helper or an alias of the ref; a write through such a helper or
-// alias also escapes the whole-file count. It fails closed on those reshapes,
-// each costing one edit here. It does not see an early `return` ahead of the
-// read that opens the palette by another expression
+// alias also escapes the whole-file count, and so does a bracket-access write
+// (`paletteOpenerRef["current"] = null`). The read or the open reshaped those
+// ways fails closed, each costing one edit here. It does not see an early
+// `return` ahead of the read that opens the palette by another expression
 // (`return setPaletteOpen(!paletteOpen);`): the read stays a direct statement
 // and a later `setPaletteOpen(true)` still follows it, so the pin passes.
+// The assignment count also misses a destructuring assignment targeting
+// `paletteOpenerRef.current` (`[paletteOpenerRef.current] = [null]`).
+// Both assignment checks miss a space before the dot
+// (`paletteOpenerRef .current = null`) and a non-null assertion
+// (`paletteOpenerRef.current! = ...`).
+//
+// The prop check misses a later JSX spread that overrides `openerRef` after
+// `openerRef={paletteOpenerRef}`. It reads the whole opening tag, so
+// `openerRef={paletteOpenerRef}` nested in another prop's JSX value passes
+// even when the palette's own `openerRef` points elsewhere.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";

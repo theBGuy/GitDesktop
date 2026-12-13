@@ -292,7 +292,7 @@ describe("useToggleFileListViewMode", () => {
     const landed = disk.state.settings as AppSettings;
     expect(landed.fileListViewMode).toBe("list");
     expect(landed.hideAi).toBe(true);
-    // The failure's re-read never lands, so list comes back by the restore.
+    // Any settings read hangs, so list comes back by the writer's restore.
     vi.mocked(loadSettings).mockImplementation(
       () => new Promise(() => undefined),
     );
