@@ -26,7 +26,11 @@ import {
   DetailRailFilterStatus,
   DetailRailRow,
 } from "@/components/detail-rail";
-import { FileRowPath, FileTreeRows } from "@/components/file-tree-rows";
+import {
+  FileRowPath,
+  FileTreeRows,
+  FOLD_HOLD_REASON,
+} from "@/components/file-tree-rows";
 import { PanelActivityBoundary } from "@/components/panel-portal";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -67,6 +71,7 @@ import {
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
+import { ARIA_DISABLED_CLASS } from "@/lib/use-disabled-reason";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -610,6 +615,11 @@ describe("tree keys", () => {
 
 describe("the filter over a tree", () => {
   const XF = F("src/a/x.ts", "src/a/w.ts", "src/xb.ts", "lib/q.ts");
+  // The held-control dim, read from the shared class so a rename fails here.
+  const HELD_DIM = "aria-disabled:opacity-50";
+  it("the held dim token is the shared held-control class's", () => {
+    expect(ARIA_DISABLED_CLASS.split(" ")).toContain(HELD_DIM);
+  });
 
   it("filter forces folders open, counts files only, and folds return", async () => {
     const user = userEvent.setup();
@@ -639,6 +649,67 @@ describe("the filter over a tree", () => {
     expect(folder("src/a")).toHaveAttribute("aria-expanded", "true");
     await user.clear(fieldOf());
     expect(folder("src/a")).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("under a filter a folder row is held with the filter reason", async () => {
+    const user = userEvent.setup();
+    stored = TREE;
+    renderTree(<TreeRail files={XF} />);
+    await user.type(fieldOf(), "x");
+    const row = folder("src/a") as HTMLElement;
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(row).not.toBeDisabled();
+    expect(row).toHaveAttribute("aria-expanded", "true");
+    expect(row).toHaveAccessibleName("src/a — 1 file");
+    expect(row).toHaveAccessibleDescription(FOLD_HOLD_REASON.filter);
+    expect(row.parentElement).toHaveAttribute("title", FOLD_HOLD_REASON.filter);
+    expect(row.className.split(/\s+/)).toContain(HELD_DIM);
+    expect(folder("src")).toHaveAccessibleDescription(FOLD_HOLD_REASON.filter);
+    const before = useFileTreeStore.getState().folds;
+    fireEvent.click(row);
+    expect(row).toHaveFocus();
+    await user.keyboard("{Enter}");
+    await user.keyboard(" ");
+    expect(useFileTreeStore.getState().folds).toBe(before);
+    expect(folder("src/a")).toHaveAttribute("aria-expanded", "true");
+    key("ArrowDown");
+    expect(document.activeElement).toBe(rowOf("src/a/x.ts"));
+    key("ArrowUp");
+    expect(document.activeElement).toBe(row);
+  });
+
+  it("an unsettled list holds its folder rows with the loading reason", () => {
+    stored = TREE;
+    renderTree(<TreeRail files={XF} settled={false} />);
+    const row = folder("src/a") as HTMLElement;
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(row).toHaveAttribute("aria-expanded", "true");
+    expect(row).toHaveAccessibleName("src/a — 2 files");
+    expect(row).toHaveAccessibleDescription(FOLD_HOLD_REASON.loading);
+    // The host already dims a placeholder list: no second dim on the row.
+    expect(row.className.split(/\s+/)).not.toContain(HELD_DIM);
+    const before = useFileTreeStore.getState().folds;
+    fireEvent.click(row);
+    expect(useFileTreeStore.getState().folds).toBe(before);
+    expect(folder("src/a")).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("clearing the filter restores the ordinary folder button", async () => {
+    const user = userEvent.setup();
+    stored = TREE;
+    renderTree(<TreeRail files={XF} />);
+    await user.type(fieldOf(), "x");
+    const row = folder("src/a") as HTMLElement;
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    focusOn(row);
+    await user.clear(fieldOf());
+    expect(folder("src/a")).toBe(row);
+    expect(row).not.toHaveAttribute("aria-disabled");
+    expect(row).not.toHaveAttribute("aria-describedby");
+    expect(row).not.toHaveAccessibleDescription();
+    expect(row.parentElement).not.toHaveAttribute("title");
+    fireEvent.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "false");
   });
 
   it("Left on a forced-open folder lands on its parent", async () => {

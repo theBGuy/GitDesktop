@@ -192,8 +192,15 @@ export interface FileListTreeOptions<T extends { path: string }> {
   onPick: (path: string) => void;
 }
 
+/** Why a folder press is inert: the list is not settled, or a filter query
+ *  holds every folder open. */
+export type FoldHold = "loading" | "filter";
+
 export interface FileListTree<T> {
   mode: FileListViewMode;
+  /** Why folds can't change right now, else null; the one gate `toggleFolder`
+   *  reads, so a folder row's held state never disagrees with its press. */
+  foldHold: FoldHold | null;
   /** Render order. List mode: one depth-0 file row per `filter.visible`. */
   rows: FileTreeRow<T>[];
   /** The rows container's key handler in both modes: the ONLY thing that goes
@@ -203,6 +210,14 @@ export interface FileListTree<T> {
   onFolderPress: (row: FileTreeFolderRow, e: MouseEvent<HTMLElement>) => void;
   /** Pass to `<DetailRail filter>` in place of `filter.rail`. */
   rail: DetailRailFilter;
+}
+
+// Unsettled outranks the filter: clearing the query would not make a
+// placeholder list foldable.
+function foldHoldOf(settled: boolean, active: boolean): FoldHold | null {
+  if (!settled) return "loading";
+  if (active) return "filter";
+  return null;
 }
 
 function rowSelector<T extends { path: string }>(row: FileTreeRow<T>): string {
@@ -266,8 +281,10 @@ export function useFileListTree<T extends { path: string }>({
     if (rail.settled && filter.openPath !== null) rail.onPick(filter.openPath);
   };
 
+  const foldHold = foldHoldOf(settled, active);
+
   const toggleFolder = (path: string) => {
-    if (!settled || active) return;
+    if (foldHold !== null) return;
     // A fold never moves the open file: an unpicked default would otherwise
     // re-derive past (or back into) the folder.
     pinOpen();
@@ -362,6 +379,7 @@ export function useFileListTree<T extends { path: string }>({
   if (!tree) {
     return {
       mode,
+      foldHold,
       rows,
       onKeyDown: listKeyDown,
       onFolderPress,
@@ -374,6 +392,7 @@ export function useFileListTree<T extends { path: string }>({
   const openRendered = openPath !== null && fileRendered(openPath);
   return {
     mode,
+    foldHold,
     rows,
     onKeyDown: treeKeyDown,
     onFolderPress,

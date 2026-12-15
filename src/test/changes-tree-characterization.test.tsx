@@ -116,12 +116,7 @@ beforeEach(() => {
   vi.mocked(loadSettings).mockImplementation(async () =>
     structuredClone(TREE_SETTINGS),
   );
-  vi.mocked(gitStatus).mockImplementation(
-    async (): Promise<RepoStatus> => ({
-      branch: {} as RepoStatus["branch"],
-      entries: ENTRIES,
-    }),
-  );
+  statusOf(ENTRIES);
   vi.mocked(forgeStatus).mockRejectedValue({ kind: "io", message: "offline" });
   vi.mocked(getSecret).mockResolvedValue(null);
   vi.mocked(gitDefaultBranch).mockResolvedValue(null);
@@ -365,11 +360,7 @@ describe("the Changes tree's shared row spelling", () => {
     vi.mocked(gitStatus).mockImplementation(
       async (): Promise<RepoStatus> => ({
         branch: {} as RepoStatus["branch"],
-        entries: [
-          modified("src/b.ts"),
-          modified("z.ts"),
-          { path: "sub/", staged: null, unstaged: "untracked" } as FileEntry,
-        ],
+        entries: [modified("src/b.ts"), modified("z.ts"), untracked("sub/")],
       }),
     );
     const user = userEvent.setup();
@@ -720,12 +711,7 @@ describe("the layout toggle", () => {
       ),
       modified("root.ts"),
     ];
-    vi.mocked(gitStatus).mockImplementation(
-      async (): Promise<RepoStatus> => ({
-        branch: {} as RepoStatus["branch"],
-        entries,
-      }),
-    );
+    statusOf(entries);
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(
       function (this: HTMLElement) {
         return this.hasAttribute("data-index") ? 28 : 0;

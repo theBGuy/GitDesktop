@@ -4,8 +4,16 @@ import {
   PathTreeFolderContent,
   pathTreeFolderRowClass,
 } from "@/components/path-tree-folder-row";
-import type { FileListTree } from "@/components/use-file-list-tree";
+import type {
+  FileListTree,
+  FileTreeFolderRow,
+  FoldHold,
+} from "@/components/use-file-list-tree";
 import { folderRowLabel, pathBasename, TREE_INDENT_PX } from "@/lib/path-tree";
+import {
+  ARIA_DISABLED_CLASS,
+  useDisabledReason,
+} from "@/lib/use-disabled-reason";
 import { cn } from "@/lib/utils";
 
 export interface FileRowSlot {
@@ -81,11 +89,60 @@ export function FileTreeRows<T extends { path: string }>({
         </Fragment>
       );
     }
-    // `aria-expanded` carries the fold state, so the label leaves it out.
     return (
-      <button
+      <FolderRow
         key={`dir:${row.head}`}
+        row={row}
+        hold={tree.foldHold}
+        onPress={tree.onFolderPress}
+      />
+    );
+  });
+}
+
+/** Each `FoldHold`'s reason, shown and announced on a held folder row. */
+export const FOLD_HOLD_REASON: Record<FoldHold, string> = {
+  filter: "Clear the filter to fold folders",
+  loading: "Loading files…",
+};
+
+/**
+ * A folder row: a disclosure button, held (`aria-disabled`, focusable, its
+ * reason announced) while folds can't change. The wrapper span renders in both
+ * states, so the button keeps its node and focus when the hold lifts. The press
+ * runs held too: it keeps focus on the row, and the hook's gate refuses the
+ * fold, so pointer events stay on while held. Only the filter hold dims: the
+ * host already dims a placeholder list and marks it busy, so a second dim on
+ * the loading hold would flash on every switch.
+ */
+function FolderRow({
+  row,
+  hold,
+  onPress,
+}: {
+  row: FileTreeFolderRow;
+  hold: FoldHold | null;
+  onPress: FileListTree<unknown>["onFolderPress"];
+}) {
+  const { blockedReason, reasonId, wrapperTitle, describedBy, nativeProps } =
+    useDisabledReason({
+      disabled: hold !== null,
+      reason: hold === null ? null : FOLD_HOLD_REASON[hold],
+    });
+  // `aria-expanded` carries the fold state, so the label leaves it out.
+  return (
+    <span
+      className={cn(
+        "relative block w-full",
+        blockedReason && "cursor-not-allowed",
+      )}
+      title={wrapperTitle}
+    >
+      <button
         type="button"
+        disabled={nativeProps.disabled}
+        aria-disabled={nativeProps["aria-disabled"]}
+        aria-describedby={describedBy}
         data-tree-dir={row.path}
         aria-expanded={!row.collapsed}
         aria-label={folderRowLabel(
@@ -96,10 +153,14 @@ export function FileTreeRows<T extends { path: string }>({
         )}
         className={cn(
           pathTreeFolderRowClass("py-1.5", "pr-3"),
-          "w-full text-left",
+          "w-full text-left aria-disabled:cursor-not-allowed",
+          hold === "filter" && [
+            ARIA_DISABLED_CLASS,
+            "aria-disabled:pointer-events-auto",
+          ],
         )}
         style={{ paddingLeft: 8 + row.depth * TREE_INDENT_PX }}
-        onClick={(e) => tree.onFolderPress(row, e)}
+        onClick={(e) => onPress(row, e)}
       >
         <PathTreeFolderContent
           label={row.label}
@@ -108,6 +169,11 @@ export function FileTreeRows<T extends { path: string }>({
           collapsed={row.collapsed}
         />
       </button>
-    );
-  });
+      {blockedReason ? (
+        <span id={reasonId} className="sr-only">
+          {blockedReason}
+        </span>
+      ) : null}
+    </span>
+  );
 }
