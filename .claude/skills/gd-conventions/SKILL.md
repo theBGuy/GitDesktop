@@ -27,14 +27,15 @@ Where this file and generic best practice disagree, this file wins.
    never deleted — the user dogfoods agent sessions on them; deleting one
    breaks Resume.
 4. **`pnpm lint` is a rewrite, not a check** (`biome check --write` over
-   `src/` AND `site/`). Check form: `pnpm exec biome check ./src/`. In a task
-   worktree that check false-fails on CRLF, so the remedy splits by role.
-   WRITERS: use the per-file LF-copy `biome ci` gate (below), whose
-   `__cigate__<name>` sibling is deleted after the check, or whatever the
-   spec's Verification field names. REVIEWERS: run the check-only form scoped
-   to the package's own files, and in a fresh worktree treat tree-wide
-   formatting as unverifiable and report it as such — never create files (an
-   LF copy is a file), never any `--write` form.
+   `src/` AND `site/`), never run tree-wide. Check form:
+   `pnpm exec biome check ./src/`; per file, `pnpm exec biome ci <files>`
+   (CI runs `biome ci` over `./src/` and `./site/`). Both work directly,
+   since `.gitattributes` (`* text=auto eol=lf`) checks files out LF. A tree
+   still checked out CRLF false-fails (below): ask the owner to convert it,
+   never convert line endings yourself or build LF-normalized copies.
+   WRITERS run whatever the spec's Verification field names. REVIEWERS stay
+   check-only, scoped to the package's own files: they create no files and
+   run no `--write` form.
 
 ## Verification commands (allowlisted — run, don't ask)
 
@@ -157,18 +158,22 @@ the length of the run; its exit code is the suite's.
 ⚠ **Formatting fixes stay in scope:** implementers format only their own files,
 never the tree-wide `pnpm lint` (hard rule 4), which would rewrite the user's
 parallel work too. The targeted `pnpm exec biome check --write <file>` is for
-files you created this session (the Write tool emits LF); on a checked-out file
-it rewrites the whole working copy to LF, so fix those by hand from the LF-copy
-gate below.
+files you created this session (the Write tool emits LF); a checked-out file
+you fix by hand from `pnpm exec biome ci <file>`'s output, since in a tree
+still checked out CRLF the `--write` form rewrites the whole working copy to
+LF.
 
-⚠ **`biome check` false-fails on CRLF (this Windows worktree).** autocrlf checks
-files out CRLF, and `biome check` (formatter included) flags a CR on **unedited**
-files as an error — a red result that isn't yours. The one trustworthy local
-gate is the CI form over LF-normalized copies: copy each edited file to a
-`__cigate__<name>` sibling (CRLF→LF), run `pnpm exec biome ci` on the copies,
-delete them after. `biome lint` is NOT a gate — it skips the formatter and
-assist layers `biome ci` enforces (a measured false clean, three CI reds).
-Never "fix" a red by converting line endings.
+⚠ **Checkouts are LF; a tree still checked out CRLF false-fails.**
+`.gitattributes` sets `* text=auto eol=lf`, overriding `core.autocrlf`, so
+`pnpm exec biome check ./src/` and per-file `pnpm exec biome ci <files>` read
+what CI reads. A tree checked out before that line landed keeps its CRLF
+files (`git ls-files --eol` shows `w/crlf`), and `biome check` (formatter
+included) flags a CR on **unedited** files there — a red result that isn't
+yours. Ask the owner to convert that tree, on a clean tree, with
+`git rm -r -q --cached . && git reset -q --hard HEAD`; never convert line
+endings yourself and never build LF-normalized copies. `biome lint` is NOT a
+gate — it skips the formatter and assist layers `biome ci` enforces (a
+measured false clean, three CI reds).
 
 ## Frontend testing — two layers, routed by what the test asserts
 

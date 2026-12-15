@@ -33,14 +33,16 @@ either in the tree.
   deleted — the user dogfoods agent sessions on them; deleting one breaks
   Resume.
 - **`pnpm lint` is a rewrite, not a check.** It is `biome check --write` over
-  `src/` AND `site/`; the check form is `pnpm exec biome check ./src/`. In a
-  task worktree even that tree-wide check false-fails on CRLF, so the
-  trustworthy gate is the per-file LF-copy `biome ci` form (gd-conventions),
-  whose `__cigate__<name>` sibling lives beside the original for the length of
-  the check and is deleted after, or whatever the spec's Verification field
-  names. A run that must not create files (a reviewer's) runs the check form
-  scoped to the package's own files instead, reports tree-wide formatting as
-  unverified, and never runs any `--write` form.
+  `src/` AND `site/`, so it never runs tree-wide; the check form is
+  `pnpm exec biome check ./src/`, and per file `pnpm exec biome ci <files>`
+  (CI runs `biome ci` over `./src/` and `./site/`). Both work directly, since
+  `.gitattributes` (`* text=auto eol=lf`) checks files out LF. A tree still
+  checked out CRLF (`git ls-files --eol` shows `w/crlf`) false-fails. Ask the
+  owner to convert it: `git rm -r -q --cached . && git reset -q --hard HEAD`,
+  run on a clean tree. Never convert line endings yourself or build
+  LF-normalized copies. Otherwise run whatever the spec's Verification field
+  names. A run that must not create files (a reviewer's) stays check-only,
+  scoped to the package's own files, and never runs any `--write` form.
 - **A skill edited in one tree is edited in both.** The skills you load from
   `.agents/skills/<name>` have a committed twin at `.claude/skills/<name>`, and
   nothing propagates an edit between them — editing only the copy you read

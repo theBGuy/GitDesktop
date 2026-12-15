@@ -1,0 +1,5 @@
+# Editors create LF files, matching the checkouts .gitattributes sets.
+root = true
+
+[*]
+end_of_line = lf
