@@ -91,6 +91,17 @@ const CHANGES_FOLDER_CLASS =
 const modified = (path: string): FileEntry =>
   ({ path, staged: null, unstaged: "modified" }) as FileEntry;
 
+const untracked = (path: string) =>
+  ({ path, staged: null, unstaged: "untracked" }) as FileEntry;
+
+const statusOf = (entries: FileEntry[]) =>
+  vi.mocked(gitStatus).mockImplementation(
+    async (): Promise<RepoStatus> => ({
+      branch: {} as RepoStatus["branch"],
+      entries,
+    }),
+  );
+
 // Rows: lib/deep/chain (compacted, depth 0) > z.ts; src (depth 0) > a
 // (depth 1) > x.ts, y.ts (depth 2); src > b.ts (depth 1); root.ts (depth 0).
 const ENTRIES = [
@@ -1638,16 +1649,6 @@ describe("a layout change no press made", () => {
 });
 
 describe("a trailing-slash row under a kept fold", () => {
-  const statusOf = (entries: FileEntry[]) =>
-    vi.mocked(gitStatus).mockImplementation(
-      async (): Promise<RepoStatus> => ({
-        branch: {} as RepoStatus["branch"],
-        entries,
-      }),
-    );
-  const untracked = (path: string) =>
-    ({ path, staged: null, unstaged: "untracked" }) as FileEntry;
-
   /** Tree mode with `fold` collapsed (hiding `before[0]`), then list mode by a
    *  re-read, then the status `after` lands; root.ts and `pick` end up selected, `pick` focused,
    *  and a bound flip enters tree mode. */
@@ -1762,15 +1763,6 @@ describe("a trailing-slash row under a kept fold", () => {
 // gitlink as `sub` (porcelain v2 `1 A. S... 000000 160000 160000 ...`): one item
 // spelled two ways across the sections.
 describe("a nested repository moving between sections", () => {
-  const statusOf = (entries: FileEntry[]) =>
-    vi.mocked(gitStatus).mockImplementation(
-      async (): Promise<RepoStatus> => ({
-        branch: {} as RepoStatus["branch"],
-        entries,
-      }),
-    );
-  const untracked = (path: string) =>
-    ({ path, staged: null, unstaged: "untracked" }) as FileEntry;
   /** The record the status parser builds from `1 A. S... ... sub`. */
   const stagedGitlink: FileEntry = {
     path: "sub",
