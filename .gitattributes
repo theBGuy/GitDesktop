@@ -1,5 +1,6 @@
 # Check text files out LF on every platform, overriding core.autocrlf, so biome
-# and other LF-only tools see what CI sees; git detects binary files and leaves them alone.
+# and other LF-only tools see what CI sees. Files that git's binary check reads
+# as binary are left alone.
 * text=auto eol=lf
 
 # Vendored agent tooling — exclude from GitHub language stats and collapse in diffs

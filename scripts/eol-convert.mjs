@@ -1,0 +1,1083 @@
+#!/usr/bin/env node
+// Lists the tracked text files a tree still has checked out CRLF or mixed (a
+// tree checked out before `* text=auto eol=lf` reached its branch), and with
+// `--convert` (owner only) rewrites each such file to its index content.
+// Check mode runs only read commands and never refreshes the index (never a
+// plain `git status`), so agents may run it.
+// The convert reads, compares and writes each file through ONE descriptor: it
+// writes the stage-0 index blob only when the bytes it just read equal that
+// blob apart from CRLF pairs. That byte check is what keeps local edits,
+// filters and hidden assume-unchanged edits safe, so it is never skipped. It
+// then `git add`s exactly the written paths (clearing the empty-diff modified
+// state a byte rewrite leaves) plus files already LF whose index entry is
+// stale, which a run stopped before its add leaves behind.
+// Close editors and other git tools before --convert: like git checkout, it
+// cannot protect a file or index entry that something else changes while it
+// runs.
+// Every git command after `rev-parse --show-toplevel` runs at the toplevel, and
+// the listings name the `:/` pathspec: a relative pathspec from a subfolder
+// would list that folder alone.
+// Writes run without a timeout: on Windows a timeout kills only the
+// Git\cmd\git.exe shim, and the real git would keep writing.
+// Fails closed: a failed git read, an unreadable record or a path that is not
+// UTF-8 is exit 2 before any write, never a clean answer.
+// Exit codes: 0 every checked text file is LF; 1 files left CRLF or mixed,
+// files with CRLF in the index, or a write problem; 2 refused or could not
+// run, before any write.
+import { spawnSync } from "node:child_process";
+import {
+  closeSync,
+  fstatSync,
+  ftruncateSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  writeSync,
+} from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { parseEolListing } from "./rust-container.mjs";
+
+const PREFIX = "eol-convert: ";
+const SCRIPT_FILE = fileURLToPath(import.meta.url);
+const READ_TIMEOUT_MS = 120_000;
+// `cat-file --batch` carries every candidate blob in one answer.
+const MAX_BUFFER = 512 * 1024 * 1024;
+const MAX_PATHS = 10;
+const DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+// git's own text verdict in the `i/` column; `-text` (binary) and an empty
+// column (no index content) are not text.
+const TEXT_INDEX = new Set(["lf", "crlf", "mixed", "none"]);
+const EOL_TOKENS = new Set(["lf", "crlf", "mixed", "none", "-text", ""]);
+// The shape of an `ls-files --eol` record's head, checked before the shared
+// parser reads it: `i/<token> w/<token> attr/<text>`.
+const EOL_HEAD = /^i\/\S*\s+w\/\S*\s+attr\/.*$/;
+// The `ls-files -t` tags git documents, lowercase for assume-unchanged (-v).
+const MARK_TAGS = new Set([..."HSMRCK?Uhsmrcku"]);
+// Attributes under which git does not ask for LF in the working tree.
+const INTENDED_ATTRS = new Set(["eol=crlf", "-text", "text=false", "binary"]);
+const REGULAR_MODES = new Set(["100644", "100755"]);
+const STAGE_HEAD = /^([0-7]{6}) ([0-9a-f]{40}(?:[0-9a-f]{24})?) ([0-3])$/;
+// Pathspec switches a caller's env can carry: any of them changes what `:/`
+// and the add's literal paths name.
+const PATHSPEC_ENV = new Set([
+  "GIT_LITERAL_PATHSPECS",
+  "GIT_GLOB_PATHSPECS",
+  "GIT_NOGLOB_PATHSPECS",
+  "GIT_ICASE_PATHSPECS",
+]);
+
+export const LIST_ARGS = Object.freeze(["ls-files", "-z", "--eol", "--", ":/"]);
+export const MARKS_ARGS = Object.freeze(["ls-files", "-z", "-v", "--", ":/"]);
+export const STAGE_ARGS = Object.freeze(["ls-files", "-s", "-z", "--", ":/"]);
+export const DIFF_FILES_ARGS = Object.freeze([
+  "diff-files",
+  "--name-only",
+  "-z",
+  "--",
+  ":/",
+]);
+export const FILEMODE_ARGS = Object.freeze([
+  "config",
+  "--bool",
+  "--get",
+  "core.fileMode",
+]);
+export const ATTR_ARGS = Object.freeze([
+  "check-attr",
+  "-z",
+  "--stdin",
+  "filter",
+  "working-tree-encoding",
+  "ident",
+]);
+export const BLOB_ARGS = Object.freeze(["cat-file", "--batch"]);
+// --literal-pathspecs: a written path holding `*`, `?`, `[` or a leading `:`
+// must name that file only.
+export const ADD_ARGS = Object.freeze([
+  "--literal-pathspecs",
+  "add",
+  "--pathspec-from-file=-",
+  "--pathspec-file-nul",
+]);
+
+/** Why a CRLF or mixed file was left as it is. */
+export const SKIP = Object.freeze({
+  filter: "a filter, ident or working-tree-encoding attribute applies",
+  marked: "marked assume-unchanged or skip-worktree",
+  unmerged: "unmerged (no stage-0 index entry)",
+  notFile: "not a regular file",
+  redirected: "a parent folder is a symbolic link or junction",
+  hardLinked:
+    "has other hard links, which an in-place rewrite would change too",
+  execBit:
+    "its executable bit differs from the index (an unstaged mode change)",
+  unreadable: "could not be read",
+  replaced: "was replaced while it was being opened",
+  differs:
+    "differs from the index beyond line endings (an edit, or a file added with git add -N): save it with LF line endings",
+  unwritable:
+    "could not open it for writing (held by another program, or read-only)",
+});
+/** What `rewriteFile` answers when it wrote the blob. */
+export const WRITTEN = "written";
+
+const OPEN_SKIPS = Object.freeze({
+  ENOENT: SKIP.unreadable,
+  ENOTDIR: SKIP.unreadable,
+  EISDIR: SKIP.notFile,
+  EBUSY: SKIP.unwritable,
+  EPERM: SKIP.unwritable,
+  EACCES: SKIP.unwritable,
+});
+
+const COMMITTED_NOTE =
+  "CRLF in the index (committed, or staged); --convert cannot fix these: renormalize each in a commit of its own with `git add --renormalize -- <path>` (it also stages any other edit to that file)";
+
+/** This script's path from `cwd`, with forward slashes, as a caller types it. */
+export function scriptFrom(cwd) {
+  return relative(cwd, SCRIPT_FILE).replaceAll("\\", "/");
+}
+
+function usage(script) {
+  return [
+    `usage: node ${script} [--convert | --help]`,
+    "  (no flag)  list tracked text files checked out CRLF or mixed; runs only read commands and never refreshes the index",
+    "  --convert  owner only: rewrite each such file to its index content (LF) when they differ only in line endings, then git add exactly those files (and files already LF whose index entry is stale)",
+    "  close editors and other git tools before --convert: like git checkout, it cannot protect a file or index entry that something else changes while it runs",
+    "  exit codes: 0 every checked text file is LF; 1 files left CRLF or mixed, files with CRLF in the index, or a write problem; 2 refused or could not run, before any write",
+    `  lists of files left as they are show at most ${MAX_PATHS} paths, then +N more; lists of files that need your action show every path`,
+  ];
+}
+
+function ruleNote(missing, listed) {
+  return `the .gitattributes rules in effect do not set eol=lf for ${missing} of the ${listed} files listed above; merge an up-to-date master that carries \`* text=auto eol=lf\` into this branch, then convert`;
+}
+
+/** A copy of `env` for every git child: no pathspec switch (matched in any
+ *  casing, since a Windows env can carry any), and no lazy fetch from a
+ *  promisor remote. */
+export function childGitEnv(env) {
+  const out = {};
+  for (const [name, value] of Object.entries(env)) {
+    const upper = name.toUpperCase();
+    if (PATHSPEC_ENV.has(upper) || upper === "GIT_NO_LAZY_FETCH") continue;
+    out[name] = value;
+  }
+  out.GIT_NO_LAZY_FETCH = "1";
+  return out;
+}
+
+/** `(args, { timeout, input }) -> { ok, status, stdout: Buffer, stderr }`
+ *  running git in `cwd` without a shell; a spawn error, timeout, signal or
+ *  non-zero exit (a null status included) is `ok: false`, with the cause in
+ *  `stderr`. */
+export function gitRunner(cwd, env = process.env, spawn = spawnSync) {
+  const childEnv = childGitEnv(env);
+  return (args, { timeout, input } = {}) => {
+    const result = spawn("git", [...args], {
+      cwd,
+      env: childEnv,
+      maxBuffer: MAX_BUFFER,
+      shell: false,
+      stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+      ...(input === undefined ? {} : { input }),
+      ...(timeout === undefined ? {} : { timeout }),
+    });
+    const gitStderr = result.stderr ? result.stderr.toString("utf8") : "";
+    let stderr = gitStderr;
+    if (result.error) stderr = `${result.error.message}\n${gitStderr}`;
+    else if (result.signal)
+      stderr = `git ended on ${result.signal}\n${gitStderr}`;
+    return {
+      ok: !result.error && !result.signal && result.status === 0,
+      status: result.status ?? null,
+      stdout: result.stdout ?? Buffer.alloc(0),
+      stderr,
+    };
+  };
+}
+
+function firstLine(text) {
+  return (
+    text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean) ?? "(no message)"
+  );
+}
+
+function failed(args, result) {
+  return new Error(`git ${args.join(" ")} failed: ${firstLine(result.stderr)}`);
+}
+
+/** stdout of a read that must succeed; throws otherwise. */
+function readOk(read, args, input) {
+  const result = read(args, input);
+  if (!result.ok) throw failed(args, result);
+  return result.stdout;
+}
+
+/** The NUL-terminated records of `buffer`; an answer that does not end in
+ *  NUL may be cut short, so it throws. */
+function nulRecords(buffer, what) {
+  if (buffer.length === 0) return [];
+  if (buffer[buffer.length - 1] !== 0) {
+    throw new Error(
+      `the ${what} answer does not end in NUL; it may be cut short`,
+    );
+  }
+  const records = [];
+  let start = 0;
+  while (start < buffer.length) {
+    const end = buffer.indexOf(0, start);
+    records.push(buffer.subarray(start, end));
+    start = end + 1;
+  }
+  return records;
+}
+
+function decodePath(bytes, what) {
+  try {
+    return DECODER.decode(bytes);
+  } catch {
+    throw new Error(`a path in the ${what} answer is not valid UTF-8`);
+  }
+}
+
+const shownRecord = (record) => shownPath(record.toString("utf8"));
+
+/** Every row of the whole-tree listing; throws, with the message the CLI
+ *  prints, on a failed read, an empty or malformed record, a token it cannot
+ *  read, an answer not ending in NUL, a path that is not UTF-8 (its row could
+ *  be a CRLF file) or an empty listing. */
+export function readTextRows(runGit, args = LIST_ARGS) {
+  const result = runGit(args, { timeout: READ_TIMEOUT_MS });
+  if (!result.ok) throw failed(args, result);
+  if (result.stdout.length === 0) throw new Error("no tracked files listed");
+  for (const record of nulRecords(result.stdout, "ls-files --eol")) {
+    const tab = record.indexOf(9);
+    const head = tab === -1 ? "" : record.subarray(0, tab).toString("utf8");
+    if (record.length === 0 || tab === record.length - 1) {
+      throw new Error(
+        `an ls-files --eol record is empty or has an empty path: ${shownRecord(record)}`,
+      );
+    }
+    if (!EOL_HEAD.test(head)) {
+      throw new Error(
+        `unreadable ls-files --eol record: ${shownRecord(record)}`,
+      );
+    }
+  }
+  const undecodable = new Set();
+  const rows = parseEolListing(result.stdout, undecodable);
+  if (undecodable.size > 0) {
+    throw new Error(
+      `${undecodable.size} tracked paths are not valid UTF-8, so their line endings cannot be read`,
+    );
+  }
+  for (const row of rows) {
+    if (!EOL_TOKENS.has(row.index) || !EOL_TOKENS.has(row.worktree)) {
+      throw new Error(
+        `unreadable ls-files --eol record for ${shownPath(row.path)}: i/${row.index} w/${row.worktree}`,
+      );
+    }
+  }
+  if (rows.length === 0) throw new Error("no tracked files listed");
+  return rows;
+}
+
+function eolAttr(attrs) {
+  const attr = attrs.find((a) => a.startsWith("eol="));
+  return attr === undefined ? null : attr.slice("eol=".length);
+}
+
+const intendedRow = (row) => row.attrs.some((a) => INTENDED_ATTRS.has(a));
+
+/**
+ * Buckets the text rows. A row with no working-tree verdict is `unchecked`,
+ * never counted as LF. A row whose attrs ask for no LF (`eol=crlf`, `-text`,
+ * `text=false`, `binary`) is `intended` when not LF, and no offender. A CRLF
+ * index blob (`i/crlf`, `i/mixed`) is CRLF in the index whatever the worktree
+ * holds: `text=auto` keeps it as is, so only a renormalizing commit changes
+ * it. `ruleMissing` holds the offenders whose attrs set no `eol=`.
+ */
+export function classify(rows) {
+  const out = {
+    text: 0,
+    checked: 0,
+    unchecked: [],
+    crlf: [],
+    mixed: [],
+    committedCrlf: [],
+    intended: [],
+    ruleMissing: [],
+  };
+  for (const row of rows) {
+    if (!TEXT_INDEX.has(row.index)) continue;
+    out.text += 1;
+    if (row.worktree === "") {
+      out.unchecked.push(row.path);
+      continue;
+    }
+    out.checked += 1;
+    const notLf = row.worktree === "crlf" || row.worktree === "mixed";
+    if (intendedRow(row)) {
+      if (notLf) out.intended.push(row.path);
+      continue;
+    }
+    let bucket = null;
+    if (row.index === "crlf" || row.index === "mixed")
+      bucket = out.committedCrlf;
+    else if (row.worktree === "crlf") bucket = out.crlf;
+    else if (row.worktree === "mixed") bucket = out.mixed;
+    if (bucket === null) continue;
+    bucket.push(row.path);
+    if (eolAttr(row.attrs) === null) out.ruleMissing.push(row.path);
+  }
+  return out;
+}
+
+/** `{ listed: Set, marked: Set }` from `git ls-files -z -v`: every listed path,
+ *  and those marked assume-unchanged (a lowercase tag) or skip-worktree (`S`);
+ *  throws on a record or tag it cannot read. */
+export function markEntries(stdoutBuffer) {
+  const listed = new Set();
+  const marked = new Set();
+  for (const record of nulRecords(stdoutBuffer, "ls-files -v")) {
+    const tag = String.fromCharCode(record[0] ?? 0);
+    if (record.length < 3 || record[1] !== 32 || !MARK_TAGS.has(tag)) {
+      throw new Error(`unreadable ls-files -v record: ${shownRecord(record)}`);
+    }
+    const path = decodePath(record.subarray(2), "ls-files -v");
+    listed.add(path);
+    if (tag === "S" || (tag >= "a" && tag <= "z")) marked.add(path);
+  }
+  return { listed, marked };
+}
+
+/** `{ stage0: Map(path -> { mode, oid }), unmerged: Set(path) }` from
+ *  `git ls-files -s -z`; throws on a record it cannot read and on two stage-0
+ *  records for one path. */
+export function stageEntries(stdoutBuffer) {
+  const stage0 = new Map();
+  const unmerged = new Set();
+  for (const record of nulRecords(stdoutBuffer, "ls-files -s")) {
+    const tab = record.indexOf(9);
+    const head =
+      tab === -1
+        ? null
+        : STAGE_HEAD.exec(record.subarray(0, tab).toString("utf8"));
+    if (head === null || tab === record.length - 1) {
+      throw new Error(`unreadable ls-files -s record: ${shownRecord(record)}`);
+    }
+    const path = decodePath(record.subarray(tab + 1), "ls-files -s");
+    if (head[3] !== "0") unmerged.add(path);
+    else if (stage0.has(path)) {
+      throw new Error(
+        `the ls-files -s answer holds two stage-0 records for ${shownPath(path)}`,
+      );
+    } else stage0.set(path, { mode: head[1], oid: head[2] });
+  }
+  return { stage0, unmerged };
+}
+
+/** The paths among `paths` that a filter, ident or working-tree-encoding
+ *  attribute applies to, read through `git check-attr`; throws on an answer
+ *  that does not pair up with the question. */
+export function attrFiltered(read, paths) {
+  const filtered = new Set();
+  if (paths.length === 0) return filtered;
+  const input = Buffer.from(paths.map((p) => `${p}\0`).join(""));
+  const fields = nulRecords(readOk(read, ATTR_ARGS, input), "check-attr");
+  const names = ATTR_ARGS.slice(3);
+  if (fields.length !== paths.length * names.length * 3) {
+    throw new Error(
+      `git check-attr answered ${fields.length} fields for ${paths.length} paths`,
+    );
+  }
+  let at = 0;
+  for (const path of paths) {
+    for (const name of names) {
+      const [p, attr, value] = fields
+        .slice(at, at + 3)
+        .map((field) => decodePath(field, "check-attr"));
+      at += 3;
+      if (p !== path || attr !== name) {
+        throw new Error(
+          `git check-attr answered ${shownPath(`${p} ${attr}`)} for ${shownPath(`${path} ${name}`)}`,
+        );
+      }
+      if (value !== "unspecified" && value !== "unset") filtered.add(path);
+    }
+  }
+  return filtered;
+}
+
+/** `Map(oid -> Buffer)` of each blob, read through one `git cat-file --batch`;
+ *  throws on a missing object or an answer it cannot read. */
+export function readBlobs(read, oids) {
+  const blobs = new Map();
+  const unique = [...new Set(oids)];
+  if (unique.length === 0) return blobs;
+  const out = readOk(
+    read,
+    BLOB_ARGS,
+    Buffer.from(unique.map((o) => `${o}\n`).join("")),
+  );
+  let at = 0;
+  for (const oid of unique) {
+    const newline = out.indexOf(10, at);
+    const header =
+      newline === -1 ? "" : out.subarray(at, newline).toString("utf8");
+    const match = /^([0-9a-f]+) blob (\d+)$/.exec(header);
+    const size = match === null ? -1 : Number(match[2]);
+    const end = newline + 1 + size;
+    if (
+      match === null ||
+      match[1] !== oid ||
+      end >= out.length ||
+      out[end] !== 10
+    ) {
+      throw new Error(
+        `git cat-file could not read blob ${oid}: ${shownPath(header)}`,
+      );
+    }
+    blobs.set(oid, out.subarray(newline + 1, end));
+    at = end + 1;
+  }
+  if (at !== out.length)
+    throw new Error("git cat-file answered more than it was asked");
+  return blobs;
+}
+
+/** Whether `working`, with every CRLF pair made LF, is byte-identical to
+ *  `blob`. */
+export function lineEndingsOnly(working, blob) {
+  const lf = Buffer.allocUnsafe(working.length);
+  let n = 0;
+  for (let i = 0; i < working.length; i++) {
+    if (working[i] === 13 && working[i + 1] === 10) continue;
+    lf[n++] = working[i];
+  }
+  return n === blob.length && lf.subarray(0, n).equals(blob);
+}
+
+/** Whether a file's owner-exec bit (`statMode & 0o100`) disagrees with its
+ *  index mode, which git stages as a mode change under core.fileMode. */
+export function execBitDiffers(indexMode, statMode) {
+  return (indexMode === "100755") !== ((Number(statMode) & 0o100) !== 0);
+}
+
+/** Whether a folder between `toplevel` and `path` is a symbolic link or
+ *  junction, through which a write would land outside the tree. Throws what
+ *  `lstat` throws. */
+export function redirectedParent(toplevel, path, lstat = lstatSync) {
+  let at = toplevel;
+  for (const part of path.split("/").slice(0, -1)) {
+    at = join(at, part);
+    if (lstat(at).isSymbolicLink()) return true;
+  }
+  return false;
+}
+
+const NODE_IO = Object.freeze({
+  lstatSync,
+  openSync,
+  fstatSync,
+  readSync,
+  writeSync,
+  ftruncateSync,
+  closeSync,
+});
+
+/** The whole file behind `fd`, read until EOF. */
+function readAll(io, fd, sizeHint) {
+  let buffer = Buffer.allocUnsafe(sizeHint + 1);
+  let n = 0;
+  for (;;) {
+    if (n === buffer.length) {
+      const bigger = Buffer.allocUnsafe(buffer.length * 2);
+      buffer.copy(bigger, 0, 0, n);
+      buffer = bigger;
+    }
+    const got = io.readSync(fd, buffer, n, buffer.length - n, n);
+    if (got === 0) return buffer.subarray(0, n);
+    n += got;
+  }
+}
+
+/**
+ * Rewrites one candidate to `blob`, reading, comparing and writing through ONE
+ * descriptor, so the bytes it compares are the bytes it overwrites. Answers
+ * WRITTEN or a SKIP reason; throws only for a failure after the first write
+ * call started (the file may then be damaged), keeping the first error.
+ */
+export function rewriteFile(
+  { toplevel, path, blob, mode, fileMode },
+  io = NODE_IO,
+) {
+  const full = join(toplevel, path);
+  let leaf;
+  try {
+    if (redirectedParent(toplevel, path, io.lstatSync)) return SKIP.redirected;
+    leaf = io.lstatSync(full, { bigint: true });
+  } catch {
+    return SKIP.unreadable;
+  }
+  if (!leaf.isFile()) return SKIP.notFile;
+  let fd;
+  try {
+    fd = io.openSync(full, "r+");
+  } catch (err) {
+    return OPEN_SKIPS[err?.code] ?? SKIP.unwritable;
+  }
+  let started = false;
+  let error = null;
+  let outcome = SKIP.unreadable;
+  try {
+    const stat = io.fstatSync(fd, { bigint: true });
+    if (!stat.isFile()) outcome = SKIP.notFile;
+    // A rename between the lstat and the open hands over another file.
+    else if (stat.dev !== leaf.dev || stat.ino !== leaf.ino)
+      outcome = SKIP.replaced;
+    else if (stat.nlink > 1n) outcome = SKIP.hardLinked;
+    else if (fileMode && execBitDiffers(mode, stat.mode))
+      outcome = SKIP.execBit;
+    else if (!lineEndingsOnly(readAll(io, fd, Number(stat.size)), blob))
+      outcome = SKIP.differs;
+    else {
+      started = true;
+      let done = 0;
+      while (done < blob.length) {
+        const wrote = io.writeSync(fd, blob, done, blob.length - done, done);
+        if (wrote <= 0) throw new Error("the write made no progress");
+        done += wrote;
+      }
+      io.ftruncateSync(fd, blob.length);
+      outcome = WRITTEN;
+    }
+  } catch (err) {
+    error = err;
+  }
+  try {
+    io.closeSync(fd);
+  } catch (err) {
+    if (started && error === null) error = err;
+  }
+  if (started && error !== null) throw error;
+  return error === null ? outcome : SKIP.unreadable;
+}
+
+// C0 and C1 controls, DEL and the bidi controls that reorder a printed line.
+const QUOTED_RANGES = [
+  [0x00, 0x1f],
+  [0x7f, 0x9f],
+  [0x061c, 0x061c],
+  [0x200e, 0x200f],
+  [0x202a, 0x202e],
+  [0x2066, 0x2069],
+];
+
+/** A path as printed: JSON-quoted when it holds a C0/C1 control, DEL or a
+ *  bidi control, since a path may hold a newline or reorder the line. */
+export function shownPath(path) {
+  for (const char of path) {
+    const code = char.codePointAt(0);
+    if (QUOTED_RANGES.some(([lo, hi]) => code >= lo && code <= hi)) {
+      const json = JSON.stringify(path);
+      return json.replace(
+        /[^\x20-\x7e]/g,
+        (c) =>
+          `${String.fromCharCode(92)}u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+      );
+    }
+  }
+  return path;
+}
+
+/** At most MAX_PATHS indented path lines, then `+N more`. */
+export function pathLines(paths, suffix = () => "") {
+  const lines = paths
+    .slice(0, MAX_PATHS)
+    .map((p) => `  ${shownPath(p)}${suffix(p)}`);
+  if (paths.length > MAX_PATHS) {
+    lines.push(`  +${paths.length - MAX_PATHS} more`);
+  }
+  return lines;
+}
+
+/** Every path as an indented line, for lists that ask for action. */
+export function allPathLines(paths, suffix = () => "") {
+  return paths.map((p) => `  ${shownPath(p)}${suffix(p)}`);
+}
+
+function allLfLine(buckets, now = false) {
+  const intended = buckets.intended.length;
+  const tail =
+    intended === 0
+      ? ""
+      : `, except ${intended} whose .gitattributes asks for no LF (eol=crlf, -text or binary)`;
+  return `all ${buckets.checked} checked text files are ${now ? "now " : ""}checked out LF${tail}`;
+}
+
+/** The text rows with no working-tree verdict, sorted by what `lstat` finds:
+ *  `absent` (not there), `notFile` (a folder or link) and `unreadable` (a
+ *  regular file git could not read, or any other lstat failure). */
+export function sortUnchecked(paths, toplevel, lstat = lstatSync) {
+  const out = { absent: [], notFile: [], unreadable: [] };
+  for (const path of paths) {
+    try {
+      if (lstat(join(toplevel, path)).isFile()) out.unreadable.push(path);
+      else out.notFile.push(path);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR")
+        out.absent.push(path);
+      else out.unreadable.push(path);
+    }
+  }
+  return out;
+}
+
+function uncheckedNote(unchecked, say) {
+  if (unchecked.absent.length > 0) {
+    say(
+      `${unchecked.absent.length} tracked files are not in the working tree and were not checked`,
+    );
+  }
+  if (unchecked.notFile.length > 0) {
+    say(
+      `${unchecked.notFile.length} tracked files are not a regular file in the working tree and were not checked:`,
+    );
+    for (const line of pathLines(unchecked.notFile)) say(line);
+  }
+}
+
+function checkTree(before, unchecked, script, say) {
+  const { checked, crlf, mixed, committedCrlf, ruleMissing } = before;
+  const listed = crlf.length + mixed.length + committedCrlf.length;
+  if (listed === 0) {
+    say(allLfLine(before));
+    uncheckedNote(unchecked, say);
+    return 0;
+  }
+  if (crlf.length + mixed.length > 0) {
+    say(
+      `${crlf.length} files checked out CRLF and ${mixed.length} mixed, of ${checked} checked text files:`,
+    );
+    for (const line of pathLines([...crlf, ...mixed])) say(line);
+    // --convert refuses while the rule is missing, so it is not offered then.
+    if (ruleMissing.length === 0) {
+      say(
+        `convert them with \`node ${script} --convert\` (agents: ask the owner)`,
+      );
+    }
+  }
+  if (committedCrlf.length > 0) {
+    say(`${committedCrlf.length} files have ${COMMITTED_NOTE}:`);
+    for (const line of pathLines(committedCrlf)) say(line);
+  }
+  if (ruleMissing.length > 0) say(ruleNote(ruleMissing.length, listed));
+  uncheckedNote(unchecked, say);
+  return 1;
+}
+
+/** core.fileMode as git reads it: unset (exit 1, no output) is git's default,
+ *  true; throws on any other failure. */
+function readFileMode(read) {
+  const result = read(FILEMODE_ARGS);
+  if (result.ok) {
+    const value = result.stdout.toString("utf8").trim();
+    if (value === "true") return true;
+    if (value === "false") return false;
+    throw new Error(
+      `git config answered ${shownPath(value)} for core.fileMode`,
+    );
+  }
+  if (
+    result.status === 1 &&
+    result.stdout.length === 0 &&
+    result.stderr.trim() === ""
+  ) {
+    return true;
+  }
+  throw failed(FILEMODE_ARGS, result);
+}
+
+/**
+ * Which candidates may be rewritten and which stale-stat LF files may be
+ * refreshed, each with its planned stage-0 `{ path, mode, oid }`. Reads only;
+ * throws when a read fails, does not parse, or does not list a path asked
+ * about.
+ */
+function planRewrite(candidates, refreshable, read, skipped) {
+  const marks = markEntries(readOk(read, MARKS_ARGS));
+  const stages = stageEntries(readOk(read, STAGE_ARGS));
+  const asked = [...candidates, ...refreshable];
+  for (const path of asked) {
+    if (!marks.listed.has(path)) {
+      throw new Error(
+        `${shownPath(path)} is missing from the ls-files -v answer`,
+      );
+    }
+    if (!stages.stage0.has(path) && !stages.unmerged.has(path)) {
+      throw new Error(
+        `${shownPath(path)} is missing from the ls-files -s answer`,
+      );
+    }
+  }
+  const filtered = attrFiltered(read, asked);
+  const reasonFor = (path) => {
+    if (filtered.has(path)) return SKIP.filter;
+    if (marks.marked.has(path)) return SKIP.marked;
+    if (!stages.stage0.has(path)) return SKIP.unmerged;
+    if (!REGULAR_MODES.has(stages.stage0.get(path).mode)) return SKIP.notFile;
+    return null;
+  };
+  const pending = [];
+  for (const path of candidates) {
+    const reason = reasonFor(path);
+    if (reason === null) pending.push({ path, ...stages.stage0.get(path) });
+    else skipped.set(path, reason);
+  }
+  const refresh = [];
+  for (const path of refreshable) {
+    if (reasonFor(path) === null)
+      refresh.push({ path, ...stages.stage0.get(path) });
+  }
+  return { pending, refresh };
+}
+
+/** Whether a stale-stat LF file is exactly its stage-0 blob, so a `git add`
+ *  only refreshes its index entry; every skip check applies. */
+function stillIndexContent({ path, mode }, blob, toplevel, fileMode) {
+  try {
+    if (redirectedParent(toplevel, path)) return false;
+    const full = join(toplevel, path);
+    const stat = lstatSync(full);
+    if (!stat.isFile()) return false;
+    if (fileMode && execBitDiffers(mode, stat.mode)) return false;
+    return readFileSync(full).equals(blob);
+  } catch {
+    return false;
+  }
+}
+
+function convertTree(
+  rows,
+  before,
+  unchecked,
+  runGit,
+  read,
+  toplevel,
+  hooks,
+  io,
+) {
+  const { say, warn } = io;
+  const { crlf, mixed, committedCrlf, ruleMissing } = before;
+  let refreshable;
+  try {
+    const stale = new Set(
+      nulRecords(readOk(read, DIFF_FILES_ARGS), "diff-files").map((record) => {
+        if (record.length === 0)
+          throw new Error("a diff-files record is empty");
+        return decodePath(record, "diff-files");
+      }),
+    );
+    // Already LF and asked to be: a run stopped between its rewrite and its
+    // add leaves these with a stale index entry. Other paths are real edits.
+    refreshable = rows
+      .filter(
+        (row) =>
+          stale.has(row.path) &&
+          TEXT_INDEX.has(row.index) &&
+          row.worktree === "lf" &&
+          row.attrs.includes("eol=lf") &&
+          !intendedRow(row),
+      )
+      .map((row) => row.path);
+  } catch (err) {
+    warn(err.message);
+    return 2;
+  }
+  const listed = crlf.length + mixed.length + committedCrlf.length;
+  if (listed === 0 && refreshable.length === 0) {
+    say(`nothing to convert: ${allLfLine(before)}`);
+    uncheckedNote(unchecked, say);
+    return 0;
+  }
+  if (ruleMissing.length > 0) {
+    warn(
+      `the .gitattributes rules in effect do not set eol=lf for ${ruleMissing.length} of the ${listed} files checked out CRLF or mixed or with CRLF in the index (first: ${shownPath(ruleMissing[0])}): merge an up-to-date master that carries \`* text=auto eol=lf\` into this branch, then run --convert again`,
+    );
+    return 2;
+  }
+
+  const skipped = new Map();
+  let plan;
+  let blobs;
+  let fileMode;
+  try {
+    fileMode = readFileMode(read);
+    plan = planRewrite([...crlf, ...mixed], refreshable, read, skipped);
+    blobs = readBlobs(
+      read,
+      [...plan.pending, ...plan.refresh].map((entry) => entry.oid),
+    );
+  } catch (err) {
+    warn(err.message);
+    return 2;
+  }
+  const refreshed = plan.refresh.filter((entry) =>
+    stillIndexContent(entry, blobs.get(entry.oid), toplevel, fileMode),
+  );
+
+  let problem = false;
+  const written = [];
+  const damaged = [];
+  for (const { path, mode, oid } of plan.pending) {
+    hooks.beforeRewrite(path);
+    let outcome;
+    try {
+      outcome = hooks.rewrite({
+        toplevel,
+        path,
+        blob: blobs.get(oid),
+        mode,
+        fileMode,
+      });
+    } catch (err) {
+      damaged.push({ path, err });
+      continue;
+    }
+    if (outcome === WRITTEN) written.push(path);
+    else skipped.set(path, outcome);
+  }
+  if (damaged.length > 0) {
+    problem = true;
+    warn(
+      `${damaged.length} files failed partway through the rewrite and may be damaged; restore each with \`git checkout -- <path>\`:`,
+    );
+    for (const { path, err } of damaged) {
+      warn(`  ${shownPath(path)} (${firstLine(String(err?.message ?? err))})`);
+    }
+  }
+
+  const added = [...written, ...refreshed.map((entry) => entry.path)];
+  let addOk = true;
+  if (added.length > 0) {
+    hooks.beforeAdd(written);
+    const add = runGit(ADD_ARGS, {
+      input: Buffer.from(added.map((p) => `${p}\0`).join("")),
+    });
+    if (!add.ok) {
+      addOk = false;
+      problem = true;
+      warn(
+        `wrote ${written.length} files; git add failed: ${firstLine(add.stderr)}`,
+      );
+      warn(
+        "their index entries still show them modified with an empty diff; run --convert again, which refreshes them:",
+      );
+      for (const line of allPathLines(written)) warn(line);
+    }
+    // Read even after a failed add: git can stage some paths and fail on
+    // others. The baseline is the plan's, taken before any write: stricter
+    // than one recorded after the writes.
+    let stage0;
+    try {
+      ({ stage0 } = stageEntries(readOk(read, STAGE_ARGS)));
+    } catch (err) {
+      warn(`the index could not be read after git add: ${err.message}`);
+      return 1;
+    }
+    const planned = new Map(
+      [...plan.pending, ...plan.refresh].map((entry) => [entry.path, entry]),
+    );
+    const moved = added.filter((p) => {
+      const now = stage0.get(p);
+      const was = planned.get(p);
+      return now === undefined || now.mode !== was.mode || now.oid !== was.oid;
+    });
+    if (moved.length > 0) {
+      problem = true;
+      warn(
+        `${moved.length} index entries changed between the plan and git add (an edit saved meanwhile, or another git command); check each with \`git diff --cached -- <path>\`, then restore its planned entry with \`git update-index --cacheinfo <mode>,<oid>,<path>\`:`,
+      );
+      for (const p of moved) {
+        const { mode, oid } = planned.get(p);
+        warn(`  ${mode},${oid},${shownPath(p)}`);
+      }
+    }
+  }
+
+  let after;
+  try {
+    after = classify(readTextRows(runGit));
+  } catch (err) {
+    warn(`the listing could not be read after the rewrite: ${err.message}`);
+    return 1;
+  }
+  if (addOk) {
+    say(`converted ${written.length} files`);
+    if (refreshed.length > 0) {
+      say(
+        `${refreshed.length} files were already LF; their index entries were refreshed`,
+      );
+    }
+  }
+  if (after.text !== before.text) {
+    warn(
+      `the listing afterwards holds ${after.text} text files where it held ${before.text}`,
+    );
+    problem = true;
+  }
+  const byReason = new Map();
+  for (const [path, reason] of skipped) {
+    byReason.set(reason, [...(byReason.get(reason) ?? []), path]);
+  }
+  for (const [reason, paths] of byReason) {
+    say(`${paths.length} files left as they are: ${reason}:`);
+    for (const line of pathLines(paths)) say(line);
+  }
+  const unexplained = [...after.crlf, ...after.mixed].filter(
+    (p) => !skipped.has(p),
+  );
+  if (unexplained.length > 0) {
+    warn(`${unexplained.length} files are still checked out CRLF or mixed:`);
+    for (const line of pathLines(unexplained)) warn(line);
+  }
+  if (after.committedCrlf.length > 0) {
+    say(`${after.committedCrlf.length} files have ${COMMITTED_NOTE}:`);
+    for (const line of pathLines(after.committedCrlf)) say(line);
+  }
+  uncheckedNote(unchecked, say);
+  const left =
+    after.crlf.length + after.mixed.length + after.committedCrlf.length;
+  // A skipped file counts even when the listing no longer shows it CRLF (it
+  // became a folder, or went away).
+  if (left === 0 && skipped.size === 0 && !problem) {
+    say(allLfLine(after, true));
+    return 0;
+  }
+  return 1;
+}
+
+/** The CLI, returning its exit code; never calls process.exit. `rewrite`,
+ *  `beforeRewrite(path)` (right before each rewrite's open) and
+ *  `beforeAdd(written)` are test seams around the rewrite. */
+export function run({
+  argv = [],
+  cwd = process.cwd(),
+  env = process.env,
+  spawn = spawnSync,
+  stdout = (text) => process.stdout.write(text),
+  stderr = (text) => process.stderr.write(text),
+  rewrite = rewriteFile,
+  beforeRewrite = () => {},
+  beforeAdd = () => {},
+} = {}) {
+  const say = (line) => stdout(`${PREFIX}${line}\n`);
+  const warn = (line) => stderr(`${PREFIX}${line}\n`);
+  const script = scriptFrom(cwd);
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+    for (const line of usage(script)) say(line);
+    return 0;
+  }
+  if (argv.length > 1 || (argv.length === 1 && argv[0] !== "--convert")) {
+    warn(usage(script)[0]);
+    return 2;
+  }
+  const convert = argv.length === 1;
+
+  const here = gitRunner(cwd, env, spawn);
+  const inside = here(["rev-parse", "--is-inside-work-tree"], {
+    timeout: READ_TIMEOUT_MS,
+  });
+  if (inside.status === null) {
+    warn(`could not run git: ${firstLine(inside.stderr)}`);
+    return 2;
+  }
+  if (!inside.ok || inside.stdout.toString("utf8").trim() !== "true") {
+    const why =
+      inside.stderr.trim() === "" ? "" : ` (${firstLine(inside.stderr)})`;
+    warn(
+      `not inside a git work tree${why}; run it from a folder of the repository`,
+    );
+    return 2;
+  }
+  const top = here(["rev-parse", "--show-toplevel"], {
+    timeout: READ_TIMEOUT_MS,
+  });
+  if (!top.ok) {
+    warn(
+      `could not read the repository's top folder: ${firstLine(top.stderr)}`,
+    );
+    return 2;
+  }
+  let toplevel;
+  try {
+    toplevel = decodePath(top.stdout, "rev-parse --show-toplevel").replace(
+      /\r?\n$/,
+      "",
+    );
+  } catch (err) {
+    warn(err.message);
+    return 2;
+  }
+  if (toplevel === "") {
+    warn("could not read the repository's top folder: git answered nothing");
+    return 2;
+  }
+
+  const runGit = gitRunner(toplevel, env, spawn);
+  const read = (args, input) =>
+    runGit(args, { timeout: READ_TIMEOUT_MS, input });
+  let rows;
+  try {
+    rows = readTextRows(runGit);
+  } catch (err) {
+    warn(err.message);
+    return 2;
+  }
+  const before = classify(rows);
+  const unchecked = sortUnchecked(before.unchecked, toplevel);
+  if (unchecked.unreadable.length > 0) {
+    warn(
+      `could not read ${unchecked.unreadable.length} tracked files that are in the working tree:`,
+    );
+    for (const line of allPathLines(unchecked.unreadable)) warn(line);
+    return 2;
+  }
+  return convert
+    ? convertTree(
+        rows,
+        before,
+        unchecked,
+        runGit,
+        read,
+        toplevel,
+        { rewrite, beforeRewrite, beforeAdd },
+        { say, warn },
+      )
+    : checkTree(before, unchecked, script, say);
+}
+
+// Main-module detection by PATH comparison, not `import.meta.main`: that form
+// only exists from node 24.2 and fails SILENTLY on older runtimes.
+if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_FILE) {
+  // libuv and cmd skip the cwd for a bare command name only when the PARENT
+  // env has this variable (any value); the first git runs in the caller's
+  // folder. Set here, not in run, so tests' env stays as it was.
+  if (process.platform === "win32") {
+    process.env.NoDefaultCurrentDirectoryInExePath = "1";
+  }
+  try {
+    process.exitCode = run({ argv: process.argv.slice(2) });
+  } catch (err) {
+    process.stderr.write(`${PREFIX}${err?.stack ?? err}\n`);
+    process.exitCode = 2;
+  }
+}

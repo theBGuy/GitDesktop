@@ -29,10 +29,15 @@ Where this file and generic best practice disagree, this file wins.
 4. **`pnpm lint` is a rewrite, not a check** (`biome check --write` over
    `src/` AND `site/`), never run tree-wide. Check form:
    `pnpm exec biome check ./src/`; per file, `pnpm exec biome ci <files>`
-   (CI runs `biome ci` over `./src/` and `./site/`). Both work directly,
-   since `.gitattributes` (`* text=auto eol=lf`) checks files out LF. A tree
-   still checked out CRLF false-fails (below): ask the owner to convert it,
-   never convert line endings yourself or build LF-normalized copies.
+   (CI runs `biome ci` over `./src/` on every PR and over `./site/` on PRs
+   that match site.yml's paths). Both work directly on LF files, which
+   the `* text=auto eol=lf` line in `.gitattributes` gives a fresh
+   checkout of any commit that carries that line. Files still checked out
+   CRLF false-fail (below): `node scripts/eol-convert.mjs` lists them
+   (check-only), and you ask the owner to convert the tree by running
+   `node scripts/eol-convert.mjs --convert`; never run `--convert`
+   yourself, never convert line endings yourself and never build
+   LF-normalized copies.
    WRITERS run whatever the spec's Verification field names. REVIEWERS stay
    check-only, scoped to the package's own files: they create no files and
    run no `--write` form.
@@ -158,22 +163,52 @@ the length of the run; its exit code is the suite's.
 ⚠ **Formatting fixes stay in scope:** implementers format only their own files,
 never the tree-wide `pnpm lint` (hard rule 4), which would rewrite the user's
 parallel work too. The targeted `pnpm exec biome check --write <file>` is for
-files you created this session (the Write tool emits LF); a checked-out file
-you fix by hand from `pnpm exec biome ci <file>`'s output, since in a tree
-still checked out CRLF the `--write` form rewrites the whole working copy to
-LF.
+files you created this session; a checked-out file you fix by hand from
+`pnpm exec biome ci <file>`'s output, since `--write` rewrites the whole
+file, including any other session's uncommitted edits in it.
 
-⚠ **Checkouts are LF; a tree still checked out CRLF false-fails.**
+⚠ **Checkouts are LF; files still checked out CRLF false-fail.**
 `.gitattributes` sets `* text=auto eol=lf`, overriding `core.autocrlf`, so
 `pnpm exec biome check ./src/` and per-file `pnpm exec biome ci <files>` read
-what CI reads. A tree checked out before that line landed keeps its CRLF
-files (`git ls-files --eol` shows `w/crlf`), and `biome check` (formatter
-included) flags a CR on **unedited** files there — a red result that isn't
-yours. Ask the owner to convert that tree, on a clean tree, with
-`git rm -r -q --cached . && git reset -q --hard HEAD`; never convert line
-endings yourself and never build LF-normalized copies. `biome lint` is NOT a
-gate — it skips the formatter and assist layers `biome ci` enforces (a
-measured false clean, three CI reds).
+what CI reads on a fresh checkout of a commit that carries the line. Under
+`core.autocrlf=true` git checks text files out CRLF, so files stay checked
+out CRLF (`git ls-files --eol` shows `w/crlf`) in a tree checked out before
+the line reached its branch, and in any checkout of a branch without it;
+`biome check` (formatter included) flags a CR on those **unedited** files —
+a red result that isn't yours. `node scripts/eol-convert.mjs` lists them; it
+runs from any folder of the repository, given the path to the script (for
+example `node ../../scripts/eol-convert.mjs` from src/features), runs only
+read commands and never refreshes the index. Ask the owner to convert the
+tree by running `node scripts/eol-convert.mjs --convert`: it rewrites each
+such file to its index content when the two differ only in line endings
+(reading, comparing and writing it through one file handle), then `git add`s
+exactly the files it wrote, plus files already LF whose index entry is stale
+(a run stopped before its add leaves those), which the add only refreshes.
+It lists and leaves alone each file it skips, with the script's reason:
+- "a filter, ident or working-tree-encoding attribute applies"
+- "marked assume-unchanged or skip-worktree"
+- "unmerged (no stage-0 index entry)"
+- "not a regular file"
+- "a parent folder is a symbolic link or junction"
+- "has other hard links, which an in-place rewrite would change too"
+- "its executable bit differs from the index (an unstaged mode change)"
+- "could not be read"
+- "was replaced while it was being opened"
+- "differs from the index beyond line endings (an edit, or a file added with
+  git add -N): save it with LF line endings"
+- "could not open it for writing (held by another program, or read-only)"
+
+It also lists files with CRLF in the index (committed, or staged), each
+renormalized with `git add --renormalize -- <path>` in a commit of its own,
+and files a failed write may have damaged, each restored with
+`git checkout -- <path>`. It refuses only when the `.gitattributes` rules in
+effect do not set eol=lf for them (merge an up-to-date master first). Close
+editors and other git tools before `--convert`: like git checkout, it cannot
+protect a file or index entry that something else changes while it runs.
+Never run `--convert` yourself, never convert line endings yourself and
+never build LF-normalized copies.
+`biome lint` is NOT a gate — it skips the formatter and assist layers
+`biome ci` enforces (a measured false clean, three CI reds).
 
 ## Frontend testing — two layers, routed by what the test asserts
 

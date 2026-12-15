@@ -85,7 +85,18 @@ still reaches the test binary. Its Docker volumes outlive a removed worktree
 for every worktree that no longer exists.
 
 We use **Biome** for both formatting and linting the frontend — there is no
-separate Prettier/ESLint step. Run `pnpm lint` before committing.
+separate Prettier/ESLint step. Run `pnpm lint` before committing. An older
+clone, or a checkout of a branch whose `.gitattributes` lacks the
+`* text=auto eol=lf` line, can still hold files checked out with CRLF line
+endings, which Biome flags. Running `node scripts/eol-convert.mjs` lists
+those files, and `node scripts/eol-convert.mjs --convert` rewrites each one
+whose content differs from the index only in its line endings, then stages
+(`git add`) exactly the files it rewrote. It leaves alone files with other
+edits, files under a filter, ident or encoding attribute, files marked
+assume-unchanged or skip-worktree, unmerged files, hard-linked files or
+files behind a linked folder, and files whose executable bit changed. Close
+editors and other git tools before you run it: like git checkout, it cannot
+protect a file or index entry that something else changes while it runs.
 
 Rust is formatted with **rustfmt**: run
 `cargo fmt --manifest-path src-tauri/Cargo.toml` before committing Rust

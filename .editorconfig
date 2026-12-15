@@ -1,4 +1,5 @@
-# Editors create LF files, matching the checkouts .gitattributes sets.
+# Editors that read EditorConfig write LF, matching the LF checkouts that
+# .gitattributes sets.
 root = true
 
 [*]
