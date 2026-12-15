@@ -237,6 +237,11 @@ editor. Take only the conflicted files this way: `git checkout stash -- .`
 also writes the stash's copy of every file the stash left unchanged, which
 undoes the newer commits' edits to them, like the usage line in the README.
 
+If you changed a file after staging it, run `git diff "stash^2" stash` before
+this last step and keep what it prints. Pop can't see a change that put anything
+back the way your own commit had it, in that file or another, so after the
+pop, redo by hand any change from that output the working tree doesn't have.
+
 Last, pop the stash, then read `git diff HEAD`:
 
 ```sh
@@ -249,15 +254,18 @@ nothing to commit, working tree clean
 Dropped refs/stash@{0} (27120fa2d971505c50aa653dd6254bc9ed39aee0)
 ```
 
-Everything in this stash was already in the merge commit, so pop found nothing
-to restore, dropped the entry and left `git diff HEAD` empty. In general, pop
-restores whatever the stash holds that the merge commit lacks: edits of your
-own, and possibly a line or a whole file the newer commits removed, staged or
-not. After a pop that goes through, keep your edits, delete the rest again,
-then run `git restore --staged :/` (`:/` is the whole repository, from any
-folder), which unstages everything and leaves your files as they are. Something
-pop staged and you deleted only by hand would otherwise stay in your next
-commit, out of sight of `git diff HEAD`.
+Everything in this stash was already in the merge commit, so pop found
+nothing to restore, dropped the entry and left `git diff HEAD` empty. In
+general, pop restores whatever the stash holds that the merge commit lacks:
+edits of your own, and possibly a line or a whole file the newer commits
+removed, staged or not. It can't see a change that put anything back the way
+your own commit had it, such as a line of Jonas's you deleted after staging;
+the `git diff "stash^2" stash` before this step is there to catch it. After
+a pop that goes through, keep your edits, delete the rest again, then run
+`git restore --staged :/` (`:/` is the whole repository, from any folder),
+which unstages everything and leaves your files as they are. Something pop
+staged and you deleted only by hand would otherwise stay in your next commit,
+out of sight of `git diff HEAD`.
 
 The graph shows the merge, committed this time with both parents:
 
@@ -310,18 +318,19 @@ that read the same). An autostash entry holds edits you had before the pull:
 once the merge's entry is gone, pop it by its number in a fresh `git stash list`.
 
 If a `git stash pop` stops on a conflict, the merge changed a file the stash
-also holds, and the entry stays in the list. A conflicted file with no edits of
-your own held only the merge's changes, which the merge commit already has, so
-`git checkout HEAD -- stations.csv` puts it back. Resolve any other file from
-its markers and run `git restore --staged` on it, which keeps your edit and
-clears the conflict. A file the newer commits deleted has no markers: `git rm`
-it, or run `git rm --cached` on it to keep your copy as an untracked file. A
-file your stash deleted has none either and keeps the merge's copy: `git add`
-it to keep that copy, or `git rm` it to delete it. Once `git status` shows no
-unmerged paths, drop the entry (`git stash drop`, or `git stash drop 1` after
-`git stash pop 1`) and read `git diff HEAD`: a pop that stopped on a conflict
-stages the changes it could merge, which plain `git diff` doesn't show. Then
-clean up as in the recovery's last step.
+also holds, and the entry stays in the list. A conflicted file with no edits
+of your own held only the merge's changes, which the merge commit already
+has, so `git checkout HEAD -- stations.csv` puts it back. Resolve any other
+file from its markers and run `git restore --staged` on it, which keeps your
+edit and clears the conflict. A file the newer commits deleted has no markers:
+`git rm` it, or run `git rm --cached` on it to keep your copy as an untracked
+file. A file your stash deleted has none either and keeps the merge's copy:
+`git add` it to keep that copy, or `git rm` it to delete it. Once `git status`
+shows no unmerged paths, and pop didn't print "could not restore untracked
+files from stash", drop the entry (`git stash drop`, or `git stash drop 1`
+after `git stash pop 1`) and read `git diff HEAD`: a pop that stopped on a
+conflict stages the changes it could merge, which plain `git diff` doesn't
+show. Then clean up as in the recovery's last step.
 
 ## Which operation are you in the middle of?
 
