@@ -4,8 +4,10 @@ import appCompare from "../assets/app-compare.png";
 import appDiff from "../assets/app-diff.png";
 import appDiscussions from "../assets/app-discussions.png";
 import appIssues from "../assets/app-issues.png";
+import appRecovery from "../assets/app-recovery.png";
 import appStagingNoai from "../assets/app-staging-noai.png";
 import appTags from "../assets/app-tags.png";
+import appWorktrees from "../assets/app-worktrees.png";
 import DemoVideo from "../components/DemoVideo.astro";
 import FeatureRow from "../components/FeatureRow.astro";
 import ForgeMark from "../components/ForgeMark.astro";
@@ -543,14 +545,36 @@ const forges = [
     </p>
   </FeatureRow>
 
+  <!-- Projects (shared) -->
+  <FeatureRow
+    id="projects"
+    title="Your project board, beside the code."
+    video={{ name: "projects", width: 1296, height: 810, posterAt: 3 }}
+    alt="Dragging the Cover palette ranking with unit tests card from Todo to In Progress on the Harbor roadmap project's board, beside its Done and No Status columns"
+    side="left"
+    surface={true}
+  >
+    <p>
+      Open a <span class="text-ink">GitHub Project</span> from the repository's
+      Projects tab and see where the work stands: a column per Status or any other
+      single-select field, or per iteration for a sprint board. A saved view opens as it
+      was saved, as a board, a table, or a roadmap.
+    </p>
+    <p class="text-muted">
+      Drag a card to another column, or pick one under
+      <span class="text-ink">Move to</span> in its menu, and the new column is written to
+      GitHub. Reorder cards by drag or from the keyboard, saved as the project's own
+      order that GitHub shows everyone.
+    </p>
+  </FeatureRow>
+
   <!-- Discussions (shared) -->
   <FeatureRow
     id="discussions"
     title="Discussions, where the thread lives."
     image={appDiscussions}
     alt="A GitHub Discussion in GitDesktop: a thread in the Ideas category with upvotes on the post and its one comment, a Reply button, and a Write/Preview composer"
-    side="left"
-    surface={true}
+    side="right"
   >
     <p>
       Read and join your repository's GitHub Discussions in the same window: categories,
@@ -563,7 +587,7 @@ const forges = [
   </FeatureRow>
 
   <!-- Daily loop: stage + history (shared) -->
-  <section class="border-b border-line">
+  <section class="border-b border-line bg-surface/30">
     <div class="mx-auto max-w-6xl px-5 py-20 md:py-28">
       <h2 data-reveal class="max-w-2xl text-balance text-3xl tracking-[-0.02em] sm:text-4xl">
         And the rest of the daily loop.
@@ -609,6 +633,60 @@ const forges = [
     </div>
   </section>
 
+  <!-- Workspace: tabs + worktrees (shared) -->
+  <section id="workspace" class="scroll-mt-20 border-b border-line">
+    <div class="mx-auto max-w-6xl px-5 py-20 md:py-28">
+      <h2 data-reveal class="max-w-2xl text-balance text-3xl tracking-[-0.02em] sm:text-4xl">
+        Several repositories. Several branches. One window.
+      </h2>
+      <div class="mt-14 grid items-center gap-x-14 gap-y-8 lg:grid-cols-2">
+        <div data-reveal class="min-w-0">
+          <h3 class="text-xl text-ink">Every repository, a tab away.</h3>
+          <p class="mt-4 max-w-[52ch] leading-relaxed text-body">
+            Keep the repositories you work in as <span class="text-ink">tabs</span> in a
+            strip above every screen, and switch with a click or a shortcut. While the
+            app stays open, a tab opens its repository where you left it.
+          </p>
+        </div>
+        <DemoVideo
+          name="tabs"
+          label="Switching between three repository tabs: harbor's diff, a GitLab merge request, a Bitbucket pull request in dispatch-demo, then back to harbor, still on the same diff"
+          width={1296}
+          height={810}
+          posterAt={2.8}
+          class="min-w-0"
+          style="transition-delay:80ms"
+        />
+      </div>
+      <div class="mt-16 grid items-center gap-x-14 gap-y-8 lg:grid-cols-2">
+        <figure
+          data-reveal
+          style="transition-delay:80ms"
+          class="window order-2 min-w-0 lg:order-1"
+        >
+          <Image
+            src={appWorktrees}
+            alt="The Worktrees dialog listing two worktrees, main and the current feat/empty-state, each active just now, with Repair links and Add worktree"
+            widths={[560, 860, 1296]}
+            sizes="(min-width: 1024px) 540px, 94vw"
+            format="webp"
+            quality={82}
+            loading="lazy"
+          />
+        </figure>
+        <div data-reveal style="transition-delay:80ms" class="order-1 min-w-0 lg:order-2">
+          <h3 class="text-xl text-ink">Check out branches side by side.</h3>
+          <p class="mt-4 max-w-[52ch] leading-relaxed text-body">
+            Each <span class="text-ink">worktree</span> checks out a different branch
+            into its own folder, so picking up a review or a fix doesn't mean stashing
+            what you're in the middle of. The manager creates, switches to, renames,
+            locks, promotes, and removes worktrees, and shows when each was last active.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- Compare (shared) -->
   <FeatureRow
     id="compare"
@@ -645,40 +723,54 @@ const forges = [
           you on a destructive path. GitDesktop keeps a way back from every risky move.
         </p>
       </div>
-      <div data-reveal style="transition-delay:80ms" class="mt-12 grid gap-x-12 gap-y-8 sm:grid-cols-2">
-        <div class="min-w-0">
-          <h3 class="text-ink">Discards you can undo.</h3>
-          <p class="mt-2 max-w-[48ch] text-sm leading-relaxed text-muted">
-            Discarded changes and deleted untracked files go to the recycle bin, not the
-            void.
-          </p>
+      <div class="mt-12 grid items-center gap-x-14 gap-y-12 lg:grid-cols-2">
+        <div data-reveal style="transition-delay:80ms" class="grid min-w-0 gap-x-12 gap-y-8 sm:grid-cols-2 lg:grid-cols-1">
+          <div class="min-w-0">
+            <h3 class="text-ink">Discards you can undo.</h3>
+            <p class="mt-2 max-w-[48ch] text-sm leading-relaxed text-muted">
+              Discarded changes and deleted untracked files go to the recycle bin, not the
+              void.
+            </p>
+          </div>
+          <div class="min-w-0">
+            <h3 class="text-ink">Guarded pushes and pulls.</h3>
+            <p class="mt-2 max-w-[48ch] text-sm leading-relaxed text-muted">
+              Divergence routes to
+              <code class="text-ink">--force-with-lease --force-if-includes</code>, never a
+              plain <code class="text-ink">--force</code> — where your Git can check it, the
+              pair refuses to overwrite work your branch doesn't include. Plain pull is
+              <code class="text-ink">--ff-only</code>, and a rebase pull that would drop
+              your pushed commits stops to ask, with the commits named.
+            </p>
+          </div>
+          <div class="min-w-0">
+            <h3 class="text-ink">An operation journal.</h3>
+            <p class="mt-2 max-w-[48ch] text-sm leading-relaxed text-muted">
+              Risky compound ops (merges, cherry-picks, rebases, history edits) are
+              recorded, so an interrupted one surfaces a calm recovery notice with the
+              exact state it started from.
+            </p>
+          </div>
+          <div id="recover" class="min-w-0 scroll-mt-20">
+            <h3 class="text-ink">Recover lost work.</h3>
+            <p class="mt-2 max-w-[48ch] text-sm leading-relaxed text-muted">
+              Restore a branch you deleted in GitDesktop at its commit, without checking
+              it out. A <code class="text-ink">git fsck</code> scan finds orphaned stashes
+              that fell off the list and restores them non-destructively.
+            </p>
+          </div>
         </div>
-        <div class="min-w-0">
-          <h3 class="text-ink">Guarded pushes and pulls.</h3>
-          <p class="mt-2 max-w-[48ch] text-sm leading-relaxed text-muted">
-            Divergence routes to
-            <code class="text-ink">--force-with-lease --force-if-includes</code>, never a
-            plain <code class="text-ink">--force</code> — where your Git can check it, the
-            pair refuses to overwrite work your branch doesn't include. Plain pull is
-            <code class="text-ink">--ff-only</code>, and a rebase pull that would drop
-            your pushed commits stops to ask, with the commits named.
-          </p>
-        </div>
-        <div class="min-w-0">
-          <h3 class="text-ink">An operation journal.</h3>
-          <p class="mt-2 max-w-[48ch] text-sm leading-relaxed text-muted">
-            Risky compound ops (merges, cherry-picks, rebases, history edits) are
-            recorded, so an interrupted one surfaces a calm recovery notice with the
-            exact state it started from.
-          </p>
-        </div>
-        <div id="recover" class="min-w-0 scroll-mt-20">
-          <h3 class="text-ink">Recover lost work.</h3>
-          <p class="mt-2 max-w-[48ch] text-sm leading-relaxed text-muted">
-            A <code class="text-ink">git fsck</code> scan finds orphaned stashes that
-            fell off the list and restores them non-destructively.
-          </p>
-        </div>
+        <figure data-reveal style="transition-delay:160ms" class="window min-w-0">
+          <Image
+            src={appRecovery}
+            alt="The Recover lost work dialog: an empty Deleted branches list, one lost stash on main with its one changed file's diff, and Restore to working tree"
+            widths={[560, 860, 1296]}
+            sizes="(min-width: 1024px) 540px, 94vw"
+            format="webp"
+            quality={82}
+            loading="lazy"
+          />
+        </figure>
       </div>
     </div>
   </section>
