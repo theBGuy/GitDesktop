@@ -63,7 +63,7 @@ one only when you say so (Settings → Updates). To build from source, see
   across GitHub and GitLab, plus pull requests from your recent Bitbucket
   repositories.
 - **Repository tabs**: keep the repositories you work in open above every
-  screen, each one right where you left it.
+  screen, each one right where you left it while the app stays open.
 - **A GitHub Actions cockpit**: filter runs, follow jobs step by step, read
   failed-step logs, and re-run, cancel or dispatch.
 - **Precise staging**: stage lines, hunks or files from unified or split diffs

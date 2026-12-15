@@ -1725,7 +1725,7 @@ name and the app says why.
 
 The branch's own items read **Rename branch…** and **Delete branch…**, so the two pairs
 can't be confused; a deleted worktree leaves its branch behind, and **Delete branch…**
-un-disables once the worktree is gone. A branch with a pull request (not from a fork)
+un-disables once the worktree is gone. A branch with a recent non-fork pull request
 shows a chip under its name marking the pull request's state, and its context menu adds
 **View pull request #…** (**View merge request !…** on GitLab; **View local pull request**
 for a local one) to jump straight to it; clicking the chip opens it too. The dropdown's
@@ -4541,9 +4541,9 @@ can widen what it does, so use another agent for a repository you don't trust.
 default agent) that explores the current repo and drafts an **agent-ready issue** —
 context, approach, affected files, acceptance criteria, and a test plan. It can ask
 clarifying questions; answer them and it refines the plan in the same conversation. File
-paths the plan cites in code spans are checked against the repo's tracked files (spans
-on a line about creating something new are skipped); unmatched ones are listed in a
-warning above the plan's actions to check before filing. From a finished plan you
+paths the plan cites in code spans are checked against the repo's tracked files, and any
+that look missing are listed in a warning above the plan's actions. The check is a
+heuristic and can miss a path, so check before filing. From a finished plan you
 can **file it as a local issue, or as a GitHub or GitLab issue** (the new-issue form
 opens filled in with the plan), or **hand it straight to an implementing session**. On
 opencode, the planner also loads the repository's own opencode config and plugins, which
