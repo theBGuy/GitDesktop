@@ -87,7 +87,9 @@ Which refusal you get depends on how far you are. While a file still has
 a conflict, a pull says "Pulling is not possible because you have unmerged
 files", a merge or a commit gets the same sentence with its own verb, and
 even `git stash` refuses. Once every file is staged, Git names `MERGE_HEAD`
-instead, and the stash goes through.
+instead, and the stash goes through. The exception is a resolution that leaves
+every tracked file matching your own commit, staged or not: then `git stash`
+says "No local changes to save" and leaves the merge alone.
 
 ## Finish, abort or quit
 
@@ -175,11 +177,11 @@ $ git log --oneline HEAD..MERGE_HEAD -- forecast.py
 9178c9b Show tide heights in feet too
 ```
 
-The only one is 9178c9b, the commit you resolved before, so your stashed
-copy covers everything. If the list also shows a commit you hadn't
-resolved before, the stashed copy is missing that commit's change to the
-file; take it anyway, then edit that change back in before you commit
-(`git show <hash> -- forecast.py` prints it).
+The only one is 9178c9b, the commit you resolved before, so your stashed copy
+covers everything. If the list also shows a commit you hadn't resolved before,
+the stashed copy is missing that commit's change to the file; take it anyway,
+edit that change back in (`git show <hash> -- forecast.py` prints it), and
+`git add` the file again.
 
 The steps below read the newest stash. If `git stash list` shows more than
 one entry, first find the one that holds the merge, as [When your setup
@@ -187,10 +189,16 @@ differs](#when-your-setup-differs) shows. With several conflicted files,
 `git diff --name-only --diff-filter=U` lists them, and the check runs once per
 file. Take from the stash only the conflicted files `git stash show --stat`
 lists. One it doesn't list has no change in the stash, and checking it out
-from the stash would write your own commit's copy over the incoming change, so
-resolve that one in place, from its conflict markers. A file your resolution
-deleted, listed or not, can't be checked out: Git says its pathspec "did not
-match any file(s) known to git", and `git rm` records the deletion instead.
+from the stash would write your own commit's copy over the incoming change,
+so resolve that one in place, from its conflict markers, and `git add` it. A
+file your resolution deleted, listed or not, can't be checked out: Git says
+its pathspec "did not match any file(s) known to git", and `git rm` records
+the deletion instead.
+
+Whenever you edit a file by hand before the merge commit, `git add` it again,
+or the commit keeps the stash's copy. Before you commit, `git diff --cached`
+shows exactly what the commit will record, including anything else the stash
+had in a file you took from it, such as a line you added after staging.
 
 Then take the file from the stash and commit:
 
@@ -223,7 +231,7 @@ editor. Take only the conflicted files this way: `git checkout stash -- .`
 also writes the stash's copy of every file the stash left unchanged, which
 undoes the newer commits' edits to them, like the usage line in the README.
 
-Last, pop the stash:
+Last, pop the stash, then read `git diff HEAD`:
 
 ```sh
 $ git stash pop
@@ -235,10 +243,13 @@ nothing to commit, working tree clean
 Dropped refs/stash@{0} (27120fa2d971505c50aa653dd6254bc9ed39aee0)
 ```
 
-Everything in it is already in the merge commit, so pop finds nothing to
-restore and drops the entry. If the stash also held unrelated edits of your
-own, pop puts those back. The graph shows the merge, committed this time
-with both parents:
+Everything in this stash was already in the merge commit, so pop found nothing
+to restore, dropped the entry and left `git diff HEAD` empty. In general, pop
+restores whatever the stash holds that the merge commit lacks: edits of your
+own, and possibly a line or a whole file the newer commits removed, staged or
+not. Keep your edits and delete the rest again before your next commit.
+
+The graph shows the merge, committed this time with both parents:
 
 ```sh
 $ git log --oneline --graph -6
@@ -253,40 +264,50 @@ $ git log --oneline --graph -6
 
 ## When your setup differs
 
-The steps above assume you haven't touched the stash. If you popped it and
-committed what it restored, your next pull conflicts again. Run the same check,
-take your resolution from `HEAD` with `git checkout HEAD -- forecast.py`, and
-commit. The one-parent commit stays in your history next to the merge.
+Each case below covers one way your situation differs from the steps above.
+When more than one applies, take them one at a time, reading `git status` and
+`git stash list` before each command.
+
+If you popped the stash before pulling again and committed what it restored,
+your next pull conflicts again. Run the same check, take your resolution from
+`HEAD` with `git checkout HEAD -- forecast.py`, and commit. The one-parent
+commit stays in your history next to the merge.
 
 When the pull instead refuses with "Your local changes to the following files
 would be overwritten by merge", part of what pop restored isn't committed.
 Run `git stash` (no merge is in progress now, so this one sets edits aside
 and nothing else) and pull. Take each conflicted file from `stash` if your
 resolution isn't committed and from `HEAD` if it is. Commit the merge, then
-run `git stash pop`. With `pull.autostash` on, that pull doesn't refuse: it
-stashes the edits itself, prints "Created autostash", and stops on the conflict.
-Run `git merge --abort`, which puts the edits back, then follow the same steps.
+pop this stash and read `git diff HEAD`, as in the recovery's last step. With
+`pull.autostash` on, that pull doesn't refuse: it stashes the edits itself,
+prints "Created autostash", and stops on the conflict. Run `git merge --abort`,
+which puts the edits back, then follow the same steps.
 
 More than one entry in `git stash list` means the newest may not be the
-merge's. A stash you made afterwards can sit on top, and so can an autostash.
+merge's. A stash you made afterward can sit on top, and so can an autostash.
 If the pull that started the merge set your edits aside with `pull.autostash`
-or `--autostash`, the `git stash` that ended the merge moves those edits
-into the list as an entry of their own. `git stash show --stat "stash@{1}"`,
-and so on down the list, shows which entry holds the merge's files. Use that
-entry in every step: `git checkout "stash@{1}" -- forecast.py` (quoted so
-PowerShell passes the braces through), then `git stash pop 1` after the commit.
-An autostash entry still in the list holds edits you had before the pull. Pop
-it last, with a plain `git stash pop` once the merge's entry is gone; popping
-it first renumbers the list, so `git stash pop 1` then pops the entry below
-the merge's, or fails if there is none.
+or `--autostash`, the `git stash` that ended the merge moves those edits into
+the list as an entry of their own. `git stash show --stat "stash@{1}"`, and
+so on down the list, shows which entry holds the merge's files. Use that entry
+in every step: `git checkout "stash@{1}" -- forecast.py` (quoted so PowerShell
+passes the braces through), then after the commit `git stash pop 1` and
+`git diff HEAD`. Every drop, and every pop that goes through, renumbers the
+entries below it, so run `git stash list` again before each numbered command and
+use the number it shows then (`git stash show --stat` tells apart two entries
+that read the same). An autostash entry holds edits you had before the pull:
+once the merge's entry is gone, pop it by its number in a fresh `git stash list`.
 
-If the final `git stash pop` stops on a conflict, the newer commits changed a
-file the stash also holds, and the entry stays in the list. A conflicted file
-with no edits of your own held only the merge's changes, which the merge commit
-already has, so `git checkout HEAD -- stations.csv` puts it back. Resolve any
-other file from its markers and run `git restore --staged` on it, which keeps
-your edit and clears the conflict. Then drop the entry: `git stash drop`, or
-`git stash drop 1` after `git stash pop 1`.
+If a `git stash pop` stops on a conflict, the merge changed a file the stash
+also holds, and the entry stays in the list. A conflicted file with no edits of
+your own held only the merge's changes, which the merge commit already has, so
+`git checkout HEAD -- stations.csv` puts it back. Resolve any other file from
+its markers and run `git restore --staged` on it, which keeps your edit and
+clears the conflict. A file the newer commits deleted has no markers: `git rm`
+it, or run `git rm --cached` on it to keep your copy as an untracked file.
+Once `git status` shows no unmerged paths, drop the entry (`git stash drop`,
+or `git stash drop 1` after `git stash pop 1`) and read `git diff HEAD`: a
+pop that stopped on a conflict stages the changes it could merge, which plain
+`git diff` doesn't show.
 
 ## Which operation are you in the middle of?
 
@@ -319,8 +340,8 @@ replaying sits in the stash, gone from the branch.
 ## Or don't do any of this
 
 Commit the merge first. Once the last conflict is staged, `git commit` is the
-only step left, and a pull, a switch or a plain `git stash` before it either
-refuses or ends the merge for you.
+only step left, and a pull, a switch or a plain `git stash` before it refuses,
+saves nothing, or ends the merge for you.
 
 [GitDesktop](/features/) won't stash in the middle of a merge, rebase,
 cherry-pick or revert. When your conflicts are staged, **Stash all changes**,
