@@ -4,13 +4,13 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { useLayoutEffect, useMemo } from "react";
 import { PROVIDERS_REQUIRING_KEY } from "@/lib/ai/providers";
 import type { AiProviderId } from "@/lib/ai/types";
 import { getSecret } from "@/lib/git/api";
 import { repoIdentityQueryOptions } from "@/lib/git/repo-identity-query";
 import { useMutation } from "@/lib/started-mutation";
-import { commitTheme, type ThemeSetting } from "@/lib/theme";
+import { appliedTheme, commitTheme, type ThemeSetting } from "@/lib/theme";
 import {
   type AppSettings,
   addRecentRepo,
@@ -323,8 +323,7 @@ export function useSettingsFieldWriter<K extends WriterField>(
     field.read = read;
     field.same = same;
     // Unheld, the cache holds disk's value unless another window wrote the
-    // field or a whole-snapshot restore (detail-rail.tsx) put an older one
-    // back after a success.
+    // field.
     if (!isHeld(field)) {
       field.settled = previous;
       field.settledSeq = field.seq;
@@ -402,6 +401,21 @@ export function useApplyTheme() {
     onRestore: commitTheme,
   });
   return (next: ThemeSetting): boolean => write(next);
+}
+
+/**
+ * Applies every change of the theme the settings cache holds, in a layout
+ * effect: every re-read (another window's change included); boot's own
+ * settings read reconciles the mirror once in `main.tsx`. {@link useApplyTheme}
+ * applies its own write and restore first, so the follower skips a theme
+ * already applied. Mounted once per window, at the app root, above every early
+ * return.
+ */
+export function useThemeFollowsSettings() {
+  const theme = useSettings().data?.theme;
+  useLayoutEffect(() => {
+    if (theme !== undefined && theme !== appliedTheme()) commitTheme(theme);
+  }, [theme]);
 }
 
 export function useAddRecentRepo() {

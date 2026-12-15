@@ -29,7 +29,10 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { InfoNote } from "@/components/info-note";
 import { usePanelPortalContainer } from "@/components/panel-portal";
-import { PathText } from "@/components/path-text";
+import {
+  PathTreeFolderContent,
+  pathTreeFolderRowClass,
+} from "@/components/path-tree-folder-row";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -41,8 +44,10 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { restingDiffMessage } from "@/features/diff/diff-resting-message";
+import { SnapshotMark } from "@/features/diff/snapshot-mark";
 import { BlameDialog } from "@/features/history/BlameDialog";
 import { FileHistoryDialog } from "@/features/history/FileHistoryDialog";
+import { CLAIM_HOLD_SELECTOR, DIALOG_CLAIM_MS } from "@/lib/focus-lost";
 import { type ConflictSides, conflictSides } from "@/lib/git/conflict";
 import { markNeedsConfirm } from "@/lib/git/conflict-parse";
 import { SIDES_READ_CHUNK } from "@/lib/git/conflict-prefilter";
@@ -77,13 +82,23 @@ import {
 } from "@/lib/hotkeys/binding";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
-import { flattenPathTree, pathBasename } from "@/lib/path-tree";
+import {
+  flattenPathTree,
+  folderRowLabel,
+  isInsideFolder,
+  pathBasename,
+  TREE_INDENT_PX,
+  type TreeArrowStep,
+  type TreeRowInfo,
+  treeArrowStep,
+} from "@/lib/path-tree";
 import { CHANGES_VIEW_MODES } from "@/lib/settings/api";
 import {
   useAiEnabled,
   useReviewConfigured,
   useSaveSettings,
   useSettings,
+  useSettingsFieldWriter,
 } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
@@ -314,16 +329,18 @@ function focusIsOrphaned(): boolean {
 }
 
 /** Whether a restore may move focus away on behalf of the row `key` names: focus
- *  sits on that row (still mounted, about to go) or on nobody. A view flip
- *  dispatched from the palette leaves the doomed row focused, so orphan-only
- *  would never fire — and a caret in a live control must still be left alone. */
-function focusLeavingRow(key: string): boolean {
+ *  sits on that row (still mounted, about to go) or on nobody. A view flip by
+ *  shortcut or from the palette leaves the doomed row focused, so orphan-only
+ *  would never fire — and a caret in a live control must still be left alone.
+ *  `withControls` counts a row's own controls (its Stage button) as the row,
+ *  for an arm whose row unmounts with them; on a row that survives, a focused
+ *  control stays where it is. */
+function focusLeavingRow(key: string, withControls = false): boolean {
+  if (focusIsOrphaned()) return true;
   const focused = document.activeElement;
-  return (
-    (focused instanceof HTMLElement &&
-      focused.getAttribute("data-row") === key) ||
-    focusIsOrphaned()
-  );
+  if (!(focused instanceof Element)) return false;
+  const row = withControls ? focused.closest("[data-row]") : focused;
+  return row?.getAttribute("data-row") === key;
 }
 
 /** Drops the selection keys hidden under `collapsedKeys` (each `"<section>:<dir>"`,
@@ -335,10 +352,10 @@ function pruneHiddenKeys(
   keys: Set<string>,
   collapsedKeys: Iterable<string>,
 ): Set<string> {
-  const prefixes = [...collapsedKeys].map((k) => `${k}/`);
-  if (prefixes.length === 0) return keys;
+  const dirs = [...collapsedKeys];
+  if (dirs.length === 0) return keys;
   const next = new Set(
-    [...keys].filter((k) => !prefixes.some((p) => k.startsWith(p))),
+    [...keys].filter((k) => !dirs.some((d) => isInsideFolder(k, d))),
   );
   return next.size === keys.size ? keys : next;
 }
@@ -356,11 +373,8 @@ function rowKeyOf(row: FlatRow): string {
   return keyOf(row.entry.path, row.staged);
 }
 
-/** Popups whose close hands focus back: any dialog or menu in the app, the
- *  row's own context menu among them, so an action fired from one keeps the
- *  list's claim. Another popup's hold ends once its close lands live focus. */
-const CLAIM_HOLD_SELECTOR =
-  '[role="dialog"],[role="alertdialog"],[role="menu"]';
+/** A file row a view flip plans focus for. */
+type FlipFile = { key: string; path: string; staged: boolean };
 
 /** Where focus sits for an advance that wants to land it (see
  *  {@link dialogClaimStep}). */
@@ -370,10 +384,6 @@ function waitingFocus(): WaitingFocus {
     ? "dialog"
     : "other";
 }
-
-/** How long an advance waits for a closing dialog to hand focus back: a time
- *  bound (frame rates vary), well past the confirm's 100 ms exit animation. */
-const DIALOG_CLAIM_MS = 500;
 
 /** How often a focus claim re-checks while a popup stays open: nothing can land
  *  before it closes, so a frame-rate poll would only burn work. */
@@ -393,6 +403,34 @@ function hasSide(entries: FileEntry[], path: string, staged: boolean): boolean {
     (e) =>
       e.path === path && (staged ? e.staged !== null : e.unstaged !== null),
   );
+}
+
+/** The path `path`'s item carries on the given side of `entries` now, or null.
+ *  One item can change spelling across sides: git lists an untracked nested
+ *  repository as `x/` and the gitlink staged from it as `x`. `x/` pairs only
+ *  with a gitlink whose worktree is that repository, never a staged deletion. */
+function sidePath(
+  entries: FileEntry[],
+  path: string,
+  staged: boolean,
+): string | null {
+  if (hasSide(entries, path, staged)) return path;
+  if (path.endsWith("/")) {
+    const bare = path.slice(0, -1);
+    return entries.some(
+      (e) =>
+        e.path === bare &&
+        (staged ? e.staged !== null : e.unstaged !== null) &&
+        e.submodule?.worktreeIsGitlink === true,
+    )
+      ? bare
+      : null;
+  }
+  const slashed = `${path}/`;
+  return !staged &&
+    entries.some((e) => e.path === slashed && e.unstaged === "untracked")
+    ? slashed
+    : null;
 }
 
 /** Splits a file row key (`"<section>:<path>"`) back into its parts. */
@@ -601,6 +639,11 @@ export function ChangesPanel({
   const settings = useSettings();
   const editorPath = (settings.data?.externalEditor ?? "").trim();
   const saveSettings = useSaveSettings();
+  // An arrow: armRestoreFocus is declared further down.
+  const flipChangesViewMode = useSettingsFieldWriter("changesViewMode", {
+    onRestore: (restored) => armRestoreFocus(restored),
+    onError: toastError,
+  });
   const stashCount = useStashCount(repoPath);
   const portalContainer = usePanelPortalContainer();
   // A confirm dialog is open when its scope is non-null. "files" covers a
@@ -715,8 +758,9 @@ export function ChangesPanel({
   // moves anywhere else, so an advance never takes focus it did not own.
   const listFocusRef = useRef<string | null>(null);
   // The row DOM focus is in, as state: it outranks the cursor as the roving tab
-  // stop (an advance can focus a row it doesn't select). Null once focus leaves
-  // the list, so Tab re-enters at the cursor.
+  // stop (an advance can focus a row it doesn't select). Kept while a dialog or
+  // menu holds focus, so the row stays mounted for its focus return; null once
+  // focus lands anywhere else outside the list, so Tab re-enters at the cursor.
   const [focusedRowKey, setFocusedRowKey] = useState<string | null>(null);
   // Single-file toggles that settled but whose row the status read has not
   // moved yet: a second press in that window would act on the stale row.
@@ -1005,10 +1049,11 @@ export function ChangesPanel({
   function claimPendingFocus(): boolean {
     const key = pendingFocusKey.current;
     if (key === null) return true;
-    // A flip-armed claim survives until the flip RENDERS. The cursor moves at
-    // dispatch but the mode only changes once the settings write lands, so this
-    // runs first against the old layout, where "the row is mounted" and "focus
-    // is live" are pre-flip facts that must not settle — let alone clear — it.
+    // A flip-armed claim survives until the flip RENDERS. The claim is armed
+    // before the flipped layout commits (the press's optimistic write, a failed
+    // write's restore), so this can run first against the old layout, where
+    // "the row is mounted" and "focus is live" are pre-flip facts that must not
+    // settle — let alone clear — it.
     if (
       pendingFocusMode.current !== null &&
       viewMode !== pendingFocusMode.current
@@ -1034,8 +1079,8 @@ export function ChangesPanel({
       from !== null &&
       rowKeyOf(from.row) === pendingFocusSource.current;
     if (!focusIsOrphaned() && !atSource) {
-      // A flip's claim waits out the dialog holding focus (the palette closing
-      // after dispatch) instead of retiring. Its source is dropped, so focus
+      // A flip's claim waits out the dialog holding focus (a palette with no
+      // opener to refocus) instead of retiring. Its source is dropped, so focus
       // the dialog hands back to that row never reads as "never moved": the
       // kept claim lands only on orphaned focus. Other claims retire as before.
       if (pendingFocusFromFlip.current && waitingFocus() === "dialog") {
@@ -1064,29 +1109,34 @@ export function ChangesPanel({
 
   // Right expands a collapsed folder, else steps into it; Left collapses an
   // expanded one, else steps out to the parent folder.
+  // The decision is the shared `treeArrowStep`; this list applies it.
+  function treeRowAt(i: number): TreeRowInfo {
+    const r = navRows[i];
+    return {
+      folder: r.type === "folder",
+      depth: rowDepth(r),
+      collapsed: r.type === "folder" && r.collapsed,
+    };
+  }
+
+  function applyTreeStep(row: FlatRow, step: TreeArrowStep) {
+    if (step === null) return;
+    if (step.type === "move") moveCursor(navRows[step.index], step.index);
+    else if (row.type === "folder") toggleFolder(row.section, row.path, true);
+  }
+
   function onArrowRight(row: FlatRow, index: number) {
-    if (row.type !== "folder") return;
-    if (row.collapsed) {
-      toggleFolder(row.section, row.path, true);
-      return;
-    }
-    const child = navRows[index + 1];
-    if (child && rowDepth(child) > row.depth) moveCursor(child, index + 1);
+    applyTreeStep(
+      row,
+      treeArrowStep(navRows.length, treeRowAt, index, "ArrowRight"),
+    );
   }
 
   function onArrowLeft(row: FlatRow, index: number) {
-    if (row.type === "folder" && !row.collapsed) {
-      toggleFolder(row.section, row.path, true);
-      return;
-    }
-    const depth = rowDepth(row);
-    for (let i = index - 1; i >= 0; i--) {
-      const candidate = navRows[i];
-      if (candidate.type === "folder" && candidate.depth < depth) {
-        moveCursor(candidate, i);
-        return;
-      }
-    }
+    applyTreeStep(
+      row,
+      treeArrowStep(navRows.length, treeRowAt, index, "ArrowLeft"),
+    );
   }
 
   // List mode has no tree to walk, so Left/Right stay the browser's — the gate
@@ -1122,6 +1172,18 @@ export function ChangesPanel({
     return index === -1 ? null : { row: navRows[index], index };
   }
 
+  /** The file row focus is on, for a view flip: DOM focus in it or its own
+   *  controls, or while a popup holds focus, the row it took focus from. Null
+   *  for focus anywhere else, orphaned focus included. */
+  function flipFocusFile(inDialog: boolean): FlipFile | null {
+    const row = inDialog
+      ? navRows.find((r) => rowKeyOf(r) === focusedRowKey)
+      : focusedNavRow()?.row;
+    return row?.type === "file"
+      ? { key: rowKeyOf(row), path: row.entry.path, staged: row.staged }
+      : null;
+  }
+
   /** Left/Right fold and walk the tree, so they act on the row FOCUS is on and
    *  live here rather than in the shared hook, which resolves from the cursor: a
    *  bare Tab leaves that behind, and those keys would fold the old selection's
@@ -1153,19 +1215,21 @@ export function ChangesPanel({
   }, []);
 
   /** Records which row or header control focus entered, for the advance's
-   *  "the list owned focus last" test. */
+   *  "the list owned focus last" test and the virtualizer's focused-row pin. */
   function trackListFocusIn(e: FocusEvent) {
     if (!(e.target instanceof Element)) return;
     const row = e.target.closest("[data-row]")?.getAttribute("data-row");
-    setFocusedRowKey(row ?? null);
     if (row) {
+      setFocusedRowKey(row);
       listFocusRef.current = row;
       return;
     }
     const header = e.target
       .closest("[data-section-header]")
       ?.getAttribute("data-section-header");
-    listFocusRef.current = header ? `header:${header}` : null;
+    const key = header ? `header:${header}` : null;
+    setFocusedRowKey(key);
+    listFocusRef.current = key;
   }
 
   /** Drops the claim when focus moves to a live control outside the list. A
@@ -1173,24 +1237,48 @@ export function ChangesPanel({
    *  on non-focusable content (diff text), after which a later advance with
    *  focus orphaned may pull focus back into the list. Any dialog or menu keeps
    *  it too (`CLAIM_HOLD_SELECTOR`): the marker confirm or the row's own menu
-   *  must not cost the row its successor. */
+   *  must not cost the row its successor. Such a popup also keeps the focused
+   *  row, so the virtualizer keeps it mounted for the popup's focus return;
+   *  the effect below lets it go. */
   function trackListFocusOut(e: FocusEvent) {
     const next = e.relatedTarget;
+    if (next instanceof Element && e.currentTarget.contains(next)) return;
+    const intoPopup =
+      next instanceof Element &&
+      next.isConnected &&
+      next.closest(CLAIM_HOLD_SELECTOR) !== null;
+    if (intoPopup) return;
     // Focus leaving the list hands the tab stop back to the cursor. A stale key
     // is harmless anyway: tabStopKey only honors one still in navRows.
-    if (!(next instanceof Element) || !e.currentTarget.contains(next))
-      setFocusedRowKey(null);
+    setFocusedRowKey(null);
     if (!(next instanceof Element) || !next.isConnected) return;
-    if (e.currentTarget.contains(next)) return;
-    if (next.closest(CLAIM_HOLD_SELECTOR)) return;
     listFocusRef.current = null;
   }
+
+  // A popup's hold on the focused row ends once focus lands on a live control
+  // outside the list and every popup. <body> releases nothing, nor does a Base
+  // UI focus guard (a tabbable span, `data-base-ui-focus-guard` in
+  // @base-ui/react 1.9.0's utils/FocusGuard.js, that focus passes through).
+  const holdingFocusedRow = focusedRowKey !== null;
+  useEffect(() => {
+    if (!holdingFocusedRow) return;
+    const release = (e: Event) => {
+      const target = e.target;
+      if (!(target instanceof Element) || !target.isConnected) return;
+      if (target === document.body || listRef.current?.contains(target)) return;
+      if (target.closest(CLAIM_HOLD_SELECTOR)) return;
+      if (target.hasAttribute("data-base-ui-focus-guard")) return;
+      setFocusedRowKey(null);
+    };
+    document.addEventListener("focusin", release, true);
+    return () => document.removeEventListener("focusin", release, true);
+  }, [holdingFocusedRow]);
 
   /** Focuses a row an advance landed on. The new cursor takes the ordinary
    *  route. Any other row arms a non-cursor claim even when it is mounted and
    *  focused now: the same stage can shift the cursor's index, and the list's
-   *  cursor scroll would then carry the row out of the window and drop focus to
-   *  <body>; the claim's reveal keeps it in view and re-lands focus. */
+   *  cursor scroll would then carry the row out of view; the claim's reveal
+   *  keeps it in view and re-lands focus. */
   function focusAdvancedRow(key: string, cursorAfter: string | null) {
     if (key === cursorAfter) {
       focusRow(key);
@@ -1343,7 +1431,7 @@ export function ChangesPanel({
           return "clear";
         return pruneDecision({
           stillInSection,
-          presentInOther: hasSide(nowEntries, path, !staged),
+          presentInOther: sidePath(nowEntries, path, !staged) !== null,
           headMoved,
           walkActive,
           walkWasActive,
@@ -1417,7 +1505,13 @@ export function ChangesPanel({
           if (focusKey === key && landable(key)) {
             // The last file follows itself into the other section, focused but
             // not selected.
-            const target = next ?? keyOf(selected.path, !selected.staged);
+            const target =
+              next ??
+              keyOf(
+                sidePath(nowEntries, selected.path, !selected.staged) ??
+                  selected.path,
+                !selected.staged,
+              );
             focusPlan = () =>
               focusAdvanceTargetLatest(target, cursorAfter, null);
           }
@@ -1435,7 +1529,7 @@ export function ChangesPanel({
           lead = { key: staged ? "staged" : "unstaged", path };
           const target =
             nextFileKey(prevKeys, focusKey, advanceEligible) ??
-            keyOf(path, !staged);
+            keyOf(sidePath(nowEntries, path, !staged) ?? path, !staged);
           focusPlan = () => focusAdvanceTargetLatest(target, cursorAfter, null);
         }
       } else if (
@@ -1454,7 +1548,7 @@ export function ChangesPanel({
         const movedAcross = prevEntries.some(
           (e) =>
             (staged ? e.staged !== null : e.unstaged !== null) &&
-            hasSide(nowEntries, e.path, !staged),
+            sidePath(nowEntries, e.path, !staged) !== null,
         );
         if (had && !has && movedAcross) {
           lead = {
@@ -1494,7 +1588,7 @@ export function ChangesPanel({
           return (
             row !== null &&
             row.staged === (folder.section === "staged") &&
-            (row.path === folder.path || row.path.startsWith(`${folder.path}/`))
+            (row.path === folder.path || isInsideFolder(row.path, folder.path))
           );
         };
         if (folder && !nowRowKeys.some(survives)) {
@@ -1555,17 +1649,23 @@ export function ChangesPanel({
       if (focusPlan === null) announce(restTail);
       else if (focusNow !== "dialog") land(focusPlan);
       else {
-        // A dialog's exit still holds focus and is about to hand it back to the
-        // row that left: claim once that return has orphaned it.
+        // A popup holds focus and will hand it back to the row that left: claim
+        // once that return has orphaned it. Timed from the popup's close, not
+        // the transition: a menu or confirm stays open as long as the user
+        // keeps it, and a newer transition or a repo switch retires the wait.
         const plan = focusPlan;
-        const deadline = performance.now() + DIALOG_CLAIM_MS;
+        let deadline: number | null = null;
         const step = () => {
           if (transitionGen.current !== gen) return;
-          const verdict = dialogClaimStep(
-            waitingFocus(),
-            performance.now(),
-            deadline,
-          );
+          if (useUiStore.getState().repoPath !== repo) return;
+          const waiting = waitingFocus();
+          if (waiting === "dialog" && focusInOpenPopup()) {
+            deadline = null;
+            window.setTimeout(step, DIALOG_HOLD_POLL_MS);
+            return;
+          }
+          deadline ??= performance.now() + DIALOG_CLAIM_MS;
+          const verdict = dialogClaimStep(waiting, performance.now(), deadline);
           if (verdict === "wait") requestAnimationFrame(step);
           else if (verdict === "claim") land(plan);
           else announce(restTail);
@@ -1817,8 +1917,8 @@ export function ChangesPanel({
    *  CLEARS it, because a file cursor IS the shown-diff selection and selecting
    *  on focus would make Tab clobber the open diff. Delegated over the list, so
    *  no row kind can miss it and a row's own controls count too (React's
-   *  `onFocus` is `focusin`, which bubbles); focus outside a row — the filter, a
-   *  palette dispatch — must leave the cursor where the flip arms read it. */
+   *  `onFocus` is `focusin`, which bubbles); focus outside a row — the filter, the
+   *  palette input — must leave the cursor where the flip arms read it. */
   function handleRowFocus(e: FocusEvent) {
     if (!(e.target instanceof HTMLElement)) return;
     const key = e.target.closest("[data-row]")?.getAttribute("data-row");
@@ -2020,34 +2120,51 @@ export function ChangesPanel({
     if (claim !== null && rowKeySection(claim) === section) clearPendingFocus();
   }
 
-  /** Lands a view flip's focus once the dialog that held it at dispatch (the
-   *  palette) hands it back, mirroring the advance's dialog wait: the armed claim
-   *  if there is one, else the toggle that owns the swap. Only orphaned focus is
-   *  ever taken; live focus elsewhere, a repo switch, a newer claim or the
-   *  deadline retires the loop, clearing only the claim it was started for.
-   *  `armed` is the token of the claim THIS flip armed (null: none), never a
-   *  read of whatever claim happens to be pending. */
+  /** Lands a view flip's focus once the popup that held it at dispatch (a menu,
+   *  a popover, a palette with nothing to return focus to, a dialog over a
+   *  failed write's restore) hands it back, mirroring the advance's dialog wait:
+   *  the armed claim if there is one, else the toggle that owns the swap. Only
+   *  orphaned focus is ever taken, and `dialogClaimStep` checks it first, so it
+   *  lands whenever it comes. No deadline runs while the popup stays open; the
+   *  one that starts at its close ends a wait with focus still in the closing
+   *  popup, and bounds an armed claim's retries for a row mounting late.
+   *  Live focus elsewhere, a repo switch or a newer claim retires the loop on
+   *  any tick; each retirement clears only the claim it was started for. `armed`
+   *  is the token of the claim THIS flip armed (null: none), never a read of
+   *  whatever claim happens to be pending. */
   function settleFlipFocusAfterDialog(armed: object | null) {
     const firedOn = repoPath;
-    const deadline = performance.now() + DIALOG_CLAIM_MS;
+    // Timed from the popup's close, not the flip: a menu or confirm stays open
+    // as long as the user keeps it.
+    let deadline: number | null = null;
     const ownClaim = () =>
       armed !== null && pendingFocusToken.current === armed;
+    // A flip that armed nothing yields to any claim armed after it.
+    const pendingAtEntry = pendingFocusToken.current;
+    const newerClaim = () =>
+      pendingFocusToken.current !== null &&
+      pendingFocusToken.current !== pendingAtEntry;
     const drop = () => {
       if (ownClaim()) clearPendingFocus();
     };
     const step = () => {
       if (useUiStore.getState().repoPath !== firedOn) return;
       if (armed !== null && !ownClaim()) return;
-      const verdict = dialogClaimStep(
-        waitingFocus(),
-        performance.now(),
-        deadline,
-      );
+      if (armed === null && newerClaim()) return;
+      const waiting = waitingFocus();
+      // Nothing can land while the popup stays open, so poll slowly there.
+      if (waiting === "dialog" && focusInOpenPopup()) {
+        deadline = null;
+        window.setTimeout(step, DIALOG_HOLD_POLL_MS);
+        return;
+      }
+      deadline ??= performance.now() + DIALOG_CLAIM_MS;
+      const verdict = dialogClaimStep(waiting, performance.now(), deadline);
       if (verdict === "wait") requestAnimationFrame(step);
       else if (verdict === "drop") drop();
       else if (armed === null) viewToggleRef.current?.focus();
       else if (!claimPendingFocusLatest()) {
-        // The claimed row may mount, or the flip's settings write land, a frame
+        // The claimed row may mount, or the flipped layout render, a frame
         // late; orphaned focus never makes dialogClaimStep drop, so the
         // deadline bounds these retries.
         if (performance.now() < deadline) requestAnimationFrame(step);
@@ -2060,26 +2177,50 @@ export function ChangesPanel({
   function toggleViewMode() {
     if (!settings.data) return;
     const nextMode = treeMode ? "list" : "tree";
+    armFlipFocus(nextMode);
+    flipChangesViewMode(nextMode);
+  }
+
+  // A failed write's restore flips the layout back, so it arms focus the way a
+  // press would, from the layout the latest render shows (the optimistic one).
+  // A restore that lands before that layout rendered is no transition: nothing.
+  const armRestoreFocus = useEffectEvent((restored: "list" | "tree") => {
+    if (restored !== viewMode) armFlipFocus(restored);
+  });
+
+  /** Arms focus for a flip from the layout on screen to `nextMode`. */
+  function armFlipFocus(nextMode: "list" | "tree") {
     // The flat list has no folder rows for a parked cursor to name.
     setActiveFolderKey(null);
-    // A flip can unmount the focused row OR merely reorder it out of the
-    // virtualized window, and the palette route dispatches with focus still on
-    // it — either way focus lands on <body> and the arrow keys go dead. The arms
-    // route by cursor: a parked FOLDER cursor exists only leaving tree mode; a
-    // file cursor a collapse will swallow exists only entering it; every other
-    // surviving file cursor takes the deferred claim last.
-    // The palette closes before it dispatches, so its dialog still holds focus
-    // here and hands it back only after the flip has re-keyed the rows: every arm
-    // treats that as landable and the settle loop below lands it.
+    // A flip can unmount the focused row, and a shortcut or the palette (which
+    // hands focus back before it dispatches) leaves focus on it, so focus would
+    // land on <body> and the arrow keys go dead; a flip that only reorders the
+    // focused row out of the virtualized window keeps it mounted (the focused
+    // row's pin), focus and all. The arms route by cursor: a parked
+    // FOLDER cursor exists only leaving tree mode (a focused folder row is
+    // always the cursor); a file row a collapse will swallow, the focused one
+    // or else the cursor's, exists only entering it; every other surviving file
+    // cursor takes the deferred claim last.
+    // A popup can still hold focus here: a menu or popover (a modifier chord
+    // or named key can get through, but menu typeahead or a focused text
+    // field can take a bare printable key, including Space), a palette with
+    // no opener to return focus to, a dialog over a failed write's restore.
+    // It hands focus back only when it closes, which can be long after the flip
+    // has run. Every arm treats that as landable, and the settle loop below
+    // holds the claim until the close.
     const inDialog = waitingFocus() === "dialog";
     let armed: object | null = null;
     let swallowedByCollapse = false;
-    // A selection inside a collapsed section has no row in either layout, so
-    // no arm claims it; where focus needs a home the view toggle takes it
-    // (under the palette, through the settle loop).
+    // A selection inside a collapsed section, or one the filter excludes or the
+    // list no longer holds, has no row in either layout, so no arm claims it;
+    // where focus needs a home the view toggle takes it (under a popup, through
+    // the settle loop).
     const selectionHidden =
       selectedFile !== null &&
-      collapsedSections.has(selectedFile.staged ? "staged" : "unstaged");
+      (collapsedSections.has(selectedFile.staged ? "staged" : "unstaged") ||
+        !(selectedFile.staged ? stagedEntries : unstagedEntries).some(
+          (e) => e.path === selectedFile.path,
+        ));
     if (treeMode) {
       // Leaving tree mode: the folder rows go, so a cursor parked on one takes
       // the file row the list keeps, or the control that owns the swap. The
@@ -2088,56 +2229,101 @@ export function ChangesPanel({
       // arm nothing for that exit.
       if (
         activeFolderKey !== null &&
-        (inDialog || focusLeavingRow(activeFolderKey))
+        (inDialog || focusLeavingRow(activeFolderKey, true))
       ) {
         if (activeKey !== null && !selectionHidden)
           armed = deferFocusRow(activeKey, nextMode);
         else if (!inDialog) viewToggleRef.current?.focus();
       }
     } else {
-      // Collapse state outlives list mode by design, so entering tree mode can
-      // hide rows selected while they were flat — prune them as a collapse does.
-      setSelectedKeys((prev) => pruneHiddenKeys(prev, collapsedFolders));
+      // The selection the collapse hides is pruned by the layout floor below,
+      // once tree mode renders: a restore a re-read supersedes never prunes.
       // The same collapse can swallow the focused file row: park the cursor on
       // the folder that now stands for it. That folder row cannot exist before
-      // the flip, so the claim is armed for it outright.
-      if (selectedFile && activeKey !== null && !selectionHidden) {
-        const section = selectedFile.staged ? "staged" : "unstaged";
-        const collapsed = collapsedIn(section);
-        swallowedByCollapse = [...collapsed].some((dir) =>
-          selectedFile.path.startsWith(`${dir}/`),
+      // the flip, so the claim is armed for it outright. The row planned for
+      // is the one holding focus (an advance focuses rows it doesn't select),
+      // else the cursor's, as for orphaned focus.
+      const swallowedIn = (file: FlipFile) =>
+        [...collapsedIn(file.staged ? "staged" : "unstaged")].some((dir) =>
+          isInsideFolder(file.path, dir),
         );
-        if (swallowedByCollapse && (inDialog || focusLeavingRow(activeKey))) {
-          const swallowing = findFolderRowKey(
-            section,
-            collapsed,
-            (path) =>
-              collapsed.has(path) && selectedFile.path.startsWith(`${path}/`),
-          );
-          if (swallowing !== null) {
-            setActiveFolderKey(swallowing);
-            armed = deferFocusRow(swallowing, nextMode);
-          } else if (!inDialog) viewToggleRef.current?.focus();
-        }
+      const focused = flipFocusFile(inDialog);
+      let swallowed = focused && swallowedIn(focused) ? focused : null;
+      if (selectedFile && activeKey !== null && !selectionHidden) {
+        const cursor = { ...selectedFile, key: activeKey };
+        if (swallowed === null && swallowedIn(cursor)) swallowed = cursor;
+      }
+      swallowedByCollapse = swallowed !== null;
+      const file = swallowed;
+      if (file !== null && (inDialog || focusLeavingRow(file.key, true))) {
+        const section = file.staged ? "staged" : "unstaged";
+        const collapsed = collapsedIn(section);
+        const swallowing = findFolderRowKey(
+          section,
+          collapsed,
+          (path) => collapsed.has(path) && isInsideFolder(file.path, path),
+        );
+        if (swallowing !== null) {
+          setActiveFolderKey(swallowing);
+          armed = deferFocusRow(swallowing, nextMode);
+        } else if (!inDialog) viewToggleRef.current?.focus();
       }
     }
     // Both directions re-sort the rows (tree mode puts folders first), so a file
     // cursor whose row survives visible can still leave the window. Its row is
     // mounted right now, so the claim is armed directly for the post-flip
     // window; if the row never moves, focus survives and the claim no-ops.
-    if (
+    const rowSurvives =
       !swallowedByCollapse &&
       !selectionHidden &&
       activeFolderKey === null &&
-      activeKey !== null &&
-      (inDialog || focusLeavingRow(activeKey))
-    )
+      activeKey !== null;
+    if (rowSurvives && (inDialog || focusLeavingRow(activeKey)))
       armed = deferFocusRow(activeKey, nextMode);
     if (inDialog) settleFlipFocusAfterDialog(armed);
-    void saveSettings
-      .mutateAsync({ ...settings.data, changesViewMode: nextMode })
-      .catch(() => undefined);
   }
+
+  // The layout as last committed, and whether focus sat in the list just before
+  // the commit that changed it (the SnapshotMark's read, ahead of the DOM
+  // changes that can unmount the focused row).
+  const shownViewMode = useRef(viewMode);
+  const listFocusBeforeFlip = useRef(false);
+  function readListFocusBeforeFlip() {
+    listFocusBeforeFlip.current =
+      listRef.current?.contains(document.activeElement) ?? false;
+  }
+  // Runs on every change of the rendered layout, whatever caused it (the press,
+  // a failed write's restore, a settings re-read, another window): the press's
+  // arms are the precise path, and this is the floor every route reaches.
+  const onViewModeShown = useEffectEvent(
+    (mode: "list" | "tree", hadListFocus: boolean) => {
+      if (mode === "tree")
+        setSelectedKeys((prev) => pruneHiddenKeys(prev, collapsedFolders));
+      if (!hadListFocus || !focusIsOrphaned()) return;
+      // A pending claim lands focus precisely; one waiting for the other
+      // layout can't land in this one, so it doesn't hold the floor back.
+      const waitsFor = pendingFocusMode.current;
+      if (
+        pendingFocusKey.current !== null &&
+        (waitsFor === null || waitsFor === mode)
+      )
+        return;
+      viewToggleRef.current?.focus();
+    },
+  );
+  useLayoutEffect(() => {
+    const was = shownViewMode.current;
+    const hadListFocus = listFocusBeforeFlip.current;
+    shownViewMode.current = viewMode;
+    listFocusBeforeFlip.current = false;
+    if (was !== viewMode) onViewModeShown(viewMode, hadListFocus);
+  }, [viewMode]);
+  // The flat list has no folder rows, so list mode holds no folder cursor,
+  // whatever set one: a restore toward tree can park it on a folder and a
+  // re-read then keep the list with no layout change.
+  useLayoutEffect(() => {
+    if (!treeMode && activeFolderKey !== null) setActiveFolderKey(null);
+  }, [treeMode, activeFolderKey]);
 
   // Single-file ignore / untrack (the per-row menu); the bulk equivalents are
   // ignoreSelected / untrackSelected below.
@@ -2930,12 +3116,10 @@ export function ChangesPanel({
           // ARIA 1.2 gives `option` no expanded state, so the label carries
           // what the caret shows — and the full directory path, because two
           // compacted rows can share a display label.
-          aria-label={`${row.path} — ${row.count} ${
-            row.count === 1 ? "file" : "files"
-          }, ${row.collapsed ? "collapsed" : "expanded"}`}
+          aria-label={folderRowLabel(row.path, row.count, row.collapsed)}
           tabIndex={rowKeyOf(row) === tabStopKey ? 0 : -1}
-          className="flex cursor-pointer items-center gap-1 py-1 pr-2 text-xs text-muted-foreground hover:bg-muted/60"
-          style={{ paddingLeft: 8 + row.depth * 12 }}
+          className={pathTreeFolderRowClass("py-1", "pr-2")}
+          style={{ paddingLeft: 8 + row.depth * TREE_INDENT_PX }}
           onClick={() => handleFolderActivate(row)}
           onKeyDown={(e) => {
             // Chords pass to the window listener (the commit shortcut).
@@ -2946,17 +3130,12 @@ export function ChangesPanel({
             }
           }}
         >
-          {row.collapsed ? (
-            <CaretRightIcon className="size-3 shrink-0" />
-          ) : (
-            <CaretDownIcon className="size-3 shrink-0" />
-          )}
-          <PathText
-            path={row.label}
-            title={row.path}
-            className="min-w-0 flex-1"
+          <PathTreeFolderContent
+            label={row.label}
+            path={row.path}
+            fileCount={row.count}
+            collapsed={row.collapsed}
           />
-          <span className="shrink-0 tabular-nums">({row.count})</span>
         </div>
       );
     return (
@@ -2976,7 +3155,7 @@ export function ChangesPanel({
         }
         tabStop={keyOf(row.entry.path, row.staged) === tabStopKey}
         treeDisplay={treeMode}
-        indentPx={treeMode ? (row.depth ?? 0) * 12 : undefined}
+        indentPx={treeMode ? (row.depth ?? 0) * TREE_INDENT_PX : undefined}
         onSelect={handleSelect}
         onToggle={handleToggle}
         onOpen={openRow}
@@ -3008,6 +3187,7 @@ export function ChangesPanel({
           onDetails={() => openStatusErrorDetails(status.error)}
         />
         <span ref={markerLandingEl} tabIndex={-1} className="outline-none" />
+        <SnapshotMark on={viewMode} read={readListFocusBeforeFlip} />
 
         {entries.length === 0 ? (
           <ChangesEmptyState
@@ -3157,6 +3337,7 @@ export function ChangesPanel({
                 activeRowKey={cursorKey}
                 focusCursorMove={focusCursorMove}
                 tabStopKey={tabStopKey}
+                focusedRowKey={focusedRowKey}
                 nothingMatches={nothingMatches}
                 onClearFilter={() =>
                   patchListFilters(repoPath, {
@@ -3373,6 +3554,7 @@ function VirtualizedChangeList({
   activeRowKey,
   focusCursorMove,
   tabStopKey,
+  focusedRowKey,
   nothingMatches,
   onClearFilter,
   onListKeyDown,
@@ -3406,6 +3588,8 @@ function VirtualizedChangeList({
   focusCursorMove: object;
   /** The list's roving tab stop, kept mounted at any scroll position. */
   tabStopKey: string | null;
+  /** The row or section header holding DOM focus, kept mounted the same way. */
+  focusedRowKey: string | null;
   nothingMatches: boolean;
   onClearFilter: () => void;
   onListKeyDown: (e: KeyboardEvent) => void;
@@ -3468,11 +3652,21 @@ function VirtualizedChangeList({
   const tabStopIndex = tabStopKey
     ? flatRows.findIndex((r) => rowKeyOf(r) === tabStopKey)
     : -1;
+  // The row holding DOM focus stays mounted too, a section header included, and
+  // so does the one a dialog or menu took focus from: a cursor scroll would
+  // otherwise unmount it and drop focus, or the popup's focus return, to <body>.
+  const focusedIndex = focusedRowKey
+    ? flatRows.findIndex((r) => rowKeyOf(r) === focusedRowKey)
+    : -1;
   const count = flatRows.length;
   const rangeExtractor = useCallback(
     (range: Range) =>
-      mergePinnedIndexes(defaultRangeExtractor(range), [tabStopIndex], count),
-    [tabStopIndex, count],
+      mergePinnedIndexes(
+        defaultRangeExtractor(range),
+        [tabStopIndex, focusedIndex],
+        count,
+      ),
+    [tabStopIndex, focusedIndex, count],
   );
   const scrollRef = useRef<ReturnType<typeof useListScroll> | null>(null);
   const rowVirtualizer = useVirtualizer({
@@ -3527,7 +3721,7 @@ function VirtualizedChangeList({
     if (activeFlatIndex < 0) return;
     // A section toggle shifts the cursor's index (or reveals its row) without
     // moving the cursor; scrolling there would carry the clicked toggle out of
-    // the window and drop focus to <body>. A cursor move that focus caused
+    // view. A cursor move that focus caused
     // skips too: the scroll would carry the pressed row out from under the
     // pointer, so the click lands elsewhere. A return keeps its restored offset.
     if (

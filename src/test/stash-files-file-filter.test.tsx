@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useFileFilterStore } from "@/components/use-file-list-filter";
+import { useFileTreeStore } from "@/components/use-file-list-tree";
 import { StashesDialog } from "@/features/repository/StashesDialog";
 import { TabPanel } from "@/features/repository/TabPanel";
 import { useDeletedBranchFlights } from "@/lib/deleted-branches/queries";
@@ -24,7 +25,11 @@ import type {
   StashEntry,
   StashFile,
 } from "@/lib/git/types";
-import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
+import {
+  loadSettings,
+  saveSettingsMerged,
+  saveSettingsPatch,
+} from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
@@ -53,6 +58,7 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
   saveSettingsMerged: vi.fn(),
+  saveSettingsPatch: vi.fn(),
 }));
 // The measured row's width, per test: wide by default, so the rail is
 // expanded and its field rendered.
@@ -261,6 +267,7 @@ beforeEach(() => {
   shapes = {};
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(saveSettingsMerged).mockResolvedValue(DEFAULT_SETTINGS);
+  vi.mocked(saveSettingsPatch).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(loadDeletedBranches).mockResolvedValue([]);
   vi.mocked(gitStashList).mockResolvedValue(stashes);
   vi.mocked(gitOrphanedStashes).mockResolvedValue(orphans);
@@ -573,6 +580,7 @@ describe("View stashes file filter", () => {
       screen.getByRole("button", { name: "Collapse file list" }),
     ).toBeTruthy();
     expect(saveSettingsMerged).not.toHaveBeenCalled();
+    expect(saveSettingsPatch).not.toHaveBeenCalled();
   });
 
   it("S14: an emptied stash list and back keeps the one status node", async () => {
@@ -654,5 +662,74 @@ describe("View stashes file filter", () => {
       1,
     );
     await waitFor(() => expect(node.textContent).toBe("Showing 2 of 3 files"));
+  });
+});
+
+describe("StashFiles tree view", () => {
+  it("tree order opens the tree's first file; the dialog's close drops its folds", async () => {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      fileListViewMode: "tree",
+    });
+    useFileTreeStore.setState({ folds: {} });
+    lists[SHA_A] = ["z.ts", "b/y.ts", "a/x.ts"];
+    mount();
+    await expectOpen("a/x.ts");
+    expect(
+      Array.from(
+        rail().querySelectorAll<HTMLElement>("[data-tree-dir],[data-path]"),
+        (el) => el.dataset.treeDir ?? el.dataset.path,
+      ),
+    ).toEqual(["a", "a/x.ts", "b", "b/y.ts", "z.ts"]);
+    const folderRow = rail().querySelector<HTMLElement>('[data-tree-dir="a"]');
+    act(() => folderRow?.click());
+    expect(folderRow).toHaveAttribute("aria-expanded", "false");
+    expect(Object.keys(useFileTreeStore.getState().folds)).toHaveLength(1);
+    act(() => closeButton().click());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(Object.keys(useFileTreeStore.getState().folds)).toEqual([]);
+  });
+});
+
+describe("StashFiles tree view arms", () => {
+  it("the error arm then the list arm in one instance keeps the hook order", async () => {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      fileListViewMode: "tree",
+    });
+    useFileTreeStore.setState({ folds: {} });
+    lists[SHA_A] = ["z.ts", "b/y.ts", "a/x.ts"];
+    let fail = true;
+    vi.mocked(gitOrphanedStashFiles).mockImplementation(async (_r, sha) => {
+      if (fail && sha === SHA_A) throw new Error("unreadable stash");
+      return (lists[sha] ?? []).map(stashFile);
+    });
+    const errors = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    try {
+      const { user } = mount();
+      await screen.findByText("Could not load this stash");
+      expect(
+        screen.queryByRole("complementary", { name: "Changed files" }),
+      ).toBeNull();
+      fail = false;
+      await user.click(screen.getByRole("button", { name: "Retry" }));
+      await expectOpen("a/x.ts");
+      expect(
+        Array.from(
+          rail().querySelectorAll<HTMLElement>("[data-tree-dir],[data-path]"),
+          (el) => el.dataset.treeDir ?? el.dataset.path,
+        ),
+      ).toEqual(["a", "a/x.ts", "b", "b/y.ts", "z.ts"]);
+      const hookErrors = errors.mock.calls.filter((args) =>
+        /order of Hooks|more hooks|fewer hooks/i.test(
+          args.map(String).join(" "),
+        ),
+      );
+      expect(hookErrors).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
   });
 });

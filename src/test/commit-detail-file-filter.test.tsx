@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -430,5 +430,41 @@ describe("CommitDetailView file filter", () => {
     await act(() => Promise.resolve());
     expect(openFile()).toBe("src/a.ts");
     expect(openPane()?.getAttribute("data-read-enabled")).toBe("true");
+  });
+});
+
+describe("CommitDetailView tree view", () => {
+  it("the skeleton arm then the list arm in one instance: tree order, full-path names", async () => {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      fileListViewMode: "tree",
+    });
+    lists[A] = ["z.ts", "b/y.ts", "a/x.ts"];
+    let land: (d: CommitDetails) => void = () => undefined;
+    vi.mocked(gitCommitDetails).mockImplementation(
+      () =>
+        new Promise((r) => {
+          land = r;
+        }),
+    );
+    renderView(A);
+    await waitFor(() => expect(vi.mocked(gitCommitFiles)).toHaveBeenCalled());
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(screen.queryByRole("complementary")).toBeNull();
+    await act(async () => land(details(A)));
+    await expectOpen("a/x.ts");
+    expect(
+      Array.from(
+        rail().querySelectorAll<HTMLElement>("[data-tree-dir],[data-path]"),
+        (el) => el.dataset.treeDir ?? el.dataset.path,
+      ),
+    ).toEqual(["a", "a/x.ts", "b", "b/y.ts", "z.ts"]);
+    expect(rail().querySelector('[data-tree-dir="a"]')).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(
+      within(rail()).getByRole("button", { name: /^b\/y\.ts.*\d/ }),
+    ).toHaveAttribute("data-path", "b/y.ts");
   });
 });

@@ -47,6 +47,18 @@ const descendantCases = [
     expected: ["src/a.ts"],
   },
   {
+    name: "sub excludes other/sub",
+    paths: ["sub/x", "other/sub/y"],
+    dir: "sub",
+    expected: ["sub/x"],
+  },
+  {
+    name: "folder names are case-sensitive",
+    paths: ["sub/x", "Sub/y"],
+    dir: "sub",
+    expected: ["sub/x"],
+  },
+  {
     name: "a file equal to the directory is excluded",
     paths: ["src", "src/a.ts"],
     dir: "src",
@@ -87,6 +99,42 @@ const descendantCases = [
     paths: ['a "b":c/x.ts', 'a "b":c2/x.ts'],
     dir: 'a "b":c',
     expected: ['a "b":c/x.ts'],
+  },
+  {
+    name: "a trailing-slash row named for the directory is excluded",
+    paths: ["sub/", "sub/x.ts", "sub/inner/"],
+    dir: "sub",
+    expected: ["sub/x.ts", "sub/inner/"],
+  },
+  {
+    name: "a one-character filename is included",
+    paths: ["sub/", "sub/x", "sub/y.ts"],
+    dir: "sub",
+    expected: ["sub/x", "sub/y.ts"],
+  },
+  {
+    name: "a nested trailing-slash row counts under its parent only",
+    paths: ["a/sub/", "a/x.ts"],
+    dir: "a",
+    expected: ["a/sub/", "a/x.ts"],
+  },
+  {
+    name: "trailing-slash row under a/b",
+    paths: ["a/b/sub/", "a/bx/y"],
+    dir: "a/b",
+    expected: ["a/b/sub/"],
+  },
+  {
+    name: "a nested trailing-slash row is not under its own name",
+    paths: ["a/sub/", "a/sub/y.ts"],
+    dir: "a/sub",
+    expected: ["a/sub/y.ts"],
+  },
+  {
+    name: "input order survives with trailing-slash rows",
+    paths: ["sub/z.ts", "sub/", "sub/inner/", "sub/a.ts"],
+    dir: "sub",
+    expected: ["sub/z.ts", "sub/inner/", "sub/a.ts"],
   },
 ];
 
@@ -334,6 +382,18 @@ test("rowAfterFolderLeaves: staged emptying finds its unstaged twin", () => {
   assert.equal(
     rowAfterFolderLeaves([twin, otherFile], twin, [folderKey]),
     folderKey,
+  );
+});
+
+// Deliberately wider than entriesUnderFolder: the nested repository row `sub/`
+// stands where the emptied folder `sub` stood.
+test("rowAfterFolderLeaves: an other-section trailing-slash row is a landing", () => {
+  const staged = "folder:staged:sub";
+  assert.equal(
+    rowAfterFolderLeaves([staged, "staged:sub/x.ts"], staged, [
+      "unstaged:sub/",
+    ]),
+    "unstaged:sub/",
   );
 });
 

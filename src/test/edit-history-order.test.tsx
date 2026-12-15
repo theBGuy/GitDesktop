@@ -566,10 +566,10 @@ describe("Edit history order toggle", () => {
     const cached = client.getQueryData<AppSettings>(settingsKeys.settings);
     if (cached === undefined) throw new Error("settings not cached");
     await act(async () => {
-      await landOnDisk({ ...cached, changesViewMode: "tree" });
+      await landOnDisk({ ...cached, createPrsAsDraft: true });
     });
     expect(stored.editHistoryOrder).toBe("newest-first");
-    expect(stored.changesViewMode).toBe("tree");
+    expect(stored.createPrsAsDraft).toBe(true);
     await press("Newest first");
     await waitFor(() => expect(writes.length).toBe(2));
     await act(async () => writes[0].reject(new Error("disk full")));

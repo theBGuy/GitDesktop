@@ -64,6 +64,10 @@ const optimistic = (): AppSettings => ({
   zoom: 1.5,
   editHistoryOrder: "oldest-first",
   diffHideWhitespace: true,
+  fileListViewMode: "tree",
+  diffFileListCollapsed: true,
+  diffViewMode: "split",
+  changesViewMode: "tree",
 });
 
 beforeEach(() => {

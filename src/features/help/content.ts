@@ -930,6 +930,21 @@ the last list up, with a line above it saying it couldn't refresh.
   filter is applied. The filter is on a commit's files, in **Compare**, on local pull
   requests, on a pull request's **Files** and **Commits** tabs, in **View stashes**
   and in **Recover lost work**{{ai}}, plus an agent session's changes{{/ai}}.
+- **Group the file list beside a diff by directory** with the **Directory tree view**
+  button beside its filter field. It works wherever that list has a filter (see
+  the list above). Fold a folder you're done with by clicking it or pressing
+  {{key:enter}} or {{key:space}} on it. {{key:up}} and {{key:down}} walk folders
+  and files, {{key:left}} folds the focused folder or jumps to its parent, and
+  {{key:right}} unfolds it or steps inside. While a filter is applied, every
+  folder that holds a match opens and folds don't change; your folds come back
+  when the filter clears. Folds belong to the list on screen: a list that shows
+  a different commit, comparison, stash or pull request{{ai}}, or another agent
+  session,{{/ai}} starts unfolded, and switching repositories clears them all.
+  GitDesktop remembers one view for the file lists above and a separate one for
+  the Changes list. Run *Toggle directory tree view in file lists* from the
+  command palette ({{kbd:command-palette}}). To use it in a dialog such as
+  **View stashes**, where the palette can't open, assign it a key binding in
+  **Settings → Keyboard** (it has none by default).
 
 ## Committing
 

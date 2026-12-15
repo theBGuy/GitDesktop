@@ -208,9 +208,9 @@ export function CommentComposer({
   }
 
   function collapse() {
-    // Both collapse routes destroy the control that fired them (the caret button
-    // unmounts with the expanded row; the palette closes), so focus would fall to
-    // <body> without re-homing it on the peek strip.
+    // The caret button unmounts on collapse, and a palette pick can return
+    // focus to a control the collapse hides or removes. Both routes move
+    // focus to the peek strip on the frame after the collapse commits.
     pendingPeekRef.current = setCollapsed(true);
   }
 
@@ -263,8 +263,9 @@ export function CommentComposer({
     }
     if (!pendingPeekRef.current) return;
     pendingPeekRef.current = false;
-    // One frame, inside the commit that mounted the strip: the palette dialog
-    // returns focus to its trigger as it closes, and would otherwise win.
+    // The commit that mounts the strip schedules focus for the next frame,
+    // giving Base UI's close-time fallback a chance to run first if the
+    // palette couldn't refocus its opener before dispatch.
     handoffRef.current = true;
     requestAnimationFrame(() => {
       handoffRef.current = false;

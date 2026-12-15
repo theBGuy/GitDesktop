@@ -554,8 +554,9 @@ export function ChooseSubmoduleCommit({
     };
   }, []);
 
-  // Entry lands in the search box after the opening menu or palette finishes
-  // closing: Base UI's close-time focus return runs after a mount-time focus.
+  // Entry waits one frame to focus the search box. Base UI can return focus
+  // after a mount-time focus when the opening menu closes or the palette
+  // couldn't refocus its opener before dispatch.
   // A refs answer that already removed the search parks it on the body, and the
   // search box's first mount takes it over while focus is still where entry put
   // it or fell to <body>; a key, a press or a focus move elsewhere ends the entry

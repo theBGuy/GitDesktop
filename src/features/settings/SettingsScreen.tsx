@@ -744,9 +744,9 @@ export function SettingsScreen() {
     save(leave);
   }
 
-  // A close that leaves focus nowhere lands it on the rail: a route that had
-  // already moved focus (the palette) leaves Base UI's return nothing to land
-  // on. That return runs from the popup's unmount, which is what fires
+  // A close that leaves focus nowhere lands it on the rail. A palette pick
+  // with no opener to refocus can leave Base UI's return nowhere to land.
+  // That return runs from the popup's unmount, which is what fires
   // `onOpenChangeComplete(false)`, so the frame after it sees where it landed.
   function focusRailIfDropped() {
     requestAnimationFrame(() => {

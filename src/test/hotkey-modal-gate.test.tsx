@@ -7,7 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import {
   afterAll,
   afterEach,
@@ -115,8 +115,11 @@ function TestDialog({
 
 function PaletteHost() {
   const [open, setOpen] = useState(false);
+  const openerRef = useRef<HTMLElement | null>(null);
   useHotkeyAction("command-palette", () => setOpen(true));
-  return <CommandPalette open={open} onOpenChange={setOpen} />;
+  return (
+    <CommandPalette open={open} onOpenChange={setOpen} openerRef={openerRef} />
+  );
 }
 
 /** Presses `keys` (user-event syntax) at the focused element; whether the

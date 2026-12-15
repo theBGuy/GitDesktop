@@ -122,6 +122,9 @@ export const DIFF_VIEW_MODES = ["unified", "split"] as const;
 /** The layouts offered in the Changes panel's view toggle. */
 export const CHANGES_VIEW_MODES = ["list", "tree"] as const;
 
+/** The layouts offered in the file rails' view toggle (every list beside a diff). */
+export const FILE_LIST_VIEW_MODES = ["list", "tree"] as const;
+
 /** The commit orders offered by the Edit history dialog's header toggle. */
 export const EDIT_HISTORY_ORDERS = ["newest-first", "oldest-first"] as const;
 
@@ -201,6 +204,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   diffViewMode: "unified",
   diffHideWhitespace: false,
   changesViewMode: "list",
+  fileListViewMode: "list",
   editHistoryOrder: "newest-first",
   collapsedConversationSections: [],
   commentComposerCollapsed: false,
@@ -443,6 +447,11 @@ function healEnumerated(settings: AppSettings): AppSettings {
       CHANGES_VIEW_MODES,
       DEFAULT_SETTINGS.changesViewMode,
     ),
+    fileListViewMode: pick(
+      settings.fileListViewMode,
+      FILE_LIST_VIEW_MODES,
+      DEFAULT_SETTINGS.fileListViewMode,
+    ),
     editHistoryOrder: pick(
       settings.editHistoryOrder,
       EDIT_HISTORY_ORDERS,
@@ -576,7 +585,7 @@ export function settingsSeedCallbacks(
       return;
     }
     // Only a FETCHED success retires the debt: the invalidate resolves just
-    // the same when a cancel (a whitespace flip's) reverts the read to the old
+    // the same when a cancel reverts the read to the old
     // data or the read fails, and a patch's `manual` success is no read.
     const paying = owedGen;
     const stop = cache.subscribe((event) => {

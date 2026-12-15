@@ -11,10 +11,7 @@ import {
  *  GitSection. */
 const NOT_DRAFTED = [
   "recentRepos",
-  "diffViewMode",
-  "changesViewMode",
   "defaultBranch",
-  "diffFileListCollapsed",
   ...PATCH_OWNED_SETTINGS,
 ] as const;
 

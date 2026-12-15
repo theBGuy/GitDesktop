@@ -5,13 +5,18 @@ import {
   DetailRailFilterStatus,
   DetailRailRow,
 } from "@/components/detail-rail";
-import { PathText } from "@/components/path-text";
+import { FileRowPath, FileTreeRows } from "@/components/file-tree-rows";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   FILE_FILTER_SURFACES,
   useFileListFilter,
 } from "@/components/use-file-list-filter";
+import {
+  useFileListOrder,
+  useFileListTree,
+  useFoldHidden,
+} from "@/components/use-file-list-tree";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import { DiffSurface } from "@/features/diff/DiffSurfaceLazy";
@@ -34,9 +39,9 @@ import { STATUS_READ_FAILED_REASON } from "@/features/repository/sync-controls-s
 import { gitDiffFile, gitStatus } from "@/lib/git/api";
 import type { ChangeKind, FileEntry } from "@/lib/git/types";
 import { readViewDiff } from "@/lib/git/whitespace-diff";
-import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { useHideWhitespace } from "@/lib/settings/hide-whitespace";
 import { cn } from "@/lib/utils";
+import { mergeSamePathEntries } from "./worktree-entries";
 
 /** The working-tree change a session turn is mid-way through making. */
 function entryKind(e: FileEntry): ChangeKind {
@@ -78,15 +83,28 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
   // Anything the agent touched: it writes into the working tree (unstaged) and
   // creates new (untracked) files; it never stages, but include staged
   // defensively so nothing is hidden.
-  const entries = (status.data?.entries ?? []).filter(
+  const entries = mergeSamePathEntries(status.data?.entries ?? []).filter(
     (e) => e.unstaged || e.staged,
   );
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const orderedEntries = useFileListOrder(entries);
+  const foldHidden = useFoldHidden(
+    "worktree",
+    FILE_FILTER_SURFACES.session.scope,
+    repoPath,
+  );
   const filter = useFileListFilter({
     ...FILE_FILTER_SURFACES.session,
-    files: entries,
+    files: orderedEntries,
     settled: status.data !== undefined,
     picked: selectedPath,
+    onPick: setSelectedPath,
+    defaultHidden: foldHidden,
+  });
+  const tree = useFileListTree({
+    filter,
+    kind: "worktree",
+    entity: repoPath,
     onPick: setSelectedPath,
   });
   const readFailed = statusReadFailed(status);
@@ -112,7 +130,7 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
     </>
   );
 
-  // The user's pick, else the first match under a filter, else the first file.
+  // See `useFileListFilter` for how it derives `openPath` across layout changes.
   const effectivePath = filter.openPath;
   const deferredPath = useDeferredValue(effectivePath);
   const isUntracked = (path: string) =>
@@ -187,13 +205,7 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
     );
   }
 
-  const onFilesKeyDown = listKeyboardNav({
-    items: filter.visible,
-    activeIndex: filter.activeIndex,
-    onActivate: (e) => setSelectedPath(e.path),
-    rowKey: (e) => e.path,
-    rowAttr: "data-path",
-  });
+  const onFilesKeyDown = tree.onKeyDown;
 
   return (
     <>
@@ -212,31 +224,38 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
 
         <div ref={railRowRef} className="contents">
           <DetailRailRow>
-            <DetailRail ariaLabel="Changed files" filter={filter.rail}>
+            <DetailRail ariaLabel="Changed files" filter={tree.rail}>
               {/* overflow-hidden contains the list's natural height (vendored Root is
                 `relative`-only) so a long file list can't leak a window scrollbar. */}
               <ScrollArea className="min-h-0 flex-1 overflow-hidden">
                 <div onKeyDown={onFilesKeyDown}>
-                  {filter.visible.map((file) => (
-                    <button
-                      type="button"
-                      key={file.path}
-                      data-path={file.path}
-                      aria-current={effectivePath === file.path || undefined}
-                      className={cn(
-                        "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
-                        effectivePath === file.path
-                          ? "bg-accent text-accent-foreground"
-                          : "hover:bg-muted/60",
-                      )}
-                      onClick={() => setSelectedPath(file.path)}
-                    >
-                      <PathText path={file.path} className="flex-1 font-mono" />
-                      <span className="shrink-0 text-muted-foreground">
-                        {KIND_LABEL[entryKind(file)]}
-                      </span>
-                    </button>
-                  ))}
+                  <FileTreeRows
+                    tree={tree}
+                    renderFile={(file, slot) => (
+                      <button
+                        type="button"
+                        data-path={file.path}
+                        aria-current={effectivePath === file.path || undefined}
+                        className={cn(
+                          "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
+                          effectivePath === file.path
+                            ? "bg-accent text-accent-foreground"
+                            : "hover:bg-muted/60",
+                        )}
+                        style={slot.style}
+                        onClick={() => setSelectedPath(file.path)}
+                      >
+                        <FileRowPath
+                          path={file.path}
+                          tree={slot.tree}
+                          className="flex-1 font-mono"
+                        />
+                        <span className="shrink-0 text-muted-foreground">
+                          {KIND_LABEL[entryKind(file)]}
+                        </span>
+                      </button>
+                    )}
+                  />
                 </div>
               </ScrollArea>
             </DetailRail>

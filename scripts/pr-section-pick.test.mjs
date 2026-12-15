@@ -266,8 +266,8 @@ test("mutation control: an automatic call through a child's pick prop fails the 
   const file = "src/features/pulls/RemotePrViewParts.tsx";
   const source = read(file).replace(/\r\n/g, "\n");
   const auto = source.replace(
-    "    onActivate: (file) => pickRow(file.path),",
-    "    onActivate: (file) => pickRow(file.path),\n    onFocus: () => onSelectPath(files[0].path),",
+    "    onPick: pickRow,",
+    "    onPick: pickRow,\n    onFocus: () => onSelectPath(files[0].path),",
   );
   assert.notEqual(auto, source, "mutation target not found");
   assert.notDeepEqual(auditChild(auto, PICK_PROP_CHILDREN[file]), []);

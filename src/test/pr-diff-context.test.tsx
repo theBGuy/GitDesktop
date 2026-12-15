@@ -8,9 +8,10 @@ import {
   useFileFilterStore,
   useFileListFilter,
 } from "@/components/use-file-list-filter";
+import { useFoldHidden } from "@/components/use-file-list-tree";
 import type { DiffLineAnchor } from "@/features/diff/DiffSurface";
 import { PrCommitDetail } from "@/features/pulls/PrCommitDetail";
-import { PrFilesPane } from "@/features/pulls/RemotePrViewParts";
+import { PrFilesPane, prFilesEntity } from "@/features/pulls/RemotePrViewParts";
 import {
   forgeCommitComments,
   forgeCommitFirstParent,
@@ -187,6 +188,11 @@ function FilesHarness({
     settled,
     picked,
     onPick: setPicked,
+    defaultHidden: useFoldHidden(
+      "pr-files",
+      FILE_FILTER_SURFACES["pr-files"].scope,
+      prFilesEntity("origin", 7),
+    ),
   });
   const open = filter.openPath;
   return (

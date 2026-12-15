@@ -1341,7 +1341,7 @@ test("settings-whole-snapshot-rollback ends a declaration's initializer search a
   assert.deepEqual(wholeSnapshot(called), [3]);
 });
 
-test("settings-whole-snapshot-rollback holds on the real tree, detail-rail the one exception", () => {
+test("settings-whole-snapshot-rollback holds on the listed real files with no exception", () => {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const check = CHECKS.find(
     (c) => c.name === "settings-whole-snapshot-rollback",
@@ -1354,6 +1354,9 @@ test("settings-whole-snapshot-rollback holds on the real tree, detail-rail the o
     "src/features/history/EditHistoryDialog.tsx",
     "src/lib/settings/sidebar-tabs.ts",
     "src/components/detail-rail.tsx",
+    "src/lib/settings/file-list-view-mode.ts",
+    "src/features/diff/DiffSurface.tsx",
+    "src/features/repository/ChangesPanel.tsx",
   ];
   const views = new Map(
     files.map((f) => [f, view(readFileSync(join(root, f), "utf8"))]),
@@ -1361,13 +1364,7 @@ test("settings-whole-snapshot-rollback holds on the real tree, detail-rail the o
   const { violations, stale } = runCheck(check, files, views);
   assert.deepEqual(violations, []);
   assert.deepEqual(stale, []);
-  const rail = "src/components/detail-rail.tsx";
-  const hits = check.scan(views.get(rail), rail);
-  assert.equal(hits.length, 1);
-  assert.equal(
-    views.get(rail).source.split(/\r?\n/)[hits[0] - 1].trim(),
-    "queryClient.setQueryData(settingsKeys.settings, previous);",
-  );
+  assert.deepEqual(check.allowlist, []);
 });
 
 test("bare-mutate flags every way a call reaches its callbacks", () => {

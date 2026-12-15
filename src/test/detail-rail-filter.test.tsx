@@ -34,16 +34,23 @@ import {
   type AppSettings,
   loadSettings,
   saveSettingsMerged,
+  saveSettingsPatch,
 } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
+import { toastError } from "@/lib/toast";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
   saveSettingsMerged: vi.fn(),
+  saveSettingsPatch: vi.fn(),
+}));
+vi.mock("@/lib/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/toast")>()),
+  toastError: vi.fn(),
 }));
 
 /** The width every measured row reports; null = not yet measured. */
@@ -305,6 +312,10 @@ beforeEach(() => {
   vi.mocked(loadSettings).mockImplementation(async () => stored);
   vi.mocked(saveSettingsMerged).mockImplementation(async (settings) => {
     stored = { ...stored, ...settings };
+    return stored;
+  });
+  vi.mocked(saveSettingsPatch).mockImplementation(async (patch) => {
+    stored = { ...stored, ...patch };
     return stored;
   });
   pane.width = 900;
@@ -715,10 +726,10 @@ describe("collapsed", () => {
     });
     await user.click(funnel);
     await waitFor(() => expect(document.activeElement).toBe(field()));
-    expect(vi.mocked(saveSettingsMerged)).toHaveBeenCalledTimes(1);
-    expect(
-      vi.mocked(saveSettingsMerged).mock.calls[0][0].diffFileListCollapsed,
-    ).toBe(false);
+    expect(saveSettingsPatch).toHaveBeenCalledTimes(1);
+    expect(saveSettingsPatch).toHaveBeenCalledWith({
+      diffFileListCollapsed: false,
+    });
   });
 
   it("R09 a narrow row's funnel expands without a write", async () => {
@@ -731,6 +742,7 @@ describe("collapsed", () => {
     );
     await waitFor(() => expect(document.activeElement).toBe(field()));
     expect(saveSettingsMerged).not.toHaveBeenCalled();
+    expect(saveSettingsPatch).not.toHaveBeenCalled();
   });
 });
 
@@ -961,6 +973,7 @@ describe("the focus-filter shortcut", () => {
       expect(document.activeElement?.tagName).not.toBe("INPUT");
       expect(byLabel()).not.toBeNull();
       expect(saveSettingsMerged).not.toHaveBeenCalled();
+      expect(saveSettingsPatch).not.toHaveBeenCalled();
     },
   );
 });
@@ -1017,12 +1030,13 @@ describe("focus landings", () => {
     await user.keyboard(MOD_F);
     expect(document.activeElement).toBe(field());
     expect(saveSettingsMerged).not.toHaveBeenCalled();
+    expect(saveSettingsPatch).not.toHaveBeenCalled();
   });
 
   it("R16a a rejected collapse write re-expands onto the caret", async () => {
     const user = userEvent.setup();
     let rejectWrite: (e: Error) => void = () => undefined;
-    vi.mocked(saveSettingsMerged).mockImplementation(
+    vi.mocked(saveSettingsPatch).mockImplementation(
       () =>
         new Promise((_, reject) => {
           rejectWrite = reject;
@@ -1036,6 +1050,11 @@ describe("focus landings", () => {
     await waitFor(() =>
       expect(document.activeElement).toBe(caret("Expand file list")),
     );
+    // Any settings read hangs, so the expansion comes back by the writer's
+    // own restore.
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
     await act(async () => {
       rejectWrite(new Error("disk full"));
     });
@@ -1047,15 +1066,20 @@ describe("focus landings", () => {
   it("R16b a Mod+F expand whose write rejects leaves no claim behind", async () => {
     const user = userEvent.setup();
     stored = { ...DEFAULT_SETTINGS, diffFileListCollapsed: true };
-    vi.mocked(saveSettingsMerged).mockRejectedValue(new Error("disk full"));
+    vi.mocked(saveSettingsPatch).mockRejectedValue(new Error("disk full"));
     const { client } = renderRail({ files: THIRTEEN });
     const diffButton = screen.getByRole("button", { name: "Diff action" });
     await focusOn(diffButton);
+    // Any settings read hangs, so the collapse comes back by the writer's
+    // own restore.
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
     await user.keyboard(MOD_F);
     // The expand was attempted: the rejection, not inaction, leaves it collapsed.
-    expect(saveSettingsMerged).toHaveBeenCalledWith(
-      expect.objectContaining({ diffFileListCollapsed: false }),
-    );
+    expect(saveSettingsPatch).toHaveBeenCalledWith({
+      diffFileListCollapsed: false,
+    });
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
@@ -1069,6 +1093,56 @@ describe("focus landings", () => {
     });
     await waitFor(() => caret("Collapse file list"));
     expect(document.activeElement).toBe(diffButton);
+  });
+
+  // Kills: a restore that leaves the field claim armed, which the next
+  // expanding commit would spend on a focus move the user never asked for.
+  it("a failed expand that never rendered toasts once and leaves no claim behind", async () => {
+    vi.mocked(toastError).mockClear();
+    stored = { ...DEFAULT_SETTINGS, diffFileListCollapsed: true };
+    let rejectWrite: (e: Error) => void = () => undefined;
+    vi.mocked(saveSettingsPatch).mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          rejectWrite = reject;
+        }),
+    );
+    const { client } = renderRail({ files: THIRTEEN, claim: true });
+    const outside = screen.getByRole("button", { name: "Outside" });
+    await focusOn(outside);
+    // The write fails and restores the collapse in microtasks, before
+    // react-query's batched notify renders the expand, so no expanding commit
+    // consumes the claim.
+    const ticks = async (n: number) => {
+      for (let i = 0; i < n; i++) await Promise.resolve();
+    };
+    await act(async () => {
+      dispatchAction("focus-filter");
+      await ticks(50);
+      expect(saveSettingsPatch).toHaveBeenCalledWith({
+        diffFileListCollapsed: false,
+      });
+      rejectWrite(new Error("disk full"));
+      await ticks(50);
+      expect(
+        client.getQueryData<AppSettings>(settingsKeys.settings)
+          ?.diffFileListCollapsed,
+      ).toBe(true);
+    });
+    expect(toastError).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(caret("Expand file list")).toBeTruthy();
+    expect(document.activeElement).toBe(outside);
+    act(() => {
+      client.setQueryData(settingsKeys.settings, {
+        ...stored,
+        diffFileListCollapsed: false,
+      });
+    });
+    await waitFor(() => caret("Collapse file list"));
+    expect(document.activeElement).toBe(outside);
   });
 });
 

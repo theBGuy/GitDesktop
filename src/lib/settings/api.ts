@@ -20,6 +20,7 @@ import {
   type DEFAULT_AGENT_IDS,
   type DIFF_VIEW_MODES,
   type EDIT_HISTORY_ORDERS,
+  type FILE_LIST_VIEW_MODES,
   healLoadedSettings,
   type MCP_REPO_STATES,
   type MCP_TRANSPORTS,
@@ -41,6 +42,7 @@ export {
   DEFAULT_SETTINGS,
   DIFF_VIEW_MODES,
   EDIT_HISTORY_ORDERS,
+  FILE_LIST_VIEW_MODES,
   healNotifications,
   isOutcomeSource,
   MCP_REPO_STATES,
@@ -390,6 +392,10 @@ export interface AppSettings {
   /** Changes panel layout: flat list or compacted directory tree. Applied outside
    *  the bulk settings form (apply-on-change), like diffViewMode. */
   changesViewMode: (typeof CHANGES_VIEW_MODES)[number];
+  /** Layout of every file rail beside a diff (a commit's, comparison's, stash's,
+   *  pull request's or worktree's files): flat list or compacted directory tree.
+   *  Applied outside the bulk settings form (apply-on-change), like changesViewMode. */
+  fileListViewMode: (typeof FILE_LIST_VIEW_MODES)[number];
   /** Edit history dialog's commit order. Applied outside the bulk settings
    *  form (apply-on-change), like changesViewMode. */
   editHistoryOrder: (typeof EDIT_HISTORY_ORDERS)[number];
@@ -447,8 +453,12 @@ export const asMcpServerArray = (value: unknown): McpServer[] =>
       )
     : [];
 
-/** Loads settings through {@link healLoadedSettings}, so every caller — the settings
- *  form, the pre-React theme apply, and the RMW writers below — sees a valid object. */
+/** Loads settings through {@link healLoadedSettings}, so every caller (the
+ *  settings query, main.tsx's boot theme reconcile and the RMW writers below
+ *  among them) sees the object it repairs: absent fields read as their
+ *  defaults and the fields it repairs read valid, while the rest, and whatever
+ *  it passes through (a malformed `mcpServers` container, a server entry that
+ *  isn't an object), are as stored. */
 export async function loadSettings(): Promise<AppSettings> {
   const store = await getStore();
   return healLoadedSettings(await store.get<Partial<AppSettings>>("settings"));
@@ -887,7 +897,7 @@ export function saveSettingsMerged(
 
 /**
  * Every field a field-only patch writer ({@link saveSettingsPatch}: `useSettingsFieldWriter`,
- * the whitespace toggle, zoom, the Edit history order) owns. No whole-snapshot save writes
+ * zoom, the Edit history order) owns. No whole-snapshot save writes
  * one (saveSettingsMerged re-pins them from disk), and the Settings draft omits them.
  */
 export const PATCH_OWNED_SETTINGS = [
@@ -898,6 +908,10 @@ export const PATCH_OWNED_SETTINGS = [
   "zoom",
   "editHistoryOrder",
   "diffHideWhitespace",
+  "fileListViewMode",
+  "diffFileListCollapsed",
+  "diffViewMode",
+  "changesViewMode",
 ] as const satisfies readonly (keyof AppSettings)[];
 
 function pinField<K extends keyof AppSettings>(

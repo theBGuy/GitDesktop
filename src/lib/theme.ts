@@ -47,6 +47,11 @@ function isTheme(value: unknown): value is ThemeSetting {
 // user keeps tracking the OS while an explicit override stays pinned.
 let active: ThemeSetting = "system";
 
+/** The preference last applied to the document. */
+export function appliedTheme(): ThemeSetting {
+  return active;
+}
+
 function apply(): void {
   const dark =
     active === "dark" ||
@@ -62,8 +67,10 @@ function apply(): void {
 /**
  * Apply a theme preference to the document, remember it as the source of truth
  * for boot + OS-change reconciliation, and mirror it to `localStorage` for a
- * flash-free next boot. Call on save (Settings picker, Cycle-theme command) and
- * whenever the persisted value resolves from the store.
+ * flash-free next boot. Called once at boot (`main.tsx`, when its settings read
+ * lands) to reconcile the mirror, by a theme flip (`useApplyTheme`) in the same
+ * task as the flip, and by the root follower (`useThemeFollowsSettings`), which
+ * applies every later change the settings cache shows.
  */
 export function commitTheme(theme: ThemeSetting): void {
   active = theme;

@@ -8,7 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import {
   afterAll,
   afterEach,
@@ -99,7 +99,10 @@ function SettingsAction({ run }: { run: () => void }) {
 
 function PaletteHost() {
   const [open, setOpen] = useState(true);
-  return <CommandPalette open={open} onOpenChange={setOpen} />;
+  const openerRef = useRef<HTMLElement | null>(null);
+  return (
+    <CommandPalette open={open} onOpenChange={setOpen} openerRef={openerRef} />
+  );
 }
 
 describe("the command palette picks on plain Enter only", () => {

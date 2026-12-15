@@ -23,11 +23,19 @@ import { settingsKeys } from "@/lib/settings/queries";
 import { unmockedCommands } from "./setup";
 
 // The settings read is the composer's one IPC seam (its collapse preference).
-vi.mock("@/lib/settings/api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
-  loadSettings: vi.fn(),
-  saveSettingsMerged: vi.fn(async (s: unknown) => s),
-}));
+vi.mock("@/lib/settings/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/settings/api")>();
+  return {
+    ...actual,
+    loadSettings: vi.fn(),
+    // An expand persists only the preference; the write answers with the stored
+    // settings and that field, which is what the cache then holds.
+    saveSettingsPatch: vi.fn(async (patch: object) => ({
+      ...structuredClone(actual.DEFAULT_SETTINGS),
+      ...patch,
+    })),
+  };
+});
 
 // The modifier flags of user-event's own Control chord, so the platform
 // modifier is never spelled here.

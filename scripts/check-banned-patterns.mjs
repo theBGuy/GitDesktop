@@ -6035,12 +6035,7 @@ export const CHECKS = [
     // Not a UI idiom — it applies wherever the settings cache is restored.
     appliesTo: () => true,
     scan: wholeSnapshotRollback,
-    allowlist: [
-      // Its rollback helper restores the whole snapshot; the field-only fix is
-      // backlog entry frontend-health/settings-optimistic-rollback-settled-base,
-      // which deletes this row and the real-tree pin in scripts/checks.test.mjs.
-      "src/components/detail-rail.tsx",
-    ],
+    allowlist: [],
     message:
       "a failed settings write restores ONLY its own field onto the cache's latest value ({ ...latest, field: owed }, where owed is the newest pending write newer than the last success, else the settled value; model: useSettingsFieldWriter, src/lib/settings/queries.ts), because a captured snapshot written back also reverts every other field changed since the capture. Reported though field-only: a restore built by a named local updater function (const restore = (latest) => …); write the updater inline. Reported though never run: a same-file function passed as an argument anywhere in a failure arm counts as run, since a deferred call (setTimeout(rollback), queueMicrotask(rollback)) runs it, so one the handler only passes along without running (console.error(e, rollback)) reports too: a conservative false alarm, not passing the helper or renaming it the remedy. Not seen: a settings key read through a local alias (const key = settingsKeys.settings), a helper's scope (a delegation name resolves to every same-named declaration in the file, so an unrelated helper sharing the name reports too: a conservative false alarm, renaming it the remedy), a try/catch block, a helper more than one call away or in another file, a snapshot re-spread into a literal ({ ...current }), a snapshot read by element access (ctx[key], (ctx as T)[key]), a helper declared by destructuring, as a parameter or after a statement's first declarator, a .bind(…) handler, .catch<T>(…) or .then<T>(…), a settings key spelled with whitespace or a comment around its dot (settingsKeys .settings), a quoted or computed onError key, an arm or helper cut short by a top-level comma in type arguments or by a return type holding a brace or a comma, and code the shared lexer misreads (a regex after a brace-less if (…), a++ / 2, << in .tsx)",
   },

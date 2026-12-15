@@ -22,7 +22,11 @@ import { OpenRepoLensKeeper } from "@/features/repository/OpenRepoLensKeeper";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import { usePickAndOpenRepo } from "@/features/repository/useOpenRepoByPath";
 import { SettingsScreen } from "@/features/settings/SettingsScreen";
-import { CommandPalette } from "@/features/shortcuts/CommandPalette";
+import {
+  CommandPalette,
+  type PaletteOpener,
+  readPaletteOpener,
+} from "@/features/shortcuts/CommandPalette";
 import { ShortcutsDialog } from "@/features/shortcuts/ShortcutsDialog";
 import { UpdateChecker } from "@/features/updates/UpdateChecker";
 import { WhatsNew } from "@/features/updates/WhatsNew";
@@ -55,6 +59,7 @@ import {
   useApplyTheme,
   useSaveSettings,
   useSettings,
+  useThemeFollowsSettings,
 } from "@/lib/settings/queries";
 import { useSidebarTabs } from "@/lib/settings/sidebar-tabs";
 import { hiddenSidebarTabs } from "@/lib/sidebar-tabs";
@@ -81,8 +86,11 @@ function App() {
   const settings = useSettings();
   const saveSettings = useSaveSettings();
   const applyTheme = useApplyTheme();
+  // Every window renders App, so each one applies the theme its cache holds.
+  useThemeFollowsSettings();
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const paletteOpenerRef = useRef<PaletteOpener | null>(null);
   const pickAndOpen = usePickAndOpenRepo();
   const [cloneOpen, setCloneOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
@@ -292,7 +300,12 @@ function App() {
   );
   useHotkeyAction(
     "command-palette",
-    () => setPaletteOpen(true),
+    () => {
+      // Read before the palette's input takes focus; a pick or a close other
+      // than an outside press returns focus here.
+      paletteOpenerRef.current = readPaletteOpener();
+      setPaletteOpen(true);
+    },
     gitInstalled.isSuccess,
   );
   useHotkeyAction("cycle-theme", () => {
@@ -378,7 +391,11 @@ function App() {
       <UpdateChecker />
       <WhatsNew />
       <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
-      <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
+      <CommandPalette
+        open={paletteOpen}
+        onOpenChange={setPaletteOpen}
+        openerRef={paletteOpenerRef}
+      />
       {COLD_START && (
         <div className="pointer-events-none fixed right-2 bottom-2 z-50 flex items-center gap-1.5 border border-warning/40 bg-warning/10 px-2 py-1 text-[11px] font-medium text-warning">
           <span className="size-1.5 rounded-full bg-warning" />

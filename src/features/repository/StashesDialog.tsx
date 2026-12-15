@@ -20,8 +20,8 @@ import {
 } from "@/components/detail-rail";
 import { DiffStat } from "@/components/diff-stat";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { FileRowPath, FileTreeRows } from "@/components/file-tree-rows";
 import { ListRowSkeletons } from "@/components/list-row-skeleton";
-import { PathText } from "@/components/path-text";
 import { RelativeTime } from "@/components/relative-time";
 import { Button } from "@/components/ui/button";
 import {
@@ -41,6 +41,12 @@ import {
   useFileFilterStore,
   useFileListFilter,
 } from "@/components/use-file-list-filter";
+import {
+  clearFileTreeScopes,
+  useFileListOrder,
+  useFileListTree,
+  useFoldHidden,
+} from "@/components/use-file-list-tree";
 import {
   DegradedListNotice,
   useRetryFocusRescue,
@@ -1214,8 +1220,10 @@ function stashFilterScope(
   };
 }
 
-/** Removes these scopes' texts from the store; a no-op when none is stored. */
+/** Removes these scopes' texts and folds from their stores; a no-op when none
+ *  is stored. */
 function clearStashFilters(scopes: readonly string[]) {
+  clearFileTreeScopes(scopes);
   const { texts } = useFileFilterStore.getState();
   if (!scopes.some((scope) => Object.hasOwn(texts, scope))) return;
   useFileFilterStore.setState({
@@ -1253,7 +1261,7 @@ function StashFilesFilterFrame({
   children: (files: StashFilesFilter) => ReactNode;
 }) {
   const files = useOrphanedStashFiles(repoPath, sha);
-  // The user's pick, else the first match under a filter, else the first file.
+  // See `useFileListFilter` for how it derives `openPath` across layout changes.
   // The pick belongs to one stash, so it resets in the render that switches;
   // the text persists in its store.
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -1264,12 +1272,17 @@ function StashFilesFilterFrame({
   }
   // Another stash's rows never reach the filter: their first path would open
   // as this stash's file, and its diff would be read under this stash's sha.
+  const orderedFiles = useFileListOrder(
+    files.isPlaceholderData ? [] : (files.data ?? []),
+  );
+  const foldHidden = useFoldHidden("stash", filterScope.scope, sha ?? "");
   const filter = useFileListFilter({
     ...filterScope,
-    files: files.isPlaceholderData ? [] : (files.data ?? []),
+    files: orderedFiles,
     settled: files.data !== undefined && !files.isPlaceholderData,
     picked: selectedPath,
     onPick: setSelectedPath,
+    defaultHidden: foldHidden,
   });
   const pane = resolveDetailPane({
     pending: files.isPending,
@@ -1310,6 +1323,12 @@ function StashFiles({
 
   const files = useOrphanedStashFiles(repoPath, base);
   const effectivePath = filter.openPath;
+  const tree = useFileListTree({
+    filter,
+    kind: "stash",
+    entity: base,
+    onPick: onSelectPath,
+  });
   // Diff off a deferred path so rapid file arrowing only fetches the landed-on
   // file; the highlight stays on effectivePath.
   const deferredPath = useDeferredValue(effectivePath);
@@ -1407,45 +1426,46 @@ function StashFiles({
   }
 
   const fileList = files.data;
-  // Arrow keys walk the file list, mirroring the app's other lists.
-  const onFilesKeyDown = listKeyboardNav({
-    items: filter.visible,
-    activeIndex: filter.activeIndex,
-    onActivate: (file) => onSelectPath(file.path),
-    rowKey: (file) => file.path,
-    rowAttr: "data-path",
-  });
+  // Arrow keys walk the file list (and, in tree mode, fold its folders).
+  const onFilesKeyDown = tree.onKeyDown;
 
   return shell(
     <DetailRailRow>
-      <DetailRail ariaLabel="Changed files" filter={filter.rail}>
+      <DetailRail ariaLabel="Changed files" filter={tree.rail}>
         {/* overflow-hidden contains the list's natural height (vendored Root
             is `relative`-only) so a long file list can't leak a window scrollbar. */}
         <ScrollArea className="min-h-0 flex-1 overflow-hidden">
           <div onKeyDown={onFilesKeyDown}>
-            {filter.visible.map((file) => (
-              <button
-                type="button"
-                key={file.path}
-                data-path={file.path}
-                aria-current={effectivePath === file.path || undefined}
-                className={cn(
-                  "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
-                  effectivePath === file.path
-                    ? "bg-accent text-accent-foreground"
-                    : "hover:bg-muted/60",
-                )}
-                onClick={() => onSelectPath(file.path)}
-              >
-                <PathText path={file.path} className="flex-1 font-mono" />
-                <DiffStat
-                  added={file.added}
-                  deleted={file.deleted}
-                  isBinary={file.isBinary}
-                  binaryKind={file.binaryKind}
-                />
-              </button>
-            ))}
+            <FileTreeRows
+              tree={tree}
+              renderFile={(file, slot) => (
+                <button
+                  type="button"
+                  data-path={file.path}
+                  aria-current={effectivePath === file.path || undefined}
+                  className={cn(
+                    "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
+                    effectivePath === file.path
+                      ? "bg-accent text-accent-foreground"
+                      : "hover:bg-muted/60",
+                  )}
+                  style={slot.style}
+                  onClick={() => onSelectPath(file.path)}
+                >
+                  <FileRowPath
+                    path={file.path}
+                    tree={slot.tree}
+                    className="flex-1 font-mono"
+                  />
+                  <DiffStat
+                    added={file.added}
+                    deleted={file.deleted}
+                    isBinary={file.isBinary}
+                    binaryKind={file.binaryKind}
+                  />
+                </button>
+              )}
+            />
           </div>
         </ScrollArea>
       </DetailRail>

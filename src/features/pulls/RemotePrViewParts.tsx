@@ -2,7 +2,7 @@ import { ClockIcon } from "@phosphor-icons/react";
 import { type ComponentProps, type Ref, useMemo, useState } from "react";
 import { DetailRail, DetailRailRow } from "@/components/detail-rail";
 import { DiffStat } from "@/components/diff-stat";
-import { PathText } from "@/components/path-text";
+import { FileRowPath, FileTreeRows } from "@/components/file-tree-rows";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import type { FileListFilter } from "@/components/use-file-list-filter";
+import { useFileListTree } from "@/components/use-file-list-tree";
 import { refreshFailed } from "@/features/conversations/remote-section-state";
 import type { MentionSource } from "@/features/conversations/useMentionCandidates";
 import {
@@ -57,7 +58,6 @@ import type {
   RemoteLens,
   ReviewThreadOut,
 } from "@/lib/git/types";
-import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import type { ReviewDraft } from "@/lib/pulls/review-drafts";
 import { cn } from "@/lib/utils";
 import { DraftCommentCard } from "./PendingReviewBar";
@@ -220,6 +220,15 @@ export function PrDiffFailedNotice({
   );
 }
 
+/** The Files pane's diff entity, which its folds are stamped with too: the
+ *  host that builds the pane's filter reads its folds under the same string. */
+export function prFilesEntity(
+  lens: RemoteLens | undefined,
+  number: number | undefined,
+): string {
+  return `${lens ?? ""}#${number ?? ""}`;
+}
+
 /** The "Files" sub-tab: a file list down the left, the selected file's diff on
  *  the right. Presentational — the parent owns the selection + diff query
  *  and the file filter.
@@ -345,18 +354,17 @@ export function PrFilesPane({
   const pickRow = (path: string) => {
     if (filter.rail.settled) onSelectPath(path);
   };
-  // Arrow keys walk the file list, mirroring the app's other diff lists.
-  const onFilesKeyDown = listKeyboardNav({
-    items: filter.visible,
-    activeIndex: filter.activeIndex,
-    onActivate: (file) => pickRow(file.path),
-    rowKey: (file) => file.path,
-    rowAttr: "data-path",
-  });
-
   // The file's diff swaps through the pane's two-slot hold, within this pull
   // request; another one re-targets the shown slot in place.
-  const diffEntity = `${lens ?? ""}#${number ?? ""}`;
+  const diffEntity = prFilesEntity(lens, number);
+  const tree = useFileListTree({
+    filter,
+    kind: "pr-files",
+    entity: diffEntity,
+    onPick: pickRow,
+  });
+  // Arrow keys walk the file list (and, in tree mode, fold its folders).
+  const onFilesKeyDown = tree.onKeyDown;
   const openPath = filter.openPath;
   const diffTarget = openPath
     ? keyedPaneView(repoPath ?? "", diffEntity, openPath, openPath)
@@ -364,35 +372,44 @@ export function PrFilesPane({
   const diffSlots = useFileSlots(diffTarget);
   const failedShown = failed && onRetry !== undefined;
 
-  const fileRows = filter.visible.map((file) => (
-    <button
-      type="button"
-      key={file.path}
-      data-path={file.path}
-      aria-current={openPath === file.path || undefined}
-      className={cn(
-        "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
-        openPath === file.path
-          ? "bg-accent text-accent-foreground"
-          : "hover:bg-muted/60",
+  const fileRows = (
+    <FileTreeRows
+      tree={tree}
+      renderFile={(file, slot) => (
+        <button
+          type="button"
+          data-path={file.path}
+          aria-current={openPath === file.path || undefined}
+          className={cn(
+            "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
+            openPath === file.path
+              ? "bg-accent text-accent-foreground"
+              : "hover:bg-muted/60",
+          )}
+          style={slot.style}
+          onClick={() => pickRow(file.path)}
+        >
+          <FileRowPath
+            path={file.path}
+            tree={slot.tree}
+            className="flex-1 font-mono"
+          />
+          {/* Plain DiffStat, not DiffStatSlot: the binary flag arrives after the diff
+              loads, but the forge counts ship with the row, so the cell never starts
+              empty — and the sibling detail rails all render the plain form. */}
+          <DiffStat
+            added={file.additions}
+            deleted={file.deletions}
+            isBinary={binaryPaths?.has(file.path) ?? false}
+          />
+        </button>
       )}
-      onClick={() => pickRow(file.path)}
-    >
-      <PathText path={file.path} className="flex-1 font-mono" />
-      {/* Plain DiffStat, not DiffStatSlot: the binary flag arrives after the diff
-          loads, but the forge counts ship with the row, so the cell never starts
-          empty — and the sibling detail rails all render the plain form. */}
-      <DiffStat
-        added={file.additions}
-        deleted={file.deletions}
-        isBinary={binaryPaths?.has(file.path) ?? false}
-      />
-    </button>
-  ));
+    />
+  );
 
   return (
     <DetailRailRow>
-      <DetailRail ariaLabel="Changed files" filter={filter.rail}>
+      <DetailRail ariaLabel="Changed files" filter={tree.rail}>
         {/* overflow-hidden contains the list's natural height (vendored Root is
             `relative`-only) so a long file list can't leak a window scrollbar. */}
         <ScrollArea className="min-h-0 flex-1 overflow-hidden">

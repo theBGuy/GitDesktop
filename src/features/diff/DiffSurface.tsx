@@ -72,7 +72,7 @@ import {
   useHideWhitespace,
   useSetHideWhitespace,
 } from "@/lib/settings/hide-whitespace";
-import { useSaveSettings, useSettings } from "@/lib/settings/queries";
+import { useSettings, useSettingsFieldWriter } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { useEffectiveSyntax } from "@/lib/syntax/queries";
 import { toastError } from "@/lib/toast";
@@ -521,15 +521,15 @@ export function useDiffViewMode(splitDisabled: boolean): {
   write: (value: DiffViewMode) => void;
 } {
   const settings = useSettings();
-  const saveSettings = useSaveSettings();
+  const writeViewMode = useSettingsFieldWriter("diffViewMode", {
+    onError: toastError,
+  });
   const effective = splitDisabled
     ? "unified"
     : (settings.data?.diffViewMode ?? "unified");
   const write = (value: DiffViewMode) => {
     if (splitDisabled || !settings.data) return;
-    void saveSettings
-      .mutateAsync({ ...settings.data, diffViewMode: value })
-      .catch(toastError);
+    writeViewMode(value);
   };
   return { effective, write };
 }

@@ -19,9 +19,10 @@ vi.mock("@/lib/settings/api", async (importOriginal) => {
   return {
     ...actual,
     loadSettings: vi.fn(),
-    // An expand persists the preference: only the field, over the defaults.
+    // An expand persists only the preference; the write answers with the stored
+    // settings and that field, which is what the cache then holds.
     saveSettingsPatch: vi.fn(async (patch: object) => ({
-      ...actual.DEFAULT_SETTINGS,
+      ...structuredClone(actual.DEFAULT_SETTINGS),
       ...patch,
     })),
   };
@@ -47,6 +48,9 @@ vi.mock("@/components/markdown-editor", async (importOriginal) => {
       ),
   };
 });
+
+// jsdom lays nothing out, so it has no scrollIntoView for the editor's focus.
+Element.prototype.scrollIntoView ??= () => undefined;
 
 const REASON =
   "This conversation is locked, so only collaborators can comment.";
@@ -242,6 +246,20 @@ function blurUnseenByReact() {
     window.removeEventListener("focusout", block, true);
   }
 }
+describe("CommentComposer expand requests", () => {
+  // Kills: setCollapsed returning the helper's boolean, which reads false for
+  // the second request (the cache already holds the expand) and clears its arm.
+  it("two expand requests before the settings re-render still focus the editor", async () => {
+    renderComposer({ value: "a draft", collapsed: true });
+    const peek = await screen.findByRole("button", { expanded: false });
+    act(() => {
+      peek.click();
+      peek.click();
+    });
+    await waitFor(() => expect(document.activeElement).toBe(editor()));
+  });
+});
+
 describe("CommentComposer submit chord", () => {
   it("posts on Ctrl+Enter only, never on Ctrl+Shift+Enter", async () => {
     const user = userEvent.setup();

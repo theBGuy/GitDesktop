@@ -631,17 +631,24 @@ export function RepositoryView() {
       refocusToggleRef.current = collapsed;
     }
   };
-  /** The one writer for the collapse preference. A second press before the
-   *  re-render asks for the same value the first press already patched into
-   *  the cache, which the writer compares against, so it is a no-op: one
-   *  flip, not two.
-   *  @returns whether it actually changed — false while settings are still
-   *  loading, or when the preference already held `next`. Callers arming
-   *  follow-up work on the transition gate on it. */
-  const setSidebarCollapsed = useSettingsFieldWriter("sidebarCollapsed", {
+  const writeSidebarCollapsed = useSettingsFieldWriter("sidebarCollapsed", {
     onApply: armSidebarHandoff,
     onRestore: armSidebarHandoff,
   });
+  /** The one writer for the collapse preference. A second press before the
+   *  re-render asks for the value the first press already patched into the
+   *  cache, so the writer writes nothing (one flip, not two), yet the first
+   *  press's transition is still pending, so the hand-off is armed for it.
+   *  @returns whether a transition to `next` is pending: the writer wrote, or
+   *  the cache already holds `next` and the rendered preference doesn't yet.
+   *  Callers arming follow-up work on the transition gate on it. */
+  function setSidebarCollapsed(next: boolean): boolean {
+    if (writeSidebarCollapsed(next)) return true;
+    const shown = settings.data?.sidebarCollapsed;
+    if (shown === undefined || shown === next) return false;
+    armSidebarHandoff(next);
+    return true;
+  }
 
   function toggleSidebar() {
     setSidebarCollapsed(!sidebarCollapsed);

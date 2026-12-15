@@ -22,16 +22,22 @@ export function useComposerCollapsed(
 ) {
   const settings = useSettings();
   const collapsed = settings.data?.commentComposerCollapsed ?? false;
+  const write = useSettingsFieldWriter("commentComposerCollapsed", {
+    onRestore: onRollback,
+  });
   /** Patches the cache before the write: an expand focuses the editor one frame
    *  later, which the settings round-trip would not have landed in time for. A
    *  refused write restores synchronously, with `onRollback` armed first, so the
    *  caller's re-homing rides that very commit.
-   *  @returns whether the box actually changed state — false while settings are
-   *  still loading, or when the preference already held `next`. Callers that arm
+   *  @returns whether a transition to `next` is pending: the writer wrote, or
+   *  the cache already holds `next` (an earlier request's commit hasn't
+   *  rendered) and the rendered preference doesn't yet. Callers that arm
    *  follow-up work on the transition gate on it. */
-  const setCollapsed = useSettingsFieldWriter("commentComposerCollapsed", {
-    onRestore: onRollback,
-  });
+  function setCollapsed(next: boolean): boolean {
+    if (write(next)) return true;
+    const shown = settings.data?.commentComposerCollapsed;
+    return shown !== undefined && shown !== next;
+  }
 
   function toggle() {
     if (collapsed) onExpand();

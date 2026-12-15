@@ -5,13 +5,44 @@
 // virtualizer has not mounted. A view flip dispatched from the palette keeps
 // its focus claim while the closing dialog holds focus: the three flip arms
 // treat dialog focus as landable, and the claim waits rather than retiring.
+// Each settle loop checks its flip's token in a direct ownership guard.
+// The ArrowUp case in changes-tree-characterization.test.tsx covers a
+// newer claim surviving an older loop's poll.
+// The direct ownership guard check does not validate the full `ownClaim`
+// predicate. The ordering check looks for `claimPendingFocusLatest()`, so
+// it misses an earlier optional call `claimPendingFocusLatest?.()`.
+// It matches the exact empty argument list, so an earlier call with a
+// comment inside the parentheses (`claimPendingFocusLatest(/* retry */)`)
+// also escapes it.
+// The check misses earlier calls through `.call` or `.apply`
+// (for example, `claimPendingFocusLatest.call(undefined)`).
+// It also misses `Reflect.apply(claimPendingFocusLatest, undefined, [])`.
+// An earlier call with a parenthesized callee `(claimPendingFocusLatest)()`
+// escapes the check, as do a non-null assertion `claimPendingFocusLatest!()`
+// and a bound call `claimPendingFocusLatest.bind(undefined)()`.
+// The ordering check also misses an earlier call through a local alias
+// (`const land = claimPendingFocusLatest; land();`).
+// The ordering check misses an earlier call via a `forEach` callback
+// (`if (armed && !ownClaim()) [armed].forEach(claimPendingFocusLatest);`).
+// Whitespace or a comment between the callee and the opening parenthesis
+// also hides an earlier call (`claimPendingFocusLatest /* retry */ ();`).
+// The ordering check misses an earlier call with an empty spread
+// (`claimPendingFocusLatest(...[])`). It also misses a call that another
+// guard schedules before the ownership guard runs (`if (armed &&
+// !ownClaim()) requestAnimationFrame(claimPendingFocusLatest);`).
+// The staggered-poll tests in changes-tree-characterization.test.tsx
+// miss the later frame too. They check focus only at the two poll times.
+// In changes-tree-characterization.test.tsx, the case
+// "an older flip's poll leaves a newer flip's claim to its own loop"
+// staggers the two loops' polls to catch a widened predicate that lets
+// the older loop land the newer claim early.
 // The palette's AI resolve re-reads status before it starts anything, with the
 // repo-switch refusal between the read and every start.
 //
 // A source scan over MASKED code (comments and string text blanked), since the
 // panel only runs inside a React render; string comparisons read the source at
-// the same offsets. Every lookup that finds nothing fails, and each behavior
-// pin carries an in-memory mutation control proving it rejects the old shape.
+// the same offsets. A missing required match fails the check. Each behavior
+// pin has an in-memory control that verifies it rejects a broken variant.
 //
 // Runs in CI's installless `guards` job, so node built-ins ONLY.
 import assert from "node:assert/strict";
@@ -196,15 +227,48 @@ function settleLoopFailures(panel) {
     );
   if (codeSearch(panel, "pendingFocusToken.current === armed", ...body) === -1)
     failures.push("the loop's ownership test isn't the per-arm token");
-  if (codeSearch(panel, "pendingFocusToken.current = token;") === -1)
-    failures.push("deferFocusRow doesn't mint a per-arm token");
+  const stepDecl = codeSearch(panel, "const step = () => {", ...body);
+  // `ownClaim` alone also serves `drop`, so the guard itself is what keeps an
+  // old loop from landing a claim armed after it.
+  const owns = codeSearch(
+    panel,
+    "if (armed !== null && !ownClaim()) return;",
+    ...body,
+  );
+  const lands = codeSearch(panel, "claimPendingFocusLatest()", ...body);
+  if (
+    owns === -1 ||
+    lands === -1 ||
+    owns > lands ||
+    !directStatementOf(panel, stepDecl, owns)
+  )
+    failures.push(
+      "the ownership guard isn't a direct statement of step's body before it claims",
+    );
   return failures;
+}
+
+/** Whether the statement at `at` sits directly in the body of the arrow
+ *  declared at `decl`: at bracket depth 0 there, and after a statement end or
+ *  the body's brace, so no condition (`if (x) …`, `else …`) governs it. */
+function directStatementOf(src, decl, at) {
+  if (decl === -1) return false;
+  const open = src.masked.indexOf("{", decl);
+  const close = matchBrace(src.masked, open);
+  if (open === -1 || close === -1 || at < open || at > close) return false;
+  let depth = 0;
+  for (let i = open + 1; i < at; i++) {
+    if (OPEN.has(src.masked[i])) depth++;
+    else if (CLOSE.has(src.masked[i])) depth--;
+  }
+  const before = src.masked.slice(open, at).trimEnd();
+  return depth === 0 && /[;{}]$/.test(before);
 }
 
 /** Failures for the three view-flip arms' dialog test (empty = pinned). */
 function flipArmFailures(panel) {
-  const body = functionBody(panel, "toggleViewMode");
-  if (!body) return ["no toggleViewMode function"];
+  const body = functionBody(panel, "armFlipFocus");
+  if (!body) return ["no armFlipFocus function"];
   const masked = panel.masked.slice(...body);
   const failures = [];
   if (
@@ -214,7 +278,7 @@ function flipArmFailures(panel) {
       ...body,
     ) === -1
   )
-    failures.push("toggleViewMode doesn't read the dialog state");
+    failures.push("armFlipFocus doesn't read the dialog state");
   // Under the palette the toggle lands from the settle loop, never mid-dialog.
   const toggles = [
     ...masked.matchAll(/\bviewToggleRef\.current\?\.focus\(\)/g),
@@ -241,31 +305,7 @@ function flipArmFailures(panel) {
     if (!/\(\s*inDialog\s*\|\|\s*$/.test(masked.slice(0, arm.index)))
       failures.push(`a flip arm at offset ${arm.index} skips the dialog test`);
   if (!loose("if (inDialog) settleFlipFocusAfterDialog(armed);").test(masked))
-    failures.push(
-      "toggleViewMode doesn't start the settle loop with its token",
-    );
-  return failures;
-}
-
-/** Failures for the view flip's hidden-selection gate: a selection inside a
- *  collapsed section mounts no row in either layout, so none of the three
- *  claim arms may arm for it (empty = pinned). */
-function hiddenSelectionFailures(panel) {
-  const body = functionBody(panel, "toggleViewMode");
-  if (!body) return ["no toggleViewMode function"];
-  const failures = [];
-  const gates = {
-    'const selectionHidden = selectedFile !== null && collapsedSections.has(selectedFile.staged ? "staged" : "unstaged");':
-      "the hidden-selection test isn't the collapsed-section read",
-    "if (activeKey !== null && !selectionHidden) armed = deferFocusRow(activeKey, nextMode);":
-      "the folder-cursor arm claims a hidden selection",
-    "if (selectedFile && activeKey !== null && !selectionHidden) {":
-      "the swallowed-by-collapse arm runs for a hidden selection",
-    "!swallowedByCollapse && !selectionHidden && activeFolderKey === null":
-      "the general arm claims a hidden selection",
-  };
-  for (const [snippet, failure] of Object.entries(gates))
-    if (codeSearch(panel, snippet, ...body) === -1) failures.push(failure);
+    failures.push("armFlipFocus doesn't start the settle loop with its token");
   return failures;
 }
 
@@ -351,7 +391,7 @@ function tabStopMountFailures(panel) {
   if (
     codeSearch(
       panel,
-      "mergePinnedIndexes(defaultRangeExtractor(range), [tabStopIndex], count)",
+      "mergePinnedIndexes( defaultRangeExtractor(range), [tabStopIndex, focusedIndex], count, )",
     ) === -1
   )
     failures.push("the range doesn't pin the tab stop's index");
@@ -530,12 +570,17 @@ test("flip pin rejects an arm that doesn't report its token", () => {
   );
 });
 
-test("settle pin rejects a key-only ownership test", () => {
-  const keyOnly = mutatedPanel(
-    "pendingFocusToken.current = token;",
-    "void token;",
+test("settle pin rejects a step without its ownership guard, by name", () => {
+  const guard = "if (armed !== null && !ownClaim()) return;";
+  const failure =
+    "the ownership guard isn't a direct statement of step's body before it claims";
+  assert.deepEqual(settleLoopFailures(mutatedPanel(guard, "")), [failure]);
+  assert.deepEqual(
+    settleLoopFailures(
+      mutatedPanel(guard, `if (!focusIsOrphaned()) { ${guard} }`),
+    ),
+    [failure],
   );
-  assert.notDeepEqual(settleLoopFailures(keyOnly), []);
 });
 
 test("resolve pin rejects a re-read accepted without its stamp", () => {
@@ -605,7 +650,7 @@ test("the roving tab stop stays mounted at any scroll position", () => {
 test("tab stop mount pin rejects each unpinned window", () => {
   for (const [find, replace] of [
     [/\n\s*rangeExtractor,\s*(overscan: 16,)/, "\n    $1"],
-    ["[tabStopIndex], count)", "[], count)"],
+    ["[tabStopIndex, focusedIndex],", "[focusedIndex],"],
     ["tabStopKey={tabStopKey}", "tabStopKey={null}"],
     [
       "(r) => rowKeyOf(r) === tabStopKey)",
@@ -699,25 +744,6 @@ test("resolve pin rejects a handler that starts from the cached read", () => {
   );
   assert.notEqual(reverted.source, panel.source);
   assert.notDeepEqual(resolveRecheckFailures(reverted), []);
-});
-
-test("a view flip arms no claim for a selection in a collapsed section", () => {
-  assert.deepEqual(hiddenSelectionFailures(panel), []);
-});
-
-test("hidden-selection pin rejects each ungated arm", () => {
-  const mutations = [
-    [/(const selectionHidden =)[^;]*;/, "$1 false;"],
-    [/(activeKey !== null) && !selectionHidden\)\s*armed/, "$1) armed"],
-    [/(selectedFile && activeKey !== null) && !selectionHidden/, "$1"],
-    [/(!swallowedByCollapse &&)\s*!selectionHidden &&/, "$1"],
-  ];
-  for (const [find, replace] of mutations)
-    assert.notDeepEqual(
-      hiddenSelectionFailures(mutatedPanel(find, replace)),
-      [],
-      String(find),
-    );
 });
 
 /** {@link codeSearch} for snippets holding template literals, whose text the

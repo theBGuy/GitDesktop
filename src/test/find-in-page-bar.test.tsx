@@ -39,7 +39,11 @@ import {
   useFindScope,
 } from "@/features/find/use-find-scope";
 import { TabPanel } from "@/features/repository/TabPanel";
-import { CommandPalette } from "@/features/shortcuts/CommandPalette";
+import {
+  CommandPalette,
+  type PaletteOpener,
+  readPaletteOpener,
+} from "@/features/shortcuts/CommandPalette";
 import { isMac } from "@/lib/hotkeys/binding";
 import {
   dispatchAction,
@@ -235,8 +239,14 @@ function Pane({
 
 function PaletteHost() {
   const [open, setOpen] = useState(false);
-  useHotkeyAction("command-palette", () => setOpen(true));
-  return <CommandPalette open={open} onOpenChange={setOpen} />;
+  const openerRef = useRef<PaletteOpener | null>(null);
+  useHotkeyAction("command-palette", () => {
+    openerRef.current = readPaletteOpener();
+    setOpen(true);
+  });
+  return (
+    <CommandPalette open={open} onOpenChange={setOpen} openerRef={openerRef} />
+  );
 }
 
 function renderPane(props: Parameters<typeof Pane>[0] = {}) {
@@ -276,12 +286,15 @@ function press(target: EventTarget, key: string, init: KeyboardEventInit = {}) {
 const field = () => screen.getByRole("textbox", { name: "Find" });
 const status = () => screen.getByRole("status");
 
+/** Wait one frame so any re-count queued by opening or typing runs before
+ *  the test holds frames or starts tracking paints. */
 async function openWith(query: string) {
   act(() => {
     dispatchAction("find-in-page");
   });
   const user = userEvent.setup();
   await user.type(field(), query);
+  await act(() => new Promise((r) => requestAnimationFrame(() => r(null))));
   return user;
 }
 
@@ -860,7 +873,8 @@ describe("find bar", () => {
     fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await waitFor(() => expect(document.activeElement).toBe(field()));
-    // The palette's focus return to its opener lands after the bar's open.
+    // During the opening hold, the field must reclaim focus if the opener
+    // steals it.
     act(() => opener.focus());
     await waitFor(() => expect(document.activeElement).toBe(field()));
   });
