@@ -100,9 +100,13 @@ assume-unchanged or skip-worktree, unmerged files, hard-linked files or
 files behind a linked folder, and files whose executable bit changed. Close
 editors and other git tools before you run it: like git checkout, it cannot
 protect a file or index entry that something else changes while it runs.
-`--convert` keeps a journal in the git folder while it rewrites; after an
-interrupted run, the next run names any file the interruption may have
-damaged and how to restore it, and `--convert` refuses until it is restored.
+`--convert` keeps a journal in the git folder, recording each file right
+before it rewrites it; after an interrupted run, the next run names any file
+the interruption may have damaged and how to restore it, and `--convert`
+refuses until it is restored. A file whose index entry changed since that
+run is compared with the content the run recorded and listed, with the
+command that shows that content, only when it differs; it never blocks, and
+the next `--convert` that gets past its checks drops its record.
 
 Rust is formatted with **rustfmt**: run
 `cargo fmt --manifest-path src-tauri/Cargo.toml` before committing Rust

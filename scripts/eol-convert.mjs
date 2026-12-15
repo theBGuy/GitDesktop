@@ -14,10 +14,18 @@
 // Close editors and other git tools before --convert: like git checkout, it
 // cannot protect a file or index entry that something else changes while it
 // runs.
-// Before its first rewrite --convert records every planned file in a journal
-// in the git folder, and at its final listing keeps only the files a failed
-// write may have damaged. Every run reads a journal it finds first: a run
-// killed mid-write is named there, and --convert refuses until it is restored.
+// --convert records each file in a journal in the git folder (fsynced) after
+// the byte check passed and before its first write, so an edited file it skips
+// is never on record, and at its final listing keeps only the files a failed
+// write may have damaged. A process kill cannot lose a record; the folder is
+// fsynced after the journal's creating rename except on Windows (where Node
+// cannot fsync a folder), so there an OS crash can. Every run reads a journal
+// it finds first: a file a killed run was writing is named there, and
+// --convert refuses until it is restored. A record whose index entry changed
+// since is compared with its recorded blob and listed only when the file
+// differs from it; it never blocks, and the next --convert's journal drops it.
+// A relative git location variable (GIT_DIR and the like) is refused: the
+// first git command runs in the caller's folder and the rest at the toplevel.
 // Printed recovery commands use `:(top,literal)` pathspecs, which name a
 // root-relative path from any folder.
 // Every git command after `rev-parse --show-toplevel` runs at the toplevel, and
@@ -26,15 +34,18 @@
 // Writes run without a timeout: on Windows a timeout kills only the
 // Git\cmd\git.exe shim, and the real git would keep writing.
 // Fails closed: a failed git read, an unreadable record or a path that is not
-// UTF-8 is exit 2 before any write, never a clean answer.
+// UTF-8 is exit 2 before any write, never a clean answer (a journal's torn
+// last record is dropped instead: it names a file never written).
 // Exit codes: 0 every checked text file is LF; 1 files still CRLF or mixed,
 // files left as they are (any skip), files with CRLF in the index, text files
-// holding binary content, files an interrupted --convert may have damaged, or
-// a write or refresh problem; 2 refused or could not run, before any write.
+// holding binary content, files an interrupted --convert may have damaged (a
+// stale record counts only when its file differs from the recorded content),
+// or a write or refresh problem; 2 refused or could not run, before any write.
 import { spawnSync } from "node:child_process";
 import {
   closeSync,
   fstatSync,
+  fsyncSync,
   ftruncateSync,
   lstatSync,
   openSync,
@@ -45,7 +56,14 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import {
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { parseEolListing } from "./rust-container.mjs";
@@ -86,6 +104,22 @@ const DROPPED_ENV = new Set([
   "GIT_NO_LAZY_FETCH",
   "GIT_NO_REPLACE_OBJECTS",
 ]);
+// The path-valued variables of git(1)'s ENVIRONMENT section (git 2.51.1) that
+// the commands here read. Left out: GIT_CEILING_DIRECTORIES (git ignores a
+// relative entry), GIT_REDIRECT_* (they also take values that are no path).
+const LOCATION_ENV = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+]);
+// A list split on the platform's path delimiter; a C-quoted entry starts with
+// a double quote.
+const LOCATION_LIST_ENV = new Set(["GIT_ALTERNATE_OBJECT_DIRECTORIES"]);
 
 export const LIST_ARGS = Object.freeze(["ls-files", "-z", "--eol", "--", ":/"]);
 export const MARKS_ARGS = Object.freeze(["ls-files", "-z", "-v", "--", ":/"]);
@@ -145,6 +179,7 @@ export const SKIP = Object.freeze({
     "differs from the index beyond line endings (an edit, or a file added with git add -N): save it with LF line endings",
   unwritable:
     "could not open it for writing (held by another program, or read-only)",
+  unrecorded: "could not be recorded in the --convert journal before the write",
 });
 /** What `rewriteFile` answers when it wrote the blob. */
 export const WRITTEN = "written";
@@ -162,11 +197,49 @@ const OPEN_SKIPS = Object.freeze({
 // from any folder, `literal` keeps `*?[` literal (`--literal-pathspecs` would
 // turn the magic itself off).
 const COMMITTED_NOTE =
-  "CRLF in the index (committed, or staged); --convert cannot fix these: renormalize each in a commit of its own with `git add --renormalize -- ':(top,literal)<path>'` (it also stages any other edit to that file)";
+  "CRLF in the index (committed, or staged); --convert cannot fix these: renormalize each in a commit of its own with `git add --renormalize -- ':(top,literal)<path>'`, which stages the whole working file, so commit or stash any other edit to that file first";
+// Every other CRLF-in-the-index path gets one of these (see `splitCommitted`):
+// each names one condition and the one step for it, then the re-check
+// (`{check}` becomes `node <script>`), which names the next one; a note never
+// routes through another condition, since each changes what a later command
+// does. `git update-index` takes paths from the current folder, not
+// pathspecs, so its notes say to run it from the top folder.
+const COMMITTED_UNMERGED_NOTE =
+  "CRLF in the index but are unmerged; finish the merge (resolve each conflict and commit), then run `{check}` again";
+const COMMITTED_LINKED_NOTE =
+  "CRLF in the index but a folder on their path is a symbolic link or junction (git refuses a path beyond a symbolic link and follows a junction outside the tree), so no git command is safe for them; replace the link with a real folder, then run `{check}` again";
+const COMMITTED_SKIP_NOTE =
+  "CRLF in the index but are marked skip-worktree, which hides their edits from git diff and git stash; from the repository's top folder clear the bit with `git update-index --no-skip-worktree -- <path>`, then run `{check}` again";
+const COMMITTED_ASSUME_NOTE =
+  "CRLF in the index but are marked assume-unchanged, which hides their edits from git diff and git stash; from the repository's top folder clear the bit with `git update-index --no-assume-unchanged -- <path>`, then run `{check}` again";
 const COMMITTED_ABSENT_NOTE =
-  "CRLF in the index but are missing from the working tree; restore each with `git checkout -- ':(top,literal)<path>'` (or delete it in a commit) before renormalizing";
+  "CRLF in the index but are missing from the working tree; restore each with `git checkout -- ':(top,literal)<path>'` (or delete it in a commit), then run `{check}` again";
+const COMMITTED_NOT_FILE_NOTE =
+  "CRLF in the index but are a folder or link in the working tree; restore each with `git checkout -- ':(top,literal)<path>'` (which deletes the folder and everything in it, so move out anything you need first), or delete it in a commit, then run `{check}` again";
+const COMMITTED_BINARY_NOTE =
+  "CRLF in the index but their working copy holds binary content (see the binary list), which a renormalize would stage as it is; fix the content first, then run `{check}` again";
+const COMMITTED_RULE_NOTE =
+  "CRLF in the index but the .gitattributes rules in effect do not set eol=lf for them; merge an up-to-date master that carries `* text=auto eol=lf`, then run `{check}` again";
+const COMMITTED_OTHER_NOTE =
+  "CRLF in the index but are in a state this script does not map; look at each with `git ls-files -s -v --eol -- ':(top,literal)<path>'`, then run `{check}` again";
 const BINARY_NOTE =
-  "tracked text files hold binary content in the working tree (a NUL, or a lone CR such as an interrupted rewrite can leave); compare each with the index (`git diff -- ':(top,literal)<path>'`)";
+  "tracked text files hold binary content in the working tree (for example a NUL, or a lone CR such as an interrupted rewrite can leave); compare each with the index (`git diff -- ':(top,literal)<path>'`)";
+const CONFLICT_NOTE =
+  "index entries became conflicted between the plan and git add (another git command); resolve each conflict, then run --convert again";
+// `git diff` would compare with the new index entry, which may hold the
+// damage itself, so the recorded blob is shown by its oid.
+const STALE_NOTE =
+  "named in the --convert journal have an index entry that changed since the interrupted run and differ from the content that run recorded, so they may be damaged; compare each with its recorded content, `git cat-file -p <oid>`";
+const STALE_GONE_NOTE =
+  "named in the --convert journal have an index entry that changed since the interrupted run, and the content that run recorded is no longer in the object store, so they may be damaged; check each by hand";
+// The drop happens only once a --convert gets past its refusals.
+const STALE_TAIL = Object.freeze({
+  check: "the next --convert that gets past its checks drops these records",
+  convert: "they are dropped once this run gets past its checks",
+});
+const JOURNAL_UNWRITABLE = "could not write the --convert journal";
+const BLOCKED_OFFER =
+  "restore the files the journal names first, then run --convert";
 const DAMAGED_NOTE =
   "failed partway through the rewrite and may be damaged; restore each with `git checkout -- ':(top,literal)<path>'`";
 const MOVED_NOTE =
@@ -185,8 +258,9 @@ function usage(script) {
     "  (no flag)  list tracked text files checked out CRLF or mixed; runs only read commands and never refreshes the index",
     "  --convert  owner only: rewrite each such file to its index content (LF) when they differ only in line endings, then git add exactly those files (and files already LF whose index entry is stale)",
     "  close editors and other git tools before --convert: like git checkout, it cannot protect a file or index entry that something else changes while it runs",
-    "  exit codes: 0 every checked text file is LF; 1 files still CRLF or mixed, files left as they are (any skip), files with CRLF in the index, text files holding binary content, files an interrupted --convert may have damaged, or a write or refresh problem; 2 refused or could not run, before any write",
-    "  --convert keeps a journal in the git folder while it rewrites; after an interrupted run, the next run names any file the interruption may have damaged, and --convert refuses until it is restored",
+    "  exit codes: 0 every checked text file is LF; 1 files still CRLF or mixed, files left as they are (any skip), files with CRLF in the index, text files holding binary content, files an interrupted --convert may have damaged (a stale record counts only when its file differs from the recorded content), or a write or refresh problem; 2 refused or could not run, before any write",
+    "  --convert keeps a journal in the git folder, recording each file right before it rewrites it; after an interrupted run, the next run names any file the interruption may have damaged, and --convert refuses until it is restored",
+    "  GIT_DIR and the other git location variables must hold an absolute path (or be unset)",
     `  lists of files left as they are show at most ${MAX_PATHS} paths, then +N more; lists of files that need your action show every path`,
   ];
 }
@@ -211,6 +285,24 @@ export function childGitEnv(env) {
   out.GIT_NO_LAZY_FETCH = "1";
   out.GIT_NO_REPLACE_OBJECTS = "1";
   return out;
+}
+
+/** The names, as `env` spells them and matched in any casing as
+ *  `childGitEnv` matches, of the git location variables holding a non-empty
+ *  value that is not an absolute path (for a list, any non-empty entry). */
+export function relativeLocationVars(env) {
+  const names = [];
+  for (const [name, value] of Object.entries(env)) {
+    const upper = name.toUpperCase();
+    if (!LOCATION_ENV.has(upper) || typeof value !== "string" || value === "")
+      continue;
+    const entries = LOCATION_LIST_ENV.has(upper)
+      ? value.split(delimiter).map((entry) => entry.replace(/^"/, ""))
+      : [value];
+    if (entries.some((entry) => entry !== "" && !isAbsolute(entry)))
+      names.push(name);
+  }
+  return names;
 }
 
 /** The toplevel from `git rev-parse --show-toplevel`'s stdout: exactly one
@@ -376,10 +468,11 @@ const intendedRow = (row) => row.attrs.some((a) => INTENDED_ATTRS.has(a));
  * included: `text=auto` keeps it as is, so only a renormalizing commit
  * changes it. A row with no working-tree verdict is also `unchecked`, never
  * counted as LF. A text row (not intended) whose working copy git reads as
- * binary (`w/-text`: a NUL, or a lone CR such as an interrupted rewrite can
- * leave) is `binaryWorktree`: not checked, never a candidate. `ruleMissing`
- * holds the offenders whose attrs do not carry exactly `eol=lf` (git ignores
- * a value it does not know).
+ * binary (`w/-text`; git also weighs nonprintable bytes, for example a NUL,
+ * or a lone CR such as an interrupted rewrite can leave) is
+ * `binaryWorktree`: not checked, never a candidate. `ruleMissing` holds the
+ * offenders whose attrs do not carry exactly `eol=lf` (git ignores a value it
+ * does not know).
  */
 export function classify(rows) {
   const out = {
@@ -423,12 +516,14 @@ export function classify(rows) {
   return out;
 }
 
-/** `{ listed: Set, marked: Set }` from `git ls-files -z -v`: every listed path,
- *  and those marked assume-unchanged (a lowercase tag) or skip-worktree (`S`);
- *  throws on a record or tag it cannot read. */
+/** `{ listed: Set, marked: Set, tags: Map }` from `git ls-files -z -v`: every
+ *  listed path, those marked assume-unchanged (a lowercase tag) or
+ *  skip-worktree (`S`, or `s` with both marks), and each path's tag; throws
+ *  on a record or tag it cannot read. */
 export function markEntries(stdoutBuffer) {
   const listed = new Set();
   const marked = new Set();
+  const tags = new Map();
   for (const record of nulRecords(stdoutBuffer, "ls-files -v")) {
     const tag = String.fromCharCode(record[0] ?? 0);
     if (record.length < 3 || record[1] !== 32 || !MARK_TAGS.has(tag)) {
@@ -437,8 +532,9 @@ export function markEntries(stdoutBuffer) {
     const path = decodePath(record.subarray(2), "ls-files -v");
     listed.add(path);
     if (tag === "S" || (tag >= "a" && tag <= "z")) marked.add(path);
+    tags.set(path, tag);
   }
-  return { listed, marked };
+  return { listed, marked, tags };
 }
 
 /** `{ stage0: Map(path -> { mode, oid }), unmerged: Set(path) }` from
@@ -571,29 +667,28 @@ export function redirectedParent(toplevel, path, lstat = lstatSync) {
   return false;
 }
 
+const journalRecord = ({ path, mode, oid }) =>
+  Buffer.from(`${mode} ${oid}\t${path}\0`);
+
 /** The journal's bytes for `entries` (`{ path, mode, oid }`). */
 export function formatJournal(entries) {
   return Buffer.concat([
     Buffer.from(JOURNAL_HEADER),
-    ...entries.map(({ path, mode, oid }) =>
-      Buffer.from(`${mode} ${oid}\t${path}\0`),
-    ),
+    ...entries.map(journalRecord),
   ]);
 }
 
 /** The `{ path, mode, oid }` entries of a journal's bytes; throws, naming what
  *  is wrong, on any byte `formatJournal` would not write: another header, a
- *  record it cannot read, an empty, non-UTF-8 or non-root-relative path, a
- *  missing final NUL or a duplicate path. */
+ *  record it cannot read, an empty, non-UTF-8 or non-root-relative path or a
+ *  duplicate path. Bytes after the last NUL are dropped: a record is appended
+ *  before its file's first write, so a torn one names a file never written. */
 export function parseJournal(bytes) {
   const header = Buffer.from(JOURNAL_HEADER);
   if (!bytes.subarray(0, header.length).equals(header)) {
     throw new Error("its first line is not `eol-convert journal v1`");
   }
-  const body = bytes.subarray(header.length);
-  if (body.length > 0 && body.at(-1) !== 0) {
-    throw new Error("its last record does not end in NUL");
-  }
+  const body = bytes.subarray(header.length, bytes.lastIndexOf(0) + 1);
   const entries = [];
   const seen = new Set();
   for (const record of nulRecords(body, "journal")) {
@@ -636,16 +731,22 @@ function journalIntact({ path }, blob, toplevel) {
   }
 }
 
-/** `{ path, entries, damaged }`: where the journal goes, its entries (null
- *  when there is none) and the paths among them an interrupted run may have
- *  damaged. Reads only; throws on a failed read or a journal it cannot read. */
+/** `{ path, entries, damaged, stale, stages }`: where the journal goes, its
+ *  entries (null when there is none), the paths an interrupted run may have
+ *  damaged, the stale `{ path, oid }` entries that differ from their recorded
+ *  blob, and the `stageEntries` it read (null when it read none). A record is
+ *  stale when its path is unmerged or its stage-0 entry is gone or other than
+ *  the record's: no checkout restores the recorded blob, so it never blocks,
+ *  and a stale file still equal to its blob is no damage and is not listed.
+ *  Reads only; throws on a failed read or a journal it cannot read. */
 function readJournal(read, toplevel) {
   const path = parseJournalPath(readOk(read, JOURNAL_ARGS), toplevel);
+  const none = { path, entries: null, damaged: [], stale: [], stages: null };
   let bytes;
   try {
     bytes = readFileSync(path);
   } catch (err) {
-    if (err?.code === "ENOENT") return { path, entries: null, damaged: [] };
+    if (err?.code === "ENOENT") return none;
     throw new Error(
       `could not read the --convert journal ${shownPath(path)}: ${err.message}`,
     );
@@ -658,16 +759,44 @@ function readJournal(read, toplevel) {
       `the --convert journal ${shownPath(path)} is not one this script wrote (${err.message}); check the working tree with \`git status\` and \`git diff\` before you delete it`,
     );
   }
+  if (entries.length === 0) return { ...none, entries };
+  const stages = stageEntries(readOk(read, STAGE_ARGS));
   const blobs = readBlobs(
     read,
     entries.map((entry) => entry.oid),
     { missing: true },
   );
-  const damaged = entries
-    .filter((entry) => !journalIntact(entry, blobs.get(entry.oid), toplevel))
-    .map((entry) => entry.path);
-  return { path, entries, damaged };
+  const damaged = [];
+  const stale = [];
+  for (const entry of entries) {
+    if (journalIntact(entry, blobs.get(entry.oid), toplevel)) continue;
+    const now = stages.stage0.get(entry.path);
+    if (
+      stages.unmerged.has(entry.path) ||
+      now === undefined ||
+      now.mode !== entry.mode ||
+      now.oid !== entry.oid
+    ) {
+      stale.push({
+        path: entry.path,
+        oid: entry.oid,
+        gone: !blobs.has(entry.oid),
+      });
+    } else damaged.push(entry.path);
+  }
+  return { path, entries, damaged, stale, stages };
 }
+
+const JOURNAL_IO = Object.freeze({
+  openSync,
+  writeSync,
+  fsyncSync,
+  closeSync,
+  writeFileSync,
+  renameSync,
+  rmSync,
+  platform: process.platform,
+});
 
 /** Replaces the journal with `entries` through a renamed temporary file, or
  *  deletes it when there are none; throws what the file system throws. */
@@ -676,18 +805,86 @@ function writeJournal(path, entries) {
     rmSync(path, { force: true });
     return;
   }
+  replaceJournal(path, entries);
+}
+
+/** Replaces the journal with its header and `entries` (none allowed) through
+ *  a flushed temporary file renamed over it, then fsyncs the folder so the
+ *  rename survives an OS crash; not on Windows, where Node cannot fsync a
+ *  folder (EPERM, measured on Node 24). */
+function replaceJournal(path, entries, io = JOURNAL_IO) {
   const temporary = `${path}.tmp`;
   try {
-    writeFileSync(temporary, formatJournal(entries), { flush: true });
-    renameSync(temporary, path);
+    io.writeFileSync(temporary, formatJournal(entries), { flush: true });
+    io.renameSync(temporary, path);
   } catch (err) {
     try {
-      rmSync(temporary, { force: true });
+      io.rmSync(temporary, { force: true });
     } catch {
       // The first error is the one to report.
     }
     throw err;
   }
+  if (io.platform === "win32") return;
+  const folder = io.openSync(dirname(path), "r");
+  try {
+    io.fsyncSync(folder);
+  } finally {
+    io.closeSync(folder);
+  }
+}
+
+/** Appends `bytes` to the journal and fsyncs it. */
+function appendJournal(path, bytes, io = JOURNAL_IO) {
+  const fd = io.openSync(path, "a");
+  let error = null;
+  try {
+    let done = 0;
+    while (done < bytes.length) {
+      const wrote = io.writeSync(fd, bytes, done, bytes.length - done);
+      if (wrote <= 0) throw new Error("the write made no progress");
+      done += wrote;
+    }
+    io.fsyncSync(fd);
+  } catch (err) {
+    error = err;
+  }
+  try {
+    io.closeSync(fd);
+  } catch (err) {
+    error ??= err;
+  }
+  if (error !== null) throw error;
+}
+
+/** A `record(entry)` that puts one file on record before its first write:
+ *  the first call replaces any older journal with this run's header (and
+ *  every record so far), then each record is appended and fsynced. After a
+ *  failed append the next call replaces the journal again, so torn bytes never
+ *  sit before a later record. Throws what the file system throws; `onDisk()`
+ *  says whether this run's journal replaced the older one. `io` is a test
+ *  seam (JOURNAL_IO's shape). */
+export function journalRecorder(path, io = JOURNAL_IO) {
+  const recorded = [];
+  let appendable = false;
+  let replaced = false;
+  return {
+    record(entry) {
+      if (!appendable) {
+        replaceJournal(path, recorded, io);
+        appendable = true;
+        replaced = true;
+      }
+      try {
+        appendJournal(path, journalRecord(entry), io);
+      } catch (err) {
+        appendable = false;
+        throw err;
+      }
+      recorded.push(entry);
+    },
+    onDisk: () => replaced,
+  };
 }
 
 const NODE_IO = Object.freeze({
@@ -699,6 +896,15 @@ const NODE_IO = Object.freeze({
   ftruncateSync,
   closeSync,
 });
+
+function intentRecorded(intent) {
+  try {
+    intent();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** The whole file behind `fd`, read until EOF. */
 function readAll(io, fd, sizeHint) {
@@ -718,12 +924,14 @@ function readAll(io, fd, sizeHint) {
 
 /**
  * Rewrites one candidate to `blob`, reading, comparing and writing through ONE
- * descriptor, so the bytes it compares are the bytes it overwrites. Answers
+ * descriptor, so the bytes it compares are the bytes it overwrites. `intent`
+ * runs once every check and the byte comparison passed, right before the
+ * first write; when it throws nothing is written (SKIP.unrecorded). Answers
  * WRITTEN or a SKIP reason; throws only for a failure after the first write
  * call started (the file may then be damaged), keeping the first error.
  */
 export function rewriteFile(
-  { toplevel, path, blob, mode, fileMode },
+  { toplevel, path, blob, mode, fileMode, intent = () => {} },
   io = NODE_IO,
 ) {
   const full = join(toplevel, path);
@@ -755,6 +963,7 @@ export function rewriteFile(
       outcome = SKIP.execBit;
     else if (!lineEndingsOnly(readAll(io, fd, Number(stat.size)), blob))
       outcome = SKIP.differs;
+    else if (!intentRecorded(intent)) outcome = SKIP.unrecorded;
     else {
       started = true;
       let done = 0;
@@ -862,20 +1071,114 @@ function uncheckedNote(unchecked, say) {
   }
 }
 
-/** The CRLF-in-the-index list, split: a present file takes the renormalize
- *  hint, one missing from the working tree must be restored first (a
- *  renormalize of a deleted file fails). */
-function committedNotes(paths, unchecked, say) {
-  const absent = new Set(unchecked.absent);
-  const missing = paths.filter((p) => absent.has(p));
-  const present = paths.filter((p) => !absent.has(p));
-  if (present.length > 0) {
-    say(`${present.length} files have ${COMMITTED_NOTE}:`);
-    for (const line of allPathLines(present)) say(line);
+/** The CRLF-in-the-index paths as `[note, paths]` groups. The renormalize
+ *  hint is an allowlist, so a state nobody mapped fails closed: a path takes
+ *  it only with (a) a stage-0 entry and no unmerged stage, (b) no linked
+ *  folder on its path, (c) the `ls-files -v` tag `H`, (d) a regular file at
+ *  the working path, (e) a working-tree verdict of lf, crlf or mixed and (f)
+ *  the eol=lf rule. Any other path gets the note of its first failing
+ *  condition: unmerged; behind a linked folder; skip-worktree;
+ *  assume-unchanged; missing; not a regular file; binary working copy; no
+ *  eol=lf rule; anything else (an unmapped tag or verdict). The conditions
+ *  that change what a later command does come first, and each note handles
+ *  only its own. `state` is `{ rows: Map(path -> row), ruleMissing, stages,
+ *  tags, toplevel }`; throws on a path the stage answer lacks. */
+export function splitCommitted(paths, state, lstat = lstatSync) {
+  const ruleMissing = new Set(state.ruleMissing);
+  const groups = new Map(
+    [
+      COMMITTED_NOTE,
+      COMMITTED_UNMERGED_NOTE,
+      COMMITTED_LINKED_NOTE,
+      COMMITTED_SKIP_NOTE,
+      COMMITTED_ASSUME_NOTE,
+      COMMITTED_ABSENT_NOTE,
+      COMMITTED_NOT_FILE_NOTE,
+      COMMITTED_BINARY_NOTE,
+      COMMITTED_RULE_NOTE,
+      COMMITTED_OTHER_NOTE,
+    ].map((note) => [note, []]),
+  );
+  const missingCode = (err) =>
+    err?.code === "ENOENT" || err?.code === "ENOTDIR";
+  // `missing`, `file`, `notFile` or `other` (an lstat failure it cannot read).
+  const leaf = (path) => {
+    try {
+      return lstat(join(state.toplevel, path)).isFile() ? "file" : "notFile";
+    } catch (err) {
+      return missingCode(err) ? "missing" : "other";
+    }
+  };
+  // A parent folder that is not there is no link (the leaf reads missing);
+  // any other lstat failure is unknown (null).
+  const linked = (path) => {
+    try {
+      return redirectedParent(state.toplevel, path, lstat);
+    } catch (err) {
+      return missingCode(err) ? false : null;
+    }
+  };
+  const noteFor = (path) => {
+    if (!state.stages.stage0.has(path) || state.stages.unmerged.has(path)) {
+      if (!state.stages.unmerged.has(path)) {
+        throw new Error(
+          `${shownPath(path)} is missing from the ls-files -s answer`,
+        );
+      }
+      return COMMITTED_UNMERGED_NOTE;
+    }
+    const throughLink = linked(path);
+    if (throughLink === true) return COMMITTED_LINKED_NOTE;
+    if (throughLink !== false) return COMMITTED_OTHER_NOTE;
+    const tag = state.tags.get(path);
+    if (tag === "S" || tag === "s") return COMMITTED_SKIP_NOTE;
+    if (tag === "h") return COMMITTED_ASSUME_NOTE;
+    if (tag !== "H") return COMMITTED_OTHER_NOTE;
+    const found = leaf(path);
+    if (found === "missing") return COMMITTED_ABSENT_NOTE;
+    if (found === "notFile") return COMMITTED_NOT_FILE_NOTE;
+    if (found !== "file") return COMMITTED_OTHER_NOTE;
+    const verdict = state.rows.get(path)?.worktree;
+    if (verdict === "-text") return COMMITTED_BINARY_NOTE;
+    if (!["lf", "crlf", "mixed"].includes(verdict)) return COMMITTED_OTHER_NOTE;
+    if (ruleMissing.has(path)) return COMMITTED_RULE_NOTE;
+    return COMMITTED_NOTE;
+  };
+  for (const path of paths) groups.get(noteFor(path)).push(path);
+  return [...groups].filter(([, list]) => list.length > 0);
+}
+
+/** Prints `splitCommitted`'s groups; `{check}` in a note becomes the check
+ *  command as typed from the caller's folder. */
+function committedNotes(groups, script, say) {
+  for (const [note, paths] of groups) {
+    say(
+      `${paths.length} files have ${note.replace("{check}", `node ${script}`)}:`,
+    );
+    for (const line of allPathLines(paths)) say(line);
   }
-  if (missing.length > 0) {
-    say(`${missing.length} files have ${COMMITTED_ABSENT_NOTE}:`);
-    for (const line of allPathLines(missing)) say(line);
+}
+
+/** Stale records whose file differs from its recorded blob (`{ path, oid,
+ *  gone }`, `gone` when the blob left the object store): the ones with a blob
+ *  listed with the oid their printed command takes, the rest apart. */
+function staleNote(stale, convert, say) {
+  const tail = convert ? STALE_TAIL.convert : STALE_TAIL.check;
+  const kept = stale.filter((entry) => !entry.gone);
+  const gone = stale.filter((entry) => entry.gone);
+  if (kept.length > 0) {
+    say(`${kept.length} files ${STALE_NOTE}; ${tail}:`);
+    for (const { path, oid } of kept) {
+      say(`  ${shownPath(path)} (recorded blob ${oid})`);
+    }
+  }
+  if (gone.length > 0) {
+    say(`${gone.length} files ${STALE_GONE_NOTE}; ${tail}:`);
+    for (const { path, oid } of gone) {
+      say(
+        `  ${shownPath(path)} (recorded blob ${oid}, no longer in the object store)`,
+      );
+    }
   }
 }
 
@@ -890,7 +1193,10 @@ function interruptedNote(paths, say) {
   for (const line of allPathLines(paths)) say(line);
 }
 
-function checkTree(before, unchecked, script, say) {
+/** Check mode's listing; `committed` is `splitCommitted`'s answer, and
+ *  `blocked` (a journal names possibly damaged files) replaces the --convert
+ *  offer, which would refuse, with the restore-first line. */
+function checkTree(before, unchecked, committed, blocked, script, say) {
   const { checked, crlf, mixed, committedCrlf, binaryWorktree, ruleMissing } =
     before;
   const listed = crlf.length + mixed.length + committedCrlf.length;
@@ -905,13 +1211,14 @@ function checkTree(before, unchecked, script, say) {
     );
     for (const line of pathLines([...crlf, ...mixed])) say(line);
     // --convert refuses while the rule is missing, so it is not offered then.
-    if (ruleMissing.length === 0) {
+    if (ruleMissing.length === 0 && blocked) say(BLOCKED_OFFER);
+    else if (ruleMissing.length === 0) {
       say(
         `convert them with \`node ${script} --convert\` (agents: ask the owner)`,
       );
     }
   }
-  committedNotes(committedCrlf, unchecked, say);
+  committedNotes(committed, script, say);
   binaryNote(binaryWorktree, say);
   if (ruleMissing.length > 0) say(ruleNote(ruleMissing.length, listed));
   uncheckedNote(unchecked, say);
@@ -981,7 +1288,7 @@ function planRewrite(candidates, refreshable, read, skipped) {
     if (reasonFor(path) === null)
       refresh.push({ path, ...stages.stage0.get(path) });
   }
-  return { pending, refresh };
+  return { pending, refresh, marks, stages };
 }
 
 const SAME = "same";
@@ -1018,12 +1325,14 @@ function convertTree(
   hooks,
   io,
 ) {
-  const { say, warn } = io;
+  const { say, warn, script } = io;
   const { crlf, mixed, committedCrlf, ruleMissing } = before;
   let journalOnDisk = journal.entries !== null;
+  const recorder = journalRecorder(journal.path);
   // A journal problem at the end is a write problem: exit 1.
   const closeJournal = (entries) => {
-    if (!journalOnDisk && entries.length === 0) return true;
+    if (!journalOnDisk && !recorder.onDisk() && entries.length === 0)
+      return true;
     try {
       writeJournal(journal.path, entries);
       journalOnDisk = entries.length > 0;
@@ -1102,20 +1411,6 @@ function convertTree(
     if (found === SAME) refreshed.push(entry);
     else if (found === UNREAD) unread.push(entry.path);
   }
-  // Every planned file is on record before the first byte is written, so a
-  // run killed mid-write is named by the next one.
-  if (plan.pending.length > 0) {
-    try {
-      writeJournal(journal.path, plan.pending);
-      journalOnDisk = true;
-    } catch (err) {
-      warn(
-        `could not write the --convert journal ${shownPath(journal.path)}, so nothing was rewritten: ${err.message}`,
-      );
-      return 2;
-    }
-  }
-
   let problem = false;
   const written = [];
   const damaged = [];
@@ -1134,6 +1429,7 @@ function convertTree(
     }
     return unread.length > 0 || !closed ? Math.max(code, 1) : code;
   };
+  let recordError = null;
   for (const { path, mode, oid } of plan.pending) {
     hooks.beforeRewrite(path);
     let outcome;
@@ -1144,6 +1440,16 @@ function convertTree(
         blob: blobs.get(oid),
         mode,
         fileMode,
+        // On record only once the byte check passed: a file skipped as an
+        // edit is never named as possibly damaged.
+        intent: () => {
+          try {
+            recorder.record({ path, mode, oid });
+          } catch (err) {
+            recordError ??= err;
+            throw err;
+          }
+        },
       });
     } catch (err) {
       damaged.push({ path, err });
@@ -1151,6 +1457,12 @@ function convertTree(
     }
     if (outcome === WRITTEN) written.push(path);
     else skipped.set(path, outcome);
+  }
+  if (recordError !== null) {
+    problem = true;
+    warn(
+      `${JOURNAL_UNWRITABLE} ${shownPath(journal.path)} (${firstLine(String(recordError?.message ?? recordError))}); each file it could not record was left as it is`,
+    );
   }
   if (damaged.length > 0) {
     problem = true;
@@ -1160,7 +1472,9 @@ function convertTree(
     }
   }
 
-  const added = [...written, ...refreshed.map((entry) => entry.path)];
+  const refreshedPaths = refreshed.map((entry) => entry.path);
+  const added = [...written, ...refreshedPaths];
+  let latestStages = plan.stages;
   let addOk = true;
   if (added.length > 0) {
     hooks.beforeAdd(written);
@@ -1176,22 +1490,38 @@ function convertTree(
       warn(
         "their index entries still show them modified with an empty diff; run --convert again, which refreshes them:",
       );
-      for (const line of allPathLines(written)) warn(line);
+      for (const [label, paths] of [
+        ["rewritten files", written],
+        ["index refreshes", refreshedPaths],
+      ]) {
+        if (paths.length === 0) continue;
+        warn(`  ${label} (${paths.length}):`);
+        for (const line of allPathLines(paths)) warn(`  ${line}`);
+      }
     }
     // Read even after a failed add: git can stage some paths and fail on
     // others. The baseline is the plan's, taken before any write: stricter
     // than one recorded after the writes.
-    let stage0;
     try {
-      ({ stage0 } = stageEntries(readOk(read, STAGE_ARGS)));
+      latestStages = stageEntries(readOk(read, STAGE_ARGS));
     } catch (err) {
       warn(`the index could not be read after git add: ${err.message}`);
       return finish(1);
     }
+    const { stage0, unmerged } = latestStages;
     const planned = new Map(
       [...plan.pending, ...plan.refresh].map((entry) => [entry.path, entry]),
     );
+    // A cacheinfo restore would collapse a conflict's stages, so a path that
+    // became unmerged gets the conflict note instead.
+    const conflicted = added.filter((p) => unmerged.has(p));
+    if (conflicted.length > 0) {
+      problem = true;
+      warn(`${conflicted.length} ${CONFLICT_NOTE}:`);
+      for (const line of allPathLines(conflicted)) warn(line);
+    }
     const moved = added.filter((p) => {
+      if (unmerged.has(p)) return false;
       const now = stage0.get(p);
       const was = planned.get(p);
       return now === undefined || now.mode !== was.mode || now.oid !== was.oid;
@@ -1207,8 +1537,10 @@ function convertTree(
   }
 
   let after;
+  let afterRows;
   try {
-    after = classify(readTextRows(runGit));
+    afterRows = readTextRows(runGit);
+    after = classify(afterRows);
   } catch (err) {
     warn(`the listing could not be read after the rewrite: ${err.message}`);
     return finish(1);
@@ -1244,7 +1576,24 @@ function convertTree(
     warn(`${unexplained.length} files are still checked out CRLF or mixed:`);
     for (const line of pathLines(unexplained)) warn(line);
   }
-  committedNotes(after.committedCrlf, unchecked, say);
+  try {
+    committedNotes(
+      splitCommitted(after.committedCrlf, {
+        rows: new Map(afterRows.map((row) => [row.path, row])),
+        ruleMissing: after.ruleMissing,
+        stages: latestStages,
+        tags: plan.marks.tags,
+        toplevel,
+      }),
+      script,
+      say,
+    );
+  } catch (err) {
+    warn(
+      `the files with CRLF in the index could not be sorted: ${err.message}`,
+    );
+    problem = true;
+  }
   binaryNote(after.binaryWorktree, say);
   uncheckedNote(unchecked, say);
   const left =
@@ -1288,6 +1637,15 @@ export function run({
     return 2;
   }
   const convert = argv.length === 1;
+  // The first git command runs in `cwd` and the rest at the toplevel, so a
+  // relative location would name two places; refused, never resolved here.
+  const relativeVars = relativeLocationVars(env);
+  if (relativeVars.length > 0) {
+    warn(
+      `${relativeVars.join(", ")} ${relativeVars.length === 1 ? "holds" : "hold"} a relative path, which this script's git commands would read from two folders (yours and the repository's top folder); set each to an absolute path or unset it`,
+    );
+    return 2;
+  }
 
   const here = gitRunner(cwd, env, spawn);
   const inside = here(["rev-parse", "--is-inside-work-tree"], {
@@ -1344,8 +1702,13 @@ export function run({
     }
     interruptedNote(journal.damaged, say);
   }
+  // Stale records never block, and nothing is written for them here: the
+  // journal the next record call creates, or the final close, drops them.
+  staleNote(journal.stale, convert, say);
   const interrupted = (code) =>
-    journal.damaged.length > 0 ? Math.max(code, 1) : code;
+    journal.damaged.length > 0 || journal.stale.length > 0
+      ? Math.max(code, 1)
+      : code;
   let rows;
   try {
     rows = readTextRows(runGit);
@@ -1362,8 +1725,9 @@ export function run({
     for (const line of allPathLines(unchecked.unreadable)) warn(line);
     return 2;
   }
-  return convert
-    ? convertTree(
+  if (convert) {
+    return interrupted(
+      convertTree(
         rows,
         before,
         unchecked,
@@ -1372,9 +1736,35 @@ export function run({
         toplevel,
         journal,
         { rewrite, beforeRewrite, beforeAdd },
-        { say, warn },
-      )
-    : interrupted(checkTree(before, unchecked, script, say));
+        { say, warn, script },
+      ),
+    );
+  }
+  // Reads only, neither refreshes the index: the renormalize advice depends on
+  // each path's stages and `ls-files -v` tag.
+  let committed;
+  try {
+    committed = splitCommitted(before.committedCrlf, {
+      rows: new Map(rows.map((row) => [row.path, row])),
+      ruleMissing: before.ruleMissing,
+      stages: journal.stages ?? stageEntries(readOk(read, STAGE_ARGS)),
+      tags: markEntries(readOk(read, MARKS_ARGS)).tags,
+      toplevel,
+    });
+  } catch (err) {
+    warn(err.message);
+    return 2;
+  }
+  return interrupted(
+    checkTree(
+      before,
+      unchecked,
+      committed,
+      journal.damaged.length > 0,
+      script,
+      say,
+    ),
+  );
 }
 
 // Main-module detection by PATH comparison, not `import.meta.main`: that form
