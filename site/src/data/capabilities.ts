@@ -179,7 +179,7 @@ export const capabilities: Capability[] = [
   {
     group: "Branches & history",
     label:
-      "Pull request chip on branches that have one in the switcher — open, draft, merged or closed at a glance, and a click opens it",
+      "Pull request chip in the switcher on branches with a same-repo or local PR — open, draft, merged or closed at a glance, and a click opens it",
   },
   {
     group: "Branches & history",
@@ -326,7 +326,7 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label:
-      "Create finds a branch's already-open PR into the same base and links you to it (GitHub, GitLab & Bitbucket)",
+      "Create checks for a branch's already-open PR into the same base and links you to one it finds (GitHub, GitLab & Bitbucket)",
   },
   {
     group: "Pull requests & review",
@@ -1135,7 +1135,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Plan a task into an agent-ready issue (read-only outside opencode) — unmatched file paths flagged; file it locally, on GitHub or on GitLab",
+      "Plan a task into an agent-ready issue (read-only outside opencode) — cited file paths checked against the repo; file it locally, on GitHub or on GitLab",
   },
   {
     group: "AI · agents & sessions",

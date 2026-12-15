@@ -103,12 +103,12 @@ and the in-app user guide (`F1`) walks through each screen.
 
 ## Setup
 
-Only `git` is required. Each integration turns on once you're signed in to it.
+Only `git` is required; each integration needs what its row lists.
 
 | To use | You need |
 |---|---|
 | Any repository | `git` on your `PATH` |
-| GitHub: pull requests, Actions, issues, Projects | The [GitHub CLI](https://cli.github.com), signed in with `gh auth login`. Projects boards also need the `project` scope (`gh auth refresh -s project`). For GitHub Enterprise, run `gh auth login --hostname <host>`. |
+| GitHub: pull requests, Actions, issues, Projects | The [GitHub CLI](https://cli.github.com), signed in with `gh auth login`. Projects boards also need the `read:project` scope to view them and `project` to edit them (`gh auth refresh -s project`). For GitHub Enterprise, run `gh auth login --hostname <host>`. |
 | GitLab, including self-managed | The [GitLab CLI](https://gitlab.com/gitlab-org/cli), signed in with `glab auth login` (add `--hostname <host>` for self-managed). |
 | Bitbucket Cloud | An Atlassian API token, added under Settings → Accounts. |
 | Jira Cloud | A Jira project linked per repository (**Link Jira project…** in the repository menu), with its own Atlassian API token or your Bitbucket one. |

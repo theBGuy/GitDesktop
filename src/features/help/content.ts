@@ -267,8 +267,8 @@ your AI ignore patterns hide (see *AI & automations*).{{/ai}}
   starts tracking the selection despite the rule (a folder brings all of its ignored
   contents, which the confirm doesn't list one by one). **Remove rules** deletes
   the rules behind the selection from the file each sits in (a \`.gitignore\`,
-  \`.git/info/exclude\`, or your global Git excludes file, which every repository
-  reads); the files they matched are un-ignored unless another rule still covers them.
+  \`.git/info/exclude\`, or your global Git excludes file, which other repositories can
+  share); the files they matched are un-ignored unless another rule still covers them.
 
 ## Submodules
 
@@ -1725,8 +1725,8 @@ name and the app says why.
 
 The branch's own items read **Rename branch…** and **Delete branch…**, so the two pairs
 can't be confused; a deleted worktree leaves its branch behind, and **Delete branch…**
-un-disables once the worktree is gone. A branch with a pull request shows a chip under its
-name whose icon marks the pull request's state, and its context menu adds
+un-disables once the worktree is gone. A branch with a pull request (not from a fork)
+shows a chip under its name marking the pull request's state, and its context menu adds
 **View pull request #…** (**View merge request !…** on GitLab; **View local pull request**
 for a local one) to jump straight to it; clicking the chip opens it too. The dropdown's
 own action rows say why when one of them is unavailable. When you're in a linked
@@ -2280,7 +2280,7 @@ command palette's **Collapse or expand the comment box** toggles it too.
 
 Rendered Markdown follows GitHub's styling: a task list shows as checkboxes without
 bullets, and the two largest heading levels are underlined so a long description keeps
-its outline. A fenced code block that names its language is syntax-highlighted in about
+its outline. Language-tagged fenced code blocks are syntax-highlighted in about
 190 languages, using the same colors as diffs and blame in both light and dark themes.
 
 A description box in a dialog that creates an issue, pull request, discussion, Jira
@@ -2778,9 +2778,9 @@ when the fetch fails, and **Couldn't read upstream branches:** with the reason a
 **Retry** when the branches can't be read.
 
 Before it creates anything, the dialog checks whether the branch already has an open pull
-request into the base you picked, on GitHub, GitLab and Bitbucket alike. When it does,
-**Create** waits and a button naming the existing request opens it in your browser, so
-you land on the one that's already there.
+request into the base you picked, on GitHub, GitLab and Bitbucket alike. When it finds
+one, **Create** waits and a button naming the existing request opens it in your browser,
+so you land on the one that's already there.
 
 When a branch you renamed in this clone still tracks its old name on \`origin\`, and that
 name isn't \`origin\`'s default branch, **Create** also looks for a pull request open from
@@ -2990,15 +2990,15 @@ title and description, and the local PR's comments are posted on it in order (hi
 empty ones stay behind). The local PR closes with a link to its replacement. On a GitHub
 or GitLab repo the description and comment box complete **@** mentions and **#**
 references (**!** merge requests too on GitLab) like the hosted ones, and render them as
-links you can click through. Rename a branch in GitDesktop (in the app or through its
-MCP server) and open local PRs whose head or base used the old name follow it. The
-create dialog, **New local pull request**, opens its **Merge** and **Base** pickers the
-way the hosted **Create pull request** dialog does for a pull request within your own
-repository, with the same lines for an unchosen side, and counts the commits the merge
-would bring in against your local base branch. When the head branch is already in the
-base it says **Nothing to merge** and holds **Create local PR**; a count that can't be
-read says so and leaves **Create local PR** available. Merged and closed local PRs move
-to the **Merged** and **Closed** tabs.
+links you can click through. Rename a branch in GitDesktop (in the app{{ai}} or through
+its MCP server{{/ai}}) and open local PRs whose head or base used the old name follow
+it. The create dialog, **New local pull request**, opens its **Merge** and **Base**
+pickers the way the hosted **Create pull request** dialog does for a pull request within
+your own repository, with the same lines for an unchosen side, and counts the commits
+the merge would bring in against your local base branch. When the head branch is already
+in the base it says **Nothing to merge** and holds **Create local PR**; a count that
+can't be read says so and leaves **Create local PR** available. Merged and closed local
+PRs move to the **Merged** and **Closed** tabs.
 
 Its Conversation is the same **date-sorted activity feed** as the hosted PRs: it opens with
 a **created** marker, interleaves the branch's **pushed commits** (grouped, each short SHA
@@ -4541,9 +4541,9 @@ can widen what it does, so use another agent for a repository you don't trust.
 default agent) that explores the current repo and drafts an **agent-ready issue** —
 context, approach, affected files, acceptance criteria, and a test plan. It can ask
 clarifying questions; answer them and it refines the plan in the same conversation. File
-paths the plan cites in code spans are checked against the repo's tracked files (paths
-it proposes to create are skipped), and any that match none are listed in a warning
-above the plan's actions, so you can check them before filing. From a finished plan you
+paths the plan cites in code spans are checked against the repo's tracked files (spans
+on a line about creating something new are skipped); unmatched ones are listed in a
+warning above the plan's actions to check before filing. From a finished plan you
 can **file it as a local issue, or as a GitHub or GitLab issue** (the new-issue form
 opens filled in with the plan), or **hand it straight to an implementing session**. On
 opencode, the planner also loads the repository's own opencode config and plugins, which
