@@ -55,12 +55,13 @@ one only when you say so (Settings → Updates). To build from source, see
 
 - **The whole pull-request loop**: review, comment, approve, watch checks and
   merge on GitHub, GitLab and Bitbucket Cloud.
-- **Local pull requests**: review any two branches offline, then promote the
-  result to a real pull request in one click.
+- **Local pull requests**: review any two branches offline, then publish the
+  result as a real pull request, comments included.
 - **Issues where you work**: GitHub and GitLab issues in the app, Jira Cloud on
   any repository, plus GitHub Discussions and Projects boards.
 - **My work**: one inbox for your pull requests, review requests and issues
-  across every repository and forge.
+  across GitHub and GitLab, plus pull requests from your recent Bitbucket
+  repositories.
 - **Repository tabs**: keep the repositories you work in open above every
   screen, each one right where you left it.
 - **A GitHub Actions cockpit**: filter runs, follow jobs step by step, read
@@ -107,15 +108,15 @@ Only `git` is required. Each integration turns on once you're signed in to it.
 | To use | You need |
 |---|---|
 | Any repository | `git` on your `PATH` |
-| GitHub: pull requests, Actions, issues, Projects | The [GitHub CLI](https://cli.github.com), signed in with `gh auth login`. For GitHub Enterprise, run `gh auth login --hostname <host>`. |
+| GitHub: pull requests, Actions, issues, Projects | The [GitHub CLI](https://cli.github.com), signed in with `gh auth login`. Projects boards also need the `project` scope (`gh auth refresh -s project`). For GitHub Enterprise, run `gh auth login --hostname <host>`. |
 | GitLab, including self-managed | The [GitLab CLI](https://gitlab.com/gitlab-org/cli), signed in with `glab auth login` (add `--hostname <host>` for self-managed). |
 | Bitbucket Cloud | An Atlassian API token, added under Settings → Accounts. |
 | Jira Cloud | A Jira project linked per repository (**Link Jira project…** in the repository menu), with its own Atlassian API token or your Bitbucket one. |
 | AI features | A provider under Settings → AI (see below). |
 
-GitDesktop never stores your GitHub or GitLab tokens: those requests go
-through `gh` and `glab`. Settings → Accounts switches the active account per
-host.
+GitDesktop stores no GitHub or GitLab sign-in token: those requests go through
+`gh` and `glab`. An optional GitLab review-bot token is kept in the OS keychain.
+Settings → Accounts switches the active GitHub account per host.
 
 ## AI configuration
 
@@ -130,11 +131,12 @@ host.
 - **Instructions** shape AI generations and reviews: global ones in
   **Global instructions** under Settings → AI, alongside per-repository ones
   in `.gitdesktop/instructions.md`.
-- **Keep files out of AI context** with `.gitignore`-style patterns, globally in
-  **Excluded files** under Settings → AI or per repository in
+- **Keep files out of AI context** with `.gitignore`-style patterns,
+  globally in **Excluded files** under Settings → AI or per repository in
   `.gitdesktop/aiignore`. A changed file's context menu offers **Exclude from
   AI**, and the repository menu's **Manage files… → AI excluded** shows what
-  each rule hides.
+  each rule hides. An agentic review reads the repository itself, so these
+  patterns don't limit it.
 - **Hide AI features** (Settings → General) hides every AI surface, mutes AI
   notifications and pauses automations. Your configuration stays put for when
   you turn it back on.
@@ -167,8 +169,8 @@ process.
 - `src-tauri/src/git/`: typed Tauri commands over the system `git` (porcelain
   v2 parsing, per-repository locks, timeouts).
 - `src-tauri/src/forge/` and `src-tauri/src/github/`: GitHub through `gh`,
-  GitLab through `glab`, and Bitbucket and Jira over their REST APIs, all
-  mapped onto the same models.
+  GitLab through `glab` and Bitbucket over its REST API, all mapped onto the
+  same models; Jira, also over REST, keeps models of its own.
 - `src-tauri/src/agent.rs` and `sessions.rs`: drive the coding-agent CLIs for
   keyless AI, agent sessions and CI debugging.
 - `src-tauri/src/mcp_server/`: the MCP server that exposes a repository to

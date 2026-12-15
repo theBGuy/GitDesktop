@@ -179,7 +179,7 @@ export const capabilities: Capability[] = [
   {
     group: "Branches & history",
     label:
-      "Pull request chip on each branch in the switcher — open, draft, merged or closed at a glance, and a click opens it",
+      "Pull request chip on branches that have one in the switcher — open, draft, merged or closed at a glance, and a click opens it",
   },
   {
     group: "Branches & history",
@@ -628,7 +628,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "My work — one cross-repo inbox of your open GitHub PRs and issues, GitLab MRs and issues, and Bitbucket PRs",
+      "My work — one cross-repo inbox of your open GitHub PRs and issues, GitLab MRs and issues, and PRs from your recent Bitbucket repositories",
     ai: false,
     highlight: true,
   },
@@ -711,7 +711,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Manage tracked & ignored files — untrack without deleting, see the rule behind each ignored file, then force-add it or remove the rule",
+      "Manage tracked & ignored files — untrack without deleting, see the rule behind each ignored file or folder, then force-add it or remove the rule",
   },
   {
     group: "Repository & workspace",
@@ -863,7 +863,7 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "GitHub-style rendered Markdown — task-list checkboxes & code blocks highlighted in ~190 languages, in the same colors as diffs",
+      "GitHub-style rendered Markdown — task-list checkboxes & language-tagged code blocks highlighted in ~190 languages, in the same colors as diffs",
   },
   {
     group: "Keyboard & Markdown",
@@ -977,7 +977,7 @@ export const capabilities: Capability[] = [
     group: "AI · generate & review",
     ai: true,
     label:
-      "Reviews keep running in the background, and finish after you close the window with 'Keep running in the tray when the window is closed' on",
+      "Reviews keep running in the background, and finish after you close the window while 'Keep running in the tray when the window is closed' is on (the default)",
   },
   {
     group: "AI · generate & review",
@@ -1006,7 +1006,7 @@ export const capabilities: Capability[] = [
     group: "AI · generate & review",
     ai: true,
     label:
-      "AI ignore patterns — .gitignore syntax, keeping chosen files out of generation and review",
+      "AI ignore patterns — .gitignore syntax, keeping chosen files out of generation and non-agentic reviews",
   },
   {
     group: "AI · generate & review",
@@ -1100,7 +1100,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Best-of-N (opt-in) — run one task across agents/models and keep the best, with a cost estimate from your past sessions and a running total",
+      "Best-of-N (opt-in) — run one task across agents/models and keep the best, with a cost estimate from past sessions that recorded one and a running total where agents report cost",
   },
   {
     group: "AI · agents & sessions",
@@ -1135,7 +1135,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Plan a task into an agent-ready issue (read-only) — unmatched file paths flagged; file it locally, on GitHub or on GitLab",
+      "Plan a task into an agent-ready issue (read-only outside opencode) — unmatched file paths flagged; file it locally, on GitHub or on GitLab",
   },
   {
     group: "AI · agents & sessions",

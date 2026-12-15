@@ -42,10 +42,10 @@ follow-up. This project keeps four documentation surfaces, and they are ONE conc
 a change that leaves any of them stale is one gap with several locations, not one
 gap per file.
 
-1. **`README.md`** — the overview, not the catalog: update it only when a change
-   adds, retires or reshapes a headline capability (a one-line bullet under
-   *Highlights*) or changes setup, requirements or AI configuration. Most changes
-   leave it alone, and a feature without a README bullet is not a documentation gap.
+1. **`README.md`** — the overview, not the catalog: update it only when a change adds,
+   retires or reshapes a headline capability (a one-line bullet under *Highlights*) or
+   changes setup, requirements or AI configuration. Most changes leave it alone: only a
+   headline capability needs a README bullet.
 2. **Marketing site** — add the capability to `site/src/data/capabilities.ts`, the
    single source of truth for the catalog (`ai: true` only for AI features;
    `highlight: true` to surface it on the home page). Then add or extend a

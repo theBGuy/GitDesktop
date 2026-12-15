@@ -45,7 +45,7 @@ A few things to know up front:
   Actions, and repository settings appear once \`gh\` is installed and you've signed in —
   from inside the app (**Settings → Accounts**, or the **Sign in** button right on the
   Pull Requests / Issues tabs), or from a terminal with \`gh auth login\`. There's no
-  separate GitDesktop sign-in, and the app never stores your tokens. Plain Git
+  separate GitDesktop sign-in, and the app never stores your GitHub tokens. Plain Git
   (clone/fetch/pull/push) works against any remote without GitHub.
 - **GitHub Enterprise works too.** GitDesktop follows \`gh\`, which detects each repo's
   host from its remote — so sign in to your Enterprise server with
@@ -262,11 +262,13 @@ your AI ignore patterns hide (see *AI & automations*).{{/ai}}
 - **Tracked** lists the files Git tracks. **Untrack** takes a file committed by mistake
   out of Git while it stays on disk, and adds an anchored rule to \`.gitignore\` so it
   isn't picked up again.
-- **Ignored** lists every ignored file with the rule responsible: the file and line the
-  rule sits on, and its pattern. **Force-add** starts tracking the selection despite the
-  rule (a folder brings all of its ignored contents, listed before you confirm). **Remove
-  rules** deletes the rules behind the selection from their \`.gitignore\` files, which
-  un-ignores every file those rules matched across the repository.
+- **Ignored** lists ignored files with the rule responsible: the file and line the rule
+  sits on, and its pattern; a folder Git ignores whole shows as one row. **Force-add**
+  starts tracking the selection despite the rule (a folder brings all of its ignored
+  contents, which the confirm doesn't list one by one). **Remove rules** deletes
+  the rules behind the selection from the file each sits in (a \`.gitignore\`,
+  \`.git/info/exclude\`, or your global Git excludes file, which every repository
+  reads); the files they matched are un-ignored unless another rule still covers them.
 
 ## Submodules
 
@@ -2982,21 +2984,21 @@ A **local PR** is the same review workflow against any two branches with **no re
 all** — describe it in Markdown, comment, label, approve, close or reopen (posting your
 drafted comment alongside), and merge locally. Local PRs are private to you and never
 written into the repo. When you're ready, **promote** a local PR to a real pull request
-on GitHub or Bitbucket, or a merge request on GitLab, in one click: the branch is pushed,
-the request opens with the same title and description, and the local PR's comments are
-posted on it in order (hidden and empty ones stay behind). The local PR closes with a
-link to its replacement.
-On a GitHub or GitLab repo the description and comment box complete **@** mentions and
-**#** references (**!** merge requests too on GitLab) like the hosted ones, and render
-them as links you can click through. Rename a branch in GitDesktop (in the app or through
-its MCP server) and open local PRs whose head or base used the old name follow it.
-The create dialog, **New local pull request**, opens its **Merge** and **Base** pickers the
+on GitHub or Bitbucket, or a merge request on GitLab: **Publish to …** asks first, with
+a **Create as draft** option, then the branch is pushed, the request opens with the same
+title and description, and the local PR's comments are posted on it in order (hidden and
+empty ones stay behind). The local PR closes with a link to its replacement. On a GitHub
+or GitLab repo the description and comment box complete **@** mentions and **#**
+references (**!** merge requests too on GitLab) like the hosted ones, and render them as
+links you can click through. Rename a branch in GitDesktop (in the app or through its
+MCP server) and open local PRs whose head or base used the old name follow it. The
+create dialog, **New local pull request**, opens its **Merge** and **Base** pickers the
 way the hosted **Create pull request** dialog does for a pull request within your own
 repository, with the same lines for an unchosen side, and counts the commits the merge
 would bring in against your local base branch. When the head branch is already in the
 base it says **Nothing to merge** and holds **Create local PR**; a count that can't be
-read says so and leaves **Create local PR** available. Merged and closed local PRs move to
-the **Merged** and **Closed** tabs.
+read says so and leaves **Create local PR** available. Merged and closed local PRs move
+to the **Merged** and **Closed** tabs.
 
 Its Conversation is the same **date-sorted activity feed** as the hosted PRs: it opens with
 a **created** marker, interleaves the branch's **pushed commits** (grouped, each short SHA
@@ -4538,14 +4540,14 @@ can widen what it does, so use another agent for a repository you don't trust.
 **Plan a task** runs a read-only agent (the picker opens on your **Settings → AI**
 default agent) that explores the current repo and drafts an **agent-ready issue** —
 context, approach, affected files, acceptance criteria, and a test plan. It can ask
-clarifying questions; answer them and it refines the plan in the same conversation.
-The cited file paths are checked against the repo's tracked files, and any that match
-no real file are listed in a warning above the plan's actions, so you can check them
-before filing. From a finished plan you can **file it as a local issue, or as a GitHub
-or GitLab issue** (the new-issue form opens filled in with the plan), or **hand it
-straight to an implementing session**. On opencode, the planner also loads the
-repository's own opencode config and plugins, which can take it past read-only, so use
-another agent for a repository you don't trust.
+clarifying questions; answer them and it refines the plan in the same conversation. File
+paths the plan cites in code spans are checked against the repo's tracked files (paths
+it proposes to create are skipped), and any that match none are listed in a warning
+above the plan's actions, so you can check them before filing. From a finished plan you
+can **file it as a local issue, or as a GitHub or GitLab issue** (the new-issue form
+opens filled in with the plan), or **hand it straight to an implementing session**. On
+opencode, the planner also loads the repository's own opencode config and plugins, which
+can take it past read-only, so use another agent for a repository you don't trust.
 
 ## Delegate a task
 
@@ -4781,11 +4783,11 @@ squash (**Squash** unchecked, or no commits yet) and git is certain to refuse
 removing the worktree. If something there can't be stopped, the worktree and its
 branch stay as they are and the app says why.
 
-**A container that's still running.** A container session's container can outlive its
-shell. When you open the terminal and one is still up, the **Terminal** button offers
-**Reconnect**, which opens a new shell in it and leaves its server and published ports
-as they are, or **Stop container**, which frees the ports. The dock's restart button
-reconnects the same way, and its **Stop** stops the container.
+**A container that's still running.** A session's container can keep running after its
+shell exits. When you open the terminal and one is still up, the **Terminal** button
+offers **Reconnect**, which opens a new shell in it and leaves its server and published
+ports as they are, or **Stop container**, which frees the ports. The dock's restart
+button reconnects the same way, and its **Stop** stops the container.
 
 **Per session.** You don't have to take that default. The composer's **Options** popover
 carries an **Isolation** control (**Worktree** or **Container**) for the session you're
@@ -5418,18 +5420,18 @@ Sections:
 - **External editor / Terminal** — auto-detected, point at any executable, or set a full
   custom terminal command with a \`{path}\` placeholder (for multiplexers, wrappers, or a
   terminal the detection doesn't know). These power the "Open in…" actions throughout the app.
-- **About** — app, OS, and component versions, a **health check** for your installed tools
-  (Git, the GitHub / GitLab CLIs{{ai}}, and the Claude Code / Codex / Copilot / opencode
-  agents{{/ai}}) that flags anything missing (and warns when Git or the GitHub CLI is
-  older than a feature needs), with an **Install** link for a missing tool and an
-  **Update** link for one that is too old. Each installed tool shows its version and the
-  path GitDesktop found it at, and the GitHub and GitLab CLIs{{ai}}, Claude Code and
-  Codex{{/ai}} also show their sign-in state. The panel shows the window's live
-  position, size and display too, with a button that copies the coordinates.
-  **Re-check** runs the health check again and has the app reload the data it
-  had cached; use it after installing a tool so GitDesktop looks for it afresh without
-  waiting for each screen's own refresh. On macOS and Linux it also forgets which tools
-  your login shell couldn't find, so they are looked up again.
+- **About** — app, OS, and component versions, a **health check** for your installed
+  tools (Git, the GitHub / GitLab CLIs{{ai}}, and the Claude Code / Codex / Copilot /
+  opencode agents{{/ai}}) that flags anything missing (and warns when Git or the GitHub
+  CLI is older than a feature needs), with an **Install** link for a missing tool and an
+  **Update** link for one that is too old. Each installed tool shows its version (when
+  it reports one) and the path GitDesktop found it at, and the GitHub and GitLab
+  CLIs{{ai}}, Claude Code and Codex{{/ai}} also show their sign-in state. The panel
+  shows the window's live position, size and display too, with a button that copies the
+  coordinates. **Re-check** runs the health check again and has the app reload the data
+  it had cached; use it after installing a tool so GitDesktop looks for it afresh
+  without waiting for each screen's own refresh. On macOS and Linux it also forgets
+  which tools your login shell couldn't find, so they are looked up again.
 
 ## Staying up to date
 

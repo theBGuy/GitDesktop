@@ -79,10 +79,10 @@ Linux, macOS, and Windows.
   `site/src/data/capabilities.ts` and the in-app guide
   (`src/features/help/content.ts`). The README is an overview: it changes only
   for a headline capability (a one-line *Highlights* bullet) or a setup,
-  requirements or AI-configuration change, so a feature without a README bullet
-  is not a finding. When existing behavior changes, search README, `site/`, and
-  the help content for the feature's old phrasing — stale copies of the same
-  claim hide across all three surfaces.
+  requirements or AI-configuration change, so a feature that is not a headline
+  capability needs no README bullet. When existing behavior changes, search
+  README, `site/`, and the help content for the feature's old phrasing — stale
+  copies of the same claim hide across all three surfaces.
 - **PR hygiene**: the title is a Conventional Commit with scope
   (`feat(pulls): …`). Compare the PR description against the diff and flag
   overclaims — a described cache, guard, or behavior that the code doesn't
