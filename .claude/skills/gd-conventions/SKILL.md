@@ -200,19 +200,26 @@ paths per reason, then +N more), in the script's words:
 - "could not open it for writing (held by another program, or read-only)"
 
 It also lists files with CRLF in the index (committed, or staged), each
-renormalized with `git --literal-pathspecs add --renormalize -- <path>` in a
-commit of its own, files a failed write may have damaged, each restored with
-`git --literal-pathspecs checkout -- <path>`, and index entries that changed
-between its plan and its add (an edit saved meanwhile), each checked with
-`git --literal-pathspecs diff --cached -- <path>` and restored with
-`git update-index --cacheinfo <mode>,<oid>,<path>`. It refuses before any
-write when the `.gitattributes` rules in effect do not set eol=lf (merge an
-up-to-date master first), and it also stops before any write when a git read
-fails or git could not read a tracked file in the working tree. Close
-editors and other git tools before `--convert`: like git checkout, it cannot
-protect a file or index entry that something else changes while it runs.
-Never run `--convert` yourself, never convert line endings yourself and
-never build LF-normalized copies.
+renormalized with `git add --renormalize -- ':(top,literal)<path>'` in a
+commit of its own (one missing from the working tree is restored first with
+`git checkout -- ':(top,literal)<path>'`, or deleted in a commit), tracked
+text files whose working copy holds binary content (a NUL, or a lone CR),
+each compared with `git diff -- ':(top,literal)<path>'`, files a failed write
+may have damaged, each restored with `git checkout -- ':(top,literal)<path>'`,
+and index entries that changed between its plan and its add (an edit saved
+meanwhile), each checked with `git diff --cached -- ':(top,literal)<path>'`
+and restored with `git update-index --add --cacheinfo <mode>,<oid>,<path>`.
+Every printed path is root-relative, and the `:(top,literal)` forms name it
+from any folder. `--convert` keeps a journal in the git folder while it
+rewrites; after an interrupted run, the next run names any file the
+interruption may have damaged and how to restore it, and `--convert` refuses
+until it is restored. It refuses before any write when the `.gitattributes`
+rules in effect do not set eol=lf (merge an up-to-date master first), and it
+also stops before any write when a git read fails or git could not read a
+tracked file in the working tree. Close editors and other git tools before
+`--convert`: like git checkout, it cannot protect a file or index entry that
+something else changes while it runs. Never run `--convert` yourself, never
+convert line endings yourself and never build LF-normalized copies.
 `biome lint` is NOT a gate — it skips the formatter and assist layers
 `biome ci` enforces (a measured false clean, three CI reds).
 
