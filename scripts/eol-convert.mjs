@@ -24,10 +24,12 @@
 // --convert refuses until it is restored. A record whose index entry changed
 // since is compared with its recorded blob and listed only when the file
 // differs from it; it never blocks, and the next --convert's journal drops it.
-// A relative git location variable (GIT_DIR and the like) is refused: the
-// first git command runs in the caller's folder and the rest at the toplevel.
+// A relative git location variable (GIT_DIR and the like) is refused: both
+// discovery commands (`rev-parse --is-inside-work-tree` and `--show-toplevel`)
+// run in the caller's folder and every later one at the toplevel.
 // Printed recovery commands use `:(top,literal)` pathspecs, which name a
-// root-relative path from any folder.
+// root-relative path from any folder; a pathspec switch set in the caller's
+// shell can change what they match, so it is named before the notes.
 // Every git command after `rev-parse --show-toplevel` runs at the toplevel, and
 // the listings name the `:/` pathspec: a relative pathspec from a subfolder
 // would list that folder alone.
@@ -200,26 +202,32 @@ const COMMITTED_NOTE =
   "CRLF in the index (committed, or staged); --convert cannot fix these: renormalize each in a commit of its own with `git add --renormalize -- ':(top,literal)<path>'`, which stages the whole working file, so commit or stash any other edit to that file first";
 // Every other CRLF-in-the-index path gets one of these (see `splitCommitted`):
 // each names one condition and the one step for it, then the re-check
-// (`{check}` becomes `node <script>`), which names the next one; a note never
-// routes through another condition, since each changes what a later command
-// does. `git update-index` takes paths from the current folder, not
-// pathspecs, so its notes say to run it from the top folder.
+// (`{check}` becomes `node <script>` from the caller's folder, `{topcheck}`
+// from the top folder), which names the next one; a note never routes through
+// another condition, since each changes what a later command does. `git
+// update-index` and `git check-attr` take paths from the current folder, not
+// pathspecs, so their notes say to run them from the top folder.
 const COMMITTED_UNMERGED_NOTE =
   "CRLF in the index but are unmerged; finish the merge (resolve each conflict and commit), then run `{check}` again";
 const COMMITTED_LINKED_NOTE =
   "CRLF in the index but a folder on their path is a symbolic link or junction (git refuses a path beyond a symbolic link and follows a junction outside the tree), so no git command is safe for them; replace the link with a real folder, then run `{check}` again";
 const COMMITTED_SKIP_NOTE =
-  "CRLF in the index but are marked skip-worktree, which hides their edits from git diff and git stash; from the repository's top folder clear the bit with `git update-index --no-skip-worktree -- <path>`, then run `{check}` again";
+  "CRLF in the index but are marked skip-worktree, which hides their edits from git diff and git stash; from the repository's top folder clear the bit with `git update-index --no-skip-worktree -- <path>`, then run `{topcheck}` there";
 const COMMITTED_ASSUME_NOTE =
-  "CRLF in the index but are marked assume-unchanged, which hides their edits from git diff and git stash; from the repository's top folder clear the bit with `git update-index --no-assume-unchanged -- <path>`, then run `{check}` again";
+  "CRLF in the index but are marked assume-unchanged, which hides their edits from git diff and git stash; from the repository's top folder clear the bit with `git update-index --no-assume-unchanged -- <path>`, then run `{topcheck}` there";
 const COMMITTED_ABSENT_NOTE =
   "CRLF in the index but are missing from the working tree; restore each with `git checkout -- ':(top,literal)<path>'` (or delete it in a commit), then run `{check}` again";
-const COMMITTED_NOT_FILE_NOTE =
-  "CRLF in the index but are a folder or link in the working tree; restore each with `git checkout -- ':(top,literal)<path>'` (which deletes the folder and everything in it, so move out anything you need first), or delete it in a commit, then run `{check}` again";
+// A checkout would delete whatever stands in the way (git's create_directories
+// unlinks a file where a folder belongs), so obstructions get no checkout.
+const COMMITTED_OBSTRUCTED_NOTE =
+  "CRLF in the index but something is in the way on their path (a checkout would delete it and everything in it); move it out of the way, then run `{check}` again";
 const COMMITTED_BINARY_NOTE =
   "CRLF in the index but their working copy holds binary content (see the binary list), which a renormalize would stage as it is; fix the content first, then run `{check}` again";
-const COMMITTED_RULE_NOTE =
-  "CRLF in the index but the .gitattributes rules in effect do not set eol=lf for them; merge an up-to-date master that carries `* text=auto eol=lf`, then run `{check}` again";
+// Both causes, since the listing cannot tell them apart: a per-pattern
+// `eol=lf` rule elsewhere in the tree looks the same as the root rule.
+const RULE_REMEDY =
+  "if this branch lacks the `* text=auto eol=lf` line, merge an up-to-date master that carries it; if it has the line, a later .gitattributes line overrides it for these paths (from the repository's top folder, `git check-attr text eol -- <path>` shows what applies), so remove or change that override";
+const COMMITTED_RULE_NOTE = `CRLF in the index but the .gitattributes rules in effect do not set eol=lf for them; ${RULE_REMEDY}, then run \`{check}\` again`;
 const COMMITTED_OTHER_NOTE =
   "CRLF in the index but are in a state this script does not map; look at each with `git ls-files -s -v --eol -- ':(top,literal)<path>'`, then run `{check}` again";
 const BINARY_NOTE =
@@ -229,7 +237,7 @@ const CONFLICT_NOTE =
 // `git diff` would compare with the new index entry, which may hold the
 // damage itself, so the recorded blob is shown by its oid.
 const STALE_NOTE =
-  "named in the --convert journal have an index entry that changed since the interrupted run and differ from the content that run recorded, so they may be damaged; compare each with its recorded content, `git cat-file -p <oid>`";
+  "named in the --convert journal have an index entry that changed since the interrupted run and differ from the content that run recorded, so they may be damaged; compare each with its recorded content, `git --no-replace-objects cat-file -p <oid>`";
 const STALE_GONE_NOTE =
   "named in the --convert journal have an index entry that changed since the interrupted run, and the content that run recorded is no longer in the object store, so they may be damaged; check each by hand";
 // The drop happens only once a --convert gets past its refusals.
@@ -244,8 +252,25 @@ const DAMAGED_NOTE =
   "failed partway through the rewrite and may be damaged; restore each with `git checkout -- ':(top,literal)<path>'`";
 const MOVED_NOTE =
   "index entries changed between the plan and git add (an edit saved meanwhile, or another git command); check each with `git diff --cached -- ':(top,literal)<path>'`, then restore its planned entry with `git update-index --add --cacheinfo <mode>,<oid>,<path>`";
-const INTERRUPTED_NOTE =
-  "may have been damaged by an interrupted --convert; check each with `git diff -- ':(top,literal)<path>'` and restore it with `git checkout -- ':(top,literal)<path>'`";
+// Journal recovery, by what `pathState` finds at each damaged record's path:
+// only a present file or a missing one gets a checkout.
+const INTERRUPTED_NOTES = Object.freeze({
+  file: "may have been damaged by an interrupted --convert; check each with `git diff -- ':(top,literal)<path>'`, copy out any edit you want to keep (the checkout discards every change to the file, including edits made after that run), then restore it with `git checkout -- ':(top,literal)<path>'`",
+  missing:
+    "may have been damaged by an interrupted --convert and are missing from the working tree; restore each with `git checkout -- ':(top,literal)<path>'`",
+  obstructed:
+    "may have been damaged by an interrupted --convert, but something is in the way on their path (a checkout would delete it and everything in it); move it out of the way, then run `{check}` again",
+  linked:
+    "may have been damaged by an interrupted --convert, but a folder on their path is a symbolic link or junction, so no git command is safe for them; replace the link with a real folder, then run `{check}` again",
+  unknown:
+    "may have been damaged by an interrupted --convert, but their path could not be read; check each by hand, then run `{check}` again",
+});
+// Measured: GIT_LITERAL_PATHSPECS turns the printed `:(top,literal)` magic
+// off and GIT_ICASE_PATHSPECS widens it to case variants.
+const PATHSPEC_WARNING = Object.freeze({
+  one: "is set in this shell and can change what the printed pathspecs match; unset it before running them",
+  many: "are set in this shell and can change what the printed pathspecs match; unset them before running them",
+});
 
 /** This script's path from `cwd`, with forward slashes, as a caller types it. */
 export function scriptFrom(cwd) {
@@ -259,14 +284,14 @@ function usage(script) {
     "  --convert  owner only: rewrite each such file to its index content (LF) when they differ only in line endings, then git add exactly those files (and files already LF whose index entry is stale)",
     "  close editors and other git tools before --convert: like git checkout, it cannot protect a file or index entry that something else changes while it runs",
     "  exit codes: 0 every checked text file is LF; 1 files still CRLF or mixed, files left as they are (any skip), files with CRLF in the index, text files holding binary content, files an interrupted --convert may have damaged (a stale record counts only when its file differs from the recorded content), or a write or refresh problem; 2 refused or could not run, before any write",
-    "  --convert keeps a journal in the git folder, recording each file right before it rewrites it; after an interrupted run, the next run names any file the interruption may have damaged, and --convert refuses until it is restored",
+    "  --convert keeps a journal in the git folder, recording each file right before it rewrites it; after an interrupted run, the next run names any file the interruption may have damaged, and --convert refuses until it is restored; a stale record (its index entry changed since) is advisory and is dropped once a --convert gets past its checks",
     "  GIT_DIR and the other git location variables must hold an absolute path (or be unset)",
     `  lists of files left as they are show at most ${MAX_PATHS} paths, then +N more; lists of files that need your action show every path`,
   ];
 }
 
 function ruleNote(missing, listed) {
-  return `the .gitattributes rules in effect do not set eol=lf for ${missing} of the ${listed} files listed above; merge an up-to-date master that carries \`* text=auto eol=lf\` into this branch, then convert`;
+  return `the .gitattributes rules in effect do not set eol=lf for ${missing} of the ${listed} files listed above; ${RULE_REMEDY}, then convert`;
 }
 
 /** A copy of `env` for every git child, its names matched in any casing
@@ -297,12 +322,86 @@ export function relativeLocationVars(env) {
     if (!LOCATION_ENV.has(upper) || typeof value !== "string" || value === "")
       continue;
     const entries = LOCATION_LIST_ENV.has(upper)
-      ? value.split(delimiter).map((entry) => entry.replace(/^"/, ""))
+      ? alternateEntries(value)
       : [value];
-    if (entries.some((entry) => entry !== "" && !isAbsolute(entry)))
+    if (
+      entries === null ||
+      entries.some((entry) => entry !== "" && !isAbsolute(entry))
+    )
       names.push(name);
   }
   return names;
+}
+
+const C_ESCAPES = Object.freeze({
+  a: "\x07",
+  b: "\b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+  '"': '"',
+  "\\": "\\",
+});
+
+/** `GIT_ALTERNATE_OBJECT_DIRECTORIES`' entries as git documents them: split on
+ *  the platform's path delimiter, an entry that begins with `"` being a
+ *  C-style quoted path (backslash escapes, the delimiter literal inside it).
+ *  Null for a quoted entry that does not close, holds an escape git does not
+ *  know, or is followed by anything but the delimiter (refused, fail
+ *  closed). */
+export function alternateEntries(value) {
+  const entries = [];
+  let at = 0;
+  while (at <= value.length) {
+    if (value[at] !== '"') {
+      const end = value.indexOf(delimiter, at);
+      entries.push(value.slice(at, end === -1 ? value.length : end));
+      if (end === -1) break;
+      at = end + 1;
+      continue;
+    }
+    let path = "";
+    let i = at + 1;
+    for (;;) {
+      if (i >= value.length) return null;
+      const c = value[i];
+      if (c === '"') break;
+      if (c !== "\\") {
+        path += c;
+        i += 1;
+        continue;
+      }
+      const next = value[i + 1] ?? "";
+      const octal = /^[0-3][0-7]{2}/.exec(value.slice(i + 1, i + 4));
+      if (octal !== null) {
+        path += String.fromCharCode(Number.parseInt(octal[0], 8));
+        i += 4;
+      } else if (Object.hasOwn(C_ESCAPES, next)) {
+        path += C_ESCAPES[next];
+        i += 2;
+      } else return null;
+    }
+    entries.push(path);
+    at = i + 1;
+    if (at === value.length) break;
+    if (value[at] !== delimiter) return null;
+    at += 1;
+  }
+  return entries;
+}
+
+/** The pathspec switches set (non-empty) in `env`, as `env` spells them. */
+export function pathspecVars(env) {
+  return Object.entries(env)
+    .filter(
+      ([name, value]) =>
+        PATHSPEC_ENV.has(name.toUpperCase()) &&
+        typeof value === "string" &&
+        value !== "",
+    )
+    .map(([name]) => name);
 }
 
 /** The toplevel from `git rev-parse --show-toplevel`'s stdout: exactly one
@@ -667,6 +766,38 @@ export function redirectedParent(toplevel, path, lstat = lstatSync) {
   return false;
 }
 
+/**
+ * What stands at `path` (root-relative), walking its components with `lstat`:
+ * `{ state, at }`, `at` the component that decided it. `file` (every ancestor
+ * a real folder, the leaf a regular file); `missing` (the leaf is absent, and
+ * every ancestor that exists is a real folder); `linked` (an ancestor is a
+ * symbolic link or junction); `obstructed` (an ancestor exists and is not a
+ * folder); `notFile` (the leaf exists and is not a regular file); `unknown`
+ * (any other lstat failure). Every recovery note routes through it, since a
+ * checkout deletes whatever is `obstructed` or `notFile`.
+ */
+export function pathState(toplevel, path, lstat = lstatSync) {
+  const parts = path.split("/");
+  let at = toplevel;
+  for (const [i, part] of parts.entries()) {
+    at = join(at, part);
+    const shown = parts.slice(0, i + 1).join("/");
+    let stat;
+    try {
+      stat = lstat(at);
+    } catch (err) {
+      return err?.code === "ENOENT"
+        ? { state: "missing", at: shown }
+        : { state: "unknown", at: shown };
+    }
+    const leaf = i === parts.length - 1;
+    if (stat.isSymbolicLink() && !leaf) return { state: "linked", at: shown };
+    if (leaf) return { state: stat.isFile() ? "file" : "notFile", at: shown };
+    if (!stat.isDirectory()) return { state: "obstructed", at: shown };
+  }
+  return { state: "unknown", at: path };
+}
+
 const journalRecord = ({ path, mode, oid }) =>
   Buffer.from(`${mode} ${oid}\t${path}\0`);
 
@@ -716,24 +847,22 @@ export function parseJournal(bytes) {
   return entries;
 }
 
-/** Whether a journal entry's working file equals its planned blob apart from
- *  CRLF pairs; absent, unreadable, behind a linked folder, not a regular file
- *  or a missing blob all answer false (possibly damaged). */
-function journalIntact({ path }, blob, toplevel) {
-  if (blob === undefined) return false;
+/** Whether a journal entry's working file (`found`, its `pathState`) equals
+ *  its planned blob apart from CRLF pairs; anything but a readable `file`, or
+ *  a missing blob, answers false (possibly damaged). */
+function journalIntact({ path }, blob, toplevel, found) {
+  if (blob === undefined || found.state !== "file") return false;
   try {
-    if (redirectedParent(toplevel, path)) return false;
-    const full = join(toplevel, path);
-    if (!lstatSync(full).isFile()) return false;
-    return lineEndingsOnly(readFileSync(full), blob);
+    return lineEndingsOnly(readFileSync(join(toplevel, path)), blob);
   } catch {
     return false;
   }
 }
 
 /** `{ path, entries, damaged, stale, stages }`: where the journal goes, its
- *  entries (null when there is none), the paths an interrupted run may have
- *  damaged, the stale `{ path, oid }` entries that differ from their recorded
+ *  entries (null when there is none), the `{ path, state, at }` entries an
+ *  interrupted run may have damaged (`pathState`'s answer, which picks the
+ *  recovery note), the stale `{ path, oid }` entries that differ from their recorded
  *  blob, and the `stageEntries` it read (null when it read none). A record is
  *  stale when its path is unmerged or its stage-0 entry is gone or other than
  *  the record's: no checkout restores the recorded blob, so it never blocks,
@@ -769,7 +898,8 @@ function readJournal(read, toplevel) {
   const damaged = [];
   const stale = [];
   for (const entry of entries) {
-    if (journalIntact(entry, blobs.get(entry.oid), toplevel)) continue;
+    const found = pathState(toplevel, entry.path);
+    if (journalIntact(entry, blobs.get(entry.oid), toplevel, found)) continue;
     const now = stages.stage0.get(entry.path);
     if (
       stages.unmerged.has(entry.path) ||
@@ -782,7 +912,7 @@ function readJournal(read, toplevel) {
         oid: entry.oid,
         gone: !blobs.has(entry.oid),
       });
-    } else damaged.push(entry.path);
+    } else damaged.push({ path: entry.path, ...found });
   }
   return { path, entries, damaged, stale, stages };
 }
@@ -894,6 +1024,7 @@ const NODE_IO = Object.freeze({
   readSync,
   writeSync,
   ftruncateSync,
+  fsyncSync,
   closeSync,
 });
 
@@ -973,6 +1104,8 @@ export function rewriteFile(
         done += wrote;
       }
       io.ftruncateSync(fd, blob.length);
+      // A failed sync is a failure after the first write: possibly damaged.
+      io.fsyncSync(fd);
       outcome = WRITTEN;
     }
   } catch (err) {
@@ -1040,8 +1173,11 @@ function allLfLine(buckets, now = false) {
 }
 
 /** The text rows with no working-tree verdict, sorted by what `lstat` finds:
- *  `absent` (not there), `notFile` (a folder or link) and `unreadable` (a
- *  regular file git could not read, or any other lstat failure). */
+ *  `absent` (not there), `notFile` (a folder or link, or something that is
+ *  not a folder standing on its path) and `unreadable` (a regular file git
+ *  could not read, or any other lstat failure). A leaf lstat answers ENOTDIR
+ *  on POSIX but ENOENT on Windows (measured) when an ancestor is a file, so an
+ *  absent answer is checked with `pathState` before it counts as missing. */
 export function sortUnchecked(paths, toplevel, lstat = lstatSync) {
   const out = { absent: [], notFile: [], unreadable: [] };
   for (const path of paths) {
@@ -1049,9 +1185,11 @@ export function sortUnchecked(paths, toplevel, lstat = lstatSync) {
       if (lstat(join(toplevel, path)).isFile()) out.unreadable.push(path);
       else out.notFile.push(path);
     } catch (err) {
-      if (err?.code === "ENOENT" || err?.code === "ENOTDIR")
-        out.absent.push(path);
-      else out.unreadable.push(path);
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        out.unreadable.push(path);
+      } else if (pathState(toplevel, path, lstat).state === "obstructed") {
+        out.notFile.push(path);
+      } else out.absent.push(path);
     }
   }
   return out;
@@ -1071,18 +1209,22 @@ function uncheckedNote(unchecked, say) {
   }
 }
 
-/** The CRLF-in-the-index paths as `[note, paths]` groups. The renormalize
- *  hint is an allowlist, so a state nobody mapped fails closed: a path takes
- *  it only with (a) a stage-0 entry and no unmerged stage, (b) no linked
- *  folder on its path, (c) the `ls-files -v` tag `H`, (d) a regular file at
- *  the working path, (e) a working-tree verdict of lf, crlf or mixed and (f)
- *  the eol=lf rule. Any other path gets the note of its first failing
- *  condition: unmerged; behind a linked folder; skip-worktree;
- *  assume-unchanged; missing; not a regular file; binary working copy; no
- *  eol=lf rule; anything else (an unmapped tag or verdict). The conditions
- *  that change what a later command does come first, and each note handles
- *  only its own. `state` is `{ rows: Map(path -> row), ruleMissing, stages,
- *  tags, toplevel }`; throws on a path the stage answer lacks. */
+/** The CRLF-in-the-index paths as `[note, paths, suffix]` groups (`suffix(p)`
+ *  is the text after each path line). The renormalize hint is an allowlist,
+ *  so a state nobody mapped fails closed: a path takes it only with (a) a
+ *  stage-0 entry and no unmerged stage, (b) no linked folder on its path, (c)
+ *  the `ls-files -v` tag `H`, (d) a regular file at the working path behind
+ *  real folders (`pathState` `file`), (e) a working-tree verdict of lf, crlf or
+ *  mixed and (f) the eol=lf rule. Any other path gets the note of its first
+ *  failing condition: unmerged; behind a linked folder; skip-worktree;
+ *  assume-unchanged; missing; something in the way (a file where a folder
+ *  belongs, or a folder or link at the leaf: no checkout, which would delete
+ *  it); binary working copy; no eol=lf rule (missing from the tree, or
+ *  or overridden); anything else (an unmapped tag, verdict or
+ *  lstat failure). The conditions that change what a later command does come
+ *  first, and each note handles only its own. `state` is `{ rows: Map(path ->
+ *  row), ruleMissing, stages, tags, toplevel }`; throws on a path
+ *  the stage answer lacks. */
 export function splitCommitted(paths, state, lstat = lstatSync) {
   const ruleMissing = new Set(state.ruleMissing);
   const groups = new Map(
@@ -1093,31 +1235,13 @@ export function splitCommitted(paths, state, lstat = lstatSync) {
       COMMITTED_SKIP_NOTE,
       COMMITTED_ASSUME_NOTE,
       COMMITTED_ABSENT_NOTE,
-      COMMITTED_NOT_FILE_NOTE,
+      COMMITTED_OBSTRUCTED_NOTE,
       COMMITTED_BINARY_NOTE,
       COMMITTED_RULE_NOTE,
       COMMITTED_OTHER_NOTE,
     ].map((note) => [note, []]),
   );
-  const missingCode = (err) =>
-    err?.code === "ENOENT" || err?.code === "ENOTDIR";
-  // `missing`, `file`, `notFile` or `other` (an lstat failure it cannot read).
-  const leaf = (path) => {
-    try {
-      return lstat(join(state.toplevel, path)).isFile() ? "file" : "notFile";
-    } catch (err) {
-      return missingCode(err) ? "missing" : "other";
-    }
-  };
-  // A parent folder that is not there is no link (the leaf reads missing);
-  // any other lstat failure is unknown (null).
-  const linked = (path) => {
-    try {
-      return redirectedParent(state.toplevel, path, lstat);
-    } catch (err) {
-      return missingCode(err) ? false : null;
-    }
-  };
+  const inTheWay = new Map();
   const noteFor = (path) => {
     if (!state.stages.stage0.has(path) || state.stages.unmerged.has(path)) {
       if (!state.stages.unmerged.has(path)) {
@@ -1127,35 +1251,47 @@ export function splitCommitted(paths, state, lstat = lstatSync) {
       }
       return COMMITTED_UNMERGED_NOTE;
     }
-    const throughLink = linked(path);
-    if (throughLink === true) return COMMITTED_LINKED_NOTE;
-    if (throughLink !== false) return COMMITTED_OTHER_NOTE;
+    const found = pathState(state.toplevel, path, lstat);
+    if (found.state === "linked") return COMMITTED_LINKED_NOTE;
+    if (found.state === "unknown") return COMMITTED_OTHER_NOTE;
     const tag = state.tags.get(path);
     if (tag === "S" || tag === "s") return COMMITTED_SKIP_NOTE;
     if (tag === "h") return COMMITTED_ASSUME_NOTE;
     if (tag !== "H") return COMMITTED_OTHER_NOTE;
-    const found = leaf(path);
-    if (found === "missing") return COMMITTED_ABSENT_NOTE;
-    if (found === "notFile") return COMMITTED_NOT_FILE_NOTE;
-    if (found !== "file") return COMMITTED_OTHER_NOTE;
+    if (found.state === "missing") return COMMITTED_ABSENT_NOTE;
+    if (found.state === "obstructed" || found.state === "notFile") {
+      inTheWay.set(path, found.at);
+      return COMMITTED_OBSTRUCTED_NOTE;
+    }
     const verdict = state.rows.get(path)?.worktree;
     if (verdict === "-text") return COMMITTED_BINARY_NOTE;
     if (!["lf", "crlf", "mixed"].includes(verdict)) return COMMITTED_OTHER_NOTE;
-    if (ruleMissing.has(path)) return COMMITTED_RULE_NOTE;
+    if (ruleMissing.has(path)) {
+      return COMMITTED_RULE_NOTE;
+    }
     return COMMITTED_NOTE;
   };
   for (const path of paths) groups.get(noteFor(path)).push(path);
-  return [...groups].filter(([, list]) => list.length > 0);
+  const suffix = (path) =>
+    inTheWay.has(path) ? ` (in the way: ${shownPath(inTheWay.get(path))})` : "";
+  return [...groups]
+    .filter(([, list]) => list.length > 0)
+    .map(([note, list]) => [note, list, suffix]);
 }
 
-/** Prints `splitCommitted`'s groups; `{check}` in a note becomes the check
- *  command as typed from the caller's folder. */
-function committedNotes(groups, script, say) {
-  for (const [note, paths] of groups) {
-    say(
-      `${paths.length} files have ${note.replace("{check}", `node ${script}`)}:`,
-    );
-    for (const line of allPathLines(paths)) say(line);
+/** A note with its re-check placeholders filled: `{check}` as typed from the
+ *  caller's folder, `{topcheck}` from the top folder. */
+function withChecks(note, checks) {
+  return note
+    .replace("{check}", `node ${checks.script}`)
+    .replace("{topcheck}", `node ${checks.topScript}`);
+}
+
+/** Prints `splitCommitted`'s groups. */
+function committedNotes(groups, checks, say) {
+  for (const [note, paths, suffix] of groups) {
+    say(`${paths.length} files have ${withChecks(note, checks)}:`);
+    for (const line of allPathLines(paths, suffix)) say(line);
   }
 }
 
@@ -1188,15 +1324,32 @@ function binaryNote(paths, say) {
   for (const line of allPathLines(paths)) say(line);
 }
 
-function interruptedNote(paths, say) {
-  say(`${paths.length} files ${INTERRUPTED_NOTE}:`);
-  for (const line of allPathLines(paths)) say(line);
+/** The damaged journal records (`{ path, state, at }`), grouped by what
+ *  stands at each path: only a file or a missing one gets a checkout. */
+function interruptedNote(damaged, checks, say) {
+  for (const state of ["file", "missing", "obstructed", "linked", "unknown"]) {
+    const group = damaged.filter((entry) =>
+      state === "obstructed"
+        ? entry.state === "obstructed" || entry.state === "notFile"
+        : entry.state === state,
+    );
+    if (group.length === 0) continue;
+    say(
+      `${group.length} files ${withChecks(INTERRUPTED_NOTES[state], checks)}:`,
+    );
+    for (const { path, at } of group) {
+      say(
+        `  ${shownPath(path)}${state === "obstructed" ? ` (in the way: ${shownPath(at)})` : ""}`,
+      );
+    }
+  }
 }
 
 /** Check mode's listing; `committed` is `splitCommitted`'s answer, and
  *  `blocked` (a journal names possibly damaged files) replaces the --convert
  *  offer, which would refuse, with the restore-first line. */
-function checkTree(before, unchecked, committed, blocked, script, say) {
+function checkTree(before, unchecked, committed, context, say) {
+  const { blocked, checks } = context;
   const { checked, crlf, mixed, committedCrlf, binaryWorktree, ruleMissing } =
     before;
   const listed = crlf.length + mixed.length + committedCrlf.length;
@@ -1214,13 +1367,15 @@ function checkTree(before, unchecked, committed, blocked, script, say) {
     if (ruleMissing.length === 0 && blocked) say(BLOCKED_OFFER);
     else if (ruleMissing.length === 0) {
       say(
-        `convert them with \`node ${script} --convert\` (agents: ask the owner)`,
+        `convert them with \`node ${checks.script} --convert\` (agents: ask the owner)`,
       );
     }
   }
-  committedNotes(committed, script, say);
+  committedNotes(committed, checks, say);
   binaryNote(binaryWorktree, say);
-  if (ruleMissing.length > 0) say(ruleNote(ruleMissing.length, listed));
+  if (ruleMissing.length > 0) {
+    say(ruleNote(ruleMissing.length, listed));
+  }
   uncheckedNote(unchecked, say);
   return 1;
 }
@@ -1325,7 +1480,7 @@ function convertTree(
   hooks,
   io,
 ) {
-  const { say, warn, script } = io;
+  const { say, warn, checks } = io;
   const { crlf, mixed, committedCrlf, ruleMissing } = before;
   let journalOnDisk = journal.entries !== null;
   const recorder = journalRecorder(journal.path);
@@ -1379,7 +1534,7 @@ function convertTree(
   }
   if (ruleMissing.length > 0) {
     warn(
-      `the .gitattributes rules in effect do not set eol=lf for ${ruleMissing.length} of the ${listed} files checked out CRLF or mixed or with CRLF in the index (first: ${shownPath(ruleMissing[0])}): merge an up-to-date master that carries \`* text=auto eol=lf\` into this branch, then run --convert again`,
+      `the .gitattributes rules in effect do not set eol=lf for ${ruleMissing.length} of the ${listed} files checked out CRLF or mixed or with CRLF in the index (first: ${shownPath(ruleMissing[0])}): ${RULE_REMEDY}, then run --convert again`,
     );
     return 2;
   }
@@ -1585,7 +1740,7 @@ function convertTree(
         tags: plan.marks.tags,
         toplevel,
       }),
-      script,
+      checks,
       say,
     );
   } catch (err) {
@@ -1637,7 +1792,7 @@ export function run({
     return 2;
   }
   const convert = argv.length === 1;
-  // The first git command runs in `cwd` and the rest at the toplevel, so a
+  // Both discovery commands run in `cwd` and the rest at the toplevel, so a
   // relative location would name two places; refused, never resolved here.
   const relativeVars = relativeLocationVars(env);
   if (relativeVars.length > 0) {
@@ -1645,6 +1800,14 @@ export function run({
       `${relativeVars.join(", ")} ${relativeVars.length === 1 ? "holds" : "hold"} a relative path, which this script's git commands would read from two folders (yours and the repository's top folder); set each to an absolute path or unset it`,
     );
     return 2;
+  }
+  // The children never see these (childGitEnv), but the owner's own shell,
+  // where the printed commands run, does.
+  const switches = pathspecVars(env);
+  if (switches.length > 0) {
+    say(
+      `${switches.join(", ")} ${switches.length === 1 ? PATHSPEC_WARNING.one : PATHSPEC_WARNING.many}`,
+    );
   }
 
   const here = gitRunner(cwd, env, spawn);
@@ -1685,6 +1848,7 @@ export function run({
     runGit(args, { timeout: READ_TIMEOUT_MS, input });
   // Read before anything that can exit 0: a journal names the files a killed
   // --convert was rewriting. Check mode only reports; it never writes it.
+  const checks = { script, topScript: scriptFrom(toplevel) };
   let journal;
   try {
     journal = readJournal(read, toplevel);
@@ -1694,13 +1858,13 @@ export function run({
   }
   if (journal.damaged.length > 0) {
     if (convert) {
-      interruptedNote(journal.damaged, warn);
+      interruptedNote(journal.damaged, checks, warn);
       warn(
         `--convert refuses until each is restored; the journal ${shownPath(journal.path)} stays until then`,
       );
       return 2;
     }
-    interruptedNote(journal.damaged, say);
+    interruptedNote(journal.damaged, checks, say);
   }
   // Stale records never block, and nothing is written for them here: the
   // journal the next record call creates, or the final close, drops them.
@@ -1736,7 +1900,7 @@ export function run({
         toplevel,
         journal,
         { rewrite, beforeRewrite, beforeAdd },
-        { say, warn, script },
+        { say, warn, checks },
       ),
     );
   }
@@ -1760,8 +1924,10 @@ export function run({
       before,
       unchecked,
       committed,
-      journal.damaged.length > 0,
-      script,
+      {
+        blocked: journal.damaged.length > 0,
+        checks,
+      },
       say,
     ),
   );
@@ -1771,8 +1937,9 @@ export function run({
 // only exists from node 24.2 and fails SILENTLY on older runtimes.
 if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_FILE) {
   // libuv and cmd skip the cwd for a bare command name only when the PARENT
-  // env has this variable (any value); the first git runs in the caller's
-  // folder. Set here, not in run, so tests' env stays as it was.
+  // env has this variable (any value); both discovery commands run in the
+  // caller's folder, the switch to the toplevel coming after
+  // `--show-toplevel`. Set here, not in run, so tests' env stays as it was.
   if (process.platform === "win32") {
     process.env.NoDefaultCurrentDirectoryInExePath = "1";
   }
