@@ -34,6 +34,7 @@ import {
   gitStage,
   gitStashCount,
   gitStatus,
+  gitUnstage,
   gitWorkingLineStats,
 } from "@/lib/git/api";
 import type { FileEntry, RepoStatus } from "@/lib/git/types";
@@ -73,6 +74,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitStage: vi.fn(),
   gitStashCount: vi.fn(),
   gitStatus: vi.fn(),
+  gitUnstage: vi.fn(),
   gitWorkingLineStats: vi.fn(),
 }));
 
@@ -122,6 +124,7 @@ beforeEach(() => {
   });
   vi.mocked(gitStage).mockResolvedValue(undefined);
   vi.mocked(gitStashCount).mockResolvedValue(0);
+  vi.mocked(gitUnstage).mockResolvedValue(undefined);
   vi.mocked(gitWorkingLineStats).mockResolvedValue({
     staged: [],
     unstaged: [],
@@ -1367,11 +1370,68 @@ describe("a flip while a popup holds focus", () => {
     }
   });
 
+  // Kills: reusing the first claim's token for a second claim on the same
+  // row, letting the first poll land the second claim early.
+  it("an older flip's poll leaves a newer same-row claim to its own loop", async () => {
+    const user = userEvent.setup();
+    holdWrites();
+    renderPanel();
+    await mounted("src");
+    await user.click(fileRow("root.ts") as HTMLElement);
+    const close = popupHoldingFocus("menu");
+    const menu = screen.getByRole("menu");
+    vi.useFakeTimers({
+      toFake: [
+        "requestAnimationFrame",
+        "cancelAnimationFrame",
+        "setTimeout",
+        "clearTimeout",
+        "performance",
+      ],
+    });
+    // The first frame starts each flip's 100 ms poll. Keep the menu open
+    // through all three cursor attempts so only the polls can land focus.
+    const exhaustCursorAttempts = () =>
+      act(() => {
+        for (let i = 0; i < 3; i++) vi.advanceTimersToNextFrame();
+      });
+    try {
+      flip();
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(folderRow("src")).toBeNull();
+      expect(fileRow("root.ts")).not.toBeNull();
+      exhaustCursorAttempts();
+
+      flip();
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(folderRow("src")).not.toBeNull();
+      expect(fileRow("root.ts")).not.toBeNull();
+      exhaustCursorAttempts();
+      expect(menu.contains(document.activeElement)).toBe(true);
+      close();
+      expect(document.activeElement).toBe(document.body);
+
+      // The menu closes at 96 ms. The polls fall at 116 and 164 ms.
+      act(() => {
+        vi.advanceTimersByTime(21);
+      });
+      expect(document.activeElement).toBe(document.body);
+      act(() => {
+        vi.advanceTimersByTime(48);
+      });
+      expect(document.activeElement).toBe(fileRow("root.ts"));
+    } finally {
+      vi.useRealTimers();
+      close();
+    }
+  });
+
   // A second flip under one popup re-aims the claim: the close lands the
   // second flip's target. Neither loop's bound runs while the popup stays
   // open, so a token the second flip leaves uninstalled or reuses lands the
-  // same way here. The first-frame case covers an early return and the
-  // ArrowUp case covers token reuse.
+  // same way here. The first-frame case covers an early return. ArrowUp covers
+  // token reuse between a flip and an arrow claim. The staggered-poll tests
+  // cover reuse between two flip claims.
   it("a second flip under the same popup lands its own claim, not the first's", async () => {
     const user = userEvent.setup();
     holdWrites();
@@ -1574,6 +1634,332 @@ describe("a layout change no press made", () => {
     await waitFor(() => expect(folderRow("src/a")).toBeNull());
     await settle();
     expect(document.activeElement).toBe(document.body);
+  });
+});
+
+describe("a trailing-slash row under a kept fold", () => {
+  const statusOf = (entries: FileEntry[]) =>
+    vi.mocked(gitStatus).mockImplementation(
+      async (): Promise<RepoStatus> => ({
+        branch: {} as RepoStatus["branch"],
+        entries,
+      }),
+    );
+  const untracked = (path: string) =>
+    ({ path, staged: null, unstaged: "untracked" }) as FileEntry;
+
+  /** Tree mode with `fold` collapsed (hiding `before[0]`), then list mode by a
+   *  re-read, then the status `after` lands; root.ts and `pick` end up selected, `pick` focused,
+   *  and a bound flip enters tree mode. */
+  async function foldListPickFlip(
+    before: FileEntry[],
+    fold: string,
+    after: FileEntry[],
+    pick: string,
+  ) {
+    const user = userEvent.setup();
+    holdWrites();
+    statusOf(before);
+    const client = renderPanel();
+    const folder = await mounted(fold);
+    act(() => folder.focus());
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() => expect(fileRow(before[0].path)).toBeNull());
+    setLayout(client, "list");
+    await waitFor(() => expect(folderRow(fold)).toBeNull());
+    statusOf(after);
+    await act(async () => {
+      await client.refetchQueries({ type: "active" });
+    });
+    await waitFor(() => expect(fileRow(pick)).not.toBeNull());
+    await user.click(fileRow("root.ts") as HTMLElement);
+    await ctrlClick(user, fileRow(pick) as HTMLElement);
+    await waitFor(() => expect(document.activeElement).toBe(fileRow(pick)));
+    act(() => {
+      expect(dispatchShortcut("toggle-changes-tree")).toBe(true);
+    });
+    await waitFor(() =>
+      expect(toggle().getAttribute("aria-pressed")).toBe("true"),
+    );
+    await settle();
+  }
+
+  // Kills: a fold `sub` read as a folder holding the row `sub/`, which prunes
+  // that visible row's selection.
+  it("entering tree mode keeps a fold-named trailing-slash row selected", async () => {
+    await foldListPickFlip(
+      [modified("sub/x.ts"), modified("root.ts")],
+      "sub",
+      [untracked("sub/"), modified("root.ts")],
+      "sub/",
+    );
+    expect(fileRow("sub/")).not.toBeNull();
+    await stagesOnly(["sub/", "root.ts"]);
+  });
+
+  // Kills: a flip that reads the focused `sub/` row as swallowed by the fold
+  // `sub` and sends focus to the view toggle.
+  it("entering tree mode leaves focus on a fold-named trailing-slash row", async () => {
+    await foldListPickFlip(
+      [modified("sub/x.ts"), modified("root.ts")],
+      "sub",
+      [untracked("sub/"), modified("root.ts")],
+      "sub/",
+    );
+    expect(document.activeElement).toBe(fileRow("sub/"));
+  });
+
+  // Kills: a strict-inside rule that also spares a row a real ancestor folds.
+  it("entering tree mode still prunes a trailing-slash row a collapsed ancestor hides", async () => {
+    const entries = [
+      untracked("a/sub/"),
+      modified("a/x.ts"),
+      modified("root.ts"),
+    ];
+    await foldListPickFlip(entries, "a", entries, "a/sub/");
+    await waitFor(() => expect(fileRow("a/sub/")).toBeNull());
+    await stagesOnly(["root.ts"]);
+  });
+
+  /** A focused folder `sub` whose files become the nested repository `sub/`. */
+  async function folderBecomesNestedRepo() {
+    statusOf([untracked("sub/x.ts"), modified("root.ts")]);
+    const client = renderPanel();
+    const sub = await mounted("sub");
+    act(() => sub.focus());
+    statusOf([untracked("sub/"), modified("root.ts")]);
+    await act(async () => {
+      await client.refetchQueries({ type: "active" });
+    });
+    await waitFor(() => expect(folderRow("sub")).toBeNull());
+  }
+
+  const advanceNote = () =>
+    screen
+      .getAllByRole("status")
+      .map((s) => s.textContent ?? "")
+      .find((t) => t.includes(" has no "));
+
+  // Kills: a folder's leftover count that reads `sub/` as inside `sub` and
+  // announces changes a filter hides when no filter is on.
+  it("an emptied folder replaced by its nested repository row announces no hidden changes", async () => {
+    await folderBecomesNestedRepo();
+    await waitFor(() =>
+      expect(advanceNote()).toMatch(/^sub has no unstaged changes left\./),
+    );
+    expect(advanceNote()).not.toContain("visible");
+  });
+
+  it("an emptied folder replaced by its nested repository row lands on root.ts", async () => {
+    await folderBecomesNestedRepo();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(fileRow("root.ts")),
+    );
+  });
+});
+
+// git lists an untracked nested repository as `sub/` and, once staged, the
+// gitlink as `sub` (porcelain v2 `1 A. S... 000000 160000 160000 ...`): one item
+// spelled two ways across the sections.
+describe("a nested repository moving between sections", () => {
+  const statusOf = (entries: FileEntry[]) =>
+    vi.mocked(gitStatus).mockImplementation(
+      async (): Promise<RepoStatus> => ({
+        branch: {} as RepoStatus["branch"],
+        entries,
+      }),
+    );
+  const untracked = (path: string) =>
+    ({ path, staged: null, unstaged: "untracked" }) as FileEntry;
+  /** The record the status parser builds from `1 A. S... ... sub`. */
+  const stagedGitlink: FileEntry = {
+    path: "sub",
+    staged: "added",
+    unstaged: null,
+    submodule: {
+      commitChanged: false,
+      trackedModified: false,
+      untracked: false,
+      worktreeIsGitlink: true,
+    },
+  };
+  const stagedFile = (path: string) =>
+    ({ path, staged: "modified", unstaged: null }) as FileEntry;
+  const stagedRow = (path: string) =>
+    document.querySelector<HTMLElement>(
+      `[data-row="staged:${CSS.escape(path)}"]`,
+    );
+
+  /** root.ts, `sub/` and z.ts unstaged in `mode`; `sub/` clicked (selected and
+   *  focused), then staged with Space. */
+  async function stageSelectedNestedRepo(mode: "list" | "tree") {
+    const user = userEvent.setup();
+    statusOf([modified("root.ts"), untracked("sub/"), modified("z.ts")]);
+    const client = renderPanel();
+    if (mode === "list") setLayout(client, "list");
+    await waitFor(() => expect(fileRow("sub/")).not.toBeNull());
+    await user.click(fileRow("sub/") as HTMLElement);
+    expect(document.activeElement).toBe(fileRow("sub/"));
+    expect(useUiStore.getState().selectedFile?.path).toBe("sub/");
+    statusOf([modified("root.ts"), stagedGitlink, modified("z.ts")]);
+    await user.keyboard(" ");
+    await waitFor(() => expect(gitStage).toHaveBeenCalledTimes(1));
+    expect(gitStage).toHaveBeenCalledWith(REPO, [":(literal)sub/"]);
+    await waitFor(() => expect(stagedRow("sub")).not.toBeNull());
+  }
+
+  for (const mode of ["list", "tree"] as const) {
+    it(`AW-${mode === "list" ? 1 : 2} ${mode} mode: staging the selected nested repository selects the next file`, async () => {
+      await stageSelectedNestedRepo(mode);
+      await waitFor(() =>
+        expect(useUiStore.getState().selectedFile).toEqual({
+          path: "z.ts",
+          staged: false,
+          untracked: false,
+        }),
+      );
+    });
+
+    it(`AW-${mode === "list" ? 1 : 2} ${mode} mode: staging the focused nested repository focuses the next file`, async () => {
+      await stageSelectedNestedRepo(mode);
+      await waitFor(() => expect(document.activeElement).toBe(fileRow("z.ts")));
+    });
+  }
+
+  it.each([
+    ["list", "zz.ts"],
+    ["tree", "z.ts"],
+  ] as const)("%s mode stages sub/ and advances to %s", async (mode, next) => {
+    const user = userEvent.setup();
+    const entriesWith = (nested: FileEntry) => [
+      modified("root.ts"),
+      modified("z.ts"),
+      nested,
+      modified("zz.ts"),
+    ];
+    statusOf(entriesWith(untracked("sub/")));
+    const client = renderPanel();
+    if (mode === "list") setLayout(client, "list");
+    await waitFor(() => expect(fileRow("sub/")).not.toBeNull());
+    await user.click(fileRow("sub/") as HTMLElement);
+    expect(document.activeElement).toBe(fileRow("sub/"));
+    expect(useUiStore.getState().selectedFile?.path).toBe("sub/");
+
+    statusOf(entriesWith(stagedGitlink));
+    await user.keyboard(" ");
+    await waitFor(() => expect(gitStage).toHaveBeenCalledTimes(1));
+    expect(gitStage).toHaveBeenCalledWith(REPO, [":(literal)sub/"]);
+    await waitFor(() => expect(stagedRow("sub")).not.toBeNull());
+    await waitFor(() => {
+      expect(useUiStore.getState().selectedFile).toEqual({
+        path: next,
+        staged: false,
+        untracked: false,
+      });
+      expect(document.activeElement).toBe(fileRow(next));
+    });
+  });
+
+  it("AW-3 the last unstaged file, a nested repository, takes focus into the staged section", async () => {
+    const user = userEvent.setup();
+    statusOf([untracked("sub/")]);
+    renderPanel();
+    await waitFor(() => expect(fileRow("sub/")).not.toBeNull());
+    await user.click(fileRow("sub/") as HTMLElement);
+    statusOf([stagedGitlink]);
+    await user.keyboard(" ");
+    await waitFor(() => expect(stagedRow("sub")).not.toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(stagedRow("sub")));
+  });
+
+  // The focused row is not the selection, so the follow comes from the
+  // focused-row arm.
+  it("AW-3b a focused, unselected last nested repository follows itself into the staged section", async () => {
+    const user = userEvent.setup();
+    statusOf([stagedFile("a.ts"), untracked("sub/")]);
+    renderPanel();
+    await waitFor(() => expect(fileRow("sub/")).not.toBeNull());
+    await user.click(stagedRow("a.ts") as HTMLElement);
+    act(() => fileRow("sub/")?.focus());
+    expect(useUiStore.getState().selectedFile?.path).toBe("a.ts");
+    statusOf([stagedFile("a.ts"), stagedGitlink]);
+    await user.keyboard(" ");
+    await waitFor(() => expect(stagedRow("sub")).not.toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(stagedRow("sub")));
+  });
+
+  // Only `sub` is staged, so nothing in its section can take the selection:
+  // focus follows the item back to its untracked `sub/` row.
+  it("AW-4 unstaging the only staged gitlink takes focus to its untracked row", async () => {
+    const user = userEvent.setup();
+    statusOf([stagedGitlink]);
+    renderPanel();
+    await waitFor(() => expect(stagedRow("sub")).not.toBeNull());
+    await user.click(stagedRow("sub") as HTMLElement);
+    expect(document.activeElement).toBe(stagedRow("sub"));
+    statusOf([untracked("sub/")]);
+    await user.keyboard(" ");
+    await waitFor(() => expect(gitUnstage).toHaveBeenCalledTimes(1));
+    expect(gitUnstage).toHaveBeenCalledWith(REPO, [":(literal)sub"]);
+    await waitFor(() => expect(fileRow("sub/")).not.toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(fileRow("sub/")));
+  });
+
+  it("AW-5 a focused Stage all that moves a nested repository across lands on the staged row", async () => {
+    const user = userEvent.setup();
+    statusOf([untracked("sub/")]);
+    renderPanel();
+    await waitFor(() => expect(fileRow("sub/")).not.toBeNull());
+    const stageAll = screen.getByRole("button", { name: "Stage all" });
+    act(() => stageAll.focus());
+    statusOf([stagedGitlink]);
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(gitStage).toHaveBeenCalledTimes(1));
+    expect(gitStage).toHaveBeenCalledWith(REPO, [":(literal)sub/"]);
+    await waitFor(() => expect(stagedRow("sub")).not.toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(stagedRow("sub")));
+  });
+
+  /** The record the status parser builds from `1 D. S... ... sub` (after
+   *  `git rm --cached sub`), listed beside the untracked `sub/`. */
+  const stagedGitlinkDeletion: FileEntry = {
+    path: "sub",
+    staged: "deleted",
+    unstaged: null,
+    submodule: {
+      commitChanged: false,
+      trackedModified: false,
+      untracked: false,
+      worktreeIsGitlink: false,
+    },
+  };
+
+  /** `sub` deleted from the index, `sub/` untracked and z.ts unstaged; `sub/`
+   *  clicked, then moved out of the worktree with HEAD unchanged. */
+  async function nestedRepoLeavesBesideItsDeletion() {
+    const user = userEvent.setup();
+    statusOf([stagedGitlinkDeletion, untracked("sub/"), modified("z.ts")]);
+    const client = renderPanel();
+    await waitFor(() => expect(fileRow("sub/")).not.toBeNull());
+    await user.click(fileRow("sub/") as HTMLElement);
+    expect(document.activeElement).toBe(fileRow("sub/"));
+    expect(useUiStore.getState().selectedFile?.path).toBe("sub/");
+    statusOf([stagedGitlinkDeletion, modified("z.ts")]);
+    await act(async () => {
+      await client.refetchQueries({ type: "active" });
+    });
+    await waitFor(() => expect(fileRow("sub/")).toBeNull());
+  }
+
+  it("AX-2 a nested repository leaving beside its staged deletion clears the selection", async () => {
+    await nestedRepoLeavesBesideItsDeletion();
+    await waitFor(() => expect(useUiStore.getState().selectedFile).toBeNull());
+  });
+
+  it("AX-2 a nested repository leaving beside its staged deletion moves no focus to the next file", async () => {
+    await nestedRepoLeavesBesideItsDeletion();
+    await settle();
+    expect(document.activeElement).not.toBe(fileRow("z.ts"));
   });
 });
 

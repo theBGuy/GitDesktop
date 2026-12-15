@@ -85,6 +85,7 @@ import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import {
   flattenPathTree,
   folderRowLabel,
+  isInsideFolder,
   pathBasename,
   TREE_INDENT_PX,
   type TreeArrowStep,
@@ -351,10 +352,10 @@ function pruneHiddenKeys(
   keys: Set<string>,
   collapsedKeys: Iterable<string>,
 ): Set<string> {
-  const prefixes = [...collapsedKeys].map((k) => `${k}/`);
-  if (prefixes.length === 0) return keys;
+  const dirs = [...collapsedKeys];
+  if (dirs.length === 0) return keys;
   const next = new Set(
-    [...keys].filter((k) => !prefixes.some((p) => k.startsWith(p))),
+    [...keys].filter((k) => !dirs.some((d) => isInsideFolder(k, d))),
   );
   return next.size === keys.size ? keys : next;
 }
@@ -402,6 +403,34 @@ function hasSide(entries: FileEntry[], path: string, staged: boolean): boolean {
     (e) =>
       e.path === path && (staged ? e.staged !== null : e.unstaged !== null),
   );
+}
+
+/** The path `path`'s item carries on the given side of `entries` now, or null.
+ *  One item can change spelling across sides: git lists an untracked nested
+ *  repository as `x/` and the gitlink staged from it as `x`. `x/` pairs only
+ *  with a gitlink whose worktree is that repository, never a staged deletion. */
+function sidePath(
+  entries: FileEntry[],
+  path: string,
+  staged: boolean,
+): string | null {
+  if (hasSide(entries, path, staged)) return path;
+  if (path.endsWith("/")) {
+    const bare = path.slice(0, -1);
+    return entries.some(
+      (e) =>
+        e.path === bare &&
+        (staged ? e.staged !== null : e.unstaged !== null) &&
+        e.submodule?.worktreeIsGitlink === true,
+    )
+      ? bare
+      : null;
+  }
+  const slashed = `${path}/`;
+  return !staged &&
+    entries.some((e) => e.path === slashed && e.unstaged === "untracked")
+    ? slashed
+    : null;
 }
 
 /** Splits a file row key (`"<section>:<path>"`) back into its parts. */
@@ -1402,7 +1431,7 @@ export function ChangesPanel({
           return "clear";
         return pruneDecision({
           stillInSection,
-          presentInOther: hasSide(nowEntries, path, !staged),
+          presentInOther: sidePath(nowEntries, path, !staged) !== null,
           headMoved,
           walkActive,
           walkWasActive,
@@ -1476,7 +1505,13 @@ export function ChangesPanel({
           if (focusKey === key && landable(key)) {
             // The last file follows itself into the other section, focused but
             // not selected.
-            const target = next ?? keyOf(selected.path, !selected.staged);
+            const target =
+              next ??
+              keyOf(
+                sidePath(nowEntries, selected.path, !selected.staged) ??
+                  selected.path,
+                !selected.staged,
+              );
             focusPlan = () =>
               focusAdvanceTargetLatest(target, cursorAfter, null);
           }
@@ -1494,7 +1529,7 @@ export function ChangesPanel({
           lead = { key: staged ? "staged" : "unstaged", path };
           const target =
             nextFileKey(prevKeys, focusKey, advanceEligible) ??
-            keyOf(path, !staged);
+            keyOf(sidePath(nowEntries, path, !staged) ?? path, !staged);
           focusPlan = () => focusAdvanceTargetLatest(target, cursorAfter, null);
         }
       } else if (
@@ -1513,7 +1548,7 @@ export function ChangesPanel({
         const movedAcross = prevEntries.some(
           (e) =>
             (staged ? e.staged !== null : e.unstaged !== null) &&
-            hasSide(nowEntries, e.path, !staged),
+            sidePath(nowEntries, e.path, !staged) !== null,
         );
         if (had && !has && movedAcross) {
           lead = {
@@ -1553,7 +1588,7 @@ export function ChangesPanel({
           return (
             row !== null &&
             row.staged === (folder.section === "staged") &&
-            (row.path === folder.path || row.path.startsWith(`${folder.path}/`))
+            (row.path === folder.path || isInsideFolder(row.path, folder.path))
           );
         };
         if (folder && !nowRowKeys.some(survives)) {
@@ -2166,11 +2201,13 @@ export function ChangesPanel({
     // always the cursor); a file row a collapse will swallow, the focused one
     // or else the cursor's, exists only entering it; every other surviving file
     // cursor takes the deferred claim last.
-    // A popup can still hold focus here: a menu or popover (neither blocks a
-    // shortcut), a palette with no opener to return focus to, a dialog over a
-    // failed write's restore. It hands focus back only after the flip has
-    // re-keyed the rows, however long it stays open: every arm treats that as
-    // landable and the settle loop below holds the claim until the close.
+    // A popup can still hold focus here: a menu or popover (a modifier chord
+    // or named key can get through, but menu typeahead or a focused text
+    // field can take a bare printable key, including Space), a palette with
+    // no opener to return focus to, a dialog over a failed write's restore.
+    // It hands focus back only when it closes, which can be long after the flip
+    // has run. Every arm treats that as landable, and the settle loop below
+    // holds the claim until the close.
     const inDialog = waitingFocus() === "dialog";
     let armed: object | null = null;
     let swallowedByCollapse = false;
@@ -2208,7 +2245,7 @@ export function ChangesPanel({
       // else the cursor's, as for orphaned focus.
       const swallowedIn = (file: FlipFile) =>
         [...collapsedIn(file.staged ? "staged" : "unstaged")].some((dir) =>
-          file.path.startsWith(`${dir}/`),
+          isInsideFolder(file.path, dir),
         );
       const focused = flipFocusFile(inDialog);
       let swallowed = focused && swallowedIn(focused) ? focused : null;
@@ -2224,7 +2261,7 @@ export function ChangesPanel({
         const swallowing = findFolderRowKey(
           section,
           collapsed,
-          (path) => collapsed.has(path) && file.path.startsWith(`${path}/`),
+          (path) => collapsed.has(path) && isInsideFolder(file.path, path),
         );
         if (swallowing !== null) {
           setActiveFolderKey(swallowing);

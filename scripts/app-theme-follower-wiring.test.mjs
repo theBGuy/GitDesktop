@@ -15,6 +15,10 @@
 // the top-level one (`if (repoPath) { useThemeFollowsSettings(); }`): the
 // count reads depth-0 calls only, so a sole call wrapped in parentheses or
 // brackets (`(useThemeFollowsSettings());`) reads as no call and the pin fails.
+// The top-level count misses an unbraced loop that repeats the one call
+// (`let passes = 0; do useThemeFollowsSettings(); while (++passes < 2);`).
+// The exactly-once count misses a second call with a parenthesized
+// hook callee (`(useThemeFollowsSettings)();`).
 // Whitespace or a comment between the hook's name and its `(`
 // reads as no call: the pin fails when that is the only call, but a second
 // call so spelled beside the recognised one is not counted, and passes.
@@ -28,6 +32,9 @@
 // The count also misses a call with an empty spread argument
 // (`useThemeFollowsSettings(...[])`) and a call through `bind`
 // (`useThemeFollowsSettings.bind(undefined)()`).
+// The early-return reader stops at the first semicolon in an unbraced
+// top-level `if`. A later `return` inside a braced statement escapes the
+// guard (`if (cond) try { log(); return null; } finally { ... }`).
 // The App-body readers mirror app-nav-history-wiring.test.mjs, so
 // a reshape of App's head fails both.
 import assert from "node:assert/strict";

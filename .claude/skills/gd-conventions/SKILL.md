@@ -803,8 +803,9 @@ chords).
   `useFileListOrder` straight into `useFileListFilter` (so the default open
   file, the first match and the field's Enter follow tree order in tree mode).
   The filter takes `useFoldHidden(kind, scope, entity)` as `defaultHidden`
-  (with no pick and no query, on a settled list, the default skips a file a
-  kept fold hides; a fold pins the open file first, so folding never moves it;
+  (with no pick, layout carry or query, on a settled list, the default opens
+  the first file the kept folds leave showing, or the first file if all are
+  hidden; a fold pins the open file first, so folding never moves it;
   `useFileListTree` throws in development builds when the fold identity it
   carries is missing or is not its own kind, scope and entity), and the
   consumer calls `useFileListTree` right after the filter (or, when a host

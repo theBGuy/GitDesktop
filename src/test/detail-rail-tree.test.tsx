@@ -472,6 +472,7 @@ describe("tree rows", () => {
     expect(a).toHaveAttribute("aria-label", "a — 1 file");
     fireEvent.click(a);
     expect(folder("a")).toHaveAttribute("aria-expanded", "false");
+    expect(folder("a")).not.toHaveAttribute("aria-selected");
     expect(folder("a")).toHaveAttribute("aria-label", "a — 1 file");
   });
 });
@@ -626,7 +627,7 @@ describe("the filter over a tree", () => {
     expect(
       railEl().querySelector("[data-file-filter-status]")?.textContent,
     ).toBe("Showing 2 of 4 files");
-    // Press, Enter, Space and the arrows write nothing under a filter.
+    // Press, Enter, Space and the arrows leave folds unchanged under a filter.
     fireEvent.click(folder("src/a") as HTMLElement);
     focusOn(folder("src/a"));
     await user.keyboard("{Enter}");

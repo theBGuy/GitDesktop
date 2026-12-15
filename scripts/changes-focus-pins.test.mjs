@@ -14,6 +14,24 @@
 // It matches the exact empty argument list, so an earlier call with a
 // comment inside the parentheses (`claimPendingFocusLatest(/* retry */)`)
 // also escapes it.
+// The check misses earlier calls through `.call` or `.apply`
+// (for example, `claimPendingFocusLatest.call(undefined)`).
+// It also misses `Reflect.apply(claimPendingFocusLatest, undefined, [])`.
+// An earlier call with a parenthesized callee `(claimPendingFocusLatest)()`
+// escapes the check, as do a non-null assertion `claimPendingFocusLatest!()`
+// and a bound call `claimPendingFocusLatest.bind(undefined)()`.
+// The ordering check also misses an earlier call through a local alias
+// (`const land = claimPendingFocusLatest; land();`).
+// The ordering check misses an earlier call via a `forEach` callback
+// (`if (armed && !ownClaim()) [armed].forEach(claimPendingFocusLatest);`).
+// Whitespace or a comment between the callee and the opening parenthesis
+// also hides an earlier call (`claimPendingFocusLatest /* retry */ ();`).
+// The ordering check misses an earlier call with an empty spread
+// (`claimPendingFocusLatest(...[])`). It also misses a call that another
+// guard schedules before the ownership guard runs (`if (armed &&
+// !ownClaim()) requestAnimationFrame(claimPendingFocusLatest);`).
+// The staggered-poll tests in changes-tree-characterization.test.tsx
+// miss the later frame too. They check focus only at the two poll times.
 // In changes-tree-characterization.test.tsx, the case
 // "an older flip's poll leaves a newer flip's claim to its own loop"
 // staggers the two loops' polls to catch a widened predicate that lets

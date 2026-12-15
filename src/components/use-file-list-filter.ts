@@ -154,8 +154,8 @@ export interface FileListFilterOptions<T extends { path: string }> {
   /** The caller's own pick setter: called for a pick made from the field, and to
    *  pin the open path before a user edit of the text. */
   onPick: (path: string) => void;
-  /** A tree rail's kept folds (`useFoldHidden`): with no pick and no query, a
-   *  settled list opens the first file they leave showing. */
+  /** A tree rail's kept folds (`useFoldHidden`). Without a pick, layout carry
+   *  or query, a settled list opens the first file they leave showing. */
   defaultHidden?: FoldDefault;
 }
 

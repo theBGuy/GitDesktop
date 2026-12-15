@@ -284,8 +284,8 @@ export function DetailRail({
   // patches the cache before persisting, so the rail flips in this commit and
   // the focus move lands on the button that replaced the one focus was on. A
   // false return means no settings are cached or the cache already holds this
-  // flip. In the latter case its commit is pending, so both arms stay for that
-  // commit to consume.
+  // flip. In the latter case, only the caller's focus arm can remain pending
+  // for that commit.
   const flipCollapsePref = (held: boolean) => {
     const current = settings.data;
     if (!current) return;

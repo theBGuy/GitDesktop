@@ -214,6 +214,12 @@ export function hidingFolder(
   return null;
 }
 
+/** Whether `path` sits strictly inside directory `dir`. A path ending in "/" is
+ *  a leaf of its parent, so "sub/" is not inside "sub" while "sub/x.ts" is. */
+export function isInsideFolder(path: string, dir: string): boolean {
+  return path.length > dir.length + 1 && path.startsWith(`${dir}/`);
+}
+
 /**
  * A folder row's accessible name: the full directory path (two compacted rows
  * can share a display label), its file count and, unless `withState` is false,

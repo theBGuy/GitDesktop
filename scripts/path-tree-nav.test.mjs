@@ -11,6 +11,7 @@ import {
   folderChainHead,
   folderRowLabel,
   hidingFolder,
+  isInsideFolder,
   pathBasename,
   TREE_INDENT_PX,
   treeArrowStep,
@@ -411,6 +412,22 @@ test("a collapsed parent hides a trailing-slash leaf", () => {
   assert.equal(hidingFolder("a/sub/", new Set(["a"])), "a");
   assert.equal(hidingFolder("a/sub/", new Set(["a/sub"])), null);
   assert.equal(hidingFolder("sub/", new Set(["sub"])), null);
+});
+
+test("isInsideFolder: strictly inside, and a trailing-slash leaf belongs to its parent", () => {
+  assert.equal(isInsideFolder("sub/", "sub"), false);
+  assert.equal(isInsideFolder("sub/x", "sub"), true);
+  assert.equal(isInsideFolder("Sub/x", "sub"), false);
+  assert.equal(isInsideFolder("sub/x.ts", "sub"), true);
+  assert.equal(isInsideFolder("sub/inner/", "sub"), true);
+  assert.equal(isInsideFolder("a/sub/", "a"), true);
+  assert.equal(isInsideFolder("a/b/sub/", "a"), true);
+  assert.equal(isInsideFolder("a/b/sub/", "a/b"), true);
+  assert.equal(isInsideFolder("a/b/c.ts", "a"), true);
+  assert.equal(isInsideFolder("a/sub/", "a/sub"), false);
+  assert.equal(isInsideFolder("subx/y", "sub"), false);
+  assert.equal(isInsideFolder("other/sub/x", "sub"), false);
+  assert.equal(isInsideFolder("sub", "sub"), false);
 });
 
 test("a trailing-slash leaf and a real folder of the same name are two rows", () => {

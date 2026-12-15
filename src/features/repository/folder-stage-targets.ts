@@ -22,14 +22,19 @@ export function parseFolderRowKey(key: string): FolderRowKeyParts | null {
 }
 
 /** Strict descendants in input order, including files hidden by tree collapse.
- *  Only "/" separates segments; ":" and "\\" remain filename characters. */
+ *  Only "/" separates segments; ":" and "\\" remain filename characters.
+ *  `sub/` (a nested repository) is not under `sub`: the rule of path-tree.ts's
+ *  `isInsideFolder`, restated because this module stays import-free. */
 export function entriesUnderFolder<T>(
   items: readonly T[],
   getPath: (item: T) => string,
   dir: string,
 ): T[] {
   const prefix = `${dir}/`;
-  return items.filter((item) => getPath(item).startsWith(prefix));
+  return items.filter((item) => {
+    const path = getPath(item);
+    return path.length > prefix.length && path.startsWith(prefix);
+  });
 }
 
 /** Previous-order survivor after the block, then nearest before it, then an
@@ -68,6 +73,8 @@ export function rowAfterFolderLeaves(
     const row = parseFolderRowKey(key);
     if (row?.section === otherSection && atOrUnder(row.path)) return key;
   }
+  // Unlike entriesUnderFolder, `sub/` counts here: that row stands where the
+  // emptied folder `sub` stood, so it is a fair landing.
   for (const key of nowRowKeys) {
     const row = parseSectionPath(key);
     if (row?.section === otherSection && row.path.startsWith(prefix))

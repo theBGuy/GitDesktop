@@ -153,11 +153,12 @@ export function useFileListOrder<T extends { path: string }>(files: T[]): T[] {
 
 /**
  * `useFileListFilter`'s `defaultHidden` for a tree rail: whether one of the
- * rail's kept folds hides a path, so a settled list with no pick and no query
- * opens the first file the folds leave showing (`hidden` is undefined in list
- * mode and while this entity keeps no fold), and `layout` lets the filter keep
- * the open file across a layout change. Takes the kind, scope and entity the
- * rail's `useFileListTree` reads, which checks them in development builds.
+ * rail's kept folds hides a path, so a settled list without a pick, layout
+ * carry or query opens the first file the folds leave showing (`hidden` is
+ * undefined in list mode and while this entity keeps no fold), and `layout`
+ * lets the filter keep the open file across a layout change. Takes the kind,
+ * scope and entity the rail's `useFileListTree` reads, which checks them in
+ * development builds.
  */
 export function useFoldHidden(
   kind: FileTreeKind,

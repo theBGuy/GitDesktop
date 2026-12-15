@@ -22,6 +22,10 @@
 // that opens the palette by another expression
 // (`return setPaletteOpen(!paletteOpen);`): the read stays a direct statement
 // and a later `setPaletteOpen(true)` still follows it, so the pin passes.
+// The callback reader takes the first `=> {` block in the registration.
+// `() => () => { paletteOpenerRef.current = readPaletteOpener();
+// setPaletteOpen(true); }` passes, but the callback only returns a
+// function. The palette never opens.
 //
 // The registration scan reads the raw argument, so a comment before the
 // action literal hides a second registration and the pin passes
@@ -30,9 +34,16 @@
 // and a comma. A single-quoted literal (`useHotkeyAction('command-palette', …)`)
 // or a comment between the literal and the comma escapes the count.
 // It also misses an optional call (`useHotkeyAction?.("command-palette", …)`).
+// The registration count also misses a call with a parenthesized hook callee
+// (`(useHotkeyAction)("command-palette", ...)`).
+// It also misses a non-null assertion on the hook callee
+// (`useHotkeyAction!("command-palette", ...)`).
 // The assignment and prop checks match the spelling of `paletteOpenerRef`
 // without resolving its binding, so a local declaration in the callback
 // passes (`const paletteOpenerRef = { current: … }`).
+// The scan matches `readPaletteOpener` by name without resolving it to
+// the imported helper. The action can declare a local helper before the
+// assignment and still pass (`const readPaletteOpener = () => null`).
 //
 // The whole-file assignment count also misses a destructuring assignment
 // targeting `paletteOpenerRef.current` (`[paletteOpenerRef.current] = [null]`)
@@ -43,6 +54,15 @@
 // (`for (paletteOpenerRef.current of [null]) {}`).
 // A mutation through `Object.assign(paletteOpenerRef, { current: null })`
 // escapes the assignment count.
+// So does `Reflect.set(paletteOpenerRef, "current", null)`, and so does
+// `Object.defineProperty(paletteOpenerRef, "current", { value: null })`.
+// The assignment count also misses writes that define the property with
+// `Reflect.defineProperty(paletteOpenerRef, "current", { value: null })` or
+// `Object.defineProperties(paletteOpenerRef, { current: { value: null } })`.
+// The assignment count also misses deletion of the property through
+// `Reflect.deleteProperty(paletteOpenerRef, "current")`.
+// The assignment count cannot see React assign the ref through
+// `useImperativeHandle(paletteOpenerRef, ...)`.
 // The count also misses a type assertion on the ref receiver
 // (`(paletteOpenerRef as { current: PaletteOpener | null }).current = null`).
 // Both assignment checks miss a space before the dot

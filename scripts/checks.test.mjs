@@ -1341,7 +1341,7 @@ test("settings-whole-snapshot-rollback ends a declaration's initializer search a
   assert.deepEqual(wholeSnapshot(called), [3]);
 });
 
-test("settings-whole-snapshot-rollback holds on the real tree with no exception", () => {
+test("settings-whole-snapshot-rollback holds on the listed real files with no exception", () => {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const check = CHECKS.find(
     (c) => c.name === "settings-whole-snapshot-rollback",
