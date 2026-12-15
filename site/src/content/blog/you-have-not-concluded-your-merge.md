@@ -202,8 +202,9 @@ exactly what the commit will record, including anything else the stash had in
 a file you took from it, such as a line you added after staging. If you changed
 a file after staging it, `"stash^2"` holds the copy you staged (`"stash@{1}^2"`
 for the entry below the newest): `git diff "stash^2" stash -- forecast.py`
-shows the later change, and `git checkout "stash^2" -- forecast.py` takes the
-staged copy instead, leaving the later change for the last step's pop.
+shows the later change, and `git checkout "stash^2" -- forecast.py`, run in
+place of the checkout below, takes the staged copy and leaves the later change
+for the last step's pop.
 
 Then take the file from the stash and commit:
 
@@ -314,11 +315,13 @@ your own held only the merge's changes, which the merge commit already has, so
 `git checkout HEAD -- stations.csv` puts it back. Resolve any other file from
 its markers and run `git restore --staged` on it, which keeps your edit and
 clears the conflict. A file the newer commits deleted has no markers: `git rm`
-it, or run `git rm --cached` on it to keep your copy as an untracked file.
-Once `git status` shows no unmerged paths, drop the entry (`git stash drop`,
-or `git stash drop 1` after `git stash pop 1`) and read `git diff HEAD`: a
-pop that stopped on a conflict stages the changes it could merge, which plain
-`git diff` doesn't show. Then clean up as in the recovery's last step.
+it, or run `git rm --cached` on it to keep your copy as an untracked file. A
+file your stash deleted has none either and keeps the merge's copy: `git add`
+it to keep that copy, or `git rm` it to delete it. Once `git status` shows no
+unmerged paths, drop the entry (`git stash drop`, or `git stash drop 1` after
+`git stash pop 1`) and read `git diff HEAD`: a pop that stopped on a conflict
+stages the changes it could merge, which plain `git diff` doesn't show. Then
+clean up as in the recovery's last step.
 
 ## Which operation are you in the middle of?
 
