@@ -5,8 +5,9 @@ Need help with GitDesktop? Here's where to look.
 ## Using GitDesktop
 
 - **Start with the [README](https://github.com/theBGuy/GitDesktop#readme)** — it
-  covers requirements (`git`, `gh`, an optional AI provider), setup, and what each
-  feature does.
+  covers requirements (only `git` is required) and setup. Features are
+  described at [gitdesktop.app/features](https://gitdesktop.app/features/)
+  and in the in-app user guide (F1 by default).
 - **AI setup** (providers, keys, custom instructions, AI-ignore patterns) is
   documented in the README's *AI configuration* section.
 

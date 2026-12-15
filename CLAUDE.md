@@ -11,7 +11,10 @@ full human conventions live in [CONTRIBUTING.md](CONTRIBUTING.md), product inten
 **When you add or ship a user-facing feature, update its docs in the SAME change —
 don't wait to be asked:**
 
-1. **`README.md`** — add/extend the relevant bullet under *Highlights* and/or *Features*.
+1. **`README.md`** — the overview, not the catalog: edit it only when a change adds,
+   retires or reshapes a headline capability (a one-line *Highlights* bullet) or changes
+   setup, requirements or AI configuration. Feature detail lives in the site catalog
+   (step 2) and the in-app guide (step 3).
 2. **Marketing site** — add the capability to `site/src/data/capabilities.ts`, the
    single source of truth for the catalog (set `ai: true` only for AI features;
    `highlight: true` to surface it on the home page). Then add or extend a
@@ -51,8 +54,8 @@ When a change adds a prompt, question or step to an existing flow, also re-read 
 section's universal sentences ("never asks", "only when", "always") in README, site and
 guide: the new behavior can make a sentence false that no old-wording grep will find.
 
-If a feature is too minor for the README / site / guide, it's fine to add only the
-capability line + changelog fragment — but make the call deliberately, don't skip silently.
+If a feature is too minor for a site `FeatureRow` or a guide section, it's fine to add
+only the capability line + changelog fragment — but make the call deliberately, don't skip silently.
 
 **Screenshots:** marketing-site screenshots for the **Just Git** view must be
 captured with the app's *Settings → General → Hide AI features* ON, so they match
