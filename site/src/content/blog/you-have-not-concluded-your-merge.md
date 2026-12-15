@@ -1,0 +1,317 @@
+---
+title: "You have not concluded your merge (MERGE_HEAD exists)"
+description: "Mid-merge, Git refuses to pull until you commit, but git stash goes through and ends the merge. Finish the merge first, or take a stashed resolution back out."
+pubDate: 2026-12-16
+author: theBGuy
+pillar: git-safety
+tags: ["git", "merge", "stash"]
+ogImage: "/og/you-have-not-concluded-your-merge.png"
+ogImageAlt: "GitDesktop blog card reading “You Have Not Concluded Your Merge”, above a terminal. git status says all conflicts are fixed but you are still merging, git stash saves the work in one line, and the next git status, lit, says nothing to commit, working tree clean. Captioned “one stash, and the merge was no longer in progress”."
+---
+
+You can't pull in the middle of a merge, and Git tells you why. It turns away
+a second merge and `git switch` the same way. `git stash` goes through. It
+prints the line it always prints, and the merge you were about to finish is gone.
+
+If `git status` says "All conflicts fixed but you are still merging", the
+merge needs only its commit: run `git commit`, then pull. `git merge --abort`
+throws the merge away instead. And if you've already stashed, your resolution
+is in the stash, and [the recovery below](#getting-the-resolution-back)
+takes it back out.
+
+## A pull that stopped on a conflict
+
+You and Jonas share tidepool, a small command-line tool that prints a
+day's tides. You changed `format_height` to round to one decimal and
+committed it as 9a6bec6. Jonas, working from the same commit, changed the
+same line to add feet and pushed first. Your clone merges when you pull
+(`pull.rebase` is `false`, one of the settings in the [post on divergent
+branches](/blog/reconcile-divergent-branches/); with none set, Git stops
+before merging and asks you to pick one). On Git 2.56 the pull goes like this:
+
+```sh
+$ git pull
+From …/tidepool
+   d648e40..9178c9b  main       -> origin/main
+Auto-merging forecast.py
+CONFLICT (content): Merge conflict in forecast.py
+Automatic merge failed; fix conflicts and then commit the result.
+```
+
+Git brought in Jonas's commit, 9178c9b. It took his other change (a new station
+in `stations.csv`) and stopped on `forecast.py`. You keep both changes, one
+decimal and the feet, and stage the file:
+
+```sh
+$ git add forecast.py
+$ git status
+On branch main
+Your branch and 'origin/main' have diverged,
+and have 1 and 1 different commits each, respectively.
+  (use "git pull" if you want to integrate the remote branch with yours)
+
+All conflicts fixed but you are still merging.
+  (use "git commit" to conclude merge)
+
+Changes to be committed:
+	modified:   forecast.py
+	modified:   stations.csv
+```
+
+"All conflicts fixed but you are still merging" means the conflicts are
+resolved and the merge commit doesn't exist yet. Until `git commit` makes
+it, the merge lives in a few files inside `.git`: `MERGE_HEAD` holds Jonas's
+commit, the one being merged in, and `MERGE_MSG` the message the merge commit
+will get. `git status --short` lists the same two staged files with no sign
+of a merge; only the long form says one is pending.
+
+## Why the second pull refuses
+
+Before you commit, Jonas pushes a usage example for the README and
+asks you to pull it:
+
+```sh
+$ git pull
+error: You have not concluded your merge (MERGE_HEAD exists).
+hint: Please, commit your changes before merging.
+fatal: Exiting because of unfinished merge.
+```
+
+The refusal comes ahead of the fetch, so nothing was downloaded and `origin/main`
+still points at 9178c9b. `git merge` refuses with the same sentence as a
+`fatal:` line, followed by "Please, commit your changes before you merge."
+Both mean what the hint says: commit the merge you have, then pull again.
+
+Which refusal you get depends on how far you are. While a file still has
+a conflict, a pull says "Pulling is not possible because you have unmerged
+files", a merge or a commit gets the same sentence with its own verb, and
+even `git stash` refuses. Once every file is staged, Git names `MERGE_HEAD`
+instead, and the stash goes through.
+
+## Finish, abort or quit
+
+Finishing is `git commit`, or `git merge --continue`, which runs it for you.
+Both open your editor on the message Git prepared, and saving it unchanged
+makes the merge.
+
+`git merge --abort` resets to the commit you had before the pull, discarding
+your resolution and everything the merge brought in. The reset takes anything
+staged with it, so if you had edits of your own when you pulled, stage the
+conflicted files by name, as in `git add forecast.py`. After a `git add .` that
+also staged an unrelated edit, the abort deleted that edit and printed nothing.
+
+`git merge --quit` forgets the merge and keeps every file as it is, so the
+next commit has one parent and records no merge. If you run `git switch`
+mid-merge, Git refuses with "cannot switch branch while merging" and
+suggests `git merge --quit` or `git worktree add`. Only the second keeps the
+merge, and the [worktree post](/blog/work-on-two-branches-at-once/) shows
+how. `git checkout` is looser than `git switch`. With `-b`, or toward a
+branch whose files don't clash with yours, it switches and drops the merge
+without mentioning it.
+
+## What `git stash` does to a merge in progress
+
+You'd like Jonas's README change before you commit the merge, so you set the
+merge aside the way `git stash` usually sets work aside:
+
+```sh
+$ git stash
+Saved working directory and index state WIP on main: 9a6bec6 Round tide heights to one decimal
+$ git status
+On branch main
+Your branch and 'origin/main' have diverged,
+and have 1 and 1 different commits each, respectively.
+  (use "git pull" if you want to integrate the remote branch with yours)
+
+nothing to commit, working tree clean
+```
+
+Before the stash, `git status` said all conflicts were fixed and you were
+still merging. After it, there is nothing to commit. The stash took both staged
+files, reset the working tree to your own commit and deleted `MERGE_HEAD` along
+the way, so no merge is in progress anymore. No form of `git stash` mentions
+the merge. `git stash -q` prints nothing, and `git stash --keep-index` leaves
+both files staged, so `git status --short` shows the same two lines it showed
+during the merge, though no merge is left.
+
+Now the pull you wanted goes through:
+
+```sh
+$ git pull
+From …/tidepool
+   9178c9b..6c7b424  main       -> origin/main
+Auto-merging forecast.py
+CONFLICT (content): Merge conflict in forecast.py
+Automatic merge failed; fix conflicts and then commit the result.
+```
+
+The conflict you already resolved is back. Your resolution went into the stash:
+
+```sh
+$ git stash show --stat
+ forecast.py  | 2 +-
+ stations.csv | 1 +
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+```
+
+The stash holds both files from the merge, your `forecast.py` and Jonas's
+line in `stations.csv`, as ordinary edits on top of your commit. It doesn't
+record that they came from a merge. Had you popped it and committed before
+this pull, you'd have a commit with one parent, and the pull would raise the
+same conflict, your resolved line against Jonas's.
+
+## Getting the resolution back
+
+You're in a merge again, the one this second pull started, and it brings in
+everything the first one did plus Jonas's README commit, 6c7b424. The stash
+has your answer to its conflict. Before you take it, check that nothing new
+touched the file. `HEAD..MERGE_HEAD` means the commits the merge brings in
+that your branch doesn't have, and the `-- forecast.py` at the end keeps only
+those that changed that file:
+
+```sh
+$ git log --oneline HEAD..MERGE_HEAD -- forecast.py
+9178c9b Show tide heights in feet too
+```
+
+The only one is 9178c9b, the commit you resolved before, so your stashed copy
+covers everything. If the list also shows a commit you haven't merged before,
+the stashed copy is missing that commit's change to the file; take it anyway,
+then edit that change back in before you commit (`git show <hash> -- forecast.py`
+prints it). With several conflicted files, `git diff --name-only --diff-filter=U`
+lists them, and the check runs once per file. Take from the stash only the
+files `git stash show --stat` lists. A conflicted file it doesn't list was
+never in the stash, and checking it out would write your own commit's copy over
+the incoming change, so resolve that one in place, from its conflict markers.
+
+Then take the file from the stash and commit:
+
+```sh
+$ git checkout stash -- forecast.py
+$ git status
+On branch main
+Your branch and 'origin/main' have diverged,
+and have 1 and 2 different commits each, respectively.
+  (use "git pull" if you want to integrate the remote branch with yours)
+
+All conflicts fixed but you are still merging.
+  (use "git commit" to conclude merge)
+
+Changes to be committed:
+	modified:   README.md
+	modified:   forecast.py
+	modified:   stations.csv
+
+$ git commit
+[main 08e354c] Merge branch 'main' of …/tidepool
+```
+
+`git checkout stash -- forecast.py` copies the file from your newest stash
+into the working tree and the index, which marks the conflict resolved.
+`stash` names the same commit as `stash@{0}` and works unquoted in every shell,
+while PowerShell reads the braces in `stash@{0}` as its own syntax unless you
+quote them. `git commit` then makes the merge, after your editor opens on its
+message. Take only the conflicted files this way: `git checkout stash -- .`
+writes the stash's copy of every file, which undoes whatever the newer commits
+changed, like the usage line in the README.
+
+Last, pop the stash:
+
+```sh
+$ git stash pop
+On branch main
+Your branch is ahead of 'origin/main' by 2 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+Dropped refs/stash@{0} (27120fa2d971505c50aa653dd6254bc9ed39aee0)
+```
+
+Everything in it is already in the merge commit, so pop finds nothing to
+restore and drops the entry. If the stash also held unrelated edits of your
+own, pop puts those back. The graph shows the merge the stash had undone,
+committed this time with both parents:
+
+```sh
+$ git log --oneline --graph -6
+*   08e354c Merge branch 'main' of …/tidepool
+|\
+| * 6c7b424 Add a usage example
+| * 9178c9b Show tide heights in feet too
+* | 9a6bec6 Round tide heights to one decimal
+|/
+* d648e40 Add tide formatting
+```
+
+## When your setup differs
+
+The steps above assume the stash is the newest entry and you haven't
+touched it. Popped it and committed everything it restored? Then your
+next pull conflicts again: run the same check, take your side with
+`git checkout HEAD -- forecast.py`, and commit. The one-parent commit stays
+in your history next to the merge.
+
+When the pull instead refuses with "Your local changes to the following files
+would be overwritten by merge", part of what pop restored isn't committed.
+Run `git stash` (no merge is in progress now, so this one sets edits aside and
+nothing else) and pull. Take each conflicted file from where your resolution
+is, `stash` if you never committed it and `HEAD` if you did, commit, and then
+run `git stash pop`. With `pull.autostash` on, that pull doesn't refuse: it
+stashes the edits itself, prints "Created autostash", and stops on the conflict.
+Run `git merge --abort`, which puts the edits back, then follow the same steps.
+
+More than one entry in `git stash list` means the newest may not be the merge's.
+A stash you made afterwards, or the autostash entry a pull with `--autostash`
+left there, can sit on top. `git stash show --stat "stash@{1}"`, and so on
+down the list, shows which entry holds the merge's files. Use that name in
+both steps, `git checkout "stash@{1}" -- forecast.py` and, after the commit,
+`git stash pop 1`, quoted as shown so PowerShell passes the braces through.
+An autostash entry still in the list holds edits you had before the pull, so
+pop it once the merge is committed.
+
+If the final `git stash pop` stops on a conflict, the newer commits changed
+a file the stash also holds, and the entry stays in the list. A file
+that carried only the merge's changes is already right in your commit, so
+`git checkout HEAD -- stations.csv` puts it back. Resolve a file with edits
+of your own as usual, then run `git stash drop`.
+
+## Which operation are you in the middle of?
+
+A merge isn't the only thing that stops halfway. `git status` names the
+operation, and each one has its own way out:
+
+| `git status` says | In progress | Finish | Abort |
+| --- | --- | --- | --- |
+| You have unmerged paths. / All conflicts fixed but you are still merging. | merge | `git commit` | `git merge --abort` |
+| You are currently cherry-picking commit … | cherry-pick | `git cherry-pick --continue` | `git cherry-pick --abort` |
+| You are currently reverting commit … | revert | `git revert --continue` | `git revert --abort` |
+| You are currently rebasing branch 'main' on … | rebase | `git rebase --continue` | `git rebase --abort` |
+
+A `git pull` with `pull.rebase` set to `true` stops as a rebase, so
+`git merge --abort` answers "There is no merge to abort (MERGE_HEAD missing)."
+and the rebase row applies.
+
+The stash damages the other three too. A single cherry-pick or revert is
+dropped the way the merge was. A cherry-pick or revert of several commits that
+stopped before its last one keeps going: `git status` still says "Cherry-pick
+currently in progress." (or "Revert currently in progress."), and `--continue`
+applies the rest without the commit that conflicted. A rebase hides it best.
+The stash leaves the rebase running, and `git rebase --continue` prints
+"Successfully rebased and updated refs/heads/main." while the commit it was
+replaying sits in the stash, gone from the branch.
+
+## Or don't do any of this
+
+Commit the merge first. Once the last conflict is staged, `git commit` is the
+only step left, and a pull, a switch or a plain `git stash` before it either
+refuses or ends the merge for you.
+
+[GitDesktop](/features/) won't stash in the middle of a merge, rebase,
+cherry-pick or revert. Once your conflicts are staged, **Stash all changes**,
+a stash of selected files and **Stash and switch** stop with "Can't stash
+while a merge, rebase, cherry-pick or revert is in progress — finish or abort
+it first." With a conflict still unresolved they stop too, with a sentence
+that asks you to resolve it first.
+
+A merge you haven't committed is one hash in `MERGE_HEAD`, and more than one
+command will erase it without asking.
