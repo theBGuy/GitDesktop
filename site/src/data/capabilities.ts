@@ -345,7 +345,7 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label:
-      "Draft pull requests — flip between draft and ready either way (GitHub, GitLab & Bitbucket), or start every new PR as a draft",
+      "Draft pull requests — flip between draft and ready either way (GitHub, GitLab & Bitbucket), or have new PRs start as drafts",
   },
   {
     group: "Pull requests & review",
@@ -757,7 +757,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Environment & CLI health check — each tool's version, path & sign-in state where it has one, with Install & Update links",
+      "Environment & CLI health check — each tool's version, path & sign-in state where it can be checked, with Install & Update links",
   },
   {
     group: "Repository & workspace",

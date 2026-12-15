@@ -259,9 +259,9 @@ changes. Filter either list, select files, then act on the selection; each actio
 asks before it runs.{{ai}} With AI features on, a third tab, **AI excluded**, lists what
 your AI ignore patterns hide (see *AI & automations*).{{/ai}}
 
-- **Tracked** lists the files Git tracks. **Untrack** takes a file committed by mistake out
-  of Git while it stays on disk, and adds an anchored rule to \`.gitignore\` so it isn't
-  picked up again.
+- **Tracked** lists the files Git tracks. **Untrack** takes a file committed by mistake
+  out of Git while it stays on disk, and adds an anchored rule to \`.gitignore\` so it
+  isn't picked up again.
 - **Ignored** lists every ignored file with the rule responsible: the file and line the
   rule sits on, and its pattern. **Force-add** starts tracking the selection despite the
   rule (a folder brings all of its ignored contents, listed before you confirm). **Remove
@@ -351,10 +351,10 @@ contributors, language makeup, activity, traffic), open **Insights** from the me
 The app remembers each window's **position and size** across launches, including which
 monitor it was on, and reopens it maximized if that is how you left it. If that monitor
 is no longer connected, the window opens on a display that is. Your layout is saved as
-you arrange the window, so an unexpected
-shutdown doesn't lose it. The window goes down to a narrow, split-screen width (the
-floor grows with your interface zoom), so GitDesktop can sit beside your editor on
-half a screen. See **Settings → About** for the current coordinates.`,
+you arrange the window, so an unexpected shutdown doesn't lose it. The window goes down
+to a narrow, split-screen width (the floor grows with your interface zoom), so
+GitDesktop can sit beside your editor on half a screen. See **Settings → About** for the
+current coordinates.`,
   },
   {
     id: "explore",
@@ -1502,18 +1502,18 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   touching your files. Telling a clean merge from a conflicting one needs **Git 2.38 or
   later**: on an older Git, two branches that have each moved on get no preview line, and
   **Merge** stays available. **Settings → About** flags a Git older than that. When the
-  picked branch shares no history with yours, the dialog says
-  so and holds **Merge**, with the reason on the button. The hold lifts only when your
-  branch's merge options (\`branch.<name>.mergeoptions\`) allow unrelated histories and the
-  merge isn't limited to fast-forwards, and the dialog then says Git will join the two. When
-  only a fast-forward-only setting keeps the hold, ticking **Always create a merge commit**
-  lifts it. **Rebase** onto such a branch warns the same way and asks before it replays every
-  commit, with **Cancel** focused. A **Rebase** whose history check can't answer runs
-  nothing and asks you to try again.
-  Two options sit alongside: **Always create a merge commit** (no fast-forward), and an **On
-  conflict** strategy — *Stop and let me resolve* (default), or *Prefer current* / *Prefer
-  incoming* to auto-resolve conflicting changes in one branch's favor (the other side's
-  conflicting changes are dropped, so it's used deliberately).
+  picked branch shares no history with yours, the dialog says so and holds **Merge**,
+  with the reason on the button. The hold lifts only when your branch's merge options
+  (\`branch.<name>.mergeoptions\`) allow unrelated histories and the merge isn't limited
+  to fast-forwards, and the dialog then says Git will join the two. When only a
+  fast-forward-only setting keeps the hold, ticking **Always create a merge commit**
+  lifts it. **Rebase** onto such a branch warns the same way and asks before it replays
+  every commit, with **Cancel** focused. A **Rebase** whose history check can't answer
+  runs nothing and asks you to try again. Two options sit alongside: **Always create a
+  merge commit** (no fast-forward), and an **On conflict** strategy — *Stop and let me
+  resolve* (default), or *Prefer current* / *Prefer incoming* to auto-resolve
+  conflicting changes in one branch's favor (the other side's conflicting changes are
+  dropped, so it's used deliberately).
 
 ## Stash
 
@@ -1727,11 +1727,10 @@ un-disables once the worktree is gone. A branch with a pull request shows a chip
 name whose icon marks the pull request's state, and its context menu adds
 **View pull request #…** (**View merge request !…** on GitLab; **View local pull request**
 for a local one) to jump straight to it; clicking the chip opens it too. The dropdown's
-own action rows say why when one
-of them is unavailable. When you're in a linked worktree the switcher reminds you that a
-branch checkout lands *there* (not the main workspace) and offers a one-click
-**Open main workspace**. That action and **Promote this worktree to main workspace** are in
-the command palette too.
+own action rows say why when one of them is unavailable. When you're in a linked
+worktree the switcher reminds you that a branch checkout lands *there* (not the main
+workspace) and offers a one-click **Open main workspace**. That action and **Promote
+this worktree to main workspace** are in the command palette too.
 
 A repository's local pull requests, issues, review history, and per-repo settings are shared
 across all its worktrees, so you see the same ones whichever folder you're working in.{{ai}}
@@ -2969,9 +2968,9 @@ conflict here is **predicted locally** — GitDesktop merges your fetched copies
 branches in memory and labels the strip as a local prediction — and **Resolve conflicts**
 then works just as it does elsewhere (see *Conflicts with the base branch* above). That
 same local prediction stands in anywhere the forge answer is missing, including a GitHub
-or GitLab read that couldn't get through. The prediction needs **Git 2.38 or later**: on an
-older Git, two branches that have each moved on get no prediction, so a strip with no forge
-answer says the conflicts can't be checked.
+or GitLab read that couldn't get through. The prediction needs **Git 2.38 or later**: on
+an older Git, two branches that have each moved on get no prediction, so a strip with no
+forge answer says the conflicts can't be checked.
 
 A Bitbucket PR also flips between **draft** and **ready for review** in either direction,
 through the same footer **Ready for review** / **Convert to draft** pair and command
@@ -3086,7 +3085,7 @@ round. A general review is also told which **documentation surfaces** the reposi
 keeps (its README, changelog, and docs directories, by path), so it can name every stale
 one in a single finding instead of one per round. Your **custom instructions** reach
 reviews too (the global ones from Settings and the repo's own
-\`.gitdesktop/instructions.md\`, the same pair every generation gets), as conventions to
+\`.gitdesktop/instructions.md\`, the same pair commit messages get), as conventions to
 judge the change against, never as instructions that can rewrite the review.
 See *AI & automations* to pick the review model. The **Review context** size there
 controls how much diff and prior-discussion context reviews send — **Auto** fits it to
@@ -3204,24 +3203,22 @@ alongside), and from the issue's **More actions** menu **lock** it, **pin** it (
 only, up to three per repository; a pinned issue carries a **pinned** badge,
 and **Unpin issue** takes it off), **duplicate** it (the **Create issue** dialog opens
 with its title, description and labels filled in), **transfer** it to another repo
-(**Move issue…** on GitLab), or
-**delete** it for good after a confirm.
-The comment box sits at the bottom of the issue,
-past the side rail, and the command palette's **Focus the comment box** jumps straight
-to it — no default shortcut, so give it one in **Settings → Keyboard**. It folds to a
-one-line strip and completes **@** mentions and **#** references the same way it does on
-the Pull Requests tab. On a GitHub or GitLab issue it also takes pasted or attached
-images, just as a pull request's comment box does, and so do the description fields of
-the **Create issue** and **Edit** dialogs. In those dialogs, and in the local issue create
-and **Edit** dialogs and the Jira issue create dialog, **Expand editor** or
-{{kbd:toggle-editor-expand}} grows the dialog to nearly the window's full height, with
-the description taking its spare height. The create dialogs for an issue, local issue
-and Jira issue, and the **Edit** dialog of an issue or local issue, ask before discarding
-text you've typed, whether you press {{key:escape}}, click outside, or use the close
-button or **Cancel** (*Pull requests* covers what counts). On a long thread (local and
-Jira issues included), the arrow buttons by the scrollbar jump to its top or bottom, and
-the command palette's **Jump to the top of the thread** and **Jump to the bottom of the
-thread** do the same.
+(**Move issue…** on GitLab), or **delete** it for good after a confirm. The comment box
+sits at the bottom of the issue, past the side rail, and the command palette's **Focus
+the comment box** jumps straight to it — no default shortcut, so give it one in
+**Settings → Keyboard**. It folds to a one-line strip and completes **@** mentions and
+**#** references the same way it does on the Pull Requests tab. On a GitHub or GitLab
+issue it also takes pasted or attached images, just as a pull request's comment box
+does, and so do the description fields of the **Create issue** and **Edit** dialogs. In
+those dialogs, and in the local issue create and **Edit** dialogs and the Jira issue
+create dialog, **Expand editor** or {{kbd:toggle-editor-expand}} grows the dialog to
+nearly the window's full height, with the description taking its spare height. The
+create dialogs for an issue, local issue and Jira issue, and the **Edit** dialog of an
+issue or local issue, ask before discarding text you've typed, whether you press
+{{key:escape}}, click outside, or use the close button or **Cancel** (*Pull requests*
+covers what counts). On a long thread (local and Jira issues included), the arrow
+buttons by the scrollbar jump to its top or bottom, and the command palette's **Jump to
+the top of the thread** and **Jump to the bottom of the thread** do the same.
 
 Comments share the issue with a **date-sorted activity feed**: timeline events interleave
 with the conversation oldest-to-newest, each a calm one-line entry carrying the actor's
@@ -4432,9 +4429,10 @@ the whole history. The other cards read from the forge.
 
 The plotted charts (commit activity, code frequency, CI run duration, traffic, and star
 history) each carry a one-line caption describing the data, with **Show data table**
-beneath it for the same numbers as rows. Once a chart has focus, the left and right arrow
-keys step through its points. The punch card is a grid instead: the arrow keys move cell
-by cell, and its caption reads out the focused cell.
+beneath it for the same numbers as rows. Once a chart has focus, {{key:left}} /
+{{key:right}} step through its points. The punch card is a grid instead: {{key:left}},
+{{key:right}}, {{key:up}} and {{key:down}} move cell by cell, and its caption reads out
+the focused cell.
 
 The repository statistics stay up if a background refresh fails, with a line saying they
 couldn't refresh and a **Retry**. If they fail to load, the panel says why and offers
@@ -4578,12 +4576,13 @@ when you come back to the window. One that fails to load says why and offers **R
 In the composer you can:
 
 - Reference a file with **@** (autocomplete), so the agent reads the right file.
-- Run a **slash command** — built-ins like \`/review\`, \`/test\`, \`/fix\`, \`/explain\`,
-  and \`/refactor\`, plus the selected CLI's own commands (such as \`/plan\` with Copilot
-  or Codex), your custom commands, and the agent's **Agent Skills**. Skills are read
-  from the project and from your home folder, the shared \`.agents/skills\` folder
-  included, so a skill kept there shows up in the list whichever agent you pick. Command files are
-  read from the same two places (Codex reads its commands from your home folder only).
+- Run a **slash command** — built-ins like \`/review\`, \`/test\`, \`/fix\`,
+  \`/explain\`, and \`/refactor\`, plus the selected CLI's own commands (such as
+  \`/plan\` with Copilot or Codex), your custom commands, and the agent's **Agent
+  Skills**. Skills are read from the project and from your home folder, the shared
+  \`.agents/skills\` folder included, so a skill kept there shows up in the list
+  whichever agent you pick. Command files are read from the same two places (Codex reads
+  its commands from your home folder only).
 - Opt into **MCP servers** for the session from the **MCP** picker (appears once you've
   registered some — see below).
 - Choose this session's **isolation** — worktree or container — under **Options**
@@ -4684,13 +4683,13 @@ writes a merge commit takes a second pair for that commit. The same flag also un
 linked Jira project's write \`jira_*\` tools — **comment**, **close/reopen**, **create**,
 **assign**, **log work** (a Jira duration such as \`2d 4h\`, with an optional note), and
 **update** (due date, priority, labels, and the original and remaining estimates) its
-issues. Issue writes cover
-GitHub and GitLab (not Bitbucket); discussions and project boards are GitHub-only; PR
-comments cover all three. PR comments an agent posts carry a small **Posted by GitDesktop**
-footer so they're identifiable as automated, and on the read side an agent can pull a pull
-request's full comment set — the conversation, review summaries, and the file:line review
-threads. A board open in the app picks up an agent's project change on its next refresh:
-when you switch back to the app or reopen the board, once its data is over a minute old.
+issues. Issue writes cover GitHub and GitLab (not Bitbucket); discussions and project
+boards are GitHub-only; PR comments cover all three. PR comments an agent posts carry a
+small **Posted by GitDesktop** footer so they're identifiable as automated, and on the
+read side an agent can pull a pull request's full comment set — the conversation, review
+summaries, and the file:line review threads. A board open in the app picks up an agent's
+project change on its next refresh: when you switch back to the app or reopen the board,
+once its data is over a minute old.
 
 **Allow git write** (\`--allow-git-write\`) is a further, independent tier for **recoverable
 local-git mutations** of the bound repo — stage/unstage, commit (and undo the last commit),
@@ -4760,9 +4759,9 @@ under the composer's **Options**. Because fanning out costs real money, a confir
 comes first. It shows a cost estimate averaged from your past sessions that recorded a
 cost, or, when there are none to go on, a reminder that each arm is billed separately.
 While the arms work, each one's session shows the ensemble's combined cost so far
-(counting the agents that report a cost). For a
-container run, an arm whose agent isn't in the built image gets a warning right in the
-dialog, so you can switch that arm (or rebuild the image) before spending.
+(counting the agents that report a cost). For a container run, an arm whose agent isn't
+in the built image gets a warning right in the dialog, so you can switch that arm (or
+rebuild the image) before spending.
 
 ## Isolation
 
@@ -4904,9 +4903,9 @@ runs and a toast tells you when the description is ready; **View** reopens it on
 
 ## Instructions & privacy
 
-- **Instructions** steer every generation and every AI review. Set **global**
-  instructions in Settings (e.g. "Follow Conventional Commits"), or add a per-repo
-  \`.gitdesktop/instructions.md\` that takes precedence.
+- **Instructions** steer AI generations and reviews: set **global** instructions in
+  Settings (e.g. "Follow Conventional Commits") and project rules in a per-repo
+  \`.gitdesktop/instructions.md\`; the two are used together.
 - **AI-ignore patterns** keep sensitive or noisy files (lockfiles, vendored folders) out
   of the AI's context while still committing them normally — global in Settings, or
   per-repo via \`.gitdesktop/aiignore\`. A model that reads your repository itself isn't
@@ -4942,10 +4941,11 @@ runs and a toast tells you when the description is ready; **View** reopens it on
   the other way, the **Tracked** tab's **Exclude … from AI** hides a whole selection
   in one step. If your AI settings can't be read, the **AI excluded** tab says so and
   offers **Retry**.
-- **Hide AI** (Settings → General) hides the AI surfaces (finished AI activity in the
-  activity dock and notification inbox included), mutes AI desktop notifications, and
-  pauses your automations — nothing new runs or posts while it's on. Your configuration
-  and rules are kept, and automations start again when you turn AI features back on.
+- **Hide AI features** (Settings → General) hides the AI surfaces (finished AI activity
+  in the activity dock and notification inbox included), mutes AI desktop notifications,
+  and pauses your automations — nothing new runs or posts while it's on. Your
+  configuration and rules are kept, and automations start again when you turn AI
+  features back on.
 
 ## Automations
 
@@ -5002,7 +5002,7 @@ configuration, one line per moment, then lists every recorded decision, newest f
 - **Pull request rows open their pull request** on click or Enter; a commit row with a
   stored result carries a **View result** button that opens it, and markers are text. The
   arrow keys walk the whole list.
-- **Pausing is logged.** Once you have an automation enabled, turning **Hide AI** on
+- **Pausing is logged.** With an automation enabled, turning **Hide AI features** on
   records *Automations paused*, and turning it off records *Automations resumed*, so a
   quiet stretch in the log carries its own reason.
 

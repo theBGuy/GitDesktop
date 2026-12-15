@@ -44,7 +44,8 @@ Homebrew:
 brew install --cask thebguy/tap/gitdesktop
 ```
 
-Builds are signed. The app checks for updates in the background and installs
+macOS builds are signed and notarized, and updates are signature-checked before
+they install. The app checks for updates in the background and installs
 one only when you say so (Settings → Updates). To build from source, see
 [Development](#development).
 
@@ -126,15 +127,15 @@ host.
 - **Keys** stay in the OS keychain (Windows Credential Manager, macOS
   Keychain, libsecret). A server outside the built-in list must be added to
   **Allowed hosts** in Settings → AI before any request reaches it.
-- **Instructions** go into every generation and review: global ones in
-  **Global instructions** under Settings → AI, per-repository ones in
-  `.gitdesktop/instructions.md`, which take precedence.
-- **Keep files out of AI context** with `.gitignore`-style patterns, globally
-  in **Excluded files** under Settings → AI or per repository in
-  `.gitdesktop/aiignore`. A
-  changed file's context menu offers **Exclude from AI**, and the repository
-  menu's **Manage files… → AI excluded** shows what each rule hides.
-- **Hide AI** (Settings → General) hides every AI surface, mutes AI
+- **Instructions** shape AI generations and reviews: global ones in
+  **Global instructions** under Settings → AI, alongside per-repository ones
+  in `.gitdesktop/instructions.md`.
+- **Keep files out of AI context** with `.gitignore`-style patterns, globally in
+  **Excluded files** under Settings → AI or per repository in
+  `.gitdesktop/aiignore`. A changed file's context menu offers **Exclude from
+  AI**, and the repository menu's **Manage files… → AI excluded** shows what
+  each rule hides.
+- **Hide AI features** (Settings → General) hides every AI surface, mutes AI
   notifications and pauses automations. Your configuration stays put for when
   you turn it back on.
 
