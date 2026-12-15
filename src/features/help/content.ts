@@ -2985,20 +2985,20 @@ all** — describe it in Markdown, comment, label, approve, close or reopen (pos
 drafted comment alongside), and merge locally. Local PRs are private to you and never
 written into the repo. When you're ready, **promote** a local PR to a real pull request
 on GitHub or Bitbucket, or a merge request on GitLab: **Publish to …** asks first, with
-a **Create as draft** option, then the branch is pushed, the request opens with the same
-title and description, and the local PR's comments are posted on it in order (hidden and
-empty ones stay behind). The local PR closes with a link to its replacement. On a GitHub
-or GitLab repo the description and comment box complete **@** mentions and **#**
-references (**!** merge requests too on GitLab) like the hosted ones, and render them as
-links you can click through. Rename a branch in GitDesktop (in the app{{ai}} or through
-its MCP server{{/ai}}) and open local PRs whose head or base used the old name follow
-it. The create dialog, **New local pull request**, opens its **Merge** and **Base**
-pickers the way the hosted **Create pull request** dialog does for a pull request within
-your own repository, with the same lines for an unchosen side, and counts the commits
-the merge would bring in against your local base branch. When the head branch is already
-in the base it says **Nothing to merge** and holds **Create local PR**; a count that
-can't be read says so and leaves **Create local PR** available. Merged and closed local
-PRs move to the **Merged** and **Closed** tabs.
+a **Create as draft** option. The local PR closes first, then the branch is pushed, the
+request opens with the same title and description, and once it exists the local PR links
+to it and its comments are posted on it in order (hidden and empty ones stay behind). On
+a GitHub or GitLab repo the description and comment box complete **@** mentions and
+**#** references (**!** merge requests too on GitLab) like the hosted ones, and render
+them as links you can click through. Rename a branch in GitDesktop (in the app{{ai}} or
+through its MCP server{{/ai}}) and open local PRs whose head or base used the old name
+follow it. The create dialog, **New local pull request**, opens its **Merge** and
+**Base** pickers the way the hosted **Create pull request** dialog does for a pull
+request within your own repository, with the same lines for an unchosen side, and counts
+the commits the merge would bring in against your local base branch. When the head
+branch is already in the base it says **Nothing to merge** and holds **Create local
+PR**; a count that can't be read says so and leaves **Create local PR** available.
+Merged and closed local PRs move to the **Merged** and **Closed** tabs.
 
 Its Conversation is the same **date-sorted activity feed** as the hosted PRs: it opens with
 a **created** marker, interleaves the branch's **pushed commits** (grouped, each short SHA
@@ -5424,14 +5424,15 @@ Sections:
   tools (Git, the GitHub / GitLab CLIs{{ai}}, and the Claude Code / Codex / Copilot /
   opencode agents{{/ai}}) that flags anything missing (and warns when Git or the GitHub
   CLI is older than a feature needs), with an **Install** link for a missing tool and an
-  **Update** link for one that is too old. Each installed tool shows its version (when
-  it reports one) and the path GitDesktop found it at, and the GitHub and GitLab
-  CLIs{{ai}}, Claude Code and Codex{{/ai}} also show their sign-in state. The panel
-  shows the window's live position, size and display too, with a button that copies the
-  coordinates. **Re-check** runs the health check again and has the app reload the data
-  it had cached; use it after installing a tool so GitDesktop looks for it afresh
-  without waiting for each screen's own refresh. On macOS and Linux it also forgets
-  which tools your login shell couldn't find, so they are looked up again.
+  **Update** link for a Git or GitHub CLI that is too old; a tool the app can't use says
+  how to fix it instead. Each installed tool shows its version (when it reports one) and
+  the path GitDesktop found it at, and the GitHub and GitLab CLIs{{ai}}, Claude Code and
+  Codex{{/ai}} also show their sign-in state. The panel shows the window's live
+  position, size and display too, with a button that copies the coordinates.
+  **Re-check** runs the health check again and has the app reload the data it had
+  cached; use it after installing a tool so GitDesktop looks for it afresh without
+  waiting for each screen's own refresh. On macOS and Linux it also forgets which tools
+  your login shell couldn't find, so they are looked up again.
 
 ## Staying up to date
 
