@@ -21,9 +21,9 @@
 // Git\cmd\git.exe shim, and the real git would keep writing.
 // Fails closed: a failed git read, an unreadable record or a path that is not
 // UTF-8 is exit 2 before any write, never a clean answer.
-// Exit codes: 0 every checked text file is LF; 1 files left CRLF or mixed,
-// files with CRLF in the index, or a write problem; 2 refused or could not
-// run, before any write.
+// Exit codes: 0 every checked text file is LF; 1 files still CRLF or mixed,
+// files left as they are (any skip), files with CRLF in the index, or a write
+// or refresh problem; 2 refused or could not run, before any write.
 import { spawnSync } from "node:child_process";
 import {
   closeSync,
@@ -52,8 +52,9 @@ const DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const TEXT_INDEX = new Set(["lf", "crlf", "mixed", "none"]);
 const EOL_TOKENS = new Set(["lf", "crlf", "mixed", "none", "-text", ""]);
 // The shape of an `ls-files --eol` record's head, checked before the shared
-// parser reads it: `i/<token> w/<token> attr/<text>`.
-const EOL_HEAD = /^i\/\S*\s+w\/\S*\s+attr\/.*$/;
+// parser reads it (it drops a duplicate path's later records unread):
+// `i/<token> w/<token> attr/<text>`.
+const EOL_HEAD = /^i\/(\S*)\s+w\/(\S*)\s+attr\/.*$/;
 // The `ls-files -t` tags git documents, lowercase for assume-unchanged (-v).
 const MARK_TAGS = new Set([..."HSMRCK?Uhsmrcku"]);
 // Attributes under which git does not ask for LF in the working tree.
@@ -67,6 +68,13 @@ const PATHSPEC_ENV = new Set([
   "GIT_GLOB_PATHSPECS",
   "GIT_NOGLOB_PATHSPECS",
   "GIT_ICASE_PATHSPECS",
+]);
+// Removed from every child's env, then set where a value follows.
+const DROPPED_ENV = new Set([
+  ...PATHSPEC_ENV,
+  "GIT_CONFIG",
+  "GIT_NO_LAZY_FETCH",
+  "GIT_NO_REPLACE_OBJECTS",
 ]);
 
 export const LIST_ARGS = Object.freeze(["ls-files", "-z", "--eol", "--", ":/"]);
@@ -134,7 +142,7 @@ const OPEN_SKIPS = Object.freeze({
 });
 
 const COMMITTED_NOTE =
-  "CRLF in the index (committed, or staged); --convert cannot fix these: renormalize each in a commit of its own with `git add --renormalize -- <path>` (it also stages any other edit to that file)";
+  "CRLF in the index (committed, or staged); --convert cannot fix these: renormalize each in a commit of its own with `git --literal-pathspecs add --renormalize -- <path>` (it also stages any other edit to that file)";
 
 /** This script's path from `cwd`, with forward slashes, as a caller types it. */
 export function scriptFrom(cwd) {
@@ -147,7 +155,7 @@ function usage(script) {
     "  (no flag)  list tracked text files checked out CRLF or mixed; runs only read commands and never refreshes the index",
     "  --convert  owner only: rewrite each such file to its index content (LF) when they differ only in line endings, then git add exactly those files (and files already LF whose index entry is stale)",
     "  close editors and other git tools before --convert: like git checkout, it cannot protect a file or index entry that something else changes while it runs",
-    "  exit codes: 0 every checked text file is LF; 1 files left CRLF or mixed, files with CRLF in the index, or a write problem; 2 refused or could not run, before any write",
+    "  exit codes: 0 every checked text file is LF; 1 files still CRLF or mixed, files left as they are (any skip), files with CRLF in the index, or a write or refresh problem; 2 refused or could not run, before any write",
     `  lists of files left as they are show at most ${MAX_PATHS} paths, then +N more; lists of files that need your action show every path`,
   ];
 }
@@ -156,18 +164,39 @@ function ruleNote(missing, listed) {
   return `the .gitattributes rules in effect do not set eol=lf for ${missing} of the ${listed} files listed above; merge an up-to-date master that carries \`* text=auto eol=lf\` into this branch, then convert`;
 }
 
-/** A copy of `env` for every git child: no pathspec switch (matched in any
- *  casing, since a Windows env can carry any), and no lazy fetch from a
- *  promisor remote. */
+/** A copy of `env` for every git child, its names matched in any casing
+ *  (a Windows env can carry any): no pathspec switch, no `GIT_CONFIG` (it
+ *  redirects `git config` alone, so the core.fileMode read would miss the
+ *  repo's), no lazy fetch from a promisor remote, and no replace refs (a
+ *  replaced stage-0 blob would read as another file's content). Variables
+ *  that every git command reads alike, `GIT_CONFIG_PARAMETERS` among them,
+ *  stay. */
 export function childGitEnv(env) {
   const out = {};
   for (const [name, value] of Object.entries(env)) {
-    const upper = name.toUpperCase();
-    if (PATHSPEC_ENV.has(upper) || upper === "GIT_NO_LAZY_FETCH") continue;
+    if (DROPPED_ENV.has(name.toUpperCase())) continue;
     out[name] = value;
   }
   out.GIT_NO_LAZY_FETCH = "1";
+  out.GIT_NO_REPLACE_OBJECTS = "1";
   return out;
+}
+
+/** The toplevel from `git rev-parse --show-toplevel`'s stdout: exactly one
+ *  trailing LF stripped, never a CR (a POSIX folder name can end in one).
+ *  Throws on an answer without that LF, an empty one or one that is not
+ *  UTF-8. */
+export function parseToplevel(stdoutBuffer) {
+  const what = "could not read the repository's top folder";
+  if (stdoutBuffer.length === 0 || stdoutBuffer.at(-1) !== 10) {
+    throw new Error(`${what}: git's answer does not end in a newline`);
+  }
+  const toplevel = decodePath(
+    stdoutBuffer.subarray(0, -1),
+    "rev-parse --show-toplevel",
+  );
+  if (toplevel === "") throw new Error(`${what}: git answered nothing`);
+  return toplevel;
 }
 
 /** `(args, { timeout, input }) -> { ok, status, stdout: Buffer, stderr }`
@@ -265,9 +294,15 @@ export function readTextRows(runGit, args = LIST_ARGS) {
         `an ls-files --eol record is empty or has an empty path: ${shownRecord(record)}`,
       );
     }
-    if (!EOL_HEAD.test(head)) {
+    const tokens = EOL_HEAD.exec(head);
+    if (tokens === null) {
       throw new Error(
         `unreadable ls-files --eol record: ${shownRecord(record)}`,
+      );
+    }
+    if (!EOL_TOKENS.has(tokens[1]) || !EOL_TOKENS.has(tokens[2])) {
+      throw new Error(
+        `unreadable ls-files --eol record for ${shownRecord(record.subarray(tab + 1))}: ${shownPath(`i/${tokens[1]} w/${tokens[2]}`)}`,
       );
     }
   }
@@ -278,31 +313,21 @@ export function readTextRows(runGit, args = LIST_ARGS) {
       `${undecodable.size} tracked paths are not valid UTF-8, so their line endings cannot be read`,
     );
   }
-  for (const row of rows) {
-    if (!EOL_TOKENS.has(row.index) || !EOL_TOKENS.has(row.worktree)) {
-      throw new Error(
-        `unreadable ls-files --eol record for ${shownPath(row.path)}: i/${row.index} w/${row.worktree}`,
-      );
-    }
-  }
   if (rows.length === 0) throw new Error("no tracked files listed");
   return rows;
-}
-
-function eolAttr(attrs) {
-  const attr = attrs.find((a) => a.startsWith("eol="));
-  return attr === undefined ? null : attr.slice("eol=".length);
 }
 
 const intendedRow = (row) => row.attrs.some((a) => INTENDED_ATTRS.has(a));
 
 /**
- * Buckets the text rows. A row with no working-tree verdict is `unchecked`,
- * never counted as LF. A row whose attrs ask for no LF (`eol=crlf`, `-text`,
- * `text=false`, `binary`) is `intended` when not LF, and no offender. A CRLF
- * index blob (`i/crlf`, `i/mixed`) is CRLF in the index whatever the worktree
- * holds: `text=auto` keeps it as is, so only a renormalizing commit changes
- * it. `ruleMissing` holds the offenders whose attrs set no `eol=`.
+ * Buckets the text rows, reading the index column first. A row whose attrs
+ * ask for no LF (`eol=crlf`, `-text`, `text=false`, `binary`) is `intended`
+ * when not LF, and no offender. Any other CRLF index blob (`i/crlf`,
+ * `i/mixed`) is CRLF in the index whatever the worktree holds, nothing
+ * included: `text=auto` keeps it as is, so only a renormalizing commit
+ * changes it. A row with no working-tree verdict is also `unchecked`, never
+ * counted as LF. `ruleMissing` holds the offenders whose attrs do not carry
+ * exactly `eol=lf` (git ignores a value it does not know).
  */
 export function classify(rows) {
   const out = {
@@ -315,27 +340,28 @@ export function classify(rows) {
     intended: [],
     ruleMissing: [],
   };
+  const offender = (bucket, row) => {
+    bucket.push(row.path);
+    if (!row.attrs.includes("eol=lf")) out.ruleMissing.push(row.path);
+  };
   for (const row of rows) {
     if (!TEXT_INDEX.has(row.index)) continue;
     out.text += 1;
+    const intended = intendedRow(row);
+    const committed =
+      !intended && (row.index === "crlf" || row.index === "mixed");
+    if (committed) offender(out.committedCrlf, row);
     if (row.worktree === "") {
       out.unchecked.push(row.path);
       continue;
     }
     out.checked += 1;
     const notLf = row.worktree === "crlf" || row.worktree === "mixed";
-    if (intendedRow(row)) {
+    if (intended) {
       if (notLf) out.intended.push(row.path);
-      continue;
+    } else if (!committed && notLf) {
+      offender(row.worktree === "crlf" ? out.crlf : out.mixed, row);
     }
-    let bucket = null;
-    if (row.index === "crlf" || row.index === "mixed")
-      bucket = out.committedCrlf;
-    else if (row.worktree === "crlf") bucket = out.crlf;
-    else if (row.worktree === "mixed") bucket = out.mixed;
-    if (bucket === null) continue;
-    bucket.push(row.path);
-    if (eolAttr(row.attrs) === null) out.ruleMissing.push(row.path);
   }
   return out;
 }
@@ -677,7 +703,7 @@ function checkTree(before, unchecked, script, say) {
   }
   if (committedCrlf.length > 0) {
     say(`${committedCrlf.length} files have ${COMMITTED_NOTE}:`);
-    for (const line of pathLines(committedCrlf)) say(line);
+    for (const line of allPathLines(committedCrlf)) say(line);
   }
   if (ruleMissing.length > 0) say(ruleNote(ruleMissing.length, listed));
   uncheckedNote(unchecked, say);
@@ -750,18 +776,23 @@ function planRewrite(candidates, refreshable, read, skipped) {
   return { pending, refresh };
 }
 
+const SAME = "same";
+const OTHER = "other";
+const UNREAD = "unread";
+
 /** Whether a stale-stat LF file is exactly its stage-0 blob, so a `git add`
- *  only refreshes its index entry; every skip check applies. */
+ *  only refreshes its index entry; every skip check applies. Answers SAME,
+ *  OTHER (a real edit, left alone silently) or UNREAD (lstat or read threw). */
 function stillIndexContent({ path, mode }, blob, toplevel, fileMode) {
   try {
-    if (redirectedParent(toplevel, path)) return false;
+    if (redirectedParent(toplevel, path)) return OTHER;
     const full = join(toplevel, path);
     const stat = lstatSync(full);
-    if (!stat.isFile()) return false;
-    if (fileMode && execBitDiffers(mode, stat.mode)) return false;
-    return readFileSync(full).equals(blob);
+    if (!stat.isFile()) return OTHER;
+    if (fileMode && execBitDiffers(mode, stat.mode)) return OTHER;
+    return readFileSync(full).equals(blob) ? SAME : OTHER;
   } catch {
-    return false;
+    return UNREAD;
   }
 }
 
@@ -830,9 +861,27 @@ function convertTree(
     warn(err.message);
     return 2;
   }
-  const refreshed = plan.refresh.filter((entry) =>
-    stillIndexContent(entry, blobs.get(entry.oid), toplevel, fileMode),
-  );
+  const refreshed = [];
+  const unread = [];
+  for (const entry of plan.refresh) {
+    const found = stillIndexContent(
+      entry,
+      blobs.get(entry.oid),
+      toplevel,
+      fileMode,
+    );
+    if (found === SAME) refreshed.push(entry);
+    else if (found === UNREAD) unread.push(entry.path);
+  }
+  // Said after the run's other output, on every path that returns.
+  const finish = (code) => {
+    if (unread.length === 0) return code;
+    warn(
+      `could not read ${unread.length} files with a stale index entry; they were not refreshed:`,
+    );
+    for (const line of allPathLines(unread)) warn(line);
+    return 1;
+  };
 
   let problem = false;
   const written = [];
@@ -858,7 +907,7 @@ function convertTree(
   if (damaged.length > 0) {
     problem = true;
     warn(
-      `${damaged.length} files failed partway through the rewrite and may be damaged; restore each with \`git checkout -- <path>\`:`,
+      `${damaged.length} files failed partway through the rewrite and may be damaged; restore each with \`git --literal-pathspecs checkout -- <path>\`:`,
     );
     for (const { path, err } of damaged) {
       warn(`  ${shownPath(path)} (${firstLine(String(err?.message ?? err))})`);
@@ -891,7 +940,7 @@ function convertTree(
       ({ stage0 } = stageEntries(readOk(read, STAGE_ARGS)));
     } catch (err) {
       warn(`the index could not be read after git add: ${err.message}`);
-      return 1;
+      return finish(1);
     }
     const planned = new Map(
       [...plan.pending, ...plan.refresh].map((entry) => [entry.path, entry]),
@@ -904,7 +953,7 @@ function convertTree(
     if (moved.length > 0) {
       problem = true;
       warn(
-        `${moved.length} index entries changed between the plan and git add (an edit saved meanwhile, or another git command); check each with \`git diff --cached -- <path>\`, then restore its planned entry with \`git update-index --cacheinfo <mode>,<oid>,<path>\`:`,
+        `${moved.length} index entries changed between the plan and git add (an edit saved meanwhile, or another git command); check each with \`git --literal-pathspecs diff --cached -- <path>\`, then restore its planned entry with \`git update-index --cacheinfo <mode>,<oid>,<path>\`:`,
       );
       for (const p of moved) {
         const { mode, oid } = planned.get(p);
@@ -918,7 +967,7 @@ function convertTree(
     after = classify(readTextRows(runGit));
   } catch (err) {
     warn(`the listing could not be read after the rewrite: ${err.message}`);
-    return 1;
+    return finish(1);
   }
   if (addOk) {
     say(`converted ${written.length} files`);
@@ -951,18 +1000,18 @@ function convertTree(
   }
   if (after.committedCrlf.length > 0) {
     say(`${after.committedCrlf.length} files have ${COMMITTED_NOTE}:`);
-    for (const line of pathLines(after.committedCrlf)) say(line);
+    for (const line of allPathLines(after.committedCrlf)) say(line);
   }
   uncheckedNote(unchecked, say);
   const left =
     after.crlf.length + after.mixed.length + after.committedCrlf.length;
   // A skipped file counts even when the listing no longer shows it CRLF (it
   // became a folder, or went away).
-  if (left === 0 && skipped.size === 0 && !problem) {
+  if (left === 0 && skipped.size === 0 && !problem && unread.length === 0) {
     say(allLfLine(after, true));
     return 0;
   }
-  return 1;
+  return finish(1);
 }
 
 /** The CLI, returning its exit code; never calls process.exit. `rewrite`,
@@ -1019,16 +1068,9 @@ export function run({
   }
   let toplevel;
   try {
-    toplevel = decodePath(top.stdout, "rev-parse --show-toplevel").replace(
-      /\r?\n$/,
-      "",
-    );
+    toplevel = parseToplevel(top.stdout);
   } catch (err) {
     warn(err.message);
-    return 2;
-  }
-  if (toplevel === "") {
-    warn("could not read the repository's top folder: git answered nothing");
     return 2;
   }
 

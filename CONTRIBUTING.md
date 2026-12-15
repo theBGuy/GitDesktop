@@ -91,7 +91,10 @@ clone, or a checkout of a branch whose `.gitattributes` lacks the
 endings, which Biome flags. Running `node scripts/eol-convert.mjs` lists
 those files, and `node scripts/eol-convert.mjs --convert` rewrites each one
 whose content differs from the index only in its line endings, then stages
-(`git add`) exactly the files it rewrote. It leaves alone files with other
+(`git add`) exactly the files it rewrote. The same add also refreshes files
+that are already LF but whose index entry is stale, which an interrupted run
+leaves behind. On a branch without the line, merge an up-to-date master
+first: `--convert` refuses until then. It leaves alone files with other
 edits, files under a filter, ident or encoding attribute, files marked
 assume-unchanged or skip-worktree, unmerged files, hard-linked files or
 files behind a linked folder, and files whose executable bit changed. Close

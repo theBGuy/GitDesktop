@@ -184,7 +184,8 @@ such file to its index content when the two differ only in line endings
 (reading, comparing and writing it through one file handle), then `git add`s
 exactly the files it wrote, plus files already LF whose index entry is stale
 (a run stopped before its add leaves those), which the add only refreshes.
-It lists and leaves alone each file it skips, with the script's reason:
+It leaves alone each file it skips and lists them by reason (the first ten
+paths per reason, then +N more), in the script's words:
 - "a filter, ident or working-tree-encoding attribute applies"
 - "marked assume-unchanged or skip-worktree"
 - "unmerged (no stage-0 index entry)"
@@ -199,10 +200,15 @@ It lists and leaves alone each file it skips, with the script's reason:
 - "could not open it for writing (held by another program, or read-only)"
 
 It also lists files with CRLF in the index (committed, or staged), each
-renormalized with `git add --renormalize -- <path>` in a commit of its own,
-and files a failed write may have damaged, each restored with
-`git checkout -- <path>`. It refuses only when the `.gitattributes` rules in
-effect do not set eol=lf for them (merge an up-to-date master first). Close
+renormalized with `git --literal-pathspecs add --renormalize -- <path>` in a
+commit of its own, files a failed write may have damaged, each restored with
+`git --literal-pathspecs checkout -- <path>`, and index entries that changed
+between its plan and its add (an edit saved meanwhile), each checked with
+`git --literal-pathspecs diff --cached -- <path>` and restored with
+`git update-index --cacheinfo <mode>,<oid>,<path>`. It refuses before any
+write when the `.gitattributes` rules in effect do not set eol=lf (merge an
+up-to-date master first), and it also stops before any write when a git read
+fails or git could not read a tracked file in the working tree. Close
 editors and other git tools before `--convert`: like git checkout, it cannot
 protect a file or index entry that something else changes while it runs.
 Never run `--convert` yourself, never convert line endings yourself and

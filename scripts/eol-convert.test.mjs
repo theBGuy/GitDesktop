@@ -49,6 +49,7 @@ import {
   LIST_ARGS,
   lineEndingsOnly,
   markEntries,
+  parseToplevel,
   pathLines,
   readBlobs,
   readTextRows,
@@ -562,9 +563,11 @@ test("moved entry: the warning names mode and planned oid, and update-index rest
     beforeAdd: () => appendFileSync(target, "late edit\n"),
   });
   assert.equal(result.code, 1, result.stdout);
-  assert.match(
+  assert.ok(
+    result.stderr.includes(
+      "1 index entries changed between the plan and git add (an edit saved meanwhile, or another git command); check each with `git --literal-pathspecs diff --cached -- <path>`, then restore its planned entry with `git update-index --cacheinfo <mode>,<oid>,<path>`:\n",
+    ),
     result.stderr,
-    /1 index entries changed between the plan and git add .*`git diff --cached -- <path>`.*`git update-index --cacheinfo <mode>,<oid>,<path>`:\n/,
   );
   assert.doesNotMatch(result.stderr + result.stdout, /git restore/);
   const line = /^eol-convert: {3}([0-7]{6}),([0-9a-f]+),root\.txt$/m.exec(
@@ -706,7 +709,7 @@ test("ident: a file under ident is skipped and its staged blob stays", () => {
   assert.equal(git(dir, ["rev-parse", ":0:id.txt"]), blob);
 });
 
-test("env: pathspec variables are dropped and lazy fetch is off for every git child", () => {
+test("env: pathspec variables and GIT_CONFIG are dropped, lazy fetch and replace refs are off for every git child", () => {
   for (const name of ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS"]) {
     const dir = legacyRepo(`env-${name.toLowerCase()}`);
     const envs = [];
@@ -714,7 +717,11 @@ test("env: pathspec variables are dropped and lazy fetch is off for every git ch
       envs.push(opts.env);
       return spawnSync(cmd, args, opts);
     };
-    const env = { ...gitEnv, [name]: "1" };
+    // A GIT_CONFIG naming a file that sets core.fileMode=bogus would fail the
+    // config read if it reached git.
+    const bogus = join(freshDir("env-config"), "bogus.gitconfig");
+    writeFileSync(bogus, "[core]\n\tfileMode = bogus\n");
+    const env = { ...gitEnv, [name]: "1", Git_Config: bogus };
     const check = runIn(dir, [], { env, spawn });
     assert.equal(check.code, 1, `${name}: ${check.stderr}`);
     const convert = runIn(dir, ["--convert"], { env, spawn });
@@ -723,11 +730,33 @@ test("env: pathspec variables are dropped and lazy fetch is off for every git ch
     assert.ok(envs.length > 5);
     for (const childEnv of envs) {
       assert.equal(childEnv.GIT_NO_LAZY_FETCH, "1");
+      assert.equal(childEnv.GIT_NO_REPLACE_OBJECTS, "1");
       for (const key of Object.keys(childEnv)) {
-        assert.ok(!/^GIT_(LITERAL|GLOB|NOGLOB|ICASE)_PATHSPECS$/i.test(key));
+        assert.ok(
+          !/^GIT_((LITERAL|GLOB|NOGLOB|ICASE)_PATHSPECS|CONFIG)$/i.test(key),
+          key,
+        );
       }
     }
   }
+});
+
+test("replace refs: a replaced stage-0 blob is compared as itself, so the file is skipped and the staged oid stays", () => {
+  const dir = legacyRepo("replace");
+  const planned = git(dir, ["rev-parse", ":0:root.txt"]).trim();
+  const other = "replaced one\nreplaced two\n";
+  write(dir, "other.blob", other);
+  const replacement = git(dir, ["hash-object", "-w", "other.blob"]).trim();
+  rmSync(join(dir, "other.blob"));
+  git(dir, ["replace", planned, replacement]);
+  writeFileSync(join(dir, "root.txt"), crlfOf(other));
+  assertShape(dir, { crlf: ["root.txt"], dirty: true });
+  const result = cli(dir, ["--convert"]);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, skipLine(DIFFERS, "root.txt"));
+  assert.equal(readFileSync(join(dir, "root.txt"), "utf8"), crlfOf(other));
+  assert.equal(git(dir, ["rev-parse", ":0:root.txt"]).trim(), planned);
+  assertLf(dir, ["other/y.txt"]);
 });
 
 test("damaged: a rewrite that fails after writing is reported, exit 1", () => {
@@ -740,9 +769,11 @@ test("damaged: a rewrite that fails after writing is reported, exit 1", () => {
     },
   });
   assert.equal(result.code, 1, result.stdout);
-  assert.match(
+  assert.ok(
+    result.stderr.includes(
+      "1 files failed partway through the rewrite and may be damaged; restore each with `git --literal-pathspecs checkout -- <path>`:\neol-convert:   root.txt (EIO: close failed)\n",
+    ),
     result.stderr,
-    /1 files failed partway through the rewrite and may be damaged; restore each with `git checkout -- <path>`:\neol-convert: {3}root\.txt \(EIO: close failed\)\n/,
   );
   assertLf(dir, ["other/y.txt"]);
 });
@@ -796,11 +827,12 @@ test("intent to add: a CRLF file added with git add -N is skipped with the remed
 test("filter, eol=crlf and -text paths are never rewritten", () => {
   const extra = {
     "filt.txt": "f1\nf2\n",
+    "enc.txt": "e1\ne2\n",
     "keep.bat": "b1\nb2\n",
     "raw.txt": "r1\nr2\n",
   };
   const dir = legacyRepo("attrs", {
-    rule: `${RULE}filt.txt filter=noop\nkeep.bat text eol=crlf\nraw.txt -text\n`,
+    rule: `${RULE}filt.txt filter=noop\nenc.txt working-tree-encoding=UTF-8\nkeep.bat text eol=crlf\nraw.txt -text\n`,
     extra,
     dirty: true,
   });
@@ -809,12 +841,11 @@ test("filter, eol=crlf and -text paths are never rewritten", () => {
   );
   const result = cli(dir, ["--convert"]);
   assert.equal(result.status, 1, result.stderr);
-  assert.match(
-    result.stdout,
-    skipLine(
-      "a filter, ident or working-tree-encoding attribute applies",
-      "filt.txt",
+  assert.ok(
+    result.stdout.includes(
+      "2 files left as they are: a filter, ident or working-tree-encoding attribute applies:\neol-convert:   enc.txt\neol-convert:   filt.txt\n",
     ),
+    result.stdout,
   );
   assert.doesNotMatch(result.stdout, /keep\.bat|raw\.txt/);
   for (const [path, before] of Object.entries(bytes)) {
@@ -845,10 +876,11 @@ test("committed CRLF: listed with the per-path renormalize line, never rewritten
   const before = snapshot(dir);
   const result = cli(dir, ["--convert"]);
   assert.equal(result.status, 1, result.stderr);
-  assert.match(
-    result.stdout,
-    /converted 0 files[\s\S]*CRLF in the index \(committed, or staged\); .*`git add --renormalize -- <path>`[\s\S]*crlf\.txt/,
-  );
+  assert.match(result.stdout, /converted 0 files/);
+  const renormalize =
+    "1 files have CRLF in the index (committed, or staged); --convert cannot fix these: renormalize each in a commit of its own with `git --literal-pathspecs add --renormalize -- <path>` (it also stages any other edit to that file):\neol-convert:   crlf.txt\n";
+  assert.ok(check.stdout.includes(renormalize), check.stdout);
+  assert.ok(result.stdout.includes(renormalize), result.stdout);
   assert.doesNotMatch(check.stdout + result.stdout, /--renormalize :\//);
   assert.deepEqual(snapshot(dir), before);
 });
@@ -1044,6 +1076,11 @@ test("gitRunner: a null status, a signal or a spawn error is a failure", () => {
       false,
       /ENOENT/,
     ],
+    [
+      { status: 0, signal: null, error: new Error("write EPIPE") },
+      false,
+      /EPIPE/,
+    ],
     [{ status: null, signal: "SIGTERM" }, false, /SIGTERM/],
     [{ status: 1, signal: null }, false, /^$/],
     [{ status: 0, signal: "SIGKILL" }, false, /SIGKILL/],
@@ -1061,6 +1098,25 @@ test("gitRunner: a null status, a signal or a spawn error is a failure", () => {
   }
 });
 
+test("parseToplevel: strips exactly one LF, never a CR; no LF or nothing is an error", () => {
+  assert.equal(parseToplevel(Buffer.from("C:/a\n")), "C:/a");
+  assert.equal(parseToplevel(Buffer.from("/w/repo\r\n")), "/w/repo\r");
+  assert.equal(parseToplevel(Buffer.from("/w/repo\n\n")), "/w/repo\n");
+  for (const bad of ["C:/a", "\n", ""]) {
+    assert.throws(
+      () => parseToplevel(Buffer.from(bad)),
+      /could not read the repository's top folder/,
+      JSON.stringify(bad),
+    );
+  }
+  const noLf = runFake([], {
+    "rev-parse --show-toplevel": { stdout: FAKE_TOP },
+  });
+  assert.equal(noLf.code, 2);
+  assert.match(noLf.err, /does not end in a newline/);
+  assert.equal(noLf.calls.length, 2);
+});
+
 test("spawn error on the first call: exit 2, could not run git", () => {
   for (const argv of [[], ["--convert"]]) {
     const result = runFake(argv, {
@@ -1075,7 +1131,7 @@ test("spawn error on the first call: exit 2, could not run git", () => {
   }
 });
 
-test("childGitEnv: drops the pathspec switches in any casing and sets GIT_NO_LAZY_FETCH", () => {
+test("childGitEnv: drops the pathspec switches and GIT_CONFIG in any casing, sets GIT_NO_LAZY_FETCH and GIT_NO_REPLACE_OBJECTS", () => {
   assert.deepEqual(
     childGitEnv({
       KEEP: "x",
@@ -1084,8 +1140,22 @@ test("childGitEnv: drops the pathspec switches in any casing and sets GIT_NO_LAZ
       Git_NoGlob_PathSpecs: "1",
       GIT_ICASE_PATHSPECS: "1",
       git_no_lazy_fetch: "0",
+      Git_Config: "elsewhere.gitconfig",
+      git_no_replace_objects: "0",
+      GIT_CONFIG_PARAMETERS: "'a.b=c'",
+      GIT_CONFIG_COUNT: "0",
+      GIT_CONFIG_GLOBAL: "g",
+      GIT_CONFIG_SYSTEM: "s",
     }),
-    { KEEP: "x", GIT_NO_LAZY_FETCH: "1" },
+    {
+      KEEP: "x",
+      GIT_CONFIG_PARAMETERS: "'a.b=c'",
+      GIT_CONFIG_COUNT: "0",
+      GIT_CONFIG_GLOBAL: "g",
+      GIT_CONFIG_SYSTEM: "s",
+      GIT_NO_LAZY_FETCH: "1",
+      GIT_NO_REPLACE_OBJECTS: "1",
+    },
   );
 });
 
@@ -1207,13 +1277,35 @@ test("convert-mode answers fail closed with no write: exit 2", () => {
     assert.deepEqual(result.rewrites, [], name);
     assert.ok(!result.calls.includes(ADD_KEY), name);
   }
-  // An unset core.fileMode (exit 1, no output) is git's default, true.
-  const unset = runFake(["--convert"], {
-    "config --bool --get core.fileMode": { status: 1 },
-    "ls-files -z --eol -- :/": [{ stdout: LEGACY_LISTING }, { stdout: ALL_LF }],
-  });
-  assert.equal(unset.code, 0, unset.err);
-  assert.deepEqual(unset.rewrites, ["a.txt"]);
+  // An unset core.fileMode (exit 1, no output) is git's default, true; the
+  // rewrite is told so.
+  for (const [answer, fileMode] of [
+    [{ status: 1 }, true],
+    [{ stdout: "false\n" }, false],
+  ]) {
+    const seen = [];
+    const result = runFake(
+      ["--convert"],
+      {
+        "config --bool --get core.fileMode": answer,
+        "ls-files -z --eol -- :/": [
+          { stdout: LEGACY_LISTING },
+          { stdout: ALL_LF },
+        ],
+      },
+      {
+        rewrite: (args) => {
+          seen.push(args);
+          return WRITTEN;
+        },
+      },
+    );
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual(
+      seen.map((a) => [a.path, a.fileMode, a.mode]),
+      [["a.txt", fileMode, "100644"]],
+    );
+  }
 });
 
 test("moved check: a staged mode or oid that differs from the plan is listed, even after a failed add", () => {
@@ -1296,6 +1388,136 @@ test("unchecked rows: a present regular file exits 2 naming it; an absent one is
     absent.out,
     /1 tracked files are not in the working tree and were not checked/,
   );
+});
+
+/** A check-attr answer naming no filter, ident or encoding for `paths`. */
+function plainAttrs(paths) {
+  return {
+    stdout: listing(
+      paths.flatMap((p) =>
+        ["filter", "working-tree-encoding", "ident"].flatMap((name) => [
+          p,
+          name,
+          "unspecified",
+        ]),
+      ),
+    ),
+  };
+}
+
+test("CRLF in the index with no working file: listed as CRLF in the index plus the not-in-the-working-tree note", () => {
+  const result = runFake([], {
+    "ls-files -z --eol -- :/": {
+      stdout: listing([
+        "i/crlf  w/      attr/text=auto eol=lf \tgone.txt",
+        "i/lf    w/lf    attr/text=auto eol=lf \tb.txt",
+      ]),
+    },
+  });
+  assert.equal(result.code, 1, result.err);
+  assert.ok(
+    result.out.includes(
+      "1 files have CRLF in the index (committed, or staged); --convert cannot fix these: renormalize each in a commit of its own with `git --literal-pathspecs add --renormalize -- <path>` (it also stages any other edit to that file):\neol-convert:   gone.txt\n",
+    ),
+    result.out,
+  );
+  assert.match(
+    result.out,
+    /1 tracked files are not in the working tree and were not checked/,
+  );
+});
+
+test("CRLF in the index lists every path, in check and in convert", () => {
+  const paths = Array.from({ length: 12 }, (_, i) => `c${i}.txt`);
+  const crlfListing = {
+    stdout: listing(
+      paths.map((p) => `i/crlf  w/crlf  attr/text=auto eol=lf \t${p}`),
+    ),
+  };
+  for (const argv of [[], ["--convert"]]) {
+    const result = runFake(argv, { "ls-files -z --eol -- :/": crlfListing });
+    assert.equal(result.code, 1, `${argv}: ${result.err}`);
+    assert.doesNotMatch(result.out, /\+\d+ more/);
+    for (const p of paths) {
+      assert.ok(result.out.includes(`eol-convert:   ${p}\n`), `${argv} ${p}`);
+    }
+    assert.deepEqual(result.rewrites, []);
+  }
+});
+
+test("rule test: eol=bogus counts as missing; a bad record a duplicate would hide exits 2", () => {
+  const bogus = {
+    stdout: listing([
+      "i/lf    w/crlf  attr/text=auto eol=bogus \ta.txt",
+      "i/lf    w/lf    attr/text=auto eol=lf \tb.txt",
+    ]),
+  };
+  const check = runFake([], { "ls-files -z --eol -- :/": bogus });
+  assert.equal(check.code, 1, check.err);
+  assert.match(
+    check.out,
+    /do not set eol=lf for 1 of the 1 files listed above/,
+  );
+  assert.doesNotMatch(check.out, /convert them with/);
+  const convert = runFake(["--convert"], { "ls-files -z --eol -- :/": bogus });
+  assert.equal(convert.code, 2, convert.out);
+  assert.match(convert.err, /do not set eol=lf for 1 of the 1 files/);
+  assert.deepEqual(convert.rewrites, []);
+
+  const hidden = listing([
+    "i/lf    w/lf    attr/text=auto eol=lf \ta.txt",
+    "i/lf    w/odd   attr/text=auto eol=lf \ta.txt",
+  ]);
+  const expected = /unreadable ls-files --eol record for a\.txt: i\/lf w\/odd/;
+  assert.throws(() => readTextRows(answer(hidden)), expected);
+  for (const argv of [[], ["--convert"]]) {
+    const result = runFake(argv, {
+      "ls-files -z --eol -- :/": { stdout: hidden },
+    });
+    assert.equal(result.code, 2, `${argv}: ${result.out}`);
+    assert.match(result.err, expected);
+  }
+});
+
+test("refresh read error: a stale-entry file that cannot be read is listed last, exit 1; a readable one refreshes", () => {
+  // A function: the fake spawn hands out list answers by shifting them.
+  const overrides = () => ({
+    "diff-files --name-only -z -- :/": { stdout: "b.txt\0" },
+    "check-attr -z --stdin filter working-tree-encoding ident": plainAttrs([
+      "a.txt",
+      "b.txt",
+    ]),
+    "cat-file --batch": {
+      stdout: `${OID_A} blob 2\na\n\n${OID_B} blob 2\nb\n\n`,
+    },
+    "ls-files -z --eol -- :/": [{ stdout: LEGACY_LISTING }, { stdout: ALL_LF }],
+  });
+  const stale = join(FAKE_TOP, "b.txt");
+  rmSync(stale, { force: true });
+  const unread = runFake(["--convert"], overrides());
+  assert.equal(unread.code, 1, unread.err);
+  assert.deepEqual(unread.rewrites, ["a.txt"]);
+  assert.match(unread.out, /converted 1 files/);
+  assert.doesNotMatch(unread.out, /refreshed/);
+  assert.ok(
+    unread.err.endsWith(
+      "eol-convert: could not read 1 files with a stale index entry; they were not refreshed:\neol-convert:   b.txt\n",
+    ),
+    unread.err,
+  );
+  // Control: the same run with the file readable refreshes it and exits 0.
+  writeFileSync(stale, "b\n");
+  try {
+    const readable = runFake(["--convert"], overrides());
+    assert.equal(readable.code, 0, readable.err);
+    assert.match(
+      readable.out,
+      /1 files were already LF; their index entries were refreshed/,
+    );
+    assert.equal(readable.err, "");
+  } finally {
+    rmSync(stale, { force: true });
+  }
 });
 
 test("hint names the script from the caller's folder; a missing rule prints the rule note instead", () => {
@@ -1469,6 +1691,7 @@ test("rewriteFile: skips by what the descriptor shows; a failure after the write
   const fstat = (over) => ({ fstatSync: () => ({ ...stat, ...over }) });
   assert.equal(rewriteFile(args, io(fstat({ nlink: 2n }))), SKIP.hardLinked);
   assert.equal(rewriteFile(args, io(fstat({ ino: 3n }))), SKIP.replaced);
+  assert.equal(rewriteFile(args, io(fstat({ dev: 9n }))), SKIP.replaced);
   assert.equal(rewriteFile(args, io(fstat({ mode: 0o100755n }))), SKIP.execBit);
   assert.equal(
     rewriteFile({ ...args, fileMode: false }, io(fstat({ mode: 0o100755n }))),
@@ -1534,6 +1757,30 @@ test("rewriteFile: skips by what the descriptor shows; a failure after the write
     rewriteFile(args, io({ readSync: throws(new Error("EIO: read")) })),
     SKIP.unreadable,
   );
+
+  // A short read: fewer bytes than asked, then the rest, then 0 (EOF). Only
+  // the whole file equals the blob.
+  const whole = Buffer.from("a\r\nb\r\n");
+  const chunks = [1, whole.length - 1, 0];
+  const asked = [];
+  writes.length = 0;
+  assert.equal(
+    rewriteFile(
+      { ...args, blob: Buffer.from("a\nb\n") },
+      io({
+        fstatSync: () => ({ ...stat, size: BigInt(whole.length) }),
+        readSync: (_fd, buffer, offset, length, position) => {
+          const n = chunks.shift();
+          asked.push(length);
+          return whole.copy(buffer, offset, position, position + n);
+        },
+      }),
+    ),
+    WRITTEN,
+  );
+  assert.ok(asked[0] > 1, "the first read asked for more than it got");
+  assert.deepEqual(chunks, []);
+  assert.deepEqual(writes, ["a\nb\n"]);
 });
 
 test("rename over the open file: the saved file's content survives the rewrite", () => {
@@ -1611,16 +1858,35 @@ test("classify: exact buckets, intended rows, the rule and unchecked rows", () =
     },
     { path: "absent", index: "lf", worktree: "", attrs: auto },
     { path: "committed-no-rule", index: "crlf", worktree: "crlf", attrs: [] },
+    {
+      path: "bogus-eol",
+      index: "lf",
+      worktree: "crlf",
+      attrs: ["text=auto", "eol=bogus"],
+    },
+    { path: "committed-absent", index: "crlf", worktree: "", attrs: auto },
+    {
+      path: "intended-crlf-index",
+      index: "crlf",
+      worktree: "crlf",
+      attrs: ["text", "eol=crlf"],
+    },
   ];
   assert.deepEqual(classify(rows), {
-    text: 14,
-    checked: 13,
-    unchecked: ["absent"],
-    crlf: ["crlf", "no-rule"],
+    text: 17,
+    checked: 15,
+    unchecked: ["absent", "committed-absent"],
+    crlf: ["crlf", "no-rule", "bogus-eol"],
     mixed: ["mixed", "no-eol"],
-    committedCrlf: ["committed", "committed-no-rule"],
-    intended: ["eol-crlf", "minus-text", "binary", "text-false"],
-    ruleMissing: ["no-rule", "no-eol", "committed-no-rule"],
+    committedCrlf: ["committed", "committed-no-rule", "committed-absent"],
+    intended: [
+      "eol-crlf",
+      "minus-text",
+      "binary",
+      "text-false",
+      "intended-crlf-index",
+    ],
+    ruleMissing: ["no-rule", "no-eol", "committed-no-rule", "bogus-eol"],
   });
 });
 
@@ -1701,7 +1967,15 @@ test("args: unknown or extra arguments exit 2; --help names exit codes, the cap 
   }
 });
 
-test("SKIP reasons are the ones the output prints", () => {
+test("SKIP reasons are the ones the output prints, each listed verbatim in gd-conventions", () => {
+  // Whitespace runs collapse: the doc wraps a long reason across lines.
+  const doc = readFileSync(
+    join(REPO, ".claude", "skills", "gd-conventions", "SKILL.md"),
+    "utf8",
+  ).replace(/\s+/g, " ");
+  for (const reason of Object.values(SKIP)) {
+    assert.ok(doc.includes(`- "${reason}"`), reason);
+  }
   assert.deepEqual(Object.keys(SKIP).sort(), [
     "differs",
     "execBit",
