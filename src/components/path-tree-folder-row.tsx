@@ -23,11 +23,15 @@ export function PathTreeFolderContent({
   path,
   fileCount,
   collapsed,
+  heldReason,
 }: {
   label: string;
   path: string;
   fileCount: number;
   collapsed: boolean;
+  /** A held row's reason. The clipped label's tooltip wins the hover over the
+   *  row's own title, so it must carry the reason beside the path. */
+  heldReason?: string | null;
 }) {
   return (
     <>
@@ -36,7 +40,11 @@ export function PathTreeFolderContent({
       ) : (
         <CaretDownIcon className="size-3 shrink-0" />
       )}
-      <PathText path={label} title={path} className="min-w-0 flex-1" />
+      <PathText
+        path={label}
+        title={heldReason ? `${path} — ${heldReason}` : path}
+        className="min-w-0 flex-1"
+      />
       <span className="shrink-0 tabular-nums">({fileCount})</span>
     </>
   );

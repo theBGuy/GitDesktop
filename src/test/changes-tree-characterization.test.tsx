@@ -357,12 +357,7 @@ describe("the Changes tree's shared row spelling", () => {
   });
 
   it("an untracked directory (a path ending in /) is one file row named with its slash", async () => {
-    vi.mocked(gitStatus).mockImplementation(
-      async (): Promise<RepoStatus> => ({
-        branch: {} as RepoStatus["branch"],
-        entries: [modified("src/b.ts"), modified("z.ts"), untracked("sub/")],
-      }),
-    );
+    statusOf([modified("src/b.ts"), modified("z.ts"), untracked("sub/")]);
     const user = userEvent.setup();
     renderPanel();
     await mounted("src");
@@ -962,19 +957,16 @@ describe("the layout toggle", () => {
     await user.tab();
     const stage = screen.getByRole("button", { name: "Stage src/a/x.ts" });
     expect(document.activeElement).toBe(stage);
-    vi.mocked(gitStatus).mockImplementation(
-      async (): Promise<RepoStatus> => ({
-        branch: {} as RepoStatus["branch"],
-        entries: ENTRIES.map((e) =>
-          e.path === "src/a/x.ts"
-            ? ({
-                path: e.path,
-                staged: "modified",
-                unstaged: null,
-              } as FileEntry)
-            : e,
-        ),
-      }),
+    statusOf(
+      ENTRIES.map((e) =>
+        e.path === "src/a/x.ts"
+          ? ({
+              path: e.path,
+              staged: "modified",
+              unstaged: null,
+            } as FileEntry)
+          : e,
+      ),
     );
     await user.keyboard(" ");
     await waitFor(() =>
@@ -1553,19 +1545,16 @@ describe("a flip while a popup holds focus", () => {
     await user.click(fileRow("root.ts") as HTMLElement);
     const close = popupHoldingFocus("menu");
     const advance = heldClock();
-    vi.mocked(gitStatus).mockImplementation(
-      async (): Promise<RepoStatus> => ({
-        branch: {} as RepoStatus["branch"],
-        entries: ENTRIES.map((e) =>
-          e.path === "root.ts"
-            ? ({
-                path: e.path,
-                staged: "modified",
-                unstaged: null,
-              } as FileEntry)
-            : e,
-        ),
-      }),
+    statusOf(
+      ENTRIES.map((e) =>
+        e.path === "root.ts"
+          ? ({
+              path: e.path,
+              staged: "modified",
+              unstaged: null,
+            } as FileEntry)
+          : e,
+      ),
     );
     await act(async () => {
       await client.refetchQueries({ type: "active" });

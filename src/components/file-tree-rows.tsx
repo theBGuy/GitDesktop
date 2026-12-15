@@ -167,6 +167,7 @@ function FolderRow({
           path={row.path}
           fileCount={row.fileCount}
           collapsed={row.collapsed}
+          heldReason={blockedReason}
         />
       </button>
       {blockedReason ? (

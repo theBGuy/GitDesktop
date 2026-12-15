@@ -712,6 +712,81 @@ describe("the filter over a tree", () => {
     expect(row).toHaveAttribute("aria-expanded", "false");
   });
 
+  // The folder label's PathText outer span: the row's caret, label, count.
+  const labelOf = (row: HTMLElement) => row.children[1] as HTMLElement;
+  /** jsdom lays nothing out, so the label's clip is stubbed as a browser
+   *  would measure it (path-text.test.tsx's idiom). */
+  const clipLabel = (row: HTMLElement) => {
+    const first = labelOf(row).children[0];
+    Object.defineProperty(first, "scrollWidth", {
+      configurable: true,
+      value: 500,
+    });
+    Object.defineProperty(first, "clientWidth", {
+      configurable: true,
+      value: 100,
+    });
+  };
+  const hoverLabel = (row: HTMLElement) => {
+    fireEvent.mouseEnter(labelOf(row));
+    return labelOf(row).getAttribute("title");
+  };
+
+  it("a held clipped label's tooltip carries the path and the filter reason", async () => {
+    const user = userEvent.setup();
+    stored = TREE;
+    renderTree(<TreeRail files={XF} />);
+    await user.type(fieldOf(), "x");
+    const row = folder("src/a") as HTMLElement;
+    clipLabel(row);
+    expect(hoverLabel(row)).toBe(`src/a — ${FOLD_HOLD_REASON.filter}`);
+  });
+
+  it("a held unclipped label sets no tooltip, so the row's reason shows", async () => {
+    const user = userEvent.setup();
+    stored = TREE;
+    renderTree(<TreeRail files={XF} />);
+    await user.type(fieldOf(), "x");
+    const row = folder("src/a") as HTMLElement;
+    expect(hoverLabel(row)).toBeNull();
+    expect(row.parentElement).toHaveAttribute("title", FOLD_HOLD_REASON.filter);
+  });
+
+  it("an unheld clipped label's tooltip is the path alone", () => {
+    stored = TREE;
+    renderTree(<TreeRail files={XF} />);
+    const row = folder("src/a") as HTMLElement;
+    expect(row).not.toHaveAttribute("aria-disabled");
+    clipLabel(row);
+    expect(hoverLabel(row)).toBe("src/a");
+  });
+
+  it("a hold lifting in place drops the reason from a shown tooltip", async () => {
+    const user = userEvent.setup();
+    stored = TREE;
+    renderTree(<TreeRail files={XF} />);
+    await user.type(fieldOf(), "x");
+    const row = folder("src/a") as HTMLElement;
+    clipLabel(row);
+    expect(hoverLabel(row)).toBe(`src/a — ${FOLD_HOLD_REASON.filter}`);
+    await user.clear(fieldOf());
+    expect(folder("src/a")).toBe(row);
+    expect(row).not.toHaveAttribute("aria-disabled");
+    // No hover between the clear and this read: the label's own effect drops it.
+    expect(labelOf(row)).not.toHaveAttribute("title");
+    clipLabel(row);
+    expect(hoverLabel(row)).toBe("src/a");
+  });
+
+  it("a loading-held clipped label's tooltip carries the loading reason", () => {
+    stored = TREE;
+    renderTree(<TreeRail files={XF} settled={false} />);
+    const row = folder("src/a") as HTMLElement;
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    clipLabel(row);
+    expect(hoverLabel(row)).toBe(`src/a — ${FOLD_HOLD_REASON.loading}`);
+  });
+
   it("Left on a forced-open folder lands on its parent", async () => {
     const user = userEvent.setup();
     stored = TREE;
