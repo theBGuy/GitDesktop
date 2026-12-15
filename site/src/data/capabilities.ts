@@ -5,8 +5,9 @@
 // (kept out of the non-AI groups so no group empties out in that view).
 //
 // Keep labels SHORT and scannable — one atomic capability each, not a paragraph.
-// This mirrors the app's real feature set (see README Highlights/Features); when
-// a feature ships or changes, update the matching entry here in the same change.
+// This mirrors the app's real feature set and is its public catalog (the README
+// keeps only headline highlights); when a feature ships or changes, update the
+// matching entry here in the same change.
 
 export interface Capability {
   label: string;
@@ -178,6 +179,11 @@ export const capabilities: Capability[] = [
   {
     group: "Branches & history",
     label:
+      "Pull request chip on each branch in the switcher — open, draft, merged or closed at a glance, and a click opens it",
+  },
+  {
+    group: "Branches & history",
+    label:
       "Keep a branch local — Push, Publish, force push and Create PR are held with the reason, plus an optional pre-push hook that stops terminal pushes in that clone",
   },
   {
@@ -276,6 +282,11 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label:
+      "Promote a local PR to GitHub, GitLab or Bitbucket — title, description & comments carry over",
+  },
+  {
+    group: "Pull requests & review",
+    label:
       "Local-PR merges pre-show conflicts, resolved in an isolated worktree",
   },
   {
@@ -315,6 +326,11 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label:
+      "Create finds a branch's already-open PR into the same base and links you to it (GitHub, GitLab & Bitbucket)",
+  },
+  {
+    group: "Pull requests & review",
+    label:
       "A failed PR create raises a notification — branch and reason named, even when it fails in the background",
   },
   {
@@ -325,6 +341,11 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label: "Request reviewers on a PR/MR (GitHub, GitLab & Bitbucket)",
+  },
+  {
+    group: "Pull requests & review",
+    label:
+      "Draft pull requests — flip between draft and ready either way (GitHub, GitLab & Bitbucket), or start every new PR as a draft",
   },
   {
     group: "Pull requests & review",
@@ -463,7 +484,12 @@ export const capabilities: Capability[] = [
   },
   {
     group: "Issues & discussions",
-    label: "GitHub Discussions — read, post & react",
+    label:
+      "Issue housekeeping in one menu — lock, duplicate, transfer (move on GitLab) & delete, plus pin on GitHub",
+  },
+  {
+    group: "Issues & discussions",
+    label: "GitHub Discussions — read, start, comment, react & upvote",
   },
   {
     group: "Issues & discussions",
@@ -561,7 +587,8 @@ export const capabilities: Capability[] = [
   },
   {
     group: "CI, tags & releases",
-    label: "Insights graphs — commit activity, churn & more, computed locally",
+    label:
+      "Insights graphs — commit activity, code frequency, contributors & a punch card, computed from your clone: offline, private repos, no token or rate limit",
   },
   {
     group: "CI, tags & releases",
@@ -681,7 +708,16 @@ export const capabilities: Capability[] = [
       "Tasks — register a repo script or write one inline and run it in an interactive terminal, kept to one repository or available in all; a run keeps going across tab and repository switches, one per folder (a worktree is its own), listed in the Activity bell's In progress list with Stop and a click to its Tasks tab, a run that finished unseen kept there until you see or dismiss it and counted by a check on the bell, and a prompt before quitting from the app or updating",
     highlight: true,
   },
-  { group: "Repository & workspace", label: "Manage tracked & ignored files" },
+  {
+    group: "Repository & workspace",
+    label:
+      "Manage tracked & ignored files — untrack without deleting, see the rule behind each ignored file, then force-add it or remove the rule",
+  },
+  {
+    group: "Repository & workspace",
+    label:
+      "Remove a repository from the app — keep its folder, or send it to the Recycle Bin or Trash in the same step",
+  },
   {
     group: "Repository & workspace",
     label: "--force-with-lease + --force-if-includes (Git 2.30+) by default",
@@ -718,14 +754,19 @@ export const capabilities: Capability[] = [
     label:
       "Per-source notification controls — in-app vs OS channels, failures-only CI, per-repo overrides",
   },
-  { group: "Repository & workspace", label: "Environment & CLI health check" },
+  {
+    group: "Repository & workspace",
+    label:
+      "Environment & CLI health check — each tool's version, path & sign-in state where it has one, with Install & Update links",
+  },
   {
     group: "Repository & workspace",
     label: "Native macOS menu bar — File menu with Open Recent",
   },
   {
     group: "Repository & workspace",
-    label: "Remembers window size & position",
+    label:
+      "Remembers window size, position & maximized state, and reopens on a display that's still connected",
   },
   {
     group: "Repository & workspace",
@@ -818,6 +859,11 @@ export const capabilities: Capability[] = [
     group: "Keyboard & Markdown",
     label: "Markdown editor — formatting toolbar & live preview",
     highlight: true,
+  },
+  {
+    group: "Keyboard & Markdown",
+    label:
+      "GitHub-style rendered Markdown — task-list checkboxes & code blocks highlighted in ~190 languages, in the same colors as diffs",
   },
   {
     group: "Keyboard & Markdown",
@@ -930,7 +976,8 @@ export const capabilities: Capability[] = [
   {
     group: "AI · generate & review",
     ai: true,
-    label: "Reviews keep running in the background & finish in the tray",
+    label:
+      "Reviews keep running in the background, and finish after you close the window with 'Keep running in the tray when the window is closed' on",
   },
   {
     group: "AI · generate & review",
@@ -1052,7 +1099,8 @@ export const capabilities: Capability[] = [
   {
     group: "AI · agents & sessions",
     ai: true,
-    label: "Best-of-N — run one task across agents/models, keep the best",
+    label:
+      "Best-of-N (opt-in) — run one task across agents/models and keep the best, with a cost estimate from your past sessions and a running total",
   },
   {
     group: "AI · agents & sessions",
@@ -1075,12 +1123,19 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
+      "Container terminal — choose the ports to publish, then reconnect to or stop a container that's still running",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
       "Research a topic with web search — Brainstorm & Deep research, cited",
   },
   {
     group: "AI · agents & sessions",
     ai: true,
-    label: "Plan a task into an agent-ready issue (read-only)",
+    label:
+      "Plan a task into an agent-ready issue (read-only) — unmatched file paths flagged; file it locally, on GitHub or on GitLab",
   },
   {
     group: "AI · agents & sessions",
@@ -1101,7 +1156,8 @@ export const capabilities: Capability[] = [
   {
     group: "AI · agents & sessions",
     ai: true,
-    label: "Slash commands & skills in the agent composer",
+    label:
+      "Slash commands & Agent Skills in the agent composer — project and global, the shared .agents/skills folder included",
   },
 
   // — AI · MCP & providers —
@@ -1117,6 +1173,12 @@ export const capabilities: Capability[] = [
     ai: true,
     label:
       "Projects over MCP — agents read GitHub project boards, and with remote writes on add & move cards, set fields and post status updates",
+  },
+  {
+    group: "AI · MCP & providers",
+    ai: true,
+    label:
+      "Jira over MCP — agents read the linked project's issues, and with remote writes on comment, close or reopen, create, assign, log work & set estimates",
   },
   {
     group: "AI · MCP & providers",
@@ -1138,6 +1200,12 @@ export const capabilities: Capability[] = [
     ai: true,
     label:
       "Bring your own model — Anthropic, OpenAI, Google AI Studio, OpenRouter, Ollama, or a keyless agent CLI (generation & review)",
+  },
+  {
+    group: "AI · MCP & providers",
+    ai: true,
+    label:
+      "opencode with no API key or sign-in, on the free models in its hosted catalog (agent sessions & reviews)",
   },
   {
     group: "AI · MCP & providers",

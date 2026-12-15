@@ -42,8 +42,10 @@ follow-up. This project keeps four documentation surfaces, and they are ONE conc
 a change that leaves any of them stale is one gap with several locations, not one
 gap per file.
 
-1. **`README.md`** — add or extend the relevant bullet under *Highlights* and/or
-   *Features*.
+1. **`README.md`** — the overview, not the catalog: update it only when a change
+   adds, retires or reshapes a headline capability (a one-line bullet under
+   *Highlights*) or changes setup, requirements or AI configuration. Most changes
+   leave it alone, and a feature without a README bullet is not a documentation gap.
 2. **Marketing site** — add the capability to `site/src/data/capabilities.ts`, the
    single source of truth for the catalog (`ai: true` only for AI features;
    `highlight: true` to surface it on the home page). Then add or extend a
@@ -64,7 +66,7 @@ gap per file.
 
 When a change alters **existing** behavior, grep all four surfaces for the old
 wording rather than updating the spots you remember — stale copies of the same
-claim hide across surfaces. A change too minor for the README, site, and guide may
-carry only the capability line and the changelog fragment, but that is a deliberate
+claim hide across surfaces. A change too minor for a site section or a guide section
+may carry only the capability line and the changelog fragment, but that is a deliberate
 call to state, not a step to skip silently. A change with no user-facing effect
 (pure refactor, internal rename, test-only) needs none of them.

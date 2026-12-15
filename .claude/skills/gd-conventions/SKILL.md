@@ -2937,11 +2937,12 @@ doc-comment edit.
 
 ## Docs-sync (same change, unprompted)
 
-CLAUDE.md defines the full rule; short form for a user-facing feature: README
-*Highlights/Features* bullet → site `capabilities` (+ `FeatureRow` when it
-warrants; non-AI features in both site views) → in-app guide
+CLAUDE.md defines the full rule; short form for a user-facing feature: site
+`capabilities` (+ `FeatureRow` when it warrants; non-AI features in both site views) → in-app guide
 `src/features/help/content.ts` → a `changelog.d/<added|changed|fixed>-<slug>.md`
-fragment (its body is the finished Keep-a-Changelog bullet). **Never hand-edit
+fragment (its body is the finished Keep-a-Changelog bullet). The README is an
+overview: it changes only for a headline capability (a one-line *Highlights*
+bullet) or a setup, requirements or AI-configuration change. **Never hand-edit
 `## [Unreleased]` in `CHANGELOG.md`** — it's *generated* from the fragments at
 release time; one file per change keeps parallel branches conflict-free. The
 `fragment` check is **required** on master and keys on paths — any `src/` or

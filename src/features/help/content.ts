@@ -246,7 +246,27 @@ Click the **⋮** menu next to the repo name for repo-wide actions:
   **branch rules**, **git hooks**, **notifications** for this repository,
   {{ai}}**automations**, {{/ai}}**repository settings**, an **alias**, copy the repo
   path, copy the branch name, copy the HEAD SHA, remove the **upstream remote** on a
-  clone of a fork, and remove the repo from the list.
+  clone of a fork, and **Remove…** the repo from the list. Removing keeps the folder on
+  disk unless you tick the option to also move it to the recycle bin (the trash on macOS
+  and Linux); **Remove…** in the switcher, the welcome list or the tab strip's list asks
+  the same way.
+
+## Manage files
+
+**Manage files…** (in the ⋮ menu, or *Manage repository files* in the command palette)
+opens **Repository files**, which covers what Git tracks and ignores beyond your pending
+changes. Filter either list, select files, then act on the selection; each action below
+asks before it runs.{{ai}} With AI features on, a third tab, **AI excluded**, lists what
+your AI ignore patterns hide (see *AI & automations*).{{/ai}}
+
+- **Tracked** lists the files Git tracks. **Untrack** takes a file committed by mistake out
+  of Git while it stays on disk, and adds an anchored rule to \`.gitignore\` so it isn't
+  picked up again.
+- **Ignored** lists every ignored file with the rule responsible: the file and line the
+  rule sits on, and its pattern. **Force-add** starts tracking the selection despite the
+  rule (a folder brings all of its ignored contents, listed before you confirm). **Remove
+  rules** deletes the rules behind the selection from their \`.gitignore\` files, which
+  un-ignores every file those rules matched across the repository.
 
 ## Submodules
 
@@ -329,7 +349,9 @@ contributors, language makeup, activity, traffic), open **Insights** from the me
 **Insights** tab.
 
 The app remembers each window's **position and size** across launches, including which
-monitor it was on. Your layout is saved as you arrange the window, so an unexpected
+monitor it was on, and reopens it maximized if that is how you left it. If that monitor
+is no longer connected, the window opens on a display that is. Your layout is saved as
+you arrange the window, so an unexpected
 shutdown doesn't lose it. The window goes down to a narrow, split-screen width (the
 floor grows with your interface zoom), so GitDesktop can sit beside your editor on
 half a screen. See **Settings → About** for the current coordinates.`,
@@ -1477,7 +1499,10 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   same name (a pull request fetched as \`origin/pr/5\`, for example).
 - The **Merge** dialog previews the result before you commit to it — *fast-forward*, *already
   up to date*, *clean merge*, or *which files will conflict* — worked out in memory without
-  touching your files. When the picked branch shares no history with yours, the dialog says
+  touching your files. Telling a clean merge from a conflicting one needs **Git 2.38 or
+  later**: on an older Git, two branches that have each moved on get no preview line, and
+  **Merge** stays available. **Settings → About** flags a Git older than that. When the
+  picked branch shares no history with yours, the dialog says
   so and holds **Merge**, with the reason on the button. The hold lifts only when your
   branch's merge options (\`branch.<name>.mergeoptions\`) allow unrelated histories and the
   merge isn't limited to fast-forwards, and the dialog then says Git will join the two. When
@@ -1581,6 +1606,9 @@ starts with an **Add upstream remote** row, which adds the remote and fetches it
 
 The diff stays on screen if a background refresh fails, with a line saying it couldn't
 refresh and a **Retry**. One that fails to load says why and offers **Retry**.
+
+A commit that carries tags shows them as chips beside its subject in the ahead and behind
+lists: the first two by name, then a **+N** whose hover text names them all.
 
 {{Secondaryclick}} any commit in the ahead or behind list for **Checkout commit**,
 **Cherry-pick commit**, **Create branch from commit…**, **Create tag…**, and **Copy SHA**.
@@ -1698,7 +1726,8 @@ can't be confused; a deleted worktree leaves its branch behind, and **Delete bra
 un-disables once the worktree is gone. A branch with a pull request shows a chip under its
 name whose icon marks the pull request's state, and its context menu adds
 **View pull request #…** (**View merge request !…** on GitLab; **View local pull request**
-for a local one) to jump straight to it. The dropdown's own action rows say why when one
+for a local one) to jump straight to it; clicking the chip opens it too. The dropdown's
+own action rows say why when one
 of them is unavailable. When you're in a linked worktree the switcher reminds you that a
 branch checkout lands *there* (not the main workspace) and offers a one-click
 **Open main workspace**. That action and **Promote this worktree to main workspace** are in
@@ -2248,6 +2277,11 @@ surface's own actions stay on the strip and a saved draft shows its first line t
 the choice is remembered across every conversation surface and across restarts, and the
 command palette's **Collapse or expand the comment box** toggles it too.
 
+Rendered Markdown follows GitHub's styling: a task list shows as checkboxes without
+bullets, and the two largest heading levels are underlined so a long description keeps
+its outline. A fenced code block that names its language is syntax-highlighted in about
+190 languages, using the same colors as diffs and blame in both light and dark themes.
+
 A description box in a dialog that creates an issue, pull request, discussion, Jira
 issue, project draft or status update, or edits an issue, pull request, project draft or
 status update, grows with what you write, and its corner drags it taller, up to most of
@@ -2719,7 +2753,8 @@ instead. One that fails to load says why and offers **Retry**, and while you're 
 one that hasn't loaded yet says it will load once you're back online.
 
 Create a PR with **Create pull request** ({{kbd:create-pr}}) or from the Compare tab — as
-a **draft** if you like, and set its **labels** and **assignees** right in the dialog
+a **draft** if you like (**Create pull requests as drafts** in **Settings → General**
+starts the box checked), and set its **labels** and **assignees** right in the dialog
 (GitHub and GitLab; Bitbucket PRs have neither, so it shows only its reviewers picker
 instead); the label picker says when labels couldn't be loaded.
 
@@ -2740,6 +2775,11 @@ your fork's parent, upstream's state takes the line's place first: **Fetching up
 branches…** while the parent's branches load, **Couldn't fetch upstream:** with the reason
 when the fetch fails, and **Couldn't read upstream branches:** with the reason and a
 **Retry** when the branches can't be read.
+
+Before it creates anything, the dialog checks whether the branch already has an open pull
+request into the base you picked, on GitHub, GitLab and Bitbucket alike. When it does,
+**Create** waits and a button naming the existing request opens it in your browser, so
+you land on the one that's already there.
 
 When a branch you renamed in this clone still tracks its old name on \`origin\`, and that
 name isn't \`origin\`'s default branch, **Create** also looks for a pull request open from
@@ -2929,7 +2969,13 @@ conflict here is **predicted locally** — GitDesktop merges your fetched copies
 branches in memory and labels the strip as a local prediction — and **Resolve conflicts**
 then works just as it does elsewhere (see *Conflicts with the base branch* above). That
 same local prediction stands in anywhere the forge answer is missing, including a GitHub
-or GitLab read that couldn't get through.
+or GitLab read that couldn't get through. The prediction needs **Git 2.38 or later**: on an
+older Git, two branches that have each moved on get no prediction, so a strip with no forge
+answer says the conflicts can't be checked.
+
+A Bitbucket PR also flips between **draft** and **ready for review** in either direction,
+through the same footer **Ready for review** / **Convert to draft** pair and command
+palette entries as on GitHub and GitLab.
 
 ## Local PRs
 
@@ -2937,7 +2983,10 @@ A **local PR** is the same review workflow against any two branches with **no re
 all** — describe it in Markdown, comment, label, approve, close or reopen (posting your
 drafted comment alongside), and merge locally. Local PRs are private to you and never
 written into the repo. When you're ready, **promote** a local PR to a real pull request
-on GitHub or Bitbucket, or a merge request on GitLab, in one click, history preserved.
+on GitHub or Bitbucket, or a merge request on GitLab, in one click: the branch is pushed,
+the request opens with the same title and description, and the local PR's comments are
+posted on it in order (hidden and empty ones stay behind). The local PR closes with a
+link to its replacement.
 On a GitHub or GitLab repo the description and comment box complete **@** mentions and
 **#** references (**!** merge requests too on GitLab) like the hosted ones, and render
 them as links you can click through. Rename a branch in GitDesktop (in the app or through
@@ -3071,6 +3120,14 @@ first finishes (whose result moves to **Previous reviews**, kept partial output
 included, where you can still post it). A chip shows what's up next; **Dismiss** drops
 it, and cancelling the running review still lets the queued one proceed.
 
+**Reviews run in the background.** A review keeps streaming when you open another pull
+request or sidebar tab, and the activity dock shows it while it runs. Reviews on several
+pull requests run side by side up to a cap sized to your machine: 2 to 8 at once (half
+your CPU cores) for agent CLIs and local Ollama models, 8 to 32 (twice your cores) for
+cloud API models. A review past the cap waits its turn and starts as a slot frees. With
+**Keep running in the tray when the window is closed** on in **Settings → General**,
+closing the window leaves them running to the end.
+
 **Post a past review.** Every row under **Previous reviews** with text carries **Post as
 comment**, which posts that review to the pull request's conversation as written, even
 while another review streams. Once a review is posted, by you or by an automation that
@@ -3143,7 +3200,12 @@ promote a local issue, does the same.
 {{kbd:go-back}}, {{kbd:go-forward}} and coming back to a repository tab leave the list on
 the tab it had. **Create** an issue, comment with the Markdown editor, edit,
 add labels, **close / reopen** (closing asks first; either way your drafted comment posts
-alongside), **lock**, and **transfer** an issue to another repo.
+alongside), and from the issue's **More actions** menu **lock** it, **pin** it (GitHub
+only, up to three per repository; a pinned issue carries a **pinned** badge,
+and **Unpin issue** takes it off), **duplicate** it (the **Create issue** dialog opens
+with its title, description and labels filled in), **transfer** it to another repo
+(**Move issue…** on GitLab), or
+**delete** it for good after a confirm.
 The comment box sits at the bottom of the issue,
 past the side rail, and the command palette's **Focus the comment box** jumps straight
 to it — no default shortcut, so give it one in **Settings → Keyboard**. It folds to a
@@ -4328,11 +4390,16 @@ missing scopes — update it in **Settings → Accounts**.`,
 
 The **Insights** tab ({{kbd:tab-insights}}, in the More ▾ menu by default) is a dashboard
 of repository analytics, mixing local Git history with hosted data (GitHub, GitLab, or
-Bitbucket).
+Bitbucket). The repository statistics, commit activity, code frequency, top contributors,
+and punch card are computed from your clone: they work offline and on private
+repositories, need no sign-in or token, and never meet a rate limit. **All time** reads
+the whole history. The other cards read from the forge.
 
 - **Repository statistics** — commits, contributors, branch and tag counts, and sizes,
   plus a **Code makeup** breakdown: a language bar over a table of the top languages'
-  share, lines and files, with the rest under **Other**.
+  share, lines and files, with the rest under **Other**. On a branch other than the
+  default, a section below compares the two: commits ahead, contributors, files and
+  lines changed, and the dates of the branch's first and latest commits.
 - **Commit activity** — commits per week, and a **code-frequency** chart of additions and
   deletions over time.
 - **Top contributors** and a **punch card** heatmap of commits by day and hour.
@@ -4362,6 +4429,12 @@ Bitbucket).
   **Stars over time** on star-history.com for github.com repositories; GitLab's
   Activity, CI/CD analytics, and value stream analytics; or Bitbucket's Commits,
   Branches, Pipelines, and Deployments.
+
+The plotted charts (commit activity, code frequency, CI run duration, traffic, and star
+history) each carry a one-line caption describing the data, with **Show data table**
+beneath it for the same numbers as rows. Once a chart has focus, the left and right arrow
+keys step through its points. The punch card is a grid instead: the arrow keys move cell
+by cell, and its caption reads out the focused cell.
 
 The repository statistics stay up if a background refresh fails, with a line saying they
 couldn't refresh and a **Retry**. If they fail to load, the panel says why and offers
@@ -4468,11 +4541,13 @@ can widen what it does, so use another agent for a repository you don't trust.
 default agent) that explores the current repo and drafts an **agent-ready issue** —
 context, approach, affected files, acceptance criteria, and a test plan. It can ask
 clarifying questions; answer them and it refines the plan in the same conversation.
-The cited file paths are validated against the repo, so the plan stays grounded. From
-a finished plan you can **file it as a GitHub or local issue**, or **hand it straight
-to an implementing session**. On opencode, the planner also loads the repository's own
-opencode config and plugins, which can take it past read-only, so use another agent for a
-repository you don't trust.
+The cited file paths are checked against the repo's tracked files, and any that match
+no real file are listed in a warning above the plan's actions, so you can check them
+before filing. From a finished plan you can **file it as a local issue, or as a GitHub
+or GitLab issue** (the new-issue form opens filled in with the plan), or **hand it
+straight to an implementing session**. On opencode, the planner also loads the
+repository's own opencode config and plugins, which can take it past read-only, so use
+another agent for a repository you don't trust.
 
 ## Delegate a task
 
@@ -4505,7 +4580,10 @@ In the composer you can:
 - Reference a file with **@** (autocomplete), so the agent reads the right file.
 - Run a **slash command** — built-ins like \`/review\`, \`/test\`, \`/fix\`, \`/explain\`,
   and \`/refactor\`, plus the selected CLI's own commands (such as \`/plan\` with Copilot
-  or Codex) and your project's custom commands and **skills**.
+  or Codex), your custom commands, and the agent's **Agent Skills**. Skills are read
+  from the project and from your home folder, the shared \`.agents/skills\` folder
+  included, so a skill kept there shows up in the list whichever agent you pick. Command files are
+  read from the same two places (Codex reads its commands from your home folder only).
 - Opt into **MCP servers** for the session from the **MCP** picker (appears once you've
   registered some — see below).
 - Choose this session's **isolation** — worktree or container — under **Options**
@@ -4604,7 +4682,9 @@ optional description. On GitHub and GitLab it is sent with the head commit it wa
 for, and the merge is refused if the pull request has moved on. A GitLab squash that also
 writes a merge commit takes a second pair for that commit. The same flag also unlocks the
 linked Jira project's write \`jira_*\` tools — **comment**, **close/reopen**, **create**,
-**assign**, and **update** (due date, priority, labels) its issues. Issue writes cover
+**assign**, **log work** (a Jira duration such as \`2d 4h\`, with an optional note), and
+**update** (due date, priority, labels, and the original and remaining estimates) its
+issues. Issue writes cover
 GitHub and GitLab (not Bitbucket); discussions and project boards are GitHub-only; PR
 comments cover all three. PR comments an agent posts carry a small **Posted by GitDesktop**
 footer so they're identifiable as automated, and on the read side an agent can pull a pull
@@ -4675,7 +4755,12 @@ effort — so different providers attack the problem from different angles. On
 opencode 2 an arm's effort levels follow its model, and levels it lacks show as unavailable
 with the reason. Each arm runs in
 its own worktree; review them side by side and **keep the best one** (it discards the
-rest). Because fanning out costs real money, you get an upfront cost estimate first. For a
+rest). It's opt-in: a new session runs once unless you set **Run mode** to **Best-of-N**
+under the composer's **Options**. Because fanning out costs real money, a confirmation
+comes first. It shows a cost estimate averaged from your past sessions that recorded a
+cost, or, when there are none to go on, a reminder that each arm is billed separately.
+While the arms work, each one's session shows the ensemble's combined cost so far
+(counting the agents that report a cost). For a
 container run, an arm whose agent isn't in the built image gets a warning right in the
 dialog, so you can switch that arm (or rebuild the image) before spending.
 
@@ -4696,6 +4781,12 @@ stops what runs in its worktree first. Keeping one does too, unless Keep won't
 squash (**Squash** unchecked, or no commits yet) and git is certain to refuse
 removing the worktree. If something there can't be stopped, the worktree and its
 branch stay as they are and the app says why.
+
+**A container that's still running.** A container session's container can outlive its
+shell. When you open the terminal and one is still up, the **Terminal** button offers
+**Reconnect**, which opens a new shell in it and leaves its server and published ports
+as they are, or **Stop container**, which frees the ports. The dock's restart button
+reconnects the same way, and its **Stop** stops the container.
 
 **Per session.** You don't have to take that default. The composer's **Options** popover
 carries an **Isolation** control (**Worktree** or **Container**) for the session you're
@@ -4758,7 +4849,8 @@ Bring your own model:
 - **Claude Code, Codex, GitHub Copilot, opencode CLIs** — *keyless*: they reuse your
   existing CLI login, with no API key. Pick **opencode**, **Codex**, or **GitHub
   Copilot** and the model picker fills from the CLI's own catalog (opencode's custom
-  providers included); opencode and Codex start on your account's default model. The
+  providers included); opencode and Codex start on your account's default model.
+  opencode's own hosted catalog includes free models that need no sign-in. The
   CLI agents are **write-capable** (they power agent sessions and plan mode) and can
   read repo files for deeper reviews. They also drive **generation** (commit messages,
   PR descriptions, and the rest): pick one under the AI provider or review model in
@@ -5329,10 +5421,15 @@ Sections:
 - **About** — app, OS, and component versions, a **health check** for your installed tools
   (Git, the GitHub / GitLab CLIs{{ai}}, and the Claude Code / Codex / Copilot / opencode
   agents{{/ai}}) that flags anything missing (and warns when Git or the GitHub CLI is
-  older than a feature needs), with a download link either way, and the current window
-  position. **Re-check** runs the health check again and has the app reload the data it
+  older than a feature needs), with an **Install** link for a missing tool and an
+  **Update** link for one that is too old. Each installed tool shows its version and the
+  path GitDesktop found it at, and the GitHub and GitLab CLIs{{ai}}, Claude Code and
+  Codex{{/ai}} also show their sign-in state. The panel shows the window's live
+  position, size and display too, with a button that copies the coordinates.
+  **Re-check** runs the health check again and has the app reload the data it
   had cached; use it after installing a tool so GitDesktop looks for it afresh without
-  waiting for each screen's own refresh.
+  waiting for each screen's own refresh. On macOS and Linux it also forgets which tools
+  your login shell couldn't find, so they are looked up again.
 
 ## Staying up to date
 
