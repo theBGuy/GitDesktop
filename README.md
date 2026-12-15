@@ -95,7 +95,7 @@ one only when you say so (Settings → Updates). To build from source, see
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="site/src/assets/readme/review-poster.webp">
-  <img src="site/src/assets/readme/review.gif" width="960" alt="An agentic AI review in GitDesktop: it reads files across the repository, then reports that nothing blocks the merge and suggests a stronger test">
+  <img src="site/src/assets/readme/review.gif" width="960" alt="An agentic AI review in GitDesktop: it reads files across the repository, then reports that nothing blocks the merge but two tests can't fail the way their names say, and suggests a fix for each">
 </picture>
 
 Every feature is listed at **[gitdesktop.app/features](https://gitdesktop.app/features/)**,
