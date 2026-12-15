@@ -550,21 +550,21 @@ const forges = [
     id="projects"
     title="Your project board, beside the code."
     video={{ name: "projects", width: 1296, height: 810, posterAt: 3 }}
-    alt="Dragging the Cover palette ranking with unit tests card from Todo to In Progress on the Harbor roadmap project's board, beside its Done and No Status columns"
+    alt="Dragging the card Cover palette ranking with unit tests from Todo to In Progress on the Harbor roadmap project's board, beside its Done and No Status columns. The Todo and In Progress counts update."
     side="left"
     surface={true}
   >
     <p>
       Open a <span class="text-ink">GitHub Project</span> from the repository's
       Projects tab and see where the work stands: a column per Status or any other
-      single-select field, or per iteration for a sprint board. A saved view opens as it
-      was saved, as a board, a table, or a roadmap.
+      single-select field, or per iteration for a sprint board. A saved view opens in
+      its saved layout: a board, a table, or a roadmap.
     </p>
     <p class="text-muted">
       Drag a card to another column, or pick one under
       <span class="text-ink">Move to</span> in its menu, and the new column is written to
-      GitHub. Reorder cards by drag or from the keyboard, saved as the project's own
-      order that GitHub shows everyone.
+      GitHub. In a view without a sort, reorder cards by drag or from the keyboard, and
+      the new order is saved to the project.
     </p>
   </FeatureRow>
 
@@ -650,7 +650,7 @@ const forges = [
         </div>
         <DemoVideo
           name="tabs"
-          label="Switching between three repository tabs: harbor's diff, a GitLab merge request, a Bitbucket pull request in dispatch-demo, then back to harbor, still on the same diff"
+          label="Switching between three repository tabs: harbor's diff, a GitLab merge request in gitdesktop-gitlab-demo, a Bitbucket pull request in dispatch-demo, then back to harbor, still on the same diff. While another tab is open, harbor's tab shows its 1 changed file."
           width={1296}
           height={810}
           posterAt={2.8}
