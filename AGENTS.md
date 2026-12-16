@@ -39,15 +39,14 @@ either in the tree.
   that match site.yml's paths). Both work directly on LF files, which
   the `* text=auto eol=lf` line in `.gitattributes` gives a fresh checkout
   of any commit that carries that line. Files still checked out CRLF
-  (`git ls-files --eol` shows `w/crlf`) false-fail. The check form
-  `node scripts/eol-convert.mjs` lists them; it runs only read commands
-  and never refreshes the index; ask the owner to convert the tree with
-  `node scripts/eol-convert.mjs --convert`; never run `--convert`
-  yourself, never convert line endings yourself and never build
-  LF-normalized copies. A writer runs whatever the spec's Verification
-  field names; a run that must not create files (a reviewer's) stays
-  check-only, scoped to the package's own files, and never runs any
-  `--write` form.
+  (`git ls-files --eol` shows `w/crlf`) false-fail.
+  `git ls-files --eol -- ':/' | grep -E 'w/(crlf|mixed)'` lists them from
+  any folder (read-only); ask the owner to convert the checkout with the
+  clean-tree steps in `CONTRIBUTING.md`. Never run those steps yourself,
+  never convert line endings yourself and never build LF-normalized copies.
+  A writer runs whatever the spec's Verification field names; a run that
+  must not create files (a reviewer's) stays check-only, scoped to the
+  package's own files, and never runs any `--write` form.
 - **A skill edited in one tree is edited in both.** The skills you load from
   `.agents/skills/<name>` have a committed twin at `.claude/skills/<name>`, and
   nothing propagates an edit between them — editing only the copy you read

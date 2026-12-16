@@ -88,34 +88,33 @@ We use **Biome** for both formatting and linting the frontend — there is no
 separate Prettier/ESLint step. Run `pnpm lint` before committing. An older
 clone, or a checkout of a branch whose `.gitattributes` lacks the
 `* text=auto eol=lf` line, can still hold files checked out with CRLF line
-endings, which Biome flags. Running `node scripts/eol-convert.mjs` lists
-those files, and `node scripts/eol-convert.mjs --convert` rewrites each one
-whose content differs from the index only in its line endings, then stages
-(`git add`) exactly the files it rewrote. The same add also refreshes files
-that are already LF but whose index entry is stale, which an interrupted run
-leaves behind. On a branch without the line, merge an up-to-date master
-first, and where a later attribute line or the repository's info/attributes
-file overrides it, remove or change that override: `--convert` refuses until
-then. It leaves alone files with other edits, files under a filter, ident or
-encoding attribute, files marked assume-unchanged or skip-worktree, unmerged
-files, hard-linked files or files behind a linked folder, and files whose
-executable bit changed. Close editors and other git tools before you run it:
-like git checkout, it cannot protect a file or index entry that something
-else changes while it runs. `--convert` keeps a journal in the git folder,
-recording each file right before it rewrites it; after an interrupted run,
-every run first lists each record that may still be damaged and prints only
-read-only commands (`git diff`, and `git cat-file` for the content the run
-was writing), leaving the restore to you. A file the interruption may have
-damaged blocks `--convert` until you restore it by hand: its record clears
-once the file matches the content the run recorded (apart from line
-endings), or once the file's change is staged or committed; when something
-else stands in its place, or a mark or a linked folder hides it, the note
-says so in words (clear a mark, then run the check again before you use `git
-diff`: a file can carry both marks). A record whose index entry changed
-since that run, or whose recorded content is no longer in the object store,
-is advisory: it is listed when the file may be damaged, it never blocks, but
-inspect it before you run `--convert`, since the next `--convert` that gets
-past its checks drops it.
+endings, which Biome flags.
+
+This lists them, from any folder of the repository (the commands here use
+Git Bash syntax):
+
+```sh
+git ls-files --eol -- ':/' | grep -E 'w/(crlf|mixed)'
+```
+
+To convert such a checkout, once:
+
+1. On a branch without the line, merge an up-to-date master first: without
+   it, the steps below check the files out with CRLF again.
+2. Commit your changes. The steps rewrite every tracked file from the last
+   commit, so an uncommitted edit to a tracked file, staged or not, is lost.
+   Untracked and ignored files are left alone.
+3. Check that `git ls-files -v -- ':/' | grep -v '^H'` prints nothing. A file
+   marked assume-unchanged or skip-worktree can hide edits from `git status`,
+   and the conversion can overwrite them.
+4. Close editors and other git tools, then run:
+
+   ```sh
+   git rm -r -q --cached -- ':/' && git reset -q --hard HEAD
+   ```
+
+   If the reset fails because another program holds a file open, close that
+   program and run `git reset -q --hard HEAD` again.
 
 Rust is formatted with **rustfmt**: run
 `cargo fmt --manifest-path src-tauri/Cargo.toml` before committing Rust
