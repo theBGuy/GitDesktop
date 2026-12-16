@@ -207,15 +207,16 @@ verdict and the eol=lf rule gets `git add --renormalize --
 ':(top,literal)<path>'`, in a commit of its own; that stages the whole
 working file, so commit or stash any other edit to it first. Every other one
 gets a note for its first failing condition, in this order, naming one step
-and then the check (`node scripts/eol-convert.mjs`) again, which names
-whatever is left: unmerged (finish the merge); a symbolic link or junction
-on its path (no git command is safe: git refuses a symlinked folder and
-follows a junction outside the tree, so replace the link with a real
-folder); skip-worktree or assume-unchanged (the mark hides edits from `git
-diff` and `git stash`; clear it with `git update-index --no-skip-worktree --
-<path>` or `git update-index --no-assume-unchanged -- <path>` and re-run the
-check, both from the repository's top folder, since update-index takes paths
-from the current folder); missing (restore it with `git checkout --
+and then the check (`node scripts/eol-convert.mjs`, the script path
+double-quoted when it holds whitespace) again, which names whatever is left:
+unmerged (finish the merge); a symbolic link or junction on its path (no git
+command is safe: git refuses a symlinked folder and follows a junction
+outside the tree, so replace the link with a real folder); skip-worktree or
+assume-unchanged (the mark hides edits from `git diff` and `git stash`;
+clear it with `git update-index --no-skip-worktree -- "<path>"` or `git
+update-index --no-assume-unchanged -- "<path>"` and re-run the check, both
+from the repository's top folder, since update-index takes paths from the
+current folder); missing (restore it with `git checkout --
 ':(top,literal)<path>'`, or delete it in a commit); something in the way, a
 file where a folder on its path belongs or a folder or link in its place
 (move it out of the way: no checkout is printed, since one would delete it
@@ -223,43 +224,57 @@ and everything in it); a binary working copy (fix the content: a renormalize
 would stage the bytes as they are); no eol=lf rule (one note names both
 causes, which the listing cannot tell apart: a branch without the `*
 text=auto eol=lf` line merges an up-to-date master, and on one with it a
-later .gitattributes line overrides it, shown by `git check-attr text eol --
-<path>` run from the top folder, to remove or change); and any other state
-(look at it with `git ls-files -s -v --eol -- ':(top,literal)<path>'`). It
-lists tracked text files whose working copy holds binary content (for
-example a NUL, or a lone CR such as an interrupted rewrite can leave), each
-compared with `git diff -- ':(top,literal)<path>'`, files a failed write may
-have damaged, each restored with `git checkout -- ':(top,literal)<path>'`,
-and index entries that changed between its plan and its add (an edit saved
-meanwhile), each checked with `git diff --cached -- ':(top,literal)<path>'`
-and restored with `git update-index --add --cacheinfo <mode>,<oid>,<path>`,
-or, for one that became conflicted, resolved before `--convert` runs again.
-Every printed path is root-relative, and the `:(top,literal)` forms name it
-from any folder; a pathspec switch (`GIT_LITERAL_PATHSPECS` and its
-siblings) set in your shell can change what the printed pathspecs match
-(`GIT_LITERAL_PATHSPECS` turns the magic off, `GIT_ICASE_PATHSPECS` widens
-it to case variants), so the output names it first and you unset it before
-running them. `--convert` keeps a journal in the git folder, recording each
-file right before it rewrites it; after an interrupted run, the next run
-names any file the interruption may have damaged, and `--convert` refuses
-until it is restored: a file still there gets `git diff` first (copy out any
-edit you want to keep, since the checkout discards every change to the file,
-edits made after that run included), then `git checkout`; a missing one gets
-the checkout; one with something in the way, or behind a linked folder, gets
-no command but the step that clears it. A process kill cannot lose a record;
-on Windows, where Node cannot fsync a folder, an OS crash can. A file whose
-index entry changed since that run is compared with the content the run
-recorded and listed, with `git --no-replace-objects cat-file -p <oid>`, only
-when it differs; it never blocks, and the next `--convert` that gets past
-its checks drops its record. Both modes refuse a relative `GIT_DIR`,
-`GIT_WORK_TREE` or other git location variable. It refuses before any write
-when the `.gitattributes` rules in effect do not set eol=lf (merge an
-up-to-date master, or remove the later line that overrides the rule), and it
-also stops before any write when a git read fails or git could not read a
-tracked file in the working tree. Close editors and other git tools before
-`--convert`: like git checkout, it cannot protect a file or index entry that
-something else changes while it runs. Never run `--convert` yourself, never
-convert line endings yourself and never build LF-normalized copies.
+later .gitattributes line or the repository-local info/attributes file,
+which takes precedence, overrides it, shown by `git check-attr text eol --
+"<path>"` run from the top folder, to remove or change; the note lists every
+path and its re-check runs from the top folder); and any other state (look
+at it with `git ls-files -s -v --eol -- ':(top,literal)<path>'`). It lists
+tracked text files whose working copy holds binary content (for example a
+NUL, or a lone CR such as an interrupted rewrite can leave), each compared
+with `git diff -- ':(top,literal)<path>'`, files a failed write may have
+damaged, each restored with `git checkout -- ':(top,literal)<path>'`, and
+index entries that changed between its plan and its add (an edit saved
+meanwhile), each restored with `git update-index --add --cacheinfo
+"<mode>,<oid>,<path>"` after a look with `git diff --cached --
+':(top,literal)<path>'`, or, for one that became conflicted, resolved before
+`--convert` runs again. Every printed path is root-relative, and the
+`:(top,literal)` forms name it from any folder; a pathspec switch
+(`GIT_LITERAL_PATHSPECS` and its siblings) set in your shell can change what
+the printed pathspecs match (`GIT_LITERAL_PATHSPECS` turns the magic off,
+`GIT_ICASE_PATHSPECS` widens it to case variants), so the output names it
+first and you unset it before running them. `--convert` keeps a journal in
+the git folder, recording each file right before it rewrites it; after an
+interrupted run, the next run names any file the interruption may have
+damaged, and `--convert` refuses until it is restored: a file still there
+gets `git diff` first (copy out any edit you want to keep, since the
+checkout discards every change to the file, edits made after that run
+included), then `git checkout`; a missing one gets the checkout; one whose
+recorded content is no longer in the object store gets no checkout (a
+checkout cannot restore it from this repository's objects and can delete the
+working copy before it fails): recover the object (a fetch, in a partial
+clone), and if it cannot be recovered check the file by hand, then delete
+the journal only when such records are all it still holds, since deleting it
+drops every record; one with something in the way, or behind a linked
+folder, gets no command but the step that clears it; and one marked
+assume-unchanged or skip-worktree first gets the clear-the-mark step, since
+the mark hides its edits from `git diff` and a checkout would discard or
+skip them. Tracked files whose path runs through a symbolic link or junction
+and that git could not read are listed apart from missing ones. A process
+kill cannot lose a record; on Windows, where Node cannot fsync a folder, an
+OS crash can. A file whose index entry changed since that run is compared
+with the content the run recorded and listed, with `git --no-replace-objects
+cat-file -p <oid>`, only when it differs; it never blocks, and the next
+`--convert` that gets past its checks drops its record. Both modes refuse a
+relative `GIT_DIR`, `GIT_WORK_TREE` or other git location variable. It
+refuses before any write when the `.gitattributes` rules in effect do not
+set eol=lf (merge an up-to-date master, or remove the later .gitattributes
+line, or the line in the repository-local info/attributes file, that
+overrides the rule), and it also stops before any write when a git read
+fails or git could not read a tracked file in the working tree. Close
+editors and other git tools before `--convert`: like git checkout, it cannot
+protect a file or index entry that something else changes while it runs.
+Never run `--convert` yourself, never convert line endings yourself and
+never build LF-normalized copies.
 `biome lint` is NOT a gate — it skips the formatter and assist layers
 `biome ci` enforces (a measured false clean, three CI reds).
 

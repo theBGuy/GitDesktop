@@ -94,25 +94,25 @@ whose content differs from the index only in its line endings, then stages
 (`git add`) exactly the files it rewrote. The same add also refreshes files
 that are already LF but whose index entry is stale, which an interrupted run
 leaves behind. On a branch without the line, merge an up-to-date master
-first, and where a later attribute line overrides it, remove or change that
-line: `--convert` refuses until then. It leaves alone files with other
-edits, files under a filter, ident or encoding attribute, files marked
-assume-unchanged or skip-worktree, unmerged files, hard-linked files or
-files behind a linked folder, and files whose executable bit changed. Close
-editors and other git tools before you run it: like git checkout, it cannot
-protect a file or index entry that something else changes while it runs.
-`--convert` keeps a journal in the git folder, recording each file right
-before it rewrites it; after an interrupted run, the next run names any file
-the interruption may have damaged and how to restore it, and `--convert`
-refuses until it is restored. Before restoring a file that is still there,
-check it with `git diff` and copy out any edit you want to keep: the restore
-discards every change to the file, including edits made after the
-interrupted run. When something else stands in the file's place, the tool
-says to move it out of the way first and prints no restore, since a restore
-would delete it. A file whose index entry changed since that run is compared
-with the content the run recorded and listed, with the command that shows
-that content, only when it differs; it never blocks, and the next
-`--convert` that gets past its checks drops its record.
+first, and where a later attribute line or the repository's info/attributes
+file overrides it, remove or change that override: `--convert` refuses until
+then. It leaves alone files with other edits, files under a filter, ident or
+encoding attribute, files marked assume-unchanged or skip-worktree, unmerged
+files, hard-linked files or files behind a linked folder, and files whose
+executable bit changed. Close editors and other git tools before you run it:
+like git checkout, it cannot protect a file or index entry that something
+else changes while it runs. `--convert` keeps a journal in the git folder,
+recording each file right before it rewrites it; after an interrupted run,
+the next run names any file the interruption may have damaged and how to
+restore it, and `--convert` refuses until it is restored. Before restoring a
+file that is still there, check it with `git diff` and copy out any edit you
+want to keep: the restore discards every change to the file, including edits
+made after the interrupted run. When something else stands in the file's
+place, the tool says to move it out of the way first and prints no restore,
+since a restore would delete it. A file whose index entry changed since that
+run is compared with the content the run recorded and listed, with the
+command that shows that content, only when it differs; it never blocks, and
+the next `--convert` that gets past its checks drops its record.
 
 Rust is formatted with **rustfmt**: run
 `cargo fmt --manifest-path src-tauri/Cargo.toml` before committing Rust
