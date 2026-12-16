@@ -10,7 +10,7 @@ import {
 } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { rehomeServerRepoKeys } from "@/lib/settings/mcp";
-import type { SidebarTabs } from "@/lib/sidebar-tabs";
+import type { SidebarTabPosition, SidebarTabs } from "@/lib/sidebar-tabs";
 import type { ThemeSetting } from "@/lib/theme";
 import {
   type AGENT_ISOLATIONS,
@@ -417,6 +417,14 @@ export interface AppSettings {
    *  Appearance); every other tab sits in More. Applied outside the bulk
    *  settings form (apply-on-change), like theme. */
   sidebarTabs: SidebarTabs;
+  /** Where the repository sidebar's tabs sit: the row above the list, or a bar
+   *  down its left edge listing every tab (Settings → Appearance). Applied
+   *  outside the bulk settings form (apply-on-change), like sidebarTabs. */
+  sidebarTabPosition: SidebarTabPosition;
+  /** Whether the side bar shows names beside its icons; a narrow window shows
+   *  icons only either way. Applied outside the bulk settings form, like
+   *  sidebarTabs. */
+  sidebarTabNames: boolean;
   /** ISO-8601 expiry the user optionally entered for a Bitbucket (Atlassian) API token —
    *  Bitbucket never reports one, so it's user-supplied. null = not provided; cleared on
    *  disconnect. */
@@ -904,6 +912,8 @@ export const PATCH_OWNED_SETTINGS = [
   "theme",
   "sidebarTabs",
   "sidebarCollapsed",
+  "sidebarTabPosition",
+  "sidebarTabNames",
   "commentComposerCollapsed",
   "zoom",
   "editHistoryOrder",

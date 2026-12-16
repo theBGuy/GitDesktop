@@ -1212,12 +1212,18 @@ applies — cite it in the spec or record "none applies"; the canonical site is
 one grep away on the named symbol. Grows via Conventions-sync.
 
 - **Sidebar tabs** — `src/lib/sidebar-tabs.ts` is the one catalog of
-  repository sidebar tabs and the one slot rule. A new `RepoTab` joins four
+  repository sidebar tabs and the one slot rule. A new `RepoTab` joins five
   maps, each total over the union: its catalog (`CATALOG`, a mapped type),
-  `SIDEBAR_TAB_ICON` (`src/features/repository/sidebar-tab-icons.ts`),
-  `REPO_TAB_KEYS` (`src/lib/stores/ui.ts`) and `NAV_SELECTION_FIELDS`
-  (`src/lib/stores/nav-history.ts`). The row, the collapsed rail, the More
-  menus and the landing read `shownSidebarTabs`, never a local list. The
+  its group in `SIDEBAR_TAB_GROUPS` (same file; `tsc -b` fails on a tab in
+  no group), `SIDEBAR_TAB_ICON`
+  (`src/features/repository/sidebar-tab-icons.ts`), `REPO_TAB_KEYS`
+  (`src/lib/stores/ui.ts`) and `NAV_SELECTION_FIELDS`
+  (`src/lib/stores/nav-history.ts`). The open Top row, its More menu and the
+  landing read `shownSidebarTabs`, never a local list. The full tab bar
+  (`SidebarTabBar`: collapsed in either position, and the Side position)
+  reads `sidebarBarRows` over the SAVED triple and the hidden set, so it
+  draws no AI-off stand-in, and its collapsed pinned-tab rule reads the same
+  rows' `pinned`. The
   Appearance pickers read the SAVED triple and the catalog (`SIDEBAR_TAB_DEFS`
   less `hiddenSidebarTabs`), never `shownSidebarTabs`: a picker bound to the
   shown triple would write the AI-off stand-in over a saved Agent.

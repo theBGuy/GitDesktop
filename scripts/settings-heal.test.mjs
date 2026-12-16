@@ -329,6 +329,31 @@ const BRANCH_CHECKS = {
     assertIdempotent(heal, { sidebarTabs: saved });
     assertSeedEqualsReread(heal, { ...heal(null), sidebarTabs: saved });
   },
+  "an unreadable sidebar tab position heals to top": (heal) => {
+    assert.equal(DEFAULT_SETTINGS.sidebarTabPosition, "top");
+    for (const junk of [undefined, null, "left", "Side", "", 1, true, {}, []])
+      assert.equal(
+        heal({ sidebarTabPosition: junk }).sidebarTabPosition,
+        "top",
+        JSON.stringify(junk),
+      );
+    assert.equal(
+      heal({ sidebarTabPosition: "side" }).sidebarTabPosition,
+      "side",
+    );
+    assertIdempotent(heal, { sidebarTabPosition: "side" });
+  },
+  "a non-boolean sidebar tab names value heals to true": (heal) => {
+    assert.equal(DEFAULT_SETTINGS.sidebarTabNames, true);
+    for (const junk of [undefined, null, "false", 0, "", {}, []])
+      assert.equal(
+        heal({ sidebarTabNames: junk }).sidebarTabNames,
+        true,
+        JSON.stringify(junk),
+      );
+    assert.equal(heal({ sidebarTabNames: false }).sidebarTabNames, false);
+    assertIdempotent(heal, { sidebarTabNames: false });
+  },
 };
 
 for (const [name, check] of Object.entries(BRANCH_CHECKS)) {
@@ -377,6 +402,20 @@ const BRANCH_MUTANTS = {
   // An unhealed triple keeps every junk value.
   "sidebar tabs heal to the default unless three distinct known tabs": [
     ["healSidebarTabs(settings.sidebarTabs)", "settings.sidebarTabs"],
+  ],
+  // An unhealed position keeps every junk value.
+  "an unreadable sidebar tab position heals to top": [
+    [
+      "healSidebarTabPosition(settings.sidebarTabPosition)",
+      "settings.sidebarTabPosition",
+    ],
+  ],
+  // An unhealed names value keeps every non-boolean.
+  "a non-boolean sidebar tab names value heals to true": [
+    [
+      "healSidebarTabNames(settings.sidebarTabNames)",
+      "settings.sidebarTabNames",
+    ],
   ],
 };
 

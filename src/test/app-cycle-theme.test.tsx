@@ -1,4 +1,5 @@
-// App's `cycle-theme` handler toasts only a theme it actually wrote.
+// App's settings palette actions: `cycle-theme` toasts only a theme it
+// actually wrote, and `toggle-sidebar-tab-position` flips the saved position.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
@@ -218,5 +219,37 @@ describe("cycle-theme", () => {
     });
     expect(vi.mocked(saveSettingsPatch)).not.toHaveBeenCalled();
     expect(vi.mocked(toast.success)).not.toHaveBeenCalled();
+  });
+});
+
+describe("toggle-sidebar-tab-position", () => {
+  it("flips the saved position and writes only that field", async () => {
+    await mountLoaded();
+    act(() => {
+      dispatchAction("toggle-sidebar-tab-position");
+    });
+    await waitFor(() => expect(stored.sidebarTabPosition).toBe("side"));
+    expect(vi.mocked(saveSettingsPatch).mock.calls).toEqual([
+      [{ sidebarTabPosition: "side" }],
+    ]);
+    act(() => {
+      dispatchAction("toggle-sidebar-tab-position");
+    });
+    await waitFor(() => expect(stored.sidebarTabPosition).toBe("top"));
+    expect(vi.mocked(saveSettingsPatch).mock.lastCall).toEqual([
+      { sidebarTabPosition: "top" },
+    ]);
+  });
+
+  it("writes nothing while settings are still loading", async () => {
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise<AppSettings>(() => undefined),
+    );
+    mountApp();
+    await screen.findByTestId("welcome");
+    act(() => {
+      dispatchAction("toggle-sidebar-tab-position");
+    });
+    expect(vi.mocked(saveSettingsPatch)).not.toHaveBeenCalled();
   });
 });

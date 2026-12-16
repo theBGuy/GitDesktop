@@ -781,6 +781,11 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      "Put the sidebar's tabs down the side, with every tab one click away",
+  },
+  {
+    group: "Repository & workspace",
+    label:
       "Interface zoom — 80–200% (capped to what your display fits), from the keyboard, Ctrl/⌘+scroll or a Settings stepper with one-press Reset",
   },
 

@@ -1,10 +1,15 @@
-// RepositoryView's collapsed rail: picking a secondary tab from its More menu
-// expands the sidebar and hands focus to the expanded toggle, even when an
-// earlier expansion is already cached but not yet rendered (the real field
-// writer then writes nothing and answers false).
+// RepositoryView's collapsed bar under Top: a press on a tab outside the pins
+// expands the sidebar and hands focus to the row's toggle (the bar unmounts),
+// even when an earlier expansion is already cached but not yet rendered (the
+// real field writer then writes nothing and answers false).
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -88,7 +93,7 @@ afterEach(() => {
   sidebar.collapsed = true;
 });
 
-describe("RepositoryView: a rail pick over a pending expansion", () => {
+describe("RepositoryView: a collapsed bar press over a pending expansion", () => {
   // Kills: a writer that answers the helper's false past its render guard.
   it("still hands focus to the expanded toggle", async () => {
     act(() => {
@@ -110,14 +115,17 @@ describe("RepositoryView: a rail pick over a pending expansion", () => {
         <RepositoryView />
       </QueryClientProvider>,
     );
-    const user = userEvent.setup();
-    const more = document.querySelector<HTMLElement>('[data-rail-tab="more"]');
-    if (more === null) throw new Error("no rail More trigger");
-    await user.click(more);
-    const item = (await screen.findAllByRole("menuitem"))[0];
+    // Compare sits outside the default pins.
+    const compare = document.querySelector<HTMLElement>(
+      '[data-rail-tab="compare"]',
+    );
+    if (compare === null) throw new Error("no bar Compare button");
     // An earlier expansion's patch is cached; its commit hasn't rendered.
     sidebar.collapsed = false;
-    await user.click(item);
+    // A bare click: user-event's pointer sequence re-renders the view first,
+    // which would read the expansion below before the press lands.
+    fireEvent.click(compare);
+    expect(useUiStore.getState().repoTab).toBe("compare");
     await waitFor(() =>
       expect(document.activeElement).toBe(
         document.querySelector('button[aria-expanded="true"][aria-controls]'),
