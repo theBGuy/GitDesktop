@@ -189,13 +189,13 @@ const PENDING_COPY: Record<
   forceAdd: {
     title: (n) => `Force-add ${n} ${n === 1 ? "item" : "items"}?`,
     description: () =>
-      "These start being tracked despite .gitignore. A directory (trailing “/”) tracks all of its currently-ignored contents — review the list before confirming:",
+      "Git starts tracking these even though an ignore rule matches them. A folder (ending in “/”) adds the ignored files inside it, which this list doesn't show one by one:",
     confirm: "Force-add",
   },
   removeRule: {
-    title: (n) => `Remove ${n} .gitignore rule${n === 1 ? "" : "s"}?`,
+    title: (n) => `Remove ${n} ignore rule${n === 1 ? "" : "s"}?`,
     description: () =>
-      "Removing a rule un-ignores every file it matched across the repo — not just the ones you selected. These lines are deleted from their .gitignore files:",
+      "Every file these rules match stops being ignored, not just the ones you selected, unless another rule still covers it. Each line is deleted from the file shown beside it; a line in your global excludes file stops applying in every repository that uses that file:",
     confirm: "Remove",
   },
   removeAiRule: {
@@ -568,7 +568,7 @@ export function RepositoryFilesDialog({
     try {
       await unignore.mutateAsync(rules);
       toast.success(
-        `Removed ${rules.length} rule${rules.length === 1 ? "" : "s"} from .gitignore`,
+        `Removed ${rules.length} ignore rule${rules.length === 1 ? "" : "s"}`,
       );
       setSelected(new Set());
       setPending(null);
@@ -1079,7 +1079,7 @@ export function RepositoryFilesDialog({
                   <PathText path={p} />
                   {p.endsWith("/") && (
                     <span className="ml-1 shrink-0 font-sans text-muted-foreground">
-                      — directory, adds all contents
+                      — folder, adds its ignored files
                     </span>
                   )}
                 </li>
