@@ -2954,22 +2954,23 @@ doc-comment edit.
 
 ## Docs-sync (same change, unprompted)
 
-CLAUDE.md defines the full rule; short form for a user-facing feature: README
-*Highlights/Features* bullet → site `capabilities` (+ `FeatureRow` when it
-warrants; non-AI features in both site views) → in-app guide
-`src/features/help/content.ts` → a `changelog.d/<added|changed|fixed>-<slug>.md`
-fragment (its body is the finished Keep-a-Changelog bullet). **Never hand-edit
-`## [Unreleased]` in `CHANGELOG.md`** — it's *generated* from the fragments at
-release time; one file per change keeps parallel branches conflict-free. The
-`fragment` check is **required** on master and keys on paths — any `src/` or
-`src-tauri/` change needs a fragment, the `no-changelog` label, or
-`skip-changelog` in the PR title. A `fixed-` fragment needs the bug to be
-OBSERVABLE in a released build: check ancestry
+CLAUDE.md defines the full rule; short form for a user-facing feature: site
+`capabilities` (+ `FeatureRow` when it warrants; non-AI features in both site
+views) → in-app guide `src/features/help/content.ts` → a
+`changelog.d/<added|changed|fixed>-<slug>.md` fragment (its body is the finished
+Keep-a-Changelog bullet). The README is an overview: it changes only for a
+headline capability (a one-line *Highlights* bullet) or a setup, requirements or
+AI-configuration change. **Never hand-edit `## [Unreleased]` in `CHANGELOG.md`**
+— it's *generated* from the fragments at release time; one file per change keeps
+parallel branches conflict-free. The `fragment` check is **required** on master
+and keys on paths — any `src/` or `src-tauri/` change needs a fragment, the
+`no-changelog` label, or `skip-changelog` in the PR title. A `fixed-`
+fragment needs the bug to be OBSERVABLE in a released build: check ancestry
 (`git merge-base --is-ancestor <bug-sha> <release-tag>`), then manifestation
 (dep/lockfile defects can be dev-only; a stale-cache bug means tracing every
 refresh path of the key). A bug minted and fixed inside one unreleased window
-gets no fragment. `changed-` fragments likewise name only surfaces a release
-has shipped.
+gets no fragment. `changed-` fragments likewise name only surfaces a release has
+shipped.
 
 **Skills ship in TWO trees — edit both.** `.claude/skills/<name>` (the Claude
 store) and `.agents/skills/<name>` (the vendor-neutral store the codex and

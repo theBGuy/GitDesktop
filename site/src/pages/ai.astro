@@ -120,9 +120,10 @@ const agentAbilities = [
         <div class="min-w-0">
           <h3 class="text-ink">It doesn't quit or repeat itself.</h3>
           <p class="mt-2 max-w-[48ch] text-sm leading-relaxed text-muted">
-            Reviews keep running while you move between PRs, and finish in the tray after
-            you close the window. Re-runs remember the last round and fold in Copilot's
-            and CodeRabbit's findings, so a settled issue isn't re-raised.
+            Reviews keep running while you move between PRs and, in tray mode (on by
+            default), finish after you close the window. Re-runs remember the last round
+            and fold in Copilot's and CodeRabbit's findings, so a settled issue isn't
+            re-raised.
           </p>
         </div>
         <div class="min-w-0">
@@ -178,7 +179,7 @@ const agentAbilities = [
       <figure data-reveal style="transition-delay:120ms" class="window mt-12">
         <Image
           src={appAgentSession}
-          alt="An agent session in GitDesktop, ready to review in its gd/session worktree: the Changes tab shows a two-file diff (+11 -1) that adds a No commands found row to the command palette, with Open, Discard, and Keep controls"
+          alt="An agent session in GitDesktop, ready to review in its gd/session worktree: the Changes tab shows a two-file diff (+12 -1) that adds a No commands found row to the command palette, with Open, Discard, and Keep controls"
           widths={[720, 1080, 1440]}
           sizes="(min-width: 1024px) 1100px, 94vw"
           format="webp"
@@ -271,9 +272,8 @@ const agentAbilities = [
         <div class="min-w-0">
           <h3 class="text-sm text-ink">Custom instructions</h3>
           <p class="mt-2 text-sm leading-relaxed text-muted">
-            Global instructions steer every generation and every AI review; a per-repo
-            <code class="text-ink">.gitdesktop/instructions.md</code> takes precedence
-            where both apply.
+            Global instructions steer AI generations and reviews, alongside a per-repo
+            <code class="text-ink">.gitdesktop/instructions.md</code> for project rules.
           </p>
         </div>
         <div class="min-w-0">

@@ -40,8 +40,9 @@ paths:
   never `.mutate(vars, { onSuccess })` — react-query drops per-call callbacks on unmount.
 - Open-transition resets ride `useSeedOnOpen` — a bare `if (open)` effect re-fires when a
   hidden `<Activity>` tab re-mounts on show.
-- Docs-sync rides the same change: README bullet → site capabilities → help
-  `content.ts` → `changelog.d/` fragment (never hand-edit CHANGELOG.md's Unreleased).
+- Docs-sync rides the same change: site capabilities → help `content.ts` →
+  `changelog.d/` fragment (never hand-edit CHANGELOG.md's Unreleased); the README
+  only for a headline capability or a setup, requirements or AI-configuration change.
 - Typecheck = `pnpm exec tsc -b --noEmit` (or `pnpm build`) — plain `tsc --noEmit` is a
   NO-OP in this repo (project references) and passes without checking anything.
 - Tests: iterate SCOPED with

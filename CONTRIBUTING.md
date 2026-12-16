@@ -289,7 +289,10 @@ from the git history.
 
 For any **user-facing feature**, keep the docs in step in the same change:
 
-- **README.md** — add or extend the relevant bullet under *Highlights* / *Features*.
+- **README.md** — only when a change adds, retires or reshapes a headline
+  capability (a one-line bullet under *Highlights*) or changes setup,
+  requirements or AI configuration. The README is an overview; every feature's
+  detail lives in the site catalog and the in-app guide.
 - **`site/`** — add the capability to `site/src/data/capabilities.ts` (the
   catalog's source of truth — `index.astro` and `features.astro` render from it),
   and a `FeatureRow` section in `site/src/pages/index.astro` when it warrants
