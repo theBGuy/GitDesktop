@@ -195,7 +195,7 @@ const PENDING_COPY: Record<
   removeRule: {
     title: (n) => `Remove ${n} ignore rule${n === 1 ? "" : "s"}?`,
     description: () =>
-      "Every file these rules match stops being ignored, not just the ones you selected, unless another rule still covers it. Each line is deleted from the file shown beside it; a line in your global excludes file stops applying in every repository that uses that file:",
+      "Every file these rules match stops being ignored, not just the ones you selected, unless another rule still covers it. Each rule's line, and any repeat of it, is deleted from the file shown beside it; a rule in your global Git excludes file stops applying in every repository that uses that file:",
     confirm: "Remove",
   },
   removeAiRule: {

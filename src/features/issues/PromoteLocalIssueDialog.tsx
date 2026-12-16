@@ -488,8 +488,9 @@ export function PromoteLocalIssueDialog({
                   shownCarriedCount === 1 ? "" : "s"
                 }`
               : ""}
-            . The local issue is closed first, then linked to its replacement
-            once it's created. Free-form local labels aren't carried over.
+            . The local issue is closed first. Linking to the new issue, and any
+            re-posting, waits until GitDesktop reads its number. Free-form local
+            labels aren't carried over.
           </DialogDescription>
         </DialogHeader>
 

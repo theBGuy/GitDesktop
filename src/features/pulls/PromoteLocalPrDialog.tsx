@@ -533,8 +533,8 @@ export function PromoteLocalPrDialog({
                   shownCarriedCount === 1 ? "" : "s"
                 }`
               : ""}
-            . The local PR is closed first, then linked to its replacement once
-            it's created.
+            . The local PR is closed first. Linking to the new {prNoun}, and any
+            re-posting, waits until GitDesktop reads its number.
           </DialogDescription>
         </DialogHeader>
         <DialogFooter className="sm:items-center">
