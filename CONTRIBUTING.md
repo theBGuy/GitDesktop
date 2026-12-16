@@ -99,22 +99,29 @@ git ls-files --eol -- ':/' | grep -E 'w/(crlf|mixed)'
 
 To convert such a checkout, once:
 
-1. On a branch without the line, merge an up-to-date master first: without
-   it, the steps below check the files out with CRLF again.
-2. Commit your changes. The steps rewrite every tracked file from the last
-   commit, so an uncommitted edit to a tracked file, staged or not, is lost.
-   Untracked and ignored files are left alone.
-3. Check that `git ls-files -v -- ':/' | grep -v '^H'` prints nothing. A file
-   marked assume-unchanged or skip-worktree can hide edits from `git status`,
-   and the conversion can overwrite them.
-4. Close editors and other git tools, then run:
+1. Close editors and other git tools, then commit your changes. The
+   conversion rewrites every tracked file from the last commit, so an
+   uncommitted edit to a tracked file, staged or not, is lost.
+2. On a branch without the line, merge an up-to-date master first (for
+   example `git fetch`, then `git merge --no-overwrite-ignore origin/master`):
+   without the line, the conversion checks the files out with CRLF again.
+   A plain merge silently overwrites an ignored file at a path the merge
+   adds as tracked, such as a locally ignored `.editorconfig`; with
+   `--no-overwrite-ignore` it stops and names the file, so move that file
+   aside and merge again.
+3. Check that `git status --porcelain --untracked-files=no` and
+   `git ls-files -v -- ':/' | grep -v '^H'` both print nothing. A file
+   marked assume-unchanged or skip-worktree can hide edits from
+   `git status`, and the conversion can overwrite them.
+4. Run:
 
    ```sh
    git rm -r -q --cached -- ':/' && git reset -q --hard HEAD
    ```
 
-   If the reset fails because another program holds a file open, close that
-   program and run `git reset -q --hard HEAD` again.
+   The conversion leaves untracked and ignored files alone. If the reset
+   fails because another program holds a file open, close that program and
+   run `git reset -q --hard HEAD` again.
 
 Rust is formatted with **rustfmt**: run
 `cargo fmt --manifest-path src-tauri/Cargo.toml` before committing Rust
