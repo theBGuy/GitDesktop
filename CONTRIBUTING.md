@@ -99,9 +99,13 @@ git ls-files --eol -- ':/' | awk '$2 == "w/crlf" || $2 == "w/mixed"'
 
 To convert such a checkout, once:
 
-1. Close editors and other git tools, then commit your changes. The
-   conversion rewrites every tracked file from the last commit, so an
-   uncommitted edit to a tracked file, staged or not, is lost.
+1. Close editors and other git tools. If `git status --long` names a
+   merge, rebase or other operation in progress, finish or abort it
+   before you commit anything: aborting a rebase later drops any commit
+   made during it. An abort can also discard uncommitted edits, so copy
+   out any you want to keep before you abort. Then commit your changes.
+   The conversion rewrites every tracked file from the last commit, so
+   an uncommitted edit to a tracked file, staged or not, is lost.
 2. On a branch without the line, merge an up-to-date master first: without
    the line and with `core.autocrlf` set to `true`, the conversion checks
    the files out with CRLF again. A merge can overwrite an ignored file at
@@ -110,10 +114,12 @@ To convert such a checkout, once:
 3. Check that `git status --porcelain --untracked-files=no` and
    `git ls-files -v -- ':/' | grep -v '^H'` both print nothing, and that
    `git status --long` names no merge, rebase or other operation in
-   progress (finish or abort it first). A file marked assume-unchanged or
-   skip-worktree can hide edits from `git status`, and the conversion can
-   overwrite them. A merge, cherry-pick or revert whose result matches the
-   last commit passes the first two checks, and the conversion abandons it.
+   progress. Finish any it names: if step 2's merge stopped on a
+   conflict, aborting it leaves the branch without the line. A file
+   marked assume-unchanged or skip-worktree can hide edits from
+   `git status`, and the conversion can overwrite them. A merge,
+   cherry-pick or revert whose result matches the last commit passes the
+   first two checks, and the conversion abandons it.
 4. Run:
 
    ```sh
@@ -132,12 +138,13 @@ To convert such a checkout, once:
      in a subfolder's `.gitattributes` or later in the top-level
      `.gitattributes` overrides the `* text=auto eol=lf` line. Remove or
      change the overriding line, committing the change when its file is
-     tracked, then repeat steps 3 and 4.
+     tracked, then repeat steps 3 to 5.
    - `i/crlf` or `i/mixed`: the file was committed with CRLF line endings,
      which the conversion keeps. Commit any other edit to that file first
      (the next command stages the whole working file), then run
-     `git add --renormalize -- '<path>'`, commit that on its own, and
-     repeat steps 3 and 4.
+     `git add --renormalize -- ':(literal)<path>'`, commit that on its
+     own, and repeat steps 3 to 5. Without `:(literal)`, git reads a path
+     such as `[slug].astro` as a pattern and can stage other files too.
 
 Rust is formatted with **rustfmt**: run
 `cargo fmt --manifest-path src-tauri/Cargo.toml` before committing Rust
