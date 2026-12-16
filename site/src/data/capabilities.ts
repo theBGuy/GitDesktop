@@ -261,7 +261,6 @@ export const capabilities: Capability[] = [
     group: "Rewrite & recovery",
     label:
       "Recover lost work — git fsck for orphaned stashes, restored non-destructively",
-    highlight: true,
   },
   {
     group: "Rewrite & recovery",
@@ -502,7 +501,6 @@ export const capabilities: Capability[] = [
     group: "Projects",
     label:
       "Project boards — GitHub Projects as a kanban, table or roadmap, with saved views and drag or keyboard reordering",
-    highlight: true,
   },
   {
     group: "Projects",
@@ -512,7 +510,7 @@ export const capabilities: Capability[] = [
   {
     group: "Projects",
     label:
-      "Project card order — drag cards to a new place or another column, or reorder them from the keyboard, saved as the project's own order GitHub shows everyone",
+      "Project card order — in a view without a sort, drag cards to a new place or another column, or reorder them from the keyboard, and the change is saved to the project on GitHub",
   },
   {
     group: "Projects",
@@ -616,7 +614,6 @@ export const capabilities: Capability[] = [
     group: "Repository & workspace",
     label:
       "Repository tabs — keep the repositories you work in as tabs above every screen, switch with a click or a shortcut, and open a My work row, board card, task run or notification in its repository's tab; while the app stays open, each tab comes back to where you left it, its lists' filters, searches and scroll positions included, and the first eight tabs you aren't on show how many files changed there and a dot for new notifications or finished tasks",
-    highlight: true,
   },
   {
     group: "Repository & workspace",
@@ -669,7 +666,6 @@ export const capabilities: Capability[] = [
     group: "Repository & workspace",
     label:
       "Worktree manager — create, switch, rename, lock, promote & remove, with a last-active time per worktree",
-    highlight: true,
   },
   {
     group: "Repository & workspace",
