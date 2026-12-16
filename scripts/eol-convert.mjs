@@ -261,24 +261,32 @@ const STALE_TAIL = Object.freeze({
 });
 const JOURNAL_UNWRITABLE = "could not write the --convert journal";
 const BLOCKED_OFFER =
-  "first restore by hand each file an interrupted --convert may have damaged, as its note above says (records the next --convert drops need nothing), then run --convert";
+  "first clear each record above that an interrupted --convert may have damaged, as its note says, then run --convert";
 const REFUSED_NOTE =
-  "--convert refuses until each file an interrupted --convert may have damaged is restored as its note says; the journal {journal} stays until then";
+  "--convert refuses until each record above that an interrupted --convert may have damaged clears, as its note says; the journal {journal} stays until then";
+// Said after the offer or refusal when advisory records are listed too.
+const ADVISORY_TAIL =
+  "the records named in the --convert journal above do not block, but inspect each before you run --convert, since the next --convert that gets past its checks drops them";
+// Printed once, before the notes, when a printed path holds a quote
+// character: no quoting carries one for both POSIX shells and PowerShell.
+const HAND_QUOTE_LINE =
+  "a path in the commands printed below holds a quote character, so quote it for your shell by hand before you run them";
 const DAMAGED_NOTE =
   "failed partway through the rewrite and may be damaged; compare each with `git diff -- ':(top,literal)<path>'`, restore it by hand, then run `{check}` again";
 const MOVED_NOTE =
   "index entries changed between the plan and git add (an edit saved meanwhile, or another git command); check each with `git diff --cached -- ':(top,literal)<path>'`, then restore its planned entry with `git update-index --add --cacheinfo '<mode>,<oid>,<path>'`";
 // Blocking journal records (recorded blob present, index entry unchanged), by
 // what stands at each path: a linked folder or something in the way first,
-// then the index marks (they hide edits from `git diff`), then `pathState`'s
+// then the index marks (they hide edits from `git diff`; `ls-files -v` tags a
+// file with both `s`, which takes the skip note first), then `pathState`'s
 // file or missing. Each names its condition in words and shows the content.
 const INTERRUPTED_NOTES = Object.freeze({
-  skip: `may have been damaged by an interrupted --convert, but are marked skip-worktree; clear that mark first (it hides edits from git diff and git stash), then compare each with \`git diff -- ':(top,literal)<path>'\` or with the content that run was writing, ${RECORDED_BLOB}, restore it by hand, and run \`{check}\` again`,
-  assume: `may have been damaged by an interrupted --convert, but are marked assume-unchanged; clear that mark first (it hides edits from git diff and git stash), then compare each with \`git diff -- ':(top,literal)<path>'\` or with the content that run was writing, ${RECORDED_BLOB}, restore it by hand, and run \`{check}\` again`,
+  skip: `may have been damaged by an interrupted --convert, but are marked skip-worktree, which hides their edits from git diff and git stash; clear that mark, then run \`{check}\` again before you use git diff (the next check names any mark still set, then how to restore the file; the content that run was writing is ${RECORDED_BLOB})`,
+  assume: `may have been damaged by an interrupted --convert, but are marked assume-unchanged, which hides their edits from git diff and git stash; clear that mark, then run \`{check}\` again before you use git diff (the next check names any mark still set, then how to restore the file; the content that run was writing is ${RECORDED_BLOB})`,
   file: `may have been damaged by an interrupted --convert; compare each with \`git diff -- ':(top,literal)<path>'\` or with the content that run was writing, ${RECORDED_BLOB}, restore it by hand, and run \`{check}\` again; each record clears once its file matches the content that run recorded (apart from line endings), or once the file's change is staged or committed; until then --convert refuses`,
   missing: `may have been damaged by an interrupted --convert and are missing from the working tree; the content that run was writing is ${RECORDED_BLOB}; put each file back by hand, then run \`{check}\` again; each record clears once its file matches the content that run recorded (apart from line endings), or once the file's change is staged or committed; until then --convert refuses`,
   obstructed: `may have been damaged by an interrupted --convert, but something is in the way on their path; move it out of the way by hand, then restore each file from the content that run was writing, ${RECORDED_BLOB}, and run \`{check}\` again`,
-  linked: `may have been damaged by an interrupted --convert, but a folder on their path is a symbolic link or junction, which git does not follow; replace the link with a real folder, then restore each file from the content that run was writing, ${RECORDED_BLOB}, and run \`{check}\` again`,
+  linked: `may have been damaged by an interrupted --convert, but a folder on their path is a symbolic link or junction; replace the link with a real folder, then restore each file from the content that run was writing, ${RECORDED_BLOB}, and run \`{check}\` again`,
   unknown: `may have been damaged by an interrupted --convert, but their path could not be read; the content that run was writing is ${RECORDED_BLOB}; check and restore each file by hand, then run \`{check}\` again`,
 });
 // Measured: GIT_LITERAL_PATHSPECS turns the printed `:(top,literal)` magic
@@ -288,9 +296,11 @@ const PATHSPEC_WARNING = Object.freeze({
   many: "are set in this shell and can change what the printed pathspecs match; unset them before running them",
 });
 
-/** This script's path from `cwd`, with forward slashes, as a caller types it. */
-export function scriptFrom(cwd) {
-  return relative(cwd, SCRIPT_FILE).replaceAll("\\", "/");
+/** This script's path from `cwd` as a caller types it: forward slashes on
+ *  Windows; elsewhere a backslash is a filename character and stays. */
+export function scriptFrom(cwd, platform = process.platform) {
+  const path = relative(cwd, SCRIPT_FILE);
+  return platform === "win32" ? path.replaceAll("\\", "/") : path;
 }
 
 // PowerShell also ends a single-quoted string at the curly single quotes.
@@ -301,13 +311,19 @@ const SINGLE_QUOTES = new RegExp(
 /** `text` as one shell argument: as it is when it holds only letters,
  *  digits and `._/:-` (Git Bash drops an unquoted backslash); else
  *  single-quoted, which keeps a space, `&` and `$` literal in bash and
- *  PowerShell 5.1 and 7 (measured); a text holding a single quote is
- *  double-quoted when it holds whitespace. cmd is not a target for such
- *  paths: it keeps single quotes and splits at `&`. */
+ *  PowerShell 5.1 and 7 (measured). A text holding a quote character
+ *  (`quotesByHand`) is returned as it is, never double-quoted (a `$` would
+ *  expand), and the run prints HAND_QUOTE_LINE before it. cmd is not a target
+ *  for such paths: it keeps single quotes and splits at `&`. */
 export function shellArg(text) {
   if (!/[^A-Za-z0-9._/:-]/.test(text)) return text;
-  if (!SINGLE_QUOTES.test(text)) return `'${text}'`;
-  return /\s/.test(text) ? `"${text}"` : text;
+  return quotesByHand(text) ? text : `'${text}'`;
+}
+
+/** Whether `text` holds a quote character that no single quoting carries for
+ *  both POSIX shells and PowerShell. */
+export function quotesByHand(text) {
+  return SINGLE_QUOTES.test(text);
 }
 
 function usage(script) {
@@ -634,8 +650,8 @@ export function classify(rows) {
       out.unchecked.push(row.path);
       continue;
     }
-    if (!intended && row.worktree === "-text") {
-      out.binaryWorktree.push(row.path);
+    if (row.worktree === "-text") {
+      if (!intended) out.binaryWorktree.push(row.path);
       continue;
     }
     out.checked += 1;
@@ -1373,6 +1389,11 @@ export function withChecks(note, checks) {
   return note.replace(PLACEHOLDER, (_, name) => fill[name]());
 }
 
+/** `line` with ADVISORY_TAIL added when the journal lists advisory records. */
+function withAdvisory(line, journal) {
+  return journal.advisory.length > 0 ? `${line}; ${ADVISORY_TAIL}` : line;
+}
+
 /** Prints `splitCommitted`'s groups. */
 function committedNotes(groups, checks, say) {
   for (const [note, paths, suffix] of groups) {
@@ -1440,9 +1461,9 @@ function interruptedNote(damaged, checks, say) {
 
 /** Check mode's listing; `committed` is `splitCommitted`'s answer, and
  *  `blocked` (a journal names possibly damaged files) replaces the --convert
- *  offer, which would refuse, with the restore-first line. */
+ *  offer, which would refuse, with `offer`, the clear-first line. */
 function checkTree(before, unchecked, committed, context, say) {
-  const { blocked, checks } = context;
+  const { blocked, offer, checks } = context;
   const { checked, crlf, mixed, committedCrlf, binaryWorktree, ruleMissing } =
     before;
   const listed = crlf.length + mixed.length + committedCrlf.length;
@@ -1457,7 +1478,7 @@ function checkTree(before, unchecked, committed, context, say) {
     );
     for (const line of pathLines([...crlf, ...mixed])) say(line);
     // --convert refuses while the rule is missing, so it is not offered then.
-    if (ruleMissing.length === 0 && blocked) say(BLOCKED_OFFER);
+    if (ruleMissing.length === 0 && blocked) say(offer);
     else if (ruleMissing.length === 0) {
       say(
         `convert them with \`node ${shellArg(checks.script)} --convert\` (agents: ask the owner)`,
@@ -1667,9 +1688,8 @@ function convertTree(
   // Said after the run's other output, on every path that returns once the
   // rewrites are done; the journal keeps only the files that may be damaged.
   const finish = (code) => {
-    const kept = plan.pending.filter((entry) =>
-      damaged.some((d) => d.path === entry.path),
-    );
+    const damagedPaths = new Set(damaged.map((d) => d.path));
+    const kept = plan.pending.filter((entry) => damagedPaths.has(entry.path));
     const closed = closeJournal(kept);
     if (unread.length > 0) {
       warn(
@@ -1738,7 +1758,7 @@ function convertTree(
         `wrote ${written.length} files; git add failed: ${firstLine(add.stderr)}`,
       );
       warn(
-        "their index entries still show them modified with an empty diff; run --convert again, which refreshes them:",
+        "git may already have refreshed some of these index entries; the rest still show their files modified with an empty diff; run --convert again, which refreshes them:",
       );
       for (const [label, paths] of [
         ["rewritten files", written],
@@ -1860,7 +1880,20 @@ function convertTree(
     problem = true;
   }
   binaryNote(after.binaryWorktree, say);
-  uncheckedNote(unchecked, say);
+  // Rewritten and refreshed paths are named by the verdict check above.
+  const addedSet = new Set(added);
+  const finalUnchecked = sortUnchecked(
+    after.unchecked.filter((p) => !addedSet.has(p)),
+    toplevel,
+  );
+  uncheckedNote(finalUnchecked, say);
+  if (finalUnchecked.unreadable.length > 0) {
+    problem = true;
+    warn(
+      `could not read ${finalUnchecked.unreadable.length} tracked files that are in the working tree:`,
+    );
+    for (const line of allPathLines(finalUnchecked.unreadable)) warn(line);
+  }
   const left =
     after.crlf.length +
     after.mixed.length +
@@ -1894,10 +1927,12 @@ export function run({
   const warn = (line) => stderr(`${PREFIX}${line}\n`);
   const script = scriptFrom(cwd);
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+    if (quotesByHand(script)) say(HAND_QUOTE_LINE);
     for (const line of usage(script)) say(line);
     return 0;
   }
   if (argv.length > 1 || (argv.length === 1 && argv[0] !== "--convert")) {
+    if (quotesByHand(script)) warn(HAND_QUOTE_LINE);
     warn(usage(script)[0]);
     return 2;
   }
@@ -1969,10 +2004,14 @@ export function run({
   checks.journal = journal.path;
   // Every record is shown before --convert refuses, so the owner sees each
   // one at least once before any run drops it.
-  if (convert && journal.damaged.length > 0) {
+  const refusing = convert && journal.damaged.length > 0;
+  const printed = [checks.script, checks.topScript];
+  if (refusing) printed.push(journal.path);
+  if (printed.some(quotesByHand)) (refusing ? warn : say)(HAND_QUOTE_LINE);
+  if (refusing) {
     interruptedNote(journal.damaged, checks, warn);
     advisoryNote(journal.advisory, STALE_TAIL.check, warn);
-    warn(withChecks(REFUSED_NOTE, checks));
+    warn(withAdvisory(withChecks(REFUSED_NOTE, checks), journal));
     return 2;
   }
   interruptedNote(journal.damaged, checks, say);
@@ -2040,6 +2079,7 @@ export function run({
       committed,
       {
         blocked: journal.damaged.length > 0,
+        offer: withAdvisory(BLOCKED_OFFER, journal),
         checks,
       },
       say,

@@ -110,10 +110,12 @@ damaged blocks `--convert` until you restore it by hand: its record clears
 once the file matches the content the run recorded (apart from line
 endings), or once the file's change is staged or committed; when something
 else stands in its place, or a mark or a linked folder hides it, the note
-says so in words. A record whose index entry changed since that run, or
-whose recorded content is no longer in the object store, is advisory: it is
-listed when the file may be damaged, it never blocks, and the next
-`--convert` that gets past its checks drops it.
+says so in words (clear a mark, then run the check again before you use `git
+diff`: a file can carry both marks). A record whose index entry changed
+since that run, or whose recorded content is no longer in the object store,
+is advisory: it is listed when the file may be damaged, it never blocks, but
+inspect it before you run `--convert`, since the next `--convert` that gets
+past its checks drops it.
 
 Rust is formatted with **rustfmt**: run
 `cargo fmt --manifest-path src-tauri/Cargo.toml` before committing Rust
