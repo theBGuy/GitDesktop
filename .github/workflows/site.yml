@@ -86,7 +86,8 @@ jobs:
         run: pnpm --filter site build
 
       # Check-only (biome ci never writes); `pnpm lint` locally is --write.
-      # Verified green against git's LF blobs — a Windows checkout reports CRLF
-      # format diffs on untouched files, but CI checks out LF.
+      # Verified green against git's LF blobs; a Windows tree whose files are
+      # still checked out CRLF (from before .gitattributes set eol=lf, or on a
+      # branch without that rule) reports CRLF format diffs locally.
       - name: Lint and format check
         run: pnpm exec biome ci ./site/

@@ -1,0 +1,6 @@
+# Editors that read EditorConfig write LF, matching the LF checkouts that
+# .gitattributes sets.
+root = true
+
+[*]
+end_of_line = lf

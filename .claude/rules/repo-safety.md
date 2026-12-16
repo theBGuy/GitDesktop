@@ -19,10 +19,14 @@
 3. **`gd/session/*` branches are filtered from every branch surface** and never deleted —
    the user dogfoods agent sessions on them; deleting one breaks Resume.
 4. **`pnpm lint` is a rewrite, not a check** (`biome check --write` over `src/` AND
-   `site/`). Check form: `pnpm exec biome check ./src/`. In a task worktree that check
-   false-fails on CRLF, so the remedy splits by role. WRITERS: use the per-file LF-copy
-   `biome ci` gate (gd-conventions), whose `__cigate__<name>` sibling is deleted after
-   the check, or whatever the spec's Verification field names. REVIEWERS: run the
-   check-only form scoped to the package's own files, and in a fresh worktree treat
-   tree-wide formatting as unverifiable and report it as such — never create files (an
-   LF copy is a file), never any `--write` form.
+   `site/`), never run tree-wide. Check form: `pnpm exec biome check ./src/`; per file,
+   `pnpm exec biome ci <files>` (CI runs `biome ci` over `./src/` on every PR and over
+   `./site/` on PRs that match site.yml's paths). Both work directly on LF files, which
+   the `* text=auto eol=lf` line in `.gitattributes` gives a fresh checkout of any
+   commit that carries that line. Files still checked out CRLF (`git ls-files --eol`
+   shows `w/crlf`) false-fail. `git ls-files --eol -- ':/' | grep -E 'w/(crlf|mixed)'`
+   lists them from any folder (read-only); ask the owner to convert the checkout with
+   the clean-tree steps in `CONTRIBUTING.md`. Never run those steps yourself, never
+   convert line endings yourself and never build LF-normalized copies.
+   WRITERS run whatever the spec's Verification field names. REVIEWERS stay check-only,
+   scoped to the package's own files: they create no files and run no `--write` form.

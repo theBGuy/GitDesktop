@@ -85,7 +85,41 @@ still reaches the test binary. Its Docker volumes outlive a removed worktree
 for every worktree that no longer exists.
 
 We use **Biome** for both formatting and linting the frontend — there is no
-separate Prettier/ESLint step. Run `pnpm lint` before committing.
+separate Prettier/ESLint step. Run `pnpm lint` before committing. An older
+clone, or a checkout of a branch whose `.gitattributes` lacks the
+`* text=auto eol=lf` line, can still hold files checked out with CRLF line
+endings, which Biome flags.
+
+This lists them, from any folder of the repository (the commands here use
+Git Bash syntax):
+
+```sh
+git ls-files --eol -- ':/' | grep -E 'w/(crlf|mixed)'
+```
+
+To convert such a checkout, once:
+
+1. Close editors and other git tools, then commit your changes. The
+   conversion rewrites every tracked file from the last commit, so an
+   uncommitted edit to a tracked file, staged or not, is lost.
+2. On a branch without the line, merge an up-to-date master first: without
+   the line, the conversion checks the files out with CRLF again. A merge
+   can overwrite an ignored file at a path it adds as tracked, such as a
+   locally ignored `.editorconfig`, so copy any such file out of the
+   checkout before you merge.
+3. Check that `git status --porcelain --untracked-files=no` and
+   `git ls-files -v -- ':/' | grep -v '^H'` both print nothing. A file
+   marked assume-unchanged or skip-worktree can hide edits from
+   `git status`, and the conversion can overwrite them.
+4. Run:
+
+   ```sh
+   git rm -r -q --cached -- ':/' && git reset -q --hard HEAD
+   ```
+
+   The conversion leaves untracked and ignored files alone. If the reset
+   fails because another program holds a file open, close that program and
+   run `git reset -q --hard HEAD` again.
 
 Rust is formatted with **rustfmt**: run
 `cargo fmt --manifest-path src-tauri/Cargo.toml` before committing Rust
