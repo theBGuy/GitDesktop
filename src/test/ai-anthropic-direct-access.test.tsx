@@ -19,12 +19,17 @@ const settings = {
   model: "claude-test",
 } as AiSettings;
 
-/** Headers of the request the app handed to the Tauri fetch, for `host`. */
-function sentHeaders(host: string): Headers {
-  const call = tauriFetchMock.mock.calls.find(([input]) =>
-    String(input instanceof Request ? input.url : input).includes(host),
-  );
-  if (!call) throw new Error(`no request reached ${host}`);
+/** Headers of the request the app handed to the Tauri fetch for exactly
+ *  `host`, and `pathname` when given. */
+function sentHeaders(host: string, pathname?: string): Headers {
+  const call = tauriFetchMock.mock.calls.find(([input]) => {
+    const url = new URL(String(input instanceof Request ? input.url : input));
+    return (
+      url.hostname === host &&
+      (pathname === undefined || url.pathname === pathname)
+    );
+  });
+  if (!call) throw new Error(`no request reached ${host}${pathname ?? ""}`);
   const [input, init] = call as [RequestInfo | URL, RequestInit | undefined];
   return new Headers(
     init?.headers ?? (input instanceof Request ? input.headers : undefined),
@@ -56,7 +61,9 @@ describe("Anthropic direct-access opt-in header", () => {
       maxRetries: 0,
       onError: () => undefined,
     }).consumeStream();
-    expect(sentHeaders("api.anthropic.com").get(OPT_IN)).toBe("true");
+    const headers = sentHeaders("api.anthropic.com");
+    expect(headers.get(OPT_IN)).toBe("true");
+    expect(headers.get("x-api-key")).toBe("test-key");
   });
 
   it("rides the live model-list request", async () => {
@@ -72,7 +79,7 @@ describe("Anthropic direct-access opt-in header", () => {
       ),
     });
     await waitFor(() => expect(result.current.data?.live).toBe(true));
-    const headers = sentHeaders("api.anthropic.com/v1/models");
+    const headers = sentHeaders("api.anthropic.com", "/v1/models");
     expect(headers.get(OPT_IN)).toBe("true");
     expect(headers.get("x-api-key")).toBe("test-key");
   });
@@ -84,6 +91,8 @@ describe("Anthropic direct-access opt-in header", () => {
       prompt: "hi",
       maxRetries: 0,
     }).catch(() => undefined);
-    expect(sentHeaders("api.openai.com").has(OPT_IN)).toBe(false);
+    const headers = sentHeaders("api.openai.com");
+    expect(headers.has(OPT_IN)).toBe(false);
+    expect(headers.has("x-api-key")).toBe(false);
   });
 });
