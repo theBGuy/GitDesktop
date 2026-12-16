@@ -94,7 +94,7 @@ This lists them, from any folder of the repository (the commands here use
 Git Bash syntax):
 
 ```sh
-git ls-files --eol -- ':/' | grep -E 'w/(crlf|mixed)'
+git ls-files --eol -- ':/' | awk '$2 == "w/crlf" || $2 == "w/mixed"'
 ```
 
 To convert such a checkout, once:
@@ -103,14 +103,17 @@ To convert such a checkout, once:
    conversion rewrites every tracked file from the last commit, so an
    uncommitted edit to a tracked file, staged or not, is lost.
 2. On a branch without the line, merge an up-to-date master first: without
-   the line, the conversion checks the files out with CRLF again. A merge
-   can overwrite an ignored file at a path it adds as tracked, such as a
-   locally ignored `.editorconfig`, so copy any such file out of the
-   checkout before you merge.
+   the line and with `core.autocrlf` set to `true`, the conversion checks
+   the files out with CRLF again. A merge can overwrite an ignored file at
+   a path it adds as tracked, such as a locally ignored `.editorconfig`, so
+   copy any such file out of the checkout before you merge.
 3. Check that `git status --porcelain --untracked-files=no` and
-   `git ls-files -v -- ':/' | grep -v '^H'` both print nothing. A file
-   marked assume-unchanged or skip-worktree can hide edits from
-   `git status`, and the conversion can overwrite them.
+   `git ls-files -v -- ':/' | grep -v '^H'` both print nothing, and that
+   `git status --long` names no merge, rebase or other operation in
+   progress (finish or abort it first). A file marked assume-unchanged or
+   skip-worktree can hide edits from `git status`, and the conversion can
+   overwrite them. A merge, cherry-pick or revert whose result matches the
+   last commit passes the first two checks, and the conversion abandons it.
 4. Run:
 
    ```sh
@@ -118,8 +121,23 @@ To convert such a checkout, once:
    ```
 
    The conversion leaves untracked and ignored files alone. If the reset
-   fails because another program holds a file open, close that program and
-   run `git reset -q --hard HEAD` again.
+   fails because another program holds a file open, close that program,
+   copy out any file you changed since the failure (the retry rewrites
+   every file of the last commit), and run `git reset -q --hard HEAD`
+   again.
+5. Run the `git ls-files --eol` command above again. If it still lists a
+   file, its row says why:
+   - An `attr/` column that does not end in `eol=lf`: a line in
+     `.git/info/attributes` (a linked worktree reads the main checkout's),
+     in a subfolder's `.gitattributes` or later in the top-level
+     `.gitattributes` overrides the `* text=auto eol=lf` line. Remove or
+     change the overriding line, committing the change when its file is
+     tracked, then repeat steps 3 and 4.
+   - `i/crlf` or `i/mixed`: the file was committed with CRLF line endings,
+     which the conversion keeps. Commit any other edit to that file first
+     (the next command stages the whole working file), then run
+     `git add --renormalize -- '<path>'`, commit that on its own, and
+     repeat steps 3 and 4.
 
 Rust is formatted with **rustfmt**: run
 `cargo fmt --manifest-path src-tauri/Cargo.toml` before committing Rust
