@@ -24,9 +24,10 @@
    `./site/` on PRs that match site.yml's paths). Both work directly on LF files, which
    the `* text=auto eol=lf` line in `.gitattributes` gives a fresh checkout of any
    commit that carries that line. Files still checked out CRLF (`git ls-files --eol`
-   shows `w/crlf`) false-fail. `git ls-files --eol -- ':/' | grep -E 'w/(crlf|mixed)'`
-   lists them from any folder (read-only); ask the owner to convert the checkout with
-   the clean-tree steps in `CONTRIBUTING.md`. Never run those steps yourself, never
+   shows `w/crlf`) false-fail.
+   `git ls-files --eol -- ':/' | awk '$2 == "w/crlf" || $2 == "w/mixed"'` lists them
+   from any folder (read-only); ask the owner to convert the checkout with the
+   clean-tree steps in `CONTRIBUTING.md`. Never run those steps yourself, never
    convert line endings yourself and never build LF-normalized copies.
    WRITERS run whatever the spec's Verification field names. REVIEWERS stay check-only,
    scoped to the package's own files: they create no files and run no `--write` form.

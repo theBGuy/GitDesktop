@@ -34,11 +34,11 @@ Where this file and generic best practice disagree, this file wins.
    the `* text=auto eol=lf` line in `.gitattributes` gives a fresh
    checkout of any commit that carries that line. Files still checked out
    CRLF false-fail (below):
-   `git ls-files --eol -- ':/' | grep -E 'w/(crlf|mixed)'` lists them from
-   any folder (read-only); ask the owner to convert the checkout with the
-   clean-tree steps in `CONTRIBUTING.md`. Never run those steps yourself,
-   never convert line endings yourself and never build LF-normalized
-   copies.
+   `git ls-files --eol -- ':/' | awk '$2 == "w/crlf" || $2 == "w/mixed"'`
+   lists them from any folder (read-only); ask the owner to convert the
+   checkout with the clean-tree steps in `CONTRIBUTING.md`. Never run those
+   steps yourself, never convert line endings yourself and never build
+   LF-normalized copies.
    WRITERS run whatever the spec's Verification field names. REVIEWERS stay
    check-only, scoped to the package's own files: they create no files and
    run no `--write` form.
@@ -177,12 +177,12 @@ out CRLF (`git ls-files --eol` shows `w/crlf`) in a tree checked out before
 the line reached its branch, and in any checkout of a branch without it;
 `biome check` (formatter included) flags a CR on those **unedited** files —
 a red result that isn't yours.
-`git ls-files --eol -- ':/' | grep -E 'w/(crlf|mixed)'` lists them from any
-folder of the repository (read-only; without `-- ':/'` it lists only the
-current folder). Ask the owner to convert the checkout with the clean-tree
-steps in `CONTRIBUTING.md`: they rewrite the index and every tracked file,
-so an uncommitted edit is lost, which is why they need a clean tree and why
-agents never run them. Never convert line endings yourself and never build
+`git ls-files --eol -- ':/' | awk '$2 == "w/crlf" || $2 == "w/mixed"'` lists
+them from any folder of the repository (read-only; without `-- ':/'` it lists
+only the current folder). Ask the owner to convert the checkout with the
+clean-tree steps in `CONTRIBUTING.md`: they rewrite the index and every tracked
+file, so an uncommitted edit is lost, which is why they need a clean tree and
+why agents never run them. Never convert line endings yourself and never build
 LF-normalized copies. `biome lint` is NOT a gate — it skips the formatter
 and assist layers `biome ci` enforces (a measured false clean, three CI
 reds).
