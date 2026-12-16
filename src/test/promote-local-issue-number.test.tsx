@@ -185,6 +185,11 @@ describe("PromoteLocalIssueDialog over a promote that lands", () => {
         />
       </QueryClientProvider>,
     );
+    expect(screen.getByRole("dialog")).toHaveAccessibleDescription(
+      expect.stringContaining(
+        "If GitDesktop can't read the new issue's number",
+      ),
+    );
     await userEvent
       .setup()
       .click(screen.getByRole("button", { name: /Publish to / }));
@@ -251,6 +256,14 @@ describe("PromoteLocalIssueDialog over a promote to Jira that lands", () => {
       expect(publish).toBeEnabled();
       expect(publish).not.toHaveAttribute("aria-disabled", "true");
     });
+    // Jira links by key, so the numberless note stays off its description.
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveAccessibleDescription(
+      expect.stringContaining("then linked to the new issue"),
+    );
+    expect(dialog).not.toHaveAccessibleDescription(
+      expect.stringContaining("number"),
+    );
     await userEvent.setup().click(publish);
     await waitFor(() =>
       expect(useUiStore.getState().selectedIssue).toEqual({

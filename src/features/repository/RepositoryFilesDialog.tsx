@@ -54,6 +54,7 @@ import {
 } from "@/lib/git/queries";
 import { reservedDeviceName } from "@/lib/git/reserved-device-name";
 import type { AiIgnoreVerdict, IgnoredFile } from "@/lib/git/types";
+import { isWindows } from "@/lib/hotkeys/binding";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import {
   useAiEnabled,
@@ -169,6 +170,12 @@ function aiRemoveDescription(rules: AiRuleRef[]): string {
   return "Removing a rule un-hides every file it matches from AI context, unless another rule still matches them. These lines are deleted from this repo's .gitdesktop/aiignore — commit the change to share it:";
 }
 
+/** Only Windows refuses reserved device names; elsewhere they are ordinary files
+ *  and the force-add takes them. */
+const FORCE_ADD_DEVICE_NOTE = isWindows
+  ? "Files with reserved Windows device names, such as “nul”, aren't added. "
+  : "";
+
 /** The confirm dialog's whole voice per action, so its title, warning and
  *  button can never end up describing different ones. The description takes the
  *  payload, since the AI one reads differently per rule source. */
@@ -189,13 +196,13 @@ const PENDING_COPY: Record<
   forceAdd: {
     title: (n) => `Force-add ${n} ${n === 1 ? "item" : "items"}?`,
     description: () =>
-      "These start being tracked despite .gitignore. A directory (trailing “/”) tracks all of its currently-ignored contents — review the list before confirming:",
+      `Git starts tracking these even though an ignore rule matches them. ${FORCE_ADD_DEVICE_NOTE}A folder (ending in “/”) adds the ignored files inside it, which this list doesn't show one by one:`,
     confirm: "Force-add",
   },
   removeRule: {
-    title: (n) => `Remove ${n} .gitignore rule${n === 1 ? "" : "s"}?`,
+    title: (n) => `Remove ${n} ignore rule${n === 1 ? "" : "s"}?`,
     description: () =>
-      "Removing a rule un-ignores every file it matched across the repo — not just the ones you selected. These lines are deleted from their .gitignore files:",
+      "Every file these rules match stops being ignored, not just the ones you selected, unless another rule still covers it. Each rule's line, and any repeat of it, is deleted from the file shown beside it; a rule in your global Git excludes file stops applying in every repository that uses that file:",
     confirm: "Remove",
   },
   removeAiRule: {
@@ -568,7 +575,7 @@ export function RepositoryFilesDialog({
     try {
       await unignore.mutateAsync(rules);
       toast.success(
-        `Removed ${rules.length} rule${rules.length === 1 ? "" : "s"} from .gitignore`,
+        `Removed ${rules.length} ignore rule${rules.length === 1 ? "" : "s"}`,
       );
       setSelected(new Set());
       setPending(null);
@@ -1079,7 +1086,7 @@ export function RepositoryFilesDialog({
                   <PathText path={p} />
                   {p.endsWith("/") && (
                     <span className="ml-1 shrink-0 font-sans text-muted-foreground">
-                      — directory, adds all contents
+                      — folder, adds its ignored files
                     </span>
                   )}
                 </li>

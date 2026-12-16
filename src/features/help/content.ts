@@ -264,11 +264,12 @@ your AI ignore patterns hide (see *AI & automations*).{{/ai}}
   isn't picked up again.
 - **Ignored** lists ignored files with the rule responsible: the file and line the rule
   sits on, and its pattern; a folder Git ignores whole shows as one row. **Force-add**
-  starts tracking the selection despite the rule (a folder brings all of its ignored
-  contents, which the confirm doesn't list one by one). **Remove rules** deletes
-  the rules behind the selection from the file each sits in (a \`.gitignore\`,
-  \`.git/info/exclude\`, or your global Git excludes file, which other repositories can
-  share); the files they matched are un-ignored unless another rule still covers them.
+  starts tracking the selection despite the rule (a folder brings in its ignored
+  contents, which the confirm doesn't list one by one; on Windows, files with reserved
+  device names such as \`nul\` aren't added). **Remove rules** deletes the rules behind
+  the selection from the file each sits in (a \`.gitignore\`, \`.git/info/exclude\`, or
+  your global Git excludes file, which other repositories can share); the files they
+  matched are un-ignored unless another rule still covers them.
 
 ## Submodules
 
@@ -2986,19 +2987,20 @@ drafted comment alongside), and merge locally. Local PRs are private to you and 
 written into the repo. When you're ready, **promote** a local PR to a real pull request
 on GitHub or Bitbucket, or a merge request on GitLab: **Publish to …** asks first, with
 a **Create as draft** option. The local PR closes first, then the branch is pushed, the
-request opens with the same title and description, and once it exists the local PR links
-to it and its comments are posted on it in order (hidden and empty ones stay behind). On
-a GitHub or GitLab repo the description and comment box complete **@** mentions and
-**#** references (**!** merge requests too on GitLab) like the hosted ones, and render
-them as links you can click through. Rename a branch in GitDesktop (in the app{{ai}} or
-through its MCP server{{/ai}}) and open local PRs whose head or base used the old name
-follow it. The create dialog, **New local pull request**, opens its **Merge** and
-**Base** pickers the way the hosted **Create pull request** dialog does for a pull
-request within your own repository, with the same lines for an unchosen side, and counts
-the commits the merge would bring in against your local base branch. When the head
-branch is already in the base it says **Nothing to merge** and holds **Create local
-PR**; a count that can't be read says so and leaves **Create local PR** available.
-Merged and closed local PRs move to the **Merged** and **Closed** tabs.
+request opens with the same title and description, the local PR links to it, and its
+comments are posted on it in order (hidden and empty ones stay behind). If GitDesktop
+can't read the new request's number, it skips the link and the comments. On a GitHub or
+GitLab repo the description and comment box complete **@** mentions and **#** references
+(**!** merge requests too on GitLab) like the hosted ones, and render them as links you
+can click through. Rename a branch in GitDesktop (in the app{{ai}} or through its MCP
+server{{/ai}}) and open local PRs whose head or base used the old name follow it. The
+create dialog, **New local pull request**, opens its **Merge** and **Base** pickers the
+way the hosted **Create pull request** dialog does for a pull request within your own
+repository, with the same lines for an unchosen side, and counts the commits the merge
+would bring in against your local base branch. When the head branch is already in the
+base it says **Nothing to merge** and holds **Create local PR**; a count that can't be
+read says so and leaves **Create local PR** available. Merged and closed local PRs move
+to the **Merged** and **Closed** tabs.
 
 Its Conversation is the same **date-sorted activity feed** as the hosted PRs: it opens with
 a **created** marker, interleaves the branch's **pushed commits** (grouped, each short SHA
