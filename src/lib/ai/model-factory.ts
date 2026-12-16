@@ -4,7 +4,11 @@ import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import type { LanguageModel } from "ai";
 import { createOllama } from "ollama-ai-provider-v2";
 import { guardedFetch } from "./guarded-fetch";
-import { GOOGLE_AI_STUDIO_BASE_URL, OLLAMA_CLOUD_HOST } from "./providers";
+import {
+  ANTHROPIC_DIRECT_ACCESS_HEADERS,
+  GOOGLE_AI_STUDIO_BASE_URL,
+  OLLAMA_CLOUD_HOST,
+} from "./providers";
 import type { AiSettings } from "./types";
 
 // All providers go through `guardedFetch` (guarded-fetch.ts) — the Tauri fetch
@@ -26,7 +30,11 @@ export function createModel(
   const fetch = guardedFetch(allowedHostsOverride);
   switch (settings.provider) {
     case "anthropic":
-      return createAnthropic({ apiKey: apiKey ?? "", fetch })(settings.model);
+      return createAnthropic({
+        apiKey: apiKey ?? "",
+        headers: ANTHROPIC_DIRECT_ACCESS_HEADERS,
+        fetch,
+      })(settings.model);
     case "openai":
       return createOpenAI({ apiKey: apiKey ?? "", fetch })(settings.model);
     case "google":

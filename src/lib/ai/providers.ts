@@ -14,6 +14,13 @@ export const PROVIDER_LABELS: Record<AiProviderId, string> = {
   "opencode-cli": "opencode (CLI)",
 };
 
+/** Sent on every Anthropic API call: the Tauri HTTP plugin always attaches the
+ *  webview's `Origin`, and Anthropic refuses a keyed request carrying one
+ *  without this opt-in. The key is the user's own and stays on their machine. */
+export const ANTHROPIC_DIRECT_ACCESS_HEADERS = {
+  "anthropic-dangerous-direct-browser-access": "true",
+} as const;
+
 /** Host for Ollama's hosted models, reached with an API key (vs the local
  *  server). Native API at `/api`, OpenAI-compatible model list at `/v1/models`. */
 export const OLLAMA_CLOUD_HOST = "https://ollama.com";

@@ -4,6 +4,7 @@ import { type AgentKind, kindProvider, listAgentModels } from "./agent";
 import { guardedFetch } from "./guarded-fetch";
 import { providerErrorMessage } from "./provider-error";
 import {
+  ANTHROPIC_DIRECT_ACCESS_HEADERS,
   GOOGLE_AI_STUDIO_BASE_URL,
   isCliProvider,
   isLocalProvider,
@@ -167,6 +168,7 @@ async function fetchProviderModels(
         {
           "x-api-key": key,
           "anthropic-version": "2023-06-01",
+          ...ANTHROPIC_DIRECT_ACCESS_HEADERS,
         },
       );
       return shaped(() => catalogIds(json.data, "id"));
