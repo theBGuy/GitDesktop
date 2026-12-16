@@ -103,16 +103,17 @@ executable bit changed. Close editors and other git tools before you run it:
 like git checkout, it cannot protect a file or index entry that something
 else changes while it runs. `--convert` keeps a journal in the git folder,
 recording each file right before it rewrites it; after an interrupted run,
-the next run names any file the interruption may have damaged and how to
-restore it, and `--convert` refuses until it is restored. Before restoring a
-file that is still there, check it with `git diff` and copy out any edit you
-want to keep: the restore discards every change to the file, including edits
-made after the interrupted run. When something else stands in the file's
-place, the tool says to move it out of the way first and prints no restore,
-since a restore would delete it. A file whose index entry changed since that
-run is compared with the content the run recorded and listed, with the
-command that shows that content, only when it differs; it never blocks, and
-the next `--convert` that gets past its checks drops its record.
+every run first lists each record that may still be damaged and prints only
+read-only commands (`git diff`, and `git cat-file` for the content the run
+was writing), leaving the restore to you. A file the interruption may have
+damaged blocks `--convert` until you restore it by hand: its record clears
+once the file matches the content the run recorded (apart from line
+endings), or once the file's change is staged or committed; when something
+else stands in its place, or a mark or a linked folder hides it, the note
+says so in words. A record whose index entry changed since that run, or
+whose recorded content is no longer in the object store, is advisory: it is
+listed when the file may be damaged, it never blocks, and the next
+`--convert` that gets past its checks drops it.
 
 Rust is formatted with **rustfmt**: run
 `cargo fmt --manifest-path src-tauri/Cargo.toml` before committing Rust

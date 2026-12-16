@@ -69,9 +69,12 @@ import {
   run,
   SKIP,
   STAGE_ARGS,
+  shellArg,
   shownPath,
+  sortUnchecked,
   stageEntries,
   WRITTEN,
+  withChecks,
 } from "./eol-convert.mjs";
 
 const SCRIPT = fileURLToPath(new URL("./eol-convert.mjs", import.meta.url));
@@ -185,18 +188,23 @@ const DIFF_FORM = "git diff -- ':(top,literal)<path>'";
 const DIFF_CACHED_FORM = "git diff --cached -- ':(top,literal)<path>'";
 const RENORMALIZE_FORM = "git add --renormalize -- ':(top,literal)<path>'";
 const CACHEINFO_FORM =
-  'git update-index --add --cacheinfo "<mode>,<oid>,<path>"';
+  "git update-index --add --cacheinfo '<mode>,<oid>,<path>'";
 // update-index takes paths from the current folder: run from the top folder.
-const NO_SKIP_FORM = 'git update-index --no-skip-worktree -- "<path>"';
-const NO_ASSUME_FORM = 'git update-index --no-assume-unchanged -- "<path>"';
+const NO_SKIP_FORM = "git update-index --no-skip-worktree -- '<path>'";
+const NO_ASSUME_FORM = "git update-index --no-assume-unchanged -- '<path>'";
+const CHECK_ATTR_FORM = "git check-attr text eol -- '<path>'";
 const STATE_FORM = "git ls-files -s -v --eol -- ':(top,literal)<path>'";
-/** The check command as the script prints it for a run from `cwd`. */
-/** The check command as the script prints it for a run from `cwd`, the
- *  script path double-quoted when it holds whitespace. */
-const checkCmd = (cwd, script = SCRIPT) => {
-  const rel = relative(cwd, script).replaceAll("\\", "/");
-  return `node ${/\s/.test(rel) ? `"${rel}"` : rel}`;
+const RECORDED_FORM = "git --no-replace-objects cat-file -p <oid>";
+/** `text` quoted as the script's `shellArg` quotes a printed path. */
+const shellQuoted = (text) => {
+  if (!/[^A-Za-z0-9._/:-]/.test(text)) return text;
+  const curly = `${String.fromCharCode(0x2018)}-${String.fromCharCode(0x201b)}`;
+  if (!new RegExp(`['${curly}]`).test(text)) return `'${text}'`;
+  return /\s/.test(text) ? `"${text}"` : text;
 };
+/** The check command as the script prints it for a run from `cwd`. */
+const checkCmd = (cwd, script = SCRIPT) =>
+  `node ${shellQuoted(relative(cwd, script).replaceAll("\\", "/"))}`;
 /** `path` C-escaped (backslashes and double quotes), as a quoted alternates
  *  entry carries it. */
 const cQuoted = (path) => path.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
@@ -212,7 +220,7 @@ const obstructedNote = (recheck) =>
 // Both causes in one wording: the listing cannot tell a missing rule from an
 // overridden one.
 const RULE_REMEDY =
-  'if this branch lacks the `* text=auto eol=lf` line, merge an up-to-date master that carries it; if it has the line, a later .gitattributes line or the repository-local info/attributes file (which takes precedence; `git rev-parse --git-path info/attributes` names it) overrides it for these paths (from the repository\'s top folder, `git check-attr text eol -- "<path>"` shows what applies), so remove or change that override';
+  "if this branch lacks the `* text=auto eol=lf` line, merge an up-to-date master that carries it; if it has the line, a later .gitattributes line or the repository-local info/attributes file (which takes precedence; `git rev-parse --git-path info/attributes` names it) overrides it for these paths (from the repository's top folder, `git check-attr text eol -- '<path>'` shows what applies), so remove or change that override";
 // The rule note sends the owner to the top folder, so `top` is the check there.
 const ruleNoteFor = (top) =>
   `CRLF in the index but the .gitattributes rules in effect do not set eol=lf for them; ${RULE_REMEDY}, then run \`${top}\` there`;
@@ -221,14 +229,34 @@ const absentNote = (recheck) =>
 const linkedNote = (recheck) =>
   `CRLF in the index but a folder on their path is a symbolic link or junction (git refuses a path beyond a symbolic link and follows a junction outside the tree), so no git command is safe for them; replace the link with a real folder, then run \`${recheck}\` again`;
 const RENORMALIZE_NOTE = `CRLF in the index (committed, or staged); --convert cannot fix these: renormalize each in a commit of its own with \`${RENORMALIZE_FORM}\`, which stages the whole working file, so commit or stash any other edit to that file first:`;
-const INTERRUPTED = `may have been damaged by an interrupted --convert; check each with \`${DIFF_FORM}\`, copy out any edit you want to keep (the checkout discards every change to the file, including edits made after that run), then restore it with \`${CHECKOUT_FORM}\`:`;
+/** The file route's recovery note, re-checking with `recheck`. */
+const interruptedFile = (recheck) =>
+  `may have been damaged by an interrupted --convert; compare each with \`${DIFF_FORM}\` or with the content that run was writing, \`${RECORDED_FORM}\`, restore it by hand, and run \`${recheck}\` again; each record clears once its file matches the content that run recorded (apart from line endings), or once the file's change is staged or committed; until then --convert refuses:`;
+/** Damaged records' lines, each with the recorded blob its index entry names. */
+const damagedLines = (dir, ...paths) =>
+  paths
+    .map(
+      (p) =>
+        `eol-convert:   ${p} (recorded blob ${git(dir, ["rev-parse", `:0:${p}`]).trim()})\n`,
+    )
+    .join("");
+/** The in-run damage note, re-checking with `recheck`. */
+const inRunDamaged = (recheck) =>
+  `failed partway through the rewrite and may be damaged; compare each with \`${DIFF_FORM}\`, restore it by hand, then run \`${recheck}\` again:`;
+/** Journal recovery prints only read-only commands and never says to
+ *  delete anything. */
+const assertReadOnly = (output) =>
+  assert.doesNotMatch(output, /git checkout|git update-index|delete/i);
+const REFUSED =
+  /--convert refuses until each file an interrupted --convert may have damaged is restored as its note says; the journal .* stays until then/;
 /** The argv of a printed pathspec form for `path`, quotes taken off. */
 const formArgs = (form, path) =>
   form
-    .replace("<path>", path)
     .split(" ")
     .slice(1)
-    .map((word) => word.replace(/^(['"])(.*)\1$/, "$2"));
+    .map((word) =>
+      word.replace(/^(['"])(.*)\1$/, "$2").replace("<path>", () => path),
+    );
 const journalOf = (dir) =>
   join(
     dir,
@@ -695,7 +723,7 @@ test("journal intent: a file skipped as an edit is never on record; only the fil
   const edited = join(dir, "other", "y.txt");
   const editedBytes = Buffer.from(crlfOf("other\nedited\n"));
   writeFileSync(edited, editedBytes);
-  const named = `1 files ${INTERRUPTED}\neol-convert:   root.txt\n`;
+  const named = `1 files ${interruptedFile(checkCmd(dir))}\n${damagedLines(dir, "root.txt")}`;
   assert.throws(
     () =>
       runIn(dir, ["--convert"], {
@@ -722,6 +750,7 @@ test("journal intent: a file skipped as an edit is never on record; only the fil
   const refused = cli(dir, ["--convert"]);
   assert.equal(refused.status, 2, refused.stdout);
   assert.ok(refused.stderr.includes(named), refused.stderr);
+  assertReadOnly(check.stdout + refused.stderr);
   assert.deepEqual(readFileSync(edited), editedBytes);
   git(dir, formArgs(CHECKOUT_FORM, "root.txt"));
   const again = cli(dir, ["--convert"]);
@@ -803,9 +832,9 @@ test("journal stale: damage staged over a record is listed with its recorded blo
   git(dir, ["add", "root.txt"]);
   assert.equal(git(dir, ["diff", "--", "root.txt"]), "", "fixture: no diff");
   git(dir, ["update-index", "--chmod=+x", "other/y.txt"]);
-  const stale = `1 files named in the --convert journal have an index entry that changed since the interrupted run and differ from the content that run recorded, so they may be damaged; compare each with its recorded content, \`git --no-replace-objects cat-file -p <oid>\``;
+  const stale = `1 files named in the --convert journal have an index entry that changed since the interrupted run and differ from the content that run recorded, so they may be damaged; compare each with its recorded content, \`${RECORDED_FORM}\`, and restore any damage by hand`;
   const listed = `eol-convert:   root.txt (recorded blob ${recordedOid})\n`;
-  const damaged = `1 files ${INTERRUPTED}\neol-convert:   sub/dir/inner.txt\n`;
+  const damaged = `1 files ${interruptedFile(checkCmd(dir))}\n${damagedLines(dir, "sub/dir/inner.txt")}`;
   const check = cli(dir);
   assert.equal(check.status, 1, check.stderr);
   assert.ok(
@@ -832,7 +861,17 @@ test("journal stale: damage staged over a record is listed with its recorded blo
   const refused = cli(dir, ["--convert"]);
   assert.equal(refused.status, 2, refused.stdout);
   assert.ok(refused.stderr.includes(damaged), refused.stderr);
-  assert.doesNotMatch(refused.stderr, /root\.txt/);
+  assert.ok(
+    refused.stderr.includes(
+      `${stale}; the next --convert that gets past its checks drops these records:\n${listed}`,
+    ),
+    refused.stderr,
+  );
+  assert.ok(
+    refused.stderr.indexOf(listed) < refused.stderr.search(REFUSED),
+    refused.stderr,
+  );
+  assertReadOnly(check.stdout + refused.stderr);
   git(dir, formArgs(CHECKOUT_FORM, "sub/dir/inner.txt"));
   const again = cli(dir, ["--convert"]);
   assert.equal(again.status, 1, again.stderr);
@@ -1160,7 +1199,7 @@ test("no eol rule: the rule note; --convert with stale records refuses before an
   );
   // The printed check-attr, from the top folder, shows the override.
   assert.match(
-    git(dir, formArgs("git check-attr text eol -- <path>", "norule.txt")),
+    git(dir, formArgs(CHECK_ATTR_FORM, "norule.txt")),
     /^norule\.txt: eol: unspecified$/m,
   );
   // Two stale records: a.txt (the index mode differs) is still its blob, so
@@ -1176,8 +1215,8 @@ test("no eol rule: the rule note; --convert with stale records refuses before an
     ]),
   );
   const bytes = readFileSync(journal);
-  const gone = `1 files named in the --convert journal have an index entry that changed since the interrupted run, and the content that run recorded is no longer in the object store, so they may be damaged; check each by hand;`;
-  const marker = `eol-convert:   sub/keep.txt (recorded blob ${goneOid}, no longer in the object store)\n`;
+  const gone = `1 files named in the --convert journal may have been damaged by an interrupted --convert, but the content that run recorded is not in the object store, so it cannot be compared; check each file and restore any damage by hand;`;
+  const marker = `eol-convert:   sub/keep.txt (recorded blob ${goneOid}, not in the object store)\n`;
   const check = cli(dir);
   assert.equal(check.status, 1, check.stderr);
   assert.ok(
@@ -1311,7 +1350,7 @@ test("something in the way: an untracked file where a tracked file's folder belo
   );
   rmSync(join(repo, "root.txt"));
   write(repo, "root.txt/keep.me", "untracked\n");
-  const journalWay = `1 files may have been damaged by an interrupted --convert, but something is in the way on their path (a checkout would delete it and everything in it); move it out of the way, then run \`${checkCmd(repo)}\` again:\neol-convert:   root.txt (in the way: root.txt)\n`;
+  const journalWay = `1 files may have been damaged by an interrupted --convert, but something is in the way on their path; move it out of the way by hand, then restore each file from the content that run was writing, \`${RECORDED_FORM}\`, and run \`${checkCmd(repo)}\` again:\neol-convert:   root.txt (in the way: root.txt; recorded blob ${git(repo, ["rev-parse", ":0:root.txt"]).trim()})\n`;
   const check = cli(repo);
   assert.equal(check.status, 1, check.stderr);
   assert.ok(check.stdout.includes(journalWay), check.stdout);
@@ -1319,7 +1358,7 @@ test("something in the way: an untracked file where a tracked file's folder belo
   const refused = cli(repo, ["--convert"]);
   assert.equal(refused.status, 2, refused.stdout);
   assert.ok(refused.stderr.includes(journalWay), refused.stderr);
-  assert.ok(!refused.stderr.includes(CHECKOUT_FORM), refused.stderr);
+  assertReadOnly(check.stdout + refused.stderr);
   assert.equal(
     readFileSync(join(repo, "root.txt", "keep.me"), "utf8"),
     "untracked\n",
@@ -1342,10 +1381,11 @@ test("something in the way: an untracked file where a tracked file's folder belo
   assert.equal(saveFirst.status, 1, saveFirst.stderr);
   assert.ok(
     saveFirst.stdout.includes(
-      `1 files ${INTERRUPTED}\neol-convert:   root.txt\n`,
+      `1 files ${interruptedFile(checkCmd(edited))}\n${damagedLines(edited, "root.txt")}`,
     ),
     saveFirst.stdout,
   );
+  assertReadOnly(saveFirst.stdout);
 });
 
 test("pathState: each answer, from real paths", (t) => {
@@ -1411,10 +1451,11 @@ test("file sync failure: a rewrite whose fsync fails is listed damaged and its j
   assert.equal(result.code, 1, result.stdout);
   assert.ok(
     result.stderr.includes(
-      `1 files failed partway through the rewrite and may be damaged; restore each with \`${CHECKOUT_FORM}\`:\neol-convert:   root.txt (EIO: fsync failed)\n`,
+      `1 files ${inRunDamaged(checkCmd(dir))}\neol-convert:   root.txt (EIO: fsync failed)\n`,
     ),
     result.stderr,
   );
+  assertReadOnly(result.stderr);
   assert.deepEqual(parseJournal(readFileSync(journalOf(dir))), [
     { path: "root.txt", mode: "100644", oid: planned },
   ]);
@@ -1468,12 +1509,13 @@ test("mark notes: the re-check they print runs as printed from the top folder", 
     fromSub.stdout,
   );
   git(dir, formArgs(NO_SKIP_FORM, "skip.txt"));
-  // The printed re-check, run as displayed through a shell from the top folder.
-  const printed = spawnSync(top, {
+  // The printed re-check names the script from the top folder.
+  const rel = relative(dir, SCRIPT).replaceAll("\\", "/");
+  assert.equal(top, `node ${rel}`, "fixture: a path needing no quotes");
+  const printed = spawnSync(process.execPath, [rel], {
     cwd: dir,
     encoding: "utf8",
     env: gitEnv,
-    shell: true,
   });
   assert.equal(printed.status, 1, printed.stderr);
   assert.ok(
@@ -1484,8 +1526,8 @@ test("mark notes: the re-check they print runs as printed from the top folder", 
   );
 });
 
-test("a script path with a space: the printed re-check is quoted and runs as displayed", () => {
-  const scripts = join(root, "script space dir", "scripts");
+test("a script path with a space, & and $: the printed re-check is single-quoted and runs as displayed in Git Bash, PowerShell 7 and Windows PowerShell 5.1", (t) => {
+  const scripts = join(root, "script space&$dir", "scripts");
   mkdirSync(scripts, { recursive: true });
   for (const file of [
     "eol-convert.mjs",
@@ -1512,7 +1554,7 @@ test("a script path with a space: the printed re-check is quoted and runs as dis
     env: gitEnv,
   });
   const top = checkCmd(dir, copy);
-  assert.match(top, /^node ".* .*"$/, "fixture: the path holds a space");
+  assert.match(top, /^node '.* .*&.*\$.*'$/, "fixture: space, & and $");
   assert.ok(
     first.stdout.includes(
       `1 files have ${skipNote(top)}:\n${lines("skip.txt")}`,
@@ -1520,25 +1562,60 @@ test("a script path with a space: the printed re-check is quoted and runs as dis
     first.stdout,
   );
   git(dir, formArgs(NO_SKIP_FORM, "skip.txt"));
-  const printed = spawnSync(top, {
-    cwd: dir,
-    encoding: "utf8",
-    env: gitEnv,
-    shell: true,
-  });
-  assert.equal(printed.status, 1, printed.stderr);
-  assert.ok(
-    printed.stdout.includes(
-      `1 files have ${RENORMALIZE_NOTE}\n${lines("skip.txt")}`,
-    ),
-    printed.stdout,
-  );
+  const shells =
+    process.platform === "win32"
+      ? [
+          ["C:/Program Files/Git/bin/bash.exe", ["-c"]],
+          ["pwsh", ["-NoProfile", "-NonInteractive", "-Command"]],
+          ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command"]],
+        ]
+      : [["bash", ["-c"]]];
+  // PowerShell does not start on the bare test env (measured): it gets the
+  // profile folders it reads as well.
+  const shellEnv = { ...gitEnv };
+  for (const name of [
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "SystemDrive",
+    "PATHEXT",
+    "PSModulePath",
+  ]) {
+    if (process.env[name] !== undefined) shellEnv[name] = process.env[name];
+  }
+  let ran = 0;
+  for (const [shell, args] of shells) {
+    const printed = spawnSync(shell, [...args, top], {
+      cwd: dir,
+      encoding: "utf8",
+      env: shellEnv,
+    });
+    if (printed.error?.code === "ENOENT") {
+      t.diagnostic(`${shell} not found; skipped`);
+      continue;
+    }
+    ran += 1;
+    assert.equal(
+      printed.status,
+      1,
+      `${shell}: ${printed.error ?? ""} ${printed.stderr} ${printed.stdout}`,
+    );
+    assert.ok(
+      printed.stdout.includes(
+        `1 files have ${RENORMALIZE_NOTE}\n${lines("skip.txt")}`,
+      ),
+      `${shell}: ${printed.stderr} ${printed.stdout}`,
+    );
+  }
+  assert.ok(ran > 0, "no shell ran the printed command");
 });
 
-test("journal record whose blob is gone while the index still names it: no checkout, the working copy kept, --convert refuses", () => {
-  const dir = initRepo("blob-gone", "false");
+test("journal records: a missing blob and a stale record are advisory, a damaged one blocks; both modes print all three before --convert refuses, and a --convert past its checks drops the advisory ones", () => {
+  const dir = initRepo("blob gone", "false");
   write(dir, "f.txt", "a\nb\n");
   write(dir, "g.txt", "g\n");
+  write(dir, "s.txt", "s\n");
   write(dir, ".gitattributes", RULE);
   git(dir, ["add", "-A"]);
   git(dir, ["commit", "-q", "-m", "files"]);
@@ -1551,63 +1628,69 @@ test("journal record whose blob is gone while the index still names it: no check
   ]);
   assert.equal(git(dir, ["rev-parse", ":0:f.txt"]).trim(), goneOid, "fixture");
   write(dir, "f.txt", "edited\n");
-  const journal = journalOf(dir);
-  writeFileSync(
-    journal,
-    formatJournal([{ path: "f.txt", mode: "100644", oid: goneOid }]),
-  );
-  const bytes = readFileSync(journal);
-  const gone = `may have been damaged by an interrupted --convert, but the content that run recorded is not in the object store, so a checkout cannot restore them from this repository's objects and can delete the working copy before it fails; in a partial clone a fetch can bring the object back (otherwise \`git fsck\` shows what is missing), then run \`${checkCmd(dir)}\` again; if it cannot be recovered, check each file by hand`;
-  // Only missing-blob records: the delete-the-journal step is offered.
-  const note = `1 files ${gone}, then delete the journal ${journal}:\neol-convert:   f.txt (recorded blob ${goneOid})\n`;
-  const check = cli(dir);
-  assert.equal(check.status, 1, check.stderr);
-  assert.ok(check.stdout.includes(note), check.stdout);
-  assert.ok(!check.stdout.includes(CHECKOUT_FORM), check.stdout);
-  const refused = cli(dir, ["--convert"]);
-  assert.equal(refused.status, 2, refused.stdout);
-  assert.ok(refused.stderr.includes(note), refused.stderr);
-  assert.match(
-    refused.stderr,
-    /--convert refuses until each listed file is handled as its note says/,
-  );
-  assert.equal(readFileSync(join(dir, "f.txt"), "utf8"), "edited\n");
-  assert.deepEqual(readFileSync(journal), bytes);
-
-  // Two missing-blob records plus a file-route damaged one: deleting the
-  // journal would drop g.txt's record, so no delete step is printed.
-  const goneOid2 = "d".repeat(40);
-  write(dir, "k.txt", "k\n");
-  git(dir, ["add", "k.txt"]);
-  git(dir, [
-    "update-index",
-    "--info-only",
-    "--cacheinfo",
-    `100644,${goneOid2},k.txt`,
-  ]);
   const gOid = git(dir, ["rev-parse", ":0:g.txt"]).trim();
+  const sOid = git(dir, ["rev-parse", ":0:s.txt"]).trim();
   write(dir, "g.txt", "damaged");
+  write(dir, "s.txt", "s damaged\n");
+  const journal = journalOf(dir);
+  // s.txt's record names another mode than its index entry: stale.
   writeFileSync(
     journal,
     formatJournal([
       { path: "f.txt", mode: "100644", oid: goneOid },
       { path: "g.txt", mode: "100644", oid: gOid },
-      { path: "k.txt", mode: "100644", oid: goneOid2 },
+      { path: "s.txt", mode: "100755", oid: sOid },
     ]),
   );
-  const mixed = cli(dir);
-  assert.equal(mixed.status, 1, mixed.stderr);
+  const bytes = readFileSync(journal);
+  const damaged = `1 files ${interruptedFile(checkCmd(dir))}\n${damagedLines(dir, "g.txt")}`;
+  const stale = `1 files named in the --convert journal have an index entry that changed since the interrupted run and differ from the content that run recorded, so they may be damaged; compare each with its recorded content, \`${RECORDED_FORM}\`, and restore any damage by hand`;
+  const gone = `1 files named in the --convert journal may have been damaged by an interrupted --convert, but the content that run recorded is not in the object store, so it cannot be compared; check each file and restore any damage by hand`;
+  const tail =
+    "the next --convert that gets past its checks drops these records";
+  const staleLines = `${stale}; ${tail}:\neol-convert:   s.txt (recorded blob ${sOid})\n`;
+  const goneLines = `${gone}; ${tail}:\neol-convert:   f.txt (recorded blob ${goneOid}, not in the object store)\n`;
+  const check = cli(dir);
+  assert.equal(check.status, 1, check.stderr);
+  for (const note of [damaged, staleLines, goneLines]) {
+    assert.ok(check.stdout.includes(note), `${note}\n${check.stdout}`);
+  }
+  const refused = cli(dir, ["--convert"]);
+  assert.equal(refused.status, 2, refused.stdout);
+  const refusal = refused.stderr.search(REFUSED);
+  assert.ok(refusal > 0, refused.stderr);
+  for (const note of [damaged, staleLines, goneLines]) {
+    const at = refused.stderr.indexOf(note);
+    assert.ok(at >= 0 && at < refusal, `${note}\n${refused.stderr}`);
+  }
+  // The journal path is quoted as printed: the folder name holds a space.
   assert.ok(
-    mixed.stdout.includes(
-      `2 files ${gone}, and first take the steps named for the other files listed here, then run \`${checkCmd(dir)}\` again:\neol-convert:   f.txt (recorded blob ${goneOid})\neol-convert:   k.txt (recorded blob ${goneOid2})\n`,
-    ),
-    mixed.stdout,
+    refused.stderr.includes(`the journal ${shellQuoted(journal)} stays`),
+    refused.stderr,
   );
+  assert.match(shellQuoted(journal), /^'.* .*'$/, "fixture: a quoted path");
+  assertReadOnly(check.stdout + refused.stderr);
+  assert.equal(readFileSync(join(dir, "f.txt"), "utf8"), "edited\n");
+  assert.equal(readFileSync(join(dir, "g.txt"), "utf8"), "damaged");
+  assert.deepEqual(readFileSync(journal), bytes);
+
+  // g.txt restored by hand leaves only advisory records. An index entry
+  // naming a missing blob stops any --convert at its blob read, so f.txt is
+  // staged first (its record stays advisory: the recorded blob is gone).
+  write(dir, "g.txt", "g\n");
+  git(dir, ["add", "f.txt"]);
+  const freed = cli(dir, ["--convert"]);
+  assert.equal(freed.status, 1, freed.stderr);
+  const dropped = "they are dropped once this run gets past its checks";
   assert.ok(
-    mixed.stdout.includes(`1 files ${INTERRUPTED}\neol-convert:   g.txt\n`),
-    mixed.stdout,
+    freed.stdout.includes(`${stale}; ${dropped}:`) &&
+      freed.stdout.includes(`${gone}; ${dropped}:`),
+    freed.stdout,
   );
-  assert.doesNotMatch(mixed.stdout, /delete the journal/);
+  assert.doesNotMatch(freed.stderr, REFUSED);
+  assertReadOnly(freed.stdout + freed.stderr);
+  assert.equal(existsSync(journal), false, "journal dropped");
+  assert.equal(readFileSync(join(dir, "s.txt"), "utf8"), "s damaged\n");
 });
 
 test("journal recovery reads the index marks first: an assume-unchanged or skip-worktree damaged file gets the clear-the-mark note, then the file note", () => {
@@ -1630,31 +1713,31 @@ test("journal recovery reads the index marks first: an assume-unchanged or skip-
   );
   git(repo, ["update-index", "--assume-unchanged", "root.txt"]);
   git(repo, ["update-index", "--skip-worktree", "sub/dir/inner.txt"]);
-  const top = checkCmd(repo);
+  const recheck = checkCmd(repo);
+  const marked = (mark, path) =>
+    `1 files may have been damaged by an interrupted --convert, but are marked ${mark}; clear that mark first (it hides edits from git diff and git stash), then compare each with \`${DIFF_FORM}\` or with the content that run was writing, \`${RECORDED_FORM}\`, restore it by hand, and run \`${recheck}\` again:\n${damagedLines(repo, path)}`;
   const check = cli(repo);
   assert.equal(check.status, 1, check.stderr);
   assert.ok(
-    check.stdout.includes(
-      `1 files may have been damaged by an interrupted --convert, but are marked assume-unchanged, which hides their edits from git diff and git stash, so a checkout would discard them unseen; from the repository's top folder clear the bit with \`${NO_ASSUME_FORM}\`, then run \`${top}\` there:\neol-convert:   root.txt\n`,
-    ),
+    check.stdout.includes(marked("assume-unchanged", "root.txt")),
     check.stdout,
   );
   assert.ok(
-    check.stdout.includes(
-      `1 files may have been damaged by an interrupted --convert, but are marked skip-worktree, which hides their edits from git diff and git stash and makes a checkout skip them; from the repository's top folder clear the bit with \`${NO_SKIP_FORM}\`, then run \`${top}\` there:\neol-convert:   sub/dir/inner.txt\n`,
-    ),
+    check.stdout.includes(marked("skip-worktree", "sub/dir/inner.txt")),
     check.stdout,
   );
-  assert.ok(!check.stdout.includes(INTERRUPTED), check.stdout);
-  git(repo, formArgs(NO_ASSUME_FORM, "root.txt"));
-  git(repo, formArgs(NO_SKIP_FORM, "sub/dir/inner.txt"));
+  assert.ok(!check.stdout.includes(interruptedFile(recheck)), check.stdout);
+  assertReadOnly(check.stdout);
+  git(repo, ["update-index", "--no-assume-unchanged", "root.txt"]);
+  git(repo, ["update-index", "--no-skip-worktree", "sub/dir/inner.txt"]);
   const next = cli(repo);
   assert.ok(
     next.stdout.includes(
-      `2 files ${INTERRUPTED}\n${lines("root.txt", "sub/dir/inner.txt")}`,
+      `2 files ${interruptedFile(recheck)}\n${damagedLines(repo, "root.txt", "sub/dir/inner.txt")}`,
     ),
     next.stdout,
   );
+  assertReadOnly(next.stdout);
 });
 
 test("symlinked script: the CLI runs when started through a link", (t) => {
@@ -1757,8 +1840,12 @@ test("journal recorder: an append cut short is followed by a re-created journal 
     platform: "linux",
   };
   journalRecorder(join(dir, "journal2"), posix).record(entry("a.txt"));
-  assert.deepEqual(opened[0], [dir, "r"]);
-  assert.equal(synced.length, 2, "the folder, then the append");
+  assert.deepEqual(
+    opened.map(([, flags]) => flags),
+    ["wx", "r", "a"],
+  );
+  assert.deepEqual(opened[1], [dir, "r"]);
+  assert.equal(synced.length, 3, "the temporary file, the folder, the append");
 });
 
 test("blocked journal: check prints the restore-first line instead of the --convert offer", () => {
@@ -1774,20 +1861,20 @@ test("blocked journal: check prints the restore-first line instead of the --conv
   assert.equal(blocked.status, 1, blocked.stderr);
   assert.ok(
     blocked.stdout.includes(
-      `1 files ${INTERRUPTED}\neol-convert:   root.txt\n`,
+      `1 files ${interruptedFile(checkCmd(dir))}\n${damagedLines(dir, "root.txt")}`,
     ),
     blocked.stdout,
   );
   assert.match(
     blocked.stdout,
-    /^eol-convert: first take the step named above for each file an interrupted --convert may have damaged \(stale records need none\), then run --convert$/m,
+    /^eol-convert: first restore by hand each file an interrupted --convert may have damaged, as its note above says \(records the next --convert drops need nothing\), then run --convert$/m,
   );
   assert.doesNotMatch(blocked.stdout, /convert them with/);
   rmSync(journal);
   const free = cli(dir);
   assert.equal(free.status, 1, free.stderr);
   assert.match(free.stdout, /convert them with `node .*--convert`/);
-  assert.doesNotMatch(free.stdout, /first take the step named above/);
+  assert.doesNotMatch(free.stdout, /first restore by hand/);
 });
 
 test("relative location variables: from a subfolder of a nested repo, both modes exit 2 naming them with nothing changed; absolute values run", () => {
@@ -2002,10 +2089,11 @@ test("damaged: a rewrite that fails after writing is reported, its index entry a
   assert.equal(result.code, 1, result.stdout);
   assert.ok(
     result.stderr.includes(
-      `1 files failed partway through the rewrite and may be damaged; restore each with \`${CHECKOUT_FORM}\`:\neol-convert:   root.txt (EIO: close failed)\n`,
+      `1 files ${inRunDamaged(checkCmd(dir))}\neol-convert:   root.txt (EIO: close failed)\n`,
     ),
     result.stderr,
   );
+  assertReadOnly(result.stderr);
   assert.equal(git(dir, ["rev-parse", ":0:root.txt"]).trim(), planned);
   assertLf(dir, ["other/y.txt"]);
   assert.equal(trackedStatus(dir), " M root.txt\n");
@@ -2016,7 +2104,9 @@ test("damaged: a rewrite that fails after writing is reported, its index entry a
   const check = cli(dir);
   assert.equal(check.status, 1, check.stderr);
   assert.ok(
-    check.stdout.includes(`1 files ${INTERRUPTED}\neol-convert:   root.txt\n`),
+    check.stdout.includes(
+      `1 files ${interruptedFile(checkCmd(dir))}\n${damagedLines(dir, "root.txt")}`,
+    ),
     check.stdout,
   );
   // The in-run note's printed checkout, from a subfolder, restores the file.
@@ -2316,7 +2406,7 @@ test("journal: a kill between the write and the truncate is named by check; conv
   );
   assert.equal(eolMap(dir).get("root.txt")?.worktree, "mixed", "fixture");
   const journalBytes = readFileSync(journal);
-  const named = `1 files ${INTERRUPTED}\neol-convert:   root.txt\n`;
+  const named = `1 files ${interruptedFile(checkCmd(dir))}\n${damagedLines(dir, "root.txt")}`;
   const check = cli(dir);
   assert.equal(check.status, 1, check.stderr);
   assert.ok(check.stdout.includes(named), check.stdout);
@@ -2325,10 +2415,8 @@ test("journal: a kill between the write and the truncate is named by check; conv
   const refused = cli(dir, ["--convert"]);
   assert.equal(refused.status, 2, refused.stdout);
   assert.ok(refused.stderr.includes(named), refused.stderr);
-  assert.match(
-    refused.stderr,
-    /--convert refuses until each listed file is handled as its note says/,
-  );
+  assertReadOnly(check.stdout + refused.stderr);
+  assert.match(refused.stderr, REFUSED);
   assert.deepEqual(snapshot(dir), before);
   assert.deepEqual(readFileSync(journal), journalBytes);
 
@@ -2392,6 +2480,11 @@ test("journal: a malformed journal exits 2 in check and convert, naming it", () 
         ),
         `${name}: ${result.stderr}`,
       );
+      assert.match(
+        result.stderr,
+        /then move the journal aside \(keep it: it may name damaged files\) so --convert can run/,
+      );
+      assertReadOnly(result.stderr);
       assert.equal(readFileSync(journal, "utf8"), content, name);
     }
   }
@@ -3731,4 +3824,155 @@ test("SKIP reasons are the ones the output prints, each listed verbatim in gd-co
     "unrecorded",
     "unwritable",
   ]);
+});
+
+test("final verdict: a rewritten file the listing afterwards cannot read is named and the run exits 1", () => {
+  const unreadable = listing([
+    "i/lf    w/      attr/text=auto eol=lf \ta.txt",
+    "i/lf    w/lf    attr/text=auto eol=lf \tb.txt",
+  ]);
+  const result = runFake(["--convert"], {
+    "ls-files -z --eol -- :/": [
+      { stdout: LEGACY_LISTING },
+      { stdout: unreadable },
+    ],
+  });
+  assert.deepEqual(result.rewrites, ["a.txt"]);
+  assert.equal(result.code, 1, result.out + result.err);
+  assert.ok(
+    result.err.includes(
+      "eol-convert: 1 files this run rewrote or refreshed do not read as LF in the listing afterwards:\neol-convert:   a.txt (w/)\n",
+    ),
+    result.err,
+  );
+  // The text count is unchanged, so only the verdict check names it.
+  assert.doesNotMatch(result.err, /listing afterwards holds/);
+  const clean = runFake(["--convert"], {
+    "ls-files -z --eol -- :/": [{ stdout: LEGACY_LISTING }, { stdout: ALL_LF }],
+  });
+  assert.equal(clean.code, 0, clean.err);
+  assert.doesNotMatch(clean.err, /do not read as LF/);
+});
+
+test("journal temporary file: a hard link at the old fixed name survives byte-identical; a new exclusive sibling carries the journal, and only a file this call created is removed", () => {
+  const dir = freshDir("journal-tmp");
+  const path = join(dir, "journal");
+  const outside = join(dir, "outside.txt");
+  writeFileSync(outside, "keep me\n");
+  linkSync(outside, `${path}.tmp`);
+  const opened = [];
+  const io = {
+    openSync: (p, flags) => {
+      opened.push([p, flags]);
+      return openSync(p, flags);
+    },
+    writeSync,
+    fsyncSync,
+    closeSync,
+    writeFileSync,
+    renameSync,
+    rmSync,
+    platform: "win32",
+  };
+  const entry = { path: "a.txt", mode: "100644", oid: OID_A };
+  journalRecorder(path, io).record(entry);
+  assert.equal(readFileSync(outside, "utf8"), "keep me\n");
+  assert.equal(readFileSync(`${path}.tmp`, "utf8"), "keep me\n");
+  assert.deepEqual(
+    parseJournal(readFileSync(path)).map((e) => e.path),
+    ["a.txt"],
+  );
+  const [temporary, flags] = opened[0];
+  assert.equal(flags, "wx");
+  assert.notEqual(temporary, `${path}.tmp`);
+  assert.equal(dirname(temporary), dir);
+  assert.equal(existsSync(temporary), false, "renamed away");
+  // A failed write removes the file this call created.
+  opened.length = 0;
+  const failing = {
+    ...io,
+    writeFileSync: () => {
+      throw new Error("EIO: write failed");
+    },
+  };
+  assert.throws(
+    () => journalRecorder(join(dir, "j2"), failing).record(entry),
+    /EIO: write failed/,
+  );
+  assert.equal(existsSync(opened[0][0]), false, "its own file removed");
+  // A close that also fails after the failed write keeps the write's error.
+  const closeFails = {
+    ...failing,
+    closeSync: (fd) => {
+      closeSync(fd);
+      throw new Error("EIO: close failed");
+    },
+  };
+  assert.throws(
+    () => journalRecorder(join(dir, "j4"), closeFails).record(entry),
+    /EIO: write failed/,
+  );
+  // An exclusive open that finds a file at its name leaves that file alone.
+  let planted = null;
+  const taken = {
+    ...io,
+    openSync: (p, flags) => {
+      if (flags === "wx") {
+        planted = p;
+        writeFileSync(p, "theirs");
+      }
+      return openSync(p, flags);
+    },
+  };
+  assert.throws(
+    () => journalRecorder(join(dir, "j3"), taken).record(entry),
+    (err) => err.code === "EEXIST",
+  );
+  assert.equal(readFileSync(planted, "utf8"), "theirs");
+});
+
+test("sortUnchecked: a pathState answer it cannot place is unreadable; only a missing path is absent", () => {
+  const top = join(root, "sort-top");
+  const fail = (code) => Object.assign(new Error(code), { code });
+  const lstat = (p) => {
+    throw fail(p === join(top, "denied") ? "EACCES" : "ENOENT");
+  };
+  assert.deepEqual(sortUnchecked(["gone/x.txt", "denied/x.txt"], top, lstat), {
+    absent: ["gone/x.txt"],
+    notFile: [],
+    linked: [],
+    unreadable: ["denied/x.txt"],
+  });
+});
+
+test("withChecks: one pass over the note, so an inserted path holding a placeholder name stays as it is; every occurrence fills", () => {
+  const checks = {
+    script: "x {journal}/eol-convert.mjs",
+    topScript: "{check}.mjs",
+    journal: "j {topcheck}",
+  };
+  assert.equal(
+    withChecks("a {check} b {check} c {topcheck} d {journal}", checks),
+    "a node 'x {journal}/eol-convert.mjs' b node 'x {journal}/eol-convert.mjs' c node '{check}.mjs' d 'j {topcheck}'",
+  );
+});
+
+test("shellArg: single quotes for a path a shell would split or expand, double quotes only around a single quote", () => {
+  for (const [given, shown] of [
+    ["scripts/eol-convert.mjs", "scripts/eol-convert.mjs"],
+    ["C:/x/y-z_1.mjs", "C:/x/y-z_1.mjs"],
+    ["C:\\x\\y-z_1.mjs", "'C:\\x\\y-z_1.mjs'"],
+    ["a b/x.mjs", "'a b/x.mjs'"],
+    ["a&b/x.mjs", "'a&b/x.mjs'"],
+    ["a$b/x.mjs", "'a$b/x.mjs'"],
+    ["it's here/x.mjs", '"it\'s here/x.mjs"'],
+    ["it's/x.mjs", "it's/x.mjs"],
+    [
+      `a${String.fromCharCode(0x2019)}b c`,
+      `"a${String.fromCharCode(0x2019)}b c"`,
+    ],
+  ]) {
+    assert.equal(shellArg(given), shown, given);
+    assert.equal(shellQuoted(given), shown, `test mirror: ${given}`);
+  }
 });
