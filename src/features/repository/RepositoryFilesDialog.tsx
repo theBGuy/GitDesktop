@@ -54,6 +54,7 @@ import {
 } from "@/lib/git/queries";
 import { reservedDeviceName } from "@/lib/git/reserved-device-name";
 import type { AiIgnoreVerdict, IgnoredFile } from "@/lib/git/types";
+import { isWindows } from "@/lib/hotkeys/binding";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import {
   useAiEnabled,
@@ -169,6 +170,12 @@ function aiRemoveDescription(rules: AiRuleRef[]): string {
   return "Removing a rule un-hides every file it matches from AI context, unless another rule still matches them. These lines are deleted from this repo's .gitdesktop/aiignore — commit the change to share it:";
 }
 
+/** Only Windows refuses reserved device names; elsewhere they are ordinary files
+ *  and the force-add takes them. */
+const FORCE_ADD_DEVICE_NOTE = isWindows
+  ? "Files with reserved Windows device names, such as “nul”, aren't added. "
+  : "";
+
 /** The confirm dialog's whole voice per action, so its title, warning and
  *  button can never end up describing different ones. The description takes the
  *  payload, since the AI one reads differently per rule source. */
@@ -189,7 +196,7 @@ const PENDING_COPY: Record<
   forceAdd: {
     title: (n) => `Force-add ${n} ${n === 1 ? "item" : "items"}?`,
     description: () =>
-      "Git starts tracking these even though an ignore rule matches them. A folder (ending in “/”) adds the ignored files inside it, which this list doesn't show one by one:",
+      `Git starts tracking these even though an ignore rule matches them. ${FORCE_ADD_DEVICE_NOTE}A folder (ending in “/”) adds the ignored files inside it, which this list doesn't show one by one:`,
     confirm: "Force-add",
   },
   removeRule: {

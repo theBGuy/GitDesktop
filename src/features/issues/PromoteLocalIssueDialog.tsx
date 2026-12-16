@@ -54,6 +54,14 @@ function numberlessPromoteTitle(opened: string, hadComments: boolean) {
   return `${opened}, but its number couldn't be read. ${skipped}`;
 }
 
+/** The description's note on a numberless create: only the forge path links
+ *  and re-posts by the new issue's number (Jira links by key). */
+const NUMBERLESS_NOTE: Record<Destination, string> = {
+  forge:
+    "If GitDesktop can't read the new issue's number, it skips the link and any re-posting. ",
+  jira: "",
+};
+
 /** The Jira toasts' View, success and partial failure alike. */
 const JIRA_VIEW_LABEL = "View in Jira";
 
@@ -488,9 +496,9 @@ export function PromoteLocalIssueDialog({
                   shownCarriedCount === 1 ? "" : "s"
                 }`
               : ""}
-            . The local issue is closed first. Linking to the new issue, and any
-            re-posting, waits until GitDesktop reads its number. Free-form local
-            labels aren't carried over.
+            . The local issue is closed first, then linked to the new issue.{" "}
+            {NUMBERLESS_NOTE[shownTarget]}Free-form local labels aren't carried
+            over.
           </DialogDescription>
         </DialogHeader>
 
