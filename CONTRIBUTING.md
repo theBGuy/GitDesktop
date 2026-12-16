@@ -102,13 +102,11 @@ To convert such a checkout, once:
 1. Close editors and other git tools, then commit your changes. The
    conversion rewrites every tracked file from the last commit, so an
    uncommitted edit to a tracked file, staged or not, is lost.
-2. On a branch without the line, merge an up-to-date master first (for
-   example `git fetch`, then `git merge --no-overwrite-ignore origin/master`):
-   without the line, the conversion checks the files out with CRLF again.
-   A plain merge silently overwrites an ignored file at a path the merge
-   adds as tracked, such as a locally ignored `.editorconfig`; with
-   `--no-overwrite-ignore` it stops and names the file, so move that file
-   aside and merge again.
+2. On a branch without the line, merge an up-to-date master first: without
+   the line, the conversion checks the files out with CRLF again. A merge
+   can overwrite an ignored file at a path it adds as tracked, such as a
+   locally ignored `.editorconfig`, so copy any such file out of the
+   checkout before you merge.
 3. Check that `git status --porcelain --untracked-files=no` and
    `git ls-files -v -- ':/' | grep -v '^H'` both print nothing. A file
    marked assume-unchanged or skip-worktree can hide edits from
