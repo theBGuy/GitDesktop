@@ -510,7 +510,7 @@ export const capabilities: Capability[] = [
   {
     group: "Projects",
     label:
-      "Project card order — drag cards to a new place or another column, or reorder them from the keyboard, saved as the project's own order GitHub shows everyone",
+      "Project card order — in a view without a sort, drag cards to a new place or another column, or reorder them from the keyboard, and the change is saved to the project on GitHub",
   },
   {
     group: "Projects",
