@@ -8,16 +8,16 @@ import {
 
 /**
  * The Tauri fetch (proxied through Rust, so it's exempt from the webview CORS
- * most AI APIs reject) behind the AI host allowlist (`allowed-hosts.ts`).
+ * most AI APIs reject) behind the AI host allowlist (`allowed-hosts.ts`). The
+ * Rust side still sends the webview's `Origin`, which a server can refuse on
+ * its own (`ANTHROPIC_DIRECT_ACCESS_HEADERS` in `providers.ts`).
  *
- * Every AI network call — inference (`providers.ts`) AND the live model-list
- * fetch (`models.ts`) — goes through this, so a custom Ollama / OpenAI-compatible
- * host is gated on BOTH paths. Built-in provider hosts and localhost pass without
- * a settings read; any other host must be on the user's allow list.
- * `allowedOverride` supplies an unsaved draft list (Settings "Test connection");
- * otherwise the SAVED list is read, so the gate applies even if a caller forgets
- * to pass it (fail-closed). The Tauri HTTP capability is opened to `http(s)://*`
- * as a coarse backstop — THIS check is the effective control.
+ * Inference (`model-factory.ts`) and the live model-list fetch (`models.ts`)
+ * both go through this, so a custom host is gated on both paths. Built-in
+ * provider hosts and localhost pass without a settings read; any other host must
+ * be on the user's allow list: `allowedOverride` (the unsaved Settings draft)
+ * when given, else the SAVED list, so a caller that omits it still fails closed.
+ * The Tauri HTTP capability is open to `http(s)://*`; this check is the control.
  */
 export function guardedFetch(
   allowedOverride?: readonly string[],

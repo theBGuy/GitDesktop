@@ -14,9 +14,10 @@ export const PROVIDER_LABELS: Record<AiProviderId, string> = {
   "opencode-cli": "opencode (CLI)",
 };
 
-/** Sent on every Anthropic API call: the Tauri HTTP plugin always attaches the
- *  webview's `Origin`, and Anthropic refuses a keyed request carrying one
- *  without this opt-in. The key is the user's own and stays on their machine. */
+/** Sent on every Anthropic API call: the Tauri HTTP plugin attaches the
+ *  webview's `Origin` by default, and Anthropic refuses a keyed request carrying
+ *  one without this opt-in. The key is the user's own, never one shipped with
+ *  the app. */
 export const ANTHROPIC_DIRECT_ACCESS_HEADERS = {
   "anthropic-dangerous-direct-browser-access": "true",
 } as const;

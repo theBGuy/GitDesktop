@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, waitFor } from "@testing-library/react";
-import { generateText } from "ai";
+import { generateText, streamText } from "ai";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createModel } from "@/lib/ai/model-factory";
@@ -46,6 +46,17 @@ describe("Anthropic direct-access opt-in header", () => {
     const headers = sentHeaders("api.anthropic.com");
     expect(headers.get(OPT_IN)).toBe("true");
     expect(headers.get("x-api-key")).toBe("test-key");
+  });
+
+  it("rides the streaming inference request", async () => {
+    tauriFetchMock.mockResolvedValue(new Response("{}", { status: 500 }));
+    await streamText({
+      model: createModel(settings, "test-key"),
+      prompt: "hi",
+      maxRetries: 0,
+      onError: () => undefined,
+    }).consumeStream();
+    expect(sentHeaders("api.anthropic.com").get(OPT_IN)).toBe("true");
   });
 
   it("rides the live model-list request", async () => {
