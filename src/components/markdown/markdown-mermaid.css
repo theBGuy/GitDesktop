@@ -40,7 +40,10 @@
 .markdown-body [data-mermaid-block] > button {
   display: block;
   margin-top: 0.25rem;
-  padding: 0 0.125rem;
+  /* Inline padding keeps the focus ring off the text; the negative start
+     margin keeps the text where a 0.125rem padding put it. */
+  margin-inline-start: -0.125rem;
+  padding: 0 0.25rem;
   border: 0;
   border-radius: 0.25rem;
   background: none;
@@ -53,12 +56,16 @@
 .markdown-body [data-mermaid-block] > button:hover {
   color: var(--foreground);
 }
-/* The body image's ring (`ring-1 ring-ring/50`); the outline is hidden the
-   way `outline-hidden` hides it, so forced colors still paint it. */
+/* The app Button's keyboard ring (`focus-visible:border-ring ring-1
+   ring-ring/50`): its 1px border drawn as an inset shadow, so the layout never
+   moves. The outline is hidden the way `outline-hidden` hides it, so forced
+   colors still paint it. */
 .markdown-body [data-mermaid-block] > button:focus-visible {
   outline: 2px solid transparent;
   outline-offset: 2px;
-  box-shadow: 0 0 0 1px color-mix(in oklab, var(--ring) 50%, transparent);
+  box-shadow:
+    inset 0 0 0 1px var(--ring),
+    0 0 0 1px color-mix(in oklab, var(--ring) 50%, transparent);
 }
 /* Mirrors the image caption (`[data-repo-image-caption]` in markdown.tsx). */
 .markdown-body [data-mermaid-note] {

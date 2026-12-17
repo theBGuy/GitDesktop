@@ -13,12 +13,21 @@ import { Markdown } from "@/components/markdown/markdown";
 import { upgradeToFullHljs } from "@/components/markdown/markdown-hljs";
 import {
   cachedDiagram,
+  cacheFailedDiagram,
   MERMAID_CACHE_MAX,
   MERMAID_MAX_SOURCE_CHARS,
   MERMAID_SETTLE_MS,
+  requestDiagram,
 } from "@/components/markdown/markdown-mermaid";
-import { renderMermaidSvg } from "@/components/markdown/markdown-mermaid-engine";
-import { mermaidPaletteStore } from "@/components/markdown/markdown-mermaid-palette";
+import {
+  MermaidBusyError,
+  renderMermaidSvg,
+} from "@/components/markdown/markdown-mermaid-engine";
+import {
+  mermaidPaletteStore,
+  readMermaidPalette,
+} from "@/components/markdown/markdown-mermaid-palette";
+import { diagramImageFromSvg } from "@/components/markdown/markdown-mermaid-svg";
 import {
   deferred,
   diagramsIn,
@@ -42,6 +51,11 @@ vi.mock("@/components/markdown/markdown-mermaid", async (orig) => {
   const real =
     await orig<typeof import("@/components/markdown/markdown-mermaid")>();
   return { ...real, cachedDiagram: vi.fn(real.cachedDiagram) };
+});
+vi.mock("@/components/markdown/markdown-mermaid-svg", async (orig) => {
+  const real =
+    await orig<typeof import("@/components/markdown/markdown-mermaid-svg")>();
+  return { ...real, diagramImageFromSvg: vi.fn(real.diagramImageFromSvg) };
 });
 vi.mock("@/components/markdown/markdown-hljs", async (orig) => ({
   ...(await orig<typeof import("@/components/markdown/markdown-hljs")>()),
@@ -333,21 +347,64 @@ describe("timing", () => {
     expect(engine).toHaveBeenCalledTimes(1);
   });
 
-  it("drops a settle for a source the body stopped showing", async () => {
+  it("drops a settle for a source the body stopped showing, even once it shows again", async () => {
     const source = fresh();
     const late = deferred<string>();
     engine.mockImplementationOnce(() => late.promise);
     const view = renderWithClient(<Markdown>{fence(source)}</Markdown>);
     await settle();
     view.rerender(<Markdown>{"Gone."}</Markdown>);
+    view.rerender(<Markdown>{fence(source)}</Markdown>);
     late.resolve(MERMAID_SVG);
     await flush();
+    // The settle answered the earlier showing; this one's quiet period runs on.
     expect(view.container.querySelector("[data-mermaid-block]")).toBeNull();
     expect(
       cachedDiagram(source, mermaidPaletteStore.getSnapshot()),
-    ).toMatchObject({
-      state: "drawn",
+    ).toMatchObject({ state: "drawn" });
+    await settle();
+    expect(diagramsIn(view.container)).toHaveLength(1);
+    expect(engine).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again after a refusal made only because another render was stuck", async () => {
+    const source = fresh();
+    engine.mockRejectedValueOnce(new MermaidBusyError());
+    const first = renderWithClient(<Markdown>{fence(source)}</Markdown>);
+    await settle();
+    expect(first.container.querySelector("[data-mermaid-note]")).not.toBeNull();
+    expect(diagramsIn(first.container)).toHaveLength(0);
+    expect(cachedDiagram(source, mermaidPaletteStore.getSnapshot())).toBeNull();
+    const later = renderWithClient(<Markdown>{fence(source)}</Markdown>);
+    await settle();
+    expect(engine).toHaveBeenCalledTimes(2);
+    expect(diagramsIn(later.container)).toHaveLength(1);
+    // Any other rejection is cached as before.
+    const broken = fresh();
+    engine.mockRejectedValueOnce(new Error("bad"));
+    renderWithClient(<Markdown>{fence(broken)}</Markdown>);
+    await settle();
+    expect(cachedDiagram(broken, mermaidPaletteStore.getSnapshot())).toEqual({
+      state: "failed",
     });
+  });
+
+  it("fails a cached drawing only for the image that broke", async () => {
+    const palette = readMermaidPalette();
+    if (palette === null) throw new Error("no palette");
+    const source = fresh();
+    const first = await requestDiagram(source, palette);
+    for (const other of Array.from({ length: MERMAID_CACHE_MAX }, fresh))
+      await requestDiagram(other, palette);
+    expect(cachedDiagram(source, palette.key)).toBeNull();
+    const second = await requestDiagram(source, palette);
+    if (first.state !== "drawn" || second.state !== "drawn")
+      throw new Error("not drawn");
+    expect(second.image).not.toBe(first.image);
+    cacheFailedDiagram(source, palette.key, first.image);
+    expect(cachedDiagram(source, palette.key)).toBe(second);
+    cacheFailedDiagram(source, palette.key, second.image);
+    expect(cachedDiagram(source, palette.key)).toEqual({ state: "failed" });
   });
 
   it("paints a settle that landed while hidden when it shows again", async () => {
@@ -511,13 +568,134 @@ describe("the image viewer", () => {
     await waitFor(() => expect(document.activeElement).toBe(img));
   });
 
-  it("leaves a diagram under the size floor unmarked", async () => {
+  it("marks a diagram under the size floor, never a body's forged one", async () => {
+    const forged =
+      '<div data-mermaid-block=""><div data-mermaid-frame=""><img alt="forged" src="https://example.com/f.png"></div></div>';
+    const view = renderWithClient(
+      <Markdown>{`${fence(fresh())}\n\n${forged}`}</Markdown>,
+    );
+    await settle();
+    const drawn = view.container.querySelector(
+      'img[alt="Diagram"]',
+    ) as HTMLImageElement;
+    const fake = view.container.querySelector(
+      'img[alt="forged"]',
+    ) as HTMLImageElement;
+    for (const img of [drawn, fake]) {
+      Object.defineProperty(img, "naturalWidth", { value: 40 });
+      Object.defineProperty(img, "naturalHeight", { value: 20 });
+      fireEvent.load(img);
+    }
+    expect(drawn.hasAttribute("data-lightbox")).toBe(true);
+    expect(drawn.tabIndex).toBe(0);
+    expect(fake.hasAttribute("data-lightbox")).toBe(false);
+  });
+
+  it.each([
+    ["Login flow", "Login flow"],
+    [null, "Diagram"],
+  ])(
+    "names a diagram titled %j by its title alone, describing it apart",
+    async (title, alt) => {
+      vi.mocked(diagramImageFromSvg).mockReturnValueOnce({
+        src: "data:image/svg+xml;charset=utf-8,%3Csvg%2F%3E",
+        width: 120,
+        height: 60,
+        title,
+        description: "Shows how a user signs in.",
+      });
+      const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
+      await settle();
+      vi.useRealTimers();
+      const [img] = diagramsIn(view.container);
+      expect(img.alt).toBe(alt);
+      expect(img.getAttribute("aria-description")).toBe(
+        "Shows how a user signs in.",
+      );
+      Object.defineProperty(img, "naturalWidth", { value: 120 });
+      Object.defineProperty(img, "naturalHeight", { value: 60 });
+      fireEvent.load(img);
+      expect(img.getAttribute("aria-label")).toBe(`View image: ${alt}`);
+      expect(img.getAttribute("aria-description")).toBe(
+        "Shows how a user signs in.",
+      );
+      img.focus();
+      fireEvent.keyDown(img, { key: "Enter" });
+      const dialog = await screen.findByRole("dialog");
+      const shown = dialog.querySelector("img");
+      expect(shown?.alt).toBe(alt);
+      expect(dialog.textContent).toContain(alt);
+      // Carried for assistive tech by the control focus lands on, once, and
+      // never as visible text.
+      const zoom = shown?.closest("button");
+      expect(zoom?.getAttribute("aria-label")).toBe("Zoom to 100%");
+      expect(zoom?.getAttribute("aria-description")).toBe(
+        "Shows how a user signs in.",
+      );
+      expect(shown?.hasAttribute("aria-description")).toBe(false);
+      expect(dialog.textContent).not.toContain("signs in");
+    },
+  );
+
+  it("describes each diagram on the focused control while stepping, and a body's own image not at all", async () => {
+    for (const n of [1, 2])
+      vi.mocked(diagramImageFromSvg).mockReturnValueOnce({
+        src: `data:image/svg+xml;charset=utf-8,%3Csvg%20id%3D%22d${n}%22%2F%3E`,
+        width: 120,
+        height: 60,
+        title: `Flow ${n}`,
+        description: `Steps of flow ${n}.`,
+      });
+    const own =
+      '<img alt="shot" aria-description="Forged words." src="https://example.com/shot.png">';
+    const view = renderWithClient(
+      <Markdown>{`${fence(fresh())}\n\n${fence(fresh())}\n\n${own}`}</Markdown>,
+    );
+    await settle();
+    vi.useRealTimers();
+    const shot = view.container.querySelector(
+      'img[alt="shot"]',
+    ) as HTMLImageElement;
+    // The sanitizer keeps the attribute on a body's image.
+    expect(shot.getAttribute("aria-description")).toBe("Forged words.");
+    const drawn = diagramsIn(view.container);
+    expect(drawn).toHaveLength(2);
+    expect(
+      drawn.map((img) => img.getAttribute("aria-description")).sort(),
+    ).toEqual(["Steps of flow 1.", "Steps of flow 2."]);
+    for (const img of [...drawn, shot]) {
+      Object.defineProperty(img, "naturalWidth", { value: 400 });
+      Object.defineProperty(img, "naturalHeight", { value: 300 });
+      fireEvent.load(img);
+    }
+    drawn[0].focus();
+    fireEvent.keyDown(drawn[0], { key: "Enter" });
+    const dialog = await screen.findByRole("dialog");
+    const focused = () => {
+      const el = document.activeElement as HTMLElement;
+      expect(dialog.contains(el)).toBe(true);
+      expect(el.getAttribute("aria-label")).toBe("Zoom to 100%");
+      expect(el.querySelector("img")).toBe(dialog.querySelector("img"));
+      return el;
+    };
+    await waitFor(() => expect(focused().localName).toBe("button"));
+    for (const img of drawn) {
+      expect(focused().getAttribute("aria-description")).toBe(
+        img.getAttribute("aria-description"),
+      );
+      expect(dialog.querySelector("img")?.alt).toBe(img.alt);
+      fireEvent.keyDown(focused(), { key: "ArrowRight" });
+    }
+    expect(dialog.querySelector("img")?.alt).toBe("shot");
+    expect(focused().hasAttribute("aria-description")).toBe(false);
+    expect(dialog.querySelector("[aria-description]")).toBeNull();
+  });
+
+  it("carries no description for a diagram without one", async () => {
     const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
     await settle();
     const [img] = diagramsIn(view.container);
-    Object.defineProperty(img, "naturalWidth", { value: 40 });
-    Object.defineProperty(img, "naturalHeight", { value: 60 });
-    fireEvent.load(img);
-    expect(img.hasAttribute("data-lightbox")).toBe(false);
+    expect(img.alt).toBe("Diagram");
+    expect(img.hasAttribute("aria-description")).toBe(false);
   });
 });

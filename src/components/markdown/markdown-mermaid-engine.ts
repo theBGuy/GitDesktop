@@ -132,6 +132,44 @@ export function mermaidSiteConfig(palette: MermaidPalette): MermaidConfig {
       archEdgeColor: palette.mutedForeground,
       archEdgeArrowColor: palette.mutedForeground,
       archGroupBorderColor: palette.mutedForeground,
+      // Gantt task labels sit in their bar or beside it on the page, and the
+      // in-bar color is shared across task states, so every bar takes a
+      // neutral fill the foreground reads on; the scale's primary and
+      // destructive hues mark active and critical on the border. Critical and
+      // active-critical bars share a border, so active, done and the rest
+      // take three different neutrals (`card` matches the page in light,
+      // `border` matches `muted` in the dark themes).
+      taskBkgColor: palette.card,
+      activeTaskBkgColor: palette.muted,
+      doneTaskBkgColor: palette.dark ? palette.background : palette.border,
+      critBkgColor: palette.card,
+      // Labels beside a bar sit on a translucent section band over the page
+      // or an excluded-day column.
+      excludeBkgColor: palette.muted,
+      altSectionBkgColor: palette.background,
+      activeTaskBorderColor: palette.scale[0],
+      doneTaskBorderColor: palette.mutedForeground,
+      critBorderColor: palette.scale[5],
+      taskTextColor: palette.foreground,
+      taskTextDarkColor: palette.foreground,
+      taskTextOutsideColor: palette.foreground,
+      taskTextClickableColor: palette.foreground,
+      vertLineColor: palette.mutedForeground,
+      // A sequence number is drawn on a dot in the signal color.
+      sequenceNumberColor: palette.background,
+      // Text drawn on or in these: cynefin labels on translucent domain fills,
+      // a Wardley map's evolved-component labels on the page, radar labels
+      // over the rings.
+      cynefin: {
+        complexBg: palette.muted,
+        complicatedBg: palette.card,
+        chaoticBg: palette.card,
+        clearBg: palette.muted,
+        confusionBg: palette.background,
+      },
+      wardleyEvolutionColor: palette.mutedForeground,
+      wardley: { evolutionStroke: palette.mutedForeground },
+      radar: { graticuleColor: palette.border },
     },
   };
 }
@@ -154,28 +192,83 @@ export function newMermaidRenderId(): string {
   }
 }
 
-/** Removes what a render can leave on `<body>` itself: its own temp nodes and
- *  the fixed-id strays two diagram types append there. Direct children only,
- *  since portals and toasts live beside them. */
-export function sweepMermaidLeftovers(id: string): void {
+/** Removes what a render can leave on `<body>` itself: its own temp nodes, the
+ *  fixed-id strays two diagram types append there, and any `<svg>` not among
+ *  `before` (text measurement appends an id-less one and removes it only when
+ *  it measured). Direct children only, since portals and toasts live beside
+ *  them; those root in HTML elements, so a new `<svg>` there is mermaid's. */
+export function sweepMermaidLeftovers(
+  id: string,
+  before: ReadonlySet<Element>,
+): void {
   const strays = new Set([`d${id}`, `i${id}`, "cy", "katex-temp"]);
   for (const child of Array.from(document.body.children))
-    if (strays.has(child.id)) child.remove();
+    if (
+      strays.has(child.id) ||
+      (child.localName === "svg" && !before.has(child))
+    )
+      child.remove();
 }
+
+/** How long a render may wait before it settles as failed: a bound on a render
+ *  held by an await that never settles, not a CPU budget. A timer can't
+ *  interrupt synchronous layout (mermaid's own size caps bound that), so it
+ *  fires only while the render waits on the event loop; a render that finishes
+ *  without waiting on a task is accepted however long its layout took. */
+export const MERMAID_RENDER_BOUND_MS = 10_000;
 
 let loading: Promise<Mermaid> | null = null;
 let sentKey: string | null = null;
 // Calls run one at a time: mermaid's site config is global, and its own queue
 // covers `render` only.
 let chain: Promise<unknown> = Promise.resolve();
+// A render past its bound that hasn't settled. mermaid's own queue holds every
+// later `render` behind it, so requests fail at once until it settles.
+let stuck: Promise<string> | null = null;
+
+/** A request refused unrun because an earlier render is past its bound: says
+ *  nothing about its own source, so callers keep it out of any verdict cache. */
+export class MermaidBusyError extends Error {
+  constructor() {
+    super("An earlier diagram is still drawing");
+    this.name = "MermaidBusyError";
+  }
+}
+
+const refuseDecode = () =>
+  Promise.reject(new Error("Diagram images are not loaded"));
+
+/**
+ * Stands in for `Image` while mermaid lays out. Its image shape awaits
+ * `decode()` on the author's URL, which a picture drawn as an image never shows
+ * and which may never answer, so `decode()` rejects at once and the render
+ * fails. Every caller still gets a real, working image (Base UI's avatar builds
+ * one with `new window.Image()` and waits on its load events), except that its
+ * `decode()` rejects for any image built through the page's `Image` while a
+ * render runs, or for the rest of the session after a render that never
+ * settles. The override sits on the instance, since the legacy factory
+ * ignores a subclass prototype.
+ * The request for the URL still leaves, as the Markdown image policy allows.
+ */
+function decodeRefusingImage(original: typeof Image): typeof Image {
+  const DecodeRefusingImage = function DecodeRefusingImage(
+    ...args: ConstructorParameters<typeof Image>
+  ) {
+    const image = new original(...args);
+    image.decode = refuseDecode;
+    return image;
+  };
+  DecodeRefusingImage.prototype = original.prototype;
+  return DecodeRefusingImage as unknown as typeof Image;
+}
 
 function loadMermaid(palette: MermaidPalette): Promise<Mermaid> {
   // Started once; a failed load stays failed for the session.
   loading ??= import("mermaid").then((mod) => {
     const mermaid = mod.default;
     // Importing mermaid registers a window `load` listener that renders every
-    // `.mermaid` element in the page in place unless both of these are off, and
-    // a body's raw HTML can carry that class.
+    // `.mermaid` element in the page in place when both of these are on, and a
+    // body's raw HTML can carry that class.
     mermaid.startOnLoad = false;
     mermaid.initialize(mermaidSiteConfig(palette));
     sentKey = palette.key;
@@ -193,15 +286,45 @@ async function renderNow(
   source: string,
   palette: MermaidPalette,
 ): Promise<string> {
+  if (stuck) throw new MermaidBusyError();
   const mermaid = await loadMermaid(palette);
+  const drawing = draw(mermaid, source, palette);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      stuck = drawing;
+      const settled = () => {
+        if (stuck === drawing) stuck = null;
+      };
+      drawing.then(settled, settled);
+      reject(new Error("Diagram took too long to draw"));
+    }, MERMAID_RENDER_BOUND_MS);
+  });
+  try {
+    return await Promise.race([drawing, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** One render in a hidden mount; everything it changed on the page is put back
+ *  when the render itself settles, which may be after its bound. */
+async function draw(
+  mermaid: Mermaid,
+  source: string,
+  palette: MermaidPalette,
+): Promise<string> {
   // The architecture renderer draws into the first `#cy` in the document. Markdown
   // bodies can never carry that id (their sanitizer drops it), so this covers the
   // rest of the page, which is only stripped once: an element gaining the id
   // while mermaid awaits is outside it.
   const hidden = Array.from(document.querySelectorAll('[id="cy"]'));
   for (const el of hidden) el.removeAttribute("id");
+  const before = new Set<Element>(document.body.children);
   let id: string | null = null;
   let mount: HTMLDivElement | null = null;
+  const image = globalThis.Image;
+  globalThis.Image = decodeRefusingImage(image);
   try {
     id = newMermaidRenderId();
     mount = document.createElement("div");
@@ -233,10 +356,11 @@ async function renderNow(
     const result = await mermaid.render(id, source, mount);
     return result.svg;
   } finally {
+    globalThis.Image = image;
     mount?.remove();
     // Before the restore, so a restored direct child of `<body>` isn't swept as
     // mermaid's own stray.
-    if (id !== null) sweepMermaidLeftovers(id);
+    if (id !== null) sweepMermaidLeftovers(id, before);
     for (const el of hidden)
       if (el.isConnected && !el.hasAttribute("id")) el.id = "cy";
   }

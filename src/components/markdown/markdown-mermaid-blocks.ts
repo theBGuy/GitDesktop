@@ -110,6 +110,8 @@ interface Block {
   /** The palette key of the drawing `img` shows, so an image error fails the
    *  key it was showing then. */
   imageKey: string | null;
+  /** The drawing `img` shows, so an image error fails only that render. */
+  image: DiagramImage | null;
   /** Whether `element` stands in the document in place of `pre`. */
   shown: boolean;
 }
@@ -121,16 +123,20 @@ interface Instance {
   /** When this body first saw each source text, for its quiet period. */
   firstSeen: Map<string, number>;
   blocks: Map<string, Block>;
-  /** This body's own diagram images and buttons, to their block. */
+  /** This body's own diagram images, buttons and source nodes, to their
+   *  block. */
   controls: WeakMap<Element, Block>;
   /** The block control that last held focus, kept across a re-parse that
-   *  removes it so the walk can hand focus back. */
-  focus: { key: string; control: "diagram" | "button" } | null;
+   *  removes it so the walk can hand focus back. A source node (an
+   *  overflowing `pre` takes focus) is one too: a re-parse replaces it. */
+  focus: { key: string; control: "diagram" | "button" | "source" } | null;
   /** The html object the blocks were walked from. */
   walked: { __html: string } | null;
   /** The `streaming` value the last run saw, so a run can tell the flip. */
   streamed: boolean;
   attached: boolean;
+  /** The body's image-viewer marking, as of the last run. */
+  markImage: (img: HTMLImageElement) => void;
 }
 
 const newInstance = (): Instance => ({
@@ -142,6 +148,7 @@ const newInstance = (): Instance => ({
   walked: null,
   streamed: false,
   attached: false,
+  markImage: () => undefined,
 });
 
 const NO_SUBSCRIPTION = () => () => undefined;
@@ -151,18 +158,45 @@ const NO_PALETTE = () => "";
 const isLive = (inst: Instance, block: Block) =>
   inst.blocks.get(block.key) === block;
 
-/** Puts the frame or the `pre` ahead of the button, as the view says. */
-function arrange(block: Block) {
+/** Whether `block` stands in the body as a drawing that hasn't broken. */
+const showsDrawing = (inst: Instance, block: Block) =>
+  block.shown &&
+  block.imageKey !== null &&
+  inst.verdicts.get(block.source)?.get(block.imageKey)?.state === "drawn";
+
+/** Puts the frame or the `pre` ahead of the button, as the view says; true
+ *  when it put the frame back. */
+function arrange(block: Block): boolean {
   const { element, frame, button, pre } = block;
-  if (element === null || frame === null || button === null) return;
+  if (element === null || frame === null || button === null) return false;
   const first: Record<View, Element> = { diagram: frame, source: pre };
   const lead = first[block.view];
   const other = first[OTHER_VIEW[block.view]];
   // The button never moves, so a focused one keeps focus.
   if (other.parentNode === element) other.remove();
-  if (lead.parentNode !== element) button.before(lead);
-  button.textContent = TOGGLE_LABEL[block.view];
+  const entered = lead.parentNode !== element;
+  if (entered) button.before(lead);
+  // Written only on a change: find in page recounts on every text mutation.
+  const label = TOGGLE_LABEL[block.view];
+  if (button.textContent !== label) button.textContent = label;
+  return entered && lead === frame;
 }
+
+/** Gives a diagram that just came back into the body the marks its load
+ *  gives it, when that load already fired: a load that fired while the frame
+ *  stood outside the body never reached the body's delegated listener. */
+function markIfLoaded(inst: Instance, img: HTMLImageElement) {
+  if (img.isConnected && img.complete && img.naturalWidth > 0)
+    inst.markImage(img);
+}
+
+/** Diagram images this module created, for the body's image viewer. Never an
+ *  attribute: a body's raw HTML can forge one. */
+const diagramImages = new WeakSet<HTMLImageElement>();
+
+/** Whether `img` is a diagram image this module drew. */
+export const isMermaidDiagram = (img: HTMLImageElement) =>
+  diagramImages.has(img);
 
 /** Where each key leaves an overflowing frame's scroll, from its current one. */
 const FRAME_SCROLL_KEYS: Partial<Record<string, (left: number) => number>> = {
@@ -190,10 +224,15 @@ function buildBlock(
   element.setAttribute(MERMAID_BLOCK_ATTR, "");
   const frame = document.createElement("div");
   frame.setAttribute(MERMAID_FRAME_ATTR, "");
+  // ph-no-capture: the image carries a third-party body's labels in its src and
+  // its title and description in attributes, which text masking never reaches;
+  // set before the frame enters the document, so replay only sees its box.
+  frame.className = "ph-no-capture";
   const img = document.createElement("img");
   img.addEventListener("error", () => onImageError(img));
   img.addEventListener("keydown", (e) => scrollFrameByKey(e, frame));
   frame.append(img);
+  diagramImages.add(img);
   const button = document.createElement("button");
   button.type = "button";
   // Stopped like CopyIconButton's click, so a host that activates on a click
@@ -202,7 +241,7 @@ function buildBlock(
     e.stopPropagation();
     if (!element.isConnected) return;
     block.view = OTHER_VIEW[block.view];
-    arrange(block);
+    if (arrange(block)) markIfLoaded(inst, img);
   });
   element.append(frame, button);
   Object.assign(block, { element, frame, img, button });
@@ -226,7 +265,12 @@ function showDiagram(
   const img = block.img as HTMLImageElement;
   // Rewriting an unchanged src would decode the image again.
   if (img.getAttribute("src") !== image.src) {
+    // The name is read on every focus, so it stays short; the description is
+    // an attribute (no node for find in page to count, no id to keep unique).
     img.alt = image.title ?? "Diagram";
+    if (image.description)
+      img.setAttribute("aria-description", image.description);
+    else img.removeAttribute("aria-description");
     // The attribute, never the property: `width` is an unsigned long that
     // truncates a fractional size and writes 0 under 1.
     img.setAttribute("width", String(image.width));
@@ -234,21 +278,48 @@ function showDiagram(
     img.src = image.src;
   }
   block.imageKey = paletteKey;
+  block.image = image;
+  let entered = false;
+  // Read before the swap: removing the focused node moves focus to the
+  // document before the node leaves it.
+  let focused = false;
   if (!block.shown && block.element) {
+    focused = block.pre.contains(document.activeElement);
     block.pre.replaceWith(block.element);
     block.shown = true;
+    entered = true;
   }
-  arrange(block);
+  if (arrange(block) || entered) markIfLoaded(inst, img);
+  // A source that scrolls sideways takes focus; what took its place keeps it.
+  if (focused) focusBlock(block, block.view === "diagram");
 }
 
-/** Puts the parse output back where the block was; focus inside the block
- *  lands on `root`. */
+/** Focuses the block's diagram while the image viewer's marks make it
+ *  focusable, else its button. */
+function focusBlock(block: Block, diagram: boolean) {
+  const { img, button } = block;
+  if (diagram && img?.isConnected && img.hasAttribute("data-lightbox"))
+    img.focus({ preventScroll: true });
+  else if (button?.isConnected) button.focus({ preventScroll: true });
+}
+
+/** Puts the parse output back where the block was, with no note. */
 function showPlain(
   block: Block,
   root: HTMLElement,
   rescueFocus: (home: HTMLElement) => void,
 ) {
   removeNote(block);
+  restorePre(block, root, rescueFocus);
+}
+
+/** Puts the parse output back where the block was, leaving its note where it
+ *  stands; focus inside the block lands on `root`. */
+function restorePre(
+  block: Block,
+  root: HTMLElement,
+  rescueFocus: (home: HTMLElement) => void,
+) {
   const { element, pre } = block;
   if (!block.shown || element === null) return;
   const focused = element.contains(document.activeElement);
@@ -263,7 +334,7 @@ function showFailed(
   root: HTMLElement,
   rescueFocus: (home: HTMLElement) => void,
 ) {
-  showPlain(block, root, rescueFocus);
+  restorePre(block, root, rescueFocus);
   if (block.note === null) {
     const note = document.createElement("div");
     note.setAttribute(MERMAID_NOTE_ATTR, "");
@@ -284,35 +355,55 @@ function showFailed(
 
 /** Hands focus back to the recorded control after a re-parse removed it: only
  *  when focus fell to the document, and the diagram only while the image
- *  viewer's marks make it focusable, else its block's button. */
-function landFocus(inst: Instance) {
+ *  viewer's marks make it focusable, else its block's button. A record whose
+ *  block is gone is dropped, so a returning source never takes focus later,
+ *  and the focus its removal dropped lands on `root`. A record outlives only
+ *  a removal of its control (focus that moved elsewhere ends it, a move to
+ *  the document once a microtask finds the control still there), so focus on
+ *  the document here is focus that removal dropped. */
+function landFocus(
+  inst: Instance,
+  root: HTMLElement,
+  rescueFocus: (home: HTMLElement) => void,
+) {
   const record = inst.focus;
+  if (record === null) return;
   const active = document.activeElement;
-  if (record === null || (active !== null && active !== document.body)) return;
+  const fell = active === null || active === document.body;
   const block = inst.blocks.get(record.key);
-  if (!block) return;
-  const { img, button } = block;
-  if (
-    record.control === "diagram" &&
-    img?.isConnected &&
-    img.hasAttribute("data-lightbox")
-  )
-    img.focus({ preventScroll: true });
-  else if (button?.isConnected) button.focus({ preventScroll: true });
+  if (!block) {
+    inst.focus = null;
+    if (fell) rescueFocus(root);
+    return;
+  }
+  if (!fell) return;
+  // One attempt per record, landed or not: a block with nothing focusable yet
+  // must not take focus at some later re-parse. A landing records itself
+  // afresh through its own `focusin`.
+  inst.focus = null;
+  // A source lands on what stands in its place, as a settle that swaps it does.
+  focusBlock(
+    block,
+    record.control === "source"
+      ? block.view === "diagram"
+      : record.control === "diagram",
+  );
 }
 
 /**
  * Draws this body's mermaid fences. A body without the marker text, or one
  * whose text may still change (`streaming`), subscribes to nothing and starts
- * no load. Each body owns the verdicts it paints from, so a shared cache
- * dropping an entry never sends a shown diagram back to code, and one body's
- * settle wakes only that body.
+ * no load; the second keeps only the drawings it already shows. Each body
+ * owns the verdicts it paints from, so a shared cache dropping an entry never
+ * sends a shown diagram back to code, and one body's settle wakes only that
+ * body.
  */
 export function useMermaidBlocks(
   bodyRef: RefObject<HTMLElement | null>,
   htmlProp: { __html: string },
   rescueFocus: (home: HTMLElement) => void,
   streaming: boolean,
+  markImage: (img: HTMLImageElement) => void,
 ): void {
   const hasMarker = htmlProp.__html.includes(MERMAID_SOURCE_ATTR);
   const active = hasMarker && !streaming;
@@ -333,9 +424,11 @@ export function useMermaidBlocks(
     if (instanceRef.current === null && !hasMarker && !streaming) return;
     const inst = (instanceRef.current ??= newInstance());
     inst.attached = true;
+    inst.markImage = markImage;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    // An `<Activity>` hide runs this too: it detaches the body and removes
-    // nothing, so the replayed setup paints from the map as it then is.
+    // An `<Activity>` hide runs this too: the body stays in the document and
+    // nothing is removed, so the setup replayed on show paints from the map as
+    // it then is.
     const cleanup = () => {
       inst.attached = false;
       clearTimeout(timer);
@@ -343,15 +436,14 @@ export function useMermaidBlocks(
     const flipped = inst.streamed && !streaming;
     inst.streamed = streaming;
 
-    if (streaming || !hasMarker) {
+    if (!hasMarker) {
       for (const block of inst.blocks.values())
         showPlain(block, root, rescueFocus);
       inst.blocks.clear();
       inst.walked = null;
-      if (!hasMarker) {
-        inst.verdicts.clear();
-        inst.firstSeen.clear();
-      }
+      landFocus(inst, root, rescueFocus);
+      inst.verdicts.clear();
+      inst.firstSeen.clear();
       return cleanup;
     }
 
@@ -370,7 +462,7 @@ export function useMermaidBlocks(
         if (!inst.firstSeen.has(source)) inst.firstSeen.set(source, now);
         const old = inst.blocks.get(key);
         if (old === undefined) {
-          next.set(key, {
+          const block: Block = {
             key,
             source,
             pre,
@@ -381,8 +473,11 @@ export function useMermaidBlocks(
             note: null,
             view: "diagram",
             imageKey: null,
+            image: null,
             shown: false,
-          });
+          };
+          inst.controls.set(pre, block);
+          next.set(key, block);
           continue;
         }
         // Re-attach what this body already built: the same image node (no new
@@ -394,6 +489,7 @@ export function useMermaidBlocks(
           if (oldPre.parentNode === old.element) oldPre.replaceWith(pre);
         }
         old.pre = pre;
+        inst.controls.set(pre, old);
         next.set(key, old);
       }
       inst.blocks = next;
@@ -402,6 +498,16 @@ export function useMermaidBlocks(
           inst.firstSeen.delete(source);
           inst.verdicts.delete(source);
         }
+    }
+
+    // While the text may still change, a drawing this body already shows stays
+    // as long as its fence reads the same; nothing is asked or newly drawn, so
+    // a fence still being written never draws.
+    if (streaming) {
+      for (const block of inst.blocks.values())
+        if (!showsDrawing(inst, block)) showPlain(block, root, rescueFocus);
+      if (rewalked) landFocus(inst, root, rescueFocus);
+      return cleanup;
     }
 
     // Read live, never captured at render: the snapshot only schedules this.
@@ -449,11 +555,17 @@ export function useMermaidBlocks(
     // now; a node this body no longer shows reports nothing.
     const onImageError = (img: HTMLImageElement) => {
       const block = inst.controls.get(img);
-      if (!block || !isLive(inst, block) || block.imageKey === null) return;
+      if (
+        !block ||
+        !isLive(inst, block) ||
+        block.imageKey === null ||
+        block.image === null
+      )
+        return;
       const forSource = inst.verdicts.get(block.source);
       if (!forSource) return;
       forSource.set(block.imageKey, { state: "failed" });
-      cacheFailedDiagram(block.source, block.imageKey);
+      cacheFailedDiagram(block.source, block.imageKey, block.image);
       if (inst.attached) setSettles((n) => n + 1);
     };
     for (const block of inst.blocks.values()) {
@@ -471,7 +583,7 @@ export function useMermaidBlocks(
         showPlain(block, root, rescueFocus);
       else removeNote(block);
     }
-    if (rewalked) landFocus(inst);
+    if (rewalked) landFocus(inst, root, rescueFocus);
     if (wait !== Number.POSITIVE_INFINITY)
       timer = setTimeout(() => {
         if (inst.attached) setSettles((n) => n + 1);
@@ -479,10 +591,18 @@ export function useMermaidBlocks(
     return cleanup;
   }, [htmlProp, paletteKey, settles, streaming]);
 
+  // Every commit, not only the paint's: a toggle press reads the marking of
+  // the latest render.
+  useLayoutEffect(() => {
+    if (instanceRef.current) instanceRef.current.markImage = markImage;
+  });
+
   // The focus record: which block control holds focus, so a re-parse that
-  // removes it can hand focus back. A `focusout` toward another element or a
-  // press outside the recorded controls clears it; a `focusout` with no
-  // destination (a removed node's) leaves it.
+  // removes it can hand focus back. A `focusout` toward another element, or a
+  // press outside the recorded controls, clears it. A `focusout` toward the
+  // document clears it only if its node is still in the document a microtask
+  // later, so a removal keeps it; the window losing focus, which leaves the
+  // control the active element, keeps it too.
   useEffect(() => {
     const root = bodyRef.current;
     if (!hasMarker || !root) return;
@@ -498,7 +618,9 @@ export function useMermaidBlocks(
       if (
         block &&
         target instanceof Node &&
-        (block.img?.contains(target) || block.button?.contains(target))
+        (block.img?.contains(target) ||
+          block.button?.contains(target) ||
+          block.pre.contains(target))
       )
         return;
       clear();
@@ -507,14 +629,27 @@ export function useMermaidBlocks(
       const target = e.target;
       const block = target instanceof Element && inst.controls.get(target);
       if (!block || !isLive(inst, block)) return;
-      inst.focus = {
-        key: block.key,
-        control: target === block.img ? "diagram" : "button",
-      };
+      let control: "diagram" | "button" | "source" = "button";
+      if (target === block.img) control = "diagram";
+      else if (target === block.pre) control = "source";
+      inst.focus = { key: block.key, control };
       doc.addEventListener("pointerdown", onPress, true);
     };
     const onFocusOut = (e: FocusEvent) => {
-      if (e.relatedTarget !== null) clear();
+      const target = e.target;
+      if (e.relatedTarget !== null) {
+        clear();
+        return;
+      }
+      // Chromium blurs a focused node it removes while the node is still
+      // connected, so the verdict waits for a microtask: a removal by the
+      // commit (whose walk reads the record) has happened by then. A newer
+      // record, or a press's clear, settles it first.
+      if (!(target instanceof Node) || doc.activeElement === target) return;
+      const record = inst.focus;
+      queueMicrotask(() => {
+        if (inst.focus === record && target.isConnected) clear();
+      });
     };
     root.addEventListener("focusin", onFocusIn, true);
     root.addEventListener("focusout", onFocusOut, true);

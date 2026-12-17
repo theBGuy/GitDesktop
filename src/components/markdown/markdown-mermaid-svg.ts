@@ -4,11 +4,37 @@ export interface DiagramImage {
   width: number;
   height: number;
   title: string | null;
+  /** The authored accessibility description as plain text, when there is one. */
+  description?: string;
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 // The root's leading children that draw nothing: the background goes after them.
 const UNDRAWN = new Set(["title", "desc", "style", "defs"]);
+
+/** Longest description carried, in code points: it is read out with the
+ *  image, so a long one is cut rather than read whole. */
+export const DIAGRAM_DESCRIPTION_MAX = 300;
+
+/** Every `@keyframes` name mermaid's own stylesheets define. */
+export const MERMAID_KEYFRAMES = ["dash", "edge-animation-frame"] as const;
+
+/**
+ * Stills author-animated edges under reduced motion; the page's CSS never
+ * reaches inside an image. Author CSS arrives only as declarations (a
+ * `classDef` rule mermaid inserts one by one, or a `style` attribute), never
+ * as an at-rule, so the layered `!important` beats any rule it writes, and
+ * the emptied keyframes, defined last, still any inline `!important`
+ * animation, which can only name mermaid's keyframes. Module text only.
+ */
+export const REDUCED_MOTION_CSS = `@media (prefers-reduced-motion: reduce) { ${MERMAID_KEYFRAMES.map((name) => `@keyframes ${name} {}`).join(" ")} } @layer reduced-motion { @media (prefers-reduced-motion: reduce) { * { animation: none !important; } } }`;
+
+/** The authored description as one line of plain text, or none when empty. */
+function plainDescription(text: string): string | undefined {
+  const flat = text.replace(/\s+/g, " ").trim();
+  const cut = Array.from(flat).slice(0, DIAGRAM_DESCRIPTION_MAX).join("");
+  return cut.trimEnd() || undefined;
+}
 
 /**
  * Turns mermaid's SVG string into an image. The string is an HTML
@@ -57,11 +83,22 @@ export function diagramImageFromSvg(
   )
     before = before.nextSibling;
   root.insertBefore(rect, before);
+  // Last in the root, after mermaid's own stylesheets: a later keyframes
+  // definition of the same name wins.
+  const still = doc.createElementNS(SVG_NS, "style");
+  still.textContent = REDUCED_MOTION_CSS;
+  root.append(still);
 
   let title: string | null = null;
   for (const child of root.children)
     if (child.localName === "title") {
       title = child.textContent?.trim() || null;
+      break;
+    }
+  let description: string | undefined;
+  for (const child of root.children)
+    if (child.localName === "desc") {
+      description = plainDescription(child.textContent ?? "");
       break;
     }
 
@@ -71,5 +108,6 @@ export function diagramImageFromSvg(
     width,
     height,
     title,
+    ...(description ? { description } : {}),
   };
 }

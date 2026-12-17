@@ -808,6 +808,7 @@ export function CreateLocalPrDialog({
                   placeholder="Describe what changed and why"
                   rows={7}
                   readOnly={isSubmitting}
+                  streaming={generating}
                   longForm
                   expand={expand.editor}
                   actions={

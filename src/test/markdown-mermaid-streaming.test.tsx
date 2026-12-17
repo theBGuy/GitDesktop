@@ -148,12 +148,42 @@ describe("a streaming body", () => {
     expect(diagramsIn(view.container)).toHaveLength(1);
   });
 
-  it("puts a built block back to code when the flag rises", async () => {
+  it("keeps a drawn block when the flag rises over its unchanged fence", async () => {
     const source = fresh();
     const view = renderWithClient(<Markdown>{fence(source)}</Markdown>);
     await settle();
-    expect(diagramsIn(view.container)).toHaveLength(1);
+    const [img] = diagramsIn(view.container);
     view.rerender(<Markdown streaming>{fence(source)}</Markdown>);
+    expect(diagramsIn(view.container)).toEqual([img]);
+    // A fence being written after it stays code, however long it pauses.
+    const growing = `${fence(source)}\n\n${"```"}mermaid\ngraph TD\n  A`;
+    view.rerender(<Markdown streaming>{growing}</Markdown>);
+    await quietPeriods();
+    expect(diagramsIn(view.container)).toEqual([img]);
+    expect(
+      view.container.querySelectorAll("pre[data-mermaid-source]"),
+    ).toHaveLength(1);
+    expect(engine).toHaveBeenCalledTimes(1);
+  });
+
+  it("puts a drawn block back to code when its fence changes while streaming", async () => {
+    const source = fresh();
+    const view = renderWithClient(<Markdown>{fence(source)}</Markdown>);
+    await settle();
+    view.rerender(<Markdown streaming>{fence(`${source}\n  Z`)}</Markdown>);
+    expect(view.container.querySelector("[data-mermaid-block]")).toBeNull();
+    expect(
+      view.container.querySelector("pre[data-mermaid-source]"),
+    ).not.toBeNull();
+  });
+
+  it("holds a drawn fence that leaves and comes back while streaming", async () => {
+    const source = fresh();
+    const view = renderWithClient(<Markdown>{fence(source)}</Markdown>);
+    await settle();
+    view.rerender(<Markdown streaming>{fence(fresh())}</Markdown>);
+    view.rerender(<Markdown streaming>{fence(source)}</Markdown>);
+    await quietPeriods();
     expect(view.container.querySelector("[data-mermaid-block]")).toBeNull();
     expect(
       view.container.querySelector("pre[data-mermaid-source]"),

@@ -133,7 +133,7 @@ export function DebugJobDialog({
               {logsError ? (
                 <p className="text-xs text-muted-foreground">{logsError}</p>
               ) : text.trim() ? (
-                <Markdown>{text}</Markdown>
+                <Markdown streaming={generating}>{text}</Markdown>
               ) : busy ? (
                 <p className="flex items-center gap-2 text-xs text-muted-foreground">
                   <Spinner className="size-3" />

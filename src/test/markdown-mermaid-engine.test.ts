@@ -128,6 +128,31 @@ describe("mermaidSiteConfig", () => {
       archEdgeColor: stroke,
       archEdgeArrowColor: stroke,
       archGroupBorderColor: stroke,
+      taskBkgColor: "#171717",
+      activeTaskBkgColor: "#262626",
+      doneTaskBkgColor: "#0a0a0a",
+      critBkgColor: "#171717",
+      excludeBkgColor: "#262626",
+      altSectionBkgColor: "#0a0a0a",
+      activeTaskBorderColor: scale[0],
+      doneTaskBorderColor: stroke,
+      critBorderColor: scale[5],
+      taskTextColor: "#fafafa",
+      taskTextDarkColor: "#fafafa",
+      taskTextOutsideColor: "#fafafa",
+      taskTextClickableColor: "#fafafa",
+      vertLineColor: stroke,
+      sequenceNumberColor: "#0a0a0a",
+      cynefin: {
+        complexBg: "#262626",
+        complicatedBg: "#171717",
+        chaoticBg: "#171717",
+        clearBg: "#262626",
+        confusionBg: "#0a0a0a",
+      },
+      wardleyEvolutionColor: stroke,
+      wardley: { evolutionStroke: stroke },
+      radar: { graticuleColor: "#232323" },
     });
     const vars = mermaidSiteConfig(PALETTE).themeVariables;
     expect(vars.pie12).toBe(scale[11]);
@@ -196,7 +221,7 @@ describe("sweepMermaidLeftovers", () => {
       child("katex-temp"),
       ...keep,
     );
-    sweepMermaidLeftovers("rx");
+    sweepMermaidLeftovers("rx", new Set(keep));
     expect(Array.from(document.body.children)).toEqual(keep);
     expect(nested.isConnected).toBe(true);
   });

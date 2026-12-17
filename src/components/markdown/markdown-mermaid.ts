@@ -1,4 +1,4 @@
-import { renderMermaidSvg } from "./markdown-mermaid-engine";
+import { MermaidBusyError, renderMermaidSvg } from "./markdown-mermaid-engine";
 import type { MermaidPalette } from "./markdown-mermaid-palette";
 import { type DiagramImage, diagramImageFromSvg } from "./markdown-mermaid-svg";
 
@@ -63,6 +63,9 @@ export function requestDiagram(
   } catch (e) {
     rendered = Promise.reject(e);
   }
+  // A refusal while another render is stuck says nothing about this source, so
+  // it stays out of the warm cache and a later mount asks again.
+  let refused = false;
   const settled = rendered
     .then(
       (svg): DiagramVerdict => {
@@ -73,10 +76,13 @@ export function requestDiagram(
           return FAILED;
         }
       },
-      () => FAILED,
+      (e: unknown) => {
+        refused = e instanceof MermaidBusyError;
+        return FAILED;
+      },
     )
     .then((verdict) => {
-      remember(key, verdict);
+      if (!refused) remember(key, verdict);
       inFlight.delete(key);
       return verdict;
     });
@@ -84,7 +90,16 @@ export function requestDiagram(
   return settled;
 }
 
-/** Records a source that drew but whose image doesn't decode. */
-export function cacheFailedDiagram(source: string, paletteKey: string): void {
-  remember(keyOf(source, paletteKey), FAILED);
+/** Records that `image`, drawn for a source, doesn't decode: only while the
+ *  cached verdict is still that drawing, so a late error from an evicted
+ *  render never fails a newer one. */
+export function cacheFailedDiagram(
+  source: string,
+  paletteKey: string,
+  image: DiagramImage,
+): void {
+  const key = keyOf(source, paletteKey);
+  const cached = warm.get(key);
+  if (cached?.state === "drawn" && cached.image === image)
+    remember(key, FAILED);
 }

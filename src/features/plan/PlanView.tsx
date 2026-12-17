@@ -369,11 +369,19 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
               <span>{error}</span>
             </div>
           ) : run.segments?.length ? (
-            <AgentTranscript segments={run.segments} baseDir={repoPath} />
+            <AgentTranscript
+              segments={run.segments}
+              baseDir={repoPath}
+              streaming={generating}
+            />
           ) : text ? (
             // Reloaded plan (segments are in-memory) — render the saved prose.
             <div className="text-xs leading-relaxed">
-              <AgentNarration text={text} baseDir={repoPath} />
+              <AgentNarration
+                text={text}
+                baseDir={repoPath}
+                streaming={generating}
+              />
             </div>
           ) : (
             <p className="text-xs text-muted-foreground">Starting…</p>

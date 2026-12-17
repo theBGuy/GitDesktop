@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanup, fireEvent } from "@testing-library/react";
+import { cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Markdown } from "@/components/markdown/markdown";
 import { MERMAID_MAX_SOURCE_CHARS } from "@/components/markdown/markdown-mermaid";
@@ -124,6 +124,53 @@ describe("the view switch", () => {
     expect(engine).toHaveBeenCalledTimes(1);
   });
 
+  it("opens a diagram whose load fired while its source showed", async () => {
+    const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
+    await settle();
+    const [img] = diagramsIn(view.container);
+    const [button] = buttonsIn(view.container);
+    fireEvent.click(button);
+    expect(img.isConnected).toBe(false);
+    Object.defineProperty(img, "complete", { value: true });
+    loadAsViewerImage(img);
+    fireEvent.click(button);
+    expect(img.isConnected).toBe(true);
+    vi.useRealTimers();
+    img.focus();
+    expect(document.activeElement).toBe(img);
+    fireEvent.keyDown(img, { key: "Enter" });
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+  });
+
+  it("rings the button on keyboard focus as the app's Button does", () => {
+    const css = readFileSync(
+      join(process.cwd(), "src/components/markdown/markdown-mermaid.css"),
+      "utf8",
+    );
+    const rule = css.match(
+      /\[data-mermaid-block\] > button:focus-visible \{([^}]*)\}/,
+    )?.[1];
+    expect(rule?.replace(/\s+/g, " ")).toContain(
+      "box-shadow: inset 0 0 0 1px var(--ring), 0 0 0 1px color-mix(in oklab, var(--ring) 50%, transparent);",
+    );
+    // The ring clears the text by inline padding, which a negative start
+    // margin offsets: the text starts 0.125rem in, and the row keeps its height.
+    const base = css
+      .match(/\[data-mermaid-block\] > button \{([^}]*)\}/)?.[1]
+      ?.replace(/\/\*[\s\S]*?\*\//g, "");
+    const rem = (prop: string) =>
+      new RegExp(`\\s${prop}:\\s*([^;]+);`)
+        .exec(base ?? "")?.[1]
+        .trim()
+        .split(/\s+/)
+        .map((v) => (v === "0" ? 0 : Number(v.replace(/rem$/, ""))));
+    const [block, inline] = rem("padding") ?? [];
+    const [start] = rem("margin-inline-start") ?? [];
+    expect(block).toBe(0);
+    expect(inline).toBeGreaterThanOrEqual(0.25);
+    expect(start + inline).toBe(0.125);
+  });
+
   it("puts the diagram ahead of the button in tab order", async () => {
     const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
     await settle();
@@ -136,6 +183,49 @@ describe("the view switch", () => {
       bodyOf(view.container).querySelectorAll<HTMLElement>("img, button"),
     );
     expect(stops).toEqual([img, button]);
+  });
+});
+
+describe("session replay", () => {
+  it("blocks the drawing's frame from before its image has a src or enters the body", async () => {
+    const blockedAtSrc: boolean[] = [];
+    const desc = Object.getOwnPropertyDescriptor(
+      HTMLImageElement.prototype,
+      "src",
+    ) as PropertyDescriptor;
+    vi.spyOn(HTMLImageElement.prototype, "src", "set").mockImplementation(
+      function (this: HTMLImageElement, value: string) {
+        blockedAtSrc.push(
+          this.closest("[data-mermaid-frame]")?.classList.contains(
+            "ph-no-capture",
+          ) ?? false,
+        );
+        desc.set?.call(this, value);
+      },
+    );
+    const classWrites: MutationRecord[] = [];
+    const watch = new MutationObserver((r) => classWrites.push(...r));
+    const source = fresh();
+    const view = renderWithClient(<Markdown>{fence(source)}</Markdown>);
+    watch.observe(bodyOf(view.container), {
+      attributes: true,
+      attributeFilter: ["class"],
+      subtree: true,
+    });
+    await settle();
+    classWrites.push(...watch.takeRecords());
+    watch.disconnect();
+    const [img] = diagramsIn(view.container);
+    const frame = img.parentElement as HTMLElement;
+    expect(blockedAtSrc).toEqual([true]);
+    expect(frame.classList.contains("ph-no-capture")).toBe(true);
+    // Never added once the frame stood in the body.
+    expect(classWrites.filter((r) => r.target === frame)).toEqual([]);
+    // Its box is the drawing's alone: the button and the body stay recorded.
+    expect(frame.parentElement?.classList.contains("ph-no-capture")).toBe(
+      false,
+    );
+    expect(bodyOf(view.container).closest(".ph-no-capture")).toBeNull();
   });
 });
 
@@ -249,6 +339,46 @@ describe("the failed state", () => {
   });
 });
 
+describe("a settle elsewhere in the body", () => {
+  it("writes no label and moves no note it already placed", async () => {
+    const drawn = fresh();
+    const broken = fresh();
+    const late = fresh();
+    const lateRender = deferred<string>();
+    engine.mockImplementation((source) => {
+      if (source === broken) return Promise.reject(new Error("bad"));
+      if (source === late) return lateRender.promise;
+      return Promise.resolve(MERMAID_SVG);
+    });
+    const view = renderWithClient(
+      <Markdown>{[drawn, broken, late].map(fence).join("\n\n")}</Markdown>,
+    );
+    await settle();
+    const [button] = buttonsIn(view.container);
+    const [note] = notesIn(view.container);
+    expect(button.textContent).toBe("Show source");
+    const records: MutationRecord[] = [];
+    const watch = new MutationObserver((r) => records.push(...r));
+    watch.observe(bodyOf(view.container), {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+    lateRender.resolve(MERMAID_SVG);
+    await flush();
+    records.push(...watch.takeRecords());
+    watch.disconnect();
+    expect(diagramsIn(view.container)).toHaveLength(2);
+    expect(notesIn(view.container)).toEqual([note]);
+    const touched = records.filter(
+      (r) =>
+        button.contains(r.target) ||
+        [...r.removedNodes, ...r.addedNodes].includes(note),
+    );
+    expect(touched).toEqual([]);
+  });
+});
+
 describe("propagation", () => {
   it("keeps the button's click from every ancestor, but not its keys", async () => {
     const onClick = vi.fn();
@@ -342,7 +472,7 @@ describe("focus across a re-parse", () => {
     }
   });
 
-  it("lands nowhere when the focused block's source changed", async () => {
+  it("lands on the body when the focused block's source changed", async () => {
     const { view, button } = await drawnWithLink();
     // The new source is already drawn, so its block has a button to land on.
     const next = fresh();
@@ -354,6 +484,65 @@ describe("focus across a re-parse", () => {
     const buttons = buttonsIn(view.container);
     expect(buttons).toHaveLength(1);
     expect(buttons).not.toContain(button);
+    expect(document.activeElement).toBe(bodyOf(view.container));
+  });
+
+  /** Two drawn fences, A then B, with a re-parse that shows `which`. */
+  async function twoDrawn() {
+    const a = fresh();
+    const b = fresh();
+    const text = (which: string[]) => which.map(fence).join("\n\nMid.\n\n");
+    const view = renderWithClient(<Markdown>{text([a, b])}</Markdown>);
+    await settle();
+    const show = (which: string[]) =>
+      view.rerender(<Markdown>{text(which)}</Markdown>);
+    return { view, a, b, show };
+  }
+
+  it("lands a removed block's focus on the body while another block stays", async () => {
+    const { view, b, show } = await twoDrawn();
+    const [buttonA, buttonB] = buttonsIn(view.container);
+    buttonA.focus();
+    show([b]);
+    expect(buttonsIn(view.container)).toEqual([buttonB]);
+    expect(document.activeElement).toBe(bodyOf(view.container));
+  });
+
+  it("takes no focus for a removed block whose control focus had left for the page", async () => {
+    const { view, b, show } = await twoDrawn();
+    const [buttonA] = buttonsIn(view.container);
+    buttonA.focus();
+    buttonA.blur();
+    expect(document.activeElement).toBe(document.body);
+    // The blur's verdict waits a microtask; the control is still there then.
+    await Promise.resolve();
+    show([b]);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("lands focus on the body when the removal itself blurs the control first", async () => {
+    const { view, b, show } = await twoDrawn();
+    const [buttonA] = buttonsIn(view.container);
+    buttonA.focus();
+    // Chromium's removal: focus leaves for the page while the control is
+    // still connected, then the commit removes it, all in one task.
+    buttonA.blur();
+    show([b]);
+    expect(document.activeElement).toBe(bodyOf(view.container));
+  });
+
+  it("forgets a removed block, so its source returning takes no focus", async () => {
+    const { view, a, b, show } = await twoDrawn();
+    const [buttonA] = buttonsIn(view.container);
+    buttonA.focus();
+    show([b]);
+    const body = bodyOf(view.container);
+    expect(document.activeElement).toBe(body);
+    // Focus leaves with no destination, which keeps any record that survived.
+    body.blur();
+    expect(document.activeElement).toBe(document.body);
+    show([a, b]);
+    expect(buttonsIn(view.container)).toHaveLength(2);
     expect(document.activeElement).toBe(document.body);
   });
 
@@ -435,6 +624,95 @@ describe("a settle that lands mid-toggle", () => {
     expect(img.getAttribute("width")).toBe("99");
     expect(sourcePre(view.container)).toBeNull();
     expect(notesIn(view.container)).toHaveLength(0);
+  });
+});
+
+describe("a source holding focus when its diagram settles", () => {
+  /** An overflowing `pre` takes focus in Chromium; jsdom needs a tab stop. */
+  function focusSource(root: ParentNode) {
+    const pre = sourcePre(root) as HTMLElement;
+    pre.tabIndex = 0;
+    pre.focus();
+    expect(document.activeElement).toBe(pre);
+    return pre;
+  }
+
+  it("hands focus to the block's button while the new diagram can't be opened", async () => {
+    const held = deferred<string>();
+    engine.mockImplementationOnce(() => held.promise);
+    const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
+    await settle();
+    const pre = focusSource(view.container);
+    held.resolve(MERMAID_SVG);
+    await flush();
+    expect(pre.isConnected).toBe(false);
+    expect(diagramsIn(view.container)).toHaveLength(1);
+    expect(document.activeElement).toBe(buttonsIn(view.container)[0]);
+  });
+
+  it.each([false, true])(
+    "hands focus to the block when one commit re-parses its source and draws it from a warm cache (removal blurs first: %s)",
+    async (blurs) => {
+      const source = fresh();
+      const warm = renderWithClient(<Markdown>{fence(source)}</Markdown>);
+      await settle();
+      warm.unmount();
+      const view = renderWithClient(
+        <Markdown streaming>{fence(source)}</Markdown>,
+      );
+      const pre = focusSource(view.container);
+      // The text finishes with more prose: the re-parse replaces the
+      // focused node before the walk sees the new one. Chromium blurs a
+      // removed node while it is still connected, in the same task.
+      if (blurs) pre.blur();
+      view.rerender(<Markdown>{`${fence(source)}\n\nMore prose.`}</Markdown>);
+      expect(pre.isConnected).toBe(false);
+      expect(diagramsIn(view.container)).toHaveLength(1);
+      expect(document.activeElement).toBe(buttonsIn(view.container)[0]);
+    },
+  );
+
+  it("spends a landing that found nothing, so a later re-parse takes no focus", async () => {
+    const held = deferred<string>();
+    engine.mockImplementationOnce(() => held.promise);
+    const source = fresh();
+    const text = (intro: string) => `${intro}\n\n${fence(source)}`;
+    const view = renderWithClient(<Markdown>{text("One.")}</Markdown>);
+    await settle();
+    expect(engine).toHaveBeenCalledTimes(1);
+    const pre = focusSource(view.container);
+    // The block has no control yet: the landing finds nothing to focus.
+    view.rerender(<Markdown>{text("Two.")}</Markdown>);
+    expect(pre.isConnected).toBe(false);
+    expect(buttonsIn(view.container)).toHaveLength(0);
+    expect(document.activeElement).toBe(document.body);
+    held.resolve(MERMAID_SVG);
+    await flush();
+    expect(diagramsIn(view.container)).toHaveLength(1);
+    expect(document.activeElement).toBe(document.body);
+    view.rerender(<Markdown>{text("Three.")}</Markdown>);
+    expect(buttonsIn(view.container)).toHaveLength(1);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("hands focus to the diagram when its image is a viewer image", async () => {
+    const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
+    await settle();
+    const [img] = diagramsIn(view.container);
+    Object.defineProperty(img, "complete", { value: true });
+    loadAsViewerImage(img);
+    const dark = deferred<string>();
+    engine.mockImplementationOnce(() => dark.promise);
+    document.documentElement.className = "dark";
+    await flush();
+    img.dispatchEvent(new Event("error"));
+    await flush();
+    focusSource(view.container);
+    dark.resolve(MERMAID_SVG.replace("123.5 70", "99 70"));
+    await flush();
+    expect(diagramsIn(view.container)).toEqual([img]);
+    expect(img.hasAttribute("data-lightbox")).toBe(true);
+    expect(document.activeElement).toBe(img);
   });
 });
 

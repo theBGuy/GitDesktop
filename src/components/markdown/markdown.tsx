@@ -96,6 +96,7 @@ import {
   unitNeedsWalk,
 } from "./markdown-images";
 import {
+  isMermaidDiagram,
   MERMAID_CODE_CLASS,
   MERMAID_SOURCE_ATTR,
   useMermaidBlocks,
@@ -192,9 +193,9 @@ md.use({
     },
   },
 });
-/** The bodies' own sanitizer. A library sharing the default DOMPurify instance
- *  can add permanent hooks to it (mermaid does, on its first label sanitize),
- *  and a body's sanitize must run only the hooks this module installs. */
+/** The bodies' own sanitizer, so a body's sanitize runs only the hooks this
+ *  module installs: a hook another user of the shared DOMPurify instance adds,
+ *  mermaid included, never reaches it. */
 const purify = DOMPurify(window);
 // No body element may carry the id `cy`: mermaid's architecture renderer draws
 // into the document's first `#cy`, and a body committing between the engine's
@@ -354,7 +355,9 @@ const LIGHTBOX_MIN_PX = 48;
  *  one in a `<summary>` belongs to the disclosure, whose toggle the viewer's own
  *  `preventDefault` would swallow, one inside a collapsed `<details>` isn't on
  *  screen to be opened or navigated past, and an image that hasn't loaded (or
- *  failed) reports 0 for both axes, which the floor rejects on its own. */
+ *  failed) reports 0 for both axes, which the floor rejects on its own. A
+ *  diagram the body drew skips the floor, never the load: however small, it
+ *  is the fence's content, not a badge, and the guide promises it opens. */
 function isLightboxImage(img: HTMLImageElement): boolean {
   if (
     img.closest("a") ||
@@ -362,6 +365,8 @@ function isLightboxImage(img: HTMLImageElement): boolean {
     img.closest("details:not([open])")
   )
     return false;
+  if (isMermaidDiagram(img))
+    return img.naturalWidth > 0 && img.naturalHeight > 0;
   return (
     img.naturalWidth >= LIGHTBOX_MIN_PX && img.naturalHeight >= LIGHTBOX_MIN_PX
   );
@@ -518,9 +523,15 @@ function toLightboxImage(img: HTMLImageElement, owns: Owns): LightboxImage {
     shown.raw === null
       ? null
       : hostedWebUrl(shown.raw, undefined, undefined, owns);
+  // Only a drawing this body painted: a body's own image keeps the attribute
+  // through the sanitizer.
+  const description = isMermaidDiagram(img)
+    ? img.getAttribute("aria-description")
+    : null;
   return {
     src: shown.url,
     alt: img.alt,
+    ...(description ? { description } : {}),
     ...(label === null ? {} : { label }),
     ...(webUrl === null ? {} : { webUrl }),
     naturalWidth: img.naturalWidth,
@@ -1421,7 +1432,16 @@ export function Markdown({
   }));
   const cardId = useId();
   const bodyRef = useRef<HTMLDivElement>(null);
-  useMermaidBlocks(bodyRef, htmlProp, rescueFocus, streaming);
+  // A drawn diagram that comes back into the body already loaded gets the
+  // marks its `load` would have given it here.
+  const markDiagram = (img: HTMLImageElement) => {
+    const root = bodyRef.current;
+    if (root)
+      reconcileLightboxImage(img, root, (v) =>
+        ownsImageUrl(v, hostedHost ?? null),
+      );
+  };
+  useMermaidBlocks(bodyRef, htmlProp, rescueFocus, streaming, markDiagram);
   // Null is closed. The viewer copies src strings rather than nodes, so this
   // holds nothing a re-parse could detach; retaining the last set keeps the
   // close fade from playing over an empty field.

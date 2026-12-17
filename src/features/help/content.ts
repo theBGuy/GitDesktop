@@ -876,9 +876,10 @@ the last list up, with a line above it saying it couldn't refresh.
   it was. A very large file keeps the changes-only view.
 - **Markdown preview** — markdown and MDX diffs add a **Raw / Preview** toggle to the
   diff toolbar. **Preview** renders the file's new version as formatted prose
-  (headings, tables, highlighted code fences, mermaid flowcharts), so a docs change reads the way it will
-  ship, and frontmatter (an unbroken leading \`---\` or \`+++\` block) stays out of the
-  render. Images stored in the repository render from the version being previewed.
+  (headings, tables, highlighted code fences, mermaid flowcharts), so a docs change
+  reads the way it will ship, and frontmatter (an unbroken leading \`---\` or \`+++\`
+  block) stays out of the render. Images stored in the repository render from the
+  version being previewed.
   MDX renders approximately: components and expressions appear as plain text.
   **Raw** stays the default for every file. The toggle appears on the working tree,
   commit details, stashes, an agent session's worktree changes, a file's history, and
@@ -2292,8 +2293,10 @@ block's text, and **Show diagram** swaps back. Click the diagram, or move to it 
 like any image in the body, with the same **Fit** / **100%** toggle. A diagram wider
 than the page scrolls sideways in place, so its labels stay readable. A block that can't
 be drawn stays a code block with a **Diagram · couldn't be drawn** note under it.{{ai}}
-In an agent session a diagram is drawn when the reply finishes; until then its block
-shows as code.{{/ai}} Find in page searches a diagram's source while the source is
+While AI-written text is still arriving (an agent's reply, a review, a generated
+description), a diagram block in it that is new or still changing shows as code until
+the text finishes; one already drawn stays drawn while its source is unchanged.{{/ai}}
+Where find in page is available, it searches a diagram's source while the source is
 showing, not the labels inside the drawing.
 
 A description box in a dialog that creates an issue, pull request, discussion, Jira

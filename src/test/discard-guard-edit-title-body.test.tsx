@@ -68,6 +68,8 @@ interface HostProps {
   noun?: Noun | null;
   /** Present: a host Generate that writes this description. */
   generated?: string;
+  /** The host's generator is still writing the description. */
+  generating?: boolean;
 }
 
 const handle: { edit: ReturnType<typeof useEditTitleBody> | undefined } = {
@@ -82,6 +84,7 @@ function Host({
   fresh,
   noun = "issue",
   generated,
+  generating,
 }: HostProps) {
   const edit = useEditTitleBody({
     onSave: (value) => save(value),
@@ -102,6 +105,7 @@ function Host({
       discardNoun={noun ?? undefined}
       description="Updates the issue."
       onGenerate={generate}
+      generating={generating}
       bodyActions={
         generate && (
           <button type="button" onClick={generate}>
@@ -627,5 +631,29 @@ describe("a save still running", () => {
       "The issue keeps its current title and description.",
     );
     expect(asked).not.toHaveTextContent("already being saved");
+  });
+});
+
+describe("Preview of a description the AI is still writing", () => {
+  const FENCE = "```";
+  const body = `Intro.\n\n${FENCE}mermaid\nflowchart LR\n  A --> B\n${FENCE}\n`;
+  const preview = () =>
+    (dialog() as HTMLElement).querySelector(".markdown-body") as HTMLElement;
+
+  // Control: drop `streaming={generating}` from the body field; first
+  // failure: the diagram's note shows while the run still writes.
+  it("holds a diagram fence as code until the run settles", async () => {
+    const user = userEvent.setup();
+    const view = mount({ generating: true });
+    open({ title: "Seven", body });
+    await user.click(inDialog("button", "Preview"));
+    expect(preview().querySelector("pre[data-mermaid-source]")).not.toBeNull();
+    expect(preview().querySelector("[data-mermaid-note]")).toBeNull();
+    // No palette tokens in this document: a finished text settles at once as
+    // a diagram that couldn't be drawn, which is the hold's end made visible.
+    view.rerender({ generating: false });
+    await waitFor(() =>
+      expect(preview().querySelector("[data-mermaid-note]")).not.toBeNull(),
+    );
   });
 });
