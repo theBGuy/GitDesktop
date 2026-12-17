@@ -1,6 +1,7 @@
 // The sidebarTabs, sidebarTabPosition and sidebarTabNames settings: outside the
 // bulk settings form, and applied through a field-only patch whose failure
-// restores only that field, and only while no newer apply has started.
+// restores only that field. The sidebarTabs suite also pins overlapping writes:
+// an older write's failure leaves a newer pick in place, pending or landed.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";

@@ -9,13 +9,18 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RepositoryView } from "@/features/repository/RepositoryView";
-import { formatBinding } from "@/lib/hotkeys/binding";
+import {
+  bindingToAriaKeyshortcuts,
+  formatBinding,
+} from "@/lib/hotkeys/binding";
+import { effectiveBindings } from "@/lib/hotkeys/default-binding";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import {
   type AppSettings,
@@ -24,7 +29,11 @@ import {
   saveSettingsPatch,
 } from "@/lib/settings/api";
 import { settingsKeys } from "@/lib/settings/queries";
-import type { SidebarTabPosition, SidebarTabs } from "@/lib/sidebar-tabs";
+import {
+  type SidebarTabPosition,
+  type SidebarTabs,
+  sidebarTabDef,
+} from "@/lib/sidebar-tabs";
 import {
   type ActiveRun,
   taskFolderKey,
@@ -104,6 +113,8 @@ vi.mock("@/features/repository/WorktreeRemovalBanner", stub);
 const A = "C:/Repos/A";
 const openSettings = vi.fn();
 let client: QueryClient;
+/** What disk holds: the mount's seed, then every save's patch over it. */
+let stored: AppSettings = structuredClone(DEFAULT_SETTINGS);
 
 /** Every tab in the default bar, pinned first, then the groups. */
 const DEFAULT_ORDER: RepoTab[] = [
@@ -141,8 +152,9 @@ function mount(opts: {
     hotkeys: opts.hotkeys ?? {},
     ...(opts.tabs === undefined ? {} : { sidebarTabs: opts.tabs }),
   };
+  stored = structuredClone(settings);
   vi.mocked(loadSettings).mockImplementation(async () =>
-    structuredClone(settings),
+    structuredClone(stored),
   );
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(settingsKeys.settings, settings);
@@ -194,11 +206,37 @@ const groupTabs = (name: string) =>
   ].map((b) => b.getAttribute("data-rail-tab"));
 const stops = () =>
   tabButtons().filter((b) => b.getAttribute("tabindex") === "0");
+const rowTab = (name: string) => screen.getByRole("tab", { name });
+const rowStops = () =>
+  screen.getAllByRole("tab").filter((t) => t.getAttribute("tabindex") === "0");
 const toggle = () =>
   within(bar()).getByRole("button", { name: /^(Expand|Collapse) sidebar$/ });
 const saves = () => vi.mocked(saveSettingsPatch).mock.calls.map((c) => c[0]);
+/** Every drawn tab button carries its icon. */
+const expectIcons = () => {
+  for (const b of tabButtons())
+    expect(
+      b.querySelector("svg"),
+      b.getAttribute("data-rail-tab") ?? "",
+    ).not.toBeNull();
+};
 const hasDot = (el: HTMLElement) =>
   el.querySelector("span.rounded-full[aria-hidden]") !== null;
+/** A save the test rejects by hand; the rejecter first waits for the save to
+ *  have started. */
+function rejectNextSave() {
+  let reject: ((e: Error) => void) | null = null;
+  vi.mocked(saveSettingsPatch).mockImplementationOnce(
+    () =>
+      new Promise((_resolve, r) => {
+        reject = r;
+      }),
+  );
+  return async () => {
+    await waitFor(() => expect(reject).not.toBeNull());
+    await act(async () => reject?.(new Error("disk")));
+  };
+}
 /** One animation frame, for the hand-off to the toggle. */
 const frame = () =>
   act(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
@@ -219,10 +257,10 @@ const scrollIntoView = vi.fn();
 beforeEach(() => {
   Element.prototype.scrollIntoView = scrollIntoView;
   vi.mocked(saveSettingsPatch).mockReset();
-  vi.mocked(saveSettingsPatch).mockImplementation(async (patch) => ({
-    ...structuredClone(DEFAULT_SETTINGS),
-    ...patch,
-  }));
+  vi.mocked(saveSettingsPatch).mockImplementation(async (patch) => {
+    stored = { ...stored, ...structuredClone(patch) };
+    return structuredClone(stored);
+  });
   openSettings.mockClear();
 });
 afterEach(() => {
@@ -239,6 +277,7 @@ describe.each([
   it("draws every tab once, pinned first, then the groups, and no More", () => {
     mount({ position, collapsed: true });
     expect(drawn()).toEqual(DEFAULT_ORDER);
+    expectIcons();
     expect(bar()).toHaveAttribute("data-repo-sidebar-tabs");
     expect(groupTabs("Pinned")).toEqual(["changes", "history", "pulls"]);
     expect(groupTabs("Repository")).toEqual(["compare", "tags"]);
@@ -278,8 +317,28 @@ describe.each([
 
   it("names each button by the catalog label", () => {
     mount({ position, collapsed: true });
+    for (const tab of DEFAULT_ORDER)
+      expect(barButton(tab), tab).toHaveAccessibleName(
+        sidebarTabDef(tab).label,
+      );
+    // The one tab whose label and row label differ: the bar reads the label.
+    expect(sidebarTabDef("pulls").rowLabel).not.toBe("Pull Requests");
     expect(barButton("pulls")).toHaveAccessibleName("Pull Requests");
-    expect(barButton("code-todos")).toHaveAccessibleName("Code TODOs");
+  });
+
+  it("switches in place on a custom pin and reopens the list on a default one", async () => {
+    // Tags is pinned and History isn't: the rule reads the saved triple.
+    const { user } = mount({
+      position,
+      collapsed: true,
+      tabs: ["changes", "tags", "pulls"],
+    });
+    await user.click(barButton("tags"));
+    expect(useUiStore.getState().repoTab).toBe("tags");
+    expect(saves()).toEqual([]);
+    await user.click(barButton("history"));
+    expect(useUiStore.getState().repoTab).toBe("history");
+    expect(saves()).toEqual([{ sidebarCollapsed: false }]);
   });
 
   it("drops Agent with AI off and draws no stand-in for its pin", () => {
@@ -293,6 +352,7 @@ describe.each([
     expect(drawn()).not.toContain("agent");
     expect(new Set(drawn()).size).toBe(drawn().length);
     expect(drawn()).toHaveLength(13);
+    expectIcons();
   });
 
   it("empties no group into a heading: pins that take a whole group drop it", () => {
@@ -374,6 +434,63 @@ describe.each([
     act(() => toggle().focus());
     expect(stops()).toEqual([barButton("tags")]);
   });
+
+  // WebKit's click: the button takes no focus by itself.
+  it("focuses a clicked button, so the stop follows the open tab once focus leaves", () => {
+    mount({ position, collapsed: true, repoTab: "changes" });
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    // The pointer is on the button, so the focus scrolls nothing.
+    const focus = vi.spyOn(barButton("history"), "focus");
+    fireEvent.click(barButton("history"));
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(useUiStore.getState().repoTab).toBe("history");
+    expect(document.activeElement).toBe(barButton("history"));
+    act(() => outside.focus());
+    act(() => useUiStore.setState({ repoTab: "pulls" }));
+    expect(stops()).toEqual([barButton("pulls")]);
+    outside.remove();
+  });
+
+  // Only focus moves the stop: a click whose focus goes nowhere records none.
+  it("keeps the stop on the open tab when a clicked button takes no focus", () => {
+    mount({ position, collapsed: true, repoTab: "changes" });
+    const focus = vi
+      .spyOn(barButton("history"), "focus")
+      .mockImplementation(() => undefined);
+    fireEvent.click(barButton("history"));
+    expect(focus).toHaveBeenCalled();
+    expect(useUiStore.getState().repoTab).toBe("history");
+    expect(document.activeElement).not.toBe(barButton("history"));
+    act(() => useUiStore.setState({ repoTab: "pulls" }));
+    expect(stops()).toEqual([barButton("pulls")]);
+  });
+
+  it("leaves a modified arrow to the window listener", async () => {
+    const { user } = mount({ position, collapsed: true, repoTab: "changes" });
+    const prevented: boolean[] = [];
+    const record = (e: KeyboardEvent) => {
+      if (e.key === "ArrowDown") prevented.push(e.defaultPrevented);
+    };
+    window.addEventListener("keydown", record);
+    try {
+      act(() => barButton("changes").focus());
+      await user.keyboard("{Control>}{ArrowDown}{/Control}");
+      expect(document.activeElement).toBe(barButton("changes"));
+      await user.keyboard("{ArrowDown}");
+      expect(document.activeElement).toBe(barButton("history"));
+    } finally {
+      window.removeEventListener("keydown", record);
+    }
+    expect(prevented).toEqual([false, true]);
+  });
+
+  // jsdom evaluates no container query, so the class tokens are the pin.
+  it("keeps the strip 48px wide and draws no names width while collapsed", () => {
+    mount({ position, collapsed: true, names: true });
+    expect(bar().closest("aside")).toHaveClass("w-12");
+    expect(bar()).not.toHaveClass("@min-[931px]/repo-body:w-38");
+  });
 });
 
 describe("Side, sidebar open", () => {
@@ -399,6 +516,31 @@ describe("Side, sidebar open", () => {
       "Code health",
     ])
       expect(within(bar()).getByRole("group", { name })).toBeInTheDocument();
+  });
+
+  // jsdom evaluates no container query, so the class token is the pin.
+  it("widens the names form past the query and thins the scroll area's bar", () => {
+    mount({ position: "side", names: true });
+    // The query reads the body row, the sidebar's parent.
+    expect(bar().closest("aside")?.parentElement).toHaveClass(
+      "@container/repo-body",
+    );
+    expect(bar()).toHaveClass("@min-[931px]/repo-body:w-38");
+    // A name shows only past the query.
+    expect(barButton("tags").querySelector("span")).toHaveClass(
+      "hidden",
+      "@min-[931px]/repo-body:block",
+    );
+    const scroller = within(bar()).getByRole("group", {
+      name: "Pinned",
+    }).parentElement;
+    expect(scroller).toHaveClass("overflow-y-auto", "[scrollbar-width:thin]");
+  });
+
+  it("keeps the icon bar 48px wide beside the list with names off", () => {
+    mount({ position: "side", names: false });
+    expect(bar()).toHaveClass("w-12");
+    expect(bar()).not.toHaveClass("@min-[931px]/repo-body:w-38");
   });
 
   it("marks the open tab current, and no other", () => {
@@ -443,16 +585,59 @@ describe("Side, sidebar open", () => {
     expect(saves()).toEqual([]);
   });
 
+  // An Enter held from an earlier press arrives as a repeat; only a fresh one
+  // presses a bar control.
+  it("ignores a held Enter on a tab; a fresh Enter still selects it", async () => {
+    const { user } = mount({ position: "side", repoTab: "changes" });
+    const tags = barButton("tags");
+    act(() => tags.focus());
+    const unprevented = fireEvent.keyDown(tags, { key: "Enter", repeat: true });
+    // A browser activates a button on an Enter keydown left unprevented.
+    if (unprevented) fireEvent.click(tags);
+    expect(unprevented).toBe(false);
+    expect(useUiStore.getState().repoTab).toBe("changes");
+    await user.keyboard("{Enter}");
+    expect(useUiStore.getState().repoTab).toBe("tags");
+  });
+
+  it("presses Customize once for a held Enter", async () => {
+    const { user } = mount({ position: "side", repoTab: "changes" });
+    act(() =>
+      within(bar())
+        .getByRole("button", { name: "Customize sidebar tabs" })
+        .focus(),
+    );
+    // One fresh keydown, then two repeats.
+    await user.keyboard("{Enter>3}");
+    expect(openSettings).toHaveBeenCalledExactlyOnceWith(
+      "appearance",
+      "sidebar-tabs",
+    );
+  });
+
   it("titles each tab with its label, effective binding and running note", () => {
-    mount({
-      position: "side",
-      repoTab: "changes",
-      hotkeys: {
-        "tab-insights": "mod+shift+9",
-        "tab-actions": null,
-        "tab-tasks": "mod+9",
-      },
-    });
+    const hotkeys = {
+      "tab-insights": "mod+shift+9",
+      "tab-actions": null,
+      "tab-tasks": "mod+9",
+    };
+    mount({ position: "side", repoTab: "changes", hotkeys });
+    const bindings = effectiveBindings(hotkeys);
+    for (const tab of DEFAULT_ORDER) {
+      const { label, action } = sidebarTabDef(tab);
+      const binding = bindings.get(action) ?? null;
+      expect(barButton(tab), tab).toHaveAttribute(
+        "title",
+        binding === null ? label : `${label} (${formatBinding(binding)})`,
+      );
+      if (binding === null)
+        expect(barButton(tab), tab).not.toHaveAttribute("aria-keyshortcuts");
+      else
+        expect(barButton(tab), tab).toHaveAttribute(
+          "aria-keyshortcuts",
+          bindingToAriaKeyshortcuts(binding),
+        );
+    }
     expect(barButton("changes")).toHaveAttribute(
       "title",
       `Changes (${formatBinding("mod+1")})`,
@@ -572,6 +757,47 @@ describe("focus across a collapse under Side", () => {
     expect(document.activeElement).toBe(toggle());
   });
 
+  // A failed collapse restores under the position current at the restore, not
+  // the one its write started under.
+  it("hands focus to the row's toggle when a restore under Top unmounts the bar", async () => {
+    mount({ position: "side", repoTab: "tags" });
+    const reject = rejectNextSave();
+    act(() => barButton("tags").focus());
+    act(() => {
+      dispatchAction("toggle-sidebar");
+    });
+    await frame();
+    expect(toggle()).toHaveAccessibleName("Expand sidebar");
+    await patchSettings({ sidebarTabPosition: "top" });
+    expect(document.activeElement).toBe(barButton("tags"));
+    await reject();
+    await frame();
+    expect(
+      screen.queryByRole("navigation", { name: "Repository tabs" }),
+    ).toBeNull();
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Collapse sidebar" }),
+    );
+  });
+
+  it("keeps focus on the bar's button when a restore under Side keeps the bar", async () => {
+    mount({ position: "top", repoTab: "tags" });
+    const reject = rejectNextSave();
+    act(() => screen.getByRole("button", { name: "Collapse sidebar" }).focus());
+    act(() => {
+      dispatchAction("toggle-sidebar");
+    });
+    await frame();
+    expect(document.activeElement).toBe(toggle());
+    act(() => barButton("tags").focus());
+    await patchSettings({ sidebarTabPosition: "side" });
+    expect(document.activeElement).toBe(barButton("tags"));
+    await reject();
+    await frame();
+    expect(toggle()).toHaveAccessibleName("Collapse sidebar");
+    expect(document.activeElement).toBe(barButton("tags"));
+  });
+
   it("keeps focus on a pressed tab outside the pins as the list opens", async () => {
     const { user } = mount({ position: "side", collapsed: true });
     const tags = barButton("tags");
@@ -583,6 +809,130 @@ describe("focus across a collapse under Side", () => {
   });
 });
 
+// Collapse and expand hand focus to the toggle, so an Enter held from the press
+// that moved it there arrives as a repeat.
+describe.each([
+  ["the row", "top" as const],
+  ["the bar", "side" as const],
+])("the sidebar toggle in %s", (_where, position) => {
+  it("ignores a held Enter; a fresh Enter and a click still toggle", async () => {
+    const { user } = mount({ position, repoTab: "changes" });
+    const collapse = screen.getByRole("button", { name: "Collapse sidebar" });
+    act(() => collapse.focus());
+    const held = fireEvent.keyDown(collapse, { key: "Enter", repeat: true });
+    expect(held).toBe(false);
+    expect(saves()).toEqual([]);
+    await user.keyboard("{Enter}");
+    expect(saves()).toEqual([{ sidebarCollapsed: true }]);
+    await user.click(screen.getByRole("button", { name: "Expand sidebar" }));
+    expect(saves()).toEqual([
+      { sidebarCollapsed: true },
+      { sidebarCollapsed: false },
+    ]);
+  });
+});
+
+describe("a resize of the bar", () => {
+  const observed: {
+    target: Element;
+    notify: () => void;
+    disconnected: () => boolean;
+  }[] = [];
+  beforeEach(() => {
+    observed.length = 0;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        cb: ResizeObserverCallback;
+        off = false;
+        constructor(cb: ResizeObserverCallback) {
+          this.cb = cb;
+        }
+        observe(target: Element) {
+          observed.push({
+            target,
+            notify: () => this.cb([], this as unknown as ResizeObserver),
+            disconnected: () => this.off,
+          });
+        }
+        unobserve = () => undefined;
+        disconnect = () => {
+          this.off = true;
+        };
+      },
+    );
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  const resizeBar = () =>
+    act(() => {
+      for (const o of observed) if (o.target === bar()) o.notify();
+    });
+
+  it("brings the focused tab button back into view", () => {
+    mount({ position: "side", repoTab: "changes" });
+    act(() => barButton("insights").focus());
+    scrollIntoView.mockClear();
+    resizeBar();
+    expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({
+      block: "nearest",
+    });
+    expect(scrollIntoView.mock.contexts).toEqual([barButton("insights")]);
+  });
+
+  it("disconnects the bar's observer when the bar leaves", async () => {
+    mount({ position: "side", repoTab: "changes" });
+    const nav = bar();
+    const own = observed.filter((o) => o.target === nav);
+    expect(own).toHaveLength(1);
+    expect(own[0].disconnected()).toBe(false);
+    // Open under Top, the bar is not drawn.
+    await patchSettings({ sidebarTabPosition: "top" });
+    expect(
+      screen.queryByRole("navigation", { name: "Repository tabs" }),
+    ).toBeNull();
+    expect(own[0].disconnected()).toBe(true);
+  });
+
+  it("scrolls nothing on a resize with focus outside the bar or on its toggle", () => {
+    mount({ position: "side", repoTab: "changes" });
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    act(() => outside.focus());
+    scrollIntoView.mockClear();
+    resizeBar();
+    expect(scrollIntoView).not.toHaveBeenCalled();
+    act(() => toggle().focus());
+    resizeBar();
+    expect(scrollIntoView).not.toHaveBeenCalled();
+    outside.remove();
+  });
+
+  // Tells the two predicates apart: the tab attribute alone is not enough.
+  it("scrolls nothing for a focused tab-attributed element outside the bar", () => {
+    mount({ position: "side", repoTab: "changes" });
+    const stray = document.createElement("button");
+    stray.setAttribute("data-rail-tab", "insights");
+    document.body.append(stray);
+    act(() => stray.focus());
+    scrollIntoView.mockClear();
+    resizeBar();
+    expect(scrollIntoView).not.toHaveBeenCalled();
+    stray.remove();
+  });
+
+  it("scrolls nothing on a scroll event alone", () => {
+    mount({ position: "side", repoTab: "changes" });
+    act(() => barButton("insights").focus());
+    scrollIntoView.mockClear();
+    const scroller = barButton("insights").closest(".overflow-y-auto");
+    if (scroller === null) throw new Error("no scroll area");
+    fireEvent.scroll(scroller);
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+});
+
 describe("a position flip under focus", () => {
   it("lands on the bar's open tab when the row leaves (Top to Side)", async () => {
     mount({ position: "top", repoTab: "history" });
@@ -591,13 +941,25 @@ describe("a position flip under focus", () => {
     expect(document.activeElement).toBe(barButton("history"));
   });
 
+  // The row is a roving composite: the landed trigger must hold its one tab
+  // stop, and its arrows move focus without opening a tab.
   it("lands on the row's trigger for the open tab when the bar leaves", async () => {
-    mount({ position: "side", repoTab: "history" });
+    const { user } = mount({ position: "side", repoTab: "history" });
     act(() => barButton("tags").focus());
     await patchSettings({ sidebarTabPosition: "top" });
-    expect(document.activeElement).toBe(
-      screen.getByRole("tab", { name: "History" }),
-    );
+    const history = rowTab("History");
+    expect(document.activeElement).toBe(history);
+    expect(rowStops()).toEqual([history]);
+    await user.tab();
+    expect(document.activeElement).not.toBe(history);
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(history);
+    await user.keyboard("{ArrowLeft}");
+    expect(document.activeElement).toBe(rowTab("Changes"));
+    await user.keyboard("{ArrowRight}{ArrowRight}");
+    expect(document.activeElement).toBe(rowTab("PRs"));
+    expect(rowStops()).toEqual([rowTab("PRs")]);
+    expect(useUiStore.getState().repoTab).toBe("history");
   });
 
   it("lands on More when the open tab is outside the row", async () => {
@@ -605,6 +967,118 @@ describe("a position flip under focus", () => {
     act(() => barButton("tags").focus());
     await patchSettings({ sidebarTabPosition: "top" });
     expect(document.activeElement).toHaveAccessibleName("Tags, more tabs");
+  });
+
+  // The flip lands focus on More, and the Enter that flipped (a rebound
+  // shortcut) can still be held: its repeats arrive there.
+  it("ignores a held Enter on the landed More; a fresh Enter opens it", async () => {
+    const { user } = mount({ position: "side", repoTab: "tags" });
+    act(() => barButton("tags").focus());
+    await patchSettings({ sidebarTabPosition: "top" });
+    const more = document.activeElement as HTMLElement;
+    expect(more).toHaveAccessibleName("Tags, more tabs");
+    for (let i = 0; i < 2; i++) {
+      const target = document.activeElement as HTMLElement;
+      const unprevented = fireEvent.keyDown(target, {
+        key: "Enter",
+        repeat: true,
+      });
+      // A browser activates a button on an Enter keydown left unprevented.
+      if (unprevented) fireEvent.click(target);
+      expect(unprevented, `repeat ${i}`).toBe(false);
+    }
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(useUiStore.getState().repoTab).toBe("tags");
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+  });
+
+  // Inside the row's composite, Base UI clicks More on a Space keydown itself.
+  it("ignores a held Space on the landed More; a fresh Space opens it", async () => {
+    const { user } = mount({ position: "side", repoTab: "tags" });
+    act(() => barButton("tags").focus());
+    await patchSettings({ sidebarTabPosition: "top" });
+    const more = document.activeElement as HTMLElement;
+    expect(more).toHaveAccessibleName("Tags, more tabs");
+    // Checked per repeat: a second click would close what the first opened.
+    for (let i = 0; i < 3; i++) {
+      fireEvent.keyDown(more, { key: " ", repeat: true });
+      expect(more, `repeat ${i}`).not.toHaveAttribute("aria-expanded", "true");
+    }
+    fireEvent.keyUp(more, { key: " " });
+    await frame();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(useUiStore.getState().repoTab).toBe("tags");
+    await user.keyboard(" ");
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["top", "side"],
+    ["side", "top"],
+  ] as const)(
+    "takes no focus on a mount under %s, only on a flip",
+    async (from, to) => {
+      mount({ position: from, repoTab: "history" });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(document.activeElement).toBe(document.body);
+      await patchSettings({ sidebarTabPosition: to });
+      expect(document.activeElement).not.toBe(document.body);
+    },
+  );
+
+  // A mutation observer's callback runs after the flip's commit and before
+  // the landing, the window in which the user can move focus.
+  it("leaves focus the user moved before the landing", async () => {
+    mount({ position: "side", repoTab: "history" });
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    act(() => barButton("tags").focus());
+    const observer = new MutationObserver(() => {
+      observer.disconnect();
+      outside.focus();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    try {
+      await patchSettings({ sidebarTabPosition: "top" });
+      expect(rowTab("History")).toBeInTheDocument();
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      observer.disconnect();
+      outside.remove();
+    }
+  });
+
+  // More is no composite item, so landing on it leaves the row's stop where
+  // a fresh mount puts it.
+  it("keeps the row's default stop when landing on More", async () => {
+    const { user } = mount({ position: "side", repoTab: "tags" });
+    act(() => barButton("tags").focus());
+    await patchSettings({ sidebarTabPosition: "top" });
+    expect(document.activeElement).toHaveAccessibleName("Tags, more tabs");
+    expect(rowStops()).toEqual([rowTab("Changes")]);
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(rowTab("Changes"));
+  });
+
+  // The row stays mounted in the hidden panels box; the expand shows it and
+  // mounts its toggle, which is no composite item and takes focus after the
+  // row is shown, so the row keeps its existing stop on the open tab.
+  it("keeps the open tab's stop when an expand hands focus to the row's toggle", async () => {
+    const { user } = mount({
+      position: "top",
+      collapsed: true,
+      repoTab: "history",
+    });
+    act(() => toggle().focus());
+    await user.keyboard("{Enter}");
+    await frame();
+    const rowToggle = screen.getByRole("button", { name: "Collapse sidebar" });
+    expect(document.activeElement).toBe(rowToggle);
+    expect(rowToggle.closest('[role="tablist"]')).not.toBeNull();
+    expect(rowStops()).toEqual([rowTab("History")]);
   });
 
   it("leaves focus where it was while collapsed", async () => {
@@ -616,6 +1090,24 @@ describe("a position flip under focus", () => {
     await patchSettings({ sidebarTabPosition: "top" });
     expect(document.activeElement).toBe(tags);
   });
+
+  // Tags is outside the chosen three, so the hidden row's More (which names
+  // the open tab under Top) can't be where focus lands.
+  it.each([
+    ["top", "side"],
+    ["side", "top"],
+  ] as const)(
+    "lands on the bar's open tab from <body> while collapsed (%s to %s)",
+    async (from, to) => {
+      mount({ position: from, collapsed: true, repoTab: "tags" });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(document.activeElement).toBe(document.body);
+      await patchSettings({ sidebarTabPosition: to });
+      expect(document.activeElement).toBe(barButton("tags"));
+    },
+  );
 });
 
 // jsdom sends no blur for a focused node it removes, so a removal's own blur is

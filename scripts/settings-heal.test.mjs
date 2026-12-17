@@ -354,6 +354,21 @@ const BRANCH_CHECKS = {
     assert.equal(heal({ sidebarTabNames: false }).sidebarTabNames, false);
     assertIdempotent(heal, { sidebarTabNames: false });
   },
+  "a hotkeys container that is no plain object heals to empty; entries stay": (
+    heal,
+  ) => {
+    for (const junk of [undefined, null, 0, "mod+1", true, [], ["mod+1"]])
+      assert.deepEqual(
+        heal({ hotkeys: junk }).hotkeys,
+        {},
+        JSON.stringify(junk),
+      );
+    // Entries are not healed: a stray value reaches the resolver as stored.
+    const stored = { "go-back": "mod+1", "go-forward": null, "tab-tags": 7 };
+    assert.deepEqual(heal({ hotkeys: stored }).hotkeys, stored);
+    assertIdempotent(heal, { hotkeys: null });
+    assertSeedEqualsReread(heal, { ...heal(null), hotkeys: stored });
+  },
 };
 
 for (const [name, check] of Object.entries(BRANCH_CHECKS)) {
@@ -415,6 +430,13 @@ const BRANCH_MUTANTS = {
     [
       "healSidebarTabNames(settings.sidebarTabNames)",
       "settings.sidebarTabNames",
+    ],
+  ],
+  // An unhealed container keeps a null, a primitive or an array.
+  "a hotkeys container that is no plain object heals to empty; entries stay": [
+    [
+      "        ? settings.hotkeys\n        : {},",
+      "        ? settings.hotkeys\n        : settings.hotkeys,",
     ],
   ],
 };

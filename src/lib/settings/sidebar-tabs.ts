@@ -57,7 +57,8 @@ function useSidebarTabPositionWriter() {
 }
 
 /** Applies a position; an equal one writes nothing. The cache is patched
- *  first, and it holds the value until the write settles. */
+ *  first and holds what the field is owed until the last write settles: the
+ *  newest pending write's value, or a later write's once that one succeeded. */
 export function useApplySidebarTabPosition(): (
   next: SidebarTabPosition,
 ) => void {

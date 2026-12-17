@@ -23,6 +23,7 @@ import {
   useState,
   useTransition,
 } from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { LazyPanelFallback } from "@/components/lazy-panel-fallback";
 import {
   DropdownMenu,
@@ -65,6 +66,7 @@ import { PullRequestsPanel } from "@/features/pulls/PullRequestsPanel";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
 import { useCleanupResolveWorktrees } from "@/features/pulls/useCleanupResolveWorktrees";
 import { useWatchPrHeads } from "@/features/pulls/useWatchPrHeads";
+import { dropHeldActivation } from "@/features/repo-tabs/strip-focus";
 import { RunTaskPicker } from "@/features/scripts/RunTaskPicker";
 import { TaskRunConfirm } from "@/features/scripts/TaskRunConfirm";
 import { TaskRunView } from "@/features/scripts/TaskRunView";
@@ -118,6 +120,7 @@ import {
   type SelectedFinding,
   useUiStore,
 } from "@/lib/stores/ui";
+import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
 import { AppCreateHotkeys } from "./AppCreateHotkeys";
 import { ChangesPanel } from "./ChangesPanel";
@@ -411,7 +414,8 @@ export function RepositoryView() {
     (s) => runForFolder(s, repoPath)?.status === "running",
   );
   // Sidebar collapse: persisted, and only ever flipped by the user (the toggle,
-  // the shortcut, or the palette) — the app never collapses it on their behalf.
+  // its shortcut, the palette, or a press on a tab outside the chosen three in
+  // the collapsed bar, which expands it); window width never changes it.
   const settings = useSettings();
   const sidebarCollapsed = settings.data?.sidebarCollapsed ?? false;
   // The empty PR and run panes' nouns name the saved provider until the probe
@@ -427,16 +431,21 @@ export function RepositoryView() {
   const sidebarPanelsId = useId();
   // The strip's control for the open tab: the bar's button whenever the bar is
   // drawn, else the row's trigger (More while the open tab is outside the row).
-  // A position flip from the palette unmounts the strip under focus.
+  // A position flip from the palette with the sidebar open unmounts the strip
+  // under focus (collapsed, both positions draw the same bar). After the
+  // commit, since the row's triggers are composite items it mounts.
   const stripFocusRef = useRef<HTMLButtonElement | null>(null);
-  useFocusOnControlsSwap(tabPosition, stripFocusRef);
+  useFocusOnControlsSwap(tabPosition, stripFocusRef, undefined, {
+    afterCommit: true,
+  });
   const bindings = useEffectiveBindings();
   const sidebarBinding = bindings.get("toggle-sidebar") ?? null;
   // Holds the collapse value whose commit should hand focus to the toggle (null
-  // = nothing pending). Each mode renders its own toggle, so the hand-off can
-  // only happen once the new one exists — and it is consumed on that commit
-  // rather than from a frame scheduled in the handler, because the preference
-  // lives in react-query, whose notify-batched re-render can land after one.
+  // = nothing pending). The hand-off waits for the commit that renders the
+  // destination layout (under Top it replaces the toggle, under Side it keeps
+  // it), consumed on that commit rather than from a frame scheduled in the
+  // handler: the preference lives in react-query, whose notify-batched
+  // re-render can land after one.
   const refocusToggleRef = useRef<boolean | null>(null);
   // A hand-off frame is scheduled but hasn't landed. Focus sits on <body> for
   // that whole window (longer still if the window is backgrounded, where rAF is
@@ -461,14 +470,19 @@ export function RepositoryView() {
   }
 
   // Focus sitting in the sidebar (or in flight to it, mid hand-off) is about to
-  // be hidden (the panels) or unmounted (this mode's toggle, the rail), so it
-  // can't be re-homed until the new mode has rendered its own toggle — arm the
-  // hand-off for that commit rather than focusing a node this flip is about to
-  // take away. A failed write restores synchronously, so the hand-off rides
-  // the rollback's own commit too. Under Side the bar stays mounted through a
-  // flip, so only focus in the panels box (which a collapse hides) moves.
+  // be hidden (the panels) or unmounted (under Top, the row's toggle on a
+  // collapse and the whole bar on an expand), so it can't be re-homed until the
+  // new mode has rendered its own toggle — arm the hand-off for that commit
+  // rather than focusing a node this flip is about to take away. A failed write
+  // restores synchronously, so the hand-off rides the rollback's own commit
+  // too. Under Side the bar stays mounted through a flip, so only focus in the
+  // panels box (which a collapse hides) moves. The position is read when the
+  // hand-off arms: a restore runs the closure of the write it undoes, and the
+  // position may have flipped since.
+  const tabPositionRef = useLatestRef(tabPosition);
   const armSidebarHandoff = (collapsed: boolean) => {
-    const leaving = tabPosition === "side" ? sidebarPanelsRef : sidebarRef;
+    const leaving =
+      tabPositionRef.current === "side" ? sidebarPanelsRef : sidebarRef;
     if (
       handoffRef.current ||
       leaving.current?.contains(document.activeElement)
@@ -499,9 +513,9 @@ export function RepositoryView() {
     setSidebarCollapsed(!sidebarCollapsed);
   }
 
-  // A tab outside the pins has only its list to show, so a press on it from
-  // the collapsed bar also expands the sidebar; a pinned tab switches in place.
-  // Under Top the bar unmounts as the list opens, so the row's toggle claims
+  // From the collapsed bar, a press on one of the saved pins switches in place
+  // and a press on any other tab also expands the sidebar, so its panel shows.
+  // Under Top the bar unmounts as the sidebar opens, so the row's toggle claims
   // focus; under Side the pressed button stays, and so does focus.
   function selectFromBar(tab: RepoTab) {
     changeTab(tab);
@@ -704,6 +718,9 @@ export function RepositoryView() {
         }
         title={sidebarToggleTitle}
         onClick={toggleSidebar}
+        // The toggle is where a collapse or expand hands focus, so an Enter
+        // still held from that press must not press it again.
+        onKeyDown={ignoreHeldEnter}
         className={className}
       >
         <SidebarSimpleIcon className="size-4" />
@@ -751,8 +768,8 @@ export function RepositoryView() {
           className={cn("flex shrink-0 border-r", ASIDE_CLASS[layout])}
         >
           {/* One element at this position in every layout that draws it, so
-              a collapse, an expand or a flip while collapsed unmounts nothing
-              in it. */}
+              wherever the bar stays drawn through a collapse, an expand or a
+              flip while collapsed, no button in it remounts. */}
           {barDrawn && (
             <SidebarTabBar
               rows={barRows}
@@ -815,6 +832,11 @@ export function RepositoryView() {
                           ? TASK_RUNNING_TITLE
                           : undefined
                       }
+                      // A flip to Top lands focus here, so an Enter or Space
+                      // still held from that press must not open the menu:
+                      // inside the row's composite, Base UI clicks on a Space
+                      // keydown itself, past a bare preventDefault.
+                      onKeyDown={dropHeldActivation}
                       render={
                         <button
                           ref={

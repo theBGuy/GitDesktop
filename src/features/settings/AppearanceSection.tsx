@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { HeldSwitch } from "@/components/held-switch";
 import { ButtonGroup, ButtonGroupText } from "@/components/ui/button-group";
@@ -171,7 +172,7 @@ const NAMES_HINT: Record<SidebarTabPosition, string> = {
 
 const POSITION_HELP: Record<SidebarTabPosition, string> = {
   top: "The other tabs stay in the row's More ▾ menu. Each tab keeps its shortcut wherever it sits. Picking a tab that is already in another slot swaps the two.",
-  side: "These three lead the bar. The other tabs follow in groups, so every tab is one click away. Each tab keeps its shortcut wherever it sits. Picking a tab that is already in another slot swaps the two.",
+  side: "Your chosen tabs lead the bar. The other tabs follow in groups, so every tab is one click away. Each tab keeps its shortcut wherever it sits. Picking a tab that is already in another slot swaps the two.",
 };
 
 // The side bar draws no stand-in for a saved Agent; only the open Top row does.
@@ -326,8 +327,10 @@ function SidebarTabsGroup() {
             ))}
           </ToggleGroup>
         </div>
-        {/* Shrinks before it wraps, so a long hint breaks into lines and the
-            switch stays beside the Position control. */}
+        {/* A flex line is filled on its items' preferred widths, so the basis
+            gives the column 12rem, not the hint's full text width: the hint
+            wraps inside it and the column keeps Position's line down to that
+            width. */}
         <div className="flex min-w-0 grow basis-48 flex-col gap-1">
           <span className="flex w-fit items-center gap-2 pt-5">
             <HeldSwitch
@@ -371,6 +374,11 @@ function SidebarTabsGroup() {
                     onBlur={(e) =>
                       e.currentTarget.removeAttribute("data-anchor-landed")
                     }
+                    // Customize lands focus here, so an Enter still held from
+                    // that press must not open the picker and pick for it. The
+                    // trigger is a native button: preventing the keydown cancels
+                    // its click, the only way Enter opens it.
+                    onKeyDown={ignoreHeldEnter}
                     className="w-full min-w-0 data-anchor-landed:ring-2 data-anchor-landed:ring-ring data-anchor-landed:ring-offset-2 data-anchor-landed:ring-offset-background"
                   >
                     <SelectValue className="min-w-0">

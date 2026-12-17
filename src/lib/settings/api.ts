@@ -410,11 +410,14 @@ export interface AppSettings {
   /** Collapse the file-list rail on the diff detail views. Only applies where the
    *  pane is wide enough to show the rail at all; narrower panes hide it regardless. */
   diffFileListCollapsed: boolean;
-  /** Collapse the repository view's left sidebar down to an icon rail. User-toggled
-   *  only — the app never collapses or expands it on the user's behalf. */
+  /** Collapse the repository view's left sidebar down to a strip of every tab's
+   *  icon. Changed only by the user: the toggle, its shortcut, the palette, or
+   *  a press on a tab outside the chosen three in the collapsed bar (which
+   *  expands it); window width never changes it. */
   sidebarCollapsed: boolean;
-  /** The repository sidebar's three row tabs, in slot order (Settings →
-   *  Appearance); every other tab sits in More. Applied outside the bulk
+  /** The repository sidebar's three chosen tabs, in slot order (Settings →
+   *  Appearance): the row's tabs, with every other tab in its More menu, or the
+   *  bar's lead, with every other tab in its group. Applied outside the bulk
    *  settings form (apply-on-change), like theme. */
   sidebarTabs: SidebarTabs;
   /** Where the repository sidebar's tabs sit: the row above the list, or a bar

@@ -133,4 +133,45 @@ describe("RepositoryView: a collapsed bar press over a pending expansion", () =>
     );
     expect(document.activeElement?.tagName).toBe("BUTTON");
   });
+
+  // Focus starts on <body> and the press's own focus goes nowhere, so nothing
+  // in the sidebar holds focus and only the Top fallback arms the hand-off.
+  // Kills: a writer whose pending-expansion answer reads false.
+  it("hands focus to the toggle when the pressed button takes none", async () => {
+    act(() => {
+      useUiStore.setState({
+        view: "repo",
+        repoPath: "C:/Repos/A",
+        repoName: "A",
+        repoTab: "changes",
+      });
+    });
+    const client = new QueryClient();
+    client.setQueryData(settingsKeys.settings, {
+      ...DEFAULT_SETTINGS,
+      sidebarCollapsed: false,
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RepositoryView />
+      </QueryClientProvider>,
+    );
+    const compare = document.querySelector<HTMLElement>(
+      '[data-rail-tab="compare"]',
+    );
+    if (compare === null) throw new Error("no bar Compare button");
+    const focus = vi
+      .spyOn(compare, "focus")
+      .mockImplementation(() => undefined);
+    expect(document.activeElement).toBe(document.body);
+    sidebar.collapsed = false;
+    fireEvent.click(compare);
+    expect(focus).toHaveBeenCalled();
+    expect(useUiStore.getState().repoTab).toBe("compare");
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        document.querySelector('button[aria-expanded="true"][aria-controls]'),
+      ),
+    );
+  });
 });

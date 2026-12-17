@@ -1,5 +1,5 @@
 // The repository sidebar's tab catalog and the rules for its three chosen
-// slots: the row, the bar, the More menus, the Appearance pickers and the
+// slots: the row, the bar, the row's More menu, the Appearance pickers and the
 // landing all read these, never a local list. Type-only imports in the
 // `import type` declaration form, so the installless suites (heal.ts's among
 // them) load this module with no install.
@@ -23,7 +23,7 @@ export interface SidebarTabDef {
   tab: RepoTab;
   /** The tab's name in menus and pickers. */
   label: string;
-  /** The name on the row's trigger and the rail's button. */
+  /** The name on the row's trigger; the bar's buttons read `label`. */
   rowLabel: string;
   /** The tab's switch action, whose effective binding the menus show. */
   action: ActionId;
@@ -203,7 +203,7 @@ export function shownSidebarTabs(
   return [shown[0], shown[1], shown[2]];
 }
 
-/** The More menus' rows: every tab outside the shown row and not hidden, in
+/** The row's More menu rows: every tab outside the shown row and not hidden, in
  *  label order, each with its action's effective binding (null = unbound). */
 export function moreTabRows(
   shown: SidebarTabs,
@@ -269,8 +269,10 @@ export const SIDEBAR_TAB_GROUPS: readonly SidebarTabGroup[] = totalOverTabs([
 export const PINNED_GROUP_LABEL = "Pinned";
 
 export interface SidebarBarRows {
-  /** The saved triple less the hidden tabs, in slot order. No stand-in: every
-   *  other tab is already in the bar, so a stand-in would list one twice. */
+  /** The saved triple less the hidden tabs, in slot order. No stand-in: only
+   *  the user's visible picks lead the bar and switch in place, and a stand-in
+   *  would lift a tab they did not choose out of its group and give it that
+   *  rule. */
   pinned: readonly RepoTab[];
   /** Each group's tabs less the pinned and hidden ones, in group order; a
    *  group left empty is absent. */

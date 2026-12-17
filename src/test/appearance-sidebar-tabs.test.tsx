@@ -1,5 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppearanceSection } from "@/features/settings/AppearanceSection";
@@ -11,6 +18,7 @@ import {
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import type { SidebarTabs } from "@/lib/sidebar-tabs";
+import { useUiStore } from "@/lib/stores/ui";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -242,11 +250,41 @@ describe("Settings → Appearance sidebar tabs", () => {
     expect(status()).toHaveTextContent("");
   });
 
+  // Customize lands focus on the First picker, and the Enter that pressed it
+  // can still be held: its repeats arrive here.
+  it("ignores a held Enter on the landed picker; a fresh Enter opens it", async () => {
+    // jsdom has no scrollIntoView, which the landing calls on the group.
+    Element.prototype.scrollIntoView = vi.fn();
+    act(() => useUiStore.setState({ settingsAnchor: "sidebar-tabs" }));
+    try {
+      const user = await renderSection(["agent", "changes", "history"], true);
+      await waitFor(() => expect(picker("First")).toHaveFocus());
+      for (let i = 0; i < 2; i++) {
+        const target = document.activeElement as HTMLElement;
+        const unprevented = fireEvent.keyDown(target, {
+          key: "Enter",
+          repeat: true,
+        });
+        // A browser activates a button on an Enter keydown left unprevented.
+        if (unprevented) fireEvent.click(target);
+        expect(unprevented, `repeat ${i}`).toBe(false);
+      }
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(screen.queryByRole("option")).toBeNull();
+      expect(saveSettingsPatch).not.toHaveBeenCalled();
+      await user.keyboard("{Enter}");
+      expect(await screen.findAllByRole("option")).not.toHaveLength(0);
+    } finally {
+      act(() => useUiStore.setState({ settingsAnchor: null }));
+      Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    }
+  });
+
   describe("position and tab names", () => {
     const TOP_HELP =
       "The other tabs stay in the row's More ▾ menu. Each tab keeps its shortcut wherever it sits. Picking a tab that is already in another slot swaps the two.";
     const SIDE_HELP =
-      "These three lead the bar. The other tabs follow in groups, so every tab is one click away. Each tab keeps its shortcut wherever it sits. Picking a tab that is already in another slot swaps the two.";
+      "Your chosen tabs lead the bar. The other tabs follow in groups, so every tab is one click away. Each tab keeps its shortcut wherever it sits. Picking a tab that is already in another slot swaps the two.";
     const HELD = "Applies when the tabs are on the side";
     const NARROW = "In a narrow window the bar shows icons only.";
     const positionGroup = () => screen.getByRole("group", { name: "Position" });
@@ -324,6 +362,18 @@ describe("Settings → Appearance sidebar tabs", () => {
         sidebarTabNames: false,
       });
       await waitFor(() => expect(sw).toHaveAttribute("aria-checked", "false"));
+    });
+
+    // jsdom lays out nothing, so the class tokens are the pin: the basis gives
+    // the column a 12rem preferred width on Position's wrapping row.
+    it("gives the names column a 12rem basis in a wrapping row", async () => {
+      await renderSection(undefined, false, { sidebarTabPosition: "side" });
+      // The column holds the switch and its hint line.
+      const column = screen.getByText(NARROW).parentElement;
+      expect(column).toContainElement(namesSwitch());
+      expect(column).toHaveClass("min-w-0", "grow", "basis-48");
+      expect(column?.parentElement).toContainElement(positionGroup());
+      expect(column?.parentElement).toHaveClass("flex", "flex-wrap");
     });
 
     it("Reset changes neither field", async () => {

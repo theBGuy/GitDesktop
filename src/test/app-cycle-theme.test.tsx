@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
 import { dispatchAction } from "@/lib/hotkeys/handler-registry";
+import { ACTIONS, resolveDefaultBinding } from "@/lib/hotkeys/registry";
 import {
   type AppSettings,
   DEFAULT_SETTINGS,
@@ -247,9 +248,24 @@ describe("toggle-sidebar-tab-position", () => {
     );
     mountApp();
     await screen.findByTestId("welcome");
+    let ran = false;
     act(() => {
-      dispatchAction("toggle-sidebar-tab-position");
+      ran = dispatchAction("toggle-sidebar-tab-position");
     });
+    expect(ran).toBe(true);
+    // A write would reach the save only after the mutation's awaited onMutate.
+    await act(async () => {
+      for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(client.isMutating()).toBe(0);
+    expect(client.getMutationCache().getAll()).toEqual([]);
     expect(vi.mocked(saveSettingsPatch)).not.toHaveBeenCalled();
+  });
+
+  it("ships unbound on every platform: a palette-only action", () => {
+    const action = ACTIONS.find((a) => a.id === "toggle-sidebar-tab-position");
+    if (action === undefined) throw new Error("no position action");
+    for (const mac of [true, false])
+      expect(resolveDefaultBinding(action, mac), `mac=${mac}`).toBeNull();
   });
 });

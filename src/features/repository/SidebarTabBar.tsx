@@ -2,14 +2,17 @@ import { SlidersHorizontalIcon } from "@phosphor-icons/react";
 import {
   type ReactNode,
   type RefObject,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
 import {
   bindingToAriaKeyshortcuts,
   formatBinding,
+  hasChordModifier,
 } from "@/lib/hotkeys/binding";
 import type { ActionId } from "@/lib/hotkeys/registry";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
@@ -75,8 +78,9 @@ const CUSTOMIZE_LABEL = "Customize sidebar tabs";
  * The repository sidebar's full tab bar: the collapse toggle, the pinned tabs,
  * the fixed groups, then Customize. One element wherever it is drawn
  * (collapsed in either position, and beside the list under Side): its forms
- * differ by class only, its buttons are keyed by tab, so a collapse, an expand
- * or a names change unmounts nothing in it.
+ * differ by class only and its buttons are keyed by tab, so wherever the bar
+ * stays drawn through a collapse, an expand or a names change, no button in it
+ * remounts.
  */
 export function SidebarTabBar({
   rows,
@@ -159,6 +163,26 @@ export function SidebarTabBar({
   ].join("|");
   useFocusOnControlsSwap(rowsKey, rescueRef);
 
+  // A collapse, an expand, a names change or the width query re-lays the rows
+  // under a focused button, so a resize of the bar brings it back into view.
+  // A scroll alone never triggers it.
+  const navRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const nav = navRef.current;
+    if (nav === null) return;
+    const observer = new ResizeObserver(() => {
+      const focused = document.activeElement;
+      if (
+        focused instanceof HTMLElement &&
+        nav.contains(focused) &&
+        focused.matches("[data-rail-tab]")
+      )
+        focused.scrollIntoView({ block: "nearest" });
+    });
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, []);
+
   const customizeBinding = bindings.get("customize-sidebar-tabs") ?? null;
 
   function tabButton(tab: RepoTab) {
@@ -193,8 +217,11 @@ export function SidebarTabBar({
         onBlur={(e) => {
           if (e.relatedTarget !== null) lastFocused.current = null;
         }}
-        onClick={() => {
-          setFocusedTab(tab);
+        onClick={(e) => {
+          // WebKit doesn't focus a clicked button; the tab stop follows focus,
+          // so the click takes it explicitly, before the select can unmount it.
+          // The button is under the pointer, so no scroll is wanted.
+          e.currentTarget.focus({ preventScroll: true });
           onSelectTab(tab);
         }}
         className={cn(
@@ -216,6 +243,7 @@ export function SidebarTabBar({
 
   return (
     <nav
+      ref={navRef}
       aria-label="Repository tabs"
       data-repo-sidebar-tabs
       className={cn(
@@ -224,6 +252,12 @@ export function SidebarTabBar({
         names && BAR_NAMES_CLASS,
       )}
       onKeyDown={(e) => {
+        // No control in the bar acts on a held Enter: one still held from an
+        // earlier press (a rebound shortcut, a restored collapse) repeats here.
+        ignoreHeldEnter(e);
+        // A chord belongs to the window listener, which may bind modified
+        // arrows.
+        if (hasChordModifier(e)) return;
         // Only the tab buttons rove: the toggle and Customize are actions.
         if (!(e.target instanceof HTMLElement)) return;
         if (e.target.closest("[data-rail-tab]") === null) return;
