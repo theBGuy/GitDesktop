@@ -55,9 +55,14 @@ const IDLE_CLASS =
 const TOGGLE_CLASS =
   "flex h-9 w-12 max-w-full shrink-0 items-center justify-center text-muted-foreground outline-none transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset";
 const HEADING_CLASS = "truncate text-xs text-muted-foreground";
-// The vendored full width plus the margins overflows the bar (inside the scroll
-// area, a horizontal scrollbar). Decorative: the groups carry the names.
-const DIVIDER_CLASS = "mx-3 my-1 data-horizontal:w-auto";
+// A fixed width: an automatic one follows the scroll area's scrollbar, leaving
+// the group dividers shorter than the head and foot ones. The cap keeps a wide
+// scrollbar from pushing one out of the area. Decorative: groups carry names.
+const DIVIDER_CLASS =
+  "my-1 ml-3 max-w-[calc(100%-0.75rem)] data-horizontal:w-6";
+// The foot divider is the one the names form draws, and there it spans the bar.
+const FOOT_NAMES_CLASS =
+  "@min-[931px]/repo-body:mr-3 @min-[931px]/repo-body:data-horizontal:w-auto";
 
 const TASK_DOT = (
   <span
@@ -348,7 +353,10 @@ export function SidebarTabBar({
           </div>
         ))}
       </div>
-      <Separator aria-hidden className={DIVIDER_CLASS} />
+      <Separator
+        aria-hidden
+        className={cn(DIVIDER_CLASS, names && FOOT_NAMES_CLASS)}
+      />
       <button
         type="button"
         aria-label={CUSTOMIZE_LABEL}

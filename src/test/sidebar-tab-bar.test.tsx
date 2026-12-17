@@ -403,8 +403,9 @@ describe.each([
     expect(barButton("pulls")).toHaveAccessibleName("Pull Requests");
   });
 
-  // jsdom lays out nothing, so the class tokens are the pin: the margins sit
-  // inside the bar only while the vendored full width is overridden.
+  // jsdom lays out nothing, so the class tokens are the pin: every divider
+  // asks for one fixed width, capped to stay inside its box, and the vendored
+  // full width is overridden.
   it("draws its dividers as decorative separators inside the bar's width", () => {
     mount({ position, collapsed: true });
     const dividers = dividersOf(bar());
@@ -415,13 +416,21 @@ describe.each([
       // What the `data-horizontal:` variant matches.
       expect(d).toHaveAttribute("data-orientation", "horizontal");
       expect(d).toHaveClass(
-        "mx-3",
+        "ml-3",
         "my-1",
         "shrink-0",
         "data-horizontal:h-px",
-        "data-horizontal:w-auto",
+        "data-horizontal:w-6",
+        "max-w-[calc(100%-0.75rem)]",
       );
-      expect(d).not.toHaveClass("data-horizontal:w-full");
+      for (const token of [
+        "mx-3",
+        "data-horizontal:w-auto",
+        "data-horizontal:w-full",
+        "@min-[931px]/repo-body:mr-3",
+        "@min-[931px]/repo-body:data-horizontal:w-auto",
+      ])
+        expect(d).not.toHaveClass(token);
     }
     // The groups carry their names; a divider announces nothing.
     expect(within(bar()).queryAllByRole("separator")).toEqual([]);
@@ -620,16 +629,28 @@ describe("Side, sidebar open", () => {
   });
 
   // The names form draws captions where the head and group dividers sit; the
-  // foot divider stays in both forms.
+  // foot divider stays in both forms, and past the query spans the bar.
   it("keeps the head and group dividers to the icons form", () => {
     mount({ position: "side", names: true });
     const dividers = dividersOf(bar());
     expect(dividers).toHaveLength(6);
-    for (const d of dividers.slice(0, -1))
+    for (const d of dividers.slice(0, -1)) {
       expect(d).toHaveClass("@min-[931px]/repo-body:hidden");
-    expect(dividers.at(-1)).not.toHaveClass("@min-[931px]/repo-body:hidden");
+      expect(d).not.toHaveClass("@min-[931px]/repo-body:mr-3");
+      expect(d).not.toHaveClass(
+        "@min-[931px]/repo-body:data-horizontal:w-auto",
+      );
+    }
+    const foot = dividers.at(-1);
+    expect(foot).toHaveClass(
+      "@min-[931px]/repo-body:mr-3",
+      "@min-[931px]/repo-body:data-horizontal:w-auto",
+      "data-horizontal:w-6",
+      "ml-3",
+    );
+    expect(foot).not.toHaveClass("@min-[931px]/repo-body:hidden");
     for (const d of dividers) {
-      expect(d).toHaveClass("mx-3", "my-1", "data-horizontal:w-auto");
+      expect(d).toHaveClass("ml-3", "my-1", "data-horizontal:w-6");
       expect(d).not.toHaveClass("data-horizontal:w-full");
     }
   });
