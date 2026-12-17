@@ -26,6 +26,7 @@ import { GitDiffView } from "@/features/diff/DiffSurfaceLazy";
 import { HighlightedCode } from "@/features/diff/HighlightedCode";
 import { SPLIT_MIN_CONTAINER_PX } from "@/features/diff/split-threshold";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
+import { CONFLICT_HOSTED_BODY_CLASS } from "@/features/pulls/conflict-layout";
 import {
   buildConflictPrompt,
   extractResolvedContent,
@@ -34,6 +35,7 @@ import {
 import { aiExcludePatterns } from "@/lib/ai/ignore";
 import { PROVIDER_LABELS } from "@/lib/ai/providers";
 import { useAiTextStream } from "@/lib/ai/stream";
+import { clipTitleFromText } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
 import {
   isSubmoduleConflictRefusal,
@@ -65,6 +67,7 @@ import { toastError } from "@/lib/toast";
 import { useContainerWidth } from "@/lib/use-container-width";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
+import { cn } from "@/lib/utils";
 import { conflictPathRefusal, PANE_SCROLL_KEYS } from "./conflict-banner-state";
 import { type ReadRefusal, readRefusalOf } from "./conflict-read-refusal";
 import { useRefuseIfMoved } from "./use-refuse-if-moved";
@@ -621,6 +624,7 @@ export function ConflictResolveView({
     ? PROVIDER_LABELS[reviewAi.provider]
     : "the review model";
   const model = reviewAi?.model || "review model";
+  const reviewLabel = `${providerLabel} · ${model}`;
 
   // `git diff --no-index` prints nothing for identical files. That empty diff gets
   // no tab (it would render blank) and a caption instead. The switcher only
@@ -666,8 +670,13 @@ export function ConflictResolveView({
             className="font-mono text-xs text-muted-foreground"
           />
         </span>
-        <span className="shrink-0 text-[11px] text-muted-foreground">
-          {providerLabel} · {model}
+        {/* The title is set on hover, so a reused span would keep the previous label's until the next hover. */}
+        <span
+          key={reviewLabel}
+          className="max-w-[calc(100%-6rem)] shrink-0 truncate text-[11px] text-muted-foreground"
+          onMouseEnter={clipTitleFromText}
+        >
+          {reviewLabel}
         </span>
       </div>
 
@@ -690,7 +699,7 @@ export function ConflictResolveView({
       {/* View switcher (ready only) */}
       {phase === "ready" && (
         <div className="flex flex-wrap items-center gap-2 border-b px-3 py-1.5">
-          <ButtonGroup aria-label="Resolution view">
+          <ButtonGroup aria-label="Resolution view" className="flex-wrap">
             {sideViews
               .filter((v) => v.body != null)
               .map((v) => (
@@ -719,8 +728,14 @@ export function ConflictResolveView({
         </div>
       )}
 
-      {/* Body */}
-      <div ref={scrollerCaptureRef} className="min-h-0 flex-1 overflow-auto">
+      {/* Body: the positioned ancestor of the hidden text it scrolls, which would otherwise add to an outer scroller's range. */}
+      <div
+        ref={scrollerCaptureRef}
+        className={cn(
+          "relative min-h-0 flex-1 overflow-auto",
+          CONFLICT_HOSTED_BODY_CLASS,
+        )}
+      >
         {phase === "blocked" ? (
           <p className="p-4 text-xs text-muted-foreground">
             {blocked !== null && blockedBody(blocked, baseName(path))}

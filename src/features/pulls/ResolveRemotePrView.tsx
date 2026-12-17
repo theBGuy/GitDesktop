@@ -225,7 +225,7 @@ export function ResolveRemotePrView({
 
   return (
     <div className={CONFLICT_VIEW_CLASS}>
-      <div className={CONFLICT_SCROLL_CLASS}>
+      <div className={CONFLICT_SCROLL_CLASS} data-conflict-scroll>
         {/* Header: names the merge direction and where the result lands, with the
             batch AI action, Discard, and Finish (gated on zero remaining conflicts). */}
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b px-3 py-2 text-xs">

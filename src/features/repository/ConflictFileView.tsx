@@ -21,6 +21,10 @@ import { useDiffPaneHold } from "@/features/diff/diff-pane-hold";
 import { HighlightedCode } from "@/features/diff/HighlightedCode";
 import { HIGHLIGHT_MAX_CHARS_HLJS } from "@/features/diff/highlight-budget";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
+import {
+  CONFLICT_HOSTED_BODY_CLASS,
+  revealInConflictView,
+} from "@/features/pulls/conflict-layout";
 import { awaitFocusRelease } from "@/lib/await-focus-release";
 import { appErrorDetail, presentError } from "@/lib/error-summary";
 import {
@@ -86,6 +90,7 @@ import {
   useDisabledReason,
 } from "@/lib/use-disabled-reason";
 import { useLatestRef } from "@/lib/use-latest-ref";
+import { cn } from "@/lib/utils";
 import {
   conflictCount as conflictCountLabel,
   landingOrdinal,
@@ -143,21 +148,27 @@ type CountAnnounce = {
   text: string | null;
 };
 
-/** Focuses a region header and reveals it only when it sits outside the body's
- *  viewport. The app root clips overflow, so a browser-driven reveal could shift
- *  it with no scrollbar to undo that; the scroller moves itself, instantly. */
+/** Lands on a region header: the body scrolls to it only when it sits outside
+ *  the body's viewport. A landing that takes focus also focuses the header,
+ *  returns the body to its left edge, where the header starts, and reveals
+ *  the header through the conflict view's scrollers. The app root clips
+ *  overflow, so a browser-driven reveal could shift it with no scrollbar to
+ *  undo that; the scrollers move themselves, instantly. */
 function landConflictRegion(
   scroller: HTMLElement,
   header: HTMLElement,
   focus: boolean,
 ): void {
   if (focus) header.focus({ preventScroll: true });
+  if (focus && scroller.scrollLeft !== 0)
+    scroller.scrollBy({ left: -scroller.scrollLeft, behavior: "instant" });
   const headerRect = header.getBoundingClientRect();
   const scrollerRect = scroller.getBoundingClientRect();
   const top = scrollerRect.top + scroller.clientTop;
   if (headerRect.top < top || headerRect.bottom > top + scroller.clientHeight) {
     scroller.scrollBy({ top: headerRect.top - top, behavior: "instant" });
   }
+  if (focus) revealInConflictView(scroller, header);
 }
 
 /** The `notConflicted` line, and the reason the header's whole-file actions
@@ -1563,8 +1574,14 @@ export function ConflictFileView({
         </div>
       )}
 
-      {/* Body */}
-      <div ref={scrollerRef} className="min-h-0 flex-1 overflow-auto">
+      {/* Body: the positioned ancestor of the hidden text it scrolls, which would otherwise add to an outer scroller's range. */}
+      <div
+        ref={scrollerRef}
+        className={cn(
+          "relative min-h-0 flex-1 overflow-auto",
+          CONFLICT_HOSTED_BODY_CLASS,
+        )}
+      >
         {file.isPending ? (
           <p className="flex items-center gap-2 p-4 text-xs text-muted-foreground">
             <Spinner className="size-3" />

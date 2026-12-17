@@ -664,9 +664,9 @@ export function RepositoryView() {
     const matched = refocusToggleRef.current === sidebarCollapsed;
     refocusToggleRef.current = null;
     if (!matched) return;
-    // One frame, inside the commit that rendered the new mode's toggle: a Base
-    // UI menu returns focus to its (now unmounted) trigger as it closes and
-    // would otherwise win.
+    // The toggle's claim waits one frame past the commit that rendered it:
+    // a view's landing may take the focus this flip left lost in between,
+    // and the claim lands after it.
     handoffRef.current = true;
     // The toggle takes focus unless a pointer press or a fresh key came before
     // the frame and focus then sits on a rendered element. The frame isn't

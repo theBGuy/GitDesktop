@@ -512,7 +512,7 @@ export function ResolveConflictsView({
 
   return (
     <div className={CONFLICT_VIEW_CLASS}>
-      <div className={CONFLICT_SCROLL_CLASS}>
+      <div className={CONFLICT_SCROLL_CLASS} data-conflict-scroll>
         {/* Header: warning tone naming the merge and its direction, with Back to PR
             (update mode), the batch AI action, Abort or Discard, and Finish (held
             until every conflict is resolved and the worktree reads). */}

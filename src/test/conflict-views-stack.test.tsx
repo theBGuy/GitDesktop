@@ -20,6 +20,7 @@ import {
   CONFLICT_ACTIONS_CLASS,
   CONFLICT_BODY_CLASS,
   CONFLICT_EDITOR_CLASS,
+  CONFLICT_HOSTED_BODY_CLASS,
   CONFLICT_LIST_CLASS,
   CONFLICT_LIST_STATE_CLASS,
   CONFLICT_SCROLL_CLASS,
@@ -337,6 +338,7 @@ const tokens = (classes: string) => classes.split(" ");
 
 describe("the shared layout classes", () => {
   const WIDE = "@min-[640px]/conflict-view:";
+  const STACKED = "@max-[640px]/conflict-view:";
 
   it("stack the list above the editor below 640 px of the named container", () => {
     expect(tokens(CONFLICT_VIEW_CLASS)).toEqual(
@@ -389,6 +391,30 @@ describe("the shared layout classes", () => {
       "@container/conflict-view",
     );
     expect(tokens(CONFLICT_VIEW_CLASS)).not.toContain("overflow-y-auto");
+  });
+
+  it("keep a hosted editor's body minimum in both layouts and let the wide editor scroll on its own", () => {
+    expect(tokens(CONFLICT_EDITOR_CLASS)).toEqual(
+      expect.arrayContaining([
+        "min-h-64",
+        "flex-1",
+        `${STACKED}basis-auto`,
+        `${STACKED}shrink-0`,
+        `${WIDE}relative`,
+        `${WIDE}min-h-0`,
+        `${WIDE}min-w-0`,
+        `${WIDE}overflow-y-auto`,
+      ]),
+    );
+    expect(tokens(CONFLICT_HOSTED_BODY_CLASS)).toEqual([
+      `${STACKED}min-h-32`,
+      `${STACKED}basis-0`,
+      `${WIDE}min-h-28`,
+      `${WIDE}basis-0`,
+    ]);
+    // Unprefixed, a token would also apply to the standalone editor's body.
+    for (const token of tokens(CONFLICT_HOSTED_BODY_CLASS))
+      expect(token.startsWith(STACKED) || token.startsWith(WIDE)).toBe(true);
   });
 
   it("wrap the header buttons right-aligned in their own group", () => {
@@ -452,6 +478,7 @@ describe.each(["local", "remote"] as const)("%s conflict view", (kind) => {
     expect(view.root.className).toBe(CONFLICT_VIEW_CLASS);
     expect([...view.root.children]).toEqual([view.scroll]);
     expect(view.scroll.className).toBe(CONFLICT_SCROLL_CLASS);
+    expect(view.scroll).toHaveAttribute("data-conflict-scroll");
     expect([...view.scroll.children]).toEqual([view.header, view.body]);
     expect(view.header).toHaveClass("border-b");
     expect(view.group.className).toBe(CONFLICT_ACTIONS_CLASS);
@@ -478,19 +505,24 @@ describe.each(["local", "remote"] as const)("%s conflict view", (kind) => {
 
   it("keeps arrow-key navigation in the listbox", async () => {
     const user = userEvent.setup();
-    renderView(kind);
+    const listbox = renderView(kind).listbox();
     const options = screen.getAllByRole("option");
     expect(options[0]).toHaveAttribute("aria-selected", "true");
     options[0].focus();
     await user.keyboard("{ArrowDown}");
     expect(options[1]).toHaveAttribute("aria-selected", "true");
     expect(document.activeElement).toBe(options[1]);
+    expect(vi.mocked(revealElement).mock.lastCall).toEqual([
+      options[1],
+      listbox,
+      0,
+    ]);
     await user.keyboard("{ArrowUp}");
     expect(options[0]).toHaveAttribute("aria-selected", "true");
     expect(document.activeElement).toBe(options[0]);
   });
 
-  it("reveals the row an AI walk moves the selection to, without moving focus", () => {
+  it("keeps the focused option in view when an AI walk moves the selection", () => {
     statusRead = statusOf(MANY);
     const view = renderView(kind);
     const listbox = view.listbox();
@@ -501,12 +533,30 @@ describe.each(["local", "remote"] as const)("%s conflict view", (kind) => {
       useConflictResolve.setState({ scopePath: WT, activePath: "g.ts" });
     });
     expect(rowOf(listbox, "g.ts")).toHaveAttribute("aria-selected", "true");
+    expect(revealElement).toHaveBeenCalledWith(first, listbox, 0);
+    expect(revealElement).not.toHaveBeenCalledWith(
+      rowOf(listbox, "g.ts"),
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(document.activeElement).toBe(first);
+  });
+
+  it("reveals the row an AI walk selects while focus is outside the list", () => {
+    statusRead = statusOf(MANY);
+    const view = renderView(kind);
+    const listbox = view.listbox();
+    expect(listbox.contains(document.activeElement)).toBe(false);
+    vi.mocked(revealElement).mockClear();
+    act(() => {
+      useConflictResolve.setState({ scopePath: WT, activePath: "g.ts" });
+    });
+    expect(rowOf(listbox, "g.ts")).toHaveAttribute("aria-selected", "true");
     expect(revealElement).toHaveBeenCalledWith(
       rowOf(listbox, "g.ts"),
       listbox,
       0,
     );
-    expect(document.activeElement).toBe(first);
   });
 
   it("reveals the row the self-heal selects once the selected file resolves", () => {
@@ -523,7 +573,8 @@ describe.each(["local", "remote"] as const)("%s conflict view", (kind) => {
     );
   });
 
-  it("reveals the selected row when the list resizes, never on a scroll", () => {
+  /** A list over MANY with `f.ts` selected, its resize watcher found. */
+  function renderResizable() {
     installCapturingObserver();
     statusRead = statusOf(MANY);
     const view = renderView(kind);
@@ -533,8 +584,33 @@ describe.each(["local", "remote"] as const)("%s conflict view", (kind) => {
     act(() => {
       useConflictResolve.setState({ scopePath: WT, activePath: "f.ts" });
     });
+    return { view, listbox, watcher };
+  }
+
+  it("keeps the focused option in view when the list resizes, never on a scroll", () => {
+    const { view, listbox, watcher } = renderResizable();
     const first = rowOf(listbox, "a.ts") as HTMLElement;
     first.focus();
+    vi.mocked(revealElement).mockClear();
+    fireEvent.scroll(listbox);
+    expect(revealElement).not.toHaveBeenCalled();
+    act(() => {
+      watcher?.callback([], {} as ResizeObserver);
+    });
+    expect(revealElement).toHaveBeenCalledWith(first, listbox, 0);
+    expect(revealElement).not.toHaveBeenCalledWith(
+      rowOf(listbox, "f.ts"),
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(document.activeElement).toBe(first);
+    view.unmount();
+    expect(watcher?.disconnect).toHaveBeenCalled();
+  });
+
+  it("reveals the selected row when the list resizes with focus outside it", () => {
+    const { view, listbox, watcher } = renderResizable();
+    expect(listbox.contains(document.activeElement)).toBe(false);
     vi.mocked(revealElement).mockClear();
     fireEvent.scroll(listbox);
     expect(revealElement).not.toHaveBeenCalled();
@@ -546,7 +622,6 @@ describe.each(["local", "remote"] as const)("%s conflict view", (kind) => {
       listbox,
       0,
     );
-    expect(document.activeElement).toBe(first);
     view.unmount();
     expect(watcher?.disconnect).toHaveBeenCalled();
   });
@@ -644,8 +719,348 @@ describe("the AI proposal view", () => {
     const switcher = await screen.findByRole("group", {
       name: "Resolution view",
     });
+    expect(switcher).toHaveClass("flex-wrap");
     const accept = screen.getByRole("button", { name: "Accept & stage" });
     for (const row of [switcher.parentElement, accept.parentElement])
       expect(row).toHaveClass("flex", "flex-wrap");
+  });
+
+  it("keeps the notices, body and controls of a queued proposal that still holds markers", async () => {
+    stream.text = SIDES.working;
+    useConflictResolve.setState({
+      scopePath: REPO,
+      activePath: "dir/a.txt",
+      queue: ["dir/b.txt"],
+      prefiltering: null,
+    });
+    const { switcher } = await renderAiView();
+    expect(
+      screen.getByText("Resolving conflicts with AI — 1 more after this."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "The proposal still has conflict markers — regenerate, or accept and fix the rest by hand.",
+      ),
+    ).toBeInTheDocument();
+    for (const name of ["Skip", "Regenerate", "Accept"])
+      expect(screen.getByRole("button", { name })).toBeInTheDocument();
+    const body = screen.getByTestId("diff-view").parentElement;
+    expect(body).toHaveClass(
+      "relative",
+      "min-h-0",
+      "flex-1",
+      "overflow-auto",
+      ...tokens(CONFLICT_HOSTED_BODY_CLASS),
+    );
+    expect(switcher).toHaveClass("flex-wrap");
+    const accept = screen.getByRole("button", { name: "Accept" });
+    for (const row of [switcher.parentElement, accept.parentElement])
+      expect(row).toHaveClass("flex", "flex-wrap");
+  });
+
+  it("caps the provider label, and hovering sets its whole text as the title when clipped and clears it when not", async () => {
+    const user = userEvent.setup();
+    await renderAiView();
+    const label = screen.getByText(/ · /);
+    const whole = label.textContent ?? "";
+    expect(whole).not.toBe("");
+    expect(label).toHaveClass(
+      "max-w-[calc(100%-6rem)]",
+      "shrink-0",
+      "truncate",
+    );
+    const scrollWidth = vi
+      .spyOn(label, "scrollWidth", "get")
+      .mockReturnValue(300);
+    vi.spyOn(label, "clientWidth", "get").mockReturnValue(120);
+    await user.hover(label);
+    expect(label).toHaveAttribute("title", whole);
+    await user.unhover(label);
+
+    scrollWidth.mockReturnValue(120);
+    await user.hover(label);
+    expect(label).not.toHaveAttribute("title");
+  });
+
+  it("drops the clipped label's title when the review model changes", async () => {
+    const user = userEvent.setup();
+    const { client } = await renderAiView();
+    const label = screen.getByText(/ · /);
+    vi.spyOn(label, "scrollWidth", "get").mockReturnValue(300);
+    vi.spyOn(label, "clientWidth", "get").mockReturnValue(120);
+    await user.hover(label);
+    expect(label).toHaveAttribute("title", label.textContent ?? "");
+
+    const model = "claude-sonnet-4-6-with-a-long-context-preview-suffix";
+    const settings = structuredClone(DEFAULT_SETTINGS);
+    act(() =>
+      client.setQueryData(settingsKeys.settings, {
+        ...settings,
+        reviewAi: { ...settings.reviewAi, model },
+      }),
+    );
+    // react-query delivers the change on a later tick.
+    const relabelled = await screen.findByText(new RegExp(` · ${model}$`));
+    expect(relabelled).not.toHaveAttribute("title");
+  });
+});
+
+/** The real AI proposal view over `dir/a.txt`, resolved to its view switcher,
+ *  with the client holding its settings. */
+async function renderAiView() {
+  const { ConflictResolveView } = await vi.importActual<
+    typeof import("@/features/repository/ConflictResolveView")
+  >("@/features/repository/ConflictResolveView");
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  client.setQueryData(settingsKeys.settings, structuredClone(DEFAULT_SETTINGS));
+  client.setQueryData(settingsKeys.secret("anthropic"), {
+    length: 14,
+    masked: "sk-tes...0000",
+  });
+  const sink = createRef<HTMLDivElement>();
+  render(
+    <QueryClientProvider client={client}>
+      <div ref={sink} tabIndex={-1} />
+      <ConflictResolveView repoPath={REPO} path="dir/a.txt" focusSink={sink} />
+    </QueryClientProvider>,
+  );
+  const switcher = await screen.findByRole("group", {
+    name: "Resolution view",
+  });
+  return { switcher, client };
+}
+
+const region = (n: number) =>
+  `<<<<<<< HEAD\nours ${n}\n=======\ntheirs ${n}\n>>>>>>> topic\nbetween ${n}\n`;
+const THREE_REGIONS: ConflictSides = {
+  ...SIDES,
+  working: `first\n${region(1)}${region(2)}${region(3)}`,
+  workingHash: "h3",
+};
+
+/** The real conflict editor over three regions, inside a marked conflict-view
+ *  scroller or standalone, once its jump buttons render. */
+async function renderFileEditor(marked: boolean) {
+  const { ConflictFileView } = await vi.importActual<
+    typeof import("@/features/repository/ConflictFileView")
+  >("@/features/repository/ConflictFileView");
+  vi.mocked(conflictSides).mockImplementation(async () => THREE_REGIONS);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const sink = createRef<HTMLDivElement>();
+  const editor = (
+    <ConflictFileView repoPath={REPO} path="dir/a.txt" focusSink={sink} />
+  );
+  const outer = createRef<HTMLDivElement>();
+  render(
+    <QueryClientProvider client={client}>
+      <div ref={sink} tabIndex={-1} />
+      {marked ? (
+        <div ref={outer} data-conflict-scroll>
+          {editor}
+        </div>
+      ) : (
+        editor
+      )}
+    </QueryClientProvider>,
+  );
+  const next = await screen.findByRole("button", { name: "Next conflict" });
+  const previous = screen.getByRole("button", { name: "Previous conflict" });
+  const headers = [
+    ...document.querySelectorAll<HTMLElement>("[data-conflict-ordinal]"),
+  ];
+  expect(headers).toHaveLength(3);
+  const body = headers[0].closest(".overflow-auto") as HTMLElement;
+  expect(body).not.toBeNull();
+  return { next, previous, headers, body, outer: outer.current };
+}
+
+describe("the manual conflict editor", () => {
+  it("keeps its body's minimum in both layouts through the shared class", async () => {
+    const { body } = await renderFileEditor(false);
+    expect(body).toHaveClass(
+      "min-h-0",
+      "flex-1",
+      "overflow-auto",
+      ...tokens(CONFLICT_HOSTED_BODY_CLASS),
+    );
+  });
+
+  for (const [host, marked] of [
+    ["hosted", true],
+    ["standalone", false],
+  ] as const)
+    it(`positions its body for the hidden text it scrolls, ${host}`, async () => {
+      const { body } = await renderFileEditor(marked);
+      expect(body).toHaveClass("relative");
+    });
+});
+
+/** A client rect `height` px tall whose top edge sits `top` px down. */
+const rectAt = (top: number, height: number) =>
+  ({
+    top,
+    bottom: top + height,
+    left: 0,
+    right: 600,
+    width: 600,
+    height,
+    x: 0,
+    y: top,
+    toJSON: () => ({}),
+  }) as DOMRect;
+
+describe("a jump in the conflict editor", () => {
+  it("reveals the landed region's body, then its header, through the view's scroller on every press", async () => {
+    const user = userEvent.setup();
+    const { next, previous, headers, body, outer } =
+      await renderFileEditor(true);
+    for (const [button, ordinal] of [
+      [next, 0],
+      [next, 1],
+      [previous, 0],
+    ] as const) {
+      vi.mocked(revealElement).mockClear();
+      await user.click(button);
+      const landed = document.activeElement;
+      expect(landed).toBe(headers[ordinal]);
+      expect(landed).toHaveAttribute("data-conflict-ordinal");
+      expect(vi.mocked(revealElement).mock.calls).toEqual([
+        [body, outer, 0],
+        [landed, outer, 0],
+      ]);
+    }
+  });
+
+  for (const [host, marked] of [
+    ["a hosted", true],
+    ["the standalone", false],
+  ] as const)
+    it(`returns the body to its left edge on a jump in ${host} editor`, async () => {
+      const user = userEvent.setup();
+      const { next, headers, body } = await renderFileEditor(marked);
+      const scrollBy = vi.fn();
+      body.scrollBy = scrollBy;
+      vi.spyOn(body, "scrollLeft", "get").mockReturnValue(37);
+      await user.click(next);
+      expect(document.activeElement).toBe(headers[0]);
+      expect(scrollBy.mock.calls).toEqual([
+        [{ left: -37, behavior: "instant" }],
+      ]);
+    });
+
+  it("resets the sideways scroll, scrolls to a header below the body, then reveals, in that order", async () => {
+    const user = userEvent.setup();
+    const { next, headers, body, outer } = await renderFileEditor(true);
+    const scrollBy = vi.fn();
+    body.scrollBy = scrollBy;
+    vi.spyOn(body, "scrollLeft", "get").mockReturnValue(37);
+    vi.spyOn(body, "clientHeight", "get").mockReturnValue(200);
+    // The body's viewport starts 120 px down; each header sits 500 px or more
+    // below that top edge.
+    vi.spyOn(body, "getBoundingClientRect").mockReturnValue(rectAt(120, 200));
+    headers.forEach((header, i) => {
+      vi.spyOn(header, "getBoundingClientRect").mockReturnValue(
+        rectAt(620 + 200 * i, 32),
+      );
+    });
+    const focus = vi.spyOn(headers[0], "focus");
+    vi.mocked(revealElement).mockClear();
+    await user.click(next);
+    const landed = document.activeElement;
+    expect(landed).toBe(headers[0]);
+    const reveal = vi.mocked(revealElement).mock;
+    const steps = [
+      ...focus.mock.calls.map((args, i) => ({
+        at: focus.mock.invocationCallOrder[i],
+        args: args as unknown[],
+      })),
+      ...scrollBy.mock.calls.map((args, i) => ({
+        at: scrollBy.mock.invocationCallOrder[i],
+        args: args as unknown[],
+      })),
+      ...reveal.calls.map((args, i) => ({
+        at: reveal.invocationCallOrder[i],
+        args: args as unknown[],
+      })),
+    ].sort((a, b) => a.at - b.at);
+    expect(steps.map((step) => step.args)).toEqual([
+      [{ preventScroll: true }],
+      [{ left: -37, behavior: "instant" }],
+      [{ top: 500, behavior: "instant" }],
+      [body, outer, 0],
+      [landed, outer, 0],
+    ]);
+  });
+
+  it("lands a file's first region on open without focus, a sideways reset or a reveal through the conflict view's scroller", async () => {
+    // The body is created by the render, so every stand-in sits on the
+    // prototype, each undone however far the installs got; jsdom defines no
+    // Element.scrollBy.
+    const undo: (() => void)[] = [];
+    try {
+      const own = Object.getOwnPropertyDescriptor(
+        Element.prototype,
+        "scrollBy",
+      );
+      const scrollBy = vi.fn();
+      Object.defineProperty(Element.prototype, "scrollBy", {
+        configurable: true,
+        writable: true,
+        value: scrollBy,
+      });
+      undo.push(() => {
+        if (own) Object.defineProperty(Element.prototype, "scrollBy", own);
+        else Reflect.deleteProperty(Element.prototype, "scrollBy");
+      });
+      const scrollLeft = vi
+        .spyOn(Element.prototype, "scrollLeft", "get")
+        .mockReturnValue(37);
+      undo.push(() => scrollLeft.mockRestore());
+      const clientHeight = vi
+        .spyOn(Element.prototype, "clientHeight", "get")
+        .mockReturnValue(200);
+      undo.push(() => clientHeight.mockRestore());
+      // The body's 200 px viewport starts 120 px down; the first region
+      // header sits 500 px below that top edge.
+      const rect = vi
+        .spyOn(Element.prototype, "getBoundingClientRect")
+        .mockImplementation(function (this: Element) {
+          return this.getAttribute("data-conflict-ordinal") === "0"
+            ? rectAt(620, 32)
+            : rectAt(120, 200);
+        });
+      undo.push(() => rect.mockRestore());
+      // Focus sits outside the editor before it mounts and must stay there.
+      const sentinel = document.createElement("button");
+      document.body.append(sentinel);
+      undo.push(() => sentinel.remove());
+      sentinel.focus();
+      expect(document.activeElement).toBe(sentinel);
+
+      const { body, outer } = await renderFileEditor(true);
+      expect(outer).not.toBeNull();
+      expect(scrollBy.mock.calls).toEqual([
+        [{ top: 500, behavior: "instant" }],
+      ]);
+      expect(scrollBy.mock.contexts).toEqual([body]);
+      expect(document.activeElement).toBe(sentinel);
+      for (const call of vi.mocked(revealElement).mock.calls)
+        expect(call[1]).not.toBe(outer);
+    } finally {
+      for (const restore of undo.reverse()) restore();
+    }
+  });
+
+  it("makes no outer reveal in a standalone editor", async () => {
+    const user = userEvent.setup();
+    const { next, headers } = await renderFileEditor(false);
+    vi.mocked(revealElement).mockClear();
+    await user.click(next);
+    expect(document.activeElement).toBe(headers[0]);
+    expect(revealElement).not.toHaveBeenCalled();
   });
 });
