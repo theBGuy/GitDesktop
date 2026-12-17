@@ -691,34 +691,7 @@ describe("remote conflict view only", () => {
 
 describe("the AI proposal view", () => {
   it("wraps its view switcher and its action bar in a narrow pane", async () => {
-    const { ConflictResolveView } = await vi.importActual<
-      typeof import("@/features/repository/ConflictResolveView")
-    >("@/features/repository/ConflictResolveView");
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    client.setQueryData(
-      settingsKeys.settings,
-      structuredClone(DEFAULT_SETTINGS),
-    );
-    client.setQueryData(settingsKeys.secret("anthropic"), {
-      length: 14,
-      masked: "sk-tes...0000",
-    });
-    const sink = createRef<HTMLDivElement>();
-    render(
-      <QueryClientProvider client={client}>
-        <div ref={sink} tabIndex={-1} />
-        <ConflictResolveView
-          repoPath={REPO}
-          path="dir/a.txt"
-          focusSink={sink}
-        />
-      </QueryClientProvider>,
-    );
-    const switcher = await screen.findByRole("group", {
-      name: "Resolution view",
-    });
+    const { switcher } = await renderAiView();
     expect(switcher).toHaveClass("flex-wrap");
     const accept = screen.getByRole("button", { name: "Accept & stage" });
     for (const row of [switcher.parentElement, accept.parentElement])

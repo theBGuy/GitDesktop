@@ -2,7 +2,12 @@
 // list under Side. The real settings hooks over a seeded cache and the mocked
 // settings api, so writes land in the cache and re-render the view; every
 // panel stubbed.
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  defaultScheduler,
+  notifyManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -943,6 +948,234 @@ describe("focus across a collapse under Side", () => {
     expect(toggle()).toHaveAccessibleName("Collapse sidebar");
     expect(barButton("tags")).toBe(tags);
     expect(document.activeElement).toBe(tags);
+  });
+});
+
+/** Holds every animation frame until the test runs them: jsdom's frame is a
+ *  short timer that an awaited rejection can outlast. */
+function holdFrames() {
+  const queued = new Map<number, FrameRequestCallback>();
+  let next = 0;
+  const request = vi
+    .spyOn(window, "requestAnimationFrame")
+    .mockImplementation((cb) => {
+      queued.set(++next, cb);
+      return next;
+    });
+  const cancel = vi
+    .spyOn(window, "cancelAnimationFrame")
+    .mockImplementation((id) => {
+      queued.delete(id);
+    });
+  return {
+    count: () => queued.size,
+    /** Runs every held frame, and any a frame queues, in order. */
+    run: () =>
+      act(() => {
+        for (const [id, cb] of queued) {
+          queued.delete(id);
+          cb(performance.now());
+        }
+      }),
+    restore: () => {
+      request.mockRestore();
+      cancel.mockRestore();
+    },
+  };
+}
+
+// A hand-off's frame waits one frame past its commit; under Top the focused
+// toggle sits in the box a flip takes away, so every flip arms one. A failed
+// save or a second toggle before that frame arms another.
+describe("a hand-off re-armed before its frame under Top", () => {
+  let frames: ReturnType<typeof holdFrames> | undefined;
+  afterEach(() => {
+    try {
+      frames?.run();
+    } finally {
+      frames?.restore();
+      frames = undefined;
+    }
+  });
+
+  const expanded = () =>
+    expect(
+      screen.queryByRole("navigation", { name: "Repository tabs" }),
+    ).toBeNull();
+  /** A button appended to the detail pane, for focus to move to. */
+  function paneButton() {
+    const main = document.querySelector("main");
+    if (main === null) throw new Error("no detail pane");
+    const button = document.createElement("button");
+    main.append(button);
+    return button;
+  }
+
+  /** Expands from the collapsed bar, runs `move` with a detail-pane button
+   *  before any frame, fails the save, lets the rollback commit, then runs both
+   *  hand-off frames. Returns the pane button. */
+  async function expandThenFail(move: (inPane: HTMLButtonElement) => void) {
+    mount({ position: "top", collapsed: true, repoTab: "tags" });
+    const reject = rejectNextSave();
+    act(() => toggle().focus());
+    const held = holdFrames();
+    frames = held;
+    act(() => {
+      dispatchAction("toggle-sidebar");
+    });
+    await waitFor(expanded);
+    expect(held.count()).toBe(1);
+    const inPane = paneButton();
+    move(inPane);
+    await reject();
+    await waitFor(() =>
+      expect(toggle()).toHaveAccessibleName("Expand sidebar"),
+    );
+    expect(held.count()).toBe(2);
+    held.run();
+    return inPane;
+  }
+
+  it("leaves focus a press moved into the detail pane", async () => {
+    const inPane = await expandThenFail((button) => {
+      fireEvent.pointerDown(button);
+      act(() => button.focus());
+    });
+    expect(document.activeElement).toBe(inPane);
+  });
+
+  it("leaves focus a fresh key's move put in the detail pane", async () => {
+    const inPane = await expandThenFail((button) => {
+      fireEvent.keyDown(window, { key: "Tab" });
+      act(() => button.focus());
+    });
+    expect(document.activeElement).toBe(inPane);
+  });
+
+  it("hands focus to the restored toggle after a press that left focus lost", async () => {
+    await expandThenFail(() => {
+      fireEvent.pointerDown(document.body);
+      expect(document.activeElement).toBe(document.body);
+    });
+    expect(document.activeElement).toBe(toggle());
+  });
+
+  /** As `expandThenFail`, but the expansion's frame runs after the restore
+   *  and before its commit: react-query's notifications are held from the
+   *  rejection until `between` has run. `beforeReject`, `afterRestore` (before
+   *  the first frame) and `between` (after it) each get the pane button, which
+   *  is returned. */
+  async function frameBeforeRollback(steps: {
+    beforeReject?: (inPane: HTMLButtonElement) => void;
+    afterRestore?: (inPane: HTMLButtonElement) => void;
+    between?: (inPane: HTMLButtonElement) => void;
+  }) {
+    mount({ position: "top", collapsed: true, repoTab: "tags" });
+    const reject = rejectNextSave();
+    act(() => toggle().focus());
+    const held = holdFrames();
+    frames = held;
+    act(() => {
+      dispatchAction("toggle-sidebar");
+    });
+    await waitFor(expanded);
+    expect(held.count()).toBe(1);
+    const inPane = paneButton();
+    steps.beforeReject?.(inPane);
+    const notifies: (() => void)[] = [];
+    notifyManager.setScheduler((cb) => {
+      notifies.push(cb);
+    });
+    try {
+      await reject();
+      await waitFor(() =>
+        expect(
+          client.getQueryData<AppSettings>(settingsKeys.settings)
+            ?.sidebarCollapsed,
+        ).toBe(true),
+      );
+      // The cache holds the restore; the view still renders the expansion.
+      expanded();
+      expect(held.count()).toBe(1);
+      steps.afterRestore?.(inPane);
+      held.run();
+      steps.between?.(inPane);
+      await act(async () => {
+        while (notifies.length > 0) notifies.shift()?.();
+      });
+    } finally {
+      notifyManager.setScheduler(defaultScheduler);
+    }
+    await waitFor(() =>
+      expect(toggle()).toHaveAccessibleName("Expand sidebar"),
+    );
+    expect(held.count()).toBe(1);
+    held.run();
+    return inPane;
+  }
+
+  it("leaves focus a press moved into the detail pane when the first frame lands before the rollback", async () => {
+    const inPane = await frameBeforeRollback({
+      beforeReject: (button) => {
+        fireEvent.pointerDown(button);
+        act(() => button.focus());
+      },
+      between: (button) => expect(document.activeElement).toBe(button),
+    });
+    expect(document.activeElement).toBe(inPane);
+  });
+
+  // The restore's hand-off reads the gesture its predecessor holds when the
+  // rollback commits, not one copied when the restore armed.
+  it("leaves focus a press made after the restore moved into the detail pane", async () => {
+    const inPane = await frameBeforeRollback({
+      afterRestore: (button) => {
+        fireEvent.pointerDown(button);
+        act(() => button.focus());
+      },
+      between: (button) => expect(document.activeElement).toBe(button),
+    });
+    expect(document.activeElement).toBe(inPane);
+  });
+
+  it("hands focus to the toggle from both frames with no gesture when the first lands before the rollback", async () => {
+    await frameBeforeRollback({
+      between: (button) => {
+        expect(document.activeElement).toBe(
+          screen.getByRole("button", { name: "Collapse sidebar" }),
+        );
+        // A programmatic move, no gesture: the restored toggle still wins.
+        act(() => button.focus());
+      },
+    });
+    expect(document.activeElement).toBe(toggle());
+  });
+
+  // The second toggle's press is a gesture of the first hand-off, not a move
+  // away from the toggle.
+  it("starts a second toggle's hand-off with no gesture", async () => {
+    mount({ position: "top", repoTab: "tags" });
+    act(() => screen.getByRole("button", { name: "Collapse sidebar" }).focus());
+    const held = holdFrames();
+    frames = held;
+    act(() => {
+      dispatchAction("toggle-sidebar");
+    });
+    await waitFor(() =>
+      expect(toggle()).toHaveAccessibleName("Expand sidebar"),
+    );
+    expect(held.count()).toBe(1);
+    const inPane = paneButton();
+    act(() => inPane.focus());
+    const expand = toggle();
+    fireEvent.pointerDown(expand);
+    fireEvent.click(expand);
+    await waitFor(expanded);
+    expect(held.count()).toBe(2);
+    held.run();
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Collapse sidebar" }),
+    );
   });
 });
 
