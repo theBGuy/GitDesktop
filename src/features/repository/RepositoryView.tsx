@@ -76,6 +76,7 @@ import { FindingsPanel } from "@/features/security-findings/FindingsPanel";
 import { TagDetailView } from "@/features/tags/TagDetailView";
 import { TagsPanel } from "@/features/tags/TagsPanel";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { focusIsLost } from "@/lib/focus-lost";
 import {
   forgeFeatureReady,
   useForgeSessionHealth,
@@ -447,9 +448,9 @@ export function RepositoryView() {
   // handler: the preference lives in react-query, whose notify-batched
   // re-render can land after one.
   const refocusToggleRef = useRef<boolean | null>(null);
-  // A hand-off frame is scheduled but hasn't landed. Focus sits on <body> for
-  // that whole window (longer still if the window is backgrounded, where rAF is
-  // suspended), so a rejection arriving inside it must read as "focus is ours".
+  // A hand-off frame is scheduled but hasn't landed (longer while backgrounded,
+  // where rAF is suspended). Focus can stay on <body> until then, though a press
+  // or a view's landing may move it; a rejection in that window reads focus as ours.
   const handoffRef = useRef(false);
 
   // OS notifications for PR/check and workflow-run events while this repo is open.
@@ -667,8 +668,23 @@ export function RepositoryView() {
     // UI menu returns focus to its (now unmounted) trigger as it closes and
     // would otherwise win.
     handoffRef.current = true;
+    // The toggle takes focus unless a pointer press or a fresh key came before
+    // the frame and focus then sits on a rendered element. The frame isn't
+    // cancelled, so it removes the listeners itself.
+    let gesture = false;
+    const onPointerDown = () => {
+      gesture = true;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.repeat) gesture = true;
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
     requestAnimationFrame(() => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
       handoffRef.current = false;
+      if (gesture && !focusIsLost()) return;
       sidebarToggleRef.current?.focus();
     });
   }, [sidebarCollapsed]);
@@ -690,6 +706,10 @@ export function RepositoryView() {
   const activeMore = moreTabs.find((t) => t.tab === repoTab);
   const customizeBinding = bindings.get("customize-sidebar-tabs") ?? null;
   const tasksDot = taskRunning && repoTab !== "tasks";
+  // A tab the hidden set drops is still the store's for one effect, until it
+  // lands on the row's first shown tab; the bar and the focus ref read that.
+  const barTab = hiddenTabs.includes(repoTab) ? shownTabs[0] : repoTab;
+  const barTasksDot = taskRunning && barTab !== "tasks";
   // Tooltip = the action with its effective shortcut appended, e.g. "Collapse
   // sidebar (Ctrl+Shift+B)"; unbound leaves the bare label. `aria-keyshortcuts`
   // carries the chord on the ARIA channel so it stays out of the button's name.
@@ -773,10 +793,10 @@ export function RepositoryView() {
           {barDrawn && (
             <SidebarTabBar
               rows={barRows}
-              repoTab={repoTab}
+              repoTab={barTab}
               names={layout === "side" && tabNames}
               beside={layout === "side"}
-              taskRunning={tasksDot}
+              taskRunning={barTasksDot}
               bindings={bindings}
               onSelectTab={selectFromBar}
               onCustomize={customizeTabs}
@@ -807,7 +827,7 @@ export function RepositoryView() {
                       <TabsTrigger
                         key={slot}
                         ref={
-                          !barDrawn && tab === repoTab
+                          !barDrawn && tab === barTab
                             ? stripFocusRef
                             : undefined
                         }

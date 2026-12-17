@@ -13,8 +13,16 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createElement } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createElement, useEffect } from "react";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import {
   bindingToAriaKeyshortcuts,
@@ -28,10 +36,13 @@ import {
   loadSettings,
   saveSettingsPatch,
 } from "@/lib/settings/api";
-import { settingsKeys } from "@/lib/settings/queries";
+import { settingsKeys, useAiEnabled } from "@/lib/settings/queries";
+import { useSidebarTabs } from "@/lib/settings/sidebar-tabs";
 import {
+  hiddenSidebarTabs,
   type SidebarTabPosition,
   type SidebarTabs,
+  shownSidebarTabs,
   sidebarTabDef,
 } from "@/lib/sidebar-tabs";
 import {
@@ -40,6 +51,7 @@ import {
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
 import { type RepoTab, useUiStore } from "@/lib/stores/ui";
+import { unmockedCommands } from "./setup";
 
 /** A module whose every export is an inert component or hook. */
 const { stub } = vi.hoisted(() => ({
@@ -63,6 +75,45 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   saveSettingsPatch: vi.fn(),
   saveSettingsMerged: vi.fn(),
 }));
+// The view's repository reads, refused as the bare transport would.
+const { refuse } = vi.hoisted(() => ({
+  refuse: async (): Promise<never> => {
+    throw new Error("not under test");
+  },
+}));
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitStatus: vi.fn(refuse),
+  forgeStatus: vi.fn(refuse),
+  gitRemotes: vi.fn(refuse),
+  forgeSessionHealth: vi.fn(refuse),
+  gitCommitActivity: vi.fn(refuse),
+  gitCodeFrequency: vi.fn(refuse),
+  gitPunchCard: vi.fn(refuse),
+  gitContributorActivity: vi.fn(refuse),
+}));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentity: vi.fn(refuse),
+  repoIdentityStrict: vi.fn(refuse),
+}));
+vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/sessions/persistence")>()),
+  loadPersistedSessions: vi.fn(refuse),
+}));
+// The view's app-data store reads open the plugin store past the test transport;
+// they answer neutral here: no Jira link, no tasks.
+vi.mock("@/lib/jira/store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/jira/store")>()),
+  getJiraLink: vi.fn(async () => null),
+}));
+vi.mock("@/lib/scripts/store", async (importOriginal) => {
+  const { EMPTY_SCRIPTS } = await import("@/lib/scripts/types");
+  return {
+    ...(await importOriginal<typeof import("@/lib/scripts/store")>()),
+    loadScripts: vi.fn(async () => EMPTY_SCRIPTS),
+  };
+});
 vi.mock("@/features/actions/ActionsPanel", stub);
 vi.mock("@/features/actions/RunDetailView", stub);
 vi.mock("@/features/actions/run-slots", stub);
@@ -134,6 +185,20 @@ const DEFAULT_ORDER: RepoTab[] = [
   "insights",
 ];
 
+/** App's two store pushes, rendered after the view so their effects run after
+ *  its own, as App's do: the store moves an open tab the new hidden set drops. */
+function StorePushes() {
+  const sidebarTabs = useSidebarTabs();
+  const aiEnabled = useAiEnabled();
+  useEffect(() => {
+    useUiStore.getState().setSidebarTabs(sidebarTabs);
+  }, [sidebarTabs]);
+  useEffect(() => {
+    useUiStore.getState().setNavHiddenTabs(hiddenSidebarTabs(aiEnabled));
+  }, [aiEnabled]);
+  return null;
+}
+
 function mount(opts: {
   position?: SidebarTabPosition;
   collapsed?: boolean;
@@ -142,6 +207,8 @@ function mount(opts: {
   ai?: boolean;
   names?: boolean;
   hotkeys?: Record<string, string | null>;
+  /** Also run App's store pushes. */
+  pushes?: boolean;
 }) {
   const settings: AppSettings = {
     ...structuredClone(DEFAULT_SETTINGS),
@@ -172,6 +239,7 @@ function mount(opts: {
       QueryClientProvider,
       { client },
       createElement(RepositoryView),
+      opts.pushes ? createElement(StorePushes) : null,
     ),
   );
   return { ...view, user: userEvent.setup() };
@@ -198,6 +266,14 @@ const barButton = (tab: string) => {
   return el;
 };
 const drawn = () => tabButtons().map((b) => b.getAttribute("data-rail-tab"));
+const dividersOf = (nav: HTMLElement) => [
+  ...nav.querySelectorAll<HTMLElement>('[data-slot="separator"]'),
+];
+/** The tabs whose bar buttons read as open. */
+const currentTabs = () =>
+  tabButtons()
+    .filter((b) => b.getAttribute("aria-current") === "page")
+    .map((b) => b.getAttribute("data-rail-tab"));
 const groupTabs = (name: string) =>
   [
     ...within(bar())
@@ -269,6 +345,7 @@ afterEach(() => {
   // biome-ignore lint/suspicious/noExplicitAny: removing the jsdom shim
   delete (Element.prototype as any).scrollIntoView;
 });
+afterAll(() => expect(unmockedCommands).toEqual([]));
 
 describe.each([
   ["top", "top" as const],
@@ -324,6 +401,30 @@ describe.each([
     // The one tab whose label and row label differ: the bar reads the label.
     expect(sidebarTabDef("pulls").rowLabel).not.toBe("Pull Requests");
     expect(barButton("pulls")).toHaveAccessibleName("Pull Requests");
+  });
+
+  // jsdom lays out nothing, so the class tokens are the pin: the margins sit
+  // inside the bar only while the vendored full width is overridden.
+  it("draws its dividers as decorative separators inside the bar's width", () => {
+    mount({ position, collapsed: true });
+    const dividers = dividersOf(bar());
+    // The head, one per group, the foot.
+    expect(dividers).toHaveLength(6);
+    for (const d of dividers) {
+      expect(d).toHaveAttribute("aria-hidden", "true");
+      // What the `data-horizontal:` variant matches.
+      expect(d).toHaveAttribute("data-orientation", "horizontal");
+      expect(d).toHaveClass(
+        "mx-3",
+        "my-1",
+        "shrink-0",
+        "data-horizontal:h-px",
+        "data-horizontal:w-auto",
+      );
+      expect(d).not.toHaveClass("data-horizontal:w-full");
+    }
+    // The groups carry their names; a divider announces nothing.
+    expect(within(bar()).queryAllByRole("separator")).toEqual([]);
   });
 
   it("switches in place on a custom pin and reopens the list on a default one", async () => {
@@ -516,6 +617,21 @@ describe("Side, sidebar open", () => {
       "Code health",
     ])
       expect(within(bar()).getByRole("group", { name })).toBeInTheDocument();
+  });
+
+  // The names form draws captions where the head and group dividers sit; the
+  // foot divider stays in both forms.
+  it("keeps the head and group dividers to the icons form", () => {
+    mount({ position: "side", names: true });
+    const dividers = dividersOf(bar());
+    expect(dividers).toHaveLength(6);
+    for (const d of dividers.slice(0, -1))
+      expect(d).toHaveClass("@min-[931px]/repo-body:hidden");
+    expect(dividers.at(-1)).not.toHaveClass("@min-[931px]/repo-body:hidden");
+    for (const d of dividers) {
+      expect(d).toHaveClass("mx-3", "my-1", "data-horizontal:w-auto");
+      expect(d).not.toHaveClass("data-horizontal:w-full");
+    }
   });
 
   // jsdom evaluates no container query, so the class token is the pin.
@@ -878,7 +994,8 @@ describe("a resize of the bar", () => {
     expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({
       block: "nearest",
     });
-    expect(scrollIntoView.mock.contexts).toEqual([barButton("insights")]);
+    expect(scrollIntoView.mock.contexts).toHaveLength(1);
+    expect(scrollIntoView.mock.contexts[0]).toBe(barButton("insights"));
   });
 
   it("disconnects the bar's observer when the bar leaves", async () => {
@@ -895,22 +1012,28 @@ describe("a resize of the bar", () => {
     expect(own[0].disconnected()).toBe(true);
   });
 
-  it("scrolls nothing on a resize with focus outside the bar or on its toggle", () => {
-    mount({ position: "side", repoTab: "changes" });
+  it("brings the open tab back into view with focus outside the bar or on its toggle", () => {
+    mount({ position: "side", repoTab: "insights" });
     const outside = document.createElement("button");
     document.body.append(outside);
     act(() => outside.focus());
     scrollIntoView.mockClear();
     resizeBar();
-    expect(scrollIntoView).not.toHaveBeenCalled();
+    expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({
+      block: "nearest",
+    });
+    expect(scrollIntoView.mock.contexts).toHaveLength(1);
+    expect(scrollIntoView.mock.contexts[0]).toBe(barButton("insights"));
     act(() => toggle().focus());
+    scrollIntoView.mockClear();
     resizeBar();
-    expect(scrollIntoView).not.toHaveBeenCalled();
+    expect(scrollIntoView.mock.contexts).toHaveLength(1);
+    expect(scrollIntoView.mock.contexts[0]).toBe(barButton("insights"));
     outside.remove();
   });
 
   // Tells the two predicates apart: the tab attribute alone is not enough.
-  it("scrolls nothing for a focused tab-attributed element outside the bar", () => {
+  it("reveals the open tab, not a focused tab-attributed element outside the bar", () => {
     mount({ position: "side", repoTab: "changes" });
     const stray = document.createElement("button");
     stray.setAttribute("data-rail-tab", "insights");
@@ -918,8 +1041,23 @@ describe("a resize of the bar", () => {
     act(() => stray.focus());
     scrollIntoView.mockClear();
     resizeBar();
-    expect(scrollIntoView).not.toHaveBeenCalled();
+    expect(scrollIntoView.mock.contexts).toHaveLength(1);
+    expect(scrollIntoView.mock.contexts[0]).toBe(barButton("changes"));
     stray.remove();
+  });
+
+  it("reveals the tab a switch from outside the bar opened, not the mount's", () => {
+    mount({ position: "side", repoTab: "changes" });
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    act(() => outside.focus());
+    act(() => dispatchAction(sidebarTabDef("insights").action));
+    expect(useUiStore.getState().repoTab).toBe("insights");
+    scrollIntoView.mockClear();
+    resizeBar();
+    expect(scrollIntoView.mock.contexts).toHaveLength(1);
+    expect(scrollIntoView.mock.contexts[0]).toBe(barButton("insights"));
+    outside.remove();
   });
 
   it("scrolls nothing on a scroll event alone", () => {
@@ -930,6 +1068,122 @@ describe("a resize of the bar", () => {
     if (scroller === null) throw new Error("no scroll area");
     fireEvent.scroll(scroller);
     expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+});
+
+describe("the open tab's reveal", () => {
+  it.each([
+    ["Side, open", { position: "side" as const }],
+    ["Top, collapsed", { position: "top" as const, collapsed: true }],
+    ["Side, collapsed", { position: "side" as const, collapsed: true }],
+  ])("brings the open tab into view as the bar mounts (%s)", (_n, layout) => {
+    scrollIntoView.mockClear();
+    mount({ ...layout, repoTab: "insights" });
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+    expect(scrollIntoView.mock.contexts).toHaveLength(1);
+    expect(scrollIntoView.mock.contexts[0]).toBe(barButton("insights"));
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("brings the open tab into view when a shortcut switches tabs from outside the bar", () => {
+    mount({ position: "side", repoTab: "changes" });
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    act(() => outside.focus());
+    scrollIntoView.mockClear();
+    act(() => dispatchAction(sidebarTabDef("insights").action));
+    expect(useUiStore.getState().repoTab).toBe("insights");
+    expect(scrollIntoView.mock.contexts).toHaveLength(1);
+    expect(scrollIntoView.mock.contexts[0]).toBe(barButton("insights"));
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+
+  it("brings the open tab's new button into view when a pin change moves it", async () => {
+    mount({ position: "side", repoTab: "tags" });
+    const before = barButton("tags");
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    act(() => outside.focus());
+    scrollIntoView.mockClear();
+    await patchSettings({ sidebarTabs: ["changes", "tags", "pulls"] });
+    expect(groupTabs("Pinned")).toEqual(["changes", "tags", "pulls"]);
+    const after = barButton("tags");
+    expect(after).not.toBe(before);
+    expect(scrollIntoView.mock.contexts).toHaveLength(1);
+    expect(scrollIntoView.mock.contexts[0]).toBe(after);
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+
+  it("leaves the bar's scroll alone while another tab button holds focus", () => {
+    mount({ position: "side", repoTab: "changes" });
+    act(() => barButton("tags").focus());
+    scrollIntoView.mockClear();
+    act(() => dispatchAction(sidebarTabDef("insights").action));
+    expect(useUiStore.getState().repoTab).toBe("insights");
+    expect(scrollIntoView).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(barButton("tags"));
+  });
+
+  // The click focuses without a scroll; the switch it makes adds none.
+  it("scrolls nothing when a click opens a tab", async () => {
+    const { user } = mount({ position: "side", repoTab: "changes" });
+    scrollIntoView.mockClear();
+    await user.click(barButton("insights"));
+    expect(useUiStore.getState().repoTab).toBe("insights");
+    expect(document.activeElement).toBe(barButton("insights"));
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+
+  it("never scrolls the open tab back over an arrow move", async () => {
+    const { user } = mount({ position: "side", repoTab: "changes" });
+    act(() => barButton("changes").focus());
+    scrollIntoView.mockClear();
+    await user.keyboard("{ArrowDown}{ArrowDown}");
+    expect(document.activeElement).toBe(barButton("pulls"));
+    expect(scrollIntoView.mock.contexts).not.toContain(barButton("changes"));
+  });
+});
+
+describe("hiding the open tab under Side", () => {
+  it("lands focus on the tab the view moves to, marked open", async () => {
+    mount({ position: "side", repoTab: "agent", pushes: true });
+    act(() => barButton("agent").focus());
+    await patchSettings({ hideAi: true });
+    expect(drawn()).not.toContain("agent");
+    expect(document.activeElement).toBe(barButton("changes"));
+    expect(currentTabs()).toEqual(["changes"]);
+    expect(useUiStore.getState().repoTab).toBe("changes");
+  });
+
+  it("lands on the stand-in in its group when it isn't the first shown pin", async () => {
+    const tabs: SidebarTabs = ["agent", "tags", "issues"];
+    const standIn = shownSidebarTabs(tabs, hiddenSidebarTabs(false))[0];
+    expect(standIn).toBe("changes");
+    mount({ position: "side", repoTab: "agent", tabs, pushes: true });
+    act(() => barButton("agent").focus());
+    await patchSettings({ hideAi: true });
+    expect(groupTabs("Pinned")).toEqual(["tags", "issues"]);
+    expect(groupTabs("Repository")).toContain(standIn);
+    expect(document.activeElement).toBe(barButton(standIn));
+    expect(currentTabs()).toEqual([standIn]);
+    expect(useUiStore.getState().repoTab).toBe(standIn);
+  });
+
+  // Without the store pushes the render before the store moves stays on
+  // screen: the bar marks Tasks open, so it draws no running dot there.
+  it("draws no running dot on a replacement Tasks the bar marks open", () => {
+    setRunning(true);
+    mount({
+      position: "side",
+      repoTab: "agent",
+      tabs: ["tasks", "agent", "issues"],
+      ai: false,
+    });
+    expect(useUiStore.getState().repoTab).toBe("agent");
+    expect(currentTabs()).toEqual(["tasks"]);
+    expect(hasDot(barButton("tasks"))).toBe(false);
   });
 });
 

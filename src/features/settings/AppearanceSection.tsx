@@ -163,11 +163,16 @@ const NAMES_HELD: Record<SidebarTabPosition, string | undefined> = {
   side: undefined,
 };
 
-// Under Top the switch's line repeats its hold reason, which HeldSwitch already
-// announces, so the line is never the switch's description.
 const NAMES_HINT: Record<SidebarTabPosition, string> = {
   top: NAMES_HELD_REASON,
   side: "In a narrow window the bar shows icons only.",
+};
+
+// Under Side the line describes the switch. Under Top it repeats the hold
+// reason, which HeldSwitch already gives the switch as its description.
+const NAMES_HINT_DESCRIBES: Record<SidebarTabPosition, boolean> = {
+  top: false,
+  side: true,
 };
 
 const POSITION_HELP: Record<SidebarTabPosition, string> = {
@@ -201,6 +206,7 @@ function SidebarTabsGroup() {
   const applyTabNames = useApplySidebarTabNames();
   const positionCaptionId = useId();
   const namesSwitchId = useId();
+  const namesHintId = useId();
   const aiEnabled = useAiEnabled();
   const hidden = hiddenSidebarTabs(aiEnabled);
   const shown = shownSidebarTabs(saved, hidden);
@@ -337,13 +343,16 @@ function SidebarTabsGroup() {
               id={namesSwitchId}
               checked={tabNames}
               heldReason={NAMES_HELD[position]}
+              aria-describedby={
+                NAMES_HINT_DESCRIBES[position] ? namesHintId : undefined
+              }
               onCheckedChange={applyTabNames}
             />
             <Label htmlFor={namesSwitchId} className="text-xs">
               Show tab names
             </Label>
           </span>
-          <p className="text-xs text-muted-foreground">
+          <p id={namesHintId} className="text-xs text-muted-foreground">
             {NAMES_HINT[position]}
           </p>
         </div>

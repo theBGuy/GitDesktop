@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
+import { Separator } from "@/components/ui/separator";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
 import {
   bindingToAriaKeyshortcuts,
@@ -22,6 +23,7 @@ import {
   sidebarTabDef,
 } from "@/lib/sidebar-tabs";
 import type { RepoTab } from "@/lib/stores/ui";
+import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
 import { SIDEBAR_TAB_ICON } from "./sidebar-tab-icons";
 
@@ -53,6 +55,9 @@ const IDLE_CLASS =
 const TOGGLE_CLASS =
   "flex h-9 w-12 max-w-full shrink-0 items-center justify-center text-muted-foreground outline-none transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset";
 const HEADING_CLASS = "truncate text-xs text-muted-foreground";
+// The vendored full width plus the margins overflows the bar (inside the scroll
+// area, a horizontal scrollbar). Decorative: the groups carry the names.
+const DIVIDER_CLASS = "mx-3 my-1 data-horizontal:w-auto";
 
 const TASK_DOT = (
   <span
@@ -73,6 +78,16 @@ function tabTitle(
 }
 
 const CUSTOMIZE_LABEL = "Customize sidebar tabs";
+
+/** The tab button inside `nav` that holds focus, else null. */
+function focusedTabButton(nav: HTMLElement): HTMLElement | null {
+  const focused = document.activeElement;
+  return focused instanceof HTMLElement &&
+    nav.contains(focused) &&
+    focused.matches("[data-rail-tab]")
+    ? focused
+    : null;
+}
 
 /**
  * The repository sidebar's full tab bar: the collapse toggle, the pinned tabs,
@@ -95,6 +110,8 @@ export function SidebarTabBar({
   activeTabRef,
 }: {
   rows: SidebarBarRows;
+  /** The tab the bar marks open: the store's, or the one it lands on an effect
+   *  later. */
   repoTab: RepoTab;
   /** The names form may show (Side, open, Show tab names on); the width then
    *  decides through the container query. */
@@ -163,21 +180,29 @@ export function SidebarTabBar({
   ].join("|");
   useFocusOnControlsSwap(rowsKey, rescueRef);
 
-  // A collapse, an expand, a names change or the width query re-lays the rows
-  // under a focused button, so a resize of the bar brings it back into view.
-  // A scroll alone never triggers it.
+  // A shortcut pressed outside the bar switches tabs with no focus move, so the
+  // open tab comes into view on every switch or re-group while no tab button
+  // holds focus; while one does, the bar's scroll is left alone. Focus never
+  // moves.
   const navRef = useRef<HTMLElement>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a re-group may remount the open tab's button, which may land out of view.
+  useEffect(() => {
+    const nav = navRef.current;
+    if (nav === null || focusedTabButton(nav) !== null) return;
+    buttons.current.get(repoTab)?.scrollIntoView({ block: "nearest" });
+  }, [repoTab, rowsKey]);
+
+  // A collapse, an expand, a names change or the width query re-lays the rows,
+  // so a resize of the bar brings the focused tab button back into view, else
+  // the open tab's. A scroll alone never triggers it.
+  const repoTabRef = useLatestRef(repoTab);
   useEffect(() => {
     const nav = navRef.current;
     if (nav === null) return;
     const observer = new ResizeObserver(() => {
-      const focused = document.activeElement;
-      if (
-        focused instanceof HTMLElement &&
-        nav.contains(focused) &&
-        focused.matches("[data-rail-tab]")
-      )
-        focused.scrollIntoView({ block: "nearest" });
+      const target =
+        focusedTabButton(nav) ?? buttons.current.get(repoTabRef.current);
+      target?.scrollIntoView({ block: "nearest" });
     });
     observer.observe(nav);
     return () => observer.disconnect();
@@ -290,12 +315,9 @@ export function SidebarTabBar({
         )}
         {renderToggle(TOGGLE_CLASS)}
       </div>
-      <div
+      <Separator
         aria-hidden
-        className={cn(
-          "mx-3 my-1 h-px shrink-0 bg-border",
-          names && ICONS_ONLY_CLASS,
-        )}
+        className={cn(DIVIDER_CLASS, names && ICONS_ONLY_CLASS)}
       />
       {/* A full-width scrollbar would take a third of the icon bar. */}
       <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:thin]">
@@ -306,12 +328,9 @@ export function SidebarTabBar({
         )}
         {rows.groups.map((group) => (
           <div key={group.id} role="group" aria-label={group.label}>
-            <div
+            <Separator
               aria-hidden
-              className={cn(
-                "mx-3 my-1 h-px bg-border",
-                names && ICONS_ONLY_CLASS,
-              )}
+              className={cn(DIVIDER_CLASS, names && ICONS_ONLY_CLASS)}
             />
             {names && (
               <div
@@ -329,7 +348,7 @@ export function SidebarTabBar({
           </div>
         ))}
       </div>
-      <div aria-hidden className="mx-3 my-1 h-px shrink-0 bg-border" />
+      <Separator aria-hidden className={DIVIDER_CLASS} />
       <button
         type="button"
         aria-label={CUSTOMIZE_LABEL}

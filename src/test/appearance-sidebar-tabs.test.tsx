@@ -364,6 +364,21 @@ describe("Settings → Appearance sidebar tabs", () => {
       await waitFor(() => expect(sw).toHaveAttribute("aria-checked", "false"));
     });
 
+    it("describes the names switch with the narrow-window line under Side", async () => {
+      await renderSection(undefined, false, { sidebarTabPosition: "side" });
+      expect(namesSwitch()).toHaveAccessibleDescription(NARROW);
+    });
+
+    // Under Top the line repeats the hold reason, which the switch already
+    // carries as its description.
+    it("describes the held names switch by its reason alone under Top", async () => {
+      await renderSection(undefined, false, { sidebarTabPosition: "top" });
+      // An exact match: the visible line, the same sentence, adds no second
+      // reading.
+      expect(namesSwitch()).toHaveAccessibleDescription(HELD);
+      expect(screen.getByText(HELD, { selector: "p" })).toBeInTheDocument();
+    });
+
     // jsdom lays out nothing, so the class tokens are the pin: the basis gives
     // the column a 12rem preferred width on Position's wrapping row.
     it("gives the names column a 12rem basis in a wrapping row", async () => {

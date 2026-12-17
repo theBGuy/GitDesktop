@@ -689,7 +689,7 @@ export function ConflictResolveView({
 
       {/* View switcher (ready only) */}
       {phase === "ready" && (
-        <div className="flex items-center gap-2 border-b px-3 py-1.5">
+        <div className="flex flex-wrap items-center gap-2 border-b px-3 py-1.5">
           <ButtonGroup aria-label="Resolution view">
             {sideViews
               .filter((v) => v.body != null)
@@ -769,7 +769,7 @@ export function ConflictResolveView({
       {/* Action bar */}
       <div
         ref={actionBarRef}
-        className="flex items-center gap-2 border-t px-3 py-2"
+        className="flex flex-wrap items-center gap-2 border-t px-3 py-2"
       >
         {generating ? (
           <Button variant="outline" size="sm" onClick={handleCancel}>

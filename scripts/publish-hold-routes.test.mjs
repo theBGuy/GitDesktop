@@ -366,10 +366,16 @@ const RENDER_PINS = {
   },
 };
 
-/** The one host ResolveRemotePrView's exclusion rests on. */
+/** The one host ResolveRemotePrView's exclusion rests on, plus the Vitest
+ *  harnesses that render it with a reason each; a listed harness whose source no
+ *  longer contains the tag fails as stale. */
 const RESOLVE_HOST = {
   tag: "<ResolveRemotePrView",
   file: "features/pulls/RemotePrView.tsx",
+  tests: {
+    "test/conflict-views-stack.test.tsx":
+      "a Vitest harness that pins the view's layout classes and never presses Finish, so nothing reaches the backend",
+  },
 };
 
 /** `text` with every comment blanked (newlines kept, so line anchors hold). Strings
@@ -791,15 +797,21 @@ export function checkPublishHoldRoutes(sources) {
       problems.push(`${path}: calls branchPublishLabel(`);
   }
 
-  // ResolveRemotePrView's exclusion: RemotePrView.tsx is its only host.
+  // ResolveRemotePrView's exclusion: RemotePrView.tsx is its only production host.
+  const renders = (p) =>
+    typeof sources[p] === "string" && sources[p].includes(RESOLVE_HOST.tag);
   const hosts = paths.filter(
-    (p) =>
-      typeof sources[p] === "string" && sources[p].includes(RESOLVE_HOST.tag),
+    (p) => renders(p) && !Object.hasOwn(RESOLVE_HOST.tests, p),
   );
   if (hosts.join() !== RESOLVE_HOST.file)
     problems.push(
       `${RESOLVE_HOST.tag} hosts [${hosts.join(", ")}], expected only ${RESOLVE_HOST.file}`,
     );
+  for (const harness of Object.keys(RESOLVE_HOST.tests))
+    if (!renders(harness))
+      problems.push(
+        `${harness}: listed as a ${RESOLVE_HOST.tag} harness but renders none`,
+      );
   return problems;
 }
 
@@ -853,6 +865,23 @@ test("an unlisted file calling a push hook fails the check", () => {
       "export function Unlisted({ repoPath }) {\n  const push = usePush(repoPath);\n  return null;\n}\n",
   };
   failsWith(sources, "features/fake/Unlisted.tsx: names usePush");
+});
+
+test("a second remote resolve host, or a stale harness entry, fails the check", () => {
+  failsWith(
+    {
+      ...realSources(),
+      "features/fake/Host.tsx":
+        "export const Host = () => <ResolveRemotePrView repoPath={p} />;\n",
+    },
+    "<ResolveRemotePrView hosts [features/pulls/RemotePrView.tsx, features/fake/Host.tsx]",
+  );
+  failsWith(
+    mutate(realSources(), "test/conflict-views-stack.test.tsx", (text) =>
+      text.replaceAll("<ResolveRemotePrView", "<OtherView"),
+    ),
+    "test/conflict-views-stack.test.tsx: listed as a <ResolveRemotePrView harness but renders none",
+  );
 });
 
 test("stripping runPushBranch's publish refusal fails the check", () => {

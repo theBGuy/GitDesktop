@@ -10,6 +10,17 @@ import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
+import {
+  CONFLICT_ACTIONS_CLASS,
+  CONFLICT_BODY_CLASS,
+  CONFLICT_BRANCH_CLASS,
+  CONFLICT_EDITOR_CLASS,
+  CONFLICT_LIST_CLASS,
+  CONFLICT_LIST_STATE_CLASS,
+  CONFLICT_SCROLL_CLASS,
+  CONFLICT_VIEW_CLASS,
+  useRevealSelectedRow,
+} from "@/features/pulls/conflict-layout";
 import { ConflictFileView } from "@/features/repository/ConflictFileView";
 import { ConflictResolveView } from "@/features/repository/ConflictResolveView";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
@@ -144,9 +155,9 @@ const MODE_COPY: Record<
   update: {
     heading: (head, base) => (
       <>
-        Merging <span className="font-mono">{base}</span> into{" "}
-        <span className="font-mono">{head}</span>. Finishing updates{" "}
-        <span className="font-mono">{head}</span>.
+        Merging <span className={CONFLICT_BRANCH_CLASS}>{base}</span> into{" "}
+        <span className={CONFLICT_BRANCH_CLASS}>{head}</span>. Finishing updates{" "}
+        <span className={CONFLICT_BRANCH_CLASS}>{head}</span>.
       </>
     ),
     discardLabel: "Discard",
@@ -154,7 +165,7 @@ const MODE_COPY: Record<
     doneLine: (head, approved) => (
       <>
         All conflicts resolved. Finish update to apply the merge to{" "}
-        <span className="font-mono">{head}</span>
+        <span className={CONFLICT_BRANCH_CLASS}>{head}</span>
         {approved ? "; this clears the PR's approval." : "."}
       </>
     ),
@@ -326,6 +337,7 @@ export function ResolveConflictsView({
   // unmounts, and focus on <body> lands here when the all-resolved line swaps in.
   const paneSinkRef = useRef<HTMLSpanElement>(null);
   useFocusOnControlsSwap(done, paneSinkRef);
+  const listRef = useRevealSelectedRow(selectedPath);
 
   if (!pending) return null;
 
@@ -499,164 +511,169 @@ export function ResolveConflictsView({
   const headingClass = HEADING_CLASS[mode];
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {/* Header: warning tone naming the merge and its direction, with Back to PR
-          (update mode), the batch AI action, Abort or Discard, and Finish (held
-          until every conflict is resolved and the worktree reads). */}
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b px-3 py-2 text-xs">
-        <span className={headingClass.box}>
-          <WarningIcon className={headingClass.icon} />
-          <span className={headingClass.text}>
-            {copy.heading(headingHead, headingBase)}
+    <div className={CONFLICT_VIEW_CLASS}>
+      <div className={CONFLICT_SCROLL_CLASS}>
+        {/* Header: warning tone naming the merge and its direction, with Back to PR
+            (update mode), the batch AI action, Abort or Discard, and Finish (held
+            until every conflict is resolved and the worktree reads). */}
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b px-3 py-2 text-xs">
+          <span className={headingClass.box}>
+            <WarningIcon className={headingClass.icon} />
+            <span className={headingClass.text}>
+              {copy.heading(headingHead, headingBase)}
+            </span>
           </span>
-        </span>
-        {/* At the pane's floor the buttons wrap within their group,
-            right-aligned, so Finish never leaves the row; ml-auto keeps the
-            group at the right edge when it drops to a line of its own. */}
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
-          {onBack && (
-            <Button variant="ghost" size="xs" onClick={onBack}>
-              Back to PR
-            </Button>
-          )}
-          {canResolveWithAi && (
+          <div className={CONFLICT_ACTIONS_CLASS}>
+            {onBack && (
+              <Button variant="ghost" size="xs" onClick={onBack}>
+                Back to PR
+              </Button>
+            )}
+            {canResolveWithAi && (
+              <DisabledReasonButton
+                size="xs"
+                variant="ghost"
+                disabled={prefilterHold}
+                reason={prefilterHold ? PREFILTER_READ_REASON : undefined}
+                onClick={() => startAll(conflictedPaths, worktreePath)}
+              >
+                {prefilterHold ? (
+                  <Spinner aria-hidden data-icon="inline-start" />
+                ) : (
+                  <SparkleIcon data-icon="inline-start" />
+                )}
+                {remaining === 1 ? "Resolve with AI" : "Resolve all with AI"}
+              </DisabledReasonButton>
+            )}
+            <DisabledReasonButton
+              variant="outline"
+              size="xs"
+              disabled={busy}
+              reason={busy ? ACT_PENDING_REASON : undefined}
+              onClick={() => void onAbort()}
+            >
+              {copy.discardLabel}
+            </DisabledReasonButton>
             <DisabledReasonButton
               size="xs"
-              variant="ghost"
-              disabled={prefilterHold}
-              reason={prefilterHold ? PREFILTER_READ_REASON : undefined}
-              onClick={() => startAll(conflictedPaths, worktreePath)}
+              disabled={
+                busy ||
+                unreadable ||
+                remaining > 0 ||
+                statusSettling ||
+                finishHeldReason !== undefined
+              }
+              reason={(() => {
+                switch (true) {
+                  case busy:
+                    return ACT_PENDING_REASON;
+                  case unreadable:
+                    return UPDATE_WORKTREE_UNREADABLE;
+                  case remaining > 0 || statusSettling:
+                    return "Resolve every conflict first";
+                  default:
+                    return finishHeldReason;
+                }
+              })()}
+              onClick={() => void onFinish()}
             >
-              {prefilterHold ? (
-                <Spinner aria-hidden data-icon="inline-start" />
-              ) : (
-                <SparkleIcon data-icon="inline-start" />
-              )}
-              {remaining === 1 ? "Resolve with AI" : "Resolve all with AI"}
+              {/* The label carries the state; an unhidden spinner would name the
+                  button "Loading Finish …". */}
+              {finishing && <Spinner aria-hidden data-icon="inline-start" />}
+              {copy.finishLabel}
             </DisabledReasonButton>
-          )}
-          <DisabledReasonButton
-            variant="outline"
-            size="xs"
-            disabled={busy}
-            reason={busy ? ACT_PENDING_REASON : undefined}
-            onClick={() => void onAbort()}
+          </div>
+        </div>
+
+        {/* Body: conflicted-file list + the selected file's conflict editor. */}
+        <div className={CONFLICT_BODY_CLASS}>
+          <div
+            ref={listRef}
+            className={cn(
+              CONFLICT_LIST_CLASS,
+              (unreadable || done) && CONFLICT_LIST_STATE_CLASS,
+            )}
+            onKeyDown={onListKeyDown}
+            role="listbox"
+            aria-label="Conflicted files"
           >
-            {copy.discardLabel}
-          </DisabledReasonButton>
-          <DisabledReasonButton
-            size="xs"
-            disabled={
-              busy ||
-              unreadable ||
-              remaining > 0 ||
-              statusSettling ||
-              finishHeldReason !== undefined
-            }
-            reason={(() => {
+            {(() => {
               switch (true) {
-                case busy:
-                  return ACT_PENDING_REASON;
                 case unreadable:
-                  return UPDATE_WORKTREE_UNREADABLE;
-                case remaining > 0 || statusSettling:
-                  return "Resolve every conflict first";
+                  return unreadableLine;
+                case done:
+                  return (
+                    <div className="flex items-start gap-1.5 p-3 text-xs text-muted-foreground">
+                      <CheckCircleIcon className="mt-px size-3.5 shrink-0 text-success" />
+                      <span>{doneLine}</span>
+                    </div>
+                  );
                 default:
-                  return finishHeldReason;
+                  return conflicted.map((entry) => {
+                    const active = entry.path === selectedPath;
+                    return (
+                      <button
+                        key={entry.path}
+                        type="button"
+                        data-row={entry.path}
+                        role="option"
+                        aria-selected={active}
+                        onClick={() => pickPath(entry.path)}
+                        className={cn(
+                          "flex w-full items-center gap-1.5 px-2 py-1.5 text-left text-xs outline-none",
+                          active
+                            ? "bg-accent text-accent-foreground"
+                            : "hover:bg-muted/60 focus-visible:bg-muted/60",
+                        )}
+                        title={entry.path}
+                      >
+                        <WarningIcon className="size-3.5 shrink-0 text-warning" />
+                        <span className="min-w-0 flex-1 truncate">
+                          {baseName(entry.path)}
+                        </span>
+                      </button>
+                    );
+                  });
               }
             })()}
-            onClick={() => void onFinish()}
-          >
-            {/* The label carries the state; an unhidden spinner would name the
-                button "Loading Finish …". */}
-            {finishing && <Spinner aria-hidden data-icon="inline-start" />}
-            {copy.finishLabel}
-          </DisabledReasonButton>
-        </div>
-      </div>
-
-      {/* Body: conflicted-file list + the selected file's conflict editor. */}
-      <div className="flex min-h-0 flex-1">
-        <div
-          className="w-64 shrink-0 overflow-y-auto border-r"
-          onKeyDown={onListKeyDown}
-          role="listbox"
-          aria-label="Conflicted files"
-        >
-          {(() => {
-            switch (true) {
-              case unreadable:
-                return unreadableLine;
-              case done:
-                return (
-                  <div className="flex items-start gap-1.5 p-3 text-xs text-muted-foreground">
-                    <CheckCircleIcon className="mt-px size-3.5 shrink-0 text-success" />
-                    <span>{doneLine}</span>
-                  </div>
-                );
-              default:
-                return conflicted.map((entry) => {
-                  const active = entry.path === selectedPath;
+          </div>
+          <div className={CONFLICT_EDITOR_CLASS}>
+            <span ref={paneSinkRef} tabIndex={-1} className="sr-only" />
+            {(() => {
+              switch (true) {
+                case unreadable:
+                  return unreadableLine;
+                case done:
                   return (
-                    <button
-                      key={entry.path}
-                      type="button"
-                      data-row={entry.path}
-                      role="option"
-                      aria-selected={active}
-                      onClick={() => pickPath(entry.path)}
-                      className={cn(
-                        "flex w-full items-center gap-1.5 px-2 py-1.5 text-left text-xs outline-none",
-                        active
-                          ? "bg-accent text-accent-foreground"
-                          : "hover:bg-muted/60 focus-visible:bg-muted/60",
-                      )}
-                      title={entry.path}
-                    >
-                      <WarningIcon className="size-3.5 shrink-0 text-warning" />
-                      <span className="min-w-0 flex-1 truncate">
-                        {baseName(entry.path)}
-                      </span>
-                    </button>
+                    <div className="flex h-full items-center justify-center p-6 text-center text-xs text-muted-foreground">
+                      {/* One block, so the update sentence's text and branch flow as one
+                          paragraph instead of side-by-side flex items. */}
+                      <div className="min-w-0">{doneLine}</div>
+                    </div>
                   );
-                });
-            }
-          })()}
-        </div>
-        <div className="min-h-0 flex-1">
-          <span ref={paneSinkRef} tabIndex={-1} className="sr-only" />
-          {(() => {
-            switch (true) {
-              case unreadable:
-                return unreadableLine;
-              case done:
-                return (
-                  <div className="flex h-full items-center justify-center p-6 text-center text-xs text-muted-foreground">
-                    {doneLine}
-                  </div>
-                );
-              case selectedPath === null:
-                return null;
-              case walkActive === selectedPath:
-                return (
-                  <ConflictResolveView
-                    key={selectedPath}
-                    repoPath={worktreePath}
-                    path={selectedPath}
-                    focusSink={paneSinkRef}
-                  />
-                );
-              default:
-                return (
-                  <ConflictFileView
-                    key={selectedPath}
-                    repoPath={worktreePath}
-                    path={selectedPath}
-                    focusSink={paneSinkRef}
-                  />
-                );
-            }
-          })()}
+                case selectedPath === null:
+                  return null;
+                case walkActive === selectedPath:
+                  return (
+                    <ConflictResolveView
+                      key={selectedPath}
+                      repoPath={worktreePath}
+                      path={selectedPath}
+                      focusSink={paneSinkRef}
+                    />
+                  );
+                default:
+                  return (
+                    <ConflictFileView
+                      key={selectedPath}
+                      repoPath={worktreePath}
+                      path={selectedPath}
+                      focusSink={paneSinkRef}
+                    />
+                  );
+              }
+            })()}
+          </div>
         </div>
       </div>
     </div>

@@ -142,6 +142,10 @@ function showTab(tab: "insights" | "tasks") {
   });
 }
 
+// jsdom lays nothing out, so it has no scrollIntoView for the bar's reveal of
+// the open tab.
+Element.prototype.scrollIntoView ??= () => undefined;
+
 afterEach(() => {
   cleanup();
   setRun(null);

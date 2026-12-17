@@ -93,6 +93,10 @@ vi.mock("@/features/repository/WorktreeRemovalBanner", stub);
 const A = "C:/Repos/A";
 const B = "C:/Repos/B";
 
+// jsdom lays nothing out, so it has no scrollIntoView for the bar's reveal of
+// the open tab.
+Element.prototype.scrollIntoView ??= () => undefined;
+
 afterEach(() => cleanup());
 
 describe("RepositoryView: the Actions run detail per repository visit", () => {
