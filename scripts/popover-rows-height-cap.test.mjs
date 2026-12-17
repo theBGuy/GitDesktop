@@ -36,18 +36,6 @@ const VENDORED = "src/components/ui/";
 const TAGS = ["Popover.Popup", "PopoverContent"];
 
 const ALLOWLIST = {
-  "src/features/conversations/LabelsPopover.tsx": {
-    count: 1,
-    rationale: "a repo's label list, short in practice",
-  },
-  "src/features/pulls/CreatePrDialog.tsx": {
-    count: 1,
-    rationale: "a repo's label list, short in practice",
-  },
-  "src/features/issues/CreateIssueDialog.tsx": {
-    count: 1,
-    rationale: "a repo's label list, short in practice",
-  },
   "src/features/commit/CoAuthorPicker.tsx": {
     count: 1,
     rationale: "bounded: suggestions are sliced to 6",

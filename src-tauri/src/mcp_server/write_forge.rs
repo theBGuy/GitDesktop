@@ -29,7 +29,8 @@ struct CreateIssueArgs {
     /// Optional issue body (markdown). Defaults to empty.
     #[serde(default)]
     body: String,
-    /// Optional labels to apply by name (must already exist in the repo).
+    /// Optional labels to apply by name (must already exist in the repo; create a
+    /// missing one with create_label).
     #[serde(default)]
     labels: Vec<String>,
     /// Optional assignees to apply by login (must have repo access).
@@ -299,12 +300,24 @@ struct EditLabelsArgs {
     kind: String,
     /// The pull request or issue number.
     number: u64,
-    /// Labels to add, by name (must already exist in the repo — see list_labels).
+    /// Labels to add, by name (must already exist in the repo — see list_labels;
+    /// create a missing one with create_label).
     #[serde(default)]
     add: Vec<String>,
     /// Labels to remove, by name.
     #[serde(default)]
     remove: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct CreateLabelArgs {
+    /// The label name; surrounding whitespace is trimmed.
+    name: String,
+    /// The label color: exactly six hex digits without a leading '#', e.g. "d73a4a".
+    color: String,
+    /// Optional description of what the label is for; a blank one is dropped.
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -744,7 +757,8 @@ impl GitDesktopMcp {
                        deprecated; for a repo with a linked Jira project, use create_jira_issue \
                        instead), under the authenticated forge user. NOT reversible without \
                        deleting it. Optional labels/assignees are applied by name/login (must \
-                       already exist). Returns the created issue ref (number + URL) as JSON, \
+                       already exist; create a missing label with create_label). Returns the \
+                       created issue ref (number + URL) as JSON, \
                        plus `created_warning` when the issue was created but its number couldn't \
                        be read. Requires --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = false)
@@ -1222,12 +1236,41 @@ impl GitDesktopMcp {
     }
 
     #[tool(
+        description = "Create a label in the bound repository's forge (GitHub or GitLab, per its \
+                       remote; Bitbucket labels aren't supported), under the authenticated forge \
+                       user. `color` is exactly six hex digits without a leading '#' (e.g. \
+                       \"d73a4a\"); `description` is optional. A name that already exists is \
+                       refused (on GitHub regardless of letter case). Returns the created label \
+                       (id, name, color, description) as JSON, id empty on GitLab, which \
+                       addresses labels by name; apply it with edit_labels. \
+                       Requires --allow-remote-write.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn create_label(
+        &self,
+        Parameters(args): Parameters<CreateLabelArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.ensure_remote_write()?;
+        let label = crate::forge::forge_create_label(
+            self.repo.clone(),
+            args.name,
+            args.color,
+            args.description,
+            None,
+        )
+        .await
+        .map_err(app_err)?;
+        json_result(&label)
+    }
+
+    #[tool(
         description = "Add and/or remove labels on a pull request or issue (by number) in the \
                        bound repository's forge (GitHub or GitLab, per its remote; Bitbucket labels \
                        aren't supported). `kind` is \"pr\" or \"issue\". Labels are given by name \
-                       and must already exist (see list_labels) — an unknown name is an error on \
-                       GitHub. With `kind` \"issue\", a pull request's number is refused on \
-                       GitHub. Requires --allow-remote-write.",
+                       and must already exist (see list_labels; create a missing one with \
+                       create_label) — an unknown name is an error on GitHub. With `kind` \
+                       \"issue\", a pull request's number is refused on GitHub. Requires \
+                       --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn edit_labels(
@@ -3731,6 +3774,13 @@ mod tests {
             number: 1,
             add: vec!["bug".into()],
             remove: Vec::new(),
+        })));
+        // An invalid color: without the gate, validation refuses before any spawn, so the
+        // assertion fails on the missing gate sentence rather than reaching a forge.
+        assert_gated!(h.create_label(Parameters(CreateLabelArgs {
+            name: "bug".into(),
+            color: "#zzz".into(),
+            description: None,
         })));
         assert_gated!(h.set_issue_assignees(Parameters(SetAssigneesArgs {
             number: 1,

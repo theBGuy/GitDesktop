@@ -3457,7 +3457,8 @@ mod attach_tests {
     /// The created PR's follow-up result reaches `created_outcome` as it came back, past
     /// only `FOLLOWUP_HEDGE`: no `?`, other wrapper or early return, so a failed follow-up
     /// is Ok with its cause. The bare identifier `followup` (not `followup_error`) appears
-    /// only at its binding, its one assignment and as `created_outcome`'s last argument.
+    /// only at its binding, its one assignment and inside `created_outcome`'s last argument,
+    /// folded with the REST label add.
     fn followup_reaches_the_outcome(scan: &Scan) -> Result<(), String> {
         let locals = scan.nodes().kind(Kind::Local);
         let binds = locals.filter(|l| l.is("let mut followup = Ok(());"));
@@ -3501,7 +3502,7 @@ mod attach_tests {
             "PrRef { number, url }",
             "staged.as_ref()",
             "failed",
-            "followup",
+            "crate::github::issue::fold_followup(followup, label_add)",
         ];
         if !(outcomes.len() == 1 && outcomes.first().is_some_and(|c| c.args_are(&args))) {
             return Err("created_outcome does not take `followup` as it came back".into());
@@ -3510,9 +3511,26 @@ mod attach_tests {
         if locals.iter().any(|l| l.pat() == Some(tokens("followup"))) {
             return Err("a shadowing `let followup`".into());
         }
-        let bare = scan.idents("followup").len() - scan.idents("followup_").len();
+        let bare = scan.idents("followup").len()
+            - scan.idents("followup_").len()
+            - scan.idents("fold_followup").len();
         if bare != 3 {
             return Err(format!("`followup` named {bare} times, want 3"));
+        }
+        // The REST label add's result reaches only `fold_followup`: bound once, as it came
+        // back, and named only there.
+        let adds = locals.filter(|l| {
+            l.is("let label_add = gh_pr_add_labels(&repo_path, &origin_slug, number, label_body).await;")
+        });
+        if adds.len() != 1 {
+            return Err(format!(
+                "{} `let label_add = gh_pr_add_labels(..).await;`, want 1",
+                adds.len()
+            ));
+        }
+        let named = scan.idents("label_add").len();
+        if named != 2 {
+            return Err(format!("`label_add` named {named} times, want 2"));
         }
         Ok(())
     }
@@ -3580,7 +3598,7 @@ mod attach_tests {
         ];
         for (mutated, clause) in [
             spliced(&body, hedge..end, ".map_err(wrap)"),
-            body.replacen("        followup,\n    )", "        followup?,\n    )", 1),
+            body.replacen("(followup, label_add)", "(followup?, label_add)", 1),
             body.replacen(
                 outcome,
                 &format!("    if followup.is_err() {{\n        return Err(e);\n    }}\n{outcome}"),
@@ -3607,6 +3625,30 @@ mod attach_tests {
                 "shadow",
                 body.replacen(outcome, shadow, 1),
                 "a shadowing `let followup`",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{what}");
+            let why = followup_reaches_the_outcome(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert_eq!(why, clause, "{name}: {what}: {why}");
+        }
+        // The REST label add swallowed at its binding, or returned early, each flip alone.
+        for (what, mutant, clause) in [
+            (
+                "swallowed label add",
+                body.replacen("label_body).await;", "label_body).await.or(Ok(()));", 1),
+                "0 `let label_add = gh_pr_add_labels(..).await;`, want 1",
+            ),
+            (
+                "early return on the label add",
+                body.replacen(
+                    outcome,
+                    &format!(
+                        "    if label_add.is_err() {{\n        return Err(e);\n    }}\n{outcome}"
+                    ),
+                    1,
+                ),
+                "`label_add` named 3 times, want 2",
             ),
         ] {
             assert_ne!(mutant, body, "{what}");
@@ -8242,8 +8284,114 @@ pub(crate) fn validate_graphql_embed(value: &str, what: &str) -> AppResult<()> {
     }
 }
 
-/// The repository's labels with their GraphQL node ids, for the PR label
-/// picker. (`gh label list --json id` returns empty ids on older gh.)
+/// One page of the repository's labels. No `orderBy`: GraphQL's default is creation
+/// order, so a label created mid-walk lands on a later page instead of shifting one.
+/// Owner, name and cursor ride `-f` variables, so the query text holds no quote.
+fn repo_label_page_query() -> String {
+    let first = crate::forge::USER_LIST_PAGE_SIZE;
+    format!(
+        r#"query($owner:String!, $name:String!, $after:String){{ repository(owner:$owner, name:$name){{ labels(first:{first}, after:$after){{ pageInfo{{ hasNextPage endCursor }} nodes{{ id name color description }} }} }} }}"#
+    )
+}
+
+/// The `gh api graphql` argv for one label page; `-f` sends each value raw, and the
+/// first page carries no `after` at all.
+fn repo_label_page_args(owner: &str, name: &str, after: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "api".to_string(),
+        "graphql".to_string(),
+        "-f".to_string(),
+        format!("query={}", repo_label_page_query()),
+        "-f".to_string(),
+        format!("owner={owner}"),
+        "-f".to_string(),
+        format!("name={name}"),
+    ];
+    if let Some(cursor) = after {
+        args.extend(["-f".to_string(), format!("after={cursor}")]);
+    }
+    args
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlLabelConnection {
+    page_info: GqlPrListPageInfo,
+    #[serde(default)]
+    nodes: Option<Vec<Option<RepoLabel>>>,
+}
+
+/// One label page as rows plus the next page's cursor (`None` once `hasNextPage` is
+/// false). A body without the connection or its `nodes` list, or one promising a next
+/// page with no cursor, is unreadable: under a walk it would end the list as complete.
+/// Null nodes are skipped.
+fn parse_repo_label_page(body: &str) -> AppResult<(Vec<RepoLabel>, Option<String>)> {
+    let unreadable = |detail: String| gh_unreadable("the labels", detail);
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| unreadable(format!("could not parse the label query: {e}")))?;
+    let connection = value
+        .pointer("/data/repository/labels")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| unreadable("the label query carried no labels".into()))?;
+    let page = GqlLabelConnection::deserialize(connection)
+        .map_err(|e| unreadable(format!("could not parse the label query: {e}")))?;
+    let next = match (page.page_info.has_next_page, page.page_info.end_cursor) {
+        (false, _) => None,
+        (true, Some(cursor)) if !cursor.is_empty() => Some(cursor),
+        (true, _) => {
+            return Err(unreadable(
+                "the label query reported a next page without a cursor".into(),
+            ))
+        }
+    };
+    let Some(nodes) = page.nodes else {
+        return Err(unreadable("the label query carried no nodes".into()));
+    };
+    Ok((nodes.into_iter().flatten().collect(), next))
+}
+
+/// The label walk over an injected page fetch `after -> body`, bounded like the
+/// assignee walk: `USER_LIST_MAX_PAGES` pages, and `budget` checked before each page
+/// after the first. A failed page fails the whole read, and so does a repeated cursor,
+/// which would re-read one page to the bound. The flag is true only when the bound
+/// ended the walk with a cursor still pending.
+async fn repo_label_pages_clocked<F, Fut>(
+    budget: Duration,
+    now: impl Fn() -> Instant,
+    mut fetch: F,
+) -> AppResult<(Vec<RepoLabel>, bool)>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: Future<Output = AppResult<String>>,
+{
+    let start = now();
+    let mut labels = Vec::new();
+    let mut cursors = std::collections::HashSet::new();
+    let mut after: Option<String> = None;
+    for page in 0..crate::forge::USER_LIST_MAX_PAGES {
+        if page > 0 && now().duration_since(start) >= budget {
+            return Err(AppError::Timeout(budget.as_secs()));
+        }
+        let (rows, next) = parse_repo_label_page(&fetch(after.take()).await?)?;
+        labels.extend(rows);
+        let Some(cursor) = next else {
+            break;
+        };
+        if !cursors.insert(cursor.clone()) {
+            return Err(gh_unreadable(
+                "the labels",
+                "the label query repeated a page cursor".into(),
+            ));
+        }
+        after = Some(cursor);
+    }
+    // Each page takes `after`, so it is still set only when the last page continued.
+    let cut = after.is_some();
+    Ok((labels, cut))
+}
+
+/// The repository's labels with their GraphQL node ids, for the label pickers, walked
+/// in creation order to the assignee walk's bound; a list cut there is returned as is.
 pub async fn gh_repo_labels(repo_path: String, lens: Option<String>) -> AppResult<Vec<RepoLabel>> {
     // Resolve the lens slug: an unpinned `gh repo view` on a fork with an `upstream`
     // remote auto-resolves to the PARENT, so the origin picker would show the
@@ -8256,32 +8404,107 @@ pub async fn gh_repo_labels(repo_path: String, lens: Option<String>) -> AppResul
     };
     validate_graphql_embed(owner, "repository owner")?;
     validate_graphql_embed(name, "repository name")?;
+    let repo = repo_path.as_str();
+    let (labels, _cut) =
+        repo_label_pages_clocked(GH_NETWORK_TIMEOUT, Instant::now, |after| async move {
+            let args = repo_label_page_args(owner, name, after.as_deref());
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_gh(Some(repo), &args, GH_NETWORK_TIMEOUT)
+                .await
+                .map(|out| out.stdout_lossy())
+        })
+        .await?;
+    Ok(labels)
+}
 
-    let query = format!(
-        r#"query{{ repository(owner:"{owner}", name:"{name}"){{ labels(first:100){{ nodes{{ id name color description }} }} }} }}"#
-    );
-    let out = run_gh(
-        Some(&repo_path),
-        &["api", "graphql", "-f", &format!("query={query}")],
-        GH_NETWORK_TIMEOUT,
-    )
-    .await?;
-    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
-        gh_unreadable(
-            "the labels",
-            format!("could not parse the label query: {e}"),
-        )
-    })?;
-    let nodes = value
-        .pointer("/data/repository/labels/nodes")
-        .cloned()
-        .unwrap_or_else(|| serde_json::Value::Array(vec![]));
-    serde_json::from_value(nodes).map_err(|e| {
-        gh_unreadable(
-            "the labels",
-            format!("could not parse the label query: {e}"),
-        )
-    })
+/// A label create's REST body; `description` only when given.
+fn label_create_payload(name: &str, color: &str, description: Option<&str>) -> String {
+    let mut payload = serde_json::json!({ "name": name, "color": color });
+    if let Some(description) = description {
+        payload["description"] = serde_json::Value::from(description);
+    }
+    payload.to_string()
+}
+
+/// Creates a label on the repository the lens resolves to, from inputs
+/// `forge::label_create_input` already checked. The body rides stdin, so the name and
+/// description never reach argv.
+pub async fn gh_label_create(
+    repo_path: String,
+    name: String,
+    color: String,
+    description: Option<String>,
+    lens: Option<String>,
+) -> AppResult<RepoLabel> {
+    let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
+    let endpoint = format!("repos/{slug}/labels");
+    let payload = label_create_payload(&name, &color, description.as_deref());
+    let out = run_gh_api_json(&repo_path, "POST", &endpoint, &payload)
+        .await
+        .map_err(|e| {
+            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Created("label"))
+        })?;
+    label_create_outcome(out.code, &out.stdout_lossy(), &out.stderr, &color, &slug)
+}
+
+/// A label create's answer. Refusals are told apart by GitHub's error code and the HTTP
+/// status, never by wording; rate-limit evidence outranks the 403 arm, since GitHub
+/// answers a limit with 403 too. The reply's `node_id` is the label's GraphQL id.
+fn label_create_outcome(
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+    color: &str,
+    slug: &str,
+) -> AppResult<RepoLabel> {
+    use crate::forge::model::Provider;
+    if code == 0 {
+        let reply = crate::forge::created_reply(stdout, Provider::GitHub, "label", false)?;
+        let field = |key: &str| {
+            reply
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let (Some(id), Some(name)) = (field("node_id"), field("name")) else {
+            return Err(crate::forge::created_reply_unreadable(
+                Provider::GitHub,
+                "label",
+                false,
+            ));
+        };
+        return Ok(RepoLabel {
+            id,
+            name,
+            color: field("color").unwrap_or_else(|| color.to_string()),
+            description: field("description"),
+        });
+    }
+    let body = serde_json::from_str::<serde_json::Value>(stdout).unwrap_or_default();
+    let duplicate = body
+        .get("errors")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|errors| {
+            errors.iter().any(|e| {
+                e.get("code").and_then(serde_json::Value::as_str) == Some("already_exists")
+            })
+        });
+    if duplicate {
+        return Err(AppError::Gh(crate::forge::LABEL_EXISTS.into()));
+    }
+    let message = gh_api_error_message(stderr, stdout, code);
+    if crate::forge::session::gh_error_is_rate_limit(Some(stderr)) {
+        return Err(AppError::Gh(message));
+    }
+    let lower = stderr.to_ascii_lowercase();
+    let forbidden = lower.contains("(http 403)") || lower.contains("http 403:");
+    if forbidden || crate::forge::session::gh_error_is_not_found(stderr) {
+        return Err(AppError::Gh(format!(
+            "GitHub didn't create the label. You may not have write access to {slug}.\n{message}"
+        )));
+    }
+    Err(AppError::Gh(message))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -13257,19 +13480,20 @@ pub(crate) async fn gh_pr_create_core(
         None => Vec::new(),
     };
     let mut followup = Ok(());
+    let (flag_labels, label_body) = pr_create_label_routes(&labels);
 
     // Address the PR by NUMBER when the URL scrape yielded one (unambiguous, and the
     // only form `gh pr edit` accepts for a cross-fork `OWNER:BRANCH` head), else by
     // head BRANCH — so this never depends on the scrape succeeding. An unknown value
     // fails this edit AFTER the PR exists; the outcome's `followup_error` reports it.
-    if !labels.is_empty() || !assignees.is_empty() {
+    if !flag_labels.is_empty() || !assignees.is_empty() {
         let pr_id = if number != 0 {
             number.to_string()
         } else {
             head.clone()
         };
         let mut edit_args = vec!["pr", "edit", pr_id.as_str(), "--repo", &origin_slug];
-        for label in &labels {
+        for label in flag_labels {
             edit_args.push("--add-label");
             edit_args.push(label);
         }
@@ -13284,14 +13508,59 @@ pub(crate) async fn gh_pr_create_core(
                 crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
             });
     }
+    // An add, not the issue create's replace, so labels automation set on the new PR stay.
+    let label_add = gh_pr_add_labels(&repo_path, &origin_slug, number, label_body).await;
     // The PR exists, so a failed follow-up is the outcome's cause text, never an Err.
     Ok(crate::attachments::created_outcome(
         PrRef { number, url },
         staged.as_ref(),
         failed,
-        followup,
+        crate::github::issue::fold_followup(followup, label_add),
     )
     .await)
+}
+
+/// A created pull request's labels split as the issue create splits them: the names for
+/// `gh pr edit --add-label`, or (one side always empty) the body of a REST label add for
+/// a list holding a name that flag would split on a comma or mis-parse for its quotes.
+fn pr_create_label_routes(labels: &[String]) -> (&[String], Option<serde_json::Value>) {
+    let (flag, rest) = crate::github::issue::issue_label_routes(labels);
+    (
+        flag,
+        crate::github::issue::issue_followup_payload(rest, &[], None),
+    )
+}
+
+/// The follow-up cause when a created pull request holds labels for the REST add but its
+/// number can't be read: that endpoint addresses it by number, so nothing is sent.
+const PR_NUMBER_UNREAD_LABELS: &str =
+    "The new pull request's number couldn't be read from gh's output, so its labels weren't applied.";
+
+/// Adds labels to a created pull request through the REST labels endpoint; a timeout
+/// reads as may-have-landed. The endpoint creates a name the repository lacks (color
+/// `ededed`) and applies it, where `--add-label` refuses one (measured on github.com).
+async fn gh_pr_add_labels(
+    repo_path: &str,
+    slug: &str,
+    number: u64,
+    body: Option<serde_json::Value>,
+) -> AppResult<()> {
+    let Some(body) = body else {
+        return Ok(());
+    };
+    if number == 0 {
+        return Err(AppError::Gh(PR_NUMBER_UNREAD_LABELS.into()));
+    }
+    let endpoint = format!("repos/{slug}/issues/{number}/labels");
+    run_gh_input(
+        Some(repo_path),
+        &["api", "--method", "POST", &endpoint, "--input", "-"],
+        &body.to_string(),
+        GH_NETWORK_TIMEOUT,
+    )
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    Ok(())
 }
 
 /// Pre-mutation guard for the upstream-lens PR create: the v1 cross-repo flow has no
@@ -23654,5 +23923,385 @@ mod merge_message_tests {
             why, "no `\"squash\" => (MergeCommitKind::Squash, \"SQUASH\")` arm",
             "{name}: {why}"
         );
+    }
+}
+
+#[cfg(test)]
+mod repo_label_tests {
+    use super::*;
+    use crate::forge::model::Provider;
+    use crate::forge::{USER_LIST_MAX_PAGES, USER_LIST_PAGE_SIZE};
+
+    const BUDGET: Duration = Duration::from_secs(120);
+
+    fn label_page(ids: std::ops::Range<usize>, next: Option<&str>) -> String {
+        let nodes: Vec<serde_json::Value> = ids
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("LA_{i}"),
+                    "name": format!("label-{i}"),
+                    "color": "ededed",
+                    "description": format!("about {i}"),
+                })
+            })
+            .collect();
+        serde_json::json!({ "data": { "repository": { "labels": {
+            "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next },
+            "nodes": nodes,
+        } } } })
+        .to_string()
+    }
+
+    /// Drives the walk over canned pages with the real clock, recording each `after`.
+    async fn walk(
+        pages: Vec<AppResult<String>>,
+    ) -> (AppResult<(Vec<RepoLabel>, bool)>, Vec<Option<String>>) {
+        walk_clocked(pages, Instant::now).await
+    }
+
+    async fn walk_clocked(
+        pages: Vec<AppResult<String>>,
+        now: impl Fn() -> Instant,
+    ) -> (AppResult<(Vec<RepoLabel>, bool)>, Vec<Option<String>>) {
+        let pages = Mutex::new(pages.into_iter());
+        let calls = Mutex::new(Vec::new());
+        let result = repo_label_pages_clocked(BUDGET, now, |after| {
+            calls.lock().unwrap().push(after);
+            let page = pages
+                .lock()
+                .unwrap()
+                .next()
+                .expect("an unplanned page request");
+            async move { page }
+        })
+        .await;
+        (result, calls.into_inner().unwrap())
+    }
+
+    fn names(labels: &[RepoLabel]) -> Vec<String> {
+        labels.iter().map(|l| l.name.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn label_walk_sizes_below_and_at_one_page_cost_one_call() {
+        for count in [0, 99, 100] {
+            let (result, calls) = walk(vec![Ok(label_page(0..count, None))]).await;
+            let (labels, cut) = result.unwrap();
+            assert_eq!(labels.len(), count, "{count} labels");
+            assert!(!cut, "{count} labels");
+            assert_eq!(calls, [None], "{count} labels");
+        }
+    }
+
+    #[tokio::test]
+    async fn label_walk_follows_cursors_in_page_order() {
+        let (result, calls) = walk(vec![
+            Ok(label_page(0..100, Some("c1"))),
+            Ok(label_page(100..200, Some("c2"))),
+            Ok(label_page(200..250, None)),
+        ])
+        .await;
+        let (labels, cut) = result.unwrap();
+        assert!(!cut);
+        assert_eq!(labels.len(), 250);
+        assert_eq!(labels[0].id, "LA_0");
+        assert_eq!(labels[249].name, "label-249");
+        assert_eq!(labels[100].description.as_deref(), Some("about 100"));
+        assert_eq!(
+            calls,
+            [None, Some("c1".to_string()), Some("c2".to_string())]
+        );
+
+        let (result, calls) = walk(vec![
+            Ok(label_page(0..100, Some("c1"))),
+            Ok(label_page(100..101, None)),
+        ])
+        .await;
+        assert_eq!(result.unwrap().0.len(), 101);
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn label_walk_stops_at_the_bound_and_flags_the_cut() {
+        let pages = (0..USER_LIST_MAX_PAGES)
+            .map(|p| {
+                let start = p * USER_LIST_PAGE_SIZE;
+                let cursor = format!("c{}", p + 1);
+                Ok(label_page(
+                    start..start + USER_LIST_PAGE_SIZE,
+                    Some(&cursor),
+                ))
+            })
+            .collect();
+        let (result, calls) = walk(pages).await;
+        let (labels, cut) = result.unwrap();
+        assert_eq!(calls.len(), USER_LIST_MAX_PAGES);
+        assert_eq!(labels.len(), 1000);
+        assert!(cut, "a cursor was still pending at the bound");
+    }
+
+    #[tokio::test]
+    async fn label_walk_fails_whole_on_a_failed_page() {
+        let (result, calls) = walk(vec![
+            Ok(label_page(0..100, Some("c1"))),
+            Ok(label_page(100..200, Some("c2"))),
+            Err(AppError::Gh("gh: Bad Gateway (HTTP 502)".into())),
+        ])
+        .await;
+        let err = result.err().expect("a failed page fails the read");
+        assert_eq!(
+            err.to_string(),
+            AppError::Gh("gh: Bad Gateway (HTTP 502)".into()).to_string()
+        );
+        assert_eq!(calls.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn label_walk_refuses_a_repeated_cursor() {
+        let (result, calls) = walk(vec![
+            Ok(label_page(0..100, Some("c1"))),
+            Ok(label_page(100..200, Some("c1"))),
+        ])
+        .await;
+        let err = result.err().expect("a repeated cursor fails the read");
+        assert!(err.to_string().contains("repeated a page cursor"), "{err}");
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn label_walk_stops_on_a_spent_budget() {
+        let start = Instant::now();
+        let reads = std::cell::Cell::new(0u32);
+        let now = || {
+            let n = reads.get();
+            reads.set(n + 1);
+            if n == 0 {
+                start
+            } else {
+                start + BUDGET
+            }
+        };
+        let (result, calls) = walk_clocked(vec![Ok(label_page(0..100, Some("c1")))], now).await;
+        assert!(matches!(result, Err(AppError::Timeout(120))));
+        assert_eq!(calls, [None]);
+    }
+
+    #[test]
+    fn label_page_query_and_args_send_the_cursor_from_page_two_only() {
+        let query = repo_label_page_query();
+        assert!(query.contains(
+            "labels(first:100, after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id name color description } }"
+        ));
+        assert!(query.contains("repository(owner:$owner, name:$name)"));
+        assert!(!query.contains("orderBy"));
+        let first = repo_label_page_args("o", "r", None);
+        let second = repo_label_page_args("o", "r", Some("@c1"));
+        assert_eq!(
+            first[2..],
+            [
+                "-f".to_string(),
+                format!("query={query}"),
+                "-f".to_string(),
+                "owner=o".to_string(),
+                "-f".to_string(),
+                "name=r".to_string(),
+            ]
+        );
+        assert_eq!(second[..first.len()], first[..]);
+        assert_eq!(second[first.len()..], ["-f", "after=@c1"]);
+    }
+
+    #[test]
+    fn label_page_reader_skips_null_nodes_and_keeps_null_descriptions() {
+        let body = r#"{"data":{"repository":{"labels":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"LA_1","name":"bug","color":"d73a4a","description":null},null,{"id":"LA_2","name":"docs","color":"0075ca","description":"Docs"}]}}}}"#;
+        let (labels, next) = parse_repo_label_page(body).unwrap();
+        assert_eq!(next, None);
+        assert_eq!(names(&labels), ["bug", "docs"]);
+        assert_eq!(labels[0].description, None);
+        assert_eq!(labels[1].description.as_deref(), Some("Docs"));
+    }
+
+    #[test]
+    fn label_page_reader_refuses_unreadable_shapes() {
+        let cases = [
+            ("not json", "not JSON"),
+            (r#"{"data":{"repository":null}}"#, "repository null"),
+            (r#"{"data":{"repository":{}}}"#, "no labels connection"),
+            (
+                r#"{"data":{"repository":{"labels":{"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#,
+                "no nodes",
+            ),
+            (
+                r#"{"data":{"repository":{"labels":{"pageInfo":{"hasNextPage":true,"endCursor":null},"nodes":[]}}}}"#,
+                "next page without a cursor",
+            ),
+            (
+                r#"{"data":{"repository":{"labels":{"pageInfo":{"hasNextPage":true,"endCursor":""},"nodes":[]}}}}"#,
+                "next page with an empty cursor",
+            ),
+        ];
+        for (body, what) in cases {
+            let err = parse_repo_label_page(body)
+                .err()
+                .unwrap_or_else(|| panic!("{what} read"));
+            assert!(
+                err.to_string()
+                    .contains("Couldn't read the labels from GitHub."),
+                "{what}: {err}"
+            );
+        }
+    }
+
+    fn outcome(code: i32, stdout: &str, stderr: &str) -> AppResult<RepoLabel> {
+        label_create_outcome(code, stdout, stderr, "d73a4a", "o/r")
+    }
+
+    fn gh_message(result: AppResult<RepoLabel>) -> String {
+        match result {
+            Err(AppError::Gh(message)) => message,
+            Err(e) => panic!("another kind: {e}"),
+            Ok(label) => panic!("created {}", label.name),
+        }
+    }
+
+    fn unreadable_reply() -> String {
+        crate::forge::created_reply_unreadable(Provider::GitHub, "label", false).to_string()
+    }
+
+    #[test]
+    fn label_create_reads_an_accepted_reply() {
+        let label = outcome(
+            0,
+            r#"{"id":1,"node_id":"LA_kw1","name":"bug","color":"d73a4a","description":null}"#,
+            "",
+        )
+        .unwrap();
+        assert_eq!(label.id, "LA_kw1");
+        assert_eq!(label.name, "bug");
+        assert_eq!(label.color, "d73a4a");
+        assert_eq!(label.description, None);
+
+        let label = outcome(
+            0,
+            r#"{"node_id":"LA_2","name":"x","description":"why"}"#,
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            label.color, "d73a4a",
+            "a missing color falls back to the sent one"
+        );
+        assert_eq!(label.description.as_deref(), Some("why"));
+    }
+
+    #[test]
+    fn label_create_without_the_label_in_its_reply_is_unreadable() {
+        for reply in [r#"{"name":"bug","color":"d73a4a"}"#, "", "  ", "<html>"] {
+            let err = outcome(0, reply, "").err().expect("no label to return");
+            assert_eq!(err.to_string(), unreadable_reply(), "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn label_create_refusals_are_classified_by_code_and_status() {
+        let validation = "gh: Validation Failed (HTTP 422)";
+        let duplicate = r#"{"message":"Validation Failed","errors":[{"resource":"Label","code":"already_exists","field":"name"}],"status":"422"}"#;
+        assert_eq!(
+            gh_message(outcome(1, duplicate, validation)),
+            crate::forge::LABEL_EXISTS
+        );
+        assert_eq!(
+            crate::forge::LABEL_EXISTS,
+            "A label with that name already exists."
+        );
+
+        let bad_color = r#"{"message":"Validation Failed","errors":[{"resource":"Label","code":"invalid","field":"color"}],"status":"422"}"#;
+        assert_eq!(gh_message(outcome(1, bad_color, validation)), validation);
+
+        let worded = r#"{"message":"Validation Failed","errors":[{"resource":"Label","code":"custom","message":"description is too long"}]}"#;
+        assert_eq!(
+            gh_message(outcome(1, worded, validation)),
+            "gh: Validation Failed (HTTP 422) — description is too long"
+        );
+
+        let access = "GitHub didn't create the label. You may not have write access to o/r.\n";
+        for stderr in [
+            "gh: Not Found (HTTP 404)",
+            "HTTP 403: Forbidden (https://api.github.com/repos/o/r/labels)",
+            "gh: Forbidden (HTTP 403)",
+        ] {
+            assert_eq!(
+                gh_message(outcome(1, "", stderr)),
+                format!("{access}{stderr}")
+            );
+        }
+
+        let limited = "gh: API rate limit exceeded for user ID 1. (HTTP 403)";
+        assert_eq!(gh_message(outcome(1, "", limited)), limited);
+        assert_eq!(gh_message(outcome(1, "", "")), "gh exited with code 1");
+    }
+
+    #[test]
+    fn label_create_timeout_says_the_label_may_exist() {
+        let err = crate::forge::timed_out_write(
+            AppError::Timeout(120),
+            "GitHub",
+            crate::forge::LandedWrite::Created("label"),
+        );
+        assert!(matches!(err, AppError::WriteTimedOut(_)));
+        assert!(err
+            .to_string()
+            .contains("so the label may still have been created"));
+    }
+
+    #[test]
+    fn label_create_payload_carries_text_as_json() {
+        let name = "@team \"q\" \\ line\nbreak \u{1F41B}";
+        let payload: serde_json::Value =
+            serde_json::from_str(&label_create_payload(name, "D73a4A", Some(name))).unwrap();
+        assert_eq!(payload["name"], name);
+        assert_eq!(payload["color"], "D73a4A");
+        assert_eq!(payload["description"], name);
+        let payload: serde_json::Value =
+            serde_json::from_str(&label_create_payload("bug", "d73a4a", None)).unwrap();
+        assert!(payload.get("description").is_none());
+    }
+
+    fn label_names(labels: &[&str]) -> Vec<String> {
+        labels.iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn pr_create_label_routes_send_a_quoted_name_to_the_rest_add() {
+        let quoted = label_names(&["say \"hi\""]);
+        let (flags, body) = pr_create_label_routes(&quoted);
+        assert!(flags.is_empty());
+        assert_eq!(body, Some(serde_json::json!({ "labels": ["say \"hi\""] })));
+        assert_eq!(
+            body.unwrap().to_string(),
+            r#"{"labels":["say \"hi\""]}"#,
+            "the name rides the body intact"
+        );
+
+        let plain = label_names(&["bug", "plain label"]);
+        let (flags, body) = pr_create_label_routes(&plain);
+        assert_eq!(flags, &plain[..]);
+        assert_eq!(body, None);
+
+        let (flags, body) = pr_create_label_routes(&[]);
+        assert!(flags.is_empty());
+        assert_eq!(body, None);
+    }
+
+    #[test]
+    fn pr_create_label_routes_send_every_label_of_a_mixed_list_once() {
+        let mixed = label_names(&["bug", "say \"hi\"", "ui"]);
+        let (flags, body) = pr_create_label_routes(&mixed);
+        let mut sent: Vec<String> = flags.to_vec();
+        if let Some(body) = body {
+            let rest: Vec<String> = serde_json::from_value(body["labels"].clone()).unwrap();
+            sent.extend(rest);
+        }
+        assert_eq!(sent, mixed);
     }
 }

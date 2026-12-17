@@ -615,7 +615,7 @@ const ISSUE_NUMBER_UNREAD: &str =
 /// Splits the chosen labels into (those for `--label`, those for the follow-up PATCH);
 /// one side is always empty. gh splits a `--label` value on commas and parses quotes,
 /// so a list holding such a label (or a line break) goes whole to the PATCH.
-fn issue_label_routes(labels: &[String]) -> (&[String], &[String]) {
+pub(crate) fn issue_label_routes(labels: &[String]) -> (&[String], &[String]) {
     if labels.iter().any(|l| l.contains([',', '"', '\n', '\r'])) {
         (&[], labels)
     } else {
@@ -644,7 +644,7 @@ fn issue_create_attach_args<'a>(
 
 /// The follow-up PATCH body: only the keys that are set, never `type` (the type goes
 /// through `gh issue edit --type`). `None` when nothing is set.
-fn issue_followup_payload(
+pub(crate) fn issue_followup_payload(
     patch_labels: &[String],
     assignees: &[String],
     milestone: Option<u64>,
@@ -664,7 +664,7 @@ fn issue_followup_payload(
 
 /// One result for the two follow-up calls: both causes, the PATCH's first, joined by a
 /// line break (a cause can itself span lines).
-fn fold_followup(patch: AppResult<()>, set_type: AppResult<()>) -> AppResult<()> {
+pub(crate) fn fold_followup(patch: AppResult<()>, set_type: AppResult<()>) -> AppResult<()> {
     match (patch, set_type) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),

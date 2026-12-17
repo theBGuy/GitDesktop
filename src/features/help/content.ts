@@ -2052,7 +2052,12 @@ What you can *do* here follows your access on the repository: when you lack the 
 action needs — push access to **merge** or to flip a pull request between **draft** and
 **ready for review**, a lighter tier (GitHub's triage, GitLab's Reporter) for **labels**,
 **assignees**, **reviewers**, and **closing or reopening** — the control stays where it
-is, disabled, and says what it requires instead of failing when you press it.
+is, disabled, and says what it requires instead of failing when you press it. Creating a
+label needs write access on GitHub, so once the app has confirmed you lack it, the **Create
+label** row in a pull request's, issue's or discussion's **Labels** picker stays listed,
+disabled, and says why.
+In **Create pull request** (**Create merge request** on GitLab) and **Create issue** the row
+stays available, and if the forge refuses the new label, the form says why and stays open.
 
 ## Fork · Upstream lens
 
@@ -2086,6 +2091,12 @@ excludes the PR author, whom GitHub won't let you request), flip a PR between
 **Convert to draft** pair, also reachable from the command palette),
 **merge** (merge commit, squash, or rebase, with optional branch deletion and a commit
 message you can edit first; see *Merge commit message* below), and **close**.
+The **Labels** picker lists the labels already applied first and narrows as you type,
+highlighting the first label that matches (or the **Create label** row when none does);
+{{key:up}} and {{key:down}} move through it, {{key:enter}} checks or unchecks the highlighted
+label, and your changes apply when the picker closes. Type a name no label has and pick the **Create
+label** row to make it: choose one of eight colors or enter a hex, add an optional
+description, and the new label arrives checked (GitHub and GitLab).
 A pull request opened from outside the list (from a notification, **My work**, a board
 card or a link) switches the list to the **Open**, **Merged** or **Closed** tab that
 lists it and scrolls to its row when the list shows it. A local pull request that opens
@@ -2758,7 +2769,8 @@ Create a PR with **Create pull request** ({{kbd:create-pr}}) or from the Compare
 a **draft** if you like (**Create pull requests as drafts** in **Settings → General**
 starts the box checked), and set its **labels** and **assignees** right in the dialog
 (GitHub and GitLab; Bitbucket PRs have neither, so it shows only its reviewers picker
-instead); the label picker says when labels couldn't be loaded.
+instead); the label picker searches as you type, can create a label the repository
+doesn't have yet, and says when labels couldn't be loaded.
 
 The dialog's pickers read **Merge** into **Base**. It opens with your current branch as Merge
 and the repository's default branch as Base. On your own repository's default branch, or on a
@@ -2870,7 +2882,8 @@ that opens it in your browser) — and the GitLab MR writes:
 with the approval count shown inline), **request changes** (the blocking reviewer state —
 it adds you as a reviewer if needed, posts your drafted comment alongside, and clears when
 you approve), **react** with emoji on the description and comments,
-edit its **labels**, **assignees**, and **reviewers** (request a review from a project
+edit its **labels** (the same picker as GitHub's, label creation included),
+**assignees**, and **reviewers** (request a review from a project
 member; on GitLab's free tier only one reviewer sticks, and the app tells you if others
 were dropped; both pickers filter as you type and list the people already selected
 first, and a list that stops at its first 1,000 people says so), track **time** on it
@@ -3202,7 +3215,8 @@ to its row when the list shows it. An issue that opens after you create it, or a
 promote a local issue, does the same.
 {{kbd:go-back}}, {{kbd:go-forward}} and coming back to a repository tab leave the list on
 the tab it had. **Create** an issue, comment with the Markdown editor, edit,
-add labels, **close / reopen** (closing asks first; either way your drafted comment posts
+add labels (the same **Labels** picker as pull requests, which can also create a label),
+**close / reopen** (closing asks first; either way your drafted comment posts
 alongside), and from the issue's **More actions** menu **lock** it, **pin** it (GitHub
 only, up to three per repository; a pinned issue carries a **pinned** badge,
 and **Unpin issue** takes it off), **duplicate** it (the **Create issue** dialog opens
@@ -3275,7 +3289,8 @@ duplicates, and same-project mentions.
 As on the Pull Requests tab, these follow your access on the repository: an action you
 don't have the access for — a lighter tier for labels, assignees, milestones, and
 closing or reopening, push access for pinning, transferring or creating a branch —
-stays visible but disabled and says what it needs.
+stays visible but disabled and says what it needs. Creating a label follows the same rule
+as on the Pull Requests tab.
 
 ## Fork · Upstream lens
 
@@ -3302,7 +3317,7 @@ read the description and comments — and the GitLab issue **writes**: **comment
 **close / reopen** it (closing asks first; either way your drafted comment posts
 alongside), **edit** its title and
 description, **react** with emoji on the description and comments (GitLab's award emoji),
-and set its **assignees**, **labels**, and **milestone** right in the side
+and set its **assignees**, **labels** (label creation included), and **milestone** right in the side
 rail. The rail also carries GitLab-unique fields: a **due date** (type a date and
 press Enter, or pick from the calendar; **Clear** removes it, and an open issue past
 its date reads "Past due"), a **confidential** toggle (hides the issue from
@@ -3314,7 +3329,8 @@ locks without a reason, so there's no reason submenu), **duplicate** the issue, 
 it to another project you have access to (the original closes with a "moved" marker),
 and **delete** it (Owner-only). **Creating issues** works too — the New menu (or
 {{kbd:create-issue}} from the
-palette) opens the same dialog GitHub uses, with labels, assignees, and a milestone (the
+palette) opens the same dialog GitHub uses, with labels (the picker can create one),
+assignees, and a milestone (the
 org issue type is the one GitHub-only picker). The repository menu works too: **View on
 GitLab**, **star / unstar**, and a **Fork on GitLab** link, **Repository settings**
 (see that section — the dialog manages GitLab projects too), and you can **publish** a
@@ -4669,7 +4685,7 @@ Beyond \`--allow-write\` (local PRs and issues, above), **Allow remote write**
 (\`--allow-remote-write\`) lets an agent make **real forge writes** in this repo under your
 authenticated identity (GitHub \`gh\`, GitLab \`glab\`, or a stored Bitbucket token):
 **create, merge, update**, and **close/reopen** pull requests, **create, extend, or
-dissolve** a GitHub PR stack, toggle **draft** state, **request reviewers**, **edit labels**,
+dissolve** a GitHub PR stack, toggle **draft** state, **request reviewers**, **edit** and **create labels**,
 set **assignees** (on issues and PRs), **approve**, **request changes**, or **withdraw**
 either, **start**, **reply to**, and **resolve** review threads, add or remove
 **reactions**, **rerun/cancel/dispatch** CI, **create/update releases**,

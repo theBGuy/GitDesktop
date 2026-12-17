@@ -28,6 +28,7 @@ import type {
   PrThreadOut,
   RemoteLens,
   RemoteListFilter,
+  RepoLabel,
   ReviewThreadOut,
   ReviewThreadsOut,
 } from "../types";
@@ -349,9 +350,74 @@ export function useMyTeams(repo: string, lens: RemoteLens, enabled: boolean) {
 export const repoLabelsOptions = (repo: string, lens: RemoteLens) =>
   queryOptions({
     queryKey: ["repo", repo, "labels", lens] as const,
-    queryFn: () => api.forgeRepoLabels(repo, lens),
+    // A pure transform of the answer under the created-label records; never
+    // reads `signal`, so an unmount can't cancel and revert the read.
+    queryFn: async (context) =>
+      overlayCreatedLabels(
+        context.client,
+        context.queryKey,
+        await api.forgeRepoLabels(repo, lens),
+      ),
     staleTime: 5 * 60_000,
   });
+
+/** How long a label the app created stays listed while the forge's own list
+ *  read may still lag the create (the landed-merge window). */
+export const CREATED_LABEL_TTL_MS = 60_000;
+
+type CreatedLabelRecord = { label: RepoLabel; expiresAt: number };
+
+/** Per QueryClient, keyed on the labels query's hash, then on the exact name.
+ *  No cache listener or expiry timer: nothing but the create hook's insert
+ *  writes the labels key outside a fetch. */
+const createdLabels = new WeakMap<
+  QueryClient,
+  Map<string, Map<string, CreatedLabelRecord>>
+>();
+
+/** Records a label this client created, so every read of the labels key lists
+ *  it until the TTL ends even when the forge's answer predates the create. A
+ *  second create of the same exact name replaces its record. Accepted window: a
+ *  label deleted or renamed on the forge within the TTL reappears until the TTL
+ *  ends, since a deletion can't be told apart from a lagging read. */
+export function markLabelCreated(
+  queryClient: QueryClient,
+  queryKey: QueryKey,
+  label: RepoLabel,
+): void {
+  const hash = hashKey(queryKey);
+  let byKey = createdLabels.get(queryClient);
+  if (!byKey) {
+    byKey = new Map();
+    createdLabels.set(queryClient, byKey);
+  }
+  let records = byKey.get(hash);
+  if (!records) {
+    records = new Map();
+    byKey.set(hash, records);
+  }
+  const now = Date.now();
+  for (const [name, record] of records)
+    if (record.expiresAt <= now) records.delete(name);
+  records.set(label.name, { label, expiresAt: now + CREATED_LABEL_TTL_MS });
+}
+
+/** The answer plus every unexpired record whose exact name it lacks, appended.
+ *  Never touches the records. */
+function overlayCreatedLabels(
+  client: QueryClient,
+  queryKey: QueryKey,
+  labels: RepoLabel[],
+): RepoLabel[] {
+  const records = createdLabels.get(client)?.get(hashKey(queryKey));
+  if (!records) return labels;
+  const now = Date.now();
+  const listed = new Set(labels.map((l) => l.name));
+  const missing: RepoLabel[] = [];
+  for (const { label, expiresAt } of records.values())
+    if (expiresAt > now && !listed.has(label.name)) missing.push(label);
+  return missing.length > 0 ? [...labels, ...missing] : labels;
+}
 
 export function useRepoLabels(
   repo: string,

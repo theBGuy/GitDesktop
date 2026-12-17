@@ -4513,7 +4513,8 @@ pub async fn forge_issue_set_milestone(
 
 /// The repo's labels for the label picker, behind the abstraction. GitHub lists them
 /// via GraphQL (each with a node id); GitLab lists project labels via `glab` (by name,
-/// no id). Used by both the issue and MR label pickers.
+/// no id). Both walk every page to the `USER_LIST_*` bound; a list cut there comes
+/// back unflagged. Used by both the issue and MR label pickers.
 #[tauri::command]
 pub async fn forge_repo_labels(
     repo_path: String,
@@ -4528,8 +4529,59 @@ pub async fn forge_repo_labels(
     }
 }
 
-/// Page size and page bound of the assignable-user and reviewer-candidate walks on
-/// GitHub and GitLab. Bitbucket's walk keeps `bitbucket::BB_MAX_PAGES`.
+/// A refused duplicate label create on either forge. It holds no user text: the
+/// frontend scans gh and glab messages for transport and rate-limit phrases, which a
+/// label name could hold.
+pub(crate) const LABEL_EXISTS: &str = "A label with that name already exists.";
+
+/// A label create's inputs, checked before any spawn: the name trimmed and required,
+/// the color exactly six ASCII hex digits without `#`, and a blank description dropped.
+pub(crate) fn label_create_input(
+    name: &str,
+    color: &str,
+    description: Option<&str>,
+) -> AppResult<(String, String, Option<String>)> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AppError::InvalidArgument("a label name is required".into()));
+    }
+    if color.len() != 6 || !color.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::InvalidArgument(
+            "a label color must be six hex digits, like d73a4a, without a leading #".into(),
+        ));
+    }
+    let description = description
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string);
+    Ok((name.to_string(), color.to_string(), description))
+}
+
+/// Create a label, behind the abstraction, and return it in `forge_repo_labels`' shape
+/// so the caller can add it to its list. GitHub creates on the repo the lens resolves
+/// to; GitLab has no lens.
+#[tauri::command]
+pub async fn forge_create_label(
+    repo_path: String,
+    name: String,
+    color: String,
+    description: Option<String>,
+    lens: Option<String>,
+) -> AppResult<crate::github::pr::RepoLabel> {
+    let (name, color, description) = label_create_input(&name, &color, description.as_deref())?;
+    match detect_non_github(&repo_path).await {
+        Some((Provider::GitLab, _)) => {
+            gitlab::create_label(&repo_path, &name, &color, description.as_deref()).await
+        }
+        Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
+            "Bitbucket labels aren't supported yet.".into(),
+        )),
+        _ => github::create_label(&repo_path, name, color, description, lens).await,
+    }
+}
+
+/// Page size and page bound of the assignable-user, reviewer-candidate and label walks
+/// on GitHub and GitLab. Bitbucket's walk keeps `bitbucket::BB_MAX_PAGES`.
 pub(crate) const USER_LIST_PAGE_SIZE: usize = 100;
 pub(crate) const USER_LIST_MAX_PAGES: usize = 10;
 pub(crate) const USER_LIST_CEILING: usize = USER_LIST_PAGE_SIZE * USER_LIST_MAX_PAGES;
@@ -10917,5 +10969,44 @@ mod tests {
         assert_eq!(merge, r#""merge""#);
         let parsed: MergeMessage = serde_json::from_str(r#"{"title":"t","body":""}"#).unwrap();
         assert_eq!(parsed, mm("t", ""));
+    }
+
+    fn refused_input(name: &str, color: &str) -> String {
+        match label_create_input(name, color, None) {
+            Err(AppError::InvalidArgument(message)) => message,
+            Err(e) => panic!("another kind: {e}"),
+            Ok(input) => panic!("accepted {input:?}"),
+        }
+    }
+
+    #[test]
+    fn label_create_input_trims_and_checks_before_any_spawn() {
+        assert_eq!(
+            label_create_input("  bug  ", "D73a4A", Some("  ")).unwrap(),
+            ("bug".to_string(), "D73a4A".to_string(), None)
+        );
+        let text = "@team \"q\" \\ line\nbreak \u{1F41B}";
+        assert_eq!(
+            label_create_input(text, "d73a4a", Some(&format!(" {text} "))).unwrap(),
+            (
+                text.to_string(),
+                "d73a4a".to_string(),
+                Some(text.to_string())
+            )
+        );
+        for description in [None, Some(""), Some(" \t ")] {
+            assert_eq!(
+                label_create_input("bug", "D73A4A", description).unwrap().2,
+                None
+            );
+        }
+        for name in ["", "   ", "\n\t"] {
+            assert_eq!(refused_input(name, "d73a4a"), "a label name is required");
+        }
+        let bad_color = "a label color must be six hex digits, like d73a4a, without a leading #";
+        // The last has six characters, one of them a non-ASCII digit.
+        for color in ["#d73a4a", "d73a4", "d73a4a0", "gggggg", "", "d73a4\u{0663}"] {
+            assert_eq!(refused_input("bug", color), bad_color, "{color:?}");
+        }
     }
 }

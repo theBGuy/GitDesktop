@@ -65,6 +65,7 @@ export function useExpandableEditor(open: boolean): {
   bodyClass: string;
   composeKeyDown: (
     handler?: (e: KeyboardEvent<HTMLDivElement>) => void,
+    skip?: (e: KeyboardEvent<HTMLDivElement>) => boolean,
   ) => (e: KeyboardEvent<HTMLDivElement>) => void;
 } {
   const [expanded, setExpanded] = useState(false);
@@ -107,7 +108,10 @@ export function useExpandableEditor(open: boolean): {
       ? `${CONTENT_BASE_CLASS} ${EXPANDED_CONTENT_CLASS}`
       : CONTENT_BASE_CLASS,
     bodyClass: expanded ? EXPANDED_BODY_CLASS : COLLAPSED_BODY_CLASS,
-    composeKeyDown: (handler) => (e) => {
+    composeKeyDown: (handler, skip) => (e) => {
+      // A skipped key (one from a popup that owns its keys) reaches neither the
+      // dialog's handler nor the chord; the event itself is left untouched.
+      if (skip?.(e)) return;
       // A key the dialog's own handler prevents is the dialog's, even a chord a
       // control below yields; one prevented below is judged by onChord.
       const prevented = e.defaultPrevented;

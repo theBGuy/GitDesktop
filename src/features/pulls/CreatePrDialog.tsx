@@ -1,4 +1,3 @@
-import { Popover } from "@base-ui/react/popover";
 import {
   ArrowSquareOutIcon,
   SparkleIcon,
@@ -21,7 +20,6 @@ import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -36,11 +34,9 @@ import {
   useTextBaseline,
 } from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
-import { LABELS_PICKER_COPY } from "@/features/conversations/LabelsPopover";
-import {
-  emptyPickerCopy,
-  failedSinceLastSuccess,
-} from "@/features/conversations/remote-section-state";
+import { LabelPicker } from "@/features/conversations/LabelPicker";
+import { fromLabelPicker } from "@/features/conversations/label-picker-model";
+import { failedSinceLastSuccess } from "@/features/conversations/remote-section-state";
 import { LabelChip } from "@/features/conversations/Thread";
 import {
   CREATE_PENDING_GENERATE_REASON,
@@ -1807,7 +1803,7 @@ export function CreatePrDialog({
           // listener, where the page-level generate-commit-message can't
           // answer under an open dialog.
           generateChord.onKeyDown(e);
-        })}
+        }, fromLabelPicker)}
       >
         <form
           className="flex min-h-0 min-w-0 flex-col gap-4"
@@ -2090,68 +2086,26 @@ export function CreatePrDialog({
             {canPickLabels && (
               <div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <Popover.Root>
-                    <Popover.Trigger
-                      render={
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          aria-label="Add labels"
-                        />
-                      }
-                    >
-                      <TagIcon data-icon="inline-start" />
-                      Labels
-                    </Popover.Trigger>
-                    {/* Bare on purpose: this component's body renders above
-                        DialogContent's PanelPortalReset, so a
-                        usePanelPortalContainer() call here returns the panel
-                        container and the popup would land behind the dialog
-                        backdrop. (Pickers rendered as children inside the
-                        dialog read undefined.) */}
-                    <Popover.Portal>
-                      <Popover.Positioner
-                        align="start"
-                        sideOffset={4}
-                        className="isolate z-50"
-                      >
-                        <Popover.Popup className="w-60 rounded-none bg-popover p-2 text-popover-foreground shadow-md ring-1 ring-foreground/10">
-                          <p className="px-1 pb-1.5 text-xs font-medium">
-                            Labels
-                          </p>
-                          {(repoLabels.data ?? []).length === 0 && (
-                            <p className="px-1 py-1 text-xs text-muted-foreground">
-                              {emptyPickerCopy(repoLabels, LABELS_PICKER_COPY)}
-                            </p>
-                          )}
-                          {(repoLabels.data ?? []).map((label) => (
-                            <label
-                              key={label.name}
-                              className="flex cursor-pointer items-center gap-2 px-1 py-1.5 text-xs hover:bg-muted/60"
-                            >
-                              <Checkbox
-                                checked={selectedLabels.has(label.name)}
-                                onCheckedChange={(v) =>
-                                  toggleLabel(label.name, v === true)
-                                }
-                              />
-                              <span
-                                aria-hidden
-                                className="size-2 shrink-0 rounded-full"
-                                style={{ backgroundColor: `#${label.color}` }}
-                              />
-                              <span
-                                className="flex-1 truncate"
-                                title={label.name}
-                              >
-                                {label.name}
-                              </span>
-                            </label>
-                          ))}
-                        </Popover.Popup>
-                      </Popover.Positioner>
-                    </Popover.Portal>
-                  </Popover.Root>
+                  <LabelPicker
+                    repoPath={repoPath}
+                    lens={createLens}
+                    enabled={open}
+                    selected={selectedLabels}
+                    onToggle={toggleLabel}
+                    trigger={
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        aria-label="Add labels"
+                      />
+                    }
+                    triggerChildren={
+                      <>
+                        <TagIcon data-icon="inline-start" />
+                        Labels
+                      </>
+                    }
+                  />
                   {selectedChips.map((label) => (
                     <LabelChip key={label.name} label={label} />
                   ))}

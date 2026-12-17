@@ -1101,7 +1101,7 @@ mod tests {
             + GitDesktopMcp::write_git_router().list_all().len()
             + GitDesktopMcp::generate_router().list_all().len();
         assert_eq!(handler.tool_router.list_all().len(), per_module);
-        assert_eq!(per_module, 136);
+        assert_eq!(per_module, 137);
     }
 
     /// The exact set of tools a connected agent is told may destroy state. Annotations are

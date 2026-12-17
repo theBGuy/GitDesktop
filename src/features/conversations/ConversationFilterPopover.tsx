@@ -22,6 +22,8 @@ import {
 import { clipTitle } from "@/lib/clip-title";
 import type { TeamRef } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { useRepoVisitReset } from "@/lib/stores/repo-visit";
+import { useUiStore } from "@/lib/stores/ui";
 import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
@@ -42,6 +44,13 @@ type FilterGroup = {
   kind: FilterItem["kind"];
   items: FilterItem[];
 };
+/** A group as recorded when the typed query changed (see `held`). */
+type HeldGroup = {
+  value: string;
+  kind: FilterItem["kind"];
+  names: string[];
+  free: boolean;
+};
 
 /** The free-entry row's copy: the server filters by any name, not only the ones
  *  this page happened to load. */
@@ -49,6 +58,20 @@ const FREE_ENTRY_LABEL: Record<FilterItem["kind"], (q: string) => string> = {
   author: (q) => `Filter by author "${q}"`,
   label: (q) => `Filter by label "${q}"`,
 };
+
+const itemName = (item: FilterItem) => item.name;
+
+/** Whether a name is exactly the query, which hides the free-entry row. The
+ *  case rule mirrors the server's matching per axis: usernames are
+ *  case-insensitive, but GitLab labels are case-SENSITIVE — folding labels
+ *  would make a case-distinct label (`bug` under a loaded `Bug`) unreachable
+ *  via free entry. */
+function takenBy(kind: FilterItem["kind"], query: string) {
+  const lower = query.toLowerCase();
+  return kind === "label"
+    ? (n: string) => n === query
+    : (n: string) => n.toLowerCase() === lower;
+}
 
 /** One static checkbox row in the popover's Mine / My review groups. */
 export interface FilterToggleRow {
@@ -143,24 +166,27 @@ export function ConversationFilterPopover({
 }) {
   const authorReasonId = useId();
   const capReasonId = useId();
+  const matcher = ComboboxPrimitive.useFilter({ multiple: true });
   const [open, setOpen] = useState(false);
   // Controlled input so a selection doesn't wipe the query (Base UI clears the
   // input on item-press in multiple mode — see onInputValueChange below).
   const [inputValue, setInputValue] = useState("");
-  // The selected names snapshotted when the popover OPENS. Selected-first
-  // ordering sorts against THIS, not the live Sets, so toggling a row mid-open
-  // doesn't yank rows around under the pointer; refreshed on each open.
+  // The selected names snapshotted when the popover OPENS, held until the popup
+  // unmounts. Selected-first ordering sorts against THIS, not the live Sets, so
+  // toggling a row mid-open doesn't yank rows around under the pointer. Null
+  // while closed, so rows sort against the live Sets: Base UI indexes the
+  // selection on the closed list and keeps that index through the open.
   const [selectedSnapshot, setSelectedSnapshot] = useState<{
     authors: Set<string>;
     labels: Set<string>;
-  }>({ authors: new Set(), labels: new Set() });
+  } | null>(null);
 
   const query = inputValue.trim();
 
   // Grouped items with selected-first ordering (per the open-time snapshot),
   // otherwise preserving prop order via a stable partition. A side with no
   // entries and no free-entry row is dropped so its header never renders.
-  const groups = useMemo<FilterGroup[]>(() => {
+  const defaultGroups = useMemo<FilterGroup[]>(() => {
     const g: FilterGroup[] = [];
     const selectedFirst = (names: string[], snapshot: Set<string>) => {
       const chosen: string[] = [];
@@ -179,15 +205,7 @@ export function ConversationFilterPopover({
       names: string[],
       snapshot: Set<string>,
     ) => {
-      // The suppression's case rule mirrors the server's matching per axis:
-      // usernames are case-insensitive, but GitLab labels are case-SENSITIVE —
-      // folding labels would make a case-distinct label (`bug` under a loaded
-      // `Bug`) unreachable via free entry.
-      const lower = query.toLowerCase();
-      const taken =
-        kind === "label"
-          ? (n: string) => n === query
-          : (n: string) => n.toLowerCase() === lower;
+      const taken = takenBy(kind, query);
       const items: FilterItem[] = selectedFirst(names, snapshot).map(
         (name) => ({ kind, name }),
       );
@@ -195,10 +213,66 @@ export function ConversationFilterPopover({
         items.push({ kind, name: query, free: true });
       if (items.length > 0) g.push({ value, kind, items });
     };
-    addGroup("Author", "author", authors, selectedSnapshot.authors);
-    addGroup("Label", "label", labels, selectedSnapshot.labels);
+    const order = selectedSnapshot ?? {
+      authors: authorFilter,
+      labels: labelFilter,
+    };
+    addGroup("Author", "author", authors, order.authors);
+    addGroup("Label", "label", labels, order.labels);
     return g;
-  }, [authors, labels, selectedSnapshot, query]);
+  }, [authors, labels, selectedSnapshot, authorFilter, labelFilter, query]);
+
+  // A typed query holds the rows recorded when the trimmed query changed: a
+  // group with an existing match above one without, each group's names in
+  // order, and whether it showed a free-entry row. Base UI keeps its highlight
+  // on an index and the panels add every pick to `authors`/`labels`, so until
+  // the query changes or the popup unmounts no row appears, leaves or moves;
+  // only checked state and the free slot (the typed name once listed) are live.
+  const [held, setHeld] = useState<{ query: string; groups: HeldGroup[] }>({
+    query: "",
+    groups: [],
+  });
+  let heldGroups = held.groups;
+  if (held.query !== query) {
+    const hasExisting = (group: FilterGroup) =>
+      group.items.some(
+        (item) => !item.free && matcher.contains(item, query, itemName),
+      );
+    heldGroups = query
+      ? [
+          ...defaultGroups.filter(hasExisting),
+          ...defaultGroups.filter((x) => !hasExisting(x)),
+        ].map(({ value, kind, items }) => ({
+          value,
+          kind,
+          names: items.filter((item) => !item.free).map(itemName),
+          free: items.some((item) => item.free),
+        }))
+      : [];
+    setHeld({ query, groups: heldGroups });
+  }
+  const groups: FilterGroup[] = !query
+    ? defaultGroups
+    : heldGroups.map(({ value, kind, names, free }) => {
+        const items: FilterItem[] = names.map((name) => ({ kind, name }));
+        if (free) {
+          // The exact typed name, then a selected case variant, then any: a
+          // variant a refetch adds never replaces the user's checked pick.
+          const live = kind === "author" ? authors : labels;
+          const selected = kind === "author" ? authorFilter : labelFilter;
+          const taken = takenBy(kind, query);
+          const listed =
+            live.find((n) => n === query) ??
+            live.find((n) => taken(n) && selected.has(n)) ??
+            live.find(taken);
+          items.push(
+            listed === undefined
+              ? { kind, name: query, free: true }
+              : { kind, name: listed },
+          );
+        }
+        return { value, kind, items };
+      });
 
   // Controlled selection derived from the parent's Sets (the source of truth).
   // Fresh objects each render — Base UI compares them with `isItemEqualToValue`
@@ -244,7 +318,10 @@ export function ConversationFilterPopover({
   );
 
   // Capture the selected names when the popover opens so selected-first ordering
-  // is stable for the whole open session; clear the query on close.
+  // is stable for the whole open session. The query clears once the popup has
+  // unmounted, so the exit animation keeps the rows it closed on; the reset at
+  // open covers a reopen before that, except one a key typed into the fading
+  // search started, which keeps the query plus that key.
   const handleOpenChange = (
     next: boolean,
     details: ComboboxPrimitive.Root.ChangeEventDetails,
@@ -260,34 +337,69 @@ export function ConversationFilterPopover({
       details.cancel();
       return;
     }
+    // Base UI closes on Enter in the input when no row is highlighted (a
+    // pointer leaving the rows clears it). With a query typed, Enter only
+    // ever picks; an empty query keeps that close.
+    if (
+      !next &&
+      query !== "" &&
+      details.reason === "none" &&
+      details.event instanceof KeyboardEvent &&
+      details.event.key === "Enter"
+    ) {
+      details.cancel();
+      return;
+    }
     setOpen(next);
     if (next) {
-      setSelectedSnapshot({
-        authors: new Set(authorFilter),
-        labels: new Set(labelFilter),
-      });
-    } else {
-      setInputValue("");
+      // A reopen before the popup unmounted keeps the order: Base UI restores
+      // its highlight there by index, and re-indexes only after an unmount.
+      setSelectedSnapshot(
+        (prev) =>
+          prev ?? {
+            authors: new Set(authorFilter),
+            labels: new Set(labelFilter),
+          },
+      );
+      if (details.reason !== "input-change") setInputValue("");
     }
   };
+
+  // RepositoryView keeps this popover mounted across repositories, so a switch
+  // closes it and drops its open-scoped state: one repository's held rows are
+  // never shown or picked in another.
+  useRepoVisitReset(useUiStore((s) => s.repoPath) ?? "", () => {
+    setOpen(false);
+    setInputValue("");
+    setHeld({ query: "", groups: [] });
+    setSelectedSnapshot(null);
+  });
 
   return (
     <ComboboxPrimitive.Root<FilterItem, true>
       items={groups}
       multiple
+      // Typing highlights the first filtered row, so Enter acts on it.
+      autoHighlight
       value={value}
       open={open}
       onOpenChange={handleOpenChange}
-      // Controlled input: preserve the query across selections. Base UI clears
-      // the input on selection in multiple mode (a chips convention — we have
-      // no chips); GitHub/Linear filter menus keep the query. Live-tested: the
-      // clear does NOT report `item-press` — it arrives as a plain
-      // input-change, indistinguishable from typing, so reason filtering alone
-      // can't stop it (the allowlist below still swallows non-typing reasons
-      // as a second line of defense). The load-bearing fix is the microtask
-      // restore in onValueChange. Close resets the query via handleOpenChange.
+      onOpenChangeComplete={(o) => {
+        if (o) return;
+        setSelectedSnapshot(null);
+        setInputValue("");
+      }}
+      // Controlled input. A pick keeps the query: Base UI's clear after a select
+      // (`input-clear` with `isItemPress`, its only select path in multiple
+      // mode) is cancelled, so the list and the picked row's highlight stay
+      // put. Typing and Base UI's reopen and unmount clears pass; this
+      // allowlist swallows every other reason.
       inputValue={inputValue}
       onInputValueChange={(next, details) => {
+        if (details.reason === "input-clear" && details.isItemPress === true) {
+          details.cancel();
+          return;
+        }
         if (
           details.reason !== "input-change" &&
           details.reason !== "input-clear"
@@ -295,8 +407,10 @@ export function ConversationFilterPopover({
           return;
         setInputValue(next);
       }}
-      // Filter matches the display name only (see FilterItem note).
-      itemToStringLabel={(item) => item.name}
+      // Filter matches the display name only (see FilterItem note), with the
+      // same matcher the group order reads.
+      itemToStringLabel={itemName}
+      filter={(item, q) => matcher.contains(item, q, itemName)}
       // Controlled value objects are rebuilt each render; compare by identity
       // fields so the primitive can track selection across renders. `free` is
       // deliberately not compared — a free row names the value it would add.
@@ -313,13 +427,6 @@ export function ConversationFilterPopover({
         // walking the option lists alone would silently drop it.
         emitToggles("author", authors, nextAuthors, authorFilter, toggle);
         emitToggles("label", labels, nextLabels, labelFilter, toggle);
-        // Re-assert the query after Base UI's selection-clear (see the
-        // controlled-input comment above). This closure reads the render-time
-        // inputValue — still the pre-clear query even if the clear's setState
-        // was batched first — and the microtask lands after the clear settles
-        // in the same task, before paint, so the input never flickers empty.
-        const q = inputValue;
-        queueMicrotask(() => setInputValue(q));
       }}
     >
       {trigger}
@@ -464,7 +571,7 @@ function emitToggles(
 
 /** The leading box: a visual-only, `aria-hidden` check mirroring the vendored
  *  Checkbox's look, so it never announces a second control beside its row. */
-function CheckBox({ checked }: { checked: boolean }) {
+export function CheckBox({ checked }: { checked: boolean }) {
   return (
     <span
       aria-hidden

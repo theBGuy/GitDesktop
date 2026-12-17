@@ -816,6 +816,16 @@ pub async fn repo_labels(
     crate::github::pr::gh_repo_labels(repo_path.to_string(), lens).await
 }
 
+pub async fn create_label(
+    repo_path: &str,
+    name: String,
+    color: String,
+    description: Option<String>,
+    lens: Option<String>,
+) -> AppResult<crate::github::pr::RepoLabel> {
+    crate::github::pr::gh_label_create(repo_path.to_string(), name, color, description, lens).await
+}
+
 pub async fn assignable_users(
     repo_path: &str,
     lens: Option<String>,

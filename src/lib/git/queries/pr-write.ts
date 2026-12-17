@@ -8,7 +8,12 @@ import { createdNumberOf } from "@/lib/attachments/references";
 import { useMutation } from "@/lib/started-mutation";
 import { toastError } from "@/lib/toast";
 import * as api from "../api";
-import type { AttachmentRefs, PrDetails, RemoteLens } from "../types";
+import type {
+  AttachmentRefs,
+  PrDetails,
+  RemoteLens,
+  RepoLabel,
+} from "../types";
 import { invalidateRepoAfterWrite, repoKeys } from "./core";
 import {
   type EditSaveArgs,
@@ -23,7 +28,7 @@ import {
   pendingMutationEntries,
   prWriteKey,
 } from "./pr-writes";
-import { prDetailsOptions } from "./prs";
+import { markLabelCreated, prDetailsOptions, repoLabelsOptions } from "./prs";
 import { recheckRunsAfterPush } from "./push-writes";
 
 type EditPrArgs = EditSaveArgs & {
@@ -90,6 +95,50 @@ export function useStackDissolve(repo: string, lens: RemoteLens) {
     (stackNumber: number) => api.forgeStackDissolve(repo, stackNumber, lens),
     { identity: prWriteKey("stack-dissolve", repo) },
   );
+}
+
+export type CreateLabelVars = {
+  name: string;
+  color: string;
+  description: string | null;
+};
+
+/** Create a repository label. The labels entry is keyed at mutate time and read
+ *  back from the context. Success records the label for the read overlay and
+ *  writes it into the cached list without refetching: a read right after the
+ *  write could predate it. Failure re-reads the list, which a taken name or a
+ *  create that may have landed puts behind. No toast: the caller owns failure. */
+export function useCreateLabel(repo: string, lens: RemoteLens) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationKey: ["create-label", repo, lens],
+    mutationFn: (vars: CreateLabelVars) =>
+      api.forgeCreateLabel(repo, vars.name, vars.color, vars.description, lens),
+    onMutate: () => ({ key: repoLabelsOptions(repo, lens).queryKey }),
+    onSuccess: async (label, _vars, ctx) => {
+      markLabelCreated(queryClient, ctx.key, label);
+      // A read in flight would land a list without the label over the write.
+      await queryClient.cancelQueries({ queryKey: ctx.key, exact: true });
+      const current = queryClient.getQueryData(ctx.key);
+      if (Array.isArray(current)) {
+        queryClient.setQueryData(ctx.key, withCreatedLabel(current, label));
+      } else {
+        // The cancel always pairs with a write or a re-read.
+        void queryClient.invalidateQueries({ queryKey: ctx.key, exact: true });
+      }
+    },
+    onError: (_e, _vars, ctx) => {
+      if (ctx)
+        void queryClient.invalidateQueries({ queryKey: ctx.key, exact: true });
+    },
+  });
+}
+
+/** The list with `label` appended, or replacing the entry of its exact name. */
+function withCreatedLabel(list: RepoLabel[], label: RepoLabel): RepoLabel[] {
+  const at = list.findIndex((l) => l.name === label.name);
+  if (at === -1) return [...list, label];
+  return list.map((l, i) => (i === at ? label : l));
 }
 
 /** Add/remove labels on an issue, MR, or GitHub Discussion. GitHub uses the node-id path
