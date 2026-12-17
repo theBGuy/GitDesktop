@@ -876,7 +876,7 @@ the last list up, with a line above it saying it couldn't refresh.
   it was. A very large file keeps the changes-only view.
 - **Markdown preview** — markdown and MDX diffs add a **Raw / Preview** toggle to the
   diff toolbar. **Preview** renders the file's new version as formatted prose
-  (headings, tables, highlighted code fences), so a docs change reads the way it will
+  (headings, tables, highlighted code fences, mermaid flowcharts), so a docs change reads the way it will
   ship, and frontmatter (an unbroken leading \`---\` or \`+++\` block) stays out of the
   render. Images stored in the repository render from the version being previewed.
   MDX renders approximately: components and expressions appear as plain text.
@@ -2283,6 +2283,18 @@ Rendered Markdown follows GitHub's styling: a task list shows as checkboxes with
 bullets, and the two largest heading levels are underlined so a long description keeps
 its outline. Language-tagged fenced code blocks are syntax-highlighted in about
 190 languages, using the same colors as diffs and blame in both light and dark themes.
+
+A fenced code block tagged \`mermaid\` that describes a flowchart is drawn as a diagram in
+place of its source, in the colors of the theme you're using; colors the diagram gives
+its own nodes and links are kept. **Show source** under the diagram swaps it for the
+block's text, and **Show diagram** swaps back. Click the diagram, or move to it with
+{{key:tab}} and press {{key:enter}} or {{key:space}}, and it opens in the image viewer
+like any image in the body, with the same **Fit** / **100%** toggle. A diagram wider
+than the page scrolls sideways in place, so its labels stay readable. A block that can't
+be drawn stays a code block with a **Diagram · couldn't be drawn** note under it.{{ai}}
+In an agent session a diagram is drawn when the reply finishes; until then its block
+shows as code.{{/ai}} Find in page searches a diagram's source while the source is
+showing, not the labels inside the drawing.
 
 A description box in a dialog that creates an issue, pull request, discussion, Jira
 issue, project draft or status update, or edits an issue, pull request, project draft or

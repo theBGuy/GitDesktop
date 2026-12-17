@@ -4,7 +4,7 @@ import DOMPurify from "dompurify";
 // with no flicker. Rarer tags trigger a one-time lazy load of the full ~192-lang
 // build (see markdown-hljs.ts), which registers into this same core singleton.
 import hljs from "highlight.js/lib/common";
-import { Marked } from "marked";
+import { Marked, Renderer, type Tokens } from "marked";
 import {
   useEffect,
   useId,
@@ -96,6 +96,11 @@ import {
   unitNeedsWalk,
 } from "./markdown-images";
 import {
+  MERMAID_CODE_CLASS,
+  MERMAID_SOURCE_ATTR,
+  useMermaidBlocks,
+} from "./markdown-mermaid-blocks";
+import {
   cachedRefKind,
   isPullRefUrl,
   type MarkdownForgeTarget,
@@ -112,6 +117,7 @@ import {
   setActiveMarkdownRefs,
 } from "./markdown-refs";
 import "./markdown-highlight.css";
+import "./markdown-mermaid.css";
 
 export type { MarkdownHostedImages } from "./markdown-images";
 
@@ -150,9 +156,32 @@ function resolveCodeLang(info: string | undefined): string | null {
  * falls back to its default escaped block.
  */
 const md = new Marked({ gfm: true });
+/** marked's own block writer, so a mermaid placeholder's text is escaped
+ *  byte for byte as any other fence's. */
+const defaultRenderer = new Renderer();
+
+/**
+ * A fence tagged `mermaid` (any casing) becomes a diagram candidate: marked's
+ * default block with the class lowercased and the placeholder marker on its
+ * `pre`, which markdown-mermaid-blocks.ts draws. It never reaches
+ * resolveCodeLang, since `mermaid` is no highlight.js language and its miss
+ * would load the full build for nothing.
+ */
+function mermaidPlaceholder(token: Tokens.Code): string | false {
+  if (token.lang?.trim().split(/\s+/)[0]?.toLowerCase() !== "mermaid")
+    return false;
+  const block = defaultRenderer.code({ ...token, lang: "mermaid" });
+  const head = `<pre><code class="${MERMAID_CODE_CLASS}">`;
+  if (!block.startsWith(head)) return false;
+  return `<pre ${MERMAID_SOURCE_ATTR}>${block.slice("<pre>".length)}`;
+}
+
 md.use({
   renderer: {
-    code({ text, lang }) {
+    code(token) {
+      const placeholder = mermaidPlaceholder(token);
+      if (placeholder !== false) return placeholder;
+      const { text, lang } = token;
       const language = resolveCodeLang(lang);
       if (!language) return false;
       const { value } = hljs.highlight(text, {
@@ -163,6 +192,18 @@ md.use({
     },
   },
 });
+/** The bodies' own sanitizer. A library sharing the default DOMPurify instance
+ *  can add permanent hooks to it (mermaid does, on its first label sanitize),
+ *  and a body's sanitize must run only the hooks this module installs. */
+const purify = DOMPurify(window);
+// No body element may carry the id `cy`: mermaid's architecture renderer draws
+// into the document's first `#cy`, and a body committing between the engine's
+// strip and mermaid's lookup would hand it an element of the comment's. Exact
+// and case-sensitive, as getElementById matches; marked mints no ids of its own.
+purify.addHook("afterSanitizeAttributes", (node) => {
+  if (node.getAttribute("id") === "cy") node.removeAttribute("id");
+});
+
 // Forge references (`#N` / `!N` / `@user`) are GitHub-style post-processing, not
 // GFM, so they only linkify through this extension — and only while a body's
 // active context names a provider (see markdown-refs.ts).
@@ -1096,9 +1137,14 @@ export function Markdown({
   repoImages,
   stagedImages,
   hostedImages,
+  streaming = false,
 }: {
   children: string;
   className?: string;
+  /** This body's text may still change (a reply mid-stream). While true its
+   *  mermaid fences stay code: a fence paused mid-stream would otherwise be
+   *  drawn half-written. Feeds the diagram pass only, never the parse. */
+  streaming?: boolean;
   /** Forge context that linkifies `#N` / `!N` / `@user` and routes a click on
    *  one in-app. Omitted (or before forge status resolves) the body renders
    *  exactly as it did without the extension. */
@@ -1198,13 +1244,13 @@ export function Markdown({
       // navigation with no anchor for the dispatch below to claim, and the
       // webview ships no CSP to fall back on — so the tags that carry them
       // don't survive sanitization at all.
-      // DOMPurify's hooks live on the shared instance, so the image hook is
+      // Hooks live on this module's own instance, so the image hook is
       // installed around this one call and removed with the refs context.
       // DOMPurify removes a hook by identity: both calls take this one closure.
-      DOMPurify.addHook("afterSanitizeAttributes", neutralize);
-      return DOMPurify.sanitize(raw, { FORBID_TAGS: ["form", "area", "map"] });
+      purify.addHook("afterSanitizeAttributes", neutralize);
+      return purify.sanitize(raw, { FORBID_TAGS: ["form", "area", "map"] });
     } finally {
-      DOMPurify.removeHook("afterSanitizeAttributes", neutralize);
+      purify.removeHook("afterSanitizeAttributes", neutralize);
       setActiveMarkdownRefs(null);
     }
   }, [
@@ -1375,6 +1421,7 @@ export function Markdown({
   }));
   const cardId = useId();
   const bodyRef = useRef<HTMLDivElement>(null);
+  useMermaidBlocks(bodyRef, htmlProp, rescueFocus, streaming);
   // Null is closed. The viewer copies src strings rather than nodes, so this
   // holds nothing a re-parse could detach; retaining the last set keeps the
   // close fade from playing over an empty field.

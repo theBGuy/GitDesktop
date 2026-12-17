@@ -258,6 +258,8 @@ const BANNED_SINKS = [
 const PINNED = [
   { file: "src/components/markdown/markdown.tsx", jsx: true },
   { file: "src/components/markdown/markdown-images.ts", jsx: false },
+  { file: "src/components/markdown/markdown-mermaid-blocks.ts", jsx: false },
+  { file: "src/components/markdown/markdown-mermaid-engine.ts", jsx: false },
 ];
 
 const read = (file) =>
