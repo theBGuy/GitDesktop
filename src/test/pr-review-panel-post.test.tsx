@@ -924,7 +924,7 @@ describe("unsupported opencode", () => {
   /** Ends with the clause the backend drops, to prove nothing is stripped. */
   const SENTENCE =
     "This opencode (3.0.0) is newer than GitDesktop supports. Update GitDesktop, then try again.";
-  const SUFFIX = " Security audits use this opencode.";
+  const SUFFIX = " Security audits use opencode (CLI).";
   const opencode = (cliPath: string) => ({
     ...DEFAULT_SETTINGS.reviewAi,
     provider: "opencode-cli" as const,
@@ -951,17 +951,17 @@ describe("unsupported opencode", () => {
     const line = await screen.findByText(SENTENCE + SUFFIX);
     expect(line.textContent).toBe(SENTENCE + SUFFIX);
     expect(
-      screen.getAllByText(/Security audits use this opencode\./),
+      screen.getAllByText(/Security audits use opencode \(CLI\)\./),
     ).toHaveLength(1);
   });
 
-  it("shows no sentence for a security binary that isn't found", async () => {
+  it("keeps the not-found line for a security binary that isn't found", async () => {
     settingsMock.value = {
       ...DEFAULT_SETTINGS,
       reviewAi: opencode("/a/oc"),
       securityReviewAi: opencode("/b/oc"),
     };
-    detectByPath.set("/b/oc", { found: false, unsupported: SENTENCE });
+    detectByPath.set("/b/oc", { found: false });
     renderPanel();
     expect(
       await screen.findByText(
@@ -970,5 +970,129 @@ describe("unsupported opencode", () => {
       ),
     ).toBeInTheDocument();
     expect(document.body.textContent).not.toContain(SENTENCE);
+  });
+});
+describe("unsupported Antigravity", () => {
+  const SENTENCE = "Antigravity support covers Windows only in this release.";
+  const REVIEW_NOT_FOUND =
+    "Google Antigravity (CLI) not found — install it or set its path in Settings.";
+  const SEC_NOT_FOUND =
+    "Google Antigravity (CLI) not found — install it or set its path in Settings; security audits use it.";
+  const agy = (cliPath: string) => ({
+    ...DEFAULT_SETTINGS.reviewAi,
+    provider: "antigravity-cli" as const,
+    model: "",
+    cliPath,
+  });
+  const missing = { found: false, path: null, version: null };
+
+  it("names the security reviewer's Antigravity after its sentence, once", async () => {
+    settingsMock.value = {
+      ...DEFAULT_SETTINGS,
+      reviewAi: agy("/a/agy"),
+      securityReviewAi: agy("/b/agy"),
+    };
+    detectByPath.set("/b/agy", { found: true, unsupported: SENTENCE });
+    renderPanel();
+    const full = `${SENTENCE} Security audits use Google Antigravity (CLI).`;
+    const line = await screen.findByText(full);
+    expect(line.textContent).toBe(full);
+    expect(
+      screen.getAllByText(/Security audits use Google Antigravity/),
+    ).toHaveLength(1);
+  });
+
+  it("shows the reviewer's sentence for an Antigravity that isn't there", async () => {
+    settingsMock.value = { ...DEFAULT_SETTINGS, reviewAi: agy("/a/agy") };
+    detectByPath.set("/a/agy", { ...missing, unsupported: SENTENCE });
+    renderPanel();
+    const line = await screen.findByText(SENTENCE);
+    expect(line.textContent).toBe(SENTENCE);
+    expect(screen.queryByText(REVIEW_NOT_FOUND, { exact: false })).toBeNull();
+  });
+
+  it("shows the security reviewer's sentence and suffix for an Antigravity that isn't there", async () => {
+    settingsMock.value = {
+      ...DEFAULT_SETTINGS,
+      reviewAi: agy("/a/agy"),
+      securityReviewAi: agy("/b/agy"),
+    };
+    detectByPath.set("/b/agy", { ...missing, unsupported: SENTENCE });
+    renderPanel();
+    expect(
+      await screen.findByText(
+        `${SENTENCE} Security audits use Google Antigravity (CLI).`,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(SEC_NOT_FOUND, { exact: false })).toBeNull();
+  });
+
+  it("the review panel offers no install steer beside the sentence", async () => {
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      reviewAi: agy("/a/agy"),
+      securityReviewAi: agy("/b/agy"),
+    };
+    settingsMock.value = settings;
+    detectByPath.set("/a/agy", { ...missing, unsupported: SENTENCE });
+    detectByPath.set("/b/agy", { ...missing, unsupported: SENTENCE });
+    const first = renderPanel();
+    await screen.findByText(SENTENCE);
+    expect(screen.queryByText(REVIEW_NOT_FOUND, { exact: false })).toBeNull();
+    expect(screen.queryByText(SEC_NOT_FOUND, { exact: false })).toBeNull();
+    first.unmount();
+
+    detectByPath.set("/a/agy", { ...missing, unsupported: null });
+    detectByPath.set("/b/agy", { ...missing, unsupported: null });
+    renderPanel();
+    expect(
+      await screen.findByText(REVIEW_NOT_FOUND, { exact: false }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(SEC_NOT_FOUND, { exact: false }),
+    ).toBeInTheDocument();
+  });
+});
+describe("agentic review toggle", () => {
+  const cli = (provider: "antigravity-cli" | "claude-cli" | "codex-cli") => ({
+    ...DEFAULT_SETTINGS.reviewAi,
+    provider,
+    model: "",
+    cliPath: `/${provider}`,
+  });
+  const toggle = () => screen.queryByRole("switch");
+
+  it("Antigravity's agentic toggle names files on disk and no tools", async () => {
+    settingsMock.value = {
+      ...DEFAULT_SETTINGS,
+      reviewAi: cli("antigravity-cli"),
+    };
+    renderPanel();
+    const label = await screen.findByText(
+      "Agentic review — Antigravity reads the pull request's files on disk (slower, deeper)",
+    );
+    expect(label.textContent).not.toContain("GitDesktop tools");
+    expect(toggle()).not.toBeNull();
+  });
+
+  it("Claude's toggle keeps its sentence", async () => {
+    settingsMock.value = { ...DEFAULT_SETTINGS, reviewAi: cli("claude-cli") };
+    renderPanel();
+    expect(
+      await screen.findByText(
+        "Agentic review — read repo files and query the PR with GitDesktop tools (slower, deeper)",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Antigravity reads/)).toBeNull();
+  });
+
+  it("Codex shows no toggle", async () => {
+    settingsMock.value = { ...DEFAULT_SETTINGS, reviewAi: cli("codex-cli") };
+    renderPanel();
+    await screen.findByText(
+      "Codex reads repo files for context (read-only sandbox).",
+    );
+    expect(toggle()).toBeNull();
+    expect(screen.queryByText(/^Agentic review/)).toBeNull();
   });
 });

@@ -1051,6 +1051,8 @@ const SPAWNS = [
   ["opencode2_review", "Some"],
   ["opencode2_host_session", "Some"],
   ["opencode2_container_session", "Some"],
+  ["agy_review", "None"],
+  ["agy_host_session", "None"],
 ];
 /** A 2.x spawn's argv (index 3) and env (index 11). */
 const SPAWN_INPUTS = {
@@ -3407,7 +3409,7 @@ test("N9: every spawn is a listed one, with the plan's argv and env", () => {
       [
         "N7: opencode2_review must build its stream parser once, from lock.as_ref()",
         "N7: expected 3 production StreamParser::new( calls, saw 2",
-        "N9: the stream_agent( calls are agent_review:None, agent_session:None, agent_session:None, opencode2_review:None, opencode2_host_session:Some, opencode2_container_session:Some, expected agent_review:None, agent_session:None, agent_session:None, opencode2_review:Some, opencode2_host_session:Some, opencode2_container_session:Some",
+        "N9: the stream_agent( calls are agent_review:None, agent_session:None, agent_session:None, opencode2_review:None, opencode2_host_session:Some, opencode2_container_session:Some, agy_review:None, agy_host_session:None, expected agent_review:None, agent_session:None, agent_session:None, opencode2_review:Some, opencode2_host_session:Some, opencode2_container_session:Some, agy_review:None, agy_host_session:None",
       ],
     ],
     [

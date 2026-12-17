@@ -7,7 +7,11 @@ import {
   type EnsembleArm,
   EnsembleRunDialog,
 } from "@/features/sessions/EnsembleRunDialog";
-import { type EffortSupport, listAgentEffortLevels } from "@/lib/ai/agent";
+import {
+  type AgentKind,
+  type EffortSupport,
+  listAgentEffortLevels,
+} from "@/lib/ai/agent";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
@@ -28,7 +32,11 @@ const maxBlocked: EffortSupport = {
   reason: null,
 };
 
-function setup(isolation: Isolation | null, seed: EnsembleArm) {
+function setup(
+  isolation: Isolation | null,
+  seed: EnsembleArm,
+  imageAgents?: readonly AgentKind[],
+) {
   const onRun = vi.fn();
   render(
     <QueryClientProvider client={new QueryClient()}>
@@ -38,6 +46,7 @@ function setup(isolation: Isolation | null, seed: EnsembleArm) {
         seed={seed}
         estimate={{ perSession: null, sampleSize: 0 }}
         isolation={isolation}
+        imageAgents={imageAgents}
         onRun={onRun}
       />
     </QueryClientProvider>,
@@ -213,5 +222,112 @@ describe("Best-of-N per-arm effort", () => {
       ),
     );
     expect(mixed()).toEqual([]);
+  });
+});
+
+describe("Best-of-N with an agent that can't run in a container", () => {
+  const BLOCKED =
+    "Antigravity runs on this computer only. Set Isolation to Worktree.";
+  const QUOTA = " · Antigravity arms use your weekly Antigravity quota";
+  const AGY_EFFORT =
+    "Antigravity sets effort through the model: pick a model ending in -low, -medium, -high or -xhigh.";
+  const CLAUDE: EnsembleArm = { agent: "claude", model: "", effort: "" };
+  const AGY: EnsembleArm = { agent: "antigravity", model: "", effort: "" };
+  const plain: EffortSupport = { perModel: false, levels: [], reason: null };
+
+  const rows = () =>
+    Array.from(document.querySelectorAll<HTMLElement>("[data-confirm-row]"));
+  const run = (count: number) =>
+    screen.getByRole("button", { name: `Run ${count} agents` });
+  /** Picks `label` in arm `index`'s agent Select. */
+  async function pickAgent(
+    user: ReturnType<typeof userEvent.setup>,
+    index: number,
+    label: string,
+  ) {
+    await user.click(screen.getAllByRole("combobox", { name: "Agent" })[index]);
+    await user.click(await screen.findByRole("option", { name: label }));
+  }
+
+  beforeEach(() => listMock.mockResolvedValue(plain));
+
+  it("an Antigravity arm under Container shows the reason and holds Run", async () => {
+    const { onRun, user } = setup("container", CLAUDE, ["claude"]);
+    await pickAgent(user, 1, "Antigravity");
+    await waitFor(() => expect(rows()[1]).toHaveTextContent(BLOCKED));
+    expect(rows()[1]).not.toHaveTextContent(/wasn't built with/);
+    expect(rows()[0]).not.toHaveTextContent(BLOCKED);
+    const button = run(2);
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAccessibleDescription(BLOCKED);
+    button.focus();
+    expect(button).toHaveFocus();
+    await user.click(button);
+    await user.keyboard("{Enter}");
+    expect(onRun).not.toHaveBeenCalled();
+    expect(screen.getByRole("status")).toHaveTextContent(`Arm 2: ${BLOCKED}`);
+  });
+
+  it("changing that arm to Claude releases Run", async () => {
+    const { onRun, user } = setup("container", CLAUDE, ["claude"]);
+    await pickAgent(user, 1, "Antigravity");
+    await waitFor(() =>
+      expect(run(2)).toHaveAttribute("aria-disabled", "true"),
+    );
+    await pickAgent(user, 1, "Claude");
+    await waitFor(() => expect(run(2)).not.toHaveAttribute("aria-disabled"));
+    expect(screen.queryByText(BLOCKED)).toBeNull();
+    await user.click(run(2));
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("Worktree holds nothing and adds the quota note", async () => {
+    const { onRun, user } = setup("worktree", AGY, ["claude"]);
+    await waitFor(() => expect(document.body).toHaveTextContent(QUOTA.trim()));
+    expect(screen.queryByText(BLOCKED)).toBeNull();
+    expect(run(2)).not.toHaveAttribute("aria-disabled");
+    await user.click(run(2));
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("Copilot and Antigravity arms show both notes, in that order", async () => {
+    const { user } = setup("worktree", AGY);
+    await pickAgent(user, 0, "GitHub Copilot");
+    const copilot = " · Copilot arms are premium requests";
+    await waitFor(() =>
+      expect(document.body).toHaveTextContent(copilot.trim()),
+    );
+    const summary = screen.getByText((_, el) =>
+      Boolean(el?.tagName === "P" && el.textContent?.includes(copilot)),
+    );
+    expect(summary.textContent).toContain(`${copilot}${QUOTA}`);
+  });
+
+  it("an isolation not known yet holds nothing", async () => {
+    const { onRun, user } = setup(null, AGY, ["claude"]);
+    await user.click(run(2));
+    expect(onRun).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(BLOCKED)).toBeNull();
+  });
+
+  it("an Antigravity arm's effort picker is held with the backend's sentence", async () => {
+    listMock.mockResolvedValue({
+      perModel: true,
+      levels: LEVELS.map((level) => ({
+        level,
+        variant: null,
+        reason: AGY_EFFORT,
+      })),
+      reason: AGY_EFFORT,
+    });
+    setup("worktree", AGY);
+    await waitFor(() =>
+      expect(pickers()[0]).toHaveAttribute("aria-describedby"),
+    );
+    for (const picker of pickers()) {
+      const row = picker.closest("[data-confirm-row]");
+      const id = picker.getAttribute("aria-describedby") ?? "";
+      expect(row?.querySelector(`[id="${id}"]`)).toHaveTextContent(AGY_EFFORT);
+    }
   });
 });

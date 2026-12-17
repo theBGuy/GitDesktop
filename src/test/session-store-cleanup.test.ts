@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   loadPersistedSessions,
@@ -9,16 +10,27 @@ import {
   releaseFolder,
 } from "@/features/terminal/session-shells";
 import {
+  type AgentKind,
   type AgentSessionArgs,
   type ReviewEvent,
   runAgentSession,
 } from "@/lib/ai/agent";
-import { cleanupContainerSandbox, stopTestContainer } from "@/lib/ai/sandbox";
+import {
+  CONTAINER_BLOCKED_REASON,
+  CONTAINER_BLOCKED_REASON_IN_SETTINGS,
+} from "@/lib/ai/agent-capabilities";
+import {
+  cleanupContainerSandbox,
+  cleanupHostAgentHome,
+  stopTestContainer,
+} from "@/lib/ai/sandbox";
 import {
   removeWorktree,
   squashWorktree,
   type WorktreeRemoveOutcome,
 } from "@/lib/git/worktree";
+import { loadSettings } from "@/lib/settings/api";
+import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { certainRemoveRefusal } from "@/lib/stores/worktree-removal";
 import { toastError } from "@/lib/toast";
 import {
@@ -35,6 +47,7 @@ vi.mock("@/lib/ai/agent", async (importOriginal) => ({
 vi.mock("@/lib/ai/sandbox", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/sandbox")>()),
   cleanupContainerSandbox: vi.fn(async () => undefined),
+  cleanupHostAgentHome: vi.fn(async () => undefined),
   stopTestContainer: vi.fn(async () => undefined),
 }));
 vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
@@ -77,6 +90,11 @@ vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
   toastError: vi.fn(),
 }));
+// Passes through to the real read unless a test answers for it.
+vi.mock("@/lib/settings/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/settings/api")>();
+  return { ...actual, loadSettings: vi.fn(actual.loadSettings) };
+});
 vi.mock("@/lib/notifications/emit", () => ({ emitNotification: vi.fn() }));
 vi.mock("@/features/sessions/watching", () => ({
   isWatchingAgentSurface: () => true,
@@ -107,10 +125,13 @@ const find = (id: string) =>
   useSessionsStore.getState().sessions.find((s) => s.id === id);
 
 /** Starts a session through the public `start` and lets its first turn finish. */
-async function startAndFinish(isolation: "container" | "worktree") {
+async function startAndFinish(
+  isolation: "container" | "worktree",
+  agent: AgentKind = "opencode",
+) {
   const id = await useSessionsStore
     .getState()
-    .start(REPO, "Do it", "", "opencode", "", undefined, undefined, isolation);
+    .start(REPO, "Do it", "", agent, "", undefined, undefined, isolation);
   expect(id).toBe("wt-1");
   const run = runs[0];
   if (!run) throw new Error("runAgentSession was not called");
@@ -122,6 +143,8 @@ async function startAndFinish(isolation: "container" | "worktree") {
 beforeEach(() => {
   runs = [];
   vi.mocked(cleanupContainerSandbox).mockClear();
+  vi.mocked(cleanupHostAgentHome).mockReset();
+  vi.mocked(cleanupHostAgentHome).mockResolvedValue(undefined);
   vi.mocked(removeWorktree).mockClear();
   vi.mocked(stopTestContainer).mockClear();
   vi.mocked(removeTranscript).mockClear();
@@ -190,6 +213,7 @@ describe("sessions store: container sandbox cleanup", () => {
     await useSessionsStore.getState().discard("wt-1");
     expect(find("wt-1")).toBeUndefined();
     expect(cleanupContainerSandbox).not.toHaveBeenCalled();
+    expect(cleanupHostAgentHome).not.toHaveBeenCalled();
   });
 
   it("hydrate cleans an orphaned container session under its run id only", async () => {
@@ -299,6 +323,149 @@ function deferred() {
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
+
+describe("sessions store: Antigravity's session folder", () => {
+  it("discarding an Antigravity session removes its folder under the run's id", async () => {
+    const run = await startAndFinish("worktree", "antigravity");
+    await useSessionsStore.getState().discard("wt-1");
+    expect(find("wt-1")).toBeUndefined();
+    expect(vi.mocked(cleanupHostAgentHome).mock.calls).toEqual([
+      [run.args.sessionId],
+    ]);
+    expect(cleanupContainerSandbox).not.toHaveBeenCalled();
+  });
+
+  it("deleting a kept Antigravity session removes it", async () => {
+    const run = await startAndFinish("worktree", "antigravity");
+    useSessionsStore.setState((st) => ({
+      sessions: st.sessions.map((s) =>
+        s.id === "wt-1" ? { ...s, kept: true } : s,
+      ),
+    }));
+    useSessionsStore.getState().deleteSession("wt-1");
+    expect(vi.mocked(cleanupHostAgentHome).mock.calls).toEqual([
+      [run.args.sessionId],
+    ]);
+  });
+
+  it("hydrate removes an orphaned Antigravity session's folder", async () => {
+    vi.mocked(loadPersistedSessions).mockResolvedValueOnce([
+      {
+        id: "agy",
+        repoPath: REPO,
+        worktreePath: "C:/wt/agy",
+        branch: "gd/session/agy",
+        base: "base",
+        headHash: "base",
+        claudeSessionId: "cs-agy",
+        model: "",
+        effort: "",
+        isolation: "worktree",
+        agent: "antigravity",
+        running: false,
+        kept: false,
+        turns: [],
+      } satisfies AgentSession,
+    ]);
+    useSessionsStore.setState({ hydrated: false });
+    await useSessionsStore.getState().hydrate();
+    expect(vi.mocked(cleanupHostAgentHome).mock.calls).toEqual([["cs-agy"]]);
+  });
+
+  it("a failed worktree removal removes nothing", async () => {
+    await startAndFinish("worktree", "antigravity");
+    vi.mocked(removeWorktree).mockRejectedValueOnce(new Error("in use"));
+    await useSessionsStore.getState().discard("wt-1");
+    expect(find("wt-1")).toBeDefined();
+    expect(cleanupHostAgentHome).not.toHaveBeenCalled();
+  });
+
+  it("a rejected cleanup still discards", async () => {
+    const error = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    vi.mocked(cleanupHostAgentHome).mockRejectedValue(new Error("busy"));
+    await startAndFinish("worktree", "antigravity");
+    await useSessionsStore.getState().discard("wt-1");
+    expect(find("wt-1")).toBeUndefined();
+    await vi.waitFor(() => expect(error).toHaveBeenCalled());
+    error.mockRestore();
+  });
+});
+
+describe("sessions store: Antigravity under container isolation", () => {
+  it("start refuses Antigravity in a container", async () => {
+    const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+    const { createWorktree } = await import("@/lib/git/worktree");
+    vi.mocked(createWorktree).mockClear();
+    const id = await useSessionsStore
+      .getState()
+      .start(
+        REPO,
+        "Do it",
+        "",
+        "antigravity",
+        "",
+        undefined,
+        undefined,
+        "container",
+      );
+    expect(id).toBeNull();
+    expect(createWorktree).not.toHaveBeenCalled();
+    expect(toastSpy.mock.calls).toEqual([[CONTAINER_BLOCKED_REASON]]);
+    expect(useSessionsStore.getState().creating).toBe(false);
+    toastSpy.mockRestore();
+  });
+
+  it("start refuses Antigravity with no override and a stored Container setting", async () => {
+    const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+    const { createWorktree } = await import("@/lib/git/worktree");
+    vi.mocked(createWorktree).mockClear();
+    const read = vi.mocked(loadSettings);
+    const passThrough = read.getMockImplementation();
+    read.mockImplementation(async () => ({
+      ...structuredClone(DEFAULT_SETTINGS),
+      agentIsolation: "container",
+    }));
+    try {
+      const id = await useSessionsStore
+        .getState()
+        .start(REPO, "Do it", "", "antigravity", "");
+      expect(id).toBeNull();
+      expect(createWorktree).not.toHaveBeenCalled();
+      expect(toastSpy.mock.calls).toEqual([
+        [CONTAINER_BLOCKED_REASON_IN_SETTINGS],
+      ]);
+      expect(useSessionsStore.getState().creating).toBe(false);
+    } finally {
+      if (passThrough) read.mockImplementation(passThrough);
+      toastSpy.mockRestore();
+    }
+  });
+
+  it("Antigravity on Worktree starts", async () => {
+    await startAndFinish("worktree", "antigravity");
+    expect(runs[0]?.args.agent).toBe("antigravity");
+  });
+
+  it("a best-of-N run of Claude and Antigravity under Container starts only Claude", async () => {
+    const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+    const ids = await useSessionsStore.getState().startEnsemble(
+      REPO,
+      "Do it",
+      [
+        { agent: "claude", model: "", effort: "" },
+        { agent: "antigravity", model: "", effort: "" },
+      ],
+      undefined,
+      "container",
+    );
+    expect(ids).toEqual(["wt-1"]);
+    expect(runs.map((r) => r.args.agent)).toEqual(["claude"]);
+    expect(toastSpy.mock.calls).toEqual([[CONTAINER_BLOCKED_REASON]]);
+    toastSpy.mockRestore();
+  });
+});
 
 describe("sessions store: what runs in the worktree stops before it is deleted", () => {
   it("discard releases the folder, its shell included, before the delete, then forgets", async () => {

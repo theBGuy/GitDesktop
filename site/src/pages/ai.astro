@@ -23,14 +23,18 @@ const providers = [
     name: "GitHub Copilot / opencode",
     note: "keyless — opencode's hosted models need no key; opencode 1.x and 2.x (from 2.2.0)",
   },
+  {
+    name: "Google Antigravity",
+    note: "keyless, via your Google account; Windows, agy 1.5.20 or newer",
+  },
 ];
 
 const agentAbilities = [
-  "Delegate a task to a Claude, Codex, Copilot, or opencode agent — in an isolated worktree, so your checkout is never touched",
+  "Delegate a task to a Claude, Codex, Copilot, opencode, or Antigravity agent — in an isolated worktree, so your checkout is never touched",
   "Follow every file it reads and edits; expand any edit to its diff inline",
   "Keep the result as a branch, open a local PR from it, or discard it",
   "Best-of-N — fan one task across 2–5 arms, each with its own agent, model & effort, and keep the winner (with an upfront cost estimate)",
-  "Sandbox writes in a Docker/Podman container, and add per-repo tools (e.g. Playwright) via a committed agent Dockerfile",
+  "Sandbox writes in a Docker/Podman container (every agent but Antigravity), and add per-repo tools (e.g. Playwright) via a committed agent Dockerfile",
   "An integrated terminal in every session — a real shell in the worktree or inside the container",
   "Research (Brainstorm & Deep research, web-enabled, cited) upstream of Plan; Plan drafts an agent-ready issue; Implement hands it to a write-capable session",
   "Sessions organized into Active & Kept tabs, searchable, with a completion alert — drive each turn with slash commands, skills, and @file mentions",

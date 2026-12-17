@@ -179,6 +179,7 @@ async function resolveAutoProfile(
     case "codex-cli":
     case "copilot-cli":
     case "opencode-cli":
+    case "antigravity-cli":
       // Hosted/CLI frontier models all have ≥200K-token windows; 3× ≈ 300K chars
       // ≈ 75-90K tokens — a deliberate cost ceiling well inside the smallest of them.
       return scaledProfile(3);

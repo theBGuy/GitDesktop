@@ -1098,10 +1098,12 @@ export function buildReviewPrompt(
       budgeted.omittedFiles.length > 0
         ? ` ${budgeted.omittedFiles.length} file(s) omitted: ${budgeted.omittedFiles.join(", ")}.`
         : "";
-    // An agentic reviewer that can close the gap (files on disk and/or a diff tool)
+    // An agentic reviewer that can close the gap (files it can read and/or a diff tool)
     // is told to CLOSE it, not merely flag partial coverage — but only about the
     // capabilities it actually has; with neither, fall back to the plain wording.
     const canReadFiles = Boolean(input.agentic?.filesOnDisk);
+    // The backend names the repository by absolute path at the top of the prompt.
+    const canReadByPath = Boolean(input.agentic?.readsRepoByPath);
     // An HTTP agentic run pulls the full diff via `pull_request_diff` (remote PR)
     // or `diff_refs` (local PR); the MCP `pull_request_diff` covers the CLI case.
     const httpTools = Boolean(input.agentic?.httpTools);
@@ -1110,12 +1112,22 @@ export function buildReviewPrompt(
       Boolean(input.agentic?.mcpTools) || (httpTools && hasPrNumber);
     // An HTTP local PR has no `pull_request_diff` tool — `diff_refs` closes the gap.
     const canDiffRefs = httpTools && !hasPrNumber;
-    if (canReadFiles || canPullDiff || canDiffRefs) {
-      const instruction = canReadFiles
-        ? `Read the omitted or clipped files directly in your working directory${canPullDiff ? " and/or pull the complete diff with the `pull_request_diff` tool" : ""} to review the changes in full.`
-        : canPullDiff
-          ? "Pull the complete diff with the `pull_request_diff` tool to review the changes in full."
-          : "Pull the missing ranges with the `diff_refs` tool to review the changes in full.";
+    if (canReadFiles || canReadByPath || canPullDiff || canDiffRefs) {
+      const pullSuffix = canPullDiff
+        ? " and/or pull the complete diff with the `pull_request_diff` tool"
+        : "";
+      const instruction = (() => {
+        switch (true) {
+          case canReadFiles:
+            return `Read the omitted or clipped files directly in your working directory${pullSuffix} to review the changes in full.`;
+          case canReadByPath:
+            return `Read the full contents of the changed files by absolute path from the repository named at the top of this prompt${pullSuffix} to review the changes in full.`;
+          case canPullDiff:
+            return "Pull the complete diff with the `pull_request_diff` tool to review the changes in full.";
+          default:
+            return "Pull the missing ranges with the `diff_refs` tool to review the changes in full.";
+        }
+      })();
       diffSection += `\n[diff truncated —${omitted} ${instruction} Coverage is your responsibility — do not report partial coverage without first closing this gap.]`;
     } else {
       diffSection += `\n[diff truncated —${omitted} Review what is shown and note that coverage is partial.]`;

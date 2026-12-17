@@ -258,6 +258,11 @@ function ModelPicker({
   );
 }
 
+/** A per-agent disclosure under every CLI config set to that agent. */
+const CLI_QUOTA_NOTES: Partial<Record<AgentKind, string>> = {
+  antigravity: "Each run draws on your weekly Antigravity quota.",
+};
+
 /**
  * Detection + optional binary-path override for a CLI provider (generation or
  * review). Shows whether the CLI is installed and signed in, since there's no
@@ -288,9 +293,11 @@ export function CliProviderConfig({
   });
   const info = detect.data;
   const version = info?.version ? ` (${info.version})` : "";
-  // The backend's sentence for a binary it won't run, shown as sent (presence test only).
-  const unsupported =
-    info?.found && info.unsupported?.trim() ? info.unsupported : null;
+  // The backend's sentence for a CLI it won't run, shown as sent (presence test
+  // only), found or not. Without a binary it is the only status text: an install
+  // steer would point at something that still won't run.
+  const unsupported = info?.unsupported?.trim() ? info.unsupported : null;
+  const quotaNote = kind ? CLI_QUOTA_NOTES[kind] : undefined;
 
   return (
     <div className="space-y-2">
@@ -305,35 +312,39 @@ export function CliProviderConfig({
         value={value.cliPath ?? ""}
         onChange={(e) => onChange({ ...value, cliPath: e.target.value })}
       />
-      <div className="text-xs">
-        {detect.isPending ? (
-          <span className="text-muted-foreground">
-            Checking for {PROVIDER_LABELS[value.provider]}…
-          </span>
-        ) : unsupported ? (
-          // A binary GitDesktop won't run gets no success mark or sign-in
-          // steer: the row below says why.
-          <span className="text-muted-foreground">Found{version}</span>
-        ) : info?.found && info.authed === "notAuthed" ? (
-          <span className="flex items-center gap-1 text-warning">
-            <XCircleIcon className="size-4 shrink-0" />
-            Found{version} but not signed in — run{" "}
-            <code className="font-mono">{LOGIN_COMMAND[kind ?? "claude"]}</code>
-            .
-          </span>
-        ) : info?.found ? (
-          <span className="flex items-center gap-1 text-success">
-            <CheckCircleIcon className="size-4 shrink-0" />
-            Found{version}
-            {info.authed === "authed" ? " — signed in" : ""}
-          </span>
-        ) : (
-          <span className="flex items-center gap-1 text-destructive">
-            <XCircleIcon className="size-4 shrink-0" />
-            Not found — install it or set the path above.
-          </span>
-        )}
-      </div>
+      {!(unsupported && !info?.found) && (
+        <div className="text-xs">
+          {detect.isPending ? (
+            <span className="text-muted-foreground">
+              Checking for {PROVIDER_LABELS[value.provider]}…
+            </span>
+          ) : unsupported ? (
+            // A binary GitDesktop won't run gets no success mark or sign-in
+            // steer: the row below says why.
+            <span className="text-muted-foreground">Found{version}</span>
+          ) : info?.found && info.authed === "notAuthed" ? (
+            <span className="flex items-center gap-1 text-warning">
+              <XCircleIcon className="size-4 shrink-0" />
+              Found{version} but not signed in — run{" "}
+              <code className="font-mono">
+                {LOGIN_COMMAND[kind ?? "claude"]}
+              </code>
+              .
+            </span>
+          ) : info?.found ? (
+            <span className="flex items-center gap-1 text-success">
+              <CheckCircleIcon className="size-4 shrink-0" />
+              Found{version}
+              {info.authed === "authed" ? " — signed in" : ""}
+            </span>
+          ) : (
+            <span className="flex items-center gap-1 text-destructive">
+              <XCircleIcon className="size-4 shrink-0" />
+              Not found — install it or set the path above.
+            </span>
+          )}
+        </div>
+      )}
       {unsupported ? (
         <p className="flex items-start gap-1 text-xs text-foreground">
           <WarningCircleIcon
@@ -345,6 +356,9 @@ export function CliProviderConfig({
         </p>
       ) : null}
       <p className="text-xs text-muted-foreground">{description}</p>
+      {quotaNote ? (
+        <p className="text-xs text-muted-foreground">{quotaNote}</p>
+      ) : null}
     </div>
   );
 }
@@ -392,6 +406,7 @@ const DEFAULT_AGENT_ITEMS: Record<"auto" | AgentKind, string> = {
   codex: "Codex",
   copilot: "GitHub Copilot",
   opencode: "opencode",
+  antigravity: "Google Antigravity",
 } satisfies Record<DefaultAgentChoice, string>;
 
 /** Ollama base-URL field — the URL the local/LAN Ollama server is reached at. */

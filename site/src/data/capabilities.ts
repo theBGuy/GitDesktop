@@ -1073,7 +1073,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Delegate a task to a Claude, Codex, Copilot or opencode agent — searchable model picker (live opencode, Codex and Copilot catalogs), any typed id accepted",
+      "Delegate a task to a Claude, Codex, Copilot, opencode or Antigravity agent — searchable model picker (live opencode, Codex, Copilot and Antigravity catalogs), any typed id accepted",
     highlight: true,
   },
   {
@@ -1102,7 +1102,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Run agents in a Docker/Podman sandbox (opt-in), per session or by default",
+      "Run agents in a Docker/Podman sandbox (opt-in), per session or by default (every agent but Antigravity)",
   },
   {
     group: "AI · agents & sessions",
@@ -1202,6 +1202,12 @@ export const capabilities: Capability[] = [
     ai: true,
     label:
       "opencode with no API key or sign-in, on the free models in its hosted catalog (agent sessions & reviews)",
+  },
+  {
+    group: "AI · MCP & providers",
+    ai: true,
+    label:
+      "Google Antigravity CLI with no API key, through your Google account (Windows, agy 1.5.20 or newer) — generation, reviews, agent sessions, Plan & Research; effort follows the model",
   },
   {
     group: "AI · MCP & providers",

@@ -17,6 +17,7 @@ export const LOGIN_COMMAND = {
   codex: "codex login",
   copilot: "copilot login",
   opencode: "opencode auth login",
+  antigravity: "agy login",
 } as const;
 
 /**
@@ -181,16 +182,17 @@ export function createCliClient(settings: AiSettings): AiClient {
         }
         const label = PROVIDER_LABELS[settings.provider];
         const info = await detectAgentCli(kind, settings.cliPath);
+        // A CLI GitDesktop won't run fails every request whatever its sign-in
+        // state, found or not; the backend's sentence goes out as sent
+        // (presence test only), ahead of any install steer.
+        if (info.unsupported?.trim()) {
+          return { ok: false, message: info.unsupported } as const;
+        }
         if (!info.found) {
           return {
             ok: false,
             message: `${label} CLI not found — install it or set its path in Settings.`,
           } as const;
-        }
-        // A binary GitDesktop won't run fails every request whatever its sign-in
-        // state; the backend's sentence goes out as sent (presence test only).
-        if (info.unsupported?.trim()) {
-          return { ok: false, message: info.unsupported } as const;
         }
         if (info.authed === "notAuthed") {
           return {

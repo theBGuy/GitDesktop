@@ -2,6 +2,11 @@ import { useCallback, useMemo } from "react";
 import { toast } from "sonner";
 import { create } from "zustand";
 import { cancelAgentReview, providerKind } from "@/lib/ai/agent";
+import {
+  FILES_ON_DISK,
+  READS_REPO_BY_PATH,
+  SELF_MCP_CAPABLE,
+} from "@/lib/ai/agent-capabilities";
 import { resolveBudgetProfile } from "@/lib/ai/context-budget";
 import {
   type DocSurfacesContext,
@@ -739,19 +744,21 @@ export async function startReview(
     // patch: otherwise a cancel-then-rerun would blank the successor's status.
     patch({ status: "" });
     // What an agentic run (`agenticRun`, resolved above) can actually do. A CLI
-    // provider reviews with the PR's files on disk and (for the tool-capable CLIs —
-    // everything but codex) GitDesktop's own read-only MCP tools attached; an
-    // HTTP provider (null kind) instead drives a native AI-SDK tool loop with no
-    // worktree. Computed before the prompt so it can frame truncation honestly,
-    // and to gate `mcpSelf` / `reviewTools` on the stream.
+    // provider has the PR's files on disk when `FILES_ON_DISK` says so, reads them
+    // by path from the PR-head workspace when `READS_REPO_BY_PATH` does, and
+    // GitDesktop's own read-only MCP tools when `SELF_MCP_CAPABLE` does; an HTTP
+    // provider (null kind) drives a native AI-SDK tool loop with no worktree.
+    // Computed before the prompt so it can frame truncation honestly, and to gate
+    // `mcpSelf` / `reviewTools` on the stream.
     const kind = providerKind(ai.provider);
-    const mcpTools = agenticRun && kind !== null && kind !== "codex";
+    const mcpTools = agenticRun && kind !== null && SELF_MCP_CAPABLE[kind];
     const httpTools = agenticRun && kind === null;
     const agentic = agenticRun
       ? {
-          // An HTTP run has no worktree even with a head, so files-on-disk needs
-          // a CLI kind as well.
-          filesOnDisk: Boolean(kind && context.headSha),
+          filesOnDisk: Boolean(kind && context.headSha && FILES_ON_DISK[kind]),
+          readsRepoByPath: Boolean(
+            kind && context.headSha && READS_REPO_BY_PATH[kind],
+          ),
           mcpTools,
           httpTools,
           prNumber: target.kind === "remote" ? target.ref : undefined,

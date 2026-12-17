@@ -11,6 +11,7 @@ import {
   type ReviewEvent,
   runAgentSession,
 } from "@/lib/ai/agent";
+import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { readRepoInstructions } from "@/lib/git/api";
 import { toastError } from "@/lib/toast";
 
@@ -30,6 +31,10 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/features/research/persistence", () => ({
   loadPersistedResearch: vi.fn(async () => []),
   savePersistedResearch: vi.fn(async () => undefined),
+}));
+vi.mock("@/lib/ai/sandbox", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/sandbox")>()),
+  cleanupHostAgentHome: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/notifications/emit", () => ({ emitNotification: vi.fn() }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
@@ -821,5 +826,57 @@ describe("distill", () => {
     await flush();
     expect(flags()).toEqual(IDLE);
     expect(toastError).not.toHaveBeenCalled();
+  });
+});
+
+describe("research store: Antigravity's session folder", () => {
+  const cleanups = () => vi.mocked(cleanupHostAgentHome).mock.calls;
+  const agy = (id: string): ResearchRun => ({
+    ...research(id),
+    agent: "antigravity",
+  });
+
+  beforeEach(() => vi.mocked(cleanupHostAgentHome).mockClear());
+
+  it("remove cleans the run's folder under its session id", () => {
+    useResearchStore.setState({ runs: [agy("a")] });
+    useResearchStore.getState().remove("a");
+    expect(cleanups()).toEqual([["sid-a"]]);
+  });
+
+  it("restart cleans under the id the run had before", async () => {
+    useResearchStore.setState({ runs: [agy("a")] });
+    useResearchStore.getState().restart("a");
+    expect(cleanups()).toEqual([["sid-a"]]);
+    expect(find("a")?.sessionId).not.toBe("sid-a");
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    runs[0].settle();
+    await flush();
+  });
+
+  it("a removal mid-turn cancels before it cleans", async () => {
+    useResearchStore.setState({ runs: [agy("a")] });
+    const turn = await startTurn("a");
+    useResearchStore.getState().remove("a");
+    expect(cleanups()).toEqual([["sid-a"]]);
+    const [cancelled] = vi.mocked(cancelAgentSession).mock.invocationCallOrder;
+    const [cleaned] = vi.mocked(cleanupHostAgentHome).mock.invocationCallOrder;
+    expect(cancelled).toBeLessThan(cleaned);
+    await turn.settleStale();
+  });
+
+  it("a Claude run calls nothing", async () => {
+    useResearchStore.setState({
+      runs: [
+        { ...research("a"), agent: "claude" },
+        { ...research("b"), agent: "claude" },
+      ],
+    });
+    useResearchStore.getState().restart("a");
+    useResearchStore.getState().remove("b");
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    runs[0].settle();
+    await flush();
+    expect(cleanups()).toEqual([]);
   });
 });

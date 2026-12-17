@@ -63,8 +63,8 @@ A few things to know up front:
 {{ai}}- **AI is optional.** Commit messages, PR descriptions, reviews, CI debugging, and
   agent sessions can use Anthropic, OpenAI, Google AI Studio, OpenRouter, Ollama
   (local or cloud), an OpenAI-compatible endpoint, or the Claude Code / Codex /
-  GitHub Copilot / opencode CLIs. You can hide every AI feature in
-  **Settings → General**.
+  GitHub Copilot / opencode / Google Antigravity CLIs. You can hide every AI
+  feature in **Settings → General**.
 {{/ai}}
 ## Open your first repository
 
@@ -3100,7 +3100,9 @@ CLI's own setting, or choose **Low** through **Max** for a lighter or deeper pas
 opencode 2 the levels follow the reviewing model, and a level that model lacks is shown
 as unavailable with the reason. A deeper pass takes longer, so pair a high effort with a
 roomier **Review timeout**. Codex and the API providers always run at their own
-defaults. **Review timeout** (shown when an agent CLI drives reviews or security audits)
+defaults, and Antigravity takes its effort from the review model you pick (one ending
+in -low, -medium, -high or -xhigh). **Review timeout** (shown when an agent CLI drives
+reviews or security audits)
 caps how long such a review may run before it's stopped: **Auto** allows 5 minutes (20
 when the review is agentic — always, for Codex), or pin a fixed limit that applies to
 every agent-CLI review. Whatever the reviewer already wrote is kept when the limit hits,
@@ -3162,7 +3164,10 @@ call, so agentic runs are slower and pricier than a one-shot review; and small l
 (some Ollama models) may not support tool calling — the review fails with a clear message
 suggesting you turn agentic off or pick another model. (Codex reviews already explore the
 repo on their own but can't attach the GitDesktop tools, so they get the file-exploration
-framing without the PR tools.) When an agentic run finishes, the panel shows only its
+framing without the PR tools.) An agentic **Antigravity** review gets no GitDesktop tools
+either: it runs from an empty folder outside your repository and reads the repository's
+files by path, without editing files, running commands or opening web pages; web search
+stays available to it. When an agentic run finishes, the panel shows only its
 final review; the exploration narration it streamed along the way is tucked under a
 collapsible **Thought process** disclosure below the review (and saved with it in
 *Previous reviews*).
@@ -4499,8 +4504,9 @@ hand-authored to-dos you track in the app; see the *Issues* section.)`,
     ai: true,
     body: `# Agent sessions
 
-The **Agent** tab turns a configured CLI agent (Claude Code, Codex, GitHub Copilot, or
-opencode) into a hands-on teammate that can **research**, **plan**, and **implement** changes
+The **Agent** tab turns a configured CLI agent (Claude Code, Codex, GitHub Copilot,
+opencode, or Google Antigravity) into a hands-on teammate that can **research**, **plan**,
+and **implement** changes
 for you — safely, in an isolated copy of your repo. It appears when AI features are enabled.
 
 The **sidebar** lists your research, plans, and sessions. Each carries a stable **#N**
@@ -4531,11 +4537,14 @@ distills the whole session into a plan-ready brief to hand the planner, falling 
 full session if distillation is unavailable or stopped) or **Save report** as a local Markdown
 file (written to \`.gitdesktop/research/\` for you to review and commit — never committed for
 you). It searches and reads, and outside opencode it never changes your code. Pick any agent
-(**Claude**, **Codex**, **GitHub Copilot**, or **opencode**; the picker opens on your
-**Settings → AI** default agent), and each uses its own native web search and fetch.
+(**Claude**, **Codex**, **GitHub Copilot**, **opencode**, or **Antigravity**; the picker
+opens on your **Settings → AI** default agent), and each uses its own native web search and
+fetch, except Antigravity, which searches the web but can't open pages.
 (On opencode 1.x, web *search* needs its Exa integration enabled — web *fetch* always works.)
 On opencode, the session also loads the repository's own opencode config and plugins, which
-can widen what it does, so use another agent for a repository you don't trust.
+can widen what it does, so use another agent for a repository you don't trust. Antigravity
+research runs from an empty folder outside your repository and reads the repository's files
+by path, without editing files or running commands.
 
 ## Plan a task (read-only)
 
@@ -4549,19 +4558,22 @@ heuristic and can miss a path, so check before filing. From a finished plan you
 can **file it as a local issue, or as a GitHub or GitLab issue** (the new-issue form
 opens filled in with the plan), or **hand it straight to an implementing session**. On
 opencode, the planner also loads the repository's own opencode config and plugins, which
-can take it past read-only, so use another agent for a repository you don't trust.
+can take it past read-only, so use another agent for a repository you don't trust. An
+Antigravity planner runs from an empty folder outside your repository and reads the
+repository's files by path, without editing files or running commands.
 
 ## Delegate a task
 
 **Delegate** starts a write-capable session. Describe the task, pick the **agent** (it
 opens on your **Settings → AI** default agent), **model**, and **reasoning effort**
 (Low / Medium / High / Max; on opencode 2 the levels follow the chosen model, and levels
-it lacks show as unavailable with the reason), and send.
-The model box (the same one on research and plan
-runs) filters its suggestions as you type and takes any model id you type, so a custom
-provider's models work without being on the list; for opencode, Codex, and Copilot it
-lists the models your CLI reports (opencode's custom providers included). Leave it
-empty for your account's default. The agent works in an **isolated git worktree** on a
+it lacks show as unavailable with the reason; Antigravity sets effort through the model,
+so its levels all show as unavailable and you pick a model ending in -low, -medium, -high
+or -xhigh instead), and send. The model box (the same one on research and plan runs)
+filters its suggestions as you type and takes any model id you type, so a custom
+provider's models work without being on the list; for opencode, Codex, Copilot, and
+Antigravity it lists the models your CLI reports (opencode's custom providers included).
+Leave it empty for your account's default. The agent works in an **isolated git worktree** on a
 throwaway branch (\`gd/session/…\`) that never touches your working tree, and commits a
 **checkpoint** each turn. It works in the open: the conversation shows a **step-by-step
 transcript** of each file it reads, edits, searches, and command it runs, interleaved
@@ -4613,7 +4625,8 @@ detail. In a container the servers run *inside* the sandbox, sharing an npm cach
 servers you picked and never inherits others on your machine — while Copilot and opencode
 layer your picks onto their own config. The composer's **MCP** picker shows for every agent
 and tells you when a pick needs a container session — with Codex it points you at the
-**Isolation** control in the same **Options** popover. You can also change the selection
+**Isolation** control in the same **Options** popover. With **Antigravity** it says
+GitDesktop doesn't pass MCP servers to it yet. You can also change the selection
 **mid-session** — the picker appears in a running session's reply box too, and a new choice
 applies from your next turn.
 
@@ -4756,7 +4769,8 @@ others.
 **Best-of-N** runs the same task across 2–5 arms, each with its own agent, model, and
 effort — so different providers attack the problem from different angles. On
 opencode 2 an arm's effort levels follow its model, and levels it lacks show as unavailable
-with the reason. Each arm runs in
+with the reason. An Antigravity arm takes its effort from its model and draws on your weekly
+Antigravity quota, and a container run can't include one. Each arm runs in
 its own worktree; review them side by side and **keep the best one** (it discards the
 rest). It's opt-in: a new session runs once unless you set **Run mode** to **Best-of-N**
 under the composer's **Options**. Because fanning out costs real money, a confirmation
@@ -4774,6 +4788,15 @@ on a session branch). Optionally, run it inside a **Docker or Podman container**
 stronger sandbox — with a built-in **terminal** ({{kbd:agent-toggle-terminal}}) running
 *inside* the container, where you choose which dev-server port(s) to publish before it
 starts. Set the default in **Settings → AI**.
+
+**Antigravity runs on this computer only.** An Antigravity session can't use a container,
+and GitDesktop passes it no MCP servers yet. Antigravity's Plan and Research runs start
+from an empty folder outside your repository. Its session turns run in the session's worktree, where it
+edits files and runs commands without asking, and they load the repository's own agy
+configuration (its \`.agents/\` folder), which can start programs that configuration names,
+such as hooks and MCP servers. Once a session has run such a turn, it isn't a read-only
+sandbox afterwards, so use another agent for a repository you don't trust. Web search
+stays available to Antigravity in every mode and can't be turned off.
 
 **The session terminal.** The session's terminal ({{kbd:agent-toggle-terminal}}) is a real
 shell in its worktree, or inside its container. It keeps running, with its output, while you
@@ -4849,10 +4872,12 @@ Bring your own model:
   for **Vercel AI Gateway, DeepSeek, Mistral, and Z.ai (GLM)**.
 - **Ollama (local or LAN)** — a local model (your code never leaves your machine), or one
   running on another machine on your network — set its URL in Settings.
-- **Claude Code, Codex, GitHub Copilot, opencode CLIs** — *keyless*: they reuse your
-  existing CLI login, with no API key. Pick **opencode**, **Codex**, or **GitHub
-  Copilot** and the model picker fills from the CLI's own catalog (opencode's custom
-  providers included); opencode and Codex start on your account's default model.
+- **Claude Code, Codex, GitHub Copilot, opencode, Google Antigravity CLIs** — *keyless*:
+  they reuse your existing CLI login, with no API key (Antigravity signs in with your
+  Google account in \`agy\` itself, and GitDesktop never reads its credentials). Pick
+  **opencode**, **Codex**, **GitHub Copilot**, or **Google Antigravity (CLI)** and the
+  model picker fills from the CLI's own catalog (opencode's custom providers included);
+  opencode, Codex, and Antigravity start on your account's default model.
   opencode's own hosted catalog includes free models that need no sign-in. The
   CLI agents are **write-capable** (they power agent sessions and plan mode) and can
   read repo files for deeper reviews. They also drive **generation** (commit messages,
@@ -4863,7 +4888,10 @@ Bring your own model:
   GitDesktop runs opencode 1.x and 2.x (2.x from 2.2.0,
   tested with opencode 2.2.0 to 2.3.2), and an opencode it can't run is named, with the
   version it reports, in **Settings → AI**, the PR review panel, and **Settings → About**
-  before any run.
+  before any run. Google Antigravity runs on Windows only in this release and needs agy
+  1.5.20 or newer; an older agy, or another operating system, is named in the same
+  places. Each Antigravity run draws on your weekly Antigravity quota, and its effort
+  comes from the model you pick (one ending in -low, -medium, -high or -xhigh).
 
 You can set **separate models** for generation (commit/PR messages) versus review. Toggle
 **Use a different model for security audits** under the review model to give audits their own
@@ -5424,8 +5452,8 @@ Sections:
   terminal the detection doesn't know). These power the "Open in…" actions throughout the app.
 - **About** — app, OS, and component versions, a **health check** for your installed
   tools (Git, the GitHub / GitLab CLIs{{ai}}, and the Claude Code / Codex / Copilot /
-  opencode agents{{/ai}}) that flags anything missing (and warns when Git or the GitHub
-  CLI is older than a feature needs), with an **Install** link for a missing tool and an
+  opencode / Google Antigravity agents{{/ai}}) that flags anything missing (and warns
+  when Git or the GitHub CLI is older than a feature needs), with an **Install** link for a missing tool and an
   **Update** link for a Git or GitHub CLI that is too old; a tool the app can't use says
   how to fix it instead. Each installed tool shows its version (when it reports one) and
   the path GitDesktop found it at, and the GitHub and GitLab CLIs{{ai}}, Claude Code and

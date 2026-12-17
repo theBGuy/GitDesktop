@@ -86,8 +86,9 @@ one only when you say so (Settings → Updates). To build from source, see
   security audits that build on earlier rounds and other reviewers' findings.
 - **CI debugging**: turn a failed job's logs into a root cause and a fix.
 - **Coding agents with guardrails**: hand a task to Claude Code, Codex,
-  Copilot or opencode in an isolated worktree or container, watch every edit,
-  and keep the result as a branch or local pull request.
+  Copilot, opencode or Google Antigravity in an isolated worktree (or a
+  container, for all but Antigravity), watch every edit, and keep the result
+  as a branch or local pull request.
 - **MCP in both directions**: give agent sessions your MCP servers, or expose
   a repository, read-only by default, to Claude Desktop, Cursor or Claude Code.
 - **Your provider, or none**: cloud APIs, any OpenAI-compatible endpoint, local
@@ -123,8 +124,9 @@ Settings → Accounts switches the active GitHub account per host.
 - **Providers**: Anthropic, OpenAI, Google AI Studio, OpenRouter, Ollama Cloud,
   any OpenAI-compatible endpoint (with presets for the Vercel AI Gateway,
   DeepSeek, Mistral and Z.ai), local or LAN Ollama, and the Claude Code, Codex,
-  GitHub Copilot and opencode CLIs, which need no key. Generation and review
-  can use different models.
+  GitHub Copilot, opencode and Google Antigravity CLIs, which need no key
+  (Antigravity runs on Windows and needs agy 1.5.20 or newer). Generation and
+  review can use different models.
 - **Keys** stay in the OS keychain (Windows Credential Manager, macOS
   Keychain, libsecret). A server outside the built-in list must be added to
   **Allowed hosts** in Settings → AI before any request reaches it.

@@ -5,6 +5,7 @@ import {
   releaseFolder,
 } from "@/features/terminal/session-shells";
 import {
+  type AgentKind,
   appendTranscriptNote,
   appendTranscriptText,
   appendTranscriptTool,
@@ -13,7 +14,17 @@ import {
   runAgentSession,
   type TranscriptSegment,
 } from "@/lib/ai/agent";
-import { cleanupContainerSandbox, stopTestContainer } from "@/lib/ai/sandbox";
+import {
+  CONTAINER_BLOCKED_REASON,
+  CONTAINER_BLOCKED_REASON_IN_SETTINGS,
+  CONTAINER_CAPABLE,
+  HOST_HOME_CLEANUP,
+} from "@/lib/ai/agent-capabilities";
+import {
+  cleanupContainerSandbox,
+  cleanupHostAgentHome,
+  stopTestContainer,
+} from "@/lib/ai/sandbox";
 import { terminalErrorMessage } from "@/lib/ai/terminal-error";
 import { presentError } from "@/lib/error-summary";
 import { normPath } from "@/lib/git/path";
@@ -78,6 +89,13 @@ const cleanUpSandbox = (claudeSessionId: string) =>
     console.error("[sessions] sandbox cleanup failed", e),
   );
 
+/** Fire-and-forget removal of a host session's per-session agent folder, logging a
+ *  failure, for the agents in `HOST_HOME_CLEANUP`. */
+const cleanUpHostHome = (claudeSessionId: string) =>
+  void cleanupHostAgentHome(claudeSessionId).catch((e) =>
+    console.error("[sessions] session folder cleanup failed", e),
+  );
+
 export type TurnStatus = "running" | "committing" | "done" | "error";
 
 /** One round-trip in a session: the user's message + the agent's response, and
@@ -121,7 +139,7 @@ export interface AgentSession {
    *  CLI's own OS sandbox) or "container" (also inside a Docker/Podman container). */
   isolation: "worktree" | "container";
   /** Which CLI drives the session, fixed at creation. */
-  agent: "claude" | "codex" | "copilot" | "opencode";
+  agent: AgentKind;
   /** Ids of the MCP servers this session opted into (resolved to their registry
    *  definitions at each turn). Changeable mid-session; absent/empty = no MCP. */
   mcpServers?: string[];
@@ -167,14 +185,14 @@ export interface PendingTask {
   prompt: string;
   /** Absent = no explicit pick was made, so there's nothing to restore. */
   isolation?: "worktree" | "container";
-  agent?: "claude" | "codex" | "copilot" | "opencode";
+  agent?: AgentKind;
   /** "" = the account default model. */
   model?: string;
   /** The agent `model` was chosen for. Recorded separately because `agent` is
    *  absent when unpicked (so a Default-agent change during the round trip is
    *  followed), which would otherwise leave the restore unable to tell a model
    *  that still fits from one aimed at the agent the user just moved away from. */
-  modelAgent?: "claude" | "codex" | "copilot" | "opencode";
+  modelAgent?: AgentKind;
   /** "" = Auto. */
   effort?: string;
   mode?: "single" | "ensemble";
@@ -205,7 +223,7 @@ interface SessionsState {
     repoPath: string,
     prompt: string,
     model: string,
-    agent: "claude" | "codex" | "copilot" | "opencode",
+    agent: AgentKind,
     effort: string,
     ensembleId?: string,
     mcpServers?: string[],
@@ -221,7 +239,7 @@ interface SessionsState {
     repoPath: string,
     prompt: string,
     arms: {
-      agent: "claude" | "codex" | "copilot" | "opencode";
+      agent: AgentKind;
       model: string;
       effort: string;
     }[],
@@ -677,6 +695,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
         ) {
           persist(() => removeTranscript(s.id));
           if (s.isolation === "container") cleanUpSandbox(s.claudeSessionId);
+          if (HOST_HOME_CLEANUP[s.agent]) cleanUpHostHome(s.claudeSessionId);
         }
       }
       // Merge under any sessions created before hydration finished (newest state
@@ -724,6 +743,18 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
       isolationOverride ??
       (await loadSettings().catch(() => null))?.agentIsolation ??
       "worktree";
+    // The composer and dialogs hold this combination; this is the backstop for the
+    // routes they can't see (an unresolved setting, a best-of-N arm). Without an
+    // override the stored setting chose Container, so the toast points there.
+    if (isolation === "container" && !CONTAINER_CAPABLE[agent]) {
+      toast.error(
+        isolationOverride === undefined
+          ? CONTAINER_BLOCKED_REASON_IN_SETTINGS
+          : CONTAINER_BLOCKED_REASON,
+      );
+      set({ creating: false });
+      return null;
+    }
     let wt: Awaited<ReturnType<typeof createWorktree>>;
     try {
       wt = await createWorktree(repoPath);
@@ -1010,8 +1041,10 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
       persist(() => removeTranscript(id));
       // The container home holds the agent's conversation and its sign-in copy, so it goes
       // only once the worktree is gone: a failed removal leaves the session usable. It is
-      // keyed by the run's session id, not the record id.
+      // keyed by the run's session id, not the record id. A host session folder follows
+      // the same rule.
       if (s.isolation === "container") cleanUpSandbox(s.claudeSessionId);
+      if (HOST_HOME_CLEANUP[s.agent]) cleanUpHostHome(s.claudeSessionId);
       removeSession(get, set, id);
       const keptNote = KEPT_BRANCH_NOTES[branchCleanup];
       if (keptNote) toast.info(keptNote(s.branch));
@@ -1028,6 +1061,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     if (!s || !s.kept) return;
     persist(() => removeTranscript(id));
     if (s.isolation === "container") cleanUpSandbox(s.claudeSessionId);
+    if (HOST_HOME_CLEANUP[s.agent]) cleanUpHostHome(s.claudeSessionId);
     void endSessionShell(id).catch(toastError);
     removeSession(get, set, id);
   },

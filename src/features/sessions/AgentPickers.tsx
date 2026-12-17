@@ -58,6 +58,7 @@ export const AGENT_LABELS: Record<AgentKind, string> = {
   codex: "Codex",
   copilot: "Copilot",
   opencode: "opencode",
+  antigravity: "Antigravity",
 };
 
 /** The warning shown when a container session's agent isn't baked into the image.
@@ -792,6 +793,7 @@ const AGENT_PICKER_ITEMS: Record<AgentKind, string> = {
   codex: "Codex",
   copilot: "GitHub Copilot",
   opencode: "opencode",
+  antigravity: "Antigravity",
 };
 
 /** Picks the CLI for a NEW session (fixed once it starts). Every agent runs either

@@ -36,7 +36,12 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { useFindScope } from "@/features/find/use-find-scope";
-import { type AgentInfo, detectAgentCli, providerKind } from "@/lib/ai/agent";
+import {
+  type AgentInfo,
+  type AgentKind,
+  detectAgentCli,
+  providerKind,
+} from "@/lib/ai/agent";
 import { LOGIN_COMMAND } from "@/lib/ai/cli-client";
 import {
   buildAiCommentBody,
@@ -111,6 +116,15 @@ const DELTA_NOTE: Partial<Record<string, string>> = {
 };
 
 const PROVIDER_IDS = Object.keys(PROVIDER_LABELS) as AiProviderId[];
+
+/** The agentic toggle's label, for the CLIs whose agentic run differs from the
+ *  default (an Antigravity run gets no GitDesktop tools and reads files by path). */
+const AGENTIC_TOGGLE_LABELS: Partial<Record<AgentKind, string>> = {
+  antigravity:
+    "Agentic review — Antigravity reads the pull request's files on disk (slower, deeper)",
+};
+const DEFAULT_AGENTIC_TOGGLE_LABEL =
+  "Agentic review — read repo files and query the PR with GitDesktop tools (slower, deeper)";
 
 /** The detected CLI is one GitDesktop won't run. A presence test only: the
  *  backend's sentence is rendered as sent, never read. */
@@ -662,12 +676,15 @@ export function PrReviewPanel({
             to run a review.
           </p>
         )}
-        {cliKind && cliDetect.data && !cliDetect.data.found && (
-          <p className="text-xs text-warning">
-            {PROVIDER_LABELS[provider]} not found — install it or set its path
-            in Settings.
-          </p>
-        )}
+        {cliKind &&
+          cliDetect.data &&
+          !cliDetect.data.found &&
+          !hasNote(cliDetect.data) && (
+            <p className="text-xs text-warning">
+              {PROVIDER_LABELS[provider]} not found — install it or set its path
+              in Settings.
+            </p>
+          )}
         {cliKind &&
           cliDetect.data?.found &&
           cliDetect.data.authed === "notAuthed" && (
@@ -677,7 +694,7 @@ export function PrReviewPanel({
               terminal.
             </p>
           )}
-        {cliKind && cliDetect.data?.found && hasNote(cliDetect.data) && (
+        {cliKind && cliDetect.data && hasNote(cliDetect.data) && (
           <p className="text-xs text-warning">{cliDetect.data.unsupported}</p>
         )}
         {providerDiffers && secNeedsKey && !secKeyPreview.data && (
@@ -689,7 +706,8 @@ export function PrReviewPanel({
         {(providerDiffers || cliPathDiffers) &&
           secCliKind &&
           secCliDetect.data &&
-          !secCliDetect.data.found && (
+          !secCliDetect.data.found &&
+          !hasNote(secCliDetect.data) && (
             <p className="text-xs text-warning">
               {PROVIDER_LABELS[secProvider]} not found — install it or set its
               path in Settings; security audits use it.
@@ -707,10 +725,11 @@ export function PrReviewPanel({
           )}
         {(providerDiffers || cliPathDiffers) &&
           secCliKind &&
-          secCliDetect.data?.found &&
+          secCliDetect.data &&
           hasNote(secCliDetect.data) && (
             <p className="text-xs text-warning">
-              {secCliDetect.data.unsupported} Security audits use this opencode.
+              {secCliDetect.data.unsupported} Security audits use{" "}
+              {PROVIDER_LABELS[secProvider]}.
             </p>
           )}
         <div className="flex flex-wrap items-center gap-2">
@@ -953,8 +972,8 @@ export function PrReviewPanel({
               }
               disabled={generating}
             />
-            Agentic review — read repo files and query the PR with GitDesktop
-            tools (slower, deeper)
+            {(cliKind && AGENTIC_TOGGLE_LABELS[cliKind]) ??
+              DEFAULT_AGENTIC_TOGGLE_LABEL}
           </label>
         )}
         {cliKind === "codex" && (
@@ -963,11 +982,9 @@ export function PrReviewPanel({
           </p>
         )}
         {/* The last run saw a truncated diff with no tools to compensate. Every
-            non-codex provider is now upgradable in place — the tool-capable CLIs
-            (claude/opencode/copilot) and all HTTP providers (null cliKind) gain
-            the same agentic explore capability. Codex (already repo-aware) and
-            an already-agentic run set the flag false, so they never reach here —
-            but the guards hold anyway. */}
+            provider but codex (always repo-aware, so it has no toggle) can turn
+            agentic review on in place; an already-agentic run sets the flag
+            false, so it never reaches here, but the guards hold anyway. */}
         {truncatedCoverage &&
           !generating &&
           cliKind !== "codex" &&

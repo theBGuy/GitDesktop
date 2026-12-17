@@ -2318,6 +2318,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   of that run replace the stored id under the store's ownership gate, while
   the notice alone never drops the id. The conversation-id token is opaque and
   never parsed.
+- **Per-agent capabilities** — a new difference between agents is gated on a
+  capability `Record` in `src/lib/ai/agent-capabilities.ts`, total over
+  `AgentKind`, in place of a list of agent names or a `!== "codex"` test (the
+  name tests still in `src/` predate the Records and move over when their
+  code is next changed); a module such as `prompt.ts` takes the answer as an
+  input from its caller.
 - **Per-model effort levels** — every effort picker renders from
   `useEffortControl` (`src/lib/ai/effort-levels.ts`) with the kind, binary
   path, model and isolation its run will pass. Unavailable levels stay listed
@@ -2665,8 +2671,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   the git runner (`run_git_spawn`), the gh and glab runners, host-mode agent
   runs, the opencode 2.x captured commands (agent.rs `capture_tree`: the lock
   read-back, the model listing and catalog, the sign-in export, and the
-  container probe and import clients), and the login-shell probes, which arm
-  their `setsid` child and never call `prepare`. Unarmed on purpose: the
+  container probe and import clients), the Antigravity model listing (also
+  `capture_tree`), and the login-shell probes, which arm their `setsid` child
+  and never call `prepare`. Unarmed on purpose: the
   gh/glab sign-in child in forge/session.rs, the two console launchers, and
   the PTY children (pty.rs `start_kill`): a teardown kills only the live tree,
   reached before the root's kill (Windows: a waited `taskkill /T`; macOS and

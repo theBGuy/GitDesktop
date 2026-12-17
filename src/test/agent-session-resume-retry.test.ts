@@ -95,6 +95,24 @@ const copilotMiss = (id = SID, eol = "\n", lead = "Error: "): ErrorEvent => ({
   timedOut: false,
 });
 
+/** An Antigravity conversation id, distinct from the session id. */
+const NATIVE = "agy-conv-7f3e2a91";
+
+/** agy's stderr for `--conversation <unknown id>`; the bare spelling is the
+ *  backend's when its bounded stderr read gave up. */
+const agyMiss = (id = NATIVE, lead = "error: ", eol = "\n"): ErrorEvent => ({
+  kind: "error",
+  message: [`${lead}conversation "${id}" not found`, "", "Run agy --help"].join(
+    eol,
+  ),
+  partialText: null,
+  timedOut: false,
+});
+const agyArgs: Partial<AgentSessionArgs> = {
+  agent: "antigravity",
+  nativeSessionId: NATIVE,
+};
+
 const ok: ReviewEvent = {
   kind: "done",
   text: "answer",
@@ -164,6 +182,25 @@ describe("a resume whose conversation does not exist", () => {
       expect(events).toEqual([status, notice(label), delta, ok]);
       const [first, second] = sessionCalls();
       expect(sessionCalls()).toHaveLength(2);
+      expect(first.resume).toBe(true);
+      expect(second).toEqual({ ...first, resume: false });
+    },
+  );
+
+  it.each([
+    ["with its error lead", agyMiss()],
+    ["bare", agyMiss(NATIVE, "")],
+    ["over CRLF with more stderr lines", agyMiss(NATIVE, "error: ", "\r\n")],
+  ])(
+    "Antigravity holds the miss %s and runs once as a first turn",
+    async (_how, miss) => {
+      scripts = [turn(miss, [status]), turn(ok, [delta])];
+      const events: ReviewEvent[] = [];
+      const result = await runAgentSession(sessionArgs(events, agyArgs));
+      expect(sessionCalls()).toHaveLength(2);
+      expect(result).toEqual(ok);
+      expect(events).toEqual([status, notice("Antigravity"), delta, ok]);
+      const [first, second] = sessionCalls();
       expect(first.resume).toBe(true);
       expect(second).toEqual({ ...first, resume: false });
     },
@@ -365,6 +402,32 @@ describe("no retry", () => {
       { agent: "copilot" },
       turn(copilotMiss(), [delta]),
     ],
+    [
+      "an Antigravity error naming another conversation",
+      agyArgs,
+      turn(agyMiss(OTHER)),
+    ],
+    [
+      "a bare Antigravity error naming another conversation",
+      agyArgs,
+      turn(agyMiss(OTHER, "")),
+    ],
+    ["an Antigravity error naming the session id", agyArgs, turn(agyMiss(SID))],
+    [
+      "an Antigravity resume with no native id",
+      { agent: "antigravity", nativeSessionId: null },
+      turn(agyMiss()),
+    ],
+    [
+      "a timed-out Antigravity error",
+      agyArgs,
+      turn({ ...agyMiss(), timedOut: true }),
+    ],
+    [
+      "an Antigravity first turn",
+      { ...agyArgs, resume: false },
+      turn(agyMiss()),
+    ],
   ])("%s takes today's path", async (_name, over, script) => {
     scripts = [script, turn(ok)];
     const events: ReviewEvent[] = [];
@@ -475,6 +538,38 @@ describe("isResumeMiss", () => {
     expect(isResumeMiss("copilot", SID, claudeMiss())).toBe(false);
     expect(isResumeMiss("claude", SID, copilotMiss())).toBe(false);
     expect(isResumeMiss("codex", SID, claudeMiss())).toBe(false);
+    expect(isResumeMiss("antigravity", NATIVE, agyMiss())).toBe(true);
+    expect(isResumeMiss("antigravity", NATIVE, agyMiss(NATIVE, ""))).toBe(true);
+    const agyLine = (line: string): ReviewEvent => ({
+      ...agyMiss(),
+      message: `${line}\nmore`,
+    });
+    expect(
+      isResumeMiss(
+        "antigravity",
+        NATIVE,
+        agyLine(`error: conversation '${NATIVE}' was not found`),
+      ),
+    ).toBe(false);
+    expect(
+      isResumeMiss("antigravity", NATIVE, agyMiss(NATIVE, "Error: ")),
+    ).toBe(false);
+    expect(
+      isResumeMiss(
+        "antigravity",
+        NATIVE,
+        agyLine(`error: conversation "${NATIVE}" not found (exit 1)`),
+      ),
+    ).toBe(false);
+    expect(
+      isResumeMiss("antigravity", NATIVE, {
+        kind: "done",
+        text: `error: conversation "${NATIVE}" not found`,
+        isError: true,
+        costUsd: null,
+      }),
+    ).toBe(false);
+    expect(isResumeMiss("copilot", NATIVE, agyMiss())).toBe(false);
   });
 });
 

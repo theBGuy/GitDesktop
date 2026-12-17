@@ -255,6 +255,12 @@ const BRANCH_CHECKS = {
     assert.equal(valid.theme, "slate");
     assert.equal(valid.defaultAgent, "codex");
   },
+  "a stored Antigravity default agent is kept": (heal) => {
+    assert.equal(
+      heal({ defaultAgent: "antigravity" }).defaultAgent,
+      "antigravity",
+    );
+  },
   "an off-list AI provider re-pairs provider and model": (heal) => {
     const healed = heal({
       ai: { provider: "skynet", model: "t-800", ollamaBaseUrl: "http://lan:1" },
@@ -361,6 +367,13 @@ const BRANCH_MUTANTS = {
     [
       ": { ...stored, provider: fallback.provider, model: fallback.model };",
       ": { ...stored, provider: fallback.provider };",
+    ],
+  ],
+  // Without its list entry a stored Antigravity default heals to absent.
+  "a stored Antigravity default agent is kept": [
+    [
+      '  "opencode",\n  "antigravity",\n] as const;',
+      '  "opencode",\n] as const;',
     ],
   ],
   // An unconditional merge mints securityReviewAi for every install.

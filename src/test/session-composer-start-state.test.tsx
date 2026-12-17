@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { TabPanel } from "@/features/repository/TabPanel";
@@ -11,7 +11,7 @@ import {
   useSessionsStore,
 } from "@/features/sessions/store";
 import type { ContainerStatus } from "@/lib/ai/sandbox";
-import { loadSettings } from "@/lib/settings/api";
+import { loadSettings, type McpServer } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -482,6 +482,150 @@ describe("Best-of-N round trip (live-drive observation)", () => {
       await screen.findByRole("combobox", { name: "Agent model" }),
     ).toHaveValue("gpt-5.5");
     expect(startEnsemble).not.toHaveBeenCalled();
+  });
+});
+
+describe("SessionComposer with an agent that can't run in a container", () => {
+  const REASON =
+    "Antigravity runs on this computer only. Set Isolation to Worktree.";
+  const READY: ContainerStatus = {
+    runtime: "docker",
+    ready: true,
+    imagePresent: true,
+    imageMatches: true,
+    opencodeOutdated: false,
+  } as ContainerStatus;
+  const SERVER: McpServer = {
+    id: "srv-docs",
+    name: "docs-server",
+    description: "",
+    enabled: true,
+    scope: "global",
+    transport: "stdio",
+    command: "npx",
+    args: [],
+    env: [],
+    url: "",
+    headers: [],
+    secretKeys: [],
+  };
+  const AGY: PendingTask = {
+    repoPath: REPO,
+    prompt: "Port the parser",
+    isolation: "container",
+    agent: "antigravity",
+    mode: "single",
+  };
+
+  const openOptions = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.click(screen.getByRole("button", { name: "Run options" }));
+    return screen.findByRole("radiogroup", { name: "Isolation" });
+  };
+
+  beforeEach(() => {
+    probe.data = READY;
+  });
+
+  it("Antigravity with Isolation set to Container holds Send and says why", async () => {
+    const user = userEvent.setup();
+    setPending(AGY);
+    mount();
+    await waitFor(() => expect(pending()).toBeNull());
+    const send = screen.getByRole("button", { name: "Send" });
+    // Send is also held while settings load, so both are read together.
+    await waitFor(() => {
+      expect(send).toBeDisabled();
+      expect(send).toHaveAccessibleDescription(REASON);
+    });
+    expect(send.parentElement).toHaveAttribute("title", REASON);
+    const line = screen.getByText(REASON);
+    expect(line.closest('[role="status"]')).not.toHaveClass("sr-only");
+
+    const isolation = await openOptions(user);
+    expect(isolation).toHaveAccessibleDescription(REASON);
+    expect(screen.queryByText(/wasn't built with/)).toBeNull();
+  });
+
+  it("Enter starts nothing while held", async () => {
+    const user = userEvent.setup();
+    setPending(AGY);
+    mount();
+    await waitFor(() => expect(pending()).toBeNull());
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled(),
+    );
+    await user.click(textarea());
+    await user.keyboard("{Enter}");
+    expect(start).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue(AGY.prompt);
+  });
+
+  it("Worktree releases Send", async () => {
+    const user = userEvent.setup();
+    setPending(AGY);
+    mount();
+    await waitFor(() => expect(pending()).toBeNull());
+    const send = screen.getByRole("button", { name: "Send" });
+    await waitFor(() => expect(send).toBeDisabled());
+    const isolation = await openOptions(user);
+    await user.click(
+      within(isolation).getByRole("radio", { name: /Worktree/ }),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(send).toBeEnabled());
+    expect(screen.queryByText(REASON)).toBeNull();
+    expect(send).not.toHaveAccessibleDescription();
+    expect(send.parentElement).not.toHaveAttribute("title");
+  });
+
+  it("best-of-N mode opens the dialog with an Antigravity seed", async () => {
+    const user = userEvent.setup();
+    setPending({ ...AGY, mode: "ensemble" });
+    mount();
+    await waitFor(() => expect(pending()).toBeNull());
+    const primary = screen.getByRole("button", { name: "Best-of-N…" });
+    await waitFor(() => expect(primary).toBeEnabled());
+    expect(screen.queryByText(REASON)).toBeNull();
+    await user.click(primary);
+    expect(
+      await screen.findByRole("dialog", { name: "Run this task several ways" }),
+    ).toBeVisible();
+  });
+
+  it("the MCP section shows Antigravity's reason and no server", async () => {
+    vi.mocked(loadSettings).mockImplementation(async () => ({
+      ...structuredClone(DEFAULT_SETTINGS),
+      mcpServers: [SERVER],
+    }));
+    const user = userEvent.setup();
+    setPending({ ...AGY, isolation: "worktree" });
+    mount();
+    await waitFor(() => expect(pending()).toBeNull());
+    await openOptions(user);
+    expect(
+      screen.getByText(
+        "GitDesktop doesn't pass MCP servers to Antigravity yet.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText("docs-server")).toBeNull();
+  });
+
+  it("Codex on the host keeps its MCP sentence", async () => {
+    vi.mocked(loadSettings).mockImplementation(async () => ({
+      ...structuredClone(DEFAULT_SETTINGS),
+      mcpServers: [SERVER],
+    }));
+    const user = userEvent.setup();
+    setPending({ ...AGY, agent: "codex", isolation: "worktree" });
+    mount();
+    await waitFor(() => expect(pending()).toBeNull());
+    await openOptions(user);
+    expect(
+      screen.getByText(
+        "Codex runs MCP in container sessions — switch Isolation to Container above",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText("docs-server")).toBeNull();
   });
 });
 

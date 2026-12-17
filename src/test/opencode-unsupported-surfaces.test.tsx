@@ -100,7 +100,6 @@ describe("Settings > AI, the detected CLI", () => {
     ["null", { unsupported: null }],
     ["missing", {}],
     ["blank", { unsupported: "   " }],
-    ["not found", { found: false, unsupported: SENTENCE }],
   ])("adds no row when the note is %s", async (_name, info) => {
     detects(info);
     const { container } = renderConfig();
@@ -236,11 +235,10 @@ describe("Settings > AI, Test connection", () => {
   });
 
   it("keeps the not-found message for a missing binary", async () => {
-    detects({ found: false, unsupported: SENTENCE });
+    detects({ found: false });
     const result = await test();
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.message).toMatch(/CLI not found/);
-    expect(result.message).not.toContain(SENTENCE);
   });
 });

@@ -4,7 +4,13 @@ import { invoke } from "@/lib/tauri/invoke";
 import { type ChannelGate, createChannelGate } from "./stream-settle";
 import type { AiProviderId } from "./types";
 
-const AGENT_KINDS = ["claude", "codex", "copilot", "opencode"] as const;
+const AGENT_KINDS = [
+  "claude",
+  "codex",
+  "copilot",
+  "opencode",
+  "antigravity",
+] as const;
 
 /** Which agent CLI the Rust backend should drive. Derived from the list so a new
  *  entry widens the type and `isAgentKind` together. */
@@ -29,9 +35,11 @@ export interface AgentInfo {
   path: string | null;
   version: string | null;
   authed: AuthStatus;
-  /** The backend's standing sentence for a found binary it will not run (an opencode
-   *  outside the supported range), else null. Rendered verbatim; only its presence
-   *  is ever tested. Optional: older literals omit it. */
+  /** The backend's standing sentence for a binary it will not run (an opencode
+   *  outside the supported range, an Antigravity too old or on an unsupported
+   *  platform), else null. Antigravity's platform sentence can come with
+   *  `found: false`. Rendered verbatim; only its presence is ever tested.
+   *  Optional: older literals omit it. */
   unsupported?: string | null;
 }
 
@@ -218,6 +226,7 @@ const KIND_PROVIDERS: Record<AgentKind, AiProviderId> = {
   codex: "codex-cli",
   copilot: "copilot-cli",
   opencode: "opencode-cli",
+  antigravity: "antigravity-cli",
 };
 
 /** Maps a review provider id to its backend agent kind, or null if not a CLI. */
@@ -391,7 +400,7 @@ export const cancelAgentReview = (reviewId: string) =>
 
 export interface AgentSessionArgs {
   /** Which CLI drives the session. */
-  agent: "claude" | "codex" | "copilot" | "opencode";
+  agent: AgentKind;
   /** Explicit binary path for the chosen `agent`, or null to auto-detect. */
   binPath: string | null;
   model: string;
@@ -450,24 +459,28 @@ export interface AgentSessionArgs {
  * `--add-dir`, opencode `--dangerously-skip-permissions`); Claude and Codex can
  * also run in a container (kernel boundary). Settles like {@link runAgentReview}:
  * with the turn's terminal event after `onEvent` received one, or with `null` at
- * once on cancel. A Claude or Copilot resume (not a fork) whose CLI answers, before
- * any output, that the conversation does not exist runs once more as a first turn
- * under the same ids; that answer never reaches `onEvent`, and a notice goes out
- * just ahead of the second attempt's first event unless that event is a failure.
+ * once on cancel. A Claude, Copilot or Antigravity resume (not a fork) whose CLI
+ * answers, before any output, that the conversation does not exist runs once more
+ * as a first turn under the same ids; that answer never reaches `onEvent`, and a
+ * notice goes out just ahead of the second attempt's first event unless that event
+ * is a failure. Claude and Copilot name the conversation by `sessionId`, Antigravity
+ * by `nativeSessionId` (without one it has nothing to resume, so no retry).
  */
 export async function runAgentSession(
   args: AgentSessionArgs,
 ): Promise<ReviewEvent | null> {
   const { agent, runId } = args;
-  if ((agent !== "claude" && agent !== "copilot") || !args.resume || args.fork)
+  const resumeKey = resumeKeyFor(args);
+  if (resumeKey === null || !args.resume || args.fork)
     return sessionTurn(args, args.onEvent);
+  const label = RESUME_MISS_LABELS[resumeKey.agent];
   // Recorded before the first await, so a Stop issued at once still counts.
   liveRuns.add(runId);
   try {
     let held = false;
     let output = false;
     const first = await sessionTurn(args, (event) => {
-      if (!held && !output && isResumeMiss(agent, args.sessionId, event)) {
+      if (!held && !output && isResumeMiss(agent, resumeKey.key, event)) {
         held = true;
         return;
       }
@@ -489,7 +502,7 @@ export async function runAgentSession(
           safeDeliver(args.onEvent, {
             kind: "notice",
             code: NOTICE_SESSION_RESET,
-            text: resumeMissNote(RESUME_MISS_LABELS[agent]),
+            text: resumeMissNote(label),
           });
       }
       args.onEvent(event);
@@ -507,10 +520,26 @@ const cancelledRuns = new Set<string>();
 
 /** The agents whose missing conversation `isResumeMiss` recognises, as the pickers
  *  name them. */
-const RESUME_MISS_LABELS: Record<"claude" | "copilot", string> = {
+const RESUME_MISS_LABELS = {
   claude: "Claude",
   copilot: "GitHub Copilot",
-};
+  antigravity: "Antigravity",
+} as const satisfies Partial<Record<AgentKind, string>>;
+
+type ResumableAgent = keyof typeof RESUME_MISS_LABELS;
+
+/** The id the CLI names a missing conversation by, or null when this run can't retry
+ *  a resume miss. */
+function resumeKeyFor(
+  args: AgentSessionArgs,
+): { agent: ResumableAgent; key: string } | null {
+  const { agent } = args;
+  if (agent === "claude" || agent === "copilot")
+    return { agent, key: args.sessionId };
+  if (agent === "antigravity" && args.nativeSessionId)
+    return { agent, key: args.nativeSessionId };
+  return null;
+}
 
 /** The note for a turn that started a new conversation; one template with the Rust
  *  `NOTICE_RESET_GENERIC` and `fresh_start_note`. */
@@ -518,12 +547,13 @@ export function resumeMissNote(label: string): string {
   return `GitDesktop could not continue the earlier ${label} conversation, so this turn started a new one. The agent does not remember the earlier turns.`;
 }
 
-/** Whether `event` is the CLI's own answer that conversation `sessionId` does not
- *  exist (Claude 2.1.311, Copilot CLI 1.0.105, probed on the host). Anything else,
- *  a reworded answer included, is not, so an unrecognised miss fails as before. */
+/** Whether `event` is the CLI's own answer that conversation `resumeKey` does not
+ *  exist (Claude 2.1.311, Copilot CLI 1.0.105, probed on the host; Antigravity's
+ *  key is its native conversation id). Anything else, a reworded answer included,
+ *  is not, so an unrecognised miss fails as before. */
 export function isResumeMiss(
-  agent: AgentSessionArgs["agent"],
-  sessionId: string,
+  agent: AgentKind,
+  resumeKey: string,
   event: ReviewEvent,
 ): boolean {
   if (agent === "claude")
@@ -531,16 +561,26 @@ export function isResumeMiss(
       event.kind === "done" &&
       event.isError &&
       event.text.trim() ===
-        `No conversation found with session ID: ${sessionId}`
+        `No conversation found with session ID: ${resumeKey}`
     );
-  if (agent !== "copilot" || event.kind !== "error" || event.timedOut)
+  if (
+    (agent !== "copilot" && agent !== "antigravity") ||
+    event.kind !== "error" ||
+    event.timedOut
+  )
     return false;
-  // Copilot prints the sentence as stderr's first line, then a usage block.
+  // Both print the sentence as stderr's first line, then more lines.
   const line = event.message.split(/\r?\n/, 1)[0].trim();
+  if (agent === "antigravity")
+    // The bare spelling is the backend's own, when its bounded stderr read gave up.
+    return (
+      line === `error: conversation "${resumeKey}" not found` ||
+      line === `conversation "${resumeKey}" not found`
+    );
   const sentence = line.startsWith("Error: ")
     ? line.slice("Error: ".length)
     : line;
-  return sentence === `No session, task, or name matched '${sessionId}'.`;
+  return sentence === `No session, task, or name matched '${resumeKey}'.`;
 }
 
 /** One `agent_session` invoke through its own gated channel. */

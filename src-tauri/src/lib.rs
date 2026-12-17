@@ -1,5 +1,6 @@
 mod agent;
 mod agent_sandbox;
+mod agy;
 mod app_menu;
 mod app_store;
 mod attachments;
@@ -279,6 +280,7 @@ pub fn run() {
             agent_sandbox::agent_build_custom_image,
             agent_sandbox::agent_scaffold_custom_dockerfile,
             agent_sandbox::agent_sandbox_cleanup,
+            agy::agent_host_home_cleanup,
             agent_sandbox::agent_open_container_shell,
             agent_sandbox::agent_test_container_running,
             agent_sandbox::agent_stop_test_container,

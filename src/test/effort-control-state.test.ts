@@ -116,6 +116,48 @@ describe("effortControlState", () => {
     }
   });
 
+  describe("Antigravity's answer", () => {
+    const AGY_REASON =
+      "Antigravity sets effort through the model: pick a model ending in -low, -medium, -high or -xhigh.";
+    const AGY_SUPPORT: EffortSupport = {
+      perModel: true,
+      levels: LEVELS.map((level) => ({
+        level,
+        variant: null,
+        reason: AGY_REASON,
+      })),
+      reason: AGY_REASON,
+    };
+
+    it("the Antigravity answer holds every level with the backend's sentence", () => {
+      const state = effortControlState({
+        support: AGY_SUPPORT,
+        error: null,
+        value: "",
+      });
+      expect(state.allBlocked).toBe(true);
+      expect(Object.keys(state.blocked).sort()).toEqual([...ALL_FIVE].sort());
+      for (const key of ALL_FIVE)
+        expect(state.blocked[key as keyof typeof state.blocked]).toBe(
+          AGY_REASON,
+        );
+      expect(state.line).toEqual({ tone: "muted", text: AGY_REASON });
+    });
+
+    it("a stored level adds the not-sent sentence", () => {
+      const state = effortControlState({
+        support: AGY_SUPPORT,
+        error: null,
+        value: "high",
+      });
+      expect(state.allBlocked).toBe(true);
+      expect(state.line).toEqual({
+        tone: "muted",
+        text: `${AGY_REASON} ${EFFORT_DEFAULT_USED}`,
+      });
+    });
+  });
+
   it("S3 falls back to the first level's reason when the top one is missing", () => {
     const state = effortControlState({
       support: answer(LEVELS, NO_MODEL, null),
