@@ -148,6 +148,11 @@ export function LabelsPopover({
       onOpenChange={handleOpenChange}
       note={PICKER_APPLY_NOTE}
       createDisabledReason={createDisabledReason}
+      // A key typed into the closing popup opens it without the trigger, and
+      // the draft would seed from the labels the pending edit is changing. The
+      // edit is pending in the cache from `mutate` on, and the close's own
+      // render reads it, so the hold is set before any later key.
+      openHeld={heldReason !== undefined}
       trigger={
         <DisabledReasonButton
           variant="ghost"

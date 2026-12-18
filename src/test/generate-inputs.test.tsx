@@ -24,6 +24,7 @@ import {
   resolvePrLens,
 } from "@/features/pulls/pr-generate-inputs";
 import {
+  labelPickChoices,
   REFUSED_RANGE,
   type ResolvePrInputs,
   useGeneratePrDescription,
@@ -1373,5 +1374,29 @@ describe("useGeneratePrDescription waits for its inputs inside the run", () => {
     );
     // A3
     expect(createAiClient).not.toHaveBeenCalled();
+  });
+});
+
+describe("labelPickChoices", () => {
+  it("offers the structured pick only the labels its prompt lists", () => {
+    const many = Array.from({ length: 150 }, (_, i) => ({
+      name: `label-${String(i).padStart(3, "0")}`,
+      description: null,
+    }));
+    const choices = labelPickChoices(many);
+    if (choices === null) throw new Error("no choices");
+    const first100 = many.slice(0, 100).map((l) => l.name);
+    expect([...choices.canonical.values()]).toEqual(first100);
+    expect(
+      choices.schema.shape.labels.element.options,
+      "the schema offers exactly the first 100 names",
+    ).toEqual(first100);
+    expect(
+      choices.schema.safeParse({ labels: ["label-000", "label-099"] }).success,
+    ).toBe(true);
+    expect(
+      choices.schema.safeParse({ labels: ["label-100"] }).success,
+      "the first label past the prompt's list is not offered",
+    ).toBe(false);
   });
 });

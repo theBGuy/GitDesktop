@@ -14,7 +14,8 @@ export const LABELS_PICKER_COPY = {
 export const LABELS_NO_MATCH = "No matching labels";
 export const LABELS_CREATE_HINT = "Type a name to create one.";
 export const LABEL_SEARCH_PLACEHOLDER = "Search labels…";
-export const LABEL_KEYS_LIST = "↑↓ moves, Enter selects, Esc closes.";
+export const LABEL_KEYS_LIST =
+  "↑↓ moves, Enter checks or unchecks, Esc closes.";
 export const LABEL_KEYS_FORM = "Esc returns to the list.";
 /** The held Create row's reason where the viewer may label but not create. */
 export const LABEL_CREATE_NEEDS_WRITE =
@@ -44,6 +45,19 @@ export const DEFAULT_LABEL_COLOR = "6e7781";
 
 /** GitHub refuses a longer description and the backend passes that through. */
 export const LABEL_DESCRIPTION_MAX_GITHUB = 100;
+
+/** The backend refuses the same names. */
+export const LABEL_NAME_INVALID =
+  "A label name can't contain a comma, a line break or other control characters.";
+
+/** Why the backend would refuse `name` on that ground, or null: the trimmed
+ *  name holds a comma, a control character (Rust's `char::is_control`, the
+ *  Unicode Cc category, line breaks and tabs included) or a Unicode line or
+ *  paragraph separator (Zl, Zp), which would also break the prompt's
+ *  one-line `Labels:` directive. */
+export function labelNameProblem(name: string): string | null {
+  return /[,\p{Cc}\p{Zl}\p{Zp}]/u.test(name.trim()) ? LABEL_NAME_INVALID : null;
+}
 
 /** Six hex digits, lowercased, from text with at most one leading `#`; no
  *  three-digit shorthand. Anything else is null. */

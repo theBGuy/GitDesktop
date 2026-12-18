@@ -947,6 +947,12 @@ struct PrPieces {
     provider: Option<String>,
 }
 
+/// The most labels the prompt's `## Labels` section lists, the first ones after blank
+/// names are dropped, so a repository with hundreds of labels doesn't crowd the prompt.
+/// Only the section is capped, never the names a `Labels:` line may pick from. Mirrors
+/// the TS cap in src/lib/ai/prompt.ts — KEEP IN SYNC.
+const PROMPT_LABEL_CAP: usize = 100;
+
 /// Render one label as a bullet line for the prompt's `## Labels` section:
 /// `- name — description`, with the ` — description` part omitted when the
 /// description is empty/whitespace. The description is trimmed and capped at 140
@@ -1121,12 +1127,14 @@ fn assemble_pr_recipe(p: PrPieces) -> Recipe {
 
     // Label proposal — only when the repo has labels (mirrors the TS `labels.length > 0`
     // gate). Each label carries its description so the model judges by purpose. The
-    // parser drops invented labels, so an off-list suggestion is silently discarded.
+    // in-app parser accepts any of the repository's labels, listed here or past the
+    // cap; an MCP client reads its own completion.
     let labels: Vec<(&str, &str)> = p
         .available_labels
         .iter()
         .map(|(name, desc)| (name.trim(), desc.as_deref().unwrap_or("").trim()))
         .filter(|(name, _)| !name.is_empty())
+        .take(PROMPT_LABEL_CAP)
         .collect();
     if !labels.is_empty() {
         let label_lines = labels
@@ -3273,6 +3281,37 @@ mod tests {
         assert!(recipe.system.contains("- chore"));
         assert!(!recipe.system.contains("- enhancement —"));
         assert!(!recipe.system.contains("- chore —"));
+    }
+
+    #[test]
+    fn pr_recipe_lists_at_most_the_first_hundred_labels() {
+        let recipe = assemble_pr_recipe(PrPieces {
+            diff_text: String::new(),
+            diff_truncated: false,
+            files: vec![],
+            excluded_files: 0,
+            unreadable: 0,
+            commit_subjects: vec![],
+            base_branch: "main".to_string(),
+            head_branch: "topic".to_string(),
+            available_labels: (0..150).map(|i| (format!("label-{i:03}"), None)).collect(),
+            candidate_issues: vec![],
+            jira_candidates: vec![],
+            repo_instructions: None,
+            global_instructions: String::new(),
+            provider: Some("github".to_string()),
+        });
+        let section = recipe
+            .system
+            .split("## Labels\n")
+            .nth(1)
+            .expect("a Labels section");
+        let listed: Vec<&str> = section
+            .lines()
+            .take_while(|l| l.starts_with("- "))
+            .collect();
+        let want: Vec<String> = (0..100).map(|i| format!("- label-{i:03}")).collect();
+        assert_eq!(listed, want);
     }
 
     // ---- Related issues (candidate plumbing + render) ----------------------

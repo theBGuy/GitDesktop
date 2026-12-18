@@ -717,6 +717,30 @@ describe("filter popover, group order while a query is typed", () => {
     );
   });
 
+  it("a checked case variant in the slot keeps it over another case variant", async () => {
+    const { user, rerender } = setup();
+    await openAndType(user, "ali");
+    rerender({ authorList: [...AUTHORS, "Ali"] });
+    expect(shownGroups()[0], "the slot shows the arriving variant").toEqual([
+      "Author",
+      ["alice", "Ali"],
+    ]);
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() => expect(highlighted()).toBe("Ali"));
+    await user.keyboard("{Enter}");
+    expect(highlightedRow(), "the variant is checked").toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    rerender({ authorList: [...AUTHORS, "Ali", "ALI"] });
+    expect(shownGroups()[0]).toEqual(["Author", ["alice", "Ali"]]);
+    expect(highlighted()).toBe("Ali");
+    expect(highlightedRow(), "the slot shows the checked pick").toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
   it("a refetch that adds a name shows it after a close and reopen", async () => {
     const { user, rerender } = setup();
     await openAndType(user, "ali");

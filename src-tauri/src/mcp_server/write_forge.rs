@@ -1238,7 +1238,8 @@ impl GitDesktopMcp {
     #[tool(
         description = "Create a label in the bound repository's forge (GitHub or GitLab, per its \
                        remote; Bitbucket labels aren't supported), under the authenticated forge \
-                       user. `color` is exactly six hex digits without a leading '#' (e.g. \
+                       user. `name` can't contain a comma, a line break or any other control \
+                       character; `color` is exactly six hex digits without a leading '#' (e.g. \
                        \"d73a4a\"); `description` is optional. A name that already exists is \
                        refused (on GitHub regardless of letter case). Returns the created label \
                        (id, name, color, description) as JSON, id empty on GitLab, which \

@@ -15,9 +15,13 @@ import { installSrcHooks } from "./lib/src-import-hooks.mjs";
 const hooks = installSrcHooks();
 after(() => hooks.deregister());
 
-const { extractPrDraft, needsStructuredLabelPick } = await import(
-  "@/lib/ai/prompt"
-);
+const {
+  buildPrLabelFallbackPrompt,
+  buildPrPrompt,
+  extractPrDraft,
+  needsStructuredLabelPick,
+  PROMPT_LABEL_CAP,
+} = await import("@/lib/ai/prompt");
 
 const LABELS = ["bug", "enhancement", "Needs Review"];
 const draft = (trailer) =>
@@ -384,4 +388,44 @@ test("the structured pick fires only on an unanswered line, with labels, on an A
   // A line that landed a label needs nothing more.
   const landed = extractPrDraft(draft("Labels: bug"), LABELS);
   assert.equal(needsStructuredLabelPick(landed, LABELS, false), false);
+});
+
+test("the Labels section lists the first 100 labels, and a later one still parses", () => {
+  const many = Array.from({ length: 150 }, (_, i) => ({
+    name: `label-${String(i).padStart(3, "0")}`,
+    description: null,
+  }));
+  const listed = (text) => {
+    const start = text.indexOf("## Labels\n");
+    assert.ok(start >= 0, "the prompt has a Labels section");
+    return text
+      .slice(start + "## Labels\n".length)
+      .split("\n")
+      .filter((line) => line.startsWith("- "));
+  };
+  const expected = many.slice(0, 100).map((l) => `- ${l.name}`);
+  assert.equal(PROMPT_LABEL_CAP, 100);
+  const draftPrompt = buildPrPrompt({
+    diffTruncated: false,
+    commitSubjects: [],
+    baseBranch: "main",
+    headBranch: "feat",
+    repoInstructions: null,
+    globalInstructions: "",
+    availableLabels: many,
+    diffText: "",
+    files: [],
+  });
+  assert.deepEqual(listed(draftPrompt.system), expected);
+  const fallback = buildPrLabelFallbackPrompt({
+    title: "t",
+    body: "b",
+    availableLabels: many,
+  });
+  assert.deepEqual(listed(fallback.prompt), expected);
+  // The parser's allow-list is every label, past the cap included.
+  const names = many.map((l) => l.name);
+  const d = extractPrDraft(draft("Labels: label-120"), names);
+  assert.deepEqual(d.labels, ["label-120"]);
+  assert.deepEqual(d.droppedLabels, []);
 });

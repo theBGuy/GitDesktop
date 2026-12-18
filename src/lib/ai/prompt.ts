@@ -274,6 +274,21 @@ function prSystemFor(provider: PromptProvider | undefined): string {
     .replace("GitHub-flavored Markdown", markdownFlavor);
 }
 
+/** The most labels a `## Labels` section lists, the first ones once blank names
+ *  are dropped, so a repository with hundreds of labels doesn't crowd the prompt;
+ *  the names a `Labels:` line may pick from are never capped. Mirrors
+ *  `PROMPT_LABEL_CAP` in src-tauri/src/mcp_server/generate.rs. */
+export const PROMPT_LABEL_CAP = 100;
+
+/** The labels a `## Labels` section lists, in order: blank names dropped, then
+ *  the first {@link PROMPT_LABEL_CAP}. The structured pick's choices come from
+ *  this too, so its schema and its prompt list the same labels. */
+export function promptLabels<T extends { name: string }>(
+  labels: readonly T[],
+): T[] {
+  return labels.filter((l) => l.name.trim()).slice(0, PROMPT_LABEL_CAP);
+}
+
 /** Render one label as a bullet line for the prompt's `## Labels` section:
  *  `- name — description`, with the ` — description` part omitted when the
  *  description is empty/whitespace. The description is trimmed and capped at 140
@@ -462,10 +477,11 @@ export function buildPrPrompt(input: PrPromptInput): {
   }
   promptParts.push(diffSection);
 
-  // Label proposal — only when the repo has labels. The model must pick ONLY from
-  // this set (the parser drops anything else, so an invented label is silently
-  // discarded). Each label carries its description so fit is judged by purpose.
-  const labels = input.availableLabels.filter((l) => l.name.trim());
+  // Label proposal — only when the repo has labels. The model is told to pick
+  // ONLY from the listed set; the parser accepts any repository label, listed or
+  // not, and returns anything else as dropped (`droppedLabels`), never applied.
+  // Each label carries its description so fit is judged by purpose.
+  const labels = promptLabels(input.availableLabels);
   if (labels.length > 0) {
     const labelLines = labels
       .map((l) => renderLabelLine(l.name.trim(), l.description))
@@ -532,8 +548,7 @@ export function buildPrLabelFallbackPrompt(input: {
   body: string;
   availableLabels: { name: string; description?: string | null }[];
 }): { system: string; prompt: string } {
-  const labelLines = input.availableLabels
-    .filter((l) => l.name.trim())
+  const labelLines = promptLabels(input.availableLabels)
     .map((l) => renderLabelLine(l.name.trim(), l.description))
     .join("\n");
   return {

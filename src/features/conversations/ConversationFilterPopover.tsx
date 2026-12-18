@@ -256,8 +256,9 @@ export function ConversationFilterPopover({
     : heldGroups.map(({ value, kind, names, free }) => {
         const items: FilterItem[] = names.map((name) => ({ kind, name }));
         if (free) {
-          // The exact typed name, then a selected case variant, then any: a
-          // variant a refetch adds never replaces the user's checked pick.
+          // The exact typed name, then a selected case variant, then any: an
+          // exact match of the query always takes the slot, and a case variant
+          // a refetch adds never replaces a checked case variant.
           const live = kind === "author" ? authors : labels;
           const selected = kind === "author" ? authorFilter : labelFilter;
           const taken = takenBy(kind, query);

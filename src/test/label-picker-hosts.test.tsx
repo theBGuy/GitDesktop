@@ -520,6 +520,92 @@ describe("detail labels popover", () => {
       await user.click(trigger);
       expect(screen.queryByRole("dialog", { name: "Labels" })).toBeNull();
     });
+
+    it("a key typed in the same tick as the close that sends the edit opens nothing", async () => {
+      setup({ canPush: true });
+      // No delay between keys: the second key lands before the mutation cache
+      // notifies its subscribers, so only the close's own render can hold it.
+      const user = userEvent.setup({ delay: null });
+      vi.mocked(forgeEditLabels).mockReturnValue(new Promise(() => undefined));
+      const popup = await open(user);
+      await user.click(within(popup).getByRole("option", { name: "bug" }));
+      act(() => search(popup).focus());
+      let release!: () => void;
+      const finished = new Promise<void>((r) => {
+        release = r;
+      });
+      const spy = vi
+        .spyOn(Element.prototype, "getAnimations")
+        .mockReturnValue([{ finished } as unknown as Animation]);
+      const trigger = screen.getByRole("combobox", { name: "Edit labels" });
+      try {
+        await user.keyboard("{Escape}d");
+        await waitFor(() => expect(forgeEditLabels).toHaveBeenCalledTimes(1));
+        expect(trigger, "the typed key opens nothing").toHaveAttribute(
+          "aria-expanded",
+          "false",
+        );
+      } finally {
+        spy.mockRestore();
+        await act(async () => {
+          release();
+          await finished;
+        });
+      }
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Labels" })).toBeNull(),
+      );
+      await user.keyboard("{Escape}");
+      expect(forgeEditLabels, "no second edit is sent").toHaveBeenCalledTimes(
+        1,
+      );
+    });
+
+    it("a key typed into the closing picker while the edit saves neither reopens nor sends a second edit", async () => {
+      const { user } = setup({ canPush: true });
+      vi.mocked(forgeEditLabels).mockReturnValue(new Promise(() => undefined));
+      const popup = await open(user);
+      await user.click(within(popup).getByRole("option", { name: "bug" }));
+      act(() => search(popup).focus());
+      // Every exit animation is held, so the closing popup stays mounted.
+      let release!: () => void;
+      const finished = new Promise<void>((r) => {
+        release = r;
+      });
+      const spy = vi
+        .spyOn(Element.prototype, "getAnimations")
+        .mockReturnValue([{ finished } as unknown as Animation]);
+      const trigger = screen.getByRole("combobox", { name: "Edit labels" });
+      try {
+        await user.keyboard("{Escape}");
+        await waitFor(() =>
+          expect(trigger).toHaveAttribute("aria-expanded", "false"),
+        );
+        await waitFor(() => expect(forgeEditLabels).toHaveBeenCalledTimes(1));
+        await waitFor(() =>
+          expect(trigger).toHaveAttribute("aria-disabled", "true"),
+        );
+        expect(search(popup), "the fading search keeps focus").toHaveFocus();
+        await user.keyboard("d");
+        expect(trigger, "the typed key opens nothing").toHaveAttribute(
+          "aria-expanded",
+          "false",
+        );
+      } finally {
+        spy.mockRestore();
+        await act(async () => {
+          release();
+          await finished;
+        });
+      }
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Labels" })).toBeNull(),
+      );
+      await user.keyboard("{Escape}");
+      expect(forgeEditLabels, "no second edit is sent").toHaveBeenCalledTimes(
+        1,
+      );
+    });
   });
 });
 
@@ -551,6 +637,30 @@ async function enterWhileLabelsLoad(user: User) {
     "the picker stays open",
   ).toBe(popup);
   expect(search(popup)).toHaveValue("bu");
+}
+
+/** Opens the picker's form, then presses Escape twice: the first returns to
+ *  the list, the second closes the picker, and neither reaches the dialog
+ *  (no close and no discard prompt). */
+async function escapeOneLayerAtATime(
+  user: User,
+  onOpenChange: ReturnType<typeof vi.fn>,
+) {
+  const popup = await openPicker(user, "Add labels");
+  await within(popup).findByRole("option", { name: "bug" });
+  const name = await openForm(user, popup, "needs");
+  await waitFor(() => expect(name).toHaveFocus());
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(search(popup)).toHaveFocus());
+  expect(within(popup).queryByLabelText("Name"), "the form left").toBeNull();
+  expect(screen.getByRole("dialog", { name: "Labels" })).toBe(popup);
+  await closePicker(user);
+  await act(() => new Promise((r) => setTimeout(r, 50)));
+  expect(onOpenChange, "no close reached the dialog").not.toHaveBeenCalled();
+  expect(
+    screen.queryByRole("alertdialog", { hidden: true }),
+    "no discard prompt",
+  ).toBeNull();
 }
 
 const expandToggle = () =>
@@ -634,8 +744,16 @@ describe("Create issue dialog", () => {
     ).not.toHaveBeenCalled();
   });
 
+  it("Escape closes one layer: the form back to the list, then the picker, never the dialog", async () => {
+    // A clean form: a dirty one would turn a leaked Escape into a discard
+    // prompt instead of a close.
+    const { user, onOpenChange } = mount();
+    await escapeOneLayerAtATime(user, onOpenChange);
+    expect(dialog(), "the dialog stays").toBeTruthy();
+  });
+
   it("Enter after typing in the picker's search acts in the picker and leaves the dialog alone", async () => {
-    const { user } = mount();
+    const { user, onOpenChange } = mount();
     await user.type(titleBox(), "Broken build");
     const popup = await openPicker(user, "Add labels");
     await within(popup).findByRole("option", { name: "bug" });
@@ -656,6 +774,9 @@ describe("Create issue dialog", () => {
       forgeIssueCreate,
       "Enter in the picker creates no issue",
     ).not.toHaveBeenCalled();
+    expect(onOpenChange, "the dialog stays open").not.toHaveBeenCalledWith(
+      false,
+    );
   });
 
   it("Enter in the picker's search while labels load neither submits nor closes anything", async () => {
@@ -828,6 +949,18 @@ describe("Create pull request dialog", () => {
       expect(expandToggle()).toHaveAccessibleName("Expand editor");
     },
   );
+
+  it("Escape closes one layer: the form back to the list, then the picker, never the dialog", async () => {
+    const { user, onOpenChange } = await mount();
+    await escapeOneLayerAtATime(user, onOpenChange);
+    expect(
+      screen.getByRole("dialog", {
+        name: /^Create pull request/,
+        hidden: true,
+      }),
+      "the dialog stays",
+    ).toBeTruthy();
+  });
 
   it("the submit chord in the Title field creates the pull request", async () => {
     const { user } = await mount();

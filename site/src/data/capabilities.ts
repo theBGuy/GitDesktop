@@ -320,7 +320,7 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label:
-      "Searchable label picker — create a new label, color included, from a PR, issue or discussion (GitHub & GitLab)",
+      "Searchable label picker — create a new label, color included, while opening or editing a PR or issue (GitHub & GitLab) or on a GitHub discussion",
   },
   {
     group: "Pull requests & review",

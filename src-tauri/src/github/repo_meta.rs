@@ -1782,14 +1782,6 @@ pub(crate) mod tests {
             ),
             (
                 pr,
-                "gh_pr_add_labels",
-                Call("run_gh_input"),
-                "Changed",
-                1,
-                false,
-            ),
-            (
-                pr,
                 "gh_pr_merge",
                 Lits(&["pr", "merge"]),
                 "Changed",

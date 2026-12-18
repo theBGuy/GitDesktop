@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   fromLabelPicker,
   LABEL_COLOR_PRESETS,
+  LABEL_NAME_INVALID,
   labelForgeRule,
+  labelNameProblem,
   labelNameTaken,
   normalizeHex,
   orderLabels,
@@ -92,6 +94,28 @@ describe("labelNameTaken", () => {
     expect(labelNameTaken(names, "bug", "gitlab")).toBe(false);
     expect(labelNameTaken(names, "bug", "unknown")).toBe(false);
     expect(labelNameTaken(names, "docs", "unknown")).toBe(true);
+  });
+});
+
+describe("labelNameProblem", () => {
+  it("refuses a comma or a control character inside the trimmed name", () => {
+    for (const name of ["a,b", ",", "a\nb", "a\r\nb", "a\tb", "a\u007fb"])
+      expect(labelNameProblem(name), JSON.stringify(name)).toBe(
+        LABEL_NAME_INVALID,
+      );
+  });
+
+  it("refuses the Unicode line and paragraph separators inside the name", () => {
+    for (const code of [0x2028, 0x2029])
+      expect(
+        labelNameProblem(`a${String.fromCharCode(code)}b`),
+        code.toString(16),
+      ).toBe(LABEL_NAME_INVALID);
+  });
+
+  it("passes other names, and edge whitespace the backend trims", () => {
+    for (const name of ["bug", "needs review", "good-first-issue", " bug\n"])
+      expect(labelNameProblem(name), JSON.stringify(name)).toBeNull();
   });
 });
 

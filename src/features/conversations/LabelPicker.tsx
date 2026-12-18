@@ -60,6 +60,7 @@ import {
   LABELS_PICKER_COPY,
   type LabelForgeRule,
   labelForgeRule,
+  labelNameProblem,
   labelNameTaken,
   normalizeHex,
   orderLabels,
@@ -89,6 +90,9 @@ export interface LabelPickerProps {
   /** Set, the Create row still shows, held, with this reason as its second
    *  line; a pick of it does nothing. */
   createDisabledReason?: string;
+  /** Set, every request to open is refused, a key typed into the closing
+   *  popup included, which bypasses a held trigger. */
+  openHeld?: boolean;
 }
 
 /**
@@ -110,6 +114,10 @@ export function LabelPicker(props: LabelPickerProps) {
 
 type View = "list" | "form";
 
+/** The rows an open popup lists, in order, with the re-take key they were
+ *  taken under. */
+type RowRecord = { query: string; landed: number; labels: RepoLabel[] };
+
 const itemName = (item: PickerItem) => item.name;
 
 const PICKER_MARK = { [LABEL_PICKER_ATTR]: "" };
@@ -128,6 +136,7 @@ function LabelPickerBody({
   triggerChildren,
   note,
   createDisabledReason,
+  openHeld = false,
 }: LabelPickerProps) {
   const repoLabels = useRepoLabels(repoPath, enabled, lens);
   const rule = labelForgeRule(useForgeStatus(repoPath).data);
@@ -138,11 +147,18 @@ function LabelPickerBody({
   const [open, setOpen] = useState(false);
   // Controlled: Base UI clears the input on every select in multiple mode.
   const [inputValue, setInputValue] = useState("");
-  // Selected names at open time, held until the popup unmounts: rows sort
-  // against this, so a toggle never moves a row while the popup shows. Null
-  // while closed, so rows sort against the live selection: Base UI indexes
-  // the selection on the closed list and keeps that index through the open.
+  // Selected names at open time, held until the popup unmounts: every re-take
+  // of the rows sorts against this, so a toggle never moves a row while the
+  // popup shows, not even at the next keystroke. Null while closed, so rows
+  // sort against the live selection: Base UI indexes the selection on the
+  // closed list and keeps that index through the open.
   const [snapshot, setSnapshot] = useState<ReadonlySet<string> | null>(null);
+  // The rows the popup lists (see `record` below): taken once it is open with
+  // the labels loaded, kept through the exit animation, and cleared when the
+  // popup unmounts or the labels read has no data.
+  const [rowRecord, setRowRecord] = useState<RowRecord | null>(null);
+  // Counts the form's own creates that landed: each one re-takes the rows.
+  const [landedCreates, setLandedCreates] = useState(0);
   const [view, setView] = useState<View>("list");
   const [formName, setFormName] = useState("");
   // The last create's failure, shown in the form; kept raw so a form taken
@@ -154,6 +170,13 @@ function LabelPickerBody({
   // `isPending`; the ref answers a second submit in the same tick.
   const [busy, setBusy] = useState<object | null>(null);
   const busyRef = useRef<object | null>(null);
+  // What this visit of the form sent (`formKey`), null until it sends: with
+  // `busy` set it marks the form's own create, and its failure shows only
+  // while the fields still read what was sent.
+  const [formSent, setFormSent] = useState<string | null>(null);
+  // The `formKey` of the form's fields as last committed, written by the form's
+  // layout effect; read only in effects.
+  const formLiveKey = useRef<string | null>(null);
   // The run a continuation may land in this form; gone once the form, the
   // popover or this body goes away.
   const runRef = useRef<object | null>(null);
@@ -190,23 +213,56 @@ function LabelPickerBody({
 
   // A reason that arrives while the form shows takes the form away: its
   // submit could only be refused. A create already sent settles first, and a
-  // failure the form shows leaves as a toast, whichever arrived first. Closed,
-  // the form only waits out the exit animation, and focus is the trigger's.
+  // failure the form still shows leaves as a toast, whichever arrived first;
+  // one its fields were edited away from is dropped. Closed, the form only
+  // waits out the exit animation, and focus is the trigger's.
   const takeFormAway = open && createHeld && view === "form" && busy === null;
   useLayoutEffect(() => {
     if (!takeFormAway) return;
-    if (formFailure !== null) toastError(formFailure.error);
+    // The form's layout effect ran first in this commit, so the key is current.
+    if (formFailure !== null && formSent === formLiveKey.current)
+      toastError(formFailure.error);
     setFormFailure(null);
     runRef.current = null;
     landing.current = "search";
     setView("list");
-  }, [takeFormAway, formFailure]);
+  }, [takeFormAway, formFailure, formSent]);
 
-  const hasData = repoLabels.data !== undefined;
-  const labels: RepoLabel[] = repoLabels.data ?? [];
+  const data = repoLabels.data;
+  const hasData = data !== undefined;
   const query = inputValue.trim();
+  // Base UI holds its highlight by row index, so a refetch landing while the
+  // popup shows must not move a row under it. The open popup lists a record
+  // of the labels, taken when they first load and re-taken only when the
+  // trimmed query changes (typing, where Base UI moves its highlight, and the
+  // create's landing, which sets the query itself) or the form's own create
+  // lands; it lasts until the popup unmounts. Checked state stays live.
+  let record = rowRecord;
+  if (!hasData) {
+    if (record !== null) {
+      record = null;
+      setRowRecord(null);
+    }
+  } else if (
+    open &&
+    (record === null ||
+      record.query !== query ||
+      record.landed !== landedCreates)
+  ) {
+    record = {
+      query,
+      landed: landedCreates,
+      labels: orderLabels(data, snapshot ?? selected),
+    };
+    setRowRecord(record);
+  }
+  const labels: RepoLabel[] =
+    record?.labels ?? (hasData ? orderLabels(data, snapshot ?? selected) : []);
   const formShowing = view === "form";
-  // "No exact match" is claimed only from a successful read.
+  // "No exact match" is claimed only from a successful read, against the
+  // listed rows, so the list holds still between keystrokes. Accepted limit: a
+  // name a refetch added since the last re-take is still offered, and the
+  // forge's refusal of the duplicate shows in the form.
   const canCreate =
     hasData &&
     query !== "" &&
@@ -216,13 +272,10 @@ function LabelPickerBody({
       rule,
     );
   const colorOf = new Map(labels.map((l) => [l.name, l.color]));
-  const items: PickerItem[] = orderLabels(labels, snapshot ?? selected).map(
-    (l) => ({
-      name: l.name,
-    }),
-  );
+  const items: PickerItem[] = labels.map((l) => ({ name: l.name }));
   if (canCreate) items.push({ name: query, create: true });
-  // Rebuilt from the host's set alone, so the Create sentinel is never selected.
+  // Rebuilt from the host's set alone, so the Create sentinel is never
+  // selected; over the listed rows, as the toggles read them.
   const value: PickerItem[] = labels
     .filter((l) => selected.has(l.name))
     .map((l) => ({ name: l.name }));
@@ -233,8 +286,17 @@ function LabelPickerBody({
     switch (true) {
       case !hasData:
         return emptyPickerCopy(repoLabels, LABELS_PICKER_COPY);
-      case labels.length === 0 && query === "":
-        return `${LABELS_PICKER_COPY.empty} ${LABELS_CREATE_HINT}`;
+      case labels.length === 0 && query === "": {
+        // emptyPickerCopy says "no labels" only while no later refresh has
+        // failed; the hint to create one shows only while a create isn't held
+        // (no write access) and the form could send it (online).
+        const line = emptyPickerCopy(repoLabels, LABELS_PICKER_COPY);
+        return line === LABELS_PICKER_COPY.empty &&
+          !createHeld &&
+          offlineHold === undefined
+          ? `${line} ${LABELS_CREATE_HINT}`
+          : line;
+      }
       case canCreate && !anyLabelMatches:
         return LABELS_NO_MATCH;
       default:
@@ -245,10 +307,24 @@ function LabelPickerBody({
   // its text renders only where "no match" is a fact about loaded labels.
   const noMatchText =
     !formShowing && hasData && query !== "" ? LABELS_NO_MATCH : null;
+  // The form's own create holds Escape and Cancel; one a close left running
+  // holds only the submit.
+  const ownPending = busy !== null && formSent !== null;
+  const footerKeys = (() => {
+    switch (true) {
+      case !formShowing:
+        return LABEL_KEYS_LIST;
+      case ownPending:
+        return ACT_PENDING_REASON;
+      default:
+        return LABEL_KEYS_FORM;
+    }
+  })();
 
   const openForm = (name: string) => {
     setFormName(name);
     setFormFailure(null);
+    setFormSent(null);
     setView("form");
     landing.current = "name";
   };
@@ -258,6 +334,11 @@ function LabelPickerBody({
     setView("list");
     landing.current = "search";
   };
+
+  // A run the form no longer owns (the popover closed under it) holds only the
+  // submit, so a form opened after it can still go back to the list.
+  const ownRunPending = () =>
+    busyRef.current !== null && busyRef.current === runRef.current;
 
   const handleOpenChange = (
     next: boolean,
@@ -270,11 +351,12 @@ function LabelPickerBody({
         details.cancel();
         return;
       }
-      // Escape in the form returns to the list, or holds while a create runs.
-      // A cancelled close still stops the key, so a host dialog never sees it.
+      // Escape in the form returns to the list, or holds while the form's own
+      // create runs. A cancelled close still stops the key, so a host dialog
+      // never sees it.
       if (formShowing && details.reason === "escape-key") {
         details.cancel();
-        if (busyRef.current === null) backToList();
+        if (!ownRunPending()) backToList();
         return;
       }
       // Base UI closes on Enter in the input when no row is highlighted (a
@@ -287,24 +369,32 @@ function LabelPickerBody({
         details.cancel();
         return;
       }
+    } else if (openHeld) {
+      // A key typed into the fading popup asks to open past the held trigger;
+      // the popup goes on unmounting and its unmount clears the typed value.
+      details.cancel();
+      return;
     }
     setOpen(next);
     if (next) {
       // A reopen before the popup unmounted keeps the order: Base UI restores
       // its highlight there by index, and re-indexes only after an unmount.
       setSnapshot((prev) => prev ?? new Set(selected));
-      // A reopen during the exit animation finds the old view still set.
-      resetView();
+      // A reopen during the exit animation finds the old view still set. A
+      // key typed into the fading search reopens it, and Base UI has already
+      // set the query plus that key, which stays.
+      if (details.reason === "input-change") setView("list");
+      else resetView();
     } else {
       runRef.current = null;
     }
     onOpenChange?.(next);
   };
 
-  // Runs at every open, which is what guarantees a fresh list view and query,
-  // and again once a closed popup has unmounted, so the closed state holds
-  // no stale query; neither runs at the close itself, so the exit animation
-  // keeps the filtered list or the form it closed on.
+  // Runs at every open but a typed reopen (which keeps the query Base UI just
+  // set), and again once a closed popup has unmounted, so the closed state
+  // holds no stale query; neither runs at the close itself, so the exit
+  // animation keeps the filtered list or the form it closed on.
   const resetView = () => {
     setView("list");
     setInputValue("");
@@ -316,15 +406,26 @@ function LabelPickerBody({
     busyRef.current = run;
     setBusy(run);
     runRef.current = run;
+    setFormSent(formKey(vars));
     setFormFailure(null);
     try {
       const label = await createLabel.mutateAsync(vars);
       if (runRef.current !== run) {
+        // The popup may still be open (an <Activity> hide took the form away
+        // mid-create): append, so no row moves and Create stops offering it.
+        setRowRecord((prev) =>
+          prev === null || prev.labels.some((l) => l.name === label.name)
+            ? prev
+            : { ...prev, labels: [...prev.labels, label] },
+        );
         toast.success(`Created label "${label.name}".`);
         return;
       }
       runRef.current = null;
       onToggle(label.name, true);
+      // The create hook wrote the label into the cached list before this
+      // resolved, so the re-take lists it.
+      setLandedCreates((n) => n + 1);
       setInputValue(label.name);
       setView("list");
       landing.current = "search";
@@ -373,6 +474,7 @@ function LabelPickerBody({
         if (o) return;
         resetView();
         setSnapshot(null);
+        setRowRecord(null);
       }}
       inputValue={inputValue}
       // A pick keeps the query: Base UI's clear after a select (`input-clear`
@@ -460,6 +562,8 @@ function LabelPickerBody({
             initialName={formName}
             rule={rule}
             busy={busy !== null}
+            ownPending={ownPending}
+            sentKey={formSent}
             offlineHold={offlineHold}
             error={
               formFailure === null
@@ -467,8 +571,9 @@ function LabelPickerBody({
                 : presentError(formFailure.error).summary
             }
             nameRef={nameRef}
+            liveKeyRef={formLiveKey}
             onCancel={() => {
-              if (busyRef.current === null) backToList();
+              if (!ownRunPending()) backToList();
             }}
             onSubmit={submitCreate}
           />
@@ -478,15 +583,16 @@ function LabelPickerBody({
           className="shrink-0 border-t px-2 py-1.5 text-[11px] text-muted-foreground"
         >
           {note ? <p>{note}</p> : null}
-          <p>{formShowing ? LABEL_KEYS_FORM : LABEL_KEYS_LIST}</p>
+          <p>{footerKeys}</p>
         </div>
       </ComboboxContent>
     </ComboboxPrimitive.Root>
   );
 }
 
-/** One `onToggle` per name whose membership changed, over the loaded names and
- *  the incoming selection; a selected name the list doesn't hold is left alone. */
+/** One `onToggle` per name whose membership changed, over the listed (held)
+ *  names and the incoming selection; a selected name the list doesn't hold is
+ *  left alone. */
 function emitLabelToggles(
   labels: RepoLabel[],
   next: PickerItem[],
@@ -498,6 +604,12 @@ function emitLabelToggles(
     const want = on.has(name);
     if (want !== selected.has(name)) onToggle(name, want);
   }
+}
+
+/** A create's fields as one comparable value: a form's failure belongs to the
+ *  fields it was sent with. */
+function formKey(vars: CreateLabelVars): string {
+  return JSON.stringify([vars.name, vars.color, vars.description]);
 }
 
 /** The swatch group counts as one stop: its tabbable radio, else its first. */
@@ -575,18 +687,28 @@ function LabelCreateForm({
   initialName,
   rule,
   busy,
+  ownPending,
+  sentKey,
   offlineHold,
   error,
   nameRef,
+  liveKeyRef,
   onCancel,
   onSubmit,
 }: {
   initialName: string;
   rule: LabelForgeRule;
+  /** Any create runs: holds the submit. */
   busy: boolean;
+  /** This form's own create runs: also holds Cancel. */
+  ownPending: boolean;
+  /** The `formKey` of what this form last sent; `error` belongs to it. */
+  sentKey: string | null;
   offlineHold: string | undefined;
   error: string | null;
   nameRef: RefObject<HTMLInputElement | null>;
+  /** Receives the fields' `formKey` at each commit, for the picker's effects. */
+  liveKeyRef: RefObject<string | null>;
   onCancel: () => void;
   onSubmit: (vars: CreateLabelVars) => void;
 }) {
@@ -598,7 +720,20 @@ function LabelCreateForm({
   const color = normalizeHex(hexText);
   const preset = presetForHex(color);
   const trimmed = name.trim();
+  const nameProblem = labelNameProblem(name);
   const github = rule === "github";
+  const vars: CreateLabelVars = {
+    name: trimmed,
+    color: color ?? "",
+    description: description.trim() === "" ? null : description.trim(),
+  };
+  // The fields are editable while a create runs, so a failure, late or not,
+  // shows only while they still read what was sent: an edit takes it away.
+  const liveKey = formKey(vars);
+  const shownError = error !== null && sentKey === liveKey ? error : null;
+  useLayoutEffect(() => {
+    liveKeyRef.current = liveKey;
+  });
   const holdReason = (() => {
     switch (true) {
       case busy:
@@ -607,6 +742,8 @@ function LabelCreateForm({
         return offlineHold;
       case trimmed === "":
         return "Enter a label name";
+      case nameProblem !== null:
+        return nameProblem;
       case color === null:
         return "Enter a six-digit hex color";
       default:
@@ -623,12 +760,9 @@ function LabelCreateForm({
   // Enter in a field submits past an aria-disabled button, so every hold is
   // re-checked here; the picker re-checks offline and a running create.
   const submit = () => {
-    if (busy || trimmed === "" || color === null) return;
-    onSubmit({
-      name: trimmed,
-      color,
-      description: description.trim() === "" ? null : description.trim(),
-    });
+    if (busy || trimmed === "" || nameProblem !== null || color === null)
+      return;
+    onSubmit(vars);
   };
 
   return (
@@ -644,6 +778,12 @@ function LabelCreateForm({
       }}
       onKeyDown={(e) => {
         if (fromOtherModal(e.target, e.currentTarget)) return;
+        // An Enter held on the Create row repeats into the new form: a repeat
+        // never submits, neither implicitly nor through Mod+Enter.
+        if (e.key === "Enter" && e.repeat) {
+          e.preventDefault();
+          return;
+        }
         if (eventToBinding(e) === "mod+enter") {
           e.preventDefault();
           submit();
@@ -667,10 +807,22 @@ function LabelCreateForm({
           id={`${id}-name`}
           value={name}
           onChange={(e) => setName(e.target.value)}
+          aria-invalid={nameProblem !== null ? true : undefined}
+          aria-describedby={
+            nameProblem !== null ? `${id}-name-hint` : undefined
+          }
           autoComplete="off"
           className="h-7 text-xs"
           data-label-form-stop=""
         />
+        {nameProblem !== null ? (
+          <p
+            id={`${id}-name-hint`}
+            className="text-[11px] text-muted-foreground"
+          >
+            {nameProblem}
+          </p>
+        ) : null}
       </div>
       <div className="flex flex-col gap-1">
         <Label id={`${id}-color`} className={CAPTION}>
@@ -754,16 +906,20 @@ function LabelCreateForm({
         />
       </div>
       {/* Mounted before its text, so the failure is announced. */}
-      <p role="status" className="text-[11px] text-destructive">
-        {error}
+      <p
+        id={`${id}-error`}
+        role="status"
+        className="text-[11px] text-destructive"
+      >
+        {shownError}
       </p>
       <div className="flex justify-end gap-1.5">
         <DisabledReasonButton
           type="button"
           variant="outline"
           size="sm"
-          disabled={busy}
-          reason={busy ? ACT_PENDING_REASON : undefined}
+          disabled={ownPending}
+          reason={ownPending ? ACT_PENDING_REASON : undefined}
           onClick={onCancel}
           data-label-form-stop=""
         >
@@ -774,6 +930,7 @@ function LabelCreateForm({
           size="sm"
           disabled={holdReason !== undefined}
           reason={holdReason}
+          aria-describedby={shownError !== null ? `${id}-error` : undefined}
           data-label-form-stop=""
         >
           Create label

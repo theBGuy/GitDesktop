@@ -19,7 +19,10 @@ import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Button } from "@/components/ui/button";
 import { LabelPicker } from "@/features/conversations/LabelPicker";
-import { LABEL_CREATE_NEEDS_WRITE } from "@/features/conversations/label-picker-model";
+import {
+  LABEL_CREATE_NEEDS_WRITE,
+  LABEL_NAME_INVALID,
+} from "@/features/conversations/label-picker-model";
 import { offlinePendingMessage } from "@/features/conversations/remote-section-state";
 import { forgeCreateLabel, forgeRepoLabels, forgeStatus } from "@/lib/git/api";
 import {
@@ -201,6 +204,9 @@ async function openPicker(
 
 const search = (popup: HTMLElement) =>
   within(popup).getByRole("combobox", { name: "Search labels" });
+
+const createRowIn = (popup: HTMLElement, name: string) =>
+  within(popup).getByRole("option", { name: `Create label "${name}"` });
 
 const optionNames = (popup: HTMLElement) =>
   within(popup)
@@ -487,6 +493,203 @@ describe("label picker, highlight on open", () => {
       highlighted(again),
       "the highlighted row is the first selected one",
     ).toBe("bug");
+  });
+});
+
+/** Six labels in the forge's order, `docs` selected so selected-first is in
+ *  play; `api` and `auth`, when a refetch adds them, sort above every row. */
+const SIX = ["bug", "build", "docs", "enhancement", "question", "wontfix"];
+
+/** Delivers a refetch's answer through the labels entry the picker reads, and
+ *  waits out react-query's notify batch (a zero timeout), so the picker has
+ *  rendered the answer before the caller reads the rows. */
+async function refetchAnswers(client: QueryClient, names: string[]) {
+  await act(async () => {
+    client.setQueryData(
+      LABELS_KEY,
+      names.map((n) => lbl(n)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+/** Arrows down until `name` is the highlighted row. */
+async function arrowTo(
+  user: ReturnType<typeof userEvent.setup>,
+  popup: HTMLElement,
+  name: string,
+) {
+  for (let i = 0; i < 10 && highlighted(popup) !== name; i += 1)
+    await user.keyboard("{ArrowDown}");
+  expect(highlighted(popup)).toBe(name);
+}
+
+describe("label picker, rows held while open", () => {
+  it("a refetch adding a label above the highlighted row moves nothing, and Enter toggles that row", async () => {
+    const { user, client, onToggle } = setup({
+      labels: SIX.map((n) => lbl(n)),
+      initial: ["docs"],
+    });
+    const popup = await openPicker(user);
+    await arrowTo(user, popup, "build");
+    const before = optionNames(popup);
+    await refetchAnswers(client, ["api", ...SIX]);
+    expect(optionNames(popup), "the refetch lists no new row").toEqual(before);
+    expect(highlighted(popup), "the highlight stays on build").toBe("build");
+    await user.keyboard("{Enter}");
+    expect(
+      onToggle,
+      "Enter toggles the highlighted label",
+    ).toHaveBeenCalledWith("build", true);
+    expect(onToggle).toHaveBeenCalledTimes(1);
+  });
+
+  it("with a typed query, a refetch adding a match above the highlighted row moves nothing", async () => {
+    const { user, client, onToggle } = setup({
+      labels: SIX.map((n) => lbl(n)),
+      initial: ["docs"],
+    });
+    const popup = await openPicker(user);
+    await user.type(search(popup), "u");
+    const rows = ["bug", "build", "question", 'Create label "u"'];
+    expect(optionNames(popup)).toEqual(rows);
+    await arrowTo(user, popup, "build");
+    await refetchAnswers(client, ["auth", ...SIX]);
+    expect(optionNames(popup), "the refetch lists no new row").toEqual(rows);
+    expect(highlighted(popup), "the highlight stays on build").toBe("build");
+    await user.keyboard("{Enter}");
+    expect(
+      onToggle,
+      "Enter toggles the highlighted label",
+    ).toHaveBeenCalledWith("build", true);
+    expect(onToggle).toHaveBeenCalledTimes(1);
+  });
+
+  it("a refetch removing a label above the highlighted row keeps that row, and Enter toggles it", async () => {
+    const { user, client, onToggle } = setup({
+      labels: SIX.map((n) => lbl(n)),
+      initial: ["docs"],
+    });
+    const popup = await openPicker(user);
+    await arrowTo(user, popup, "build");
+    const before = optionNames(popup);
+    await refetchAnswers(
+      client,
+      SIX.filter((n) => n !== "bug"),
+    );
+    expect(optionNames(popup), "the removed label keeps its row").toEqual(
+      before,
+    );
+    await user.keyboard("{Enter}");
+    expect(
+      onToggle,
+      "Enter toggles the highlighted label",
+    ).toHaveBeenCalledWith("build", true);
+    expect(onToggle).toHaveBeenCalledTimes(1);
+  });
+
+  it("a label a refetch added shows at the next query change and at the next open", async () => {
+    const { user, client } = setup({
+      labels: SIX.map((n) => lbl(n)),
+      initial: ["docs"],
+    });
+    const popup = await openPicker(user);
+    await refetchAnswers(client, ["api", ...SIX]);
+    expect(optionNames(popup)).not.toContain("api");
+    await user.type(search(popup), "a");
+    expect(optionNames(popup), "the keystroke lists the new label").toContain(
+      "api",
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Labels" })).toBeNull(),
+    );
+    const again = await openPicker(user);
+    expect(optionNames(again), "the next open lists it in order").toEqual([
+      "docs",
+      "api",
+      ...SIX.filter((n) => n !== "docs"),
+    ]);
+  });
+
+  it("the no-match line describes the listed rows until the query changes", async () => {
+    const { user, client } = setup({
+      labels: SIX.map((n) => lbl(n)),
+      initial: ["docs"],
+    });
+    const popup = await openPicker(user);
+    await user.type(search(popup), "api");
+    expect(await within(popup).findByText("No matching labels")).toBeTruthy();
+    await refetchAnswers(client, ["api", ...SIX]);
+    expect(
+      within(popup).queryByText("No matching labels"),
+      "the line still shows after a refetch adds a match",
+    ).not.toBeNull();
+    expect(optionNames(popup)).toEqual(['Create label "api"']);
+    await user.keyboard("{Backspace}");
+    expect(optionNames(popup)).toContain("api");
+    await waitFor(() =>
+      expect(within(popup).queryByText("No matching labels")).toBeNull(),
+    );
+  });
+
+  it("a keystroke that leaves the trimmed query unchanged keeps the rows", async () => {
+    const { user, client } = setup({
+      labels: SIX.map((n) => lbl(n)),
+      initial: ["docs"],
+    });
+    const popup = await openPicker(user);
+    await user.type(search(popup), "b");
+    const before = optionNames(popup);
+    await refetchAnswers(client, ["api", "bat", ...SIX]);
+    await user.type(search(popup), " ");
+    expect(search(popup)).toHaveValue("b ");
+    expect(optionNames(popup), "a trailing space re-takes nothing").toEqual(
+      before,
+    );
+  });
+
+  it("a toggle keeps its row through the next keystrokes", async () => {
+    const { user } = setup({
+      labels: [lbl("a"), lbl("b"), lbl("c")],
+      initial: ["c"],
+    });
+    const popup = await openPicker(user);
+    await user.click(within(popup).getByRole("option", { name: "b" }));
+    await user.type(search(popup), "x{Backspace}");
+    expect(
+      optionNames(popup),
+      "a re-take sorts against the selection at open",
+    ).toEqual(["c", "a", "b"]);
+  });
+
+  it("rows appear when the first answer lands while the popup shows", async () => {
+    const { user, client } = setup({ labels: "pending" });
+    const popup = await openPicker(user);
+    expect(optionNames(popup)).toEqual([]);
+    await refetchAnswers(client, ["bug", "docs"]);
+    await waitFor(() => expect(optionNames(popup)).toEqual(["bug", "docs"]));
+  });
+
+  it("a retry after a failed first read shows the rows", async () => {
+    const { user, client } = setup({ labels: "fail" });
+    const popup = await openPicker(user);
+    await within(popup).findByText("Couldn't load labels.");
+    vi.mocked(forgeRepoLabels).mockResolvedValue([lbl("bug"), lbl("docs")]);
+    await act(() => client.refetchQueries({ queryKey: LABELS_KEY }));
+    await waitFor(() => expect(optionNames(popup)).toEqual(["bug", "docs"]));
+  });
+
+  it("an empty repository's hint describes the listed rows until the query changes", async () => {
+    const { user, client } = setup({ labels: [] });
+    const popup = await openPicker(user);
+    const hint = "This repository has no labels. Type a name to create one.";
+    expect(await within(popup).findByText(hint)).toBeTruthy();
+    await refetchAnswers(client, ["bug"]);
+    expect(optionNames(popup), "the refetch lists no row").toEqual([]);
+    expect(within(popup).getByText(hint)).toBeTruthy();
+    await user.type(search(popup), "b");
+    expect(optionNames(popup)).toEqual(["bug", 'Create label "b"']);
   });
 });
 
@@ -796,6 +999,41 @@ describe("label picker, Create row", () => {
     expect(within(popup).getByText("No matching labels")).toBeTruthy();
   });
 
+  it("an empty repository read before going offline gives no hint to create", async () => {
+    onlineManager.setOnline(false);
+    const { user } = setup({ labels: [] });
+    const popup = await openPicker(user);
+    expect(
+      await within(popup).findByText("This repository has no labels."),
+    ).toBeTruthy();
+    expect(within(popup).queryByText(/create one/)).toBeNull();
+  });
+
+  it("an empty repository with Create held says only that it has no labels", async () => {
+    const { user } = setup({
+      labels: [],
+      createDisabledReason: LABEL_CREATE_NEEDS_WRITE,
+    });
+    const popup = await openPicker(user);
+    expect(
+      await within(popup).findByText("This repository has no labels."),
+    ).toBeTruthy();
+    expect(within(popup).queryByText(/create one/)).toBeNull();
+  });
+
+  it("a failed refresh over an empty list says it couldn't load, not that there are none", async () => {
+    const { user, client } = setup({ labels: [] });
+    vi.mocked(forgeRepoLabels).mockRejectedValue({ kind: "gh", message: "x" });
+    await client
+      .refetchQueries({ queryKey: LABELS_KEY })
+      .catch(() => undefined);
+    const popup = await openPicker(user);
+    expect(
+      await within(popup).findByText("Couldn't load labels."),
+    ).toBeTruthy();
+    expect(within(popup).queryByText(/no labels/)).toBeNull();
+  });
+
   it("a failed refetch over loaded labels keeps the rows and the Create row", async () => {
     const { user, client } = setup();
     vi.mocked(forgeRepoLabels).mockRejectedValue({ kind: "gh", message: "x" });
@@ -948,6 +1186,30 @@ describe("label picker, held Create row", () => {
       "the failure the removed form showed goes to one toast",
     ).toHaveBeenCalledTimes(1);
     expect(onToggle).not.toHaveBeenCalled();
+  });
+
+  it("a failure the fields were edited away from is dropped when the reason arrives", async () => {
+    vi.mocked(forgeCreateLabel).mockRejectedValue({
+      kind: "gh",
+      message: DUPLICATE,
+    });
+    const { user, setReason } = setup();
+    const popup = await openPicker(user);
+    const name = await openForm(user, popup);
+    await user.click(
+      within(popup).getByRole("button", { name: "Create label" }),
+    );
+    expect(await within(popup).findByText(DUPLICATE)).toBeTruthy();
+    await user.type(name, "-two");
+    expect(within(popup).queryByText(DUPLICATE)).toBeNull();
+    setReason(LABEL_CREATE_NEEDS_WRITE);
+    await waitFor(() =>
+      expect(within(popup).queryByLabelText("Name")).toBeNull(),
+    );
+    expect(
+      toast.error,
+      "no toast for a failure no longer shown",
+    ).not.toHaveBeenCalled();
   });
 
   it("a reason arriving during the exit animation leaves focus on the trigger", async () => {
@@ -1115,6 +1377,27 @@ describe("label picker, create form", () => {
     ).toHaveAttribute("aria-selected", "true");
   });
 
+  it("an Enter held on the Create row never submits the new form; a fresh Enter does", async () => {
+    // Never settles, so a create a repeat sent would keep the form showing.
+    vi.mocked(forgeCreateLabel).mockReturnValue(new Promise(() => undefined));
+    const { user } = setup();
+    const popup = await openPicker(user);
+    await user.type(search(popup), "needs");
+    // The first keydown picks the Create row; the repeats land on Name.
+    await user.keyboard("{Enter>3}");
+    expect(within(popup).getByLabelText("Name")).toHaveFocus();
+    // The mutation calls the api a few microtasks after the submit.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(
+      forgeCreateLabel,
+      "an auto-repeated Enter sends no create",
+    ).not.toHaveBeenCalled();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(forgeCreateLabel).toHaveBeenCalledTimes(1));
+  });
+
   it("after a success, Down and Enter toggle a shown row and never reopen the form", async () => {
     vi.mocked(forgeCreateLabel).mockResolvedValue(lbl("needs", "6e7781"));
     const { user, onToggle } = setup({
@@ -1198,6 +1481,135 @@ describe("label picker, create form", () => {
     );
   });
 
+  it("a create left running by a close holds only the submit of a later form", async () => {
+    const run = deferred<RepoLabel>();
+    vi.mocked(forgeCreateLabel).mockReturnValue(run.promise);
+    const { user } = setup();
+    const popup = await openPicker(user);
+    await openForm(user, popup);
+    await user.click(
+      within(popup).getByRole("button", { name: "Create label" }),
+    );
+    await user.click(document.body);
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Labels" })).toBeNull(),
+    );
+    const again = await openPicker(user);
+    await openForm(user, again, "other");
+    expect(
+      within(again).getByRole("button", { name: "Create label" }),
+      "a duplicate create still can't start",
+    ).toHaveAttribute("aria-disabled", "true");
+    expect(
+      within(again).getByRole("button", { name: "Cancel" }),
+    ).not.toHaveAttribute("aria-disabled", "true");
+    expect(
+      within(again).getByText("Esc returns to the list."),
+      "Escape works here, so the footer says so",
+    ).toBeTruthy();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(within(again).queryByLabelText("Name")).toBeNull(),
+    );
+    expect(search(again)).toHaveValue("other");
+    await user.click(createRowIn(again, "other"));
+    await within(again).findByLabelText("Name");
+    await user.click(within(again).getByRole("button", { name: "Cancel" }));
+    expect(within(again).queryByLabelText("Name")).toBeNull();
+    run.resolve(lbl("needs"));
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+  });
+
+  it("a comma in the name shows why and holds the submit", async () => {
+    const { user } = setup();
+    const popup = await openPicker(user);
+    const name = await openForm(user, popup);
+    await user.type(name, ",x");
+    expect(name).toHaveAttribute("aria-invalid", "true");
+    expect(name).toHaveAccessibleDescription(LABEL_NAME_INVALID);
+    const submit = within(popup).getByRole("button", { name: "Create label" });
+    expect(submit).toHaveAttribute("aria-disabled", "true");
+    expect(submit).toHaveAccessibleDescription(LABEL_NAME_INVALID);
+    await user.click(name);
+    await user.keyboard("{Enter}");
+    // The submit chord calls the form's submit directly, past the held button.
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(forgeCreateLabel).not.toHaveBeenCalled();
+  });
+
+  it("a failed create's line describes the submit", async () => {
+    vi.mocked(forgeCreateLabel).mockRejectedValue({
+      kind: "gh",
+      message: DUPLICATE,
+    });
+    const { user } = setup();
+    const popup = await openPicker(user);
+    await openForm(user, popup);
+    const submit = within(popup).getByRole("button", { name: "Create label" });
+    expect(submit).not.toHaveAccessibleDescription(DUPLICATE);
+    await user.click(submit);
+    expect(await within(popup).findByText(DUPLICATE)).toBeTruthy();
+    expect(submit).toHaveAccessibleDescription(DUPLICATE);
+  });
+
+  it.each(["Name", "Hex", "Description (optional)"])(
+    "editing the %s field takes a failure away",
+    async (field) => {
+      vi.mocked(forgeCreateLabel).mockRejectedValue({
+        kind: "gh",
+        message: DUPLICATE,
+      });
+      const { user } = setup();
+      const popup = await openPicker(user);
+      await openForm(user, popup);
+      const submit = within(popup).getByRole("button", {
+        name: "Create label",
+      });
+      await user.click(submit);
+      expect(await within(popup).findByText(DUPLICATE)).toBeTruthy();
+      await user.type(within(popup).getByLabelText(field), "1");
+      expect(within(popup).queryByText(DUPLICATE)).toBeNull();
+      expect(submit).not.toHaveAccessibleDescription(
+        expect.stringContaining(DUPLICATE),
+      );
+    },
+  );
+
+  it("a failure settling after the name changed is not shown against the new name", async () => {
+    const run = deferred<RepoLabel>();
+    vi.mocked(forgeCreateLabel).mockReturnValue(run.promise);
+    const { user } = setup();
+    const popup = await openPicker(user);
+    const name = await openForm(user, popup);
+    await user.click(
+      within(popup).getByRole("button", { name: "Create label" }),
+    );
+    await user.type(name, "-two");
+    await act(async () => run.reject({ kind: "gh", message: DUPLICATE }));
+    await waitFor(() =>
+      expect(
+        within(popup).getByRole("button", { name: "Create label" }),
+      ).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(within(popup).queryByText(DUPLICATE)).toBeNull();
+  });
+
+  it("while the form's own create runs, the footer gives no Escape hint", async () => {
+    const run = deferred<RepoLabel>();
+    vi.mocked(forgeCreateLabel).mockReturnValue(run.promise);
+    const { user } = setup();
+    const popup = await openPicker(user);
+    await openForm(user, popup);
+    expect(within(popup).getByText("Esc returns to the list.")).toBeTruthy();
+    await user.click(
+      within(popup).getByRole("button", { name: "Create label" }),
+    );
+    expect(within(popup).queryByText("Esc returns to the list.")).toBeNull();
+    run.reject({ kind: "gh", message: DUPLICATE });
+    expect(await within(popup).findByText(DUPLICATE)).toBeTruthy();
+    expect(within(popup).getByText("Esc returns to the list.")).toBeTruthy();
+  });
+
   it("offline holds the submit with its reason", async () => {
     onlineManager.setOnline(false);
     const { user } = setup();
@@ -1230,6 +1642,28 @@ describe("label picker, closing", () => {
     expect(within(again).queryByLabelText("Name")).toBeNull();
     expect(search(again)).toHaveValue("");
     expect(optionNames(again)).toEqual(["bug", "docs", "enhancement"]);
+  });
+
+  it("a key typed during the exit animation reopens with the query plus that key", async () => {
+    const { user } = setup();
+    const popup = await openPicker(user);
+    await user.type(search(popup), "en");
+    const trigger = screen.getByRole("combobox", { name: "Edit labels" });
+    const exit = holdExitAnimations();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("aria-expanded", "false"),
+    );
+    expect(search(popup), "the fading search keeps focus").toHaveFocus();
+    await user.keyboard("h");
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("aria-expanded", "true"),
+    );
+    expect(search(popup), "the typed key is kept").toHaveValue("enh");
+    expect(optionNames(popup)).toEqual(["enhancement", 'Create label "enh"']);
+    await exit.finish();
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(search(popup)).toHaveValue("enh");
   });
 });
 
@@ -1304,11 +1738,16 @@ describe("label picker, created labels in the query layer", () => {
     );
     await waitFor(() => expect(search(popup)).toHaveFocus());
     await client.invalidateQueries({ queryKey: LABELS_KEY, exact: true });
+    // A query change re-takes the held rows from the refetched answer.
+    await user.keyboard("{Backspace}");
+    expect(
+      optionNames(popup),
+      "rows re-taken after the refetch list the label",
+    ).toContain("needs");
     expect(
       client.getQueryData<RepoLabel[]>(LABELS_KEY)?.map((l) => l.name),
       "a read answering without the label still lists it",
     ).toEqual(["bug", "needs"]);
-    expect(optionNames(popup)).toContain("needs");
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(Date.now() + CREATED_LABEL_TTL_MS + 1);
     await client.invalidateQueries({ queryKey: LABELS_KEY, exact: true });
@@ -1325,7 +1764,7 @@ describe("label picker, create hook", () => {
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
 
-  it("a create with no cached list re-reads it instead of writing one", async () => {
+  it("a create with no cached list invalidates it, writes none, and the next read lists the label", async () => {
     vi.mocked(forgeCreateLabel).mockResolvedValue(lbl("needs"));
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -1437,6 +1876,11 @@ describe("label picker, late settles", () => {
     const shown = await screen.findByRole("dialog", { name: "Labels" });
     expect(within(shown).queryByLabelText("Name")).toBeNull();
     expect(selectedText()).toBe("");
+    expect(search(shown)).toHaveValue("needs");
+    expect(
+      optionNames(shown),
+      "the held rows list the created label, and Create no longer offers it",
+    ).toEqual(["needs"]);
   });
 
   it("a create settling after the popover closed lands nothing", async () => {

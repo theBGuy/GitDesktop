@@ -8447,9 +8447,11 @@ pub async fn gh_label_create(
     label_create_outcome(out.code, &out.stdout_lossy(), &out.stderr, &color, &slug)
 }
 
-/// A label create's answer. Refusals are told apart by GitHub's error code and the HTTP
-/// status, never by wording; rate-limit evidence outranks the 403 arm, since GitHub
-/// answers a limit with 403 too. The reply's `node_id` is the label's GraphQL id.
+/// A label create's answer. A duplicate is told by GitHub's error code in the reply
+/// (`already_exists`), a missing permission or repository by the HTTP status gh prints
+/// on stderr (403, 404), and a rate limit by the shared gh rate-limit matcher, which
+/// runs before the 403 arm since GitHub answers a limit with 403 too. The reply's
+/// `node_id` is the label's GraphQL id.
 fn label_create_outcome(
     code: i32,
     stdout: &str,
@@ -13536,9 +13538,10 @@ fn pr_create_label_routes(labels: &[String]) -> (&[String], Option<serde_json::V
 const PR_NUMBER_UNREAD_LABELS: &str =
     "The new pull request's number couldn't be read from gh's output, so its labels weren't applied.";
 
-/// Adds labels to a created pull request through the REST labels endpoint; a timeout
-/// reads as may-have-landed. The endpoint creates a name the repository lacks (color
-/// `ededed`) and applies it, where `--add-label` refuses one (measured on github.com).
+/// Adds labels to a created pull request through the REST labels endpoint, through
+/// [`run_gh_api_write_json`]: both streams on a refusal, a timeout read as
+/// may-have-landed. The endpoint creates a name the repository lacks (color `ededed`)
+/// and applies it, where `--add-label` refuses one (measured on github.com).
 async fn gh_pr_add_labels(
     repo_path: &str,
     slug: &str,
@@ -13552,14 +13555,7 @@ async fn gh_pr_add_labels(
         return Err(AppError::Gh(PR_NUMBER_UNREAD_LABELS.into()));
     }
     let endpoint = format!("repos/{slug}/issues/{number}/labels");
-    run_gh_input(
-        Some(repo_path),
-        &["api", "--method", "POST", &endpoint, "--input", "-"],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
-    )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    run_gh_api_write_json(repo_path, "POST", &endpoint, &body.to_string()).await?;
     Ok(())
 }
 
@@ -24303,5 +24299,89 @@ mod repo_label_tests {
             sent.extend(rest);
         }
         assert_eq!(sent, mixed);
+    }
+
+    /// Neither arm before the write reaches gh: the repository folder doesn't exist, so a
+    /// spawn would fail with another error.
+    #[tokio::test]
+    async fn gh_pr_add_labels_sends_nothing_without_a_body_or_a_number() {
+        let body = Some(serde_json::json!({ "labels": ["say \"hi\""] }));
+        let r = gh_pr_add_labels("/no/such/repo", "o/r", 7, None).await;
+        assert!(r.is_ok(), "{r:?}");
+        let r = gh_pr_add_labels("/no/such/repo", "o/r", 0, body).await;
+        assert!(
+            matches!(&r, Err(AppError::Gh(m)) if m == PR_NUMBER_UNREAD_LABELS),
+            "{r:?}"
+        );
+    }
+
+    /// The REST label add runs through the write helper that keeps both streams and hedges
+    /// a timeout, through no other `run_gh…` runner, and hands the helper's error back.
+    #[test]
+    fn gh_pr_add_labels_writes_through_the_hedging_json_helper() {
+        use crate::source_scan::{flips, Kind, Scan};
+        const HELPER: &str = "run_gh_api_write_json";
+        let name = "gh_pr_add_labels";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        fn holds(scan: &Scan) -> Result<(), String> {
+            let writes = scan.calls(HELPER);
+            let Some(write) = writes.first().filter(|_| writes.len() == 1) else {
+                return Err(format!("not one `{HELPER}` call"));
+            };
+            let runners = scan.reach("");
+            if let Some(other) = runners
+                .iter()
+                .find(|c| c.name().starts_with("run_gh") && c.name() != HELPER)
+            {
+                return Err(format!("a `{}` call", other.name()));
+            }
+            let awaited = write.parent().filter(|p| p.kind() == Kind::Await);
+            let propagated = awaited.is_some_and(|a| {
+                a.parent()
+                    .is_some_and(|p| matches!(p.kind(), Kind::Try | Kind::Return))
+                    || scan.stmts().last().is_some_and(|tail| tail.at() == a.at())
+            });
+            if !propagated {
+                return Err(format!("the `{HELPER}` result is not propagated"));
+            }
+            Ok(())
+        }
+        let scan = Scan::body(name, &body);
+        assert_eq!(holds(&scan), Ok(()));
+        let write = "    run_gh_api_write_json(repo_path, \"POST\", &endpoint, &body.to_string()).await?;\n";
+        let second = body.replacen(
+            write,
+            &format!(
+                "{write}    run_gh_raw_in_dir(repo_path, std::path::Path::new(repo_path), &[], \"\", GH_NETWORK_TIMEOUT).await?;\n"
+            ),
+            1,
+        );
+        flips(
+            &holds,
+            &scan,
+            &second,
+            "a second write",
+            "a `run_gh_raw_in_dir` call",
+        );
+        let swapped = body.replacen("run_gh_api_write_json(", "run_gh_input(", 1);
+        flips(
+            &holds,
+            &scan,
+            &swapped,
+            "a stderr-only runner",
+            "not one `run_gh_api_write_json` call",
+        );
+        let discarded = body.replacen(
+            write,
+            "    let _ = run_gh_api_write_json(repo_path, \"POST\", &endpoint, &body.to_string()).await;\n",
+            1,
+        );
+        flips(
+            &holds,
+            &scan,
+            &discarded,
+            "a discarded result",
+            "the `run_gh_api_write_json` result is not propagated",
+        );
     }
 }

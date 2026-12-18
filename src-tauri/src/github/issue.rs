@@ -662,10 +662,11 @@ pub(crate) fn issue_followup_payload(
     (!payload.is_empty()).then_some(serde_json::Value::Object(payload))
 }
 
-/// One result for the two follow-up calls: both causes, the PATCH's first, joined by a
-/// line break (a cause can itself span lines).
-pub(crate) fn fold_followup(patch: AppResult<()>, set_type: AppResult<()>) -> AppResult<()> {
-    match (patch, set_type) {
+/// One result for a create's two follow-up calls, both causes joined by a line break (a
+/// cause can itself span lines) with `first`'s ahead: the issue create's PATCH before
+/// its type edit, and the pull request create's `gh pr edit` before its REST label add.
+pub(crate) fn fold_followup(first: AppResult<()>, second: AppResult<()>) -> AppResult<()> {
+    match (first, second) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
         (Err(p), Err(t)) => Err(AppError::Gh(format!("{p}\n{t}"))),

@@ -16,6 +16,7 @@ import {
   extractPrDraft,
   needsStructuredLabelPick,
   promptFileList,
+  promptLabels,
 } from "@/lib/ai/prompt";
 import { isCliProvider } from "@/lib/ai/providers";
 import type { AiSettings, PromptProvider } from "@/lib/ai/types";
@@ -159,24 +160,38 @@ interface RunFromDiffOptions {
   range?: (wait: InputWait) => Promise<PrRangeAnswer>;
 }
 
+/** The structured pick's choices: the labels its prompt lists (`promptLabels`),
+ *  one spelling per name ignoring case, keyed by the lowercased name, and the
+ *  output schema whose enum holds exactly those; null when there are none. */
+export function labelPickChoices(availableLabels: AvailableLabel[]) {
+  const canonical = new Map<string, string>();
+  for (const l of promptLabels(availableLabels)) {
+    const name = l.name.trim();
+    if (!canonical.has(name.toLowerCase()))
+      canonical.set(name.toLowerCase(), name);
+  }
+  const names = [...canonical.values()];
+  if (names.length === 0) return null;
+  return {
+    canonical,
+    schema: z.object({ labels: z.array(z.enum(names)) }),
+  };
+}
+
 /** One structured-output call choosing labels for a finished draft, from its title
  *  and body only, on the model the draft was written with. The schema's enum keeps
- *  the answer inside the repo's set; names still validate case-insensitively into
- *  the repo's casing, as the text path does. Throws on any provider failure. */
+ *  the answer inside the labels its prompt lists; names still validate
+ *  case-insensitively into the repo's casing, as the text path does. Throws on any
+ *  provider failure. */
 async function pickLabelsStructured(
   ai: AiSettings,
   draft: { title: string; body: string },
   availableLabels: AvailableLabel[],
   abortSignal: AbortSignal,
 ): Promise<string[]> {
-  const canonical = new Map<string, string>();
-  for (const l of availableLabels) {
-    const name = l.name.trim();
-    if (name && !canonical.has(name.toLowerCase()))
-      canonical.set(name.toLowerCase(), name);
-  }
-  const names = [...canonical.values()];
-  if (names.length === 0) return [];
+  const choices = labelPickChoices(availableLabels);
+  if (choices === null) return [];
+  const { canonical, schema } = choices;
   const { system, prompt } = buildPrLabelFallbackPrompt({
     title: draft.title,
     body: draft.body,
@@ -187,9 +202,7 @@ async function pickLabelsStructured(
     system,
     prompt,
     abortSignal,
-    output: Output.object({
-      schema: z.object({ labels: z.array(z.enum(names)) }),
-    }),
+    output: Output.object({ schema }),
   });
   const picked: string[] = [];
   for (const raw of result.output.labels) {

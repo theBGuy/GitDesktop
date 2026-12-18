@@ -4534,8 +4534,11 @@ pub async fn forge_repo_labels(
 /// label name could hold.
 pub(crate) const LABEL_EXISTS: &str = "A label with that name already exists.";
 
-/// A label create's inputs, checked before any spawn: the name trimmed and required,
-/// the color exactly six ASCII hex digits without `#`, and a blank description dropped.
+/// A label create's inputs, checked before any spawn: the name trimmed, required and
+/// free of commas, control characters and the Unicode line and paragraph separators
+/// (GitHub refuses a comma with no message, GitLab accepts a line break, and either
+/// would break a `Labels: a, b` line), the color exactly six ASCII hex digits without
+/// `#`, and a blank description dropped.
 pub(crate) fn label_create_input(
     name: &str,
     color: &str,
@@ -4544,6 +4547,14 @@ pub(crate) fn label_create_input(
     let name = name.trim();
     if name.is_empty() {
         return Err(AppError::InvalidArgument("a label name is required".into()));
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, ',' | '\u{2028}' | '\u{2029}') || c.is_control())
+    {
+        return Err(AppError::InvalidArgument(
+            "a label name can't contain a comma, a line break or other control characters".into(),
+        ));
     }
     if color.len() != 6 || !color.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(AppError::InvalidArgument(
@@ -10985,15 +10996,34 @@ mod tests {
             label_create_input("  bug  ", "D73a4A", Some("  ")).unwrap(),
             ("bug".to_string(), "D73a4A".to_string(), None)
         );
+        let name = "@team \"q\" \\ no-break \u{1F41B}";
         let text = "@team \"q\" \\ line\nbreak \u{1F41B}";
         assert_eq!(
-            label_create_input(text, "d73a4a", Some(&format!(" {text} "))).unwrap(),
+            label_create_input(name, "d73a4a", Some(&format!(" {text} "))).unwrap(),
             (
-                text.to_string(),
+                name.to_string(),
                 "d73a4a".to_string(),
                 Some(text.to_string())
-            )
+            ),
+            "a description may hold a line break"
         );
+        let unsplittable =
+            "a label name can't contain a comma, a line break or other control characters";
+        for name in [
+            "a,b",
+            "bug,",
+            "line\nbreak",
+            "line\r\nbreak",
+            "cr\ronly",
+            "tab\there",
+            "nul\0x",
+            "del\u{7f}x",
+            "c1\u{85}x",
+            "ls\u{2028}x",
+            "ps\u{2029}x",
+        ] {
+            assert_eq!(refused_input(name, "d73a4a"), unsplittable, "{name:?}");
+        }
         for description in [None, Some(""), Some(" \t ")] {
             assert_eq!(
                 label_create_input("bug", "D73A4A", description).unwrap().2,
@@ -11007,6 +11037,77 @@ mod tests {
         // The last has six characters, one of them a non-ASCII digit.
         for color in ["#d73a4a", "d73a4", "d73a4a0", "gggggg", "", "d73a4\u{0663}"] {
             assert_eq!(refused_input("bug", color), bad_color, "{color:?}");
+        }
+    }
+
+    /// The command checks its inputs before any other call, the provider detection
+    /// included: `detect_non_github` reads a failed repository read as GitHub, so only the
+    /// source order shows a detection moved above the check.
+    #[test]
+    fn forge_create_label_checks_its_inputs_before_any_other_call() {
+        fn checks_first(scan: &Scan) -> Result<(), String> {
+            let checks = scan.calls("label_create_input");
+            let Some(check) = checks.first().filter(|_| checks.len() == 1) else {
+                return Err("not one `label_create_input` call".into());
+            };
+            let start = check.at().start;
+            match scan.reach("").iter().find(|c| c.at().start < start) {
+                Some(early) => Err(format!("`{}` precedes the input check", early.name())),
+                None => Ok(()),
+            }
+        }
+        let scan = Scan::of_fn("forge/mod.rs", include_str!("mod.rs"), "forge_create_label");
+        assert_eq!(checks_first(&scan), Ok(()));
+        let body = open_text(&scan);
+        let check = "    let (name, color, description) = label_create_input(&name, &color, description.as_deref())?;\n";
+        let detected = body.replacen(
+            &format!("{check}    match detect_non_github(&repo_path).await {{"),
+            &format!(
+                "    let detected = detect_non_github(&repo_path).await;\n{check}    match detected {{"
+            ),
+            1,
+        );
+        flips(
+            &checks_first,
+            &scan,
+            &detected,
+            "detection moved above the check",
+            "`detect_non_github` precedes the input check",
+        );
+        let unchecked = body.replacen(check, "", 1);
+        flips(
+            &checks_first,
+            &scan,
+            &unchecked,
+            "no input check",
+            "not one `label_create_input` call",
+        );
+    }
+
+    #[tokio::test]
+    async fn forge_create_label_refuses_a_bad_name_without_reading_the_repository() {
+        // A folder that doesn't exist, so a create that got past the check would fail with
+        // another error; the order itself is pinned by the source scan above.
+        let missing = std::env::temp_dir().join(format!(
+            "gd-label-create-order-{}-missing",
+            std::process::id()
+        ));
+        assert!(!missing.exists());
+        let result = forge_create_label(
+            missing.to_string_lossy().into_owned(),
+            "a,b".to_string(),
+            "d73a4a".to_string(),
+            None,
+            None,
+        )
+        .await;
+        match result {
+            Err(AppError::InvalidArgument(message)) => assert_eq!(
+                message,
+                "a label name can't contain a comma, a line break or other control characters"
+            ),
+            Err(e) => panic!("not the name refusal: {e}"),
+            Ok(label) => panic!("created {:?}", label.name),
         }
     }
 }
