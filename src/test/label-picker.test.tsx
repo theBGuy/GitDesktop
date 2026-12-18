@@ -2021,6 +2021,39 @@ describe("label picker, create hook", () => {
     const origin = await client.fetchQuery(repoLabelsOptions(REPO, LENS));
     expect(origin.map((l) => l.name)).toEqual(["bug", "needs"]);
   });
+
+  it("an answer holding a recorded label's id under another name drops it; one lacking the id keeps it", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    markLabelCreated(client, LABELS_KEY, lbl("needs"));
+    vi.mocked(forgeRepoLabels).mockResolvedValue([
+      { ...lbl("triage"), id: "id-needs" },
+    ]);
+    const renamed = await client.fetchQuery({
+      ...repoLabelsOptions(REPO, LENS),
+      staleTime: 0,
+    });
+    expect(renamed.map((l) => l.name)).toEqual(["triage"]);
+    vi.mocked(forgeRepoLabels).mockResolvedValue([lbl("bug")]);
+    const lagging = await client.fetchQuery({
+      ...repoLabelsOptions(REPO, LENS),
+      staleTime: 0,
+    });
+    expect(lagging.map((l) => l.name)).toEqual(["bug", "needs"]);
+  });
+
+  it("an id-less record stays listed beside id-less labels under other names", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    markLabelCreated(client, LABELS_KEY, { ...lbl("needs"), id: "" });
+    vi.mocked(forgeRepoLabels).mockResolvedValue([
+      { ...lbl("triage"), id: "" },
+    ]);
+    const read = await client.fetchQuery(repoLabelsOptions(REPO, LENS));
+    expect(read.map((l) => l.name)).toEqual(["triage", "needs"]);
+  });
 });
 
 describe("label picker, edit hook", () => {

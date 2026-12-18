@@ -671,6 +671,127 @@ describe("detail labels popover", () => {
       expect(forgeEditLabels).not.toHaveBeenCalled();
     });
 
+    it("GitHub: an applied label renamed below the walk's bound is not removed, and says so", async () => {
+      const { user, client } = setup({ canPush: true, applied: [lbl("docs")] });
+      const popup = await open(user);
+      await refetchRenamed(client, "docs", "security");
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await closePicker(user);
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(labelsNotRemovedLine(["docs"])),
+      );
+      expect(forgeEditLabels).not.toHaveBeenCalled();
+    });
+
+    it("GitHub: an id-less applied label renamed below the bound is not removed under its row's id, and says so", async () => {
+      // Details-embedded labels carry an empty id; the row hands over its own.
+      const { user, client } = setup({
+        canPush: true,
+        applied: [{ ...lbl("docs"), id: "" }],
+      });
+      const popup = await open(user);
+      await refetchRenamed(client, "docs", "security");
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await closePicker(user);
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(labelsNotRemovedLine(["docs"])),
+      );
+      expect(forgeEditLabels).not.toHaveBeenCalled();
+    });
+
+    it("GitHub: an applied label renamed in case only below the bound is removed by its id", async () => {
+      const { user, client } = setup({ canPush: true, applied: [lbl("docs")] });
+      const popup = await open(user);
+      await refetchRenamed(client, "docs", "Docs");
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await closePicker(user);
+      await waitFor(() => expect(forgeEditLabels).toHaveBeenCalledTimes(1));
+      expect(sent()).toEqual({
+        addIds: [],
+        removeIds: ["id-docs"],
+        addNames: [],
+        removeNames: ["docs"],
+      });
+      expect(toast.info).not.toHaveBeenCalled();
+    });
+
+    it("GitHub: a deleted applied label unchecked below the bound sends nothing and says nothing", async () => {
+      const { user, client } = setup({ canPush: true, applied: [lbl("docs")] });
+      const popup = await open(user);
+      await refetchWithout(client, "docs");
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await closePicker(user);
+      await act(() => new Promise((r) => setTimeout(r, 0)));
+      expect(forgeEditLabels).not.toHaveBeenCalled();
+      expect(toast.info).not.toHaveBeenCalled();
+    });
+
+    it("GitHub: an applied label whose id the list renamed, beside a new label of its name, is not removed, and says so", async () => {
+      const { user, client } = setup({ canPush: true, applied: [lbl("docs")] });
+      const popup = await open(user);
+      await answerLabels(client, [
+        lbl("bug"),
+        { ...lbl("security"), id: "id-docs" },
+        { ...lbl("docs"), id: "id-new" },
+      ]);
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await closePicker(user);
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(labelsNotRemovedLine(["docs"])),
+      );
+      expect(forgeEditLabels).not.toHaveBeenCalled();
+    });
+
+    it("GitHub: at the walk's bound, unchecking a label and checking its case-only rename sends nothing", async () => {
+      const { user, client } = setup({ canPush: true, applied: [lbl("docs")] });
+      const popup = await open(user);
+      await refetchRenamed(client, "docs", "Docs");
+      act(() => {
+        client.setQueryData(LABELS_KEY, (prev: RepoLabel[] | undefined) => [
+          ...(prev ?? []),
+          ...Array.from(
+            { length: LABEL_LIST_BOUND - (prev ?? []).length },
+            (_, i) => lbl(`filler-${i}`),
+          ),
+        ]);
+      });
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      // A query change re-takes the rows from the renamed list.
+      await user.type(search(popup), "Docs");
+      await user.click(within(popup).getByRole("option", { name: "Docs" }));
+      await closePicker(user);
+      await act(() => new Promise((r) => setTimeout(r, 0)));
+      expect(forgeEditLabels).not.toHaveBeenCalled();
+      expect(toast.info).not.toHaveBeenCalled();
+    });
+
+    it("GitHub: a created label renamed by a real refetch is not added, and says so", async () => {
+      const { user, client } = setup({ canPush: true });
+      client.setQueryData(LABELS_KEY, [lbl("bug")]);
+      vi.mocked(forgeRepoLabels).mockResolvedValue([lbl("bug")]);
+      vi.mocked(forgeCreateLabel).mockResolvedValue(lbl("docs"));
+      const popup = await open(user);
+      await createLabel(user, popup, "docs");
+      vi.mocked(forgeRepoLabels).mockResolvedValue([
+        lbl("bug"),
+        { ...lbl("security"), id: "id-docs" },
+      ]);
+      await act(() =>
+        client.refetchQueries({ queryKey: LABELS_KEY, exact: true }),
+      );
+      expect(
+        client.getQueryData<RepoLabel[]>(LABELS_KEY)?.map((l) => l.name),
+        "the read holding the created label's id under another name drops its record",
+      ).toEqual(["bug", "security"]);
+      await closePicker(user);
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(labelsNotAddedLine(["docs"])),
+      );
+      expect(
+        vi.mocked(forgeEditLabels).mock.calls.flatMap((c) => c[4]),
+      ).not.toContain("id-docs");
+    });
+
     it("GitLab: an applied label renamed by a refetch still goes out by name", async () => {
       const { user, client } = setup({
         provider: "gitlab",

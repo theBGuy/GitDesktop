@@ -83,18 +83,22 @@ const quoteNames = (names: readonly string[]) =>
  *  Pinned by scripts/label-list-bound.test.mjs. */
 export const LABEL_LIST_BOUND = 1000;
 
-/** The removes a GitHub edit leaves out: names a loaded list shorter than the
- *  walk's bound lacks. The bound never cut such a list, so the label was
- *  deleted (GitHub refuses its node id) or renamed (it stays under its new
- *  name), unless GitHub answered its node as null. At the bound, or with no
- *  list, every remove goes out. */
+/** The removes of labels a loaded list below the walk's bound (never cut there)
+ *  holds neither by the forge's rule nor by held id (an empty one counts as
+ *  none): deleted, or answered as null. At the bound, or with no list, none. */
 export function removesOfGoneLabels(
   names: readonly string[],
-  list: readonly { name: string }[] | undefined,
+  list: readonly { name: string; id: string }[] | undefined,
+  fallbackIdOf: (name: string) => string,
+  rule: LabelForgeRule,
 ): string[] {
   if (list === undefined || list.length >= LABEL_LIST_BOUND) return [];
-  const listed = new Set(list.map((l) => l.name));
-  return names.filter((n) => !listed.has(n));
+  const listedIds = new Set(list.map((l) => l.id).filter((id) => id !== ""));
+  return names.filter(
+    (n) =>
+      !list.some((l) => sameLabelName(l.name, n, rule)) &&
+      !listedIds.has(fallbackIdOf(n)),
+  );
 }
 
 /** A create dialog's line for picks the loaded labels lack; never sent. */
@@ -166,6 +170,96 @@ export function labelIdsToSend(
     else ids.push(fallback);
   }
   return { ids, withheld };
+}
+
+/** What a detail edit sends at close, and the names it reports. */
+export interface LabelEditPlan {
+  addIds: string[];
+  removeIds: string[];
+  /** The names sent, which GitLab addresses by. */
+  addNames: string[];
+  removeNames: string[];
+  /** Unlisted adds and adds withheld as renamed, in request order. */
+  notAdded: string[];
+  /** Removes withheld as renamed, in request order. */
+  notRemoved: string[];
+}
+
+type PlanStep = {
+  name: string;
+  id: string | null;
+  out: "sent" | "held" | "dropped";
+};
+
+/** The popover's close-time edit. Adds resolve by name, then by held id;
+ *  removes by applied id first (withheld when the list names it otherwise),
+ *  then as adds, a gone GitHub label dropped. One id both ways cancels. */
+export function planLabelEdit({
+  addNames,
+  removeNames,
+  list,
+  handedIdOf,
+  appliedIdOf,
+  rule,
+}: {
+  addNames: readonly string[];
+  removeNames: readonly string[];
+  list: readonly { name: string; id: string }[] | undefined;
+  handedIdOf: (name: string) => string;
+  appliedIdOf: (name: string) => string;
+  rule: LabelForgeRule;
+}): LabelEditPlan {
+  const listedNames = new Set((list ?? []).map((l) => l.name));
+  const nameById = new Map(
+    (list ?? []).filter((l) => l.id !== "").map((l) => [l.id, l.name]),
+  );
+  const fallbackIdOf = (n: string) => handedIdOf(n) || appliedIdOf(n);
+  const byIds = (name: string): PlanStep => {
+    const { ids, withheld } = labelIdsToSend([name], list, fallbackIdOf, rule);
+    return withheld.length > 0
+      ? { name, id: null, out: "held" }
+      : { name, id: ids[0] ?? null, out: "sent" };
+  };
+  // An id-less add the list lacks by name stays unsent: it could create one.
+  const adds = addNames.map(
+    (name): PlanStep =>
+      !listedNames.has(name) && fallbackIdOf(name) === ""
+        ? { name, id: null, out: "held" }
+        : byIds(name),
+  );
+  const gone = new Set(
+    rule === "github"
+      ? removesOfGoneLabels(removeNames, list, fallbackIdOf, rule)
+      : [],
+  );
+  const removes = removeNames.map((name): PlanStep => {
+    const applied = appliedIdOf(name);
+    const listedAs = applied === "" ? undefined : nameById.get(applied);
+    if (listedAs !== undefined)
+      return sameLabelName(listedAs, name, rule)
+        ? { name, id: applied, out: "sent" }
+        : { name, id: null, out: "held" };
+    return gone.has(name) ? { name, id: null, out: "dropped" } : byIds(name);
+  });
+  const sentIds = (steps: PlanStep[]) =>
+    new Set(steps.flatMap((s) => (s.out === "sent" && s.id ? [s.id] : [])));
+  const addSent = sentIds(adds);
+  const both = new Set([...sentIds(removes)].filter((id) => addSent.has(id)));
+  for (const s of [...adds, ...removes])
+    if (s.out === "sent" && s.id !== null && both.has(s.id)) s.out = "dropped";
+  const sent = (steps: PlanStep[]) => steps.filter((s) => s.out === "sent");
+  const idsOf = (steps: PlanStep[]) =>
+    sent(steps).flatMap((s) => (s.id ? [s.id] : []));
+  const namesOf = (steps: PlanStep[], out: PlanStep["out"]) =>
+    steps.filter((s) => s.out === out).map((s) => s.name);
+  return {
+    addIds: idsOf(adds),
+    removeIds: idsOf(removes),
+    addNames: namesOf(adds, "sent"),
+    removeNames: namesOf(removes, "sent"),
+    notAdded: namesOf(adds, "held"),
+    notRemoved: namesOf(removes, "held"),
+  };
 }
 
 /** The selection against the labels read: `listed` in the read's order,

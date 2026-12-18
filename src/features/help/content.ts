@@ -2095,14 +2095,14 @@ message you can edit first; see *Merge commit message* below), and **close**.
 The **Labels** picker lists the labels already applied first and narrows as you type,
 highlighting the first label that matches (or the **Create label** row when none does);
 {{key:up}} and {{key:down}} move through it, {{key:enter}} checks or unchecks the
-highlighted label, and your changes apply when the picker closes. If a change can't be
-applied when the picker closes (the label was deleted or renamed meanwhile, or this
-repository's remotes were changed in GitDesktop after you opened the picker),
-GitDesktop shows a note or an error instead of applying it, so you can pick again.
+highlighted label, and your changes apply when the picker closes. If this repository's
+remotes were changed in GitDesktop after you opened the picker, your changes aren't
+applied and GitDesktop says so, so you can pick again.
 Type a name no label has and pick the **Create label** row to make it: choose one of
 eight colors or enter a hex, add an optional description, and the new label arrives
 checked (GitHub and GitLab). If this repository's remotes were changed in GitDesktop
-while the form was open, the label isn't created and a note says so.
+after you opened the form, the label isn't created; if they change while it is being
+created, it is created but arrives unchecked. A note says which.
 A pull request opened from outside the list (from a notification, **My work**, a board
 card or a link) switches the list to the **Open**, **Merged** or **Closed** tab that
 lists it and scrolls to its row when the list shows it. A local pull request that opens

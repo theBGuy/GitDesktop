@@ -403,13 +403,9 @@ const createdLabels = new WeakMap<
   Map<string, Map<string, CreatedLabelRecord>>
 >();
 
-/** Records a label this client created, so every read of the labels key lists
- *  it until the TTL ends even when the forge's answer predates the create. A
- *  second create of the same exact name replaces its record. Accepted window: a
- *  label deleted or renamed on the forge within the TTL reappears until the TTL
- *  ends, since a deletion can't be told apart from a lagging read. A record
- *  minted under an earlier remote epoch of the checkout is dropped here and
- *  ignored by the overlay. */
+/** Lists a created label in every read of the key until the TTL ends, as the
+ *  forge's read may lag; a same-name create replaces its record. A label deleted,
+ *  or renamed without an id (GitLab), within the TTL reappears until it ends. */
 export function markLabelCreated(
   queryClient: QueryClient,
   queryKey: QueryKey,
@@ -438,7 +434,8 @@ export function markLabelCreated(
 }
 
 /** The answer plus every unexpired record of the checkout's current remote
- *  epoch whose exact name it lacks, appended. Never touches the records. */
+ *  epoch whose exact name it lacks, unless it holds the record's non-empty id
+ *  (renamed since the create). Never touches the records. */
 function overlayCreatedLabels(
   client: QueryClient,
   queryKey: QueryKey,
@@ -449,12 +446,14 @@ function overlayCreatedLabels(
   const now = Date.now();
   const epoch = keyRemoteEpoch(client, queryKey);
   const listed = new Set(labels.map((l) => l.name));
+  const listedIds = new Set(labels.map((l) => l.id).filter((id) => id !== ""));
   const missing: RepoLabel[] = [];
   for (const record of records.values())
     if (
       record.expiresAt > now &&
       record.epoch === epoch &&
-      !listed.has(record.label.name)
+      !listed.has(record.label.name) &&
+      !listedIds.has(record.label.id)
     )
       missing.push(record.label);
   return missing.length > 0 ? [...labels, ...missing] : labels;
