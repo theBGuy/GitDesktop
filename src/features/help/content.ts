@@ -112,11 +112,13 @@ of tab icons: use the button at the end of the tab row (at the top of the bar wh
 tabs are on the side), {{kbd:toggle-sidebar}}, or the command palette. Collapsed, that
 same button sits at the top of the icon strip and the detail pane takes the rest of the
 width. The strip lists every tab, your chosen tabs first and the rest in their groups,
-with the **Customize sidebar tabs** button at the foot. Selecting any of your chosen
-tabs switches to it and keeps the sidebar collapsed; any other tab also reopens the
-sidebar. {{key:up}} and {{key:down}} move along the strip without switching tabs, and
-{{key:enter}} or {{key:space}} opens the one you land on. Your filters, selections, and
-scroll position are all where you left them when you expand it again.
+with the **Customize sidebar tabs** button at the foot. On the strip, selecting any of
+your chosen tabs switches to it and keeps the sidebar collapsed; any other tab also
+reopens the sidebar. A tab's keyboard shortcut or its command palette entry switches
+tabs and leaves the sidebar collapsed. {{key:up}} and {{key:down}} move along the strip
+without switching tabs, and {{key:enter}} or {{key:space}} opens the one you land on.
+Your filters, selections, and scroll position are all where you left them when you
+expand it again.
 
 Switch tabs with the number keys ({{kbd:tab-changes}} through {{kbd:tab-insights}}; see
 *Keyboard & navigation*). Issues, Discussions, Actions, and Tags need \`gh\` and a
