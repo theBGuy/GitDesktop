@@ -64,9 +64,10 @@ export function labelDescriptionProblem(
 export const LABEL_NOT_LOADED_REASON = "No longer in the loaded labels.";
 
 /** The detail popover's note when an in-app remote write (set URL, add,
- *  remove, fork) started or settled while its picker was open: its draft, ids and number
- *  may belong to another remote. A refused write counts too, as it may still
- *  have changed one, so the words claim the attempt, not a change. */
+ *  remove, fork) started or settled while its picker was open, or was still
+ *  running at its close: its draft, ids and number may belong to another
+ *  remote. A refused write counts too, as it may still have changed one, so
+ *  the words claim the attempt, not a change. */
 export const LABELS_REMOTE_CHANGED_NOTE =
   "Labels weren't changed: a change to this repository's remotes ran while the picker was open.";
 
@@ -76,14 +77,17 @@ const quoteNames = (names: readonly string[]) =>
   );
 
 /** The GitHub label walk's bound: a list this long may have been cut there.
+ *  A list below it was never cut there, since the walk refuses a cut list
+ *  short of it; an uncut walk still skips labels GitHub answers as null.
  *  Equals `USER_LIST_PAGE_SIZE` × `USER_LIST_MAX_PAGES` in forge/mod.rs.
  *  Pinned by scripts/label-list-bound.test.mjs. */
 export const LABEL_LIST_BOUND = 1000;
 
 /** The removes a GitHub edit leaves out: names a loaded list shorter than the
- *  walk's bound lacks. Such a list is the whole repository's, so the label was
- *  deleted (GitHub refuses its node id) or renamed (it stays under its new name).
- *  At the bound, or with no list, every remove goes out. */
+ *  walk's bound lacks. The bound never cut such a list, so the label was
+ *  deleted (GitHub refuses its node id) or renamed (it stays under its new
+ *  name), unless GitHub answered its node as null. At the bound, or with no
+ *  list, every remove goes out. */
 export function removesOfGoneLabels(
   names: readonly string[],
   list: readonly { name: string }[] | undefined,
@@ -98,6 +102,13 @@ export function unlistedLabelsLine(names: readonly string[]): string {
   return names.length === 1
     ? `${quoteNames(names)} isn't in this repository's loaded labels and won't be added.`
     : `${quoteNames(names)} aren't in this repository's loaded labels and won't be added.`;
+}
+
+/** The PR create dialog's line for picks it holds while no labels read has
+ *  answered (still loading, failed, or reset by a remote change): with no
+ *  list it sends none. */
+export function unloadedLabelsLine(names: readonly string[]): string {
+  return `${quoteNames(names)} won't be added while this repository's labels aren't loaded.`;
 }
 
 /** The detail popover's toast for adds it withheld at close. */

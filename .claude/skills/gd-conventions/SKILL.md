@@ -1867,10 +1867,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (`LabelPicker` also on the labels' first arrival and when its own create
   lands); the record lasts until the popup unmounts, and only checked state
   (and the filter popover's free-entry slot) is live. Adopters:
-  `ConversationFilterPopover` and `LabelPicker`. In `LabelPicker` a row the
-  live list no longer holds keeps its place with `LABEL_NOT_LOADED_REASON`
-  as its description: unchecked it is held (`aria-disabled`, still in arrow
-  order, picks nothing), checked it can be unchecked and is held after.
+  `ConversationFilterPopover`, which records only for a nonempty trimmed
+  query (an empty one renders the live default groups), and `LabelPicker`,
+  which records for an empty query too and drops its record while the list
+  has no data. In `LabelPicker` a row the live list no longer holds keeps
+  its place with `LABEL_NOT_LOADED_REASON` as its description: unchecked it
+  is held (`aria-disabled`, still in arrow order, picks nothing), checked it
+  can be unchecked and is held after.
 - **Settings dirty compare** — a settings form holding a list the forge
   normalises (topics) compares its draft through `settingsDirty`
   (`src/features/repo-settings/settings-dirty.ts`), never through a raw
@@ -2090,22 +2093,33 @@ one grep away on the named symbol. Grows via Conventions-sync.
   MERGED, CLOSED and MERGING (GitLab's `locked`); MERGING behaves as CLOSED in
   every list and align predicate, and its words come from `prStateWord` /
   `prPill` (`src/lib/pulls/pr-state.ts`).
-- **Remote epoch** — `noteRemoteChanged`
-  (`src/lib/git/queries/remote-epoch.ts`) bumps a per-QueryClient count for the
-  raw checkout path on the first line and in a `finally` of the mutationFn of
-  `useSetRemoteUrl`, `useAddRemote`, `useRemoveRemote` (`queries/remotes.ts`)
-  and `useForkRepo` (`queries/repo-access.ts`), so the write's start bumps (the
-  command changes the remote before its call returns) and every settle, a
-  failed one included, bumps before the settle invalidation. Created-label
-  records and landed-merge marks (`queries/prs.ts`) keep the epoch of their mint
-  and read as absent under any other. Continuations re-check against
-  `remoteEpochOf`: `useCreateLabel` at success and after its cancel (moved: one
-  exact re-read and no list write), `useMergePr` before its landed side
-  effects, `useGlMergingWatch` before it marks, the picker's create before it
-  lists or picks the label, and `LabelsPopover`'s close, which sends nothing
-  once the epoch moved since the open. Uncovered: the unwired remote writers
-  (publish, repository delete, rename, transfer), a sibling worktree of the same
-  repository, and a remote changed outside the app.
+- **Remote epoch** — the mutationFn of `useSetRemoteUrl`, `useAddRemote`,
+  `useRemoveRemote` (`queries/remotes.ts`) and `useForkRepo`
+  (`queries/repo-access.ts`) runs its command through `runRemoteWrite`
+  (remotes.ts) over `trackRemoteWrite` (`src/lib/git/queries/remote-epoch.ts`):
+  a per-QueryClient epoch for the raw checkout path bumps when the write starts
+  (the command changes the remote before its call returns) and again when it
+  settles, a failed one included, and the write counts as running in between
+  (`beginRemoteWrite` returns the only settle, which counts once). At the
+  settle `runRemoteWrite` drops every lens's labels list of the checkout
+  (`repoLabelsKeyPrefix` in prs.ts, the prefix `repoLabelsOptions` keys under)
+  ahead of the settle invalidation, since a cached list may be the old remote's:
+  it removes an entry nothing observes (a reset would leave an idle one empty
+  with no gc timer) and resets an observed one. The labels queryFn itself fails
+  an answer whose read a write crossed (`remoteUnchangedSince` over the epoch
+  read before its call), so no old-remote answer lands during or after a write.
+  Created-label records and landed-merge marks (`queries/prs.ts`) keep the epoch
+  of their mint and read as absent under any other; those stay value compares,
+  since nothing mints them while a write runs. Every continuation that captured
+  the epoch asks `remoteUnchangedSince` (an equal epoch AND no write running),
+  never its own compare: `useCreateLabel` at success and after its cancel
+  (moved: one exact re-read and no list write), `useMergePr` before its landed
+  side effects, `useGlMergingWatch` before it marks, `RemotePrView`'s queued
+  record, the picker's create before it lists or picks the label, and
+  `LabelsPopover`'s close, which sends nothing once the remote may have moved
+  since the open. Uncovered: the unwired remote writers (publish, repository
+  delete, rename, transfer), a sibling worktree of the same repository, and a
+  remote changed outside the app.
 - **Run-scoped forge reads** — an automation pass shares its diff and each
   action's review-activity read, and an interactive review run shares its one
   review-activity read, through `createRunReads`

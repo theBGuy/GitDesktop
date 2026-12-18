@@ -4,10 +4,10 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgeGlMrMergeState, forgePrView, gitFetch } from "@/lib/git/api";
 import {
+  beginRemoteWrite,
   glMrMergeStateOptions,
   LANDED_MERGE_TTL_MS,
   markMergeLanded,
-  noteRemoteChanged,
   prDetailsOptions,
   repoKeys,
   useGlArmAutoMerge,
@@ -677,7 +677,7 @@ describe("a merge settling after an in-app remote change", () => {
         });
     });
     await flush(10);
-    act(() => noteRemoteChanged(client, REPO));
+    act(() => beginRemoteWrite(client, REPO)());
     await act(async () => wire.resolve());
     await flush();
     expect(resolved).toBe(true);
@@ -702,6 +702,44 @@ describe("a merge settling after an in-app remote change", () => {
     });
     expect(stateOf(client)).toBe("OPEN");
     expect(rowState(client)).toBe("OPEN");
+  });
+
+  it("a landed merge settling while an in-app remote write still runs patches nothing", async () => {
+    const wire = deferred<void>();
+    answerWire(LANDED, false, wire.promise);
+    const { client, hook } = mount();
+    await flush();
+    client.setQueryData(LIST_KEY(), [{ number: 7, state: "OPEN" }]);
+    // Begun before the merge reads its epoch, so the epoch it compares stays
+    // equal and only the write still running can stop the patch.
+    let settleWrite: () => void = () => undefined;
+    act(() => {
+      settleWrite = beginRemoteWrite(client, REPO);
+    });
+    let resolved = false;
+    await act(async () => {
+      void hook.result.current.merge
+        .mutateAsync({
+          number: 7,
+          lens: "origin",
+          stack: null,
+          strategy: "squash",
+          deleteBranch: false,
+        })
+        .then(() => {
+          resolved = true;
+        });
+    });
+    await act(async () => wire.resolve());
+    await flush();
+    expect(resolved).toBe(true);
+    expect(stateOf(client), "no details mark while the write runs").toBe(
+      "OPEN",
+    );
+    expect(rowState(client), "no row re-filed while the write runs").toBe(
+      "OPEN",
+    );
+    act(() => settleWrite());
   });
 
   it("with no remote change, a landed merge still re-files its row", async () => {
@@ -824,7 +862,7 @@ describe("the MERGING watch (AC14)", () => {
     const { client } = mountWatch();
     await flush();
     expect(slimReads).toBe(1);
-    act(() => noteRemoteChanged(client, REPO));
+    act(() => beginRemoteWrite(client, REPO)());
     await act(async () => slim.resolve({ locked: false, state: "MERGED" }));
     await flush();
     expect(viewCalls(), "the details are still re-read").toBe(2);
@@ -833,6 +871,24 @@ describe("the MERGING watch (AC14)", () => {
     expect(slimReads).toBe(2);
     expect(viewCalls()).toBe(3);
     expect(stateOf(client), "the next answer marks as before").toBe("MERGED");
+  });
+
+  it("a MERGED answer read while an in-app remote write still runs marks nothing", async () => {
+    views = [details("MERGING")];
+    slims = [{ locked: false, state: "MERGED" }];
+    const client = newClient();
+    // Begun before the slim read takes its epoch, so only the write still
+    // running tells the answer apart from one read under a settled remote.
+    let settleWrite: () => void = () => undefined;
+    act(() => {
+      settleWrite = beginRemoteWrite(client, REPO);
+    });
+    mountWatch(client);
+    await flush();
+    expect(slimCalls()).toBe(1);
+    expect(viewCalls(), "the details are still re-read").toBe(2);
+    expect(stateOf(client), "no mark while the write runs").toBe("MERGING");
+    act(() => settleWrite());
   });
 
   it("a MERGED answer the watch joined after a remote change, from a read started before it, marks nothing", async () => {
@@ -850,7 +906,7 @@ describe("the MERGING watch (AC14)", () => {
     void client.prefetchQuery(glMrMergeStateOptions(REPO, 7));
     await flush(10);
     expect(slimReads).toBe(1);
-    act(() => noteRemoteChanged(client, REPO));
+    act(() => beginRemoteWrite(client, REPO)());
     mountWatch(client);
     await flush(10);
     expect(stateOf(client)).toBe("MERGING");

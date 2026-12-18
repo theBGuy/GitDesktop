@@ -1337,9 +1337,10 @@ impl GitDesktopMcp {
         let repo_labels = crate::forge::forge_repo_labels(self.repo.clone(), None)
             .await
             .map_err(app_err)?;
-        // The list stops at 1,000 labels (a walk past its time budget fails instead), so
-        // on GitHub every name it misses is looked up by name before it is refused; the
-        // lookup resolves the repository's slug again, for the same default lens.
+        // The list stops at 1,000 labels (a walk past its time budget, or one cut short
+        // of 1,000 rows by null labels, fails instead), so on GitHub every name it misses
+        // is looked up by name before it is refused; the lookup resolves the repository's
+        // slug again, for the same default lens.
         let mut misses: Vec<String> = Vec::new();
         for name in args.add.iter().chain(&args.remove) {
             if !repo_labels.iter().any(|l| &l.name == name) && !misses.contains(name) {

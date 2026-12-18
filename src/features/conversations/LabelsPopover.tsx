@@ -8,6 +8,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { PICKER_APPLY_NOTE } from "@/components/user-picker-model";
 import {
   remoteEpochOf,
+  remoteUnchangedSince,
   useEditPrLabels,
   useForgeStatus,
   usePendingLabelEdit,
@@ -143,8 +144,9 @@ export function LabelsPopover({
     const removeNames = [...seed].filter((n) => !draft.has(n) && live.has(n));
     if (addNames.length === 0 && removeNames.length === 0) return;
     // The draft, its ids and the item number belong to the remote the picker
-    // opened on.
-    if (remoteEpochOf(queryClient, repoPath) !== openEpoch.current) {
+    // opened on, which a remote write still running at the close may be
+    // changing.
+    if (!remoteUnchangedSince(queryClient, repoPath, openEpoch.current)) {
       toast.info(LABELS_REMOTE_CHANGED_NOTE);
       return;
     }

@@ -256,15 +256,18 @@ export function ConversationFilterPopover({
     : heldGroups.map(({ value, kind, names, free }) => {
         const items: FilterItem[] = names.map((name) => ({ kind, name }));
         if (free) {
-          // The exact typed name, then a selected case variant, then any: an
-          // exact match of the query always takes the slot, and a case variant
-          // a refetch adds never replaces a checked case variant.
+          // A checked spelling first, the exact typed one before a case
+          // variant, then an unchecked one the same way: a spelling a refetch
+          // adds never displaces a checked one, so Enter can't add a second
+          // spelling of one author. Labels match only exactly, so their arms
+          // reduce to the exact name.
           const live = kind === "author" ? authors : labels;
           const selected = kind === "author" ? authorFilter : labelFilter;
           const taken = takenBy(kind, query);
           const listed =
-            live.find((n) => n === query) ??
+            live.find((n) => n === query && selected.has(n)) ??
             live.find((n) => taken(n) && selected.has(n)) ??
+            live.find((n) => n === query) ??
             live.find(taken);
           items.push(
             listed === undefined

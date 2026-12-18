@@ -30,7 +30,7 @@ import {
 } from "./pr-writes";
 import { markLabelCreated, prDetailsOptions, repoLabelsOptions } from "./prs";
 import { recheckRunsAfterPush } from "./push-writes";
-import { remoteEpochOf } from "./remote-epoch";
+import { remoteEpochOf, remoteUnchangedSince } from "./remote-epoch";
 
 type EditPrArgs = EditSaveArgs & {
   /** Retarget the PR onto this base branch. Omit to leave the base alone —
@@ -110,8 +110,9 @@ export type CreateLabelVars = {
  *  write could predate it. Failure re-reads the list, which a taken name or a
  *  create that may have landed puts behind. No toast: the caller owns failure.
  *  The checkout's remote epoch is read at mutate time too: a success settling
- *  after an in-app remote write writes nothing into the cached list and only
- *  re-reads it, since the label belongs to a remote the key may no longer name.
+ *  after an in-app remote write started, or while one runs, writes nothing
+ *  into the cached list and only re-reads it, since the label belongs to a
+ *  remote the key may no longer name.
  *  Moved before the record, nothing is recorded; moved during the cancel, the
  *  record already minted carries the old epoch, so the overlay reads it as
  *  absent. */
@@ -127,7 +128,8 @@ export function useCreateLabel(repo: string, lens: RemoteLens) {
       epoch: remoteEpochOf(queryClient, repo),
     }),
     onSuccess: async (label, _vars, ctx) => {
-      const moved = () => remoteEpochOf(queryClient, ctx.repo) !== ctx.epoch;
+      const moved = () =>
+        !remoteUnchangedSince(queryClient, ctx.repo, ctx.epoch);
       const reread = () =>
         void queryClient.invalidateQueries({ queryKey: ctx.key, exact: true });
       if (moved()) return reread();

@@ -61,7 +61,7 @@ import {
   recheckListsLater,
   recheckRunsAfterPush,
 } from "./push-writes";
-import { remoteEpochOf } from "./remote-epoch";
+import { remoteEpochOf, remoteUnchangedSince } from "./remote-epoch";
 import {
   type ApproveRunVars,
   NO_PENDING_RUN_WRITES,
@@ -684,10 +684,10 @@ export function useMergePr(repo: string) {
       // with the PR's own details, so a late-reported merge corrects itself. The
       // re-read also owes the lens's issue lists and issue details: the forge
       // closes the issues a merge resolves after it answers. A landed merge that
-      // settles after an in-app remote write of the checkout still arms that
-      // delayed re-read, but marks no details landed, re-files no list row and
-      // arms no run recheck: those keys may name another remote now, and the
-      // whole-repo settle re-reads them.
+      // settles after an in-app remote write of the checkout started, or while
+      // one runs, still arms that delayed re-read, but marks no details landed,
+      // re-files no list row and arms no run recheck: those keys may name
+      // another remote now, and the whole-repo settle re-reads them.
       onSuccess: (data, args) => {
         recheckListsLater(queryClient, repo, [
           ...prStateRecheckKeys(repo, args.lens),
@@ -700,7 +700,11 @@ export function useMergePr(repo: string) {
             : []),
         ]);
         if (!data.queued) {
-          if (mergeRemoteEpochs.get(data) !== remoteEpochOf(queryClient, repo))
+          const remoteEpoch = mergeRemoteEpochs.get(data);
+          if (
+            remoteEpoch === undefined ||
+            !remoteUnchangedSince(queryClient, repo, remoteEpoch)
+          )
             return;
           // The details twin of the re-file below, for the merged request only:
           // the cascaded layers come from cached stack membership, so they keep
@@ -906,8 +910,9 @@ export const WATCH_POLLS = 10;
  *  the details, again per answer while they still read MERGING, joining a details
  *  read already in flight; an unlocked MERGED also marks the merge landed (the
  *  `/changes` details read can lag it), unless the checkout's remote epoch moved
- *  since that answer's read started. Never on a timer of its own, and by exact key
- *  only: the align's arm keys share the prefix. */
+ *  since that answer's read started or an in-app remote write still runs. Never
+ *  on a timer of its own, and by exact key only: the align's arm keys share the
+ *  prefix. */
 export function useGlMergingWatch(repo: string, number: number | null): void {
   const queryClient = useQueryClient();
   useEffect(() => {
@@ -943,10 +948,12 @@ export function useGlMergingWatch(repo: string, number: number | null): void {
         (newErrors <= 0 || state.dataUpdatedAt >= state.errorUpdatedAt);
       const answer = answered ? state.data : undefined;
       if (answer && answer.locked !== true) {
-        // An answer whose read started before an in-app remote change may
-        // describe the old remote's request, so it marks nothing.
+        // An answer whose read started before an in-app remote write began, or
+        // that arrives while one runs, may describe the old remote's request,
+        // so it marks nothing.
         const sameRemote =
-          answer.remoteEpoch === remoteEpochOf(queryClient, repo);
+          answer.remoteEpoch !== undefined &&
+          remoteUnchangedSince(queryClient, repo, answer.remoteEpoch);
         if (answer.state === "MERGED" && sameRemote)
           markMergeLanded(queryClient, repo, "origin", number);
         // Never cancels a slower details read in flight, which would keep the

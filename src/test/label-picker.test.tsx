@@ -27,9 +27,9 @@ import {
 import { offlinePendingMessage } from "@/features/conversations/remote-section-state";
 import { forgeCreateLabel, forgeRepoLabels, forgeStatus } from "@/lib/git/api";
 import {
+  beginRemoteWrite,
   CREATED_LABEL_TTL_MS,
   markLabelCreated,
-  noteRemoteChanged,
   repoLabelsOptions,
   useCreateLabel,
 } from "@/lib/git/queries";
@@ -723,6 +723,35 @@ describe("label picker, rows held while open", () => {
     vi.mocked(forgeRepoLabels).mockResolvedValue([lbl("bug"), lbl("docs")]);
     await act(() => client.refetchQueries({ queryKey: LABELS_KEY }));
     await waitFor(() => expect(optionNames(popup)).toEqual(["bug", "docs"]));
+  });
+
+  it("a first read refused because a remote write ran during it reads as loading", async () => {
+    const { user, client } = setup({ labels: "pending" });
+    const popup = await openPicker(user);
+    let settleWrite: () => void = () => undefined;
+    act(() => {
+      settleWrite = beginRemoteWrite(client, REPO);
+    });
+    vi.mocked(forgeRepoLabels).mockResolvedValue([lbl("bug")]);
+    await act(() => client.resetQueries({ queryKey: LABELS_KEY }));
+    await waitFor(() => {
+      const state = client.getQueryState(LABELS_KEY);
+      expect(state?.status).toBe("error");
+      expect(state?.fetchStatus).toBe("idle");
+    });
+    // Lets the settled error render before the line is read.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // The status line may carry a trailing joiner, hence the prefix match.
+    expect(
+      within(popup).getByText(/^Loading labels…/),
+      "the refused read still loads",
+    ).toBeTruthy();
+    expect(within(popup).queryByText(/Couldn't load labels/)).toBeNull();
+    act(() => settleWrite());
+    await act(() => client.refetchQueries({ queryKey: LABELS_KEY }));
+    await waitFor(() => expect(optionNames(popup)).toEqual(["bug"]));
   });
 
   it("an empty repository's hint describes the listed rows until the query changes", async () => {
@@ -1468,7 +1497,7 @@ describe("label picker, create form", () => {
       within(popup).getByRole("button", { name: "Create label" }),
     );
     await waitFor(() => expect(forgeCreateLabel).toHaveBeenCalledTimes(1));
-    act(() => noteRemoteChanged(client, REPO));
+    act(() => beginRemoteWrite(client, REPO)());
     await act(async () => {
       create.resolve(lbl("needs"));
     });
@@ -1481,6 +1510,36 @@ describe("label picker, create form", () => {
     expect(onToggle, "nothing is checked").not.toHaveBeenCalled();
     expect(selectedText()).toBe("");
     expect(rowNames(popup), "no row lists it").not.toContain("needs");
+  });
+
+  it("a create that lands while an in-app remote write still runs neither checks nor lists the label", async () => {
+    const create = deferred<RepoLabel>();
+    vi.mocked(forgeCreateLabel).mockReturnValue(create.promise);
+    const { user, client, onToggle } = setup();
+    const popup = await openPicker(user);
+    await openForm(user, popup);
+    // Begun before the press reads its epoch, so the epoch stays equal and
+    // only the write still running can stop the pick.
+    let settleWrite: () => void = () => undefined;
+    act(() => {
+      settleWrite = beginRemoteWrite(client, REPO);
+    });
+    await user.click(
+      within(popup).getByRole("button", { name: "Create label" }),
+    );
+    await waitFor(() => expect(forgeCreateLabel).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      create.resolve(lbl("needs"));
+    });
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        `Created label "needs". It wasn't checked because a change to this repository's remotes ran while it was being created.`,
+      ),
+    );
+    expect(onToggle, "nothing is checked").not.toHaveBeenCalled();
+    expect(selectedText()).toBe("");
+    expect(rowNames(popup), "no row lists it").not.toContain("needs");
+    act(() => settleWrite());
   });
 
   it("an Enter held on the Create row never submits the new form; a fresh Enter does", async () => {

@@ -39,6 +39,7 @@ import {
   fromLabelPicker,
   splitSelectedLabels,
   unlistedLabelsLine,
+  unloadedLabelsLine,
 } from "@/features/conversations/label-picker-model";
 import { failedSinceLastSuccess } from "@/features/conversations/remote-section-state";
 import { LabelChip } from "@/features/conversations/Thread";
@@ -50,6 +51,7 @@ import { AssigneesPopover } from "@/features/issues/IssueMetaPickers";
 import { keptLocalPrReason } from "@/features/repository/keep-local-copy";
 import { refuseWhilePublishing } from "@/features/repository/PublishPendingBanner";
 import { REVIEWER_NOTES_MARKER } from "@/lib/ai/notes-context";
+import { droppedLabelResolves } from "@/lib/ai/prompt";
 import { track } from "@/lib/analytics";
 import {
   createdWarning,
@@ -1614,10 +1616,21 @@ export function CreatePrDialog({
   // What renders is exactly what submits: names the current target doesn't
   // carry (another target's proposal, a pick made there, a label its loaded
   // list no longer holds) stay out of both, and with no list data nothing is
-  // sent. A held name the loaded list lacks is named under the row.
+  // sent. A held name the loaded list lacks, or every held name while no list
+  // is loaded, is named under the row.
   const labelSplit = splitSelectedLabels(repoLabels.data, selectedLabels);
   const selectedChips = labelSplit.listed;
-  const shownDroppedLabels = namesForTarget(droppedLabels, labelTarget);
+  const unloadedPicks = labelSplit.loaded ? [] : [...selectedLabels];
+  // A suggested name the loaded list now holds (created in the picker, or
+  // brought by a refetch) is no longer reported, judged as the parse judges it.
+  // With no list, a name held as a pick is left to the unloaded line.
+  const labelNames = repoLabels.data?.map((l) => l.name);
+  const shownDroppedLabels = namesForTarget(droppedLabels, labelTarget).filter(
+    (name) =>
+      labelNames === undefined
+        ? !selectedLabels.has(name)
+        : !droppedLabelResolves(labelNames, name),
+  );
 
   // AI title+description generation — shared by the Generate button and the
   // dialog-local generate chord.
@@ -2142,6 +2155,9 @@ export function CreatePrDialog({
                         return "Choosing labels…";
                       default:
                         return [
+                          unloadedPicks.length > 0
+                            ? unloadedLabelsLine(unloadedPicks)
+                            : "",
                           labelSplit.unlisted.length > 0
                             ? unlistedLabelsLine(labelSplit.unlisted)
                             : "",

@@ -20,9 +20,10 @@ import {
   gitRemoteSetUrl,
 } from "@/lib/git/api";
 import {
+  beginRemoteWrite,
+  LABELS_READ_CROSSED_REMOTE_WRITE,
   markLabelCreated,
   markMergeLanded,
-  noteRemoteChanged,
   prDetailsOptions,
   remoteEpochOf,
   repoLabelsOptions,
@@ -30,6 +31,7 @@ import {
   useCreateLabel,
   useForkRepo,
   useRemoveRemote,
+  useRepoLabels,
   useSetRemoteUrl,
 } from "@/lib/git/queries";
 import type { PrDetails, RemoteLens, RepoLabel } from "@/lib/git/types";
@@ -113,6 +115,8 @@ afterEach(() => {
 });
 
 const names = (labels: RepoLabel[] | undefined) => labels?.map((l) => l.name);
+const entryOf = (client: QueryClient, key: readonly unknown[]) =>
+  client.getQueryCache().find({ queryKey: key, exact: true });
 const stateOf = (client: QueryClient, key: readonly unknown[]) =>
   (client.getQueryData(key) as { state?: unknown } | undefined)?.state;
 
@@ -244,12 +248,16 @@ describe("a label create settling after an in-app remote change", () => {
     );
   }
 
+  const onLabelsKey = (filters: { exact?: boolean; queryKey?: unknown } = {}) =>
+    filters.exact === true &&
+    JSON.stringify(filters.queryKey) === JSON.stringify(LabelsKey(REPO));
   const exactRereads = (spy: MockInstance<QueryClient["invalidateQueries"]>) =>
-    spy.mock.calls.filter(
-      ([filters]) =>
-        filters?.exact === true &&
-        JSON.stringify(filters.queryKey) === JSON.stringify(LabelsKey(REPO)),
-    ).length;
+    spy.mock.calls.filter(([filters]) => onLabelsKey(filters)).length;
+  /** The create records its label right before it cancels the labels read, with
+   *  no branch between, so a success that cancelled nothing recorded nothing.
+   *  Readable while a remote write runs, when a labels read is refused. */
+  const recordCancels = (spy: MockInstance<QueryClient["cancelQueries"]>) =>
+    spy.mock.calls.filter(([filters]) => onLabelsKey(filters)).length;
 
   it.each([
     ["a cached list", true],
@@ -280,9 +288,9 @@ describe("a label create settling after an in-app remote change", () => {
       await flush();
       expect(created).toBe(true);
       expect(
-        names(client.getQueryData<RepoLabel[]>(LabelsKey(REPO))),
-        "nothing is written into the labels entry",
-      ).toEqual(cached ? ["bug"] : undefined);
+        client.getQueryData<RepoLabel[]>(LabelsKey(REPO)),
+        "the write's settle dropped the list and nothing is written into it",
+      ).toBeUndefined();
       expect(exactRereads(invalidate)).toBe(1);
       expect(
         names(await fetchLabels(client, REPO, "origin")),
@@ -292,7 +300,7 @@ describe("a label create settling after an in-app remote change", () => {
   );
 
   it.each(WRITES)(
-    "a create settling while a %s is still running leaves no label once the write settles",
+    "a create settling while a %s is still running writes and records nothing",
     async (write) => {
       const held = deferred<never>();
       for (const fn of [gitRemoteSetUrl, gitRemoteAdd, gitRemoteRemove])
@@ -302,6 +310,7 @@ describe("a label create settling after an in-app remote change", () => {
       vi.mocked(forgeCreateLabel).mockReturnValue(run.promise);
       const client = newClient();
       client.setQueryData(LabelsKey(REPO), [lbl("bug")]);
+      const cancels = vi.spyOn(client, "cancelQueries");
       const hook = renderHook(
         () => ({
           create: useCreateLabel(REPO, "origin"),
@@ -323,21 +332,57 @@ describe("a label create settling after an in-app remote change", () => {
       await flush(10);
       await act(async () => run.resolve(lbl("needs")));
       await flush(10);
+      expect(
+        names(client.getQueryData<RepoLabel[]>(LabelsKey(REPO))),
+        "nothing is written into the list while the write runs",
+      ).toEqual(["bug"]);
+      expect(recordCancels(cancels), "nothing was recorded").toBe(0);
       await act(async () => {
         held.resolve(undefined as never);
         await settled;
       });
       await flush();
       expect(
-        names(client.getQueryData<RepoLabel[]>(LabelsKey(REPO))),
-        "nothing is written into the labels entry",
-      ).toEqual(["bug"]);
-      expect(
-        names(await fetchLabels(client, REPO, "origin")),
-        "nothing was recorded for the overlay",
-      ).toEqual(["bug"]);
+        client.getQueryData<RepoLabel[]>(LabelsKey(REPO)),
+        "the write's settle dropped the list",
+      ).toBeUndefined();
     },
   );
+
+  it("a create that starts and settles inside one write writes and records nothing while the write runs", async () => {
+    const held = deferred<never>();
+    vi.mocked(gitRemoteSetUrl).mockReturnValue(held.promise);
+    vi.mocked(forgeCreateLabel).mockResolvedValue(lbl("needs"));
+    const client = newClient();
+    client.setQueryData(LabelsKey(REPO), [lbl("bug")]);
+    const cancels = vi.spyOn(client, "cancelQueries");
+    const hook = mountCreate(client);
+    let settled: Promise<unknown> = Promise.resolve();
+    await act(async () => {
+      settled = hook.result.current.set
+        .mutateAsync({ name: "origin", url: "u" })
+        .catch(() => null);
+    });
+    await flush(10);
+    await act(async () => {
+      await hook.result.current.create.mutateAsync({
+        name: "needs",
+        color: "6e7781",
+        description: null,
+      });
+    });
+    await flush(10);
+    expect(
+      names(client.getQueryData<RepoLabel[]>(LabelsKey(REPO))),
+      "nothing is written into the list while the write runs",
+    ).toEqual(["bug"]);
+    expect(recordCancels(cancels), "nothing was recorded").toBe(0);
+    await act(async () => {
+      held.resolve(undefined as never);
+      await settled;
+    });
+    await flush();
+  });
 
   it("a change landing during the cancel's await writes nothing and re-reads the list once", async () => {
     vi.mocked(forgeCreateLabel).mockResolvedValue(lbl("needs"));
@@ -346,7 +391,7 @@ describe("a label create settling after an in-app remote change", () => {
     const invalidate = vi.spyOn(client, "invalidateQueries");
     const cancel = client.cancelQueries.bind(client);
     vi.spyOn(client, "cancelQueries").mockImplementation((...args) => {
-      noteRemoteChanged(client, REPO);
+      beginRemoteWrite(client, REPO)();
       return cancel(...args);
     });
     const hook = mountCreate(client);
@@ -387,5 +432,223 @@ describe("a label create settling after an in-app remote change", () => {
       "bug",
       "needs",
     ]);
+  });
+});
+
+describe("a remote write's settle drops the checkout's labels lists", () => {
+  const CASES = WRITES.flatMap((write) =>
+    (["answers", "fails"] as const).map((read) => [write, read]),
+  ) as [Write, "answers" | "fails"][];
+
+  it.each(CASES)(
+    "after a %s, no old-remote label shows again, and the replacement read that %s decides the list",
+    async (write, read) => {
+      for (const fn of [gitRemoteSetUrl, gitRemoteAdd, gitRemoteRemove])
+        vi.mocked(fn).mockResolvedValue(undefined as never);
+      vi.mocked(ghRepoFork).mockResolvedValue("");
+      vi.mocked(forgeCreateLabel).mockResolvedValue(lbl("made"));
+      let answer!: {
+        resolve: (labels: RepoLabel[]) => void;
+        reject: (e: unknown) => void;
+      };
+      const replacement = new Promise<RepoLabel[]>((resolve, reject) => {
+        answer = { resolve, reject };
+      });
+      vi.mocked(forgeRepoLabels).mockReturnValue(replacement);
+      const client = newClient();
+      for (const lens of LENSES)
+        client.setQueryData(LabelsKey(REPO, lens), [lbl("old")]);
+      client.setQueryData(LabelsKey(SIBLING), [lbl("old")]);
+      const hook = renderHook(
+        () => ({
+          labels: useRepoLabels(REPO, true, "origin"),
+          create: useCreateLabel(REPO, "origin"),
+          writes: useWrites(),
+        }),
+        { wrapper: wrapper(client) },
+      );
+      expect(names(hook.result.current.labels.data)).toEqual(["old"]);
+      await act(async () => {
+        await START[write](hook.result.current.writes);
+      });
+      const seen: (string[] | undefined)[] = [
+        names(client.getQueryData<RepoLabel[]>(LabelsKey(REPO))),
+      ];
+      const unsubscribe = client.getQueryCache().subscribe(() => {
+        seen.push(names(client.getQueryData<RepoLabel[]>(LabelsKey(REPO))));
+      });
+      await flush(10);
+      expect(
+        entryOf(client, LabelsKey(REPO, "upstream")),
+        "an unobserved lens's entry is removed",
+      ).toBeUndefined();
+      expect(
+        entryOf(client, LabelsKey(REPO))?.state.data,
+        "the observed entry is kept, its old list dropped",
+      ).toBeUndefined();
+      expect(entryOf(client, LabelsKey(REPO))).toBeDefined();
+      expect(
+        names(client.getQueryData<RepoLabel[]>(LabelsKey(SIBLING))),
+        "another checkout keeps its list",
+      ).toEqual(["old"]);
+      await act(async () => {
+        await hook.result.current.create.mutateAsync({
+          name: "made",
+          color: "6e7781",
+          description: null,
+        });
+      });
+      await flush(10);
+      await act(async () => {
+        if (read === "answers") answer.resolve([lbl("new")]);
+        else answer.reject({ kind: "gh", message: "down" });
+      });
+      await flush();
+      if (read === "fails") {
+        const failed = client.getQueryState(LabelsKey(REPO));
+        expect(failed?.data, "the failed read leaves no list").toBeUndefined();
+        expect(failed?.status).toBe("error");
+        vi.mocked(forgeRepoLabels).mockResolvedValue([lbl("new")]);
+        await act(async () => {
+          await client.refetchQueries({ queryKey: LabelsKey(REPO) });
+        });
+      }
+      expect(
+        names(client.getQueryData<RepoLabel[]>(LabelsKey(REPO))),
+        "the new remote's list plus the created label",
+      ).toEqual(["new", "made"]);
+      unsubscribe();
+      expect(
+        seen.filter((list) => list?.includes("old")),
+        "the old remote's list never shows after the write",
+      ).toEqual([]);
+    },
+  );
+
+  it.each(WRITES)(
+    "a refused %s drops the old lists too, as it may have changed the remote",
+    async (write) => {
+      const refusal = { kind: "git", message: "refused" };
+      for (const fn of [gitRemoteSetUrl, gitRemoteAdd, gitRemoteRemove])
+        vi.mocked(fn).mockRejectedValue(refusal);
+      vi.mocked(ghRepoFork).mockRejectedValue(refusal);
+      vi.mocked(forgeRepoLabels).mockReturnValue(new Promise(() => undefined));
+      const client = newClient();
+      for (const lens of LENSES)
+        client.setQueryData(LabelsKey(REPO, lens), [lbl("old")]);
+      const hook = renderHook(
+        () => ({
+          labels: useRepoLabels(REPO, true, "origin"),
+          writes: useWrites(),
+        }),
+        { wrapper: wrapper(client) },
+      );
+      expect(names(hook.result.current.labels.data)).toEqual(["old"]);
+      let error: unknown;
+      await act(async () => {
+        await START[write](hook.result.current.writes).catch((e: unknown) => {
+          error = e;
+        });
+      });
+      await flush(10);
+      expect(error).toEqual(refusal);
+      expect(
+        client.getQueryData(LabelsKey(REPO)),
+        "the observed list is dropped",
+      ).toBeUndefined();
+      expect(
+        entryOf(client, LabelsKey(REPO, "upstream")),
+        "the unobserved entry is removed",
+      ).toBeUndefined();
+    },
+  );
+});
+
+describe("a labels read that an in-app remote write crosses", () => {
+  function mountReader(client: QueryClient) {
+    return renderHook(
+      () => ({
+        labels: useRepoLabels(REPO, true, "origin"),
+        set: useSetRemoteUrl(REPO),
+      }),
+      { wrapper: wrapper(client) },
+    );
+  }
+
+  it("an old-remote answer arriving in the same turn as the settle never lands", async () => {
+    const write = deferred<never>();
+    vi.mocked(gitRemoteSetUrl).mockReturnValue(write.promise);
+    const first = deferred<RepoLabel[]>();
+    vi.mocked(forgeRepoLabels)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValue(new Promise(() => undefined));
+    const client = newClient();
+    const hook = mountReader(client);
+    await flush(10);
+    expect(forgeRepoLabels).toHaveBeenCalledTimes(1);
+    let settled: Promise<unknown> = Promise.resolve();
+    await act(async () => {
+      settled = hook.result.current.set
+        .mutateAsync({ name: "origin", url: "u" })
+        .catch(() => null);
+    });
+    await flush(10);
+    const seen: (string[] | undefined)[] = [];
+    const unsubscribe = client.getQueryCache().subscribe(() => {
+      seen.push(names(client.getQueryData<RepoLabel[]>(LabelsKey(REPO))));
+    });
+    await act(async () => {
+      first.resolve([lbl("old")]);
+      write.resolve(undefined as never);
+      await settled;
+    });
+    await flush();
+    unsubscribe();
+    expect(
+      seen.filter((list) => list?.includes("old")),
+      "the old remote's answer never lands",
+    ).toEqual([]);
+    expect(client.getQueryData(LabelsKey(REPO))).toBeUndefined();
+    expect(
+      forgeRepoLabels,
+      "the settle re-reads the list",
+    ).toHaveBeenCalledTimes(2);
+  });
+
+  it("an answer to a read started while the write runs never lands", async () => {
+    const write = deferred<never>();
+    vi.mocked(gitRemoteSetUrl).mockReturnValue(write.promise);
+    vi.mocked(forgeRepoLabels).mockResolvedValue([lbl("old")]);
+    const client = newClient();
+    const hook = renderHook(() => useSetRemoteUrl(REPO), {
+      wrapper: wrapper(client),
+    });
+    let settled: Promise<unknown> = Promise.resolve();
+    await act(async () => {
+      settled = hook.result.current
+        .mutateAsync({ name: "origin", url: "u" })
+        .catch(() => null);
+    });
+    await flush(10);
+    const read = await act(() =>
+      client
+        .fetchQuery({ ...repoLabelsOptions(REPO, "origin"), staleTime: 0 })
+        .then(
+          () => "landed",
+          (e: unknown) => (e instanceof Error ? e.message : String(e)),
+        ),
+    );
+    expect(read).toBe(LABELS_READ_CROSSED_REMOTE_WRITE);
+    expect(
+      client.getQueryData(LabelsKey(REPO)),
+      "nothing lands while the write runs",
+    ).toBeUndefined();
+    await act(async () => {
+      write.resolve(undefined as never);
+      await settled;
+    });
+    await flush();
+    vi.mocked(forgeRepoLabels).mockResolvedValue([lbl("new")]);
+    expect(names(await fetchLabels(client, REPO, "origin"))).toEqual(["new"]);
   });
 });

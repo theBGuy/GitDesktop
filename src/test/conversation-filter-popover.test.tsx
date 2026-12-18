@@ -739,6 +739,22 @@ describe("filter popover, group order while a query is typed", () => {
       "aria-selected",
       "true",
     );
+    rerender({ authorList: [...AUTHORS, "Ali", "ALI", "ali"] });
+    expect(
+      shownGroups()[0],
+      "the exact typed spelling arriving unchecked leaves the slot on the checked one",
+    ).toEqual(["Author", ["alice", "Ali"]]);
+    expect(highlighted()).toBe("Ali");
+    expect(highlightedRow()).toHaveAttribute("aria-selected", "true");
+    await user.keyboard("{Enter}");
+    expect(
+      shownGroups()[0],
+      "Enter unchecked Ali; the slot then shows the exact spelling",
+    ).toEqual(["Author", ["alice", "ali"]]);
+    expect(highlightedRow(), "no second spelling was checked").toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
   });
 
   it("a refetch that adds a name shows it after a close and reopen", async () => {

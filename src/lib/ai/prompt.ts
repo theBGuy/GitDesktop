@@ -1345,8 +1345,26 @@ function unwrapDirectiveValue(part: string): string {
  *  unwrap, strip the punctuation that is then at the edge, and unwrap again for
  *  wrappers the punctuation sat outside (`` `#12`. `` → `#12`). */
 function bareDirectiveValue(part: string): string {
-  return unwrapDirectiveValue(
-    unwrapDirectiveValue(part).replace(TRAILING_PUNCT, ""),
+  return bareOfUnwrapped(unwrapDirectiveValue(part));
+}
+
+/** The last step of {@link bareDirectiveValue}, from an already edge-unwrapped
+ *  value. */
+function bareOfUnwrapped(unwrapped: string): string {
+  return unwrapDirectiveValue(unwrapped.replace(TRAILING_PUNCT, ""));
+}
+
+/** Whether a name `extractPrDraft` reported in `droppedLabels` (its
+ *  edge-unwrapped form) resolves against `names` through
+ *  {@link resolveLabelName}, over the parse's own forms of that value: the
+ *  unwrapped one and its bare form. The raw form the parse tried first isn't
+ *  reported, so a name only it would match keeps its hint. */
+export function droppedLabelResolves(
+  names: readonly string[],
+  dropped: string,
+): boolean {
+  return [dropped, bareOfUnwrapped(dropped)].some(
+    (form) => resolveLabelName(names, form) !== undefined,
   );
 }
 

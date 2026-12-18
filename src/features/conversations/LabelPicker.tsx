@@ -28,7 +28,9 @@ import { clipTitle } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
 import {
   type CreateLabelVars,
+  LABELS_READ_CROSSED_REMOTE_WRITE,
   remoteEpochOf,
+  remoteUnchangedSince,
   useCreateLabel,
   useForgeStatus,
   useRepoLabels,
@@ -294,15 +296,27 @@ function LabelPickerBody({
   const anyLabelMatches = labels.some((l) =>
     matcher.contains({ name: l.name }, query, itemName),
   );
+  // A read refused because a remote write ran during it is re-read at that
+  // write's settle, so it reads as still loading, never as a failure.
+  const readState = {
+    data,
+    isPending: repoLabels.isPending,
+    isError: repoLabels.isError,
+    isPaused: repoLabels.isPaused,
+    isFetching:
+      repoLabels.isFetching ||
+      (repoLabels.error instanceof Error &&
+        repoLabels.error.message === LABELS_READ_CROSSED_REMOTE_WRITE),
+  };
   const statusText = (() => {
     switch (true) {
       case !hasData:
-        return emptyPickerCopy(repoLabels, LABELS_PICKER_COPY);
+        return emptyPickerCopy(readState, LABELS_PICKER_COPY);
       case labels.length === 0 && query === "": {
         // emptyPickerCopy says "no labels" only while no later refresh has
         // failed; the hint to create one shows only while a create isn't held
         // (no write access) and the form could send it (online).
-        const line = emptyPickerCopy(repoLabels, LABELS_PICKER_COPY);
+        const line = emptyPickerCopy(readState, LABELS_PICKER_COPY);
         return line === LABELS_PICKER_COPY.empty &&
           !createHeld &&
           offlineHold === undefined
@@ -420,13 +434,14 @@ function LabelPickerBody({
     runRef.current = run;
     setFormSent(formKey(vars));
     setFormFailure(null);
-    // The remote the create was sent to: when an in-app remote write starts or
-    // settles before the create does, the checkout may point elsewhere, so the
-    // label is reported in a toast, never written into the list here nor picked.
+    // The remote the create was sent to: when an in-app remote write starts,
+    // settles or still runs by the time the create settles, the checkout may
+    // point elsewhere, so the label is reported in a toast, never written into
+    // the list here nor picked.
     const epoch = remoteEpochOf(queryClient, repoPath);
     try {
       const label = await createLabel.mutateAsync(vars);
-      if (remoteEpochOf(queryClient, repoPath) !== epoch) {
+      if (!remoteUnchangedSince(queryClient, repoPath, epoch)) {
         if (runRef.current === run) backToList();
         toast.success(
           `Created label "${label.name}". It wasn't checked because a change to this repository's remotes ran while it was being created.`,

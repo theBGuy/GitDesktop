@@ -23,8 +23,9 @@ import {
   publishHoldsBranch,
   publishRepoKey,
 } from "./pr-writes";
+import { repoLabelsKeyPrefix } from "./prs";
 import { recheckRunsAfterPush } from "./push-writes";
-import { noteRemoteChanged } from "./remote-epoch";
+import { trackRemoteWrite } from "./remote-epoch";
 
 export function remotesOptions(repo: string) {
   return {
@@ -257,24 +258,43 @@ export function useRemoteUrl(repo: string, name: string, enabled: boolean) {
   });
 }
 
-/** The remote writes below bump the checkout's remote epoch in the mutationFn,
- *  when it starts (the command changes the remote before its call returns) and
- *  again on every settle, ahead of the settle invalidation: the created-label
- *  and landed-merge overlays recorded before either bump then end. A refused
- *  write bumps too, since it may still have changed a remote; an extra bump
- *  also makes an open detail label picker apply nothing at close. */
+/** Runs an in-app remote write (set-url, add, remove, fork) inside its
+ *  mutationFn under {@link trackRemoteWrite}, then, once it settles on any
+ *  outcome, drops every lens's labels list of the checkout. A cached list may
+ *  be the old remote's: an inactive entry is only marked invalidated, a
+ *  cancelled or failed replacement read keeps it, and a label create's write
+ *  would mark it fresh. An entry nothing observes is removed, which cancels its
+ *  read in flight, since a reset would clear an idle one's gc timer and leave
+ *  it empty for good. An observed entry is reset instead, which cancels its
+ *  read and refetches it while enabled, where a removal would leave its
+ *  observer on the old list. This runs ahead of the mutation's settle
+ *  invalidation, whose refetch then joins the reset's read, since a refetch
+ *  cancels only an entry holding data. */
+export async function runRemoteWrite<T>(
+  queryClient: QueryClient,
+  repo: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await trackRemoteWrite(queryClient, repo, write);
+  } finally {
+    const queryKey = repoLabelsKeyPrefix(repo);
+    queryClient.removeQueries({
+      queryKey,
+      predicate: (q) => q.getObserversCount() === 0,
+    });
+    void queryClient.resetQueries({ queryKey });
+  }
+}
+
 export function useSetRemoteUrl(repo: string) {
   const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    async (args: { name: string; url: string }) => {
-      noteRemoteChanged(queryClient, repo);
-      try {
-        return await api.gitRemoteSetUrl(repo, args.name, args.url);
-      } finally {
-        noteRemoteChanged(queryClient, repo);
-      }
-    },
+    (args: { name: string; url: string }) =>
+      runRemoteWrite(queryClient, repo, () =>
+        api.gitRemoteSetUrl(repo, args.name, args.url),
+      ),
     {
       // Local git-config write — never park it offline. Its whole-repo settle
       // refreshes the forge status, which moves star history to a new origin's
@@ -291,14 +311,10 @@ export function useAddRemote(repo: string) {
   const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    async (args: { name: string; url: string }) => {
-      noteRemoteChanged(queryClient, repo);
-      try {
-        return await api.gitRemoteAdd(repo, args.name, args.url);
-      } finally {
-        noteRemoteChanged(queryClient, repo);
-      }
-    },
+    (args: { name: string; url: string }) =>
+      runRemoteWrite(queryClient, repo, () =>
+        api.gitRemoteAdd(repo, args.name, args.url),
+      ),
     {
       // Local git-config write — never park it offline.
       networkMode: "always",
@@ -313,14 +329,10 @@ export function useRemoveRemote(repo: string) {
   const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    async (args: { name: string }) => {
-      noteRemoteChanged(queryClient, repo);
-      try {
-        return await api.gitRemoteRemove(repo, args.name);
-      } finally {
-        noteRemoteChanged(queryClient, repo);
-      }
-    },
+    (args: { name: string }) =>
+      runRemoteWrite(queryClient, repo, () =>
+        api.gitRemoteRemove(repo, args.name),
+      ),
     {
       // Local git-config write — never park it offline.
       networkMode: "always",

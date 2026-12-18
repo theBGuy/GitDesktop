@@ -3964,7 +3964,7 @@ mod attach_tests {
     }
 
     #[test]
-    fn label_lookup_parse_reads_null_as_absent_and_nothing_else() {
+    fn label_lookup_parse_reads_null_and_a_mismatched_name_as_absent_and_nothing_else() {
         let asked = ["bug", "x"];
         let body = r#"{"data":{"repository":{"l0":{"id":"LA_1","name":"bug"},"l1":null}}}"#;
         assert_eq!(
@@ -8813,7 +8813,8 @@ fn parse_repo_label_page(body: &str) -> AppResult<(Vec<RepoLabel>, Option<String
 /// assignee walk: `USER_LIST_MAX_PAGES` pages, and `budget` checked before each page
 /// after the first. A failed page fails the whole read, and so does a repeated cursor,
 /// which would re-read one page to the bound. The flag is true only when the bound
-/// ended the walk with a cursor still pending.
+/// ended the walk with a cursor still pending, and then the list holds the whole
+/// `USER_LIST_CEILING`: a cut walk with fewer rows fails as unreadable.
 async fn repo_label_pages_clocked<F, Fut>(
     budget: Duration,
     now: impl Fn() -> Instant,
@@ -8846,11 +8847,20 @@ where
     }
     // Each page takes `after`, so it is still set only when the last page continued.
     let cut = after.is_some();
+    // A cut walk short of the ceiling (null nodes skipped) is refused, so no list the
+    // page bound cut is ever returned short; an uncut walk still drops its null nodes.
+    if cut && labels.len() < crate::forge::USER_LIST_CEILING {
+        return Err(gh_unreadable(
+            "the labels",
+            "GitHub returned an incomplete label list".into(),
+        ));
+    }
     Ok((labels, cut))
 }
 
 /// The repository's labels with their GraphQL node ids, for the label pickers, walked
-/// in creation order to the assignee walk's bound; a list cut there is returned as is.
+/// in creation order to the assignee walk's bound; a list cut there is returned as is
+/// only at its full ceiling.
 pub async fn gh_repo_labels(repo_path: String, lens: Option<String>) -> AppResult<Vec<RepoLabel>> {
     // Resolve the lens slug: an unpinned `gh repo view` on a fork with an `upstream`
     // remote auto-resolves to the PARENT, so the origin picker would show the
@@ -8910,7 +8920,8 @@ fn label_lookup_args(owner: &str, name: &str, names: &[&str]) -> Vec<String> {
 /// One lookup's answers by alias, `names[i]` asked as `l<i>`: a node's id, or `None` for an
 /// explicit null or a node named other than asked (the REST write sends the asked spelling
 /// raw). A body without the repository, an alias, or a node's non-empty `id` and string
-/// `name` is unreadable, never absent: absence lets a create through to a write.
+/// `name` is unreadable, never absent: every caller refuses a write over an absent name as
+/// missing from the repository, which an unreadable answer doesn't show.
 fn parse_label_lookup(body: &str, names: &[&str]) -> AppResult<Vec<Option<String>>> {
     let unreadable = |detail: String| gh_unreadable("the labels", detail);
     let value: serde_json::Value = serde_json::from_str(body)
@@ -24720,6 +24731,60 @@ mod repo_label_tests {
         assert_eq!(calls.len(), USER_LIST_MAX_PAGES);
         assert_eq!(labels.len(), 1000);
         assert!(cut, "a cursor was still pending at the bound");
+    }
+
+    #[tokio::test]
+    async fn label_walk_refuses_a_cut_list_short_of_the_ceiling() {
+        // Every page the bound allows, the first carrying one null node, a cursor
+        // still pending after the last.
+        let pages = (0..USER_LIST_MAX_PAGES)
+            .map(|p| {
+                let start = p * USER_LIST_PAGE_SIZE;
+                let cursor = format!("c{}", p + 1);
+                let body = label_page(start..start + USER_LIST_PAGE_SIZE, Some(&cursor));
+                if p > 0 {
+                    return Ok(body);
+                }
+                let mut value: serde_json::Value = serde_json::from_str(&body).unwrap();
+                value["data"]["repository"]["labels"]["nodes"][0] = serde_json::Value::Null;
+                Ok(value.to_string())
+            })
+            .collect::<Vec<_>>();
+        let (first, _) = parse_repo_label_page(pages[0].as_ref().unwrap()).unwrap();
+        assert_eq!(
+            first.len(),
+            USER_LIST_PAGE_SIZE - 1,
+            "one null node skipped"
+        );
+        let (result, calls) = walk(pages).await;
+        let err = result
+            .err()
+            .expect("a cut list one row short of the ceiling fails the read");
+        assert!(
+            err.to_string()
+                .contains("GitHub returned an incomplete label list"),
+            "{err}"
+        );
+        assert_eq!(calls.len(), USER_LIST_MAX_PAGES);
+    }
+
+    #[tokio::test]
+    async fn label_walk_returns_an_uncut_list_of_full_pages() {
+        let pages = (0..USER_LIST_MAX_PAGES - 1)
+            .map(|p| {
+                let start = p * USER_LIST_PAGE_SIZE;
+                let next = (p + 1 < USER_LIST_MAX_PAGES - 1).then(|| format!("c{}", p + 1));
+                Ok(label_page(
+                    start..start + USER_LIST_PAGE_SIZE,
+                    next.as_deref(),
+                ))
+            })
+            .collect();
+        let (result, calls) = walk(pages).await;
+        let (labels, cut) = result.unwrap();
+        assert!(!cut);
+        assert_eq!(labels.len(), 900);
+        assert_eq!(calls.len(), USER_LIST_MAX_PAGES - 1);
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ after(() => hooks.deregister());
 const {
   buildPrLabelFallbackPrompt,
   buildPrPrompt,
+  droppedLabelResolves,
   extractPrDraft,
   needsStructuredLabelPick,
   PROMPT_LABEL_CAP,
@@ -500,4 +501,25 @@ test("a label named like an abstention is picked only by exact spelling, only wh
   assert.deepEqual(extractPrDraft(draft("Labels: None"), insideCap).labels, [
     "None",
   ]);
+});
+
+test("a reported dropped name never resolves against the list that dropped it", () => {
+  for (const [trailer, repo] of [
+    ['Labels: ** "bug!" **', ["bug"]],
+    ["Labels: ** `bug!` **", ["bug"]],
+    ["Labels: made-up.", LABELS],
+    ['Labels: "needs"', ["bug", "Needs", "NEEDS"]],
+  ]) {
+    const d = extractPrDraft(draft(trailer), repo);
+    assert.equal(d.droppedLabels.length, 1, trailer);
+    for (const name of d.droppedLabels)
+      assert.equal(droppedLabelResolves(repo, name), false, trailer);
+  }
+  // A name the list gains later resolves as the parse would now resolve it.
+  const [dropped] = extractPrDraft(draft("Labels: Needs."), [
+    "bug",
+  ]).droppedLabels;
+  assert.equal(dropped, "Needs.");
+  assert.equal(droppedLabelResolves(["bug", "needs"], dropped), true);
+  assert.equal(droppedLabelResolves(["bug", "needs", "NEEDS"], dropped), false);
 });

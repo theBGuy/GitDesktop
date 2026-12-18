@@ -187,6 +187,7 @@ import {
   prUpdateBranchKeys,
   recheckRunsAfterPush,
   remoteEpochOf,
+  remoteUnchangedSince,
   repoKeys,
   TRIAGE_ACCESS_ITEM_REASON,
   triageAccessReason,
@@ -3170,7 +3171,7 @@ export function RemotePrView({
           // state, so record it: the chip below is the only lasting sign the
           // merge is waiting rather than done. After an in-app remote change the
           // key may name another remote's request, so nothing is recorded.
-          if (remoteEpochOf(queryClient, repoPath) === remoteEpoch) {
+          if (remoteUnchangedSince(queryClient, repoPath, remoteEpoch)) {
             markMergeQueued(queuedKey);
             // The warning slot is shared by every PR: a new warning overwrites it
             // (last one wins), while a clear only drops this PR's own, never another's.

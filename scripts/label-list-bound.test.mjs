@@ -4,7 +4,9 @@
 // (src-tauri/src/forge/mod.rs), as `repo_label_page_query` and
 // `repo_label_pages_clocked` (src-tauri/src/github/pr.rs) read them. A list
 // shorter than the bound is read as the whole repository's, so a one-sided edit
-// would withhold the remove of a label that still exists past the cut.
+// would withhold the remove of a label that still exists past the cut. That
+// reading holds only while the walk refuses a cut list short of its ceiling, so
+// the refusal is pinned too.
 //
 // A source-shape pin, so each case also runs the check over in-memory mutants
 // to prove it can fail.
@@ -43,9 +45,12 @@ const tsBound = (src) =>
 const PAGE_READ = "let first = crate::forge::USER_LIST_PAGE_SIZE;";
 const PAGE_LOOP = "for page in 0..crate::forge::USER_LIST_MAX_PAGES {";
 const TS_USE = "list.length >= LABEL_LIST_BOUND";
+const CUT_REFUSAL =
+  "if cut && labels.len() < crate::forge::USER_LIST_CEILING {";
 
-/** Null when the walk reads both constants, each is declared once, and the TS
- *  bound, read by name, equals their product; otherwise the reason it fails. */
+/** Null when the walk reads both constants and refuses a short cut list, each
+ *  constant is declared once, and the TS bound, read by name, equals their
+ *  product; otherwise the reason it fails. */
 function boundMismatch(forgeSrc, walkSrc, tsSrc) {
   const size = pageSize(forgeSrc);
   const pages = maxPages(forgeSrc);
@@ -57,6 +62,8 @@ function boundMismatch(forgeSrc, walkSrc, tsSrc) {
     return "the label page query doesn't read USER_LIST_PAGE_SIZE";
   if (!walkSrc.includes(PAGE_LOOP))
     return "the label walk doesn't loop to USER_LIST_MAX_PAGES";
+  if (!walkSrc.includes(CUT_REFUSAL))
+    return "the label walk doesn't refuse a cut list short of its ceiling";
   if (!tsSrc.includes(TS_USE))
     return "the TS verdict doesn't compare against the named bound";
   return bound === size * pages
@@ -114,6 +121,12 @@ test("the pin fails on a drifted, missing, duplicated or bypassed bound", () => 
       "a walk on its own page count",
       forgeSrc,
       swap(walkSrc, PAGE_LOOP, "for page in 0..LABEL_PAGES {"),
+      tsSrc,
+    ],
+    [
+      "a walk that returns a short cut list",
+      forgeSrc,
+      swap(walkSrc, CUT_REFUSAL, "if false {"),
       tsSrc,
     ],
     [

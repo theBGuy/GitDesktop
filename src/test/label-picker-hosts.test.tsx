@@ -23,6 +23,7 @@ import {
   LABELS_REMOTE_CHANGED_NOTE,
   labelsNotAddedLine,
   unlistedLabelsLine,
+  unloadedLabelsLine,
 } from "@/features/conversations/label-picker-model";
 import { CreateIssueDialog } from "@/features/issues/CreateIssueDialog";
 import { CreatePrDialog } from "@/features/pulls/CreatePrDialog";
@@ -39,7 +40,7 @@ import {
   gitRemoteBranches,
   gitRemotes,
 } from "@/lib/git/api";
-import { noteRemoteChanged, repoLabelsOptions } from "@/lib/git/queries";
+import { beginRemoteWrite, repoLabelsOptions } from "@/lib/git/queries";
 import type {
   Branch,
   CommitSummary,
@@ -618,7 +619,7 @@ describe("detail labels popover", () => {
       const { user, client } = setup({ canPush: true });
       const popup = await open(user);
       await user.click(within(popup).getByRole("option", { name: "docs" }));
-      act(() => noteRemoteChanged(client, REPO));
+      act(() => beginRemoteWrite(client, REPO)());
       await closePicker(user);
       await waitFor(() =>
         expect(toast.info).toHaveBeenCalledWith(LABELS_REMOTE_CHANGED_NOTE),
@@ -626,10 +627,26 @@ describe("detail labels popover", () => {
       expect(forgeEditLabels).not.toHaveBeenCalled();
     });
 
+    it("a picker opened and closed inside one running remote write sends nothing and says so", async () => {
+      const { user, client } = setup({ canPush: true });
+      let settle: () => void = () => undefined;
+      act(() => {
+        settle = beginRemoteWrite(client, REPO);
+      });
+      const popup = await open(user);
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await closePicker(user);
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(LABELS_REMOTE_CHANGED_NOTE),
+      );
+      expect(forgeEditLabels).not.toHaveBeenCalled();
+      act(() => settle());
+    });
+
     it("a remote change while the picker is open with nothing ticked says nothing", async () => {
       const { user, client } = setup({ canPush: true });
       await open(user);
-      act(() => noteRemoteChanged(client, REPO));
+      act(() => beginRemoteWrite(client, REPO)());
       await closePicker(user);
       await act(() => new Promise((r) => setTimeout(r, 0)));
       expect(toast.info).not.toHaveBeenCalled();
@@ -1236,7 +1253,7 @@ describe("Create pull request dialog", () => {
     expect(prLabels()).toEqual(["bug"]);
   });
 
-  it("a pick carried onto a checkout whose labels read never answers shows no chip and sends no labels", async () => {
+  it("a pick carried onto a checkout whose labels read never answers shows no chip, is named as not added and sends no labels", async () => {
     const OTHER = "C:/other";
     const { user, moveTo } = await mount();
     const popup = await openPicker(user, "Add labels");
@@ -1263,6 +1280,10 @@ describe("Create pull request dialog", () => {
     expect(screen.queryByText("bug"), "no chip without a labels answer").toBe(
       null,
     );
+    expect(screen.getByText(unloadedLabelsLine(["bug"]))).toHaveAttribute(
+      "role",
+      "status",
+    );
     await user.click(
       screen.getByRole("button", { name: "Create pull request", hidden: true }),
     );
@@ -1270,6 +1291,73 @@ describe("Create pull request dialog", () => {
     expect(forgePrCreate.mock.calls[0][0]).toBe(OTHER);
     // An omitted `labels` key reaches the api as `undefined` at its position.
     expect(prLabels()).toBeUndefined();
+  });
+
+  it("a suggested label the list now holds is no longer reported; a still-missing one is", async () => {
+    const { client } = await mount();
+    prDraft.generate.mockResolvedValueOnce({
+      droppedLabels: ["Needs", "gone"],
+      pickedLabels: [],
+    });
+    press(titleBox(), "generate");
+    expect(
+      await screen.findByText(
+        `Suggested labels "Needs" and "gone" aren't repo labels.`,
+      ),
+    ).toBeInTheDocument();
+    vi.mocked(forgeRepoLabels).mockResolvedValue([
+      lbl("bug"),
+      lbl("docs"),
+      lbl("needs"),
+    ]);
+    await act(() => client.refetchQueries({ queryKey: LABELS_KEY }));
+    expect(
+      await screen.findByText(`Suggested label "gone" isn't a repo label.`),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/"Needs"/)).toBeNull();
+  });
+
+  it("a suggested name the parse couldn't match stays reported when only a looser reading would match", async () => {
+    await mount();
+    // The parse dropped `** "bug!" **` against a list holding `bug`: its forms
+    // were the raw text, `"bug!"` and `bug!`.
+    prDraft.generate.mockResolvedValueOnce({
+      droppedLabels: ['"bug!"'],
+      pickedLabels: [],
+    });
+    press(titleBox(), "generate");
+    expect(
+      await screen.findByText(`Suggested label ""bug!"" isn't a repo label.`),
+    ).toBeInTheDocument();
+  });
+
+  it("with no list, a suggested name held as a pick is named once, by the unloaded line", async () => {
+    const { user, client } = await mount();
+    prDraft.generate.mockResolvedValueOnce({
+      droppedLabels: ["needs", "gone"],
+      pickedLabels: [],
+    });
+    press(titleBox(), "generate");
+    expect(
+      await screen.findByText(
+        `Suggested labels "needs" and "gone" aren't repo labels.`,
+      ),
+    ).toBeInTheDocument();
+    const popup = await openPicker(user, "Add labels");
+    await createLabel(user, popup, "needs");
+    await closePicker(user);
+    vi.mocked(forgeRepoLabels).mockReturnValue(new Promise(() => undefined));
+    await act(async () => {
+      void client.resetQueries({ queryKey: LABELS_KEY });
+    });
+    const line = await screen.findByText(/won't be added while/);
+    expect(line).toHaveAttribute("role", "status");
+    expect(
+      line.textContent,
+      "the held pick is named once, by the unloaded line",
+    ).toBe(
+      `${unloadedLabelsLine(["needs"])} Suggested label "gone" isn't a repo label.`,
+    );
   });
 
   it.each(PLACES)(

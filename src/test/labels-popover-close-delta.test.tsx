@@ -14,7 +14,7 @@ import {
   forgeRepoWriteAccess,
   forgeStatus,
 } from "@/lib/git/api";
-import { noteRemoteChanged, repoLabelsOptions } from "@/lib/git/queries";
+import { beginRemoteWrite, repoLabelsOptions } from "@/lib/git/queries";
 import type { ForgeStatus, RepoLabel } from "@/lib/git/types";
 
 vi.mock("sonner", async (importOriginal) => ({
@@ -148,7 +148,7 @@ describe("the detail label picker's close delta", () => {
     const { user, client, refetch } = setup("github", ["bug"]);
     await open(user);
     refetch(["docs"]);
-    act(() => noteRemoteChanged(client, REPO));
+    act(() => beginRemoteWrite(client, REPO)());
     await close(user);
     expect(forgeEditLabels).not.toHaveBeenCalled();
     expect(toast.info).not.toHaveBeenCalled();

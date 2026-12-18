@@ -52,7 +52,7 @@ import {
   prWriteKey,
   type ThreadWriteVars,
 } from "./pr-writes";
-import { remoteEpochOf } from "./remote-epoch";
+import { remoteEpochOf, remoteUnchangedSince } from "./remote-epoch";
 
 export function usePrsForBranch(
   repo: string,
@@ -347,18 +347,30 @@ export function useMyTeams(repo: string, lens: RemoteLens, enabled: boolean) {
   });
 }
 
+/** The prefix of every lens's labels entry of one checkout, which
+ *  {@link repoLabelsOptions} keys under, so a prefix reset can't miss one. */
+export const repoLabelsKeyPrefix = (repo: string) =>
+  ["repo", repo, "labels"] as const;
+
+/** Why a labels read failed when an in-app remote write ran during it. */
+export const LABELS_READ_CROSSED_REMOTE_WRITE =
+  "A change to this repository's remotes ran while its labels were being read.";
+
 /** Shared by {@link useRepoLabels} and imperative reads, so both name one entry. */
 export const repoLabelsOptions = (repo: string, lens: RemoteLens) =>
   queryOptions({
-    queryKey: ["repo", repo, "labels", lens] as const,
-    // A pure transform of the answer under the created-label records; never
-    // reads `signal`, so an unmount can't cancel and revert the read.
-    queryFn: async (context) =>
-      overlayCreatedLabels(
-        context.client,
-        context.queryKey,
-        await api.forgeRepoLabels(repo, lens),
-      ),
+    queryKey: [...repoLabelsKeyPrefix(repo), lens] as const,
+    // The answer under the created-label records; never reads `signal`, so an
+    // unmount can't cancel and revert the read. An answer read while an in-app
+    // remote write ran may be the old remote's, so it fails rather than lands:
+    // the write's settle re-reads an observed entry and removes the rest.
+    queryFn: async (context) => {
+      const epoch = remoteEpochOf(context.client, repo);
+      const labels = await api.forgeRepoLabels(repo, lens);
+      if (!remoteUnchangedSince(context.client, repo, epoch))
+        throw new Error(LABELS_READ_CROSSED_REMOTE_WRITE);
+      return overlayCreatedLabels(context.client, context.queryKey, labels);
+    },
     staleTime: 5 * 60_000,
   });
 
@@ -381,8 +393,11 @@ function keyRemoteEpoch(client: QueryClient, queryKey: QueryKey): number {
 }
 
 /** Per QueryClient, keyed on the labels query's hash, then on the exact name.
- *  No cache listener or expiry timer: nothing but the create hook's insert
- *  writes the labels key outside a fetch. */
+ *  No cache listener or expiry timer: records reach the list only through the
+ *  queryFn's overlay, which checks expiry and epoch at every answer, so a
+ *  write to the key outside a fetch (the create's insert and its cancel's
+ *  revert, a remote write's reset or removal, an account change's reset)
+ *  neither loses a record nor needs one dropped. */
 const createdLabels = new WeakMap<
   QueryClient,
   Map<string, Map<string, CreatedLabelRecord>>
