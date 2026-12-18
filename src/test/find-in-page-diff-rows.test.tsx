@@ -1,3 +1,4 @@
+import { DiffFile } from "@git-diff-view/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -32,7 +33,10 @@ import {
   resetFindStoreForTests,
   setPainterForTests,
 } from "@/features/find/find-store";
-import { useFindFromFilter } from "@/features/find/use-find-scope";
+import {
+  useFindFromFilter,
+  useFindScope,
+} from "@/features/find/use-find-scope";
 import { TabPanel } from "@/features/repository/TabPanel";
 import type { FileDiff } from "@/lib/git/types";
 import { dispatchShortcut } from "@/lib/hotkeys/dispatch-shortcut";
@@ -220,10 +224,14 @@ function renderScreen(p: PaneProps = {}) {
   );
   const view = render(ui(p));
   return {
+    client,
     rerender: (next: PaneProps, shown = true, slot = "n") =>
       view.rerender(ui(next, shown, slot)),
   };
 }
+
+/** Lets a show's or a setting's deferred re-render land. */
+const settle = () => act(() => new Promise((r) => setTimeout(r, 0)));
 
 const bar = () => screen.queryByRole("search", { name: "Find in page" });
 const field = () => screen.getByRole("textbox", { name: "Find" });
@@ -321,12 +329,20 @@ describe("find over a diff pane's anchor rows in Raw view", () => {
     expect(document.activeElement).not.toBe(document.body);
   });
 
-  // The drawn-anchor state survives the hide, so this case pins the hide and
-  // show alone; the fresh-mount case above is the mount gate's control.
-  // The diff library clears its cached lines in an effect cleanup, which a tab
-  // hide runs; on show its extend row reads a cleared line and throws, and the
-  // pane's error boundary catches it. Only that error may be logged here.
-  it("is withheld while its tab panel is hidden and available again once shown", async () => {
+  // The diff library's unmount cleanup (`DiffFile.clear`, which a tab hide
+  // runs) empties the file's lines, and the show's deferred render then throws
+  // reading one (the next case). Here that cleanup does nothing, so the case
+  // isolates find's registration across a hide and show from the library's
+  // cleanup; it says nothing about what the app's build draws after a show.
+  it("is withheld while its tab panel is hidden and counts the anchor again once shown", async () => {
+    const realCreate = DiffFile.createInstance.bind(DiffFile);
+    const create = vi
+      .spyOn(DiffFile, "createInstance")
+      .mockImplementation((...args) => {
+        const file = realCreate(...args);
+        file.clear = () => undefined;
+        return file;
+      });
     const errors = vi
       .spyOn(console, "error")
       .mockImplementation(() => undefined);
@@ -337,12 +353,41 @@ describe("find over a diff pane's anchor rows in Raw view", () => {
       view.rerender({}, false);
       expect(available()).toBe(false);
       view.rerender({}, true);
+      await settle();
+      expect(screen.getByText("anchor prose words")).toBeTruthy();
       expect(available()).toBe(true);
       act(() => screen.getByRole("button", { name: "outside" }).focus());
       findInPage();
       expect(bar()).not.toBeNull();
-      // Lets the show's deferred re-render, the one that throws, land in here.
-      await act(() => new Promise((r) => setTimeout(r, 0)));
+      await userEvent.setup().type(field(), "prose");
+      await waitFor(() => expect(barStatus()).toHaveTextContent("1 of 1"));
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+      create.mockRestore();
+    }
+  });
+
+  // The real library: the show's deferred render throws (above) and the
+  // pane's error boundary replaces the rows, so find leaves with them.
+  it("closes an open bar and withholds find once the renderer's error replaces the shown rows", async () => {
+    const errors = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    try {
+      const view = renderScreen();
+      await screen.findByText("anchor prose words");
+      await waitFor(() => expect(available()).toBe(true));
+      view.rerender({}, false);
+      view.rerender({}, true);
+      act(() => screen.getByRole("button", { name: "outside" }).focus());
+      findInPage();
+      expect(bar()).not.toBeNull();
+      await settle();
+      await waitFor(() => expect(bar()).toBeNull());
+      expect(screen.queryByText("anchor prose words")).toBeNull();
+      expect(available()).toBe(false);
+      expect(errors).toHaveBeenCalled();
       for (const call of errors.mock.calls)
         expect(call.map(String).join(" ")).toMatch(
           /reading '(new|old)LineNumber'/,
@@ -595,6 +640,171 @@ describe("an open line composer's preview", () => {
     });
     expect(available()).toBe(false);
     findInPage();
+    expect(bar()).toBeNull();
+  });
+});
+
+describe("an open bar over Raw rows that draw a comment", () => {
+  const paint = vi.fn((_all: Range[], _current: Range | null) => undefined);
+  async function openOnProse() {
+    paint.mockClear();
+    setPainterForTests(() => ({ paint, clear: () => undefined }));
+    const view = renderScreen();
+    await screen.findByText("anchor prose words");
+    await waitFor(() => expect(available()).toBe(true));
+    await press(screen.getByRole("button", { name: "in anchor" }), "{F3}");
+    await userEvent.setup().type(field(), "prose");
+    await waitFor(() => expect(barStatus()).toHaveTextContent("1 of 1"));
+    return view;
+  }
+  const writeSettings = (
+    view: ReturnType<typeof renderScreen>,
+    patch: Partial<typeof DEFAULT_SETTINGS>,
+  ) =>
+    act(() => {
+      view.client.setQueryData(settingsKeys.settings, {
+        ...structuredClone(DEFAULT_SETTINGS),
+        ...patch,
+      });
+    });
+
+  /** A re-count painted after the first `before` paints, its one match on a
+   *  connected node inside `rows()`: the replacement rows, not the old ones. */
+  async function recountedInside(before: number, rows: () => Element | null) {
+    await waitFor(() => {
+      expect(paint.mock.calls.length).toBeGreaterThan(before);
+      const all = paint.mock.lastCall?.[0] ?? [];
+      expect(all).toHaveLength(1);
+      const node = all[0].startContainer;
+      expect(node.isConnected).toBe(true);
+      expect(rows()?.contains(node)).toBe(true);
+    });
+    expect(bar()).not.toBeNull();
+    expect(barStatus()).toHaveTextContent("1 of 1");
+  }
+  /** The diff table drawing `code`, a line only one build holds. */
+  const tableWith = (code: string) => () =>
+    [...document.querySelectorAll("table")].find((t) =>
+      t.textContent?.includes(code),
+    ) ?? null;
+
+  it("stays open and re-counts the new rows across a switch to split and back to unified", async () => {
+    const view = await openOnProse();
+    let before = paint.mock.calls.length;
+    writeSettings(view, { diffViewMode: "split" });
+    await settle();
+    await recountedInside(before, () =>
+      document.querySelector(".split-diff-view"),
+    );
+    before = paint.mock.calls.length;
+    writeSettings(view, { diffViewMode: "unified" });
+    await settle();
+    expect(document.querySelector(".split-diff-view")).toBeNull();
+    await recountedInside(before, () =>
+      document.querySelector(".unified-diff-view"),
+    );
+  });
+
+  it("stays open and re-counts the new rows across a rebuilt read that hides whitespace", async () => {
+    const view = await openOnProse();
+    let before = paint.mock.calls.length;
+    writeSettings(view, { diffHideWhitespace: true });
+    view.rerender({ data: { ...diff(CODE_NEXT), whitespaceHidden: true } });
+    await recountedInside(before, tableWith("zzcode three"));
+    before = paint.mock.calls.length;
+    writeSettings(view, { diffHideWhitespace: false });
+    view.rerender({ data: diff(CODE) });
+    await recountedInside(before, tableWith("zzcode two"));
+  });
+});
+
+/** An answerable reading pane around a Raw diff whose one drawn anchor has no
+ *  prose, so the inner pane registers but cannot answer. */
+function NestedScreen() {
+  useHotkeysListener();
+  const find = useFindScope({
+    scopeKey: "outer",
+    available: true,
+    rowPad: "px-4",
+  });
+  return (
+    <div
+      ref={find.paneRef}
+      tabIndex={-1}
+      onKeyDown={find.onPaneKeyDown}
+      data-testid="outer pane"
+    >
+      {find.bar}
+      <div ref={find.rootRef}>
+        <Markdown>{"outer prose words"}</Markdown>
+      </div>
+      <DiffContent
+        filePath="n.txt"
+        data={diff(CODE)}
+        isPending={false}
+        isError={false}
+        lineAnchors={bodies([
+          {
+            side: "new",
+            line: 2,
+            render: () => <button type="button">bare anchor</button>,
+          },
+        ])}
+        renderAnchor={renderBody}
+      />
+    </div>
+  );
+}
+
+describe("a Raw diff nested inside another reading pane", () => {
+  async function renderNested() {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    client.setQueryData(
+      settingsKeys.settings,
+      structuredClone(DEFAULT_SETTINGS),
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <NestedScreen />
+      </QueryClientProvider>,
+    );
+    await screen.findByRole("button", { name: "bare anchor" });
+    await waitFor(() => expect(available()).toBe(true));
+  }
+
+  it("leaves the filter chord pressed inside the diff to its other owner, unprevented", async () => {
+    await renderNested();
+    // Read after every listener, the window's hotkey listener included.
+    const prevented: boolean[] = [];
+    const record = (e: KeyboardEvent) => {
+      if (e.key === "f") prevented.push(e.defaultPrevented);
+    };
+    window.addEventListener("keydown", record);
+    try {
+      await press(screen.getByRole("button", { name: "bare anchor" }), MOD_F);
+      expect(prevented).toEqual([false]);
+      expect(bar()).toBeNull();
+      // Control: the same chord pressed on the outer pane itself opens it.
+      await press(screen.getByTestId("outer pane"), MOD_F);
+      expect(bar()).not.toBeNull();
+    } finally {
+      window.removeEventListener("keydown", record);
+    }
+  });
+
+  it("closes the outer bar on Escape pressed inside the diff", async () => {
+    await renderNested();
+    act(() => screen.getByTestId("outer pane").focus());
+    findInPage();
+    expect(bar()).not.toBeNull();
+    // A pointer press ends the bar's opening-focus hold.
+    const inner = screen.getByRole("button", { name: "bare anchor" });
+    const user = userEvent.setup();
+    await user.click(inner);
+    expect(document.activeElement).toBe(inner);
+    await user.keyboard("{Escape}");
     expect(bar()).toBeNull();
   });
 });

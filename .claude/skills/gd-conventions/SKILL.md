@@ -2603,9 +2603,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   change that can move prose (`proseMayMove` over `CONTENT_WATCH`), never on a
   render, and an open bar keeps it. A diff pane takes the filter chord only
   while it shows a Markdown preview (`filterChord`); the document listener
-  leaves a press inside a pane with `filterChord` false to its other owner
-  (`chordLeftToPane`). A diff pane names a `landing`, since its root is never
-  focusable. Whether a list filter is live for a press is
+  and every pane's own key handler leave a press inside a pane with
+  `filterChord` false, the innermost holding it, to its other owner
+  (`chordLeftToPane`), so a diff nested in another reading pane keeps the
+  chord from that pane too. A diff pane names a `landing`, since its root is
+  never focusable. Escape and the close button hand focus back to the
+  opener only while it is in view (`inView`, `find-dom.ts`), else to the
+  landing (the pane itself by default); a forced close moves focus only when
+  the bar held it or it was lost. Whether a list filter is live for a press is
   `hasShortcutHandler` (`src/lib/hotkeys/dispatch-shortcut.ts`), the
   modal-aware read beside `dispatchShortcut`: a filter registered below an
   open dialog doesn't count, so a dialog with no filter of its own opens find

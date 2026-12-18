@@ -465,6 +465,53 @@ export function revealElement(element: Element, stop: Element, margin = 24) {
   revealWithin(element, element.parentElement, stop, margin);
 }
 
+/** Overflow values that clip a box's contents on that axis. */
+const CLIPS = /^(hidden|clip|auto|scroll|overlay)$/;
+
+/** Whether some of the element's box is on screen: at least a pixel of it on
+ *  each axis inside every ancestor's visible box that clips that axis, and
+ *  inside the viewport. A whole pixel, since client sizes are rounded while
+ *  rectangles are fractional, so a thinner sliver can't be told from none. On
+ *  an axis where the box has no extent, touching is enough: a zero-size box
+ *  with no layout (all rectangles zero) answers true. */
+export function inView(element: Element): boolean {
+  const view = element.ownerDocument.defaultView;
+  if (!view) return true;
+  const box = element.getBoundingClientRect();
+  let { top, bottom, left, right } = box;
+  const overlapY = (lo: number, hi: number) =>
+    box.height > 0 ? hi - lo >= 1 : lo <= hi;
+  const overlapX = (lo: number, hi: number) =>
+    box.width > 0 ? hi - lo >= 1 : lo <= hi;
+  const root = element.ownerDocument.documentElement;
+  for (
+    let el = element.parentElement;
+    el && el !== root;
+    el = el.parentElement
+  ) {
+    const style = view.getComputedStyle(el);
+    const clipY = CLIPS.test(style.overflowY);
+    const clipX = CLIPS.test(style.overflowX);
+    if (!clipY && !clipX) continue;
+    const host = el.getBoundingClientRect();
+    if (clipY) {
+      const hostTop = host.top + el.clientTop;
+      top = Math.max(top, hostTop);
+      bottom = Math.min(bottom, hostTop + el.clientHeight);
+    }
+    if (clipX) {
+      const hostLeft = host.left + el.clientLeft;
+      left = Math.max(left, hostLeft);
+      right = Math.min(right, hostLeft + el.clientWidth);
+    }
+    if (!overlapY(top, bottom) || !overlapX(left, right)) return false;
+  }
+  return (
+    overlapY(Math.max(top, 0), Math.min(bottom, view.innerHeight)) &&
+    overlapX(Math.max(left, 0), Math.min(right, view.innerWidth))
+  );
+}
+
 /** Scrolls instantly from the innermost scroller through `stop` (pane or host)
  *  inclusive, never above it, just enough to show `range` with `margin` px.
  *  A no-op without layout APIs (jsdom lacks `Range.getBoundingClientRect`). */

@@ -1404,4 +1404,75 @@ describe("the close's focus return", () => {
     await user.keyboard("{Escape}");
     expect(document.activeElement).toBe(prose);
   });
+
+  /** Makes the pane's parent a 100px vertical scroller with `opener` drawn at
+   *  `top` inside its coordinates; its scrollTop is recorded, not laid out. */
+  function clipOpener(opener: HTMLElement, top: number) {
+    const host = screen.getByTestId("pane").parentElement as HTMLElement;
+    host.style.overflowY = "auto";
+    let scrolled = 40;
+    Object.defineProperties(host, {
+      clientHeight: { value: 100, configurable: true },
+      scrollTop: {
+        get: () => scrolled,
+        set: (v: number) => {
+          scrolled = v;
+        },
+        configurable: true,
+      },
+    });
+    host.getBoundingClientRect = () => new DOMRect(0, 0, 100, 100);
+    opener.getBoundingClientRect = () => new DOMRect(0, top, 50, 20);
+    return host;
+  }
+
+  it("an opener in view inside a scrolling ancestor gets focus back", async () => {
+    renderPane();
+    const opener = screen.getByRole("button", { name: "outside" });
+    clipOpener(opener, 10);
+    act(() => opener.focus());
+    const user = await openWith("foo");
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it("an opener scrolled out of view leaves focus on the pane, nothing scrolled", async () => {
+    renderPane();
+    const opener = screen.getByRole("button", { name: "outside" });
+    const host = clipOpener(opener, 300);
+    act(() => opener.focus());
+    const user = await openWith("foo");
+    // jsdom's focus ignores its options, so the call itself is the evidence.
+    const pane = screen.getByTestId("pane");
+    const focus = vi.spyOn(pane, "focus");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("search")).toBeNull();
+    expect(document.activeElement).toBe(pane);
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(focus.mock.calls.every(([o]) => o?.preventScroll === true)).toBe(
+      true,
+    );
+    expect(host.scrollTop).toBe(40);
+  });
+
+  it("the close button with an opener out of view also lands on the pane", async () => {
+    renderPane();
+    const opener = screen.getByRole("button", { name: "outside" });
+    clipOpener(opener, 300);
+    act(() => opener.focus());
+    const user = await openWith("foo");
+    await user.click(screen.getByRole("button", { name: "Close find" }));
+    expect(document.activeElement).toBe(screen.getByTestId("pane"));
+  });
+
+  it("a forced close ignores the opener's place: focus held in the bar lands on the pane", async () => {
+    const { rerenderPane } = renderPane();
+    const opener = screen.getByRole("button", { name: "outside" });
+    clipOpener(opener, 10);
+    act(() => opener.focus());
+    await openWith("foo");
+    expect(document.activeElement).toBe(field());
+    rerenderPane({ scopeKey: "b" });
+    expect(document.activeElement).toBe(screen.getByTestId("pane"));
+  });
 });

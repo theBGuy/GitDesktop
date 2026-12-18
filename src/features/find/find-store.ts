@@ -6,6 +6,7 @@ import { anyOpenDrawer, anyOpenModal } from "@/lib/hotkeys/open-modal";
 import {
   FIND_PROSE_SELECTOR,
   hasSearchableProse,
+  inView,
   revealElement,
   revealRange,
   scrollingHostOrPane,
@@ -546,7 +547,15 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
     if (heldFocus) landing.focus({ preventScroll: true });
     return;
   }
-  if (back instanceof HTMLElement && back.isConnected && isRendered(back)) {
+  // An opener the reveal scrolled out of view would hold focus off screen, and
+  // scrolling it back would move the reader off the match: the landing takes
+  // focus instead.
+  if (
+    back instanceof HTMLElement &&
+    back.isConnected &&
+    isRendered(back) &&
+    inView(back)
+  ) {
     back.focus({ preventScroll: true });
     // An opener that stopped being focusable (a temporary tabindex removed on
     // blur) refuses silently: the landing takes focus instead.
@@ -556,7 +565,8 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
 }
 
 /** Closes the bar wherever it is open. Escape and the close button return
- *  focus to the opener; a forced close only takes focus the bar lost. */
+ *  focus to the opener while it is in view, else to the pane's landing; a
+ *  forced close only takes focus the bar lost. */
 export function close(reason: CloseReason) {
   closeBar(true, reason);
 }

@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   buildRanges,
   collectText,
   hasSearchableProse,
+  inView,
   searchProse,
 } from "@/features/find/find-dom";
 import { findMatches } from "@/features/find/find-text";
@@ -462,5 +463,66 @@ describe("where the webview has checkVisibility, the browser decides", () => {
     expect(foundIn(rootWith(html), "foo")).toEqual(["foo drawn"]);
     stubLayout();
     expect(foundIn(rootWith(html), "foo")).toEqual(["foo drawn"]);
+  });
+});
+
+describe("inView", () => {
+  /** A button drawn at `rect`, inside a vertical scroller whose visible box
+   *  runs from y 12 to 112 when `clip` is set, else straight in the page. */
+  function drawnAt(rect: DOMRect, clip: boolean) {
+    const host = document.createElement("div");
+    if (clip) {
+      host.style.overflowY = "auto";
+      Object.defineProperty(host, "clientHeight", { value: 100 });
+      host.getBoundingClientRect = () => new DOMRect(0, 12, 200, 100);
+    }
+    const target = document.createElement("button");
+    target.getBoundingClientRect = () => rect;
+    host.append(target);
+    document.body.append(host);
+    onTestFinished(() => host.remove());
+    return target;
+  }
+
+  it("needs an overlap of positive area with a clipping ancestor's visible box", () => {
+    // Ending exactly at the top edge, starting exactly at the bottom edge.
+    expect(inView(drawnAt(new DOMRect(0, -8, 50, 20), true))).toBe(false);
+    expect(inView(drawnAt(new DOMRect(0, 112, 50, 20), true))).toBe(false);
+    // Control: one pixel inside on either edge.
+    expect(inView(drawnAt(new DOMRect(0, -7, 50, 20), true))).toBe(true);
+    expect(inView(drawnAt(new DOMRect(0, 111, 50, 20), true))).toBe(true);
+    // Under a pixel showing: a rounded client size can't vouch for it.
+    expect(inView(drawnAt(new DOMRect(0, 111.5, 50, 20), true))).toBe(false);
+  });
+
+  it("needs an overlap of positive area with the viewport", () => {
+    const { innerWidth: w, innerHeight: h } = window;
+    for (const rect of [
+      new DOMRect(0, h, 50, 20),
+      new DOMRect(0, -20, 50, 20),
+      new DOMRect(w, 10, 50, 20),
+      new DOMRect(-50, 10, 50, 20),
+    ])
+      expect(inView(drawnAt(rect, false)), JSON.stringify(rect)).toBe(false);
+    // Control: one pixel inside the bottom and right edges.
+    expect(inView(drawnAt(new DOMRect(0, h - 1, 50, 20), false))).toBe(true);
+    expect(inView(drawnAt(new DOMRect(w - 1, 10, 50, 20), false))).toBe(true);
+  });
+
+  it("applies the touching rule per axis, by the box's own extent on it", () => {
+    const w = window.innerWidth;
+    // No width: touching the right edge is enough. A width: it is not.
+    expect(inView(drawnAt(new DOMRect(w, 10, 0, 1), false))).toBe(true);
+    expect(inView(drawnAt(new DOMRect(w, 10, 1, 0), false))).toBe(false);
+  });
+
+  it("answers true for a zero-size box with no layout, under a clipping ancestor", () => {
+    const host = document.createElement("div");
+    host.style.overflow = "auto";
+    const target = document.createElement("button");
+    host.append(target);
+    document.body.append(host);
+    onTestFinished(() => host.remove());
+    expect(inView(target)).toBe(true);
   });
 });

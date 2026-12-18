@@ -320,9 +320,12 @@ export function useFindScope({
       close("escape");
       return;
     }
+    // A pane nested inside this one that leaves the chord to its other owner
+    // keeps it from this pane too, as the document arm does.
     if (
       !filterChord ||
       !takesFilterChord(e, binding, ownsChord) ||
+      chordLeftToPane(targetElement(e)) ||
       answeringScope(targetElement(e)) !== id
     )
       return;

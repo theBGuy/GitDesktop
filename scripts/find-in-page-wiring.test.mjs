@@ -12,10 +12,11 @@
 //   child.
 // Each list filter input file binds `useFindFromFilter()` to a const and
 // passes it as an `onKeyDown` attribute. Which element takes it is a blind
-// spot (a type name can't tell a field from its group): the handler is pinned
-// instead to return on a press outside a text field before it reads the
-// chord. The two rosters are read from scripts/find-in-page.test.mjs, whose
-// installless test checks that they list every importer of either hook.
+// spot (a type name can't tell a field from its group): the handler's own
+// return on a press outside a text field is exercised instead by
+// src/test/find-in-page-diff-rows.test.tsx. The two rosters are read from
+// scripts/find-in-page.test.mjs, whose installless test checks that they list
+// every importer of either hook.
 // SCOPE_OPTIONS pins the options a host passes that keep find off a pane with
 // no prose to search (`watchProse`) and off a Raw diff's filter chord
 // (`filterChord`).
@@ -830,6 +831,17 @@ const SCOPE_OPTIONS = {
   "src/features/pulls/PrReviewPanel.tsx": { watchProse: "true" },
 };
 
+/** A property's key as the object gets it: an identifier, string or numeric
+ *  literal key decoded, so `"watchProse"` names `watchProse`; undefined for a
+ *  computed key or a spread. */
+const propName = (p) =>
+  p.name &&
+  (ts.isIdentifier(p.name) ||
+    ts.isStringLiteral(p.name) ||
+    ts.isNumericLiteral(p.name))
+    ? p.name.text
+    : undefined;
+
 /** Fails unless the file's one useFindScope call passes an object literal
  *  holding each of `expected` exactly once, by its value's source text, with
  *  no spread after it that could override it. */
@@ -844,7 +856,7 @@ function pinScopeOptions(text, file, expected) {
   );
   const props = options.properties;
   for (const [key, value] of Object.entries(expected)) {
-    const named = props.filter((p) => p.name?.getText() === key);
+    const named = props.filter((p) => propName(p) === key);
     const at = named.length === 1 ? props.indexOf(named[0]) : -1;
     const p = named[0];
     const shown = p
@@ -869,57 +881,6 @@ function pinScopeOptions(text, file, expected) {
   }
 }
 
-/** Fails unless useFindFromFilter's handler returns on a press outside a text
- *  field (`if (!isTextEntry(<event>.target)) return;`) before any statement
- *  that reads the chord. */
-function pinFromFilterGate(text, file) {
-  const all = nodes(parse(lf(text), file));
-  const fns = all.filter(
-    (n) => ts.isFunctionDeclaration(n) && n.name?.text === "useFindFromFilter",
-  );
-  assert.equal(fns.length, 1, `${file}: one function useFindFromFilter`);
-  const ret = fns[0].body.statements.find((s) => ts.isReturnStatement(s));
-  const handler = bare(ret?.expression);
-  assert.ok(
-    handler && ts.isArrowFunction(handler) && ts.isBlock(handler.body),
-    `${file}: useFindFromFilter returns no block-bodied arrow`,
-  );
-  const event = handler.parameters[0]?.name.getText();
-  const statements = handler.body.statements;
-  const reads = (s) =>
-    nodes(s).some(
-      (n) => isCallOf(n, "takesFilterChord") || isCallOf(n, "answeringScope"),
-    );
-  const firstRead = statements.findIndex(reads);
-  const gate = statements.findIndex((s) => {
-    if (!ts.isIfStatement(s) || s.elseStatement) return false;
-    const not = bare(s.expression);
-    const call =
-      not &&
-      ts.isPrefixUnaryExpression(not) &&
-      not.operator === ts.SyntaxKind.ExclamationToken &&
-      bare(not.operand);
-    const body = ts.isBlock(s.thenStatement)
-      ? s.thenStatement.statements
-      : [s.thenStatement];
-    return (
-      !!call &&
-      isCallOf(call, "isTextEntry") &&
-      call.arguments.length === 1 &&
-      isMemberOf(call.arguments[0], event, "target") &&
-      body.length === 1 &&
-      ts.isReturnStatement(body[0]) &&
-      !body[0].expression
-    );
-  });
-  assert.ok(
-    firstRead >= 0 && gate >= 0 && gate < firstRead,
-    `${file}: useFindFromFilter's handler does not return on a press outside a text field before it reads the chord`,
-  );
-}
-
-const HOOK_FILE = "src/features/find/use-find-scope.tsx";
-
 test("the diff and review hosts pass their prose watch and filter chord", {
   skip,
 }, () => {
@@ -943,7 +904,8 @@ test("control: a host without its prose watch or filter chord fails", {
         message,
         `${file} without ${key}`,
       );
-      // A changed value, or a spread after it, fails the same way.
+      // A changed value, or a later spread, computed key or quoted duplicate,
+      // fails the same way.
       assert.throws(
         () =>
           pinScopeOptions(
@@ -953,7 +915,13 @@ test("control: a host without its prose watch or filter chord fails", {
           ),
         message,
       );
-      for (const later of ["...extra,", `[name]: false,`, `["${key}"]: false,`])
+      for (const later of [
+        "...extra,",
+        `[name]: false,`,
+        `["${key}"]: false,`,
+        `"${key}": false,`,
+        `'${key}': false,`,
+      ])
         assert.throws(
           () =>
             pinScopeOptions(
@@ -966,33 +934,4 @@ test("control: a host without its prose watch or filter chord fails", {
         );
     }
   }
-});
-
-test("the filter handler acts only on a press in a text field", {
-  skip,
-}, () => {
-  pinFromFilterGate(readSource(HOOK_FILE), HOOK_FILE);
-});
-
-test("control: a filter handler without its text-field gate, or with it late, fails", {
-  skip,
-}, () => {
-  const text = readSource(HOOK_FILE);
-  const gate = "    if (!isTextEntry(e.target)) return;\n";
-  const message = /does not return on a press outside a text field/;
-  assert.throws(
-    () => pinFromFilterGate(replaceCount(text, gate, ""), HOOK_FILE),
-    message,
-  );
-  const read = "    if (!takesFilterChord(e, binding, ownsChord)) return;\n";
-  const late = replaceCount(replaceCount(text, gate, ""), read, read + gate);
-  assert.throws(() => pinFromFilterGate(late, HOOK_FILE), message);
-  assert.throws(
-    () =>
-      pinFromFilterGate(
-        replaceCount(text, gate, gate.replace("e.target", "e.currentTarget")),
-        HOOK_FILE,
-      ),
-    message,
-  );
 });

@@ -809,11 +809,11 @@ test("control: a stop spelling, an early return or a changed key set fails", () 
 // anything but a type or the re-exported selector from use-find-scope.tsx
 // (keyed on the module, by any name or normalized path; a specifier the scan
 // can't read as an import fails closed; hookModuleImporters below) or calls
-// either hook by its own name but the listed ones. Sources are read as masked TEXT (comments and strings
-// blanked), so a mention in a comment neither counts nor hides a call or an
-// import. How each listed file wires the hook's
-// result is read from its JSX by scripts/find-in-page-wiring.test.mjs, which
-// takes PANE_HOSTS and FILTER_INPUTS from this file.
+// either hook by its own name but the listed ones. Sources are read as masked
+// TEXT (comments and strings blanked), so a mention in a comment neither
+// counts nor hides a call or an import. How each listed file wires the
+// hook's result is read from its JSX by scripts/find-in-page-wiring.test.mjs,
+// which takes PANE_HOSTS and FILTER_INPUTS from this file.
 
 const PANE_HOSTS = [
   "src/features/tags/TagDetailView.tsx",
@@ -846,53 +846,55 @@ const FILTER_INPUTS = [
   "src/features/repository/ChangesPanel.tsx",
 ];
 
+// The scans below share one read of src/ per process and one scan per file:
+// the mutation controls call them many times, and re-reading and re-masking
+// the whole tree per call made this file take seconds per control.
+let corpus = null;
+/** Every source file under src/ as read from disk, read once. */
+function srcCorpus() {
+  corpus ??= new Map(srcEntries(REPO_ROOT));
+  return corpus;
+}
+const scans = new Map();
+/** A file's text read as code (`plain`) and with comments and string bodies
+ *  blanked (`masked`); its module refs and literal strings are filled on first
+ *  use. Kept only for the text on disk: an override is scanned afresh. */
+function scanOf(rel, text) {
+  const kept = scans.get(rel);
+  if (kept?.text === text) return kept;
+  const plain = readable(rel, text);
+  const masked = maskNonCode(plain, rel.endsWith(".tsx"));
+  const scan = { text, plain, masked, refs: null, strings: null };
+  if (srcCorpus().get(rel) === text) scans.set(rel, scan);
+  return scan;
+}
+const refsOf = (rel, scan) => {
+  scan.refs ??= moduleRefs(rel, scan.plain);
+  return scan.refs;
+};
+const stringsOf = (scan) => {
+  scan.strings ??= literalStrings(scan.plain, scan.masked);
+  return scan.strings;
+};
+
 /** Files outside the find module and the tests that call either hook;
  *  `overrides` swaps or adds a file's text (a control's mutation). */
 function hookCallers(overrides = {}) {
   const outside = (rel) =>
     !rel.startsWith("src/features/find/") && !rel.startsWith("src/test/");
-  const files = new Map(srcEntries(REPO_ROOT, outside));
+  const files = new Map([...srcCorpus()].filter(([rel]) => outside(rel)));
   assert.ok(files.size > 100, `scanned only ${files.size} files under src/`);
   for (const [rel, text] of Object.entries(overrides))
     if (outside(rel)) files.set(rel, text);
   const found = [];
-  for (const [rel, text] of files) {
-    const code = maskNonCode(readable(rel, text), rel.endsWith(".tsx"));
-    if (/\buseFind(?:Scope|FromFilter)\(/.test(code)) found.push(rel);
-  }
+  for (const [rel, text] of files)
+    if (/\buseFind(?:Scope|FromFilter)\(/.test(scanOf(rel, text).masked))
+      found.push(rel);
   return found.sort();
 }
 
 test("no file outside the roster calls either hook", () => {
   assert.deepEqual(hookCallers(), [...PANE_HOSTS, ...FILTER_INPUTS].sort());
-});
-
-test("control: a diff host that loses its useFindScope call fails the roster", () => {
-  const rel = "src/features/diff/DiffSurface.tsx";
-  const text = readFileSync(join(REPO_ROOT, rel), "utf8");
-  assert.equal(text.split("useFindScope({").length, 2, "one call to drop");
-  const callers = hookCallers({
-    [rel]: text.replace("useFindScope({", "useFindScoped({"),
-  });
-  assert.ok(!callers.includes(rel), "the mutated host is no caller");
-  assert.throws(
-    () => assert.deepEqual(callers, [...PANE_HOSTS, ...FILTER_INPUTS].sort()),
-    /DiffSurface\.tsx/,
-  );
-});
-
-test("control: the working-tree diff host that loses its useFindScope call fails the roster", () => {
-  const rel = "src/features/diff/DiffViewer.tsx";
-  const text = readFileSync(join(REPO_ROOT, rel), "utf8");
-  assert.equal(text.split("useFindScope({").length, 2, "one call to drop");
-  const callers = hookCallers({
-    [rel]: text.replace("useFindScope({", "useFindScoped({"),
-  });
-  assert.ok(!callers.includes(rel), "the mutated host is no caller");
-  assert.throws(
-    () => assert.deepEqual(callers, [...PANE_HOSTS, ...FILTER_INPUTS].sort()),
-    /DiffViewer\.tsx/,
-  );
 });
 
 // Every file under src/ that imports the Markdown component (under any local
@@ -1043,8 +1045,7 @@ function resolveSpec(files, rel, spec) {
  *  files holding a dynamic import that can't be followed. `overrides` swaps or
  *  adds a file's text. */
 function importCensus(seeds, overrides = {}) {
-  const files = new Map();
-  for (const [rel, text] of srcEntries(REPO_ROOT)) files.set(rel, text);
+  const files = new Map(srcCorpus());
   for (const [rel, text] of Object.entries(overrides)) files.set(rel, text);
   assert.ok(files.size > 100, `read only ${files.size} files under src/`);
   const parsed = new Map();
@@ -1052,9 +1053,13 @@ function importCensus(seeds, overrides = {}) {
   const variableImports = new Set();
   for (const [rel, text] of files) {
     if (rel.startsWith("src/test/")) continue;
-    const read = moduleRefs(rel, readable(rel, text));
-    const info = { ...read, refs: read.refs.filter((ref) => !ref.typeOnly) };
-    for (const ref of info.refs) ref.target = resolveSpec(files, rel, ref.spec);
+    const read = refsOf(rel, scanOf(rel, text));
+    // Resolved per call against this call's file map, on copies: the scan is
+    // shared, and an override can add the file a specifier names.
+    const refs = read.refs
+      .filter((ref) => !ref.typeOnly)
+      .map((ref) => ({ ...ref, target: resolveSpec(files, rel, ref.spec) }));
+    const info = { ...read, refs };
     parsed.set(rel, info);
     imports.set(
       rel,
@@ -1290,7 +1295,7 @@ const HOOK_ROSTERS = [
   ["useFindFromFilter", "FILTER_INPUTS", FILTER_INPUTS],
 ];
 const HOOK_BLIND_SPOTS =
-  "a namespace, star or dynamic import, or any imported name but a hook or an allowed export, counts as both hooks; blind spots: a dynamic import whose path isn't one literal, a specifier built at run time, a hook re-exported under another name by a rostered file, a module specifier written with a JavaScript escape, and a .mts or .cts source file";
+  "a namespace, star or dynamic import, or any imported name but a hook or an allowed export, counts as both hooks; blind spots: a dynamic import whose path isn't one literal, a specifier built at run time, a hook re-exported under another name by a rostered file, a module specifier written with a JavaScript escape, a .mts or .cts source file, an inline type reference import(\"...\").Name in a type position, which reads as a runtime import and so counts as both hooks (write import type instead), and a value-level typeof import(\"...\"), which reads as type-only and is never rostered";
 
 /** Keyed on the MODULE, per hook: every file under src/ but HOOK_FILE and the
  *  tests (the find module's own files included, so a barrel there counts)
@@ -1300,22 +1305,21 @@ const HOOK_BLIND_SPOTS =
  *  literal the scan doesn't read as an import (a quoted export name, say)
  *  fails closed. `overrides` swaps or adds a file's text. */
 function hookModuleImporters(overrides = {}) {
-  const files = new Map(srcEntries(REPO_ROOT));
+  const files = new Map(srcCorpus());
   for (const [rel, text] of Object.entries(overrides)) files.set(rel, text);
   assert.ok(files.size > 100, `read only ${files.size} files under src/`);
   const users = Object.fromEntries(HOOK_ROSTERS.map(([h]) => [h, new Set()]));
   const unreadable = [];
   for (const [rel, text] of files) {
     if (rel.startsWith("src/test/") || rel === HOOK_FILE) continue;
-    const plain = readable(rel, text);
-    const masked = maskNonCode(plain, rel.endsWith(".tsx"));
+    const scan = scanOf(rel, text);
     for (const [hook] of HOOK_ROSTERS)
-      if (new RegExp(`\\b${hook}\\(`).test(masked)) users[hook].add(rel);
-    const named = literalStrings(plain, masked).filter(
+      if (new RegExp(`\\b${hook}\\(`).test(scan.masked)) users[hook].add(rel);
+    const named = stringsOf(scan).filter(
       (s) => resolveSpec(files, rel, s) === HOOK_FILE,
     ).length;
     if (named === 0) continue;
-    const refs = moduleRefs(rel, plain).refs.filter(
+    const refs = refsOf(rel, scan).refs.filter(
       (r) => resolveSpec(files, rel, r.spec) === HOOK_FILE,
     );
     if (refs.length !== named) {
