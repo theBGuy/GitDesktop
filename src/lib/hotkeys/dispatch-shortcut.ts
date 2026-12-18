@@ -1,4 +1,9 @@
-import { dispatchAction } from "./handler-registry";
+import {
+  dispatchAction,
+  type HandlerEntry,
+  hasEligibleHandler,
+  hasLiveHandler,
+} from "./handler-registry";
 import { topModalScope } from "./modal-scope";
 import { anyOpenDrawer, anyOpenModal } from "./open-modal";
 import type { ActionId } from "./registry";
@@ -22,9 +27,28 @@ const MODAL_EXEMPT: ReadonlySet<ActionId> = new Set<ActionId>([
  * inside a dialog keeps raw dispatchAction.
  */
 export function dispatchShortcut(id: ActionId): boolean {
-  if (MODAL_EXEMPT.has(id) || !anyOpenModal()) return dispatchAction(id);
-  if (anyOpenDrawer()) return false;
+  const eligible = shortcutEligible(id);
+  return eligible !== null && dispatchAction(id, eligible);
+}
+
+/** Whether a shortcut for `id` pressed now could reach a registration, enabled
+ *  or not: `hasLiveHandler` under the modal rule `dispatchShortcut` applies. */
+export function hasShortcutHandler(id: ActionId): boolean {
+  const eligible = shortcutEligible(id);
+  if (eligible === null) return false;
+  return eligible === undefined
+    ? hasLiveHandler(id)
+    : hasEligibleHandler(id, eligible);
+}
+
+/** The registrations a shortcut for `id` may reach right now: every one
+ *  (undefined), those of the topmost modal, or none (null). */
+function shortcutEligible(
+  id: ActionId,
+): ((entry: HandlerEntry) => boolean) | undefined | null {
+  if (MODAL_EXEMPT.has(id) || !anyOpenModal()) return undefined;
+  if (anyOpenDrawer()) return null;
   const top = topModalScope();
-  if (top === null) return false;
-  return dispatchAction(id, (entry) => entry.scope === top);
+  if (top === null) return null;
+  return (entry) => entry.scope === top;
 }

@@ -109,9 +109,10 @@ export function ReviewHistory({
   /** Why the conversation won't take a comment (locked or archived): holds Post
    *  with it. A post in flight outranks it; it outranks `stale`. */
   conversationHoldReason?: string | null;
-  /** Reports whether an expanded saved review's text is on screen (the list
-   *  open, the row expanded, not in its trim box, its text non-blank), for the
-   *  host's find availability. */
+  /** Reports whether an expanded saved review draws Markdown (the list open,
+   *  the row expanded, not in its trim box, its text or thoughts non-blank),
+   *  for the host's find availability; the host's prose watch decides whether
+   *  folded thoughts leave anything to search. */
   onShowsProse?: (shown: boolean) => void;
 }) {
   const queryClient = useQueryClient();
@@ -252,7 +253,9 @@ export function ReviewHistory({
       ? records.find((r) => r.id === expandedId)
       : undefined;
   const showsProse =
-    expandedRecord !== undefined && reviewText(expandedRecord).trim() !== "";
+    expandedRecord !== undefined &&
+    (reviewText(expandedRecord).trim() !== "" ||
+      Boolean(expandedRecord.thoughts?.trim()));
   // Layout phase, so the host's find bar closes before a collapse paints. The
   // cleanup reports false (an unmount or `<Activity>` hide); the next setup
   // re-reports, so a dependency change or a show ends on the live value.
@@ -564,9 +567,9 @@ export function ReviewHistory({
                         ref={swapFocus(rowFormSwapKey("edit", r.id))}
                         className="space-y-2"
                       >
-                        {/* A fixed cap, not the long-form one: the box sits
-                            in the panel's non-scrolling header, where a
-                            taller box pushes Save out of view. */}
+                        {/* A fixed cap, not the long-form one: the box grows
+                            with its text, so uncapped it would put Save a
+                            whole review below the caret in the header. */}
                         {/* Shares the swap ref and attaches before the
                             container, so the box takes focus from the Trim
                             press that opened it. */}

@@ -421,12 +421,14 @@ export function PrReviewPanel({
   const showsProse =
     text.trim() !== "" ||
     (phase !== "error" && !generating && keptPartial !== undefined);
-  // An expanded saved review's text, reported by ReviewHistory.
+  // An expanded saved review drawing text or thoughts, reported by
+  // ReviewHistory; the prose watch drops folded thoughts.
   const [savedProse, setSavedProse] = useState(false);
   const find = useFindScope({
     scopeKey: `${visitKey}:${scopeKey}`,
     available: !stale && (showsProse || savedProse),
     rowPad: "px-3",
+    watchProse: true,
   });
   const scopeKeyRef = useLatestRef(scopeKey);
   const holdRef = useLatestRef(conversationHoldReason);

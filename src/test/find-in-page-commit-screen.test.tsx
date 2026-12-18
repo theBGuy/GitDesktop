@@ -304,6 +304,12 @@ describe("find on the real commit screen, listed comments beside the diff pane",
     await press(fileRow(), "{Shift>}{F3}{/Shift}");
     expect(statusOf(bar)).toHaveTextContent("1 of 2");
     expect(bars()).toEqual([bar]);
+    // The file filter's second press: the first focuses the filter.
+    await press(fileRow(), MOD_F);
+    expect(document.activeElement).toBe(railField());
+    await userEvent.setup().keyboard(MOD_F);
+    expect(bars()).toEqual([bar]);
+    expect(document.activeElement).toBe(fieldOf(bar));
   }, 30_000);
 });
 

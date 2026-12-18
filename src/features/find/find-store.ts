@@ -33,6 +33,9 @@ interface Scope {
   /** The screen's diff pane: it answers when focus sits in no usable pane
    *  and no bar is open. */
   diffPane: boolean;
+  /** Whether the filter chord pressed in the pane opens find (false: the
+   *  chord belongs to the pane's other owner on every arm). */
+  filterChord: boolean;
   /** The modal the hook was called in; null at page level. */
   modal: ModalScope | null;
   /** Where a close lands focus in place of the pane; null means the pane. */
@@ -132,6 +135,7 @@ function ensureScope(id: string): Scope {
       root: null,
       available: false,
       diffPane: false,
+      filterChord: true,
       modal: null,
       landing: noLanding,
     };
@@ -249,12 +253,14 @@ export function setScopeOptions(
   available: boolean,
   revealInScrollHost: boolean,
   diffPane: boolean,
+  filterChord: boolean,
 ) {
   const scope = scopes.get(id);
   if (!scope) return;
   scope.available = available;
   scope.revealInScrollHost = revealInScrollHost;
   scope.diffPane = diffPane;
+  scope.filterChord = filterChord;
   if (import.meta.env.DEV && usable(scope)) assertOneUsable(id);
 }
 
@@ -287,6 +293,23 @@ export function answeringScope(focus: Element | null): string | null {
   const openOn = snapshot.openOn;
   if (openOn !== null && scopeAnswers(openOn)) return openOn;
   return diffPane ?? last;
+}
+
+/** Whether the filter chord pressed at `target` is left to its other owner:
+ *  true when the innermost registered pane holding the target, available or
+ *  not, has `filterChord` false. */
+export function chordLeftToPane(target: Element | null): boolean {
+  if (target === null) return false;
+  let inner: Scope | null = null;
+  for (const scope of scopes.values()) {
+    const pane = scope.pane;
+    if (
+      pane?.contains(target) &&
+      (inner === null || inner.pane?.contains(pane))
+    )
+      inner = scope;
+  }
+  return inner !== null && !inner.filterChord;
 }
 
 /** The scope F3 steps or opens: an open bar keeps it wherever focus is. */
@@ -399,6 +422,35 @@ function attributeMatters(r: MutationRecord): boolean {
   return r.attributeName !== "style" || drawnStyleChanged(target, r.oldValue);
 }
 
+/** What a search root's observers watch: the open bar's re-count and a
+ *  host's prose watch, both filtered by the records' relevance. */
+export const CONTENT_WATCH: MutationObserverInit = {
+  subtree: true,
+  childList: true,
+  characterData: true,
+  attributeFilter: [...SKIP_RULE_ATTRS, ...IMAGE_SOURCE_ATTRS],
+  attributeOldValue: true,
+};
+
+/** Whether a change under a search root can add or remove searchable prose:
+ *  a change inside a prose body, a node added or removed that is or holds
+ *  one, and the attributes the collector reads. */
+export function proseMayMove(r: MutationRecord): boolean {
+  if (r.type === "attributes") return attributeMatters(r);
+  const at = r.target instanceof Element ? r.target : r.target.parentElement;
+  if (at?.closest(FIND_PROSE_SELECTOR)) return true;
+  if (r.type !== "childList") return false;
+  for (const list of [r.addedNodes, r.removedNodes])
+    for (const n of list)
+      if (
+        n instanceof Element &&
+        (n.matches(FIND_PROSE_SELECTOR) ||
+          n.querySelector(FIND_PROSE_SELECTOR) !== null)
+      )
+        return true;
+  return false;
+}
+
 function onMutations(records: MutationRecord[]) {
   for (const r of records) {
     if (r.type !== "attributes" || attributeMatters(r)) {
@@ -413,13 +465,7 @@ function observe(root: HTMLElement | null) {
   disconnect();
   if (!root || typeof MutationObserver === "undefined") return;
   observer = new MutationObserver(onMutations);
-  observer.observe(root, {
-    subtree: true,
-    childList: true,
-    characterData: true,
-    attributeFilter: [...SKIP_RULE_ATTRS, ...IMAGE_SOURCE_ATTRS],
-    attributeOldValue: true,
-  });
+  observer.observe(root, CONTENT_WATCH);
   root.addEventListener("toggle", queueRecount, true);
   observedRoot = root;
 }

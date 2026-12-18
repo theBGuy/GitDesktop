@@ -245,7 +245,9 @@ describe("the pane's painted report, arm by arm", () => {
         anchors: ["new:1", "new:250"],
       }),
     );
-  });
+    // Mounts the whole diff past the cap: 5.1 s inside a full-suite run
+    // (measured, 2026-12-18), over the default 5 s.
+  }, 30_000);
 
   it("reports nothing drawn under the mega-line placeholder", async () => {
     const pane = renderPane({

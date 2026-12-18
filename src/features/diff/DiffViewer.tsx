@@ -1136,9 +1136,9 @@ function WorkingTreeDiff({
     shownView !== null && canPreviewMarkdown(file.path, repoPath, workingRevs);
   const previewOn = canPreview && mdView === "preview";
   useFocusOnControlsSwap(previewOn, controlsRef);
-  // Find in page searches the Preview's rendered body only; the staging rows
-  // carry no prose. The root is never focusable, so a close lands on the
-  // toolbar's controls.
+  // Find in page searches the Preview's rendered body only, while it holds
+  // text; the staging rows carry no prose. The root is never focusable, so a
+  // close lands on the toolbar's controls.
   const [previewBody, setPreviewBody] = useState(false);
   const visitKey = useRepoVisitKey(repoPath);
   const find = useFindScope({
@@ -1146,7 +1146,9 @@ function WorkingTreeDiff({
     available: interactive && previewOn && previewBody,
     rowPad: "px-3",
     diffPane: true,
+    filterChord: previewOn,
     landing: () => controlsRef.current,
+    watchProse: true,
   });
   const findPaneRef = find.paneRef;
   const shellRef = useCallback(

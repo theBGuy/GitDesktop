@@ -373,10 +373,23 @@ describe("find in a diff pane's Markdown preview", () => {
       expect(screen.getByText("hello preview words")).not.toBeNull();
       findInPage();
       expect(bar()).toBeNull();
-      await press(filterInput(), "{F3}");
+      // From a target that is no text entry, where F3 consults the resolver.
+      await press(document.body, "{F3}");
       expect(bar()).toBeNull();
     },
   );
+
+  it("offers no find over a preview that draws no text", async () => {
+    vi.mocked(gitFileBase64).mockResolvedValue(bytes("***"));
+    renderScreen();
+    await openPreview();
+    await waitFor(() =>
+      expect(document.querySelector(".markdown-body hr")).not.toBeNull(),
+    );
+    expect(available()).toBe(false);
+    findInPage();
+    expect(bar()).toBeNull();
+  });
 
   it("searches a deleted file's old side under its note", async () => {
     vi.mocked(gitFileBase64).mockImplementation(async (_r, rev) =>
@@ -630,6 +643,24 @@ describe("find in the Changes pane's Markdown preview", () => {
     await press(previewHost("Nothing to preview"), MOD_F);
     expect(bar()).toBeNull();
     expect(document.activeElement).toBe(changesFilter());
+  });
+
+  it("offers no find over a preview that draws only an image", async () => {
+    vi.mocked(gitFileBase64).mockResolvedValue(
+      bytes("![](https://example.invalid/a.png)\n"),
+    );
+    renderChanges();
+    await openPreview();
+    await waitFor(() =>
+      expect(document.querySelector(".markdown-body img")).not.toBeNull(),
+    );
+    const body = document.querySelector<HTMLElement>(".markdown-body");
+    expect(body?.textContent?.trim()).toBe("");
+    expect(available()).toBe(false);
+    findInPage();
+    expect(bar()).toBeNull();
+    await press(body, MOD_F);
+    expect(bar()).toBeNull();
   });
 
   it("closes on a file switch", async () => {

@@ -2,13 +2,14 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { type ComponentProps, useRef } from "react";
+import { type ComponentProps, useRef, useState } from "react";
 import {
   afterEach,
   beforeAll,
@@ -438,6 +439,19 @@ describe("the real filter rail beside a diff pane", () => {
     expect(document.activeElement).toBe(field());
   });
 
+  it("leaves the shortcut pressed on Clear filter to the filter, which focuses its field", async () => {
+    renderRail();
+    await screen.findByText("anchor prose words");
+    await waitFor(() => expect(available()).toBe(true));
+    await userEvent.setup().type(railField(), "n");
+    const clear = screen.getByRole("button", { name: "Clear filter" });
+    await press(clear, MOD_F);
+    expect(bar()).toBeNull();
+    expect(document.activeElement).toBe(railField());
+    await press(railField(), MOD_F);
+    expect(bar()).not.toBeNull();
+  });
+
   it("leaves the second press alone over code-only rows, the field keeping focus", async () => {
     renderRail({ lineAnchors: undefined });
     await waitFor(() =>
@@ -447,5 +461,140 @@ describe("the real filter rail beside a diff pane", () => {
     await press(railField(), MOD_F);
     expect(bar()).toBeNull();
     expect(document.activeElement).toBe(railField());
+  });
+});
+
+/** A review thread that starts folded and mounts its body only when expanded. */
+function FoldedThread() {
+  const [open, setOpen] = useState(false);
+  return (
+    <div>
+      <button type="button" onClick={() => setOpen((o) => !o)}>
+        toggle thread
+      </button>
+      {open && <Markdown>{"folded thread words"}</Markdown>}
+    </div>
+  );
+}
+const FOLDED = bodies([
+  { side: "new", line: 2, render: () => <FoldedThread /> },
+]);
+
+describe("find over a diff pane whose only thread is folded", () => {
+  it("is offered only while the thread is expanded", async () => {
+    renderScreen({ lineAnchors: FOLDED });
+    const toggle = await screen.findByRole("button", { name: "toggle thread" });
+    expect(available()).toBe(false);
+    findInPage();
+    expect(bar()).toBeNull();
+    await userEvent.setup().click(toggle);
+    await screen.findByText("folded thread words");
+    await waitFor(() => expect(available()).toBe(true));
+    await userEvent.setup().click(toggle);
+    await waitFor(() => expect(available()).toBe(false));
+    findInPage();
+    expect(bar()).toBeNull();
+  });
+});
+
+/** The pane with no list filter on screen, as with the sidebar collapsed. */
+function BareScreen() {
+  useHotkeysListener();
+  const target = keyedPaneView("/repo", "commit-1", "n", "n");
+  const slots = useFileSlots(target);
+  return (
+    <>
+      <button type="button">outside</button>
+      <FileSlots slots={slots} target={target}>
+        {() => (
+          <DiffContent
+            filePath="n.txt"
+            data={diff(CODE)}
+            isPending={false}
+            isError={false}
+            lineAnchors={PROSE}
+            renderAnchor={renderBody}
+          />
+        )}
+      </FileSlots>
+    </>
+  );
+}
+
+describe("the filter shortcut with no list filter on screen", () => {
+  it("opens nothing from inside a Raw diff, and opens its find from outside it", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    client.setQueryData(
+      settingsKeys.settings,
+      structuredClone(DEFAULT_SETTINGS),
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <BareScreen />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("anchor prose words");
+    await waitFor(() => expect(available()).toBe(true));
+    await press(screen.getByRole("button", { name: "in anchor" }), MOD_F);
+    expect(bar()).toBeNull();
+    await press(screen.getByRole("button", { name: "outside" }), MOD_F);
+    expect(bar()).not.toBeNull();
+  });
+});
+
+/** A line composer showing its draft's Markdown preview, as MarkdownEditor's
+ *  Preview tab draws it. */
+const COMPOSER: NonNullable<PaneProps["lineWidget"]> = {
+  enabled: true,
+  render: () => <Markdown>{"unsent draft words"}</Markdown>,
+};
+
+/** Opens the line composer from the gutter's "+" on new line `line`. */
+async function openComposer(line: number) {
+  const num = await waitFor(() => {
+    const cell = document
+      .querySelector(`span[data-line-new-num="${line}"]`)
+      ?.closest(".diff-line-num");
+    expect(cell).toBeTruthy();
+    return cell as HTMLElement;
+  });
+  fireEvent.mouseOver(num);
+  fireEvent.mouseDown(
+    num.closest("tr")?.querySelector(".diff-add-widget") as HTMLElement,
+  );
+  await screen.findByText("unsent draft words");
+}
+
+describe("an open line composer's preview", () => {
+  it("is never searched, as a conversation's new comment box is not", async () => {
+    renderScreen({ lineWidget: COMPOSER });
+    await screen.findByText("anchor prose words");
+    await openComposer(3);
+    await waitFor(() => expect(available()).toBe(true));
+    act(() => screen.getByRole("button", { name: "outside" }).focus());
+    findInPage();
+    const user = userEvent.setup();
+    await user.type(field(), "words");
+    await waitFor(() => expect(barStatus()).toHaveTextContent("1 of 1"));
+    await user.clear(field());
+    await user.type(field(), "unsent");
+    await waitFor(() => expect(barStatus()).toHaveTextContent("No matches"));
+  });
+
+  it("offers no find beside a drawn thread with no text to search", async () => {
+    // A drawn anchor keeps the pane's own gate open, so only the prose read
+    // can refuse: the draft must not count as searchable prose.
+    renderScreen({ lineWidget: COMPOSER, lineAnchors: FOLDED });
+    await screen.findByRole("button", { name: "toggle thread" });
+    await openComposer(3);
+    // Past the prose watch's mutation callback.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(available()).toBe(false);
+    findInPage();
+    expect(bar()).toBeNull();
   });
 });

@@ -386,7 +386,7 @@ describe("find in the pull request review panel", () => {
   // jsdom has no layout, so the classes that share a short column are the contract:
   // the header shrinks and scrolls to its floor, the output keeps its own floor, and
   // the root scrolls the two floors when they don't both fit.
-  it("keeps a floor under the header and the output in a short panel", async () => {
+  it("gives the header and the output the shrink, floor and scroll classes a short panel needs", async () => {
     await mount();
     const header = copy().closest<HTMLElement>("[data-confirm-host]");
     const output = screen
@@ -580,6 +580,21 @@ describe("find over saved reviews in the review panel", () => {
     toggleSaved("s1");
     toggleSaved("s1");
     await waitFor(() => expect(available()).toBe(true));
+  });
+
+  it("offers find over a blank saved review's thought process only while it is open", async () => {
+    await mountSavedOnly({
+      "7": [
+        saved("s1", "  ", 1_700_000, { thoughts: "Walked the lexer first." }),
+      ],
+    });
+    toggleSaved("s1");
+    expect(available()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /Thought process/ }));
+    await waitFor(() => expect(available()).toBe(true));
+    openByAction();
+    await userEvent.setup().type(field(), "lexer");
+    await waitFor(() => expect(getSnapshot().count).toBe(1));
   });
 
   it("searches a saved review's thought process only while it is open", async () => {

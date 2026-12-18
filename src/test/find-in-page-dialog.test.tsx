@@ -1,5 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { type ReactNode, useRef, useState } from "react";
 import {
@@ -134,9 +141,11 @@ interface ScreenProps {
   pagePopover?: boolean;
   /** No dialog: the menu, if any, sits in the page pane. */
   pageOnly?: boolean;
+  /** The dialog has no list filter of its own. */
+  noDialogFilter?: boolean;
 }
 
-function Screen({ menu, pagePopover, pageOnly }: ScreenProps) {
+function Screen({ menu, pagePopover, pageOnly, noDialogFilter }: ScreenProps) {
   useHotkeysListener();
   const binding = useEffectiveBindings().get("focus-filter");
   const [open, setOpen] = useState(!pageOnly);
@@ -157,7 +166,7 @@ function Screen({ menu, pagePopover, pageOnly }: ScreenProps) {
         <DialogContent>
           <DialogTitle className="pr-8">Stashes</DialogTitle>
           <DialogDescription>Stashed changes</DialogDescription>
-          <FilterList name="dialog filter" />
+          {!noDialogFilter && <FilterList name="dialog filter" />}
           <Pane name="dialog" words="foo dialog foo">
             {!pageOnly && menu && <PaneMenu />}
           </Pane>
@@ -187,7 +196,8 @@ const pane = (name: string) => screen.getByTestId(`${name} pane`);
 const barIn = (name: string) => pane(name).querySelector(`[${FIND_BAR_ATTR}]`);
 const fieldIn = (name: string) =>
   within(pane(name)).getByRole("textbox", { name: "Find" });
-const statusIn = (name: string) => within(pane(name)).getByRole("status");
+const statusIn = (name: string) =>
+  within(pane(name)).getByRole("status", { hidden: true });
 const inPane = (name: string) =>
   within(pane(name)).getByRole("button", { name: `in ${name}`, hidden: true });
 const dialogOpen = () => screen.queryByRole("dialog", { name: "Stashes" });
@@ -273,6 +283,13 @@ describe("a diff pane inside the topmost dialog answers", () => {
     expect(document.activeElement).toBe(filter);
     expect(barIn("dialog")).toBeNull();
     await userEvent.setup().keyboard(MOD_F);
+    expect(barIn("dialog")).not.toBeNull();
+    expect(barIn("page")).toBeNull();
+  });
+
+  it("a dialog with no filter of its own opens its bar on the first press, whatever the page registers", async () => {
+    await renderScreen({ noDialogFilter: true });
+    await keys(screen.getByRole("button", { name: "Close" }), MOD_F);
     expect(barIn("dialog")).not.toBeNull();
     expect(barIn("page")).toBeNull();
   });
@@ -470,6 +487,25 @@ describe("a modal above the dialog silences its scope", () => {
     expect(statusIn("dialog")).toHaveTextContent("2 of 2");
   });
 
+  it("Escape in the bar after a prompt opened over the dialog leaves the bar open", async () => {
+    await renderScreen();
+    await openDialogBar();
+    act(() => {
+      void useConfirm.getState().ask({
+        title: "Drop stash?",
+        body: "Gone for good.",
+        confirmLabel: "Drop",
+        scope: "app",
+      });
+    });
+    await screen.findByText("Drop stash?");
+    // From the DOM: the prompt may hide the dialog from the tree.
+    const field = barIn("dialog")?.querySelector("input");
+    if (!field) throw new Error("the dialog's bar has no field");
+    fireEvent.keyDown(field, { key: "Escape", code: "Escape" });
+    expect(barIn("dialog")).not.toBeNull();
+  });
+
   it("a confirm prompt with no bar open: nothing opens one", async () => {
     await renderScreen();
     act(() => {
@@ -483,7 +519,8 @@ describe("a modal above the dialog silences its scope", () => {
     await focusInDialogOf("Drop stash?");
     findInPage();
     findInPage(true);
-    expect(screen.queryByRole("search")).toBeNull();
+    // From the DOM: the prompt may hide the dialog from the tree.
+    expect(barIn("dialog")).toBeNull();
     expect(barIn("page")).toBeNull();
   });
 

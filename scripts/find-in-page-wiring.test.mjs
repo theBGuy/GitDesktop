@@ -11,9 +11,14 @@
 // - some element's `ref` is `.rootRef`, and `.bar` is rendered as a JSX
 //   child.
 // Each list filter input file binds `useFindFromFilter()` to a const and
-// passes it as an `onKeyDown` attribute. The two rosters are read from
-// scripts/find-in-page.test.mjs, whose installless test checks that they list
-// every caller of either hook.
+// passes it as an `onKeyDown` attribute. Which element takes it is a blind
+// spot (a type name can't tell a field from its group): the handler is pinned
+// instead to return on a press outside a text field before it reads the
+// chord. The two rosters are read from scripts/find-in-page.test.mjs, whose
+// installless test checks that they list every importer of either hook.
+// SCOPE_OPTIONS pins the options a host passes that keep find off a pane with
+// no prose to search (`watchProse`) and off a Raw diff's filter chord
+// (`filterChord`).
 //
 // The guards job runs this file with no node_modules: there every test skips,
 // and frontend.yml's installed step, which sets GD_EXPECT_DEPS, is its
@@ -334,7 +339,7 @@ function pinFilterInput(text, file) {
   });
   assert.ok(
     inputs.length > 0,
-    `${file}: no onKeyDown attribute passes ${decl.name.text}`,
+    `${file}: no onKeyDown attribute passes ${decl.name.text} (blind spot: which element takes it is not read; the handler acts only on a press in a text field inside that element)`,
   );
   assertKept(sf, file, inputs);
   return inputs.length;
@@ -810,4 +815,184 @@ test("an unparsable source, or a roster that isn't a string array, fails", {
   assert.throws(() => roster("X", "const X = 1;"), /X: not an array/);
   assert.throws(() => roster("X", "const X = [1];"), /X: a non-string entry/);
   assert.deepEqual(roster("X", 'const X = ["a", "b"];'), ["a", "b"]);
+});
+
+/** The options a host's useFindScope call must pass, by their source text. */
+const SCOPE_OPTIONS = {
+  "src/features/diff/DiffSurface.tsx": {
+    watchProse: "true",
+    filterChord: "previewShown",
+  },
+  "src/features/diff/DiffViewer.tsx": {
+    watchProse: "true",
+    filterChord: "previewOn",
+  },
+  "src/features/pulls/PrReviewPanel.tsx": { watchProse: "true" },
+};
+
+/** Fails unless the file's one useFindScope call passes an object literal
+ *  holding each of `expected` exactly once, by its value's source text, with
+ *  no spread after it that could override it. */
+function pinScopeOptions(text, file, expected) {
+  const all = nodes(parse(lf(text), file));
+  const calls = all.filter((n) => isCallOf(n, "useFindScope"));
+  assert.equal(calls.length, 1, `${file}: calls useFindScope exactly once`);
+  const options = bare(calls[0].arguments[0]);
+  assert.ok(
+    options && ts.isObjectLiteralExpression(options),
+    `${file}: useFindScope's options are not an object literal`,
+  );
+  const props = options.properties;
+  for (const [key, value] of Object.entries(expected)) {
+    const named = props.filter((p) => p.name?.getText() === key);
+    const at = named.length === 1 ? props.indexOf(named[0]) : -1;
+    const p = named[0];
+    const shown = p
+      ? ts.isShorthandPropertyAssignment(p)
+        ? p.name.text
+        : ts.isPropertyAssignment(p)
+          ? p.initializer.getText()
+          : null
+      : null;
+    // A later spread or computed key may name the option at run time.
+    const overridable = props
+      .slice(at + 1)
+      .some(
+        (q) =>
+          ts.isSpreadAssignment(q) ||
+          (q.name !== undefined && ts.isComputedPropertyName(q.name)),
+      );
+    assert.ok(
+      at >= 0 && shown === value && !overridable,
+      `${file}: useFindScope's options do not pass ${key}: ${value}`,
+    );
+  }
+}
+
+/** Fails unless useFindFromFilter's handler returns on a press outside a text
+ *  field (`if (!isTextEntry(<event>.target)) return;`) before any statement
+ *  that reads the chord. */
+function pinFromFilterGate(text, file) {
+  const all = nodes(parse(lf(text), file));
+  const fns = all.filter(
+    (n) => ts.isFunctionDeclaration(n) && n.name?.text === "useFindFromFilter",
+  );
+  assert.equal(fns.length, 1, `${file}: one function useFindFromFilter`);
+  const ret = fns[0].body.statements.find((s) => ts.isReturnStatement(s));
+  const handler = bare(ret?.expression);
+  assert.ok(
+    handler && ts.isArrowFunction(handler) && ts.isBlock(handler.body),
+    `${file}: useFindFromFilter returns no block-bodied arrow`,
+  );
+  const event = handler.parameters[0]?.name.getText();
+  const statements = handler.body.statements;
+  const reads = (s) =>
+    nodes(s).some(
+      (n) => isCallOf(n, "takesFilterChord") || isCallOf(n, "answeringScope"),
+    );
+  const firstRead = statements.findIndex(reads);
+  const gate = statements.findIndex((s) => {
+    if (!ts.isIfStatement(s) || s.elseStatement) return false;
+    const not = bare(s.expression);
+    const call =
+      not &&
+      ts.isPrefixUnaryExpression(not) &&
+      not.operator === ts.SyntaxKind.ExclamationToken &&
+      bare(not.operand);
+    const body = ts.isBlock(s.thenStatement)
+      ? s.thenStatement.statements
+      : [s.thenStatement];
+    return (
+      !!call &&
+      isCallOf(call, "isTextEntry") &&
+      call.arguments.length === 1 &&
+      isMemberOf(call.arguments[0], event, "target") &&
+      body.length === 1 &&
+      ts.isReturnStatement(body[0]) &&
+      !body[0].expression
+    );
+  });
+  assert.ok(
+    firstRead >= 0 && gate >= 0 && gate < firstRead,
+    `${file}: useFindFromFilter's handler does not return on a press outside a text field before it reads the chord`,
+  );
+}
+
+const HOOK_FILE = "src/features/find/use-find-scope.tsx";
+
+test("the diff and review hosts pass their prose watch and filter chord", {
+  skip,
+}, () => {
+  for (const [file, expected] of Object.entries(SCOPE_OPTIONS))
+    pinScopeOptions(readSource(file), file, expected);
+});
+
+test("control: a host without its prose watch or filter chord fails", {
+  skip,
+}, () => {
+  for (const [file, expected] of Object.entries(SCOPE_OPTIONS)) {
+    const text = readSource(file);
+    for (const [key, value] of Object.entries(expected)) {
+      const line = new RegExp(`\\n\\s*${key}: ${RegExp.escape(value)},\\n`);
+      const found = text.match(line);
+      assert.ok(found, `${file}: one ${key} line to drop`);
+      const without = replaceCount(text, found[0], "\n");
+      const message = new RegExp(`do not pass ${key}: ${RegExp.escape(value)}`);
+      assert.throws(
+        () => pinScopeOptions(without, file, expected),
+        message,
+        `${file} without ${key}`,
+      );
+      // A changed value, or a spread after it, fails the same way.
+      assert.throws(
+        () =>
+          pinScopeOptions(
+            replaceCount(text, found[0], `\n${key}: !${value},\n`),
+            file,
+            expected,
+          ),
+        message,
+      );
+      for (const later of ["...extra,", `[name]: false,`, `["${key}"]: false,`])
+        assert.throws(
+          () =>
+            pinScopeOptions(
+              replaceCount(text, found[0], `${found[0]}${later}\n`),
+              file,
+              expected,
+            ),
+          message,
+          `${file}: ${later} after ${key}`,
+        );
+    }
+  }
+});
+
+test("the filter handler acts only on a press in a text field", {
+  skip,
+}, () => {
+  pinFromFilterGate(readSource(HOOK_FILE), HOOK_FILE);
+});
+
+test("control: a filter handler without its text-field gate, or with it late, fails", {
+  skip,
+}, () => {
+  const text = readSource(HOOK_FILE);
+  const gate = "    if (!isTextEntry(e.target)) return;\n";
+  const message = /does not return on a press outside a text field/;
+  assert.throws(
+    () => pinFromFilterGate(replaceCount(text, gate, ""), HOOK_FILE),
+    message,
+  );
+  const read = "    if (!takesFilterChord(e, binding, ownsChord)) return;\n";
+  const late = replaceCount(replaceCount(text, gate, ""), read, read + gate);
+  assert.throws(() => pinFromFilterGate(late, HOOK_FILE), message);
+  assert.throws(
+    () =>
+      pinFromFilterGate(
+        replaceCount(text, gate, gate.replace("e.target", "e.currentTarget")),
+        HOOK_FILE,
+      ),
+    message,
+  );
 });

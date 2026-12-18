@@ -112,8 +112,9 @@ export function FindBar({ scopeId }: { scopeId: string }) {
     }
     if (eventToBinding(e) === "escape") {
       // At page level an open floating layer's own dismissal takes it first,
-      // as in the pane; inside a dialog the bar closes first.
-      if (floatingLayerOpen(e.currentTarget)) return;
+      // as in the pane; inside a dialog the bar closes first. A bar a newer
+      // modal silenced leaves the key to that modal.
+      if (floatingLayerOpen(e.currentTarget) || !scopeAnswers(scopeId)) return;
       // The guide closes itself on an unprevented Escape.
       e.preventDefault();
       e.stopPropagation();

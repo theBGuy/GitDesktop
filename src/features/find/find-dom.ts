@@ -266,13 +266,20 @@ function aboveBody(
   return { unrendered: false, invisible: invisible ?? false };
 }
 
+/** Marks a subtree inside a search root whose prose is never searched: a new
+ *  comment's box drawn among a pane's rows, as a conversation's own composer
+ *  sits outside its root. */
+export const FIND_SKIP_ATTR = "data-find-skip";
+
 /** Every prose body inside `root` (or `root` itself), outermost only, so a
- *  nested body's text is collected once. */
+ *  nested body's text is collected once, and none under FIND_SKIP_ATTR. */
 function proseBodies(root: Element): Element[] {
   if (root.matches(FIND_PROSE_SELECTOR)) return [root];
   return Array.from(root.querySelectorAll(FIND_PROSE_SELECTOR)).filter((el) => {
     const outer = el.parentElement?.closest(FIND_PROSE_SELECTOR);
-    return !outer || !root.contains(outer);
+    if (outer && root.contains(outer)) return false;
+    const skip = el.closest(`[${FIND_SKIP_ATTR}]`);
+    return !skip || !root.contains(skip);
   });
 }
 

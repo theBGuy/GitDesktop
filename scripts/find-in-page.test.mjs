@@ -9,7 +9,7 @@
 // highlight-registry.ts and their `::highlight()` rules in App.css.
 // Group 4: the Windows find-key guard in hotkeys.tsx.
 // Group 2: the adopters: outside src/features/find/ and src/test/, only the
-// PANE_HOSTS and FILTER_INPUTS roster files call the find hooks, and every
+// PANE_HOSTS and FILTER_INPUTS roster files import or call the find hooks, and every
 // Markdown renderer under src/ is a pane host, sits under one, or is a named
 // non-adopter. How each roster file wires its hook's result in JSX is pinned
 // by scripts/find-in-page-wiring.test.mjs, which reads both rosters from here.
@@ -27,12 +27,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import * as engine from "../src/features/find/find-text.ts";
 import {
+  literalStrings,
   maskNonCode,
   matchBrace,
   readable,
@@ -804,10 +805,13 @@ test("control: a stop spelling, an early return or a changed key set fails", () 
 });
 
 // ---------------------------------------------------------------- group 2
-// The adopter roster: no file outside src/features/find/ and src/test/ calls
-// useFindScope or useFindFromFilter but the listed ones. Sources are read as
-// masked TEXT (comments and strings blanked), so a mention in a comment
-// neither counts nor hides a call. How each listed file wires the hook's
+// The adopter roster: no file outside src/features/find/ and src/test/ takes
+// anything but a type or the re-exported selector from use-find-scope.tsx
+// (keyed on the module, by any name or normalized path; a specifier the scan
+// can't read as an import fails closed; hookModuleImporters below) or calls
+// either hook by its own name but the listed ones. Sources are read as masked TEXT (comments and strings
+// blanked), so a mention in a comment neither counts nor hides a call or an
+// import. How each listed file wires the hook's
 // result is read from its JSX by scripts/find-in-page-wiring.test.mjs, which
 // takes PANE_HOSTS and FILTER_INPUTS from this file.
 
@@ -843,23 +847,19 @@ const FILTER_INPUTS = [
 ];
 
 /** Files outside the find module and the tests that call either hook;
- *  `overrides` swaps a file's text (a control's mutation). */
+ *  `overrides` swaps or adds a file's text (a control's mutation). */
 function hookCallers(overrides = {}) {
+  const outside = (rel) =>
+    !rel.startsWith("src/features/find/") && !rel.startsWith("src/test/");
+  const files = new Map(srcEntries(REPO_ROOT, outside));
+  assert.ok(files.size > 100, `scanned only ${files.size} files under src/`);
+  for (const [rel, text] of Object.entries(overrides))
+    if (outside(rel)) files.set(rel, text);
   const found = [];
-  let scanned = 0;
-  for (const [rel, text] of srcEntries(
-    REPO_ROOT,
-    (rel) =>
-      !rel.startsWith("src/features/find/") && !rel.startsWith("src/test/"),
-  )) {
-    scanned++;
-    const code = maskNonCode(
-      readable(rel, overrides[rel] ?? text),
-      rel.endsWith(".tsx"),
-    );
+  for (const [rel, text] of files) {
+    const code = maskNonCode(readable(rel, text), rel.endsWith(".tsx"));
     if (/\buseFind(?:Scope|FromFilter)\(/.test(code)) found.push(rel);
   }
-  assert.ok(scanned > 100, `scanned only ${scanned} files under src/`);
   return found.sort();
 }
 
@@ -971,7 +971,8 @@ function clauseOf(clause) {
 
 /** One file's imports and re-exports, read from its masked code (comments
  *  and string bodies blanked, the quotes kept) with each specifier sliced from
- *  the text at the same offsets. Type-only forms are dropped, and a dynamic
+ *  the text at the same offsets. Type-only forms are kept marked `typeOnly`
+ *  (no binding, no graph edge), and a dynamic
  *  import whose path isn't one literal is reported, since it can't be followed. */
 function moduleRefs(rel, plain) {
   const code = maskNonCode(plain, rel.endsWith(".tsx"));
@@ -983,9 +984,9 @@ function moduleRefs(rel, plain) {
   const refs = [];
   for (const m of code.matchAll(MODULE_STATEMENT)) {
     const clause = clauseOf(m[2].trim());
-    if (!clause) continue;
     const { spec } = quoted(m.index + m[0].length);
-    refs.push({ kind: m[1], spec, ...clause });
+    if (!clause) refs.push({ kind: m[1], spec, typeOnly: true, names: [] });
+    else refs.push({ kind: m[1], spec, ...clause });
   }
   for (const m of code.matchAll(SIDE_EFFECT_IMPORT)) {
     const { spec } = quoted(m.index + m[0].length);
@@ -999,8 +1000,12 @@ function moduleRefs(rel, plain) {
   }
   let variableImport = false;
   for (const m of code.matchAll(DYNAMIC_IMPORT)) {
-    if (/\btypeof\s*$/.test(code.slice(0, m.index))) continue;
     const at = m.index + m[0].length;
+    if (/\btypeof\s*$/.test(code.slice(0, m.index))) {
+      if (/["'`]/.test(code[at]))
+        refs.push({ kind: "import", spec: quoted(at).spec, typeOnly: true });
+      continue;
+    }
     const { spec, end } = /["'`]/.test(code[at])
       ? quoted(at)
       : { spec: null, end: at };
@@ -1017,9 +1022,11 @@ function moduleRefs(rel, plain) {
 /** The src/ file a relative or `@/` specifier names, or null. */
 function resolveSpec(files, rel, spec) {
   if (!/^(?:@\/|\.{1,2}\/)/.test(spec)) return null;
-  const base = spec.startsWith("@/")
-    ? `src/${spec.slice(2)}`
-    : join(dirname(rel), spec).split("\\").join("/");
+  const base = posix.normalize(
+    spec.startsWith("@/")
+      ? `src/${spec.slice(2)}`
+      : join(dirname(rel), spec).split("\\").join("/"),
+  );
   // A `.js` / `.jsx` specifier names its TypeScript source, as tsc and Vite
   // resolve it.
   const source = base.replace(/\.jsx?$/, "");
@@ -1030,11 +1037,12 @@ function resolveSpec(files, rel, spec) {
   return candidates.find((p) => files.has(p)) ?? null;
 }
 
-/** Files under src/ (outside the Markdown component, the find module and the
- *  tests) that import the Markdown component, every file's resolved value
- *  imports, and the files holding a dynamic import that can't be followed;
- *  `overrides` swaps or adds a file's text. */
-function markdownCensus(overrides = {}) {
+/** Files under src/ (outside the tests) that import an export `seeds` names
+ *  (`{ file: [names] }`) under any local name, as a namespace, or through a
+ *  re-export under another name; every file's resolved value imports; and the
+ *  files holding a dynamic import that can't be followed. `overrides` swaps or
+ *  adds a file's text. */
+function importCensus(seeds, overrides = {}) {
   const files = new Map();
   for (const [rel, text] of srcEntries(REPO_ROOT)) files.set(rel, text);
   for (const [rel, text] of Object.entries(overrides)) files.set(rel, text);
@@ -1044,7 +1052,8 @@ function markdownCensus(overrides = {}) {
   const variableImports = new Set();
   for (const [rel, text] of files) {
     if (rel.startsWith("src/test/")) continue;
-    const info = moduleRefs(rel, readable(rel, text));
+    const read = moduleRefs(rel, readable(rel, text));
+    const info = { ...read, refs: read.refs.filter((ref) => !ref.typeOnly) };
     for (const ref of info.refs) ref.target = resolveSpec(files, rel, ref.spec);
     parsed.set(rel, info);
     imports.set(
@@ -1053,8 +1062,10 @@ function markdownCensus(overrides = {}) {
     );
     if (info.variableImport) variableImports.add(rel);
   }
-  // Export names that stand for the component, per module, to a fixpoint.
-  const denotes = new Map([[MARKDOWN_FILE, new Set(["Markdown"])]]);
+  // Export names that stand for a seed, per module, to a fixpoint.
+  const denotes = new Map(
+    Object.entries(seeds).map(([file, names]) => [file, new Set(names)]),
+  );
   const importers = new Set();
   for (let grew = true; grew; ) {
     grew = false;
@@ -1084,12 +1095,22 @@ function markdownCensus(overrides = {}) {
         if (locals.has(b.imported)) add(rel, b.local);
     }
   }
-  const renderers = [...importers].filter(
+  return { importers: [...importers].sort(), imports, variableImports };
+}
+
+/** Files under src/ (outside the Markdown component, the find module and the
+ *  tests) that import the Markdown component, with importCensus's graph. */
+function markdownCensus(overrides = {}) {
+  const { importers, imports, variableImports } = importCensus(
+    { [MARKDOWN_FILE]: ["Markdown"] },
+    overrides,
+  );
+  const renderers = importers.filter(
     (rel) =>
       !rel.startsWith("src/features/find/") &&
       !rel.startsWith("src/components/markdown/"),
   );
-  return { renderers: renderers.sort(), imports, variableImports };
+  return { renderers, imports, variableImports };
 }
 
 /** Every file `from` reaches through the import graph, itself included. */
@@ -1250,6 +1271,215 @@ test("control: a listed host without its useFindScope call fails the roster", ()
     assert.throws(
       () => assert.deepEqual(callers, roster),
       diffLineRe("-", file),
+      file,
+    );
+  }
+});
+
+const HOOK_FILE = "src/features/find/use-find-scope.tsx";
+/** What a file outside the roster may import from HOOK_FILE: its types and
+ *  the selector it re-exports, never a hook. */
+const HOOK_MODULE_ALLOWED = new Set([
+  "FindScope",
+  "FindScopeOptions",
+  "FIND_PROSE_SELECTOR",
+]);
+/** Which roster each hook's users belong to. */
+const HOOK_ROSTERS = [
+  ["useFindScope", "PANE_HOSTS", PANE_HOSTS],
+  ["useFindFromFilter", "FILTER_INPUTS", FILTER_INPUTS],
+];
+const HOOK_BLIND_SPOTS =
+  "a namespace, star or dynamic import, or any imported name but a hook or an allowed export, counts as both hooks; blind spots: a dynamic import whose path isn't one literal, a specifier built at run time, a hook re-exported under another name by a rostered file, a module specifier written with a JavaScript escape, and a .mts or .cts source file";
+
+/** Keyed on the MODULE, per hook: every file under src/ but HOOK_FILE and the
+ *  tests (the find module's own files included, so a barrel there counts)
+ *  that calls a hook by its own name, or imports or re-exports a hook from
+ *  HOOK_FILE (paths normalized) under any name; a namespace, star, dynamic or
+ *  unknown import counts for both hooks. A file naming HOOK_FILE in a string
+ *  literal the scan doesn't read as an import (a quoted export name, say)
+ *  fails closed. `overrides` swaps or adds a file's text. */
+function hookModuleImporters(overrides = {}) {
+  const files = new Map(srcEntries(REPO_ROOT));
+  for (const [rel, text] of Object.entries(overrides)) files.set(rel, text);
+  assert.ok(files.size > 100, `read only ${files.size} files under src/`);
+  const users = Object.fromEntries(HOOK_ROSTERS.map(([h]) => [h, new Set()]));
+  const unreadable = [];
+  for (const [rel, text] of files) {
+    if (rel.startsWith("src/test/") || rel === HOOK_FILE) continue;
+    const plain = readable(rel, text);
+    const masked = maskNonCode(plain, rel.endsWith(".tsx"));
+    for (const [hook] of HOOK_ROSTERS)
+      if (new RegExp(`\\b${hook}\\(`).test(masked)) users[hook].add(rel);
+    const named = literalStrings(plain, masked).filter(
+      (s) => resolveSpec(files, rel, s) === HOOK_FILE,
+    ).length;
+    if (named === 0) continue;
+    const refs = moduleRefs(rel, plain).refs.filter(
+      (r) => resolveSpec(files, rel, r.spec) === HOOK_FILE,
+    );
+    if (refs.length !== named) {
+      unreadable.push(rel);
+      continue;
+    }
+    for (const r of refs) {
+      if (r.typeOnly) continue;
+      const opaque = r.dynamic || r.namespace || r.star || !r.names.length;
+      for (const [hook] of HOOK_ROSTERS)
+        if (
+          opaque ||
+          r.names.some(
+            (b) =>
+              b.imported === hook ||
+              (!HOOK_MODULE_ALLOWED.has(b.imported) &&
+                !HOOK_ROSTERS.some(([h]) => h === b.imported)),
+          )
+        )
+          users[hook].add(rel);
+    }
+  }
+  return {
+    users: Object.fromEntries(
+      Object.entries(users).map(([h, set]) => [h, [...set].sort()]),
+    ),
+    unreadable: unreadable.sort(),
+  };
+}
+
+function pinHookModule({ users, unreadable }) {
+  assert.deepEqual(
+    unreadable,
+    [],
+    `names use-find-scope where the scan reads no import (${HOOK_BLIND_SPOTS})`,
+  );
+  const problems = [];
+  for (const [hook, name, roster] of HOOK_ROSTERS) {
+    const got = users[hook];
+    const extra = got.filter((f) => !roster.includes(f));
+    const missing = roster.filter((f) => !got.includes(f));
+    if (extra.length || missing.length)
+      problems.push(
+        `${hook}: not rostered in ${name}: [${extra.join(", ")}]; in ${name}, uses none: [${missing.join(", ")}]`,
+      );
+  }
+  assert.ok(
+    problems.length === 0,
+    `${problems.join("; ")} (${HOOK_BLIND_SPOTS})`,
+  );
+}
+
+/** The roster failure naming `file` as a user missing from `roster` (either
+ *  roster when omitted). */
+const unrostered = (file, roster = "[A-Z_]+") =>
+  new RegExp(`not rostered in ${roster}: \\[[^\\]]*${RegExp.escape(file)}`);
+/** The roster failure naming `file` as listed in `roster` but using no hook. */
+const usesNone = (file, roster) =>
+  new RegExp(`in ${roster}, uses none: \\[[^\\]]*${RegExp.escape(file)}`);
+
+const isUser = (census, file) =>
+  Object.values(census.users).some((list) => list.includes(file));
+
+test("every file using either hook is in that hook's roster, by any name or path", () => {
+  pinHookModule(hookModuleImporters());
+});
+
+const HOOK_SPEC = '"@/features/find/use-find-scope"';
+
+test("control: each spelling of a hook import outside the roster fails", () => {
+  const adopting = {
+    [`${STRAY_DIR}/Alias.tsx`]: `import { useFindScope as useScopeX } from ${HOOK_SPEC};\nexport const A = () => useScopeX({ scopeKey: "a", available: true });\n`,
+    [`${STRAY_DIR}/Ns.tsx`]: `import * as F from ${HOOK_SPEC};\nexport const N = () => F.useFindFromFilter();\n`,
+    [`${STRAY_DIR}/index.ts`]: `export { useFindFromFilter as useKeys } from ${HOOK_SPEC};\n`,
+    [`${STRAY_DIR}/Star.ts`]: `export * from ${HOOK_SPEC};\n`,
+    [`${STRAY_DIR}/Dotted.tsx`]:
+      'import { useFindScope } from "@/features/find/./use-find-scope";\n',
+    [`${STRAY_DIR}/Up.tsx`]:
+      'import { useFindScope } from "../find/../find/use-find-scope.js";\n',
+    [`${STRAY_DIR}/Lazy.tsx`]: `export const L = () => import(${HOOK_SPEC});\n`,
+  };
+  for (const [file, text] of Object.entries(adopting)) {
+    const census = hookModuleImporters({ [file]: text });
+    assert.deepEqual(census.unreadable, [], file);
+    assert.ok(isUser(census, file), file);
+    assert.throws(
+      () => pinHookModule(census),
+      unrostered(file),
+      `${file} passed the roster`,
+    );
+  }
+  // A quoted export name isn't read as an import: the file fails closed.
+  const quoted = `${STRAY_DIR}/Quoted.tsx`;
+  const census = hookModuleImporters({
+    [quoted]: `import { "useFindScope" as x } from ${HOOK_SPEC};\n`,
+  });
+  assert.deepEqual(census.unreadable, [quoted]);
+  assert.throws(() => pinHookModule(census), /where the scan reads no import/);
+});
+
+test("control: a barrel inside the find module, used under an alias, fails", () => {
+  const barrel = "src/features/find/index.ts";
+  const census = hookModuleImporters({
+    [barrel]: 'export { useFindScope } from "./use-find-scope";\n',
+    [`${STRAY_DIR}/ViaFindBarrel.tsx`]:
+      'import { useFindScope as useX } from "@/features/find";\nexport const V = () => useX({ scopeKey: "v", available: true });\n',
+  });
+  assert.throws(() => pinHookModule(census), unrostered(barrel, "PANE_HOSTS"));
+});
+
+test("control: a filter input that starts using the pane hook fails", () => {
+  const file = "src/features/tags/TagsPanel.tsx";
+  assert.ok(FILTER_INPUTS.includes(file) && !PANE_HOSTS.includes(file));
+  const gained = `${readSource(file)}\nimport { useFindScope as useExtra } from ${HOOK_SPEC};\nexport const Extra = () => useExtra({ scopeKey: "x", available: true });\n`;
+  assert.throws(
+    () => pinHookModule(hookModuleImporters({ [file]: gained })),
+    unrostered(file, "PANE_HOSTS"),
+  );
+});
+
+test("control: a type-only or allow-listed import passes, a hook imported as a value fails", () => {
+  const file = `${STRAY_DIR}/Types.tsx`;
+  const typeOnly = `import type { useFindScope } from ${HOOK_SPEC};\nimport { type useFindFromFilter as f, type FindScope } from ${HOOK_SPEC};\nexport type T = typeof import(${HOOK_SPEC});\n`;
+  assert.doesNotThrow(() =>
+    pinHookModule(hookModuleImporters({ [file]: typeOnly })),
+  );
+  const allowed = `import { FindScope, FIND_PROSE_SELECTOR } from ${HOOK_SPEC};\n`;
+  assert.doesNotThrow(() =>
+    pinHookModule(hookModuleImporters({ [file]: allowed })),
+  );
+  // The same names without `type` are value imports of the hooks.
+  const valued = typeOnly
+    .replace("import type {", "import {")
+    .replace("type useFindFromFilter", "useFindFromFilter");
+  assert.throws(
+    () => pinHookModule(hookModuleImporters({ [file]: valued })),
+    unrostered(file, "PANE_HOSTS"),
+  );
+});
+
+test("control: the call scan reads a new file, though it misses an aliased call", () => {
+  const direct = `${STRAY_DIR}/Direct.tsx`;
+  const alias = `${STRAY_DIR}/Alias.tsx`;
+  const callers = hookCallers({
+    [direct]: `export const D = () => useFindScope({ scopeKey: "d", available: true });\n`,
+    [alias]: `import { useFindScope as useScopeX } from ${HOOK_SPEC};\nexport const A = () => useScopeX({ scopeKey: "a", available: true });\n`,
+  });
+  assert.ok(callers.includes(direct), "the call scan never read the new file");
+  assert.ok(!callers.includes(alias), "the alias was seen by its call");
+});
+
+test("control: a rostered file that stops using its hook fails the roster", () => {
+  for (const [file, hook, name] of [
+    ["src/features/diff/DiffViewer.tsx", "useFindScope", "PANE_HOSTS"],
+    [FILTER_INPUTS[0], "useFindFromFilter", "FILTER_INPUTS"],
+  ]) {
+    const mutated = replaceOnce(
+      lf(readSource(file)).split(hook).join("useOtherHook"),
+      '"@/features/find/use-find-scope"',
+      '"@/features/find/use-other-scope"',
+    );
+    assert.throws(
+      () => pinHookModule(hookModuleImporters({ [file]: mutated })),
+      usesNone(file, name),
       file,
     );
   }

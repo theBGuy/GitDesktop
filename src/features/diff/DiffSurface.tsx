@@ -54,6 +54,7 @@ import {
   offlinePendingMessage,
   refreshFailed,
 } from "@/features/conversations/remote-section-state";
+import { FIND_SKIP_ATTR } from "@/features/find/find-dom";
 import { useFindScope } from "@/features/find/use-find-scope";
 import { focusIsLost } from "@/lib/focus-lost";
 import { decodeBase64Utf8, type FileBytes } from "@/lib/git/api";
@@ -2287,10 +2288,12 @@ function RenderedDiff({
         //
         // The attribute's value tells the two composer probes apart
         // (whitespace-mode.ts): every composer holds a layout flip, only a
-        // "whitespace" one a whitespace flip.
+        // "whitespace" one a whitespace flip. Find skips the draft's preview,
+        // as it skips a conversation's own new-comment box.
         <div
           data-diff-line-widget={rebuildsOnWhitespace ? "whitespace" : "layout"}
           className="m-2 rounded-none border bg-popover p-3 font-sans text-xs text-popover-foreground shadow-md"
+          {...{ [FIND_SKIP_ATTR]: "" }}
         >
           <KeptRow
             keep={keep}
@@ -3447,7 +3450,8 @@ export function DiffContent({
     // In Preview the picker isn't mounted, so the action would open nothing.
     interactive && showsToolbar && !previewOn && Boolean(fileExt(filePath)),
   );
-  // One scope per pane over its prose: the preview body or the anchor rows.
+  // One scope per pane over its prose: the preview body or the anchor rows,
+  // with the prose watch dropping folded threads and text-free documents.
   // The filter chord is find's only over a preview; in Raw view it stays the
   // file filter's. The root is never focusable (it would take every click into
   // the code), so a close lands on the path row's controls.
@@ -3464,6 +3468,7 @@ export function DiffContent({
     filterChord: previewShown,
     landing: () => controlsRef.current,
     revealInScrollHost,
+    watchProse: true,
   });
   const findPaneRef = find.paneRef;
   const shellRef = useCallback(
