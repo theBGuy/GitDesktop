@@ -126,6 +126,10 @@ interface Block {
   shown: boolean;
 }
 
+/** A block control that can hold focus. A source node is one: an overflowing
+ *  `pre` takes focus. */
+type FocusControl = "diagram" | "button" | "source";
+
 interface Instance {
   /** source -> palette key -> verdict. Only this body writes it; a walk prunes
    *  it to the sources the html shows. */
@@ -133,13 +137,14 @@ interface Instance {
   /** When this body first saw each source text, for its quiet period. */
   firstSeen: Map<string, number>;
   blocks: Map<string, Block>;
+  /** How many fences of each source the last walk found. */
+  occurrences: Map<string, number>;
   /** This body's own diagram images, buttons and source nodes, to their
    *  block. */
   controls: WeakMap<Element, Block>;
   /** The block control that last held focus, kept across a re-parse that
-   *  removes it so the walk can hand focus back. A source node (an
-   *  overflowing `pre` takes focus) is one too: a re-parse replaces it. */
-  focus: { key: string; control: "diagram" | "button" | "source" } | null;
+   *  removes it so the walk can hand focus back. */
+  focus: { key: string; control: FocusControl } | null;
   /** The html object the blocks were walked from. */
   walked: { __html: string } | null;
   /** The `streaming` value the last run saw, so a run can tell the flip. */
@@ -153,6 +158,7 @@ const newInstance = (): Instance => ({
   verdicts: new Map(),
   firstSeen: new Map(),
   blocks: new Map(),
+  occurrences: new Map(),
   controls: new WeakMap(),
   focus: null,
   walked: null,
@@ -164,6 +170,9 @@ const newInstance = (): Instance => ({
 const NO_SUBSCRIPTION = () => () => undefined;
 const NO_PALETTE = () => "";
 const NO_RECOVERIES = () => 0;
+
+/** The source a block key names: the text after the ordinal's newline. */
+const sourceOfKey = (key: string) => key.slice(key.indexOf("\n") + 1);
 
 /** Whether `block` is one this body still shows. */
 const isLive = (inst: Instance, block: Block) =>
@@ -183,7 +192,9 @@ function arrange(block: Block): boolean {
   const first: Record<View, Element> = { diagram: frame, source: pre };
   const lead = first[block.view];
   const other = first[OTHER_VIEW[block.view]];
-  // The button never moves, so a focused one keeps focus.
+  // Removing the other view drops focus held there, since a press need not
+  // focus the button (a WebKit mouse click doesn't); the toggle's handler
+  // lands it. The button itself never moves.
   if (other.parentNode === element) other.remove();
   const entered = lead.parentNode !== element;
   if (entered) button.before(lead);
@@ -230,6 +241,8 @@ function buildBlock(
   inst: Instance,
   block: Block,
   onImageError: (img: HTMLImageElement) => void,
+  root: HTMLElement,
+  rescueFocus: (home: HTMLElement) => void,
 ) {
   const element = document.createElement("div");
   element.setAttribute(MERMAID_BLOCK_ATTR, "");
@@ -251,8 +264,10 @@ function buildBlock(
   button.addEventListener("click", (e) => {
     e.stopPropagation();
     if (!element.isConnected) return;
+    const focused = element.contains(document.activeElement);
     block.view = OTHER_VIEW[block.view];
     if (arrange(block)) markIfLoaded(inst, img);
+    if (focused) land(inst, block.key, block, "button", root, rescueFocus);
   });
   element.append(frame, button);
   Object.assign(block, { element, frame, img, button });
@@ -274,7 +289,8 @@ function showDiagram(
   rescueFocus: (home: HTMLElement) => void,
 ) {
   removeNote(block);
-  if (block.img === null) buildBlock(inst, block, onImageError);
+  if (block.img === null)
+    buildBlock(inst, block, onImageError, root, rescueFocus);
   const img = block.img as HTMLImageElement;
   // Rewriting an unchanged src would decode the image again.
   if (img.getAttribute("src") !== image.src) {
@@ -303,17 +319,7 @@ function showDiagram(
     entered = true;
   }
   if (arrange(block) || entered) markIfLoaded(inst, img);
-  // A source that scrolls sideways takes focus; what took its place keeps it,
-  // or the body when nothing there takes it. Only while the swap's own loss
-  // stands: focus a handler moved meanwhile stays where it went.
-  if (
-    focused &&
-    focusIsLost() &&
-    !focusBlock(block, block.view === "diagram")
-  ) {
-    if (inst.focus?.key === block.key) inst.focus = null;
-    if (focusIsLost()) rescueFocus(root);
-  }
+  if (focused) land(inst, block.key, block, "source", root, rescueFocus);
 }
 
 /** Whether focus is on nothing or on `<body>`. */
@@ -324,56 +330,124 @@ const focusIsLost = () => {
 
 /** Focuses `el` and reports whether it took focus: a connected node can
  *  still refuse it (a `hidden` ancestor, a collapsed disclosure). */
-function focusOn(el: Element | null | undefined): boolean {
+function focusOn(el: Element | null): boolean {
   if (!(el instanceof HTMLElement) || !el.isConnected) return false;
   el.focus({ preventScroll: true });
   return document.activeElement === el;
 }
 
-/** Focuses the block's diagram while the image viewer's marks make it
- *  focusable, else its button; false when neither took focus. The button is
- *  tried only while focus is still lost, never over focus a handler moved. */
-function focusBlock(block: Block, diagram: boolean): boolean {
-  const { img, button } = block;
-  if (diagram && img?.hasAttribute("data-lightbox")) {
-    if (focusOn(img)) return true;
-    if (!focusIsLost()) return false;
+/** The live block control `target` is or sits inside below `root`, with its
+ *  block: a body's raw HTML can give a source's inner `code` a tab stop. */
+function controlAt(
+  inst: Instance,
+  target: EventTarget | null,
+  root: HTMLElement,
+): { block: Block; node: Element } | null {
+  for (
+    let node = target instanceof Element ? target : null;
+    node !== null && node !== root;
+    node = node.parentElement
+  ) {
+    const block = inst.controls.get(node);
+    if (block) return isLive(inst, block) ? { block, node } : null;
   }
-  return focusOn(button);
+  return null;
+}
+
+/** Which of `block`'s controls `el` is; anything else in the block counts as
+ *  its button. */
+function controlOf(block: Block, el: Element | null): FocusControl {
+  if (el === block.img) return "diagram";
+  if (el === block.pre) return "source";
+  return "button";
+}
+
+/** Where focus that `control` held goes once a mutation removed it, in order:
+ *  a source to the block's current `pre` while that stands in the document as
+ *  code, a source or a diagram to the diagram while the image viewer's marks
+ *  make it focusable, then the button. */
+function successors(block: Block, control: FocusControl): (Element | null)[] {
+  const asCode = !block.shown || block.view === "source";
+  const viewerImage = block.img?.hasAttribute("data-lightbox")
+    ? block.img
+    : null;
+  return [
+    control === "source" && asCode ? block.pre : null,
+    control === "button" ? null : viewerImage,
+    block.button,
+  ];
+}
+
+/**
+ * Lands focus that a mutation of the block under `key` dropped: on the first
+ * successor that takes it, else on `root` (alone for a gone `block`). Each step
+ * runs only while focus is lost and spends the key's record, so a block with
+ * nothing focusable yet never takes focus later. Focus a handler moved keeps
+ * its place and retires the record too, since the removed control can't clear
+ * it; only focus on a live block control keeps one (its `focusin` wrote it).
+ */
+function land(
+  inst: Instance,
+  key: string,
+  block: Block | undefined,
+  control: FocusControl,
+  root: HTMLElement,
+  rescueFocus: (home: HTMLElement) => void,
+) {
+  const steps = block ? successors(block, control) : [];
+  for (const target of [...steps, root]) {
+    if (!focusIsLost()) {
+      if (
+        inst.focus?.key === key &&
+        controlAt(inst, document.activeElement, root) === null
+      )
+        inst.focus = null;
+      return;
+    }
+    if (inst.focus?.key === key) inst.focus = null;
+    if (target === root) rescueFocus(root);
+    else if (focusOn(target)) return;
+  }
 }
 
 /** Puts the parse output back where the block was, with no note. */
 function showPlain(
+  inst: Instance,
   block: Block,
   root: HTMLElement,
   rescueFocus: (home: HTMLElement) => void,
 ) {
   removeNote(block);
-  restorePre(block, root, rescueFocus);
+  restorePre(inst, block, root, rescueFocus);
 }
 
 /** Puts the parse output back where the block was, leaving its note where it
- *  stands; focus inside the block lands on `root`. */
+ *  stands; focus that was inside the block lands as `land` says. */
 function restorePre(
+  inst: Instance,
   block: Block,
   root: HTMLElement,
   rescueFocus: (home: HTMLElement) => void,
 ) {
   const { element, pre } = block;
   if (!block.shown || element === null) return;
-  const focused = element.contains(document.activeElement);
+  // Read before the removal, which moves focus to the document first.
+  const active = document.activeElement;
+  const focused = element.contains(active);
   element.before(pre);
   element.remove();
   block.shown = false;
-  if (focused) rescueFocus(root);
+  if (focused)
+    land(inst, block.key, block, controlOf(block, active), root, rescueFocus);
 }
 
 function showFailed(
+  inst: Instance,
   block: Block,
   root: HTMLElement,
   rescueFocus: (home: HTMLElement) => void,
 ) {
-  restorePre(block, root, rescueFocus);
+  restorePre(inst, block, root, rescueFocus);
   if (block.note === null) {
     const note = document.createElement("div");
     note.setAttribute(MERMAID_NOTE_ATTR, "");
@@ -392,45 +466,24 @@ function showFailed(
   if (block.pre.nextSibling !== block.note) block.pre.after(block.note);
 }
 
-/** Hands focus back to the recorded control after a re-parse removed it: only
- *  when focus fell to the document, and the diagram only while the image
- *  viewer's marks make it focusable, else its block's button. Whatever takes
- *  no focus, a gone block included, drops the record, so a returning source
- *  never takes focus later, and focus still lost lands on `root`. A record
- *  outlives only a removal of its control (focus that moved elsewhere ends it,
- *  a move to the document once a microtask finds the control still there), so
- *  focus on the document here is focus that removal dropped. */
+/** Hands focus back to the recorded control's block after a re-parse removed
+ *  the control. A record outlives only a removal of its control (focus that
+ *  moved elsewhere ends it, a move to the document once a microtask finds the
+ *  control still there), so focus on the document here is focus that removal
+ *  dropped. A gone block, or one whose source's count changed in this walk
+ *  (`recounted`), lands on `root` and drops the record whatever focus does,
+ *  so a returning source never takes focus later. */
 function landFocus(
   inst: Instance,
   root: HTMLElement,
   rescueFocus: (home: HTMLElement) => void,
+  recounted: boolean,
 ) {
   const record = inst.focus;
   if (record === null) return;
-  const fell = focusIsLost();
-  const block = inst.blocks.get(record.key);
-  if (!block) {
-    inst.focus = null;
-    if (fell) rescueFocus(root);
-    return;
-  }
-  if (!fell) return;
-  // One attempt per record, landed or not: a block with nothing focusable yet
-  // must not take focus at some later settle. A landing records itself afresh
-  // through its own `focusin`.
-  inst.focus = null;
-  // A source shown as code lands on the new `pre` when it takes focus; one a
-  // drawing stands in for lands on what stands there, as a settle's swap does.
-  const landed =
-    record.control === "source" && !block.shown
-      ? focusOn(block.pre)
-      : focusBlock(
-          block,
-          record.control === "source"
-            ? block.view === "diagram"
-            : record.control === "diagram",
-        );
-  if (!landed && focusIsLost()) rescueFocus(root);
+  const block = recounted ? undefined : inst.blocks.get(record.key);
+  if (!block) inst.focus = null;
+  land(inst, record.key, block, record.control, root, rescueFocus);
 }
 
 /**
@@ -489,10 +542,11 @@ export function useMermaidBlocks(
 
     if (!hasMarker) {
       for (const block of inst.blocks.values())
-        showPlain(block, root, rescueFocus);
+        showPlain(inst, block, root, rescueFocus);
       inst.blocks.clear();
+      inst.occurrences.clear();
       inst.walked = null;
-      landFocus(inst, root, rescueFocus);
+      landFocus(inst, root, rescueFocus, false);
       inst.verdicts.clear();
       inst.firstSeen.clear();
       return cleanup;
@@ -500,8 +554,10 @@ export function useMermaidBlocks(
 
     const now = Date.now();
     const rewalked = inst.walked !== htmlProp;
+    let recounted = false;
     if (rewalked) {
       inst.walked = htmlProp;
+      const recordSource = inst.focus && sourceOfKey(inst.focus.key);
       const next = new Map<string, Block>();
       const ordinals = new Map<string, number>();
       for (const pre of root.querySelectorAll(`pre[${MERMAID_SOURCE_ATTR}]`)) {
@@ -544,6 +600,16 @@ export function useMermaidBlocks(
         next.set(key, old);
       }
       inst.blocks = next;
+      // A key is the source's ordinal plus the source, so a copy of the focused
+      // fence added above it takes its key: the record follows its key only
+      // while its source occurs as often as in the last walk, and a copy added
+      // or removed, above or below, lands on the body. An insert above plus a
+      // delete below of the same source in one re-parse keeps the count and
+      // lands on the copy.
+      if (recordSource != null)
+        recounted =
+          ordinals.get(recordSource) !== inst.occurrences.get(recordSource);
+      inst.occurrences = ordinals;
       for (const source of inst.firstSeen.keys())
         if (!ordinals.has(source)) {
           inst.firstSeen.delete(source);
@@ -556,8 +622,9 @@ export function useMermaidBlocks(
     // a fence still being written never draws.
     if (streaming) {
       for (const block of inst.blocks.values())
-        if (!showsDrawing(inst, block)) showPlain(block, root, rescueFocus);
-      if (rewalked) landFocus(inst, root, rescueFocus);
+        if (!showsDrawing(inst, block))
+          showPlain(inst, block, root, rescueFocus);
+      if (rewalked) landFocus(inst, root, rescueFocus, recounted);
       return cleanup;
     }
 
@@ -653,7 +720,8 @@ export function useMermaidBlocks(
           root,
           rescueFocus,
         );
-      else if (entry.state === "failed") showFailed(block, root, rescueFocus);
+      else if (entry.state === "failed")
+        showFailed(inst, block, root, rescueFocus);
       // Pending keeps the image the block shows unless that image's own key
       // failed (it broke): then plain code, no note, until the current key settles.
       else if (
@@ -661,10 +729,10 @@ export function useMermaidBlocks(
         block.imageKey !== null &&
         inst.verdicts.get(block.source)?.get(block.imageKey)?.state === "failed"
       )
-        showPlain(block, root, rescueFocus);
+        showPlain(inst, block, root, rescueFocus);
       else removeNote(block);
     }
-    if (rewalked) landFocus(inst, root, rescueFocus);
+    if (rewalked) landFocus(inst, root, rescueFocus, recounted);
     if (wait !== Number.POSITIVE_INFINITY)
       timer = setTimeout(() => {
         if (inst.attached) setSettles((n) => n + 1);
@@ -707,13 +775,10 @@ export function useMermaidBlocks(
       clear();
     };
     const onFocusIn = (e: FocusEvent) => {
-      const target = e.target;
-      const block = target instanceof Element && inst.controls.get(target);
-      if (!block || !isLive(inst, block)) return;
-      let control: "diagram" | "button" | "source" = "button";
-      if (target === block.img) control = "diagram";
-      else if (target === block.pre) control = "source";
-      inst.focus = { key: block.key, control };
+      const hit = controlAt(inst, e.target, root);
+      if (!hit) return;
+      const { block, node } = hit;
+      inst.focus = { key: block.key, control: controlOf(block, node) };
       doc.addEventListener("pointerdown", onPress, true);
     };
     const onFocusOut = (e: FocusEvent) => {
@@ -725,11 +790,13 @@ export function useMermaidBlocks(
       // Chromium blurs a focused node it removes while the node is still
       // connected, so the verdict waits for a microtask: a removal by the
       // commit (whose walk reads the record) has happened by then. A newer
-      // record, or a press's clear, settles it first.
+      // record, or a press's clear, settles it first. The control the record
+      // names is the one whose removal counts.
       if (!(target instanceof Node) || doc.activeElement === target) return;
+      const node = controlAt(inst, target, root)?.node ?? target;
       const record = inst.focus;
       queueMicrotask(() => {
-        if (inst.focus === record && target.isConnected) clear();
+        if (inst.focus === record && node.isConnected) clear();
       });
     };
     root.addEventListener("focusin", onFocusIn, true);

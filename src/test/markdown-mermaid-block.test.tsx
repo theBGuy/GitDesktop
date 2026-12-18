@@ -56,6 +56,10 @@ const notesIn = (root: ParentNode) =>
   Array.from(root.querySelectorAll("[data-mermaid-note]"));
 const sourcePre = (root: ParentNode) =>
   root.querySelector("pre[data-mermaid-source]");
+/** A body's own placeholder for `source` carrying a tab stop, so the `pre` a
+ *  re-parse makes can take focus in jsdom too. */
+const rawFence = (source: string) =>
+  `<pre data-mermaid-source tabindex="0"><code class="language-mermaid">${source.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}\n</code></pre>`;
 
 /** Gives a diagram a natural size and fires its load, so the body's marking
  *  effect makes it a viewer image. */
@@ -183,6 +187,71 @@ describe("the view switch", () => {
       bodyOf(view.container).querySelectorAll<HTMLElement>("img, button"),
     );
     expect(stops).toEqual([img, button]);
+  });
+
+  // A WebKit mouse click doesn't focus the button, so focus can sit on the
+  // view the press removes; the click here is dispatched without focusing.
+  it("lands focus on the button when a press removes the focused diagram", async () => {
+    const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
+    await settle();
+    const [img] = diagramsIn(view.container);
+    const [button] = buttonsIn(view.container);
+    loadAsViewerImage(img);
+    img.focus();
+    expect(document.activeElement).toBe(img);
+    fireEvent.click(button);
+    expect(button.textContent).toBe("Show diagram");
+    expect(img.isConnected).toBe(false);
+    expect(document.activeElement).toBe(button);
+  });
+});
+
+describe("a focused diagram that loses its viewer marks", () => {
+  /** A focused viewer diagram whose next load reports no size, so the body's
+   *  load handler takes its marks off. */
+  async function focusedViewerDiagram() {
+    const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
+    await settle();
+    const [img] = diagramsIn(view.container);
+    const size = (px: number) => {
+      for (const key of ["naturalWidth", "naturalHeight"])
+        Object.defineProperty(img, key, { value: px, configurable: true });
+    };
+    size(120);
+    fireEvent.load(img);
+    expect(img.hasAttribute("data-lightbox")).toBe(true);
+    img.focus();
+    expect(document.activeElement).toBe(img);
+    size(0);
+    return { view, img };
+  }
+
+  it("lands focus on the body", async () => {
+    const { view, img } = await focusedViewerDiagram();
+    fireEvent.load(img);
+    expect(img.hasAttribute("data-lightbox")).toBe(false);
+    expect(document.activeElement).toBe(bodyOf(view.container));
+  });
+
+  // jsdom keeps focus on an image that loses its tab stop; an engine that
+  // blurs it at once runs the blur's handlers inside the removal, which the
+  // stub stands in for.
+  it("leaves focus a handler moved while the marks came off", async () => {
+    const { img } = await focusedViewerDiagram();
+    const elsewhere = document.createElement("input");
+    document.body.append(elsewhere);
+    try {
+      const removeAttribute = img.removeAttribute.bind(img);
+      vi.spyOn(img, "removeAttribute").mockImplementation((name) => {
+        removeAttribute(name);
+        if (name === "tabindex") elsewhere.focus();
+      });
+      fireEvent.load(img);
+      expect(img.hasAttribute("data-lightbox")).toBe(false);
+      expect(document.activeElement).toBe(elsewhere);
+    } finally {
+      elsewhere.remove();
+    }
   });
 });
 
@@ -318,6 +387,60 @@ describe("the failed state", () => {
     expect(engine).toHaveBeenCalledTimes(2);
     expectFailed(view.container);
     expect(document.activeElement).toBe(bodyOf(view.container));
+  });
+
+  // jsdom fires no blur on removal, so the handler's move runs inside the
+  // block's own removal.
+  it("leaves focus a handler moved while a failed verdict removed the focused block, and forgets the block", async () => {
+    const source = fresh();
+    const view = renderWithClient(<Markdown>{fence(source)}</Markdown>);
+    await settle();
+    const [button] = buttonsIn(view.container);
+    const block = button.parentElement as HTMLElement;
+    const elsewhere = document.createElement("input");
+    document.body.append(elsewhere);
+    try {
+      button.focus();
+      const remove = block.remove.bind(block);
+      const removal = vi.spyOn(block, "remove").mockImplementation(() => {
+        remove();
+        elsewhere.focus();
+      });
+      engine.mockRejectedValue(new Error("bad"));
+      document.documentElement.className = "dark";
+      await flush();
+      expectFailed(view.container);
+      expect(removal).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(elsewhere);
+      // The removed control can't clear its record, so the diverted landing
+      // does: focus leaving for the page, then a re-parse, takes none.
+      elsewhere.blur();
+      expect(document.activeElement).toBe(document.body);
+      view.rerender(<Markdown>{`${fence(source)}\n\nMore.`}</Markdown>);
+      expectFailed(view.container);
+      expect(document.activeElement).toBe(document.body);
+    } finally {
+      elsewhere.remove();
+    }
+  });
+
+  it("keeps focus on a source in Show source view when a failed verdict puts it back as code", async () => {
+    const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
+    await settle();
+    const [button] = buttonsIn(view.container);
+    fireEvent.click(button);
+    const pre = sourcePre(view.container) as HTMLElement;
+    expect(pre.parentElement).toBe(button.parentElement);
+    // An overflowing `pre` takes focus in Chromium; jsdom needs a tab stop.
+    pre.tabIndex = 0;
+    pre.focus();
+    expect(document.activeElement).toBe(pre);
+    engine.mockRejectedValue(new Error("bad"));
+    document.documentElement.className = "dark";
+    await flush();
+    expectFailed(view.container);
+    expect(sourcePre(view.container)).toBe(pre);
+    expect(document.activeElement).toBe(pre);
   });
 
   it("shows no note while streaming, over a cached failed verdict too", async () => {
@@ -568,6 +691,16 @@ describe("focus across a re-parse", () => {
     },
   );
 
+  it("keeps the record when a press on the focused button swaps the view", async () => {
+    const { button, reparse } = await drawnWithLink();
+    button.focus();
+    fireEvent.click(button);
+    expect(button.textContent).toBe("Show diagram");
+    expect(document.activeElement).toBe(button);
+    reparse("Two.");
+    expect(document.activeElement).toBe(button);
+  });
+
   it("keeps the record through a press on the recorded control", async () => {
     const { button, reparse } = await drawnWithLink();
     button.focus();
@@ -615,6 +748,123 @@ describe("focus across a re-parse", () => {
     } finally {
       elsewhere.remove();
     }
+  });
+
+  it("lands a focused source in Show source view on its replacement", async () => {
+    const source = fresh();
+    const text = (intro: string) => `${intro}\n\n${rawFence(source)}`;
+    const view = renderWithClient(<Markdown>{text("One.")}</Markdown>);
+    await settle();
+    const [button] = buttonsIn(view.container);
+    fireEvent.click(button);
+    const pre = sourcePre(view.container) as HTMLElement;
+    expect(pre.parentElement).toBe(button.parentElement);
+    pre.focus();
+    expect(document.activeElement).toBe(pre);
+    view.rerender(<Markdown>{text("Two.")}</Markdown>);
+    const next = sourcePre(view.container);
+    expect(next).not.toBe(pre);
+    expect(next?.parentElement).toBe(button.parentElement);
+    expect(button.textContent).toBe("Show diagram");
+    expect(document.activeElement).toBe(next);
+  });
+
+  it("lands on the body when a copy of the focused fence appears above it", async () => {
+    const held = deferred<string>();
+    engine.mockImplementation(() => held.promise);
+    const source = fresh();
+    const view = renderWithClient(
+      <Markdown>{`Intro.\n\n${rawFence(source)}`}</Markdown>,
+    );
+    await settle();
+    const pre = sourcePre(view.container) as HTMLElement;
+    pre.focus();
+    expect(document.activeElement).toBe(pre);
+    view.rerender(
+      <Markdown>{`${rawFence(source)}\n\nIntro.\n\n${rawFence(source)}`}</Markdown>,
+    );
+    const pres = view.container.querySelectorAll("pre[data-mermaid-source]");
+    expect(pres).toHaveLength(2);
+    expect(pres[0].getAttribute("tabindex")).toBe("0");
+    expect(document.activeElement).toBe(bodyOf(view.container));
+    held.resolve(MERMAID_SVG);
+    await flush();
+  });
+
+  it("lands on the body when a copy of the focused fence appears below it, as any change in that source's count does", async () => {
+    const held = deferred<string>();
+    engine.mockImplementation(() => held.promise);
+    const source = fresh();
+    const view = renderWithClient(
+      <Markdown>{`Intro.\n\n${rawFence(source)}`}</Markdown>,
+    );
+    await settle();
+    const pre = sourcePre(view.container) as HTMLElement;
+    pre.focus();
+    expect(document.activeElement).toBe(pre);
+    view.rerender(
+      <Markdown>{`Intro.\n\n${rawFence(source)}\n\nOutro.\n\n${rawFence(source)}`}</Markdown>,
+    );
+    const pres = view.container.querySelectorAll("pre[data-mermaid-source]");
+    expect(pres).toHaveLength(2);
+    expect(pres[0].getAttribute("tabindex")).toBe("0");
+    expect(document.activeElement).toBe(bodyOf(view.container));
+    held.resolve(MERMAID_SVG);
+    await flush();
+  });
+
+  it("lands on the body when a copy of the focused fence appears above it while streaming", async () => {
+    const source = fresh();
+    const view = renderWithClient(
+      <Markdown streaming>{`Intro.\n\n${rawFence(source)}`}</Markdown>,
+    );
+    const pre = sourcePre(view.container) as HTMLElement;
+    pre.focus();
+    expect(document.activeElement).toBe(pre);
+    view.rerender(
+      <Markdown streaming>
+        {`${rawFence(source)}\n\nIntro.\n\n${rawFence(source)}`}
+      </Markdown>,
+    );
+    const pres = view.container.querySelectorAll("pre[data-mermaid-source]");
+    expect(pres).toHaveLength(2);
+    expect(pres[0].getAttribute("tabindex")).toBe("0");
+    expect(document.activeElement).toBe(bodyOf(view.container));
+    expect(engine).not.toHaveBeenCalled();
+  });
+
+  it("lands focus on a source's inner code on the replacement source while streaming", async () => {
+    const source = fresh();
+    // The body's own placeholder whose `code` keeps a tab stop too.
+    const body = rawFence(source).replace(
+      '<code class="language-mermaid">',
+      '<code class="language-mermaid" tabindex="0">',
+    );
+    const view = renderWithClient(<Markdown streaming>{body}</Markdown>);
+    const pre = sourcePre(view.container) as HTMLElement;
+    const code = pre.querySelector("code") as HTMLElement;
+    expect(code.getAttribute("tabindex")).toBe("0");
+    code.focus();
+    expect(document.activeElement).toBe(code);
+    view.rerender(<Markdown streaming>{`${body}\n\nMore prose.`}</Markdown>);
+    const next = sourcePre(view.container);
+    expect(next).not.toBe(pre);
+    expect(next?.getAttribute("tabindex")).toBe("0");
+    expect(document.activeElement).toBe(next);
+  });
+
+  it("lands back on the second of two identical fences across an unrelated re-parse", async () => {
+    const source = fresh();
+    const text = (intro: string) =>
+      `${intro}\n\n${fence(source)}\n\nMid.\n\n${fence(source)}`;
+    const view = renderWithClient(<Markdown>{text("One.")}</Markdown>);
+    await settle();
+    const buttons = buttonsIn(view.container);
+    expect(buttons).toHaveLength(2);
+    buttons[1].focus();
+    view.rerender(<Markdown>{text("Two.")}</Markdown>);
+    expect(buttonsIn(view.container)).toEqual(buttons);
+    expect(document.activeElement).toBe(buttons[1]);
   });
 });
 
@@ -869,6 +1119,28 @@ describe("a source holding focus when its diagram settles", () => {
     held.resolve(MERMAID_SVG);
     await flush();
     expect(engine).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps focus on a source in Show source view when a settle draws its block again", async () => {
+    const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
+    await settle();
+    const [img] = diagramsIn(view.container);
+    const [button] = buttonsIn(view.container);
+    fireEvent.click(button);
+    const dark = deferred<string>();
+    engine.mockImplementationOnce(() => dark.promise);
+    document.documentElement.className = "dark";
+    await flush();
+    // The light drawing breaks while the dark one is pending: plain code.
+    img.dispatchEvent(new Event("error"));
+    await flush();
+    expect(view.container.querySelector("[data-mermaid-block]")).toBeNull();
+    const pre = focusSource(view.container);
+    dark.resolve(MERMAID_SVG);
+    await flush();
+    expect(button.textContent).toBe("Show diagram");
+    expect(pre.parentElement).toBe(button.parentElement);
+    expect(document.activeElement).toBe(pre);
   });
 
   it("hands focus to the diagram when its image is a viewer image", async () => {

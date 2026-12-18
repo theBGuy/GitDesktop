@@ -282,7 +282,9 @@ const refuseDecode = () =>
  * a late image node must still fail fast, or one unanswered URL keeps the
  * engine stuck. The override sits on the instance, since the legacy factory
  * ignores a subclass prototype.
- * The request for the URL still leaves, as the Markdown image policy allows.
+ * An absolute URL's request still leaves, as an ordinary Markdown image's
+ * does; a relative path (no scheme, no host) resolves against the app's own
+ * origin, and nothing reads its response.
  */
 function decodeRefusingImage(original: typeof Image): typeof Image {
   const DecodeRefusingImage = function DecodeRefusingImage(

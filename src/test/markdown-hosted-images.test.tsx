@@ -518,6 +518,75 @@ describe("with the hosted source", () => {
     expect(screen.getByText(caption("a", "webMissing"))).toBeTruthy();
     expect(container.querySelector("img")).toBeNull();
   });
+
+  /** Makes `node`'s replacement focus `elsewhere` once it has swapped, as a
+   *  handler run by the removal's blur would; the returned spy restores it. */
+  function moveFocusDuringReplace(node: Element, elsewhere: HTMLElement) {
+    const replaceWith = node.replaceWith.bind(node);
+    const spy = vi.spyOn(node, "replaceWith").mockImplementation((...nodes) => {
+      replaceWith(...nodes);
+      elsewhere.focus();
+    });
+    return spy;
+  }
+
+  // jsdom fires no blur on removal, so the move runs inside the replacement.
+  it("a sign-in re-walk leaves focus a handler moved while the caption went", async () => {
+    vi.mocked(ghHostedImage).mockResolvedValueOnce(kind("signedOut"));
+    const { container } = md(`![a](${URL1})`, SRC);
+    const link = await screen.findByRole("link", { name: "Open on GitHub" });
+    const slot = link.closest("[data-repo-image-caption]");
+    if (!slot) throw new Error("no caption");
+    const elsewhere = document.createElement("input");
+    document.body.append(elsewhere);
+    const spy = moveFocusDuringReplace(slot, elsewhere);
+    try {
+      link.focus();
+      vi.mocked(ghHostedImage).mockResolvedValueOnce(shown());
+      act(() => {
+        client.setQueryData(["repo", REPO, "forge-status"], {
+          provider: "github",
+          authenticated: true,
+          login: "octo",
+        });
+      });
+      await waitFor(() =>
+        expect(img(container).getAttribute("src")).toBe(dataUrl()),
+      );
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(elsewhere);
+    } finally {
+      spy.mockRestore();
+      elsewhere.remove();
+    }
+  });
+
+  it("a shown image going to a caption leaves focus a handler moved during the swap", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const container = await rewalkShown([
+      kind("missing"),
+      kind("missing"),
+      kind("missing"),
+    ]);
+    const shownImg = img(container);
+    shownImg.tabIndex = 0;
+    shownImg.focus();
+    expect(document.activeElement).toBe(shownImg);
+    const elsewhere = document.createElement("input");
+    document.body.append(elsewhere);
+    const spy = moveFocusDuringReplace(shownImg, elsewhere);
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(screen.getByText(caption("a", "webMissing"))).toBeTruthy();
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(elsewhere);
+    } finally {
+      spy.mockRestore();
+      elsewhere.remove();
+    }
+  });
 });
 
 describe("re-asking a fresh upload", () => {

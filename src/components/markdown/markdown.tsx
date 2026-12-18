@@ -28,6 +28,7 @@ import {
   stagedSourceState,
   subscribeAttachments,
 } from "@/lib/attachments/store";
+import { focusIsLost } from "@/lib/focus-lost";
 import { type FileBytes, forgeRepoUrl } from "@/lib/git/api";
 import { fileAtRevOptions, issueDetailsOptions } from "@/lib/git/queries";
 import type { ForgeProvider, ForgeStatus } from "@/lib/git/types";
@@ -426,7 +427,14 @@ function reconcileLightboxImage(
     return;
   }
   const focused = img.ownerDocument.activeElement === img;
-  if (unmarkLightboxImage(img) && focused) rescueFocus(home);
+  // Focus stays on the image until the browser's own fixup moves it, so only
+  // a move elsewhere (a handler run by a blur) keeps the landing away.
+  if (
+    unmarkLightboxImage(img) &&
+    focused &&
+    (focusIsLost() || img.ownerDocument.activeElement === img)
+  )
+    rescueFocus(home);
 }
 
 /**
@@ -793,7 +801,7 @@ function applyImageUnit(
       const active = unit.slot.ownerDocument.activeElement;
       const heldFocus = active !== null && unit.slot.contains(active);
       unit.slot.replaceWith(unit.root);
-      if (heldFocus) rescueFocus(home);
+      if (heldFocus && focusIsLost()) rescueFocus(home);
     }
     unit.root.setAttribute(RUN_ATTR, runKey);
   };
@@ -872,7 +880,7 @@ function applyImageUnit(
   for (const shelved of unit.root.querySelectorAll("img"))
     unmarkLightboxImage(shelved);
   if (unit.root instanceof HTMLImageElement) unmarkLightboxImage(unit.root);
-  if (heldFocus) rescueFocus(home);
+  if (heldFocus && focusIsLost()) rescueFocus(home);
 }
 
 /** The relative source candidate whose loaded URL a fallback image took, or

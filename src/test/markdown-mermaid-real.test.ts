@@ -372,7 +372,7 @@ const UNMEASURED_LITERALS: Record<string, string> = {
 };
 
 describe("theme variables the engine never fed", () => {
-  it("leaves no mermaid literal a text color or its ground can take", () => {
+  it("leaves no mermaid literal a text color or its ground can take, but the listed unmeasured grounds", () => {
     // Literals mermaid applies in one mode only, so each mode is compared
     // across its own palettes.
     const groups = [
@@ -393,7 +393,7 @@ describe("theme variables the engine never fed", () => {
 
 describe("resolved label colors", () => {
   it.each(Object.keys(THEMES) as (keyof typeof THEMES)[])(
-    "reads Gantt task and sequence number labels in %s",
+    "reads Gantt task, sequence number and flowchart labels in %s",
     (theme) => {
       const palette = paletteFor(theme);
       initialize(palette);
@@ -418,6 +418,9 @@ describe("resolved label colors", () => {
         ["taskTextClickableColor", "background"],
         ["vertLineColor", "background"],
         ["sequenceNumberColor", "signalColor"],
+        // A flowchart node's label on its fill, a subgraph's title on its.
+        ["nodeTextColor", "mainBkg"],
+        ["titleColor", "clusterBkg"],
       ];
       for (const [label, fill] of pairs)
         expect(
@@ -425,6 +428,18 @@ describe("resolved label colors", () => {
           `${label} on ${fill}`,
         ).toBeGreaterThanOrEqual(4.5);
       expect(hex("background")).toBe(palette.background);
+
+      // A flowchart edge label sits on its background (opacity 0.5) over the
+      // page or a subgraph's fill. Not `lineColor`: the edge's thin stroke
+      // under the rect crosses a sliver of the label, never the ground of its
+      // text.
+      for (const base of ["background", "clusterBkg"].map(hex)) {
+        const ground = over(hex("edgeLabelBackground"), 0.5, base);
+        expect(
+          contrastRatio(hex("nodeTextColor"), ground),
+          `nodeTextColor on edgeLabelBackground over ${base}`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
 
       // Labels beside a bar, and section titles, sit on a section band
       // (opacity 0.2) over the page or an excluded-day column.
