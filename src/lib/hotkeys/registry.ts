@@ -373,6 +373,12 @@ export const ACTIONS = [
     defaultBinding: "mod+shift+b",
   },
   {
+    id: "toggle-sidebar-tab-position",
+    label: "Switch the sidebar tab position between top and side",
+    category: "Navigation",
+    defaultBinding: null,
+  },
+  {
     id: "toggle-diff-file-list",
     label: "Collapse or expand the diff file list",
     category: "Navigation",

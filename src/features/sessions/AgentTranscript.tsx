@@ -511,6 +511,7 @@ export function AgentTranscript({
   fileLinks = true,
   editDiffBase,
   editDiffLive = false,
+  streaming = false,
 }: {
   segments: TranscriptSegment[];
   /** Repo/worktree root, used to show file targets + links as relative paths. */
@@ -523,6 +524,10 @@ export function AgentTranscript({
   editDiffBase?: string;
   /** The session is still running, so an open edit diff polls to stay fresh. */
   editDiffLive?: boolean;
+  /** This turn's reply is still streaming, so its text segments hold a new or
+   *  changed mermaid fence as code until the reply ends; a diagram already
+   *  drawn from an unchanged fence stays drawn. */
+  streaming?: boolean;
 }) {
   if (segments.length === 0) return null;
   return (
@@ -531,9 +536,16 @@ export function AgentTranscript({
         if (seg.type === "text") {
           // Segments are append-only within a turn, so the index is a stable key.
           return fileLinks ? (
-            <AgentNarration key={i} text={seg.text} baseDir={baseDir ?? ""} />
+            <AgentNarration
+              key={i}
+              text={seg.text}
+              baseDir={baseDir ?? ""}
+              streaming={streaming}
+            />
           ) : (
-            <Markdown key={i}>{seg.text}</Markdown>
+            <Markdown key={i} streaming={streaming}>
+              {seg.text}
+            </Markdown>
           );
         }
         if (seg.type === "note")

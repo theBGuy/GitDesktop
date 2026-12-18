@@ -590,10 +590,11 @@ function ResearchResult({ run }: { run: ResearchRun }) {
                 segments={run.segments}
                 baseDir={run.repoPath}
                 fileLinks={false}
+                streaming={generating}
               />
             ) : text ? (
               // Reloaded run (segments are in-memory) — render the saved report.
-              <Markdown>{text}</Markdown>
+              <Markdown streaming={generating}>{text}</Markdown>
             ) : (
               <p className="text-xs text-muted-foreground">Starting…</p>
             )}

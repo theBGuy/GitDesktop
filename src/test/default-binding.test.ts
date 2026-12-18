@@ -151,4 +151,76 @@ describe("effectiveBindings", () => {
     const inherited = Object.create({ "go-back": "x", "show-branches": "y" });
     expect(effectiveBindings(inherited).get("go-back")).toBe(backDefault);
   });
+
+  // The settings file is hand-editable, and the heal fixes the hotkeys map's
+  // shape but not its entries.
+  it.each([
+    ["a number", 5],
+    ["an object", { key: "x" }],
+    ["an array", ["mod+1"]],
+  ])("reads %s override as absent: the default stands", (_what, value) => {
+    const overrides = { "go-back": value } as unknown as Record<
+      string,
+      string | null
+    >;
+    expect(effectiveBindings(overrides).get("go-back")).toBe(backDefault);
+  });
+
+  // Every JSON value as the container, and every JSON value as an entry.
+  it("resolves any container shape to a string or null per action, never throwing", () => {
+    const values: unknown[] = [
+      null,
+      0,
+      1.5,
+      "",
+      "mod+1",
+      true,
+      false,
+      [],
+      ["mod+1"],
+      {},
+      { "go-back": "x" },
+    ];
+    const containers: unknown[] = [
+      undefined,
+      ...values,
+      ...values.map((v) => ({ "go-back": v, "show-branches": v })),
+      ...values.map((v) => [v]),
+    ];
+    for (const container of containers) {
+      const label = JSON.stringify(container) ?? "undefined";
+      let map: Map<ActionId, string | null> | undefined;
+      expect(() => {
+        map = effectiveBindings(
+          container as Record<string, string | null> | undefined,
+        );
+      }, label).not.toThrow();
+      expect(map?.size, label).toBe(ACTIONS.length);
+      for (const [id, bound] of map ?? [])
+        expect(
+          bound === null || typeof bound === "string",
+          `${label} ${id}`,
+        ).toBe(true);
+      // A container that is no plain object resolves as no overrides at all.
+      const plain =
+        typeof container === "object" &&
+        container !== null &&
+        !Array.isArray(container);
+      if (!plain) expect(map, label).toEqual(effectiveBindings(undefined));
+    }
+  });
+
+  it("still lets a string and an explicit null win beside a malformed one", () => {
+    const overrides = {
+      "go-back": "x",
+      "go-forward": null,
+      "show-branches": 7,
+    } as unknown as Record<string, string | null>;
+    const map = effectiveBindings(overrides);
+    expect(map.get("go-back")).toBe("x");
+    expect(map.get("go-forward")).toBeNull();
+    expect(map.get("show-branches")).toBe(
+      defaultBindingOf(action("show-branches")),
+    );
+  });
 });

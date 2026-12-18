@@ -781,6 +781,11 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      "Put the sidebar's tabs down the side, with every tab one click away",
+  },
+  {
+    group: "Repository & workspace",
+    label:
       "Interface zoom — 80–200% (capped to what your display fits), from the keyboard, Ctrl/⌘+scroll or a Settings stepper with one-press Reset",
   },
 
@@ -860,6 +865,11 @@ export const capabilities: Capability[] = [
     group: "Keyboard & Markdown",
     label:
       "GitHub-style rendered Markdown — task-list checkboxes & language-tagged code blocks highlighted in ~190 languages, in the same colors as diffs",
+  },
+  {
+    group: "Keyboard & Markdown",
+    label:
+      "Mermaid flowcharts drawn in rendered Markdown — descriptions, comments, READMEs and Markdown previews show the diagram in your theme's colors; it opens in the image viewer, and its source stays one click away",
   },
   {
     group: "Keyboard & Markdown",

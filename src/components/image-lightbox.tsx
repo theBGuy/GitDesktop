@@ -27,6 +27,9 @@ export interface LightboxImage {
   src: string;
   /** Accessible name + caption line; "" allowed. */
   alt: string;
+  /** Accessible description of the shown image, carried by its zoom control;
+   *  never visible text. */
+  description?: string;
   /** Caption context: a pane label ("Old"/"New") or a filename. */
   label?: string;
   /** Natural dimensions when the host already knows them. */
@@ -212,6 +215,9 @@ export function ImageLightbox({
           ) : (
             <button
               aria-label={toggle.label}
+              // On the control focus lands on, not the image: a button's
+              // children are presentational, so the image's own would go unread.
+              aria-description={image.description}
               // `m-auto` centers without `justify-center`, which would make the
               // overflowing edges unreachable once the image is at 100%.
               className={cn(

@@ -15,6 +15,8 @@ import {
 import { partialCommentNotice } from "@/lib/attachments/comment-post";
 import { ATTACHING_REASON } from "@/lib/attachments/references";
 import type { DraftAttachmentsHandle } from "@/lib/attachments/use-draft-attachments";
+import { useFocusHandoff } from "@/lib/focus-handoff";
+import { CLAIM_HOLD_SELECTOR, focusIsLost } from "@/lib/focus-lost";
 import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
@@ -41,6 +43,14 @@ function findScrollRegion(el: Element | null): HTMLElement | null {
     if (found) return found;
   }
   return null;
+}
+
+/** Whether focus sits in a closing popup (Base UI marks it `data-closed`
+ *  through its exit) that doesn't hold `root`: focus can fall to <body> once
+ *  the popup unmounts. */
+function focusInClosingPopup(root: HTMLElement | null): boolean {
+  const popup = document.activeElement?.closest(CLAIM_HOLD_SELECTOR);
+  return !!popup && popup.hasAttribute("data-closed") && !popup.contains(root);
 }
 
 /**
@@ -151,16 +161,17 @@ export function CommentComposer({
   // answer with a different element than the one the pin decision was made
   // against.
   const repinRef = useRef<HTMLElement | null>(null);
-  // What the expanded/collapsed render owes the user once it commits. The
-  // un-hide rides a react-query cache notify, whose batching can land after any
-  // frame we might have scheduled, so every follow-up is keyed on the render
-  // that actually flipped `collapsed` — never on wall clock.
-  const pendingRef = useRef<"focus" | "preview" | null>(null);
-  const pendingPeekRef = useRef(false);
-  // A hand-off frame is scheduled but hasn't landed. Focus sits on <body> for
-  // that whole window (longer still if the window is backgrounded, where rAF is
-  // suspended), so a rejection arriving inside it must read as "focus is ours".
-  const handoffRef = useRef(false);
+  // What the collapsed ("peek", or "none" for a collapse that claims only
+  // focus that is lost when its frame lands) or expanded render owes the user,
+  // armed in the handler and landed a frame past the commit that flips
+  // `collapsed`: the flip rides a react-query cache notify, whose batching can
+  // land after a frame the handler scheduled.
+  const handoff = useFocusHandoff<"peek" | "none" | "focus" | "preview">();
+  // What the frame scheduled last owes, set where its commit schedules it;
+  // `handoff.pending()` says whether that frame is still to land.
+  const scheduledRef = useRef<"peek" | "none" | "focus" | "preview" | null>(
+    null,
+  );
 
   const { collapsed, setCollapsed, toggle } = useComposerCollapsed(
     () => expand("focus"),
@@ -200,37 +211,59 @@ export function CommentComposer({
    *  Preview tab. */
   function expand(then: "focus" | "preview") {
     const pinned = measurePinRegion();
-    // Arm follow-ups only on a real transition: a write the hook declined leaves
-    // no commit to consume them, and a stale flag would fire on a later expand.
+    // Arm follow-ups only on a real transition: a write the hook declined
+    // leaves no commit to consume them, and a stale hand-off record would land
+    // on a later expand.
     const changed = setCollapsed(false);
     repinRef.current = changed ? pinned : null;
-    pendingRef.current = changed ? then : null;
+    if (changed) handoff.arm(then);
+    else handoff.disarm();
   }
 
   function collapse() {
-    // The caret button unmounts on collapse, and a palette pick can return
-    // focus to a control the collapse hides or removes. Both routes move
-    // focus to the peek strip on the frame after the collapse commits.
-    pendingPeekRef.current = setCollapsed(true);
+    // The caret button unmounts on collapse, and a palette pick returns focus
+    // to its opener before the action runs, so focus can sit on a control the
+    // collapse hides or removes. The peek strip claims it from inside the
+    // composer, from lost focus, or from a closing popup (a palette with no
+    // opener to return to), which drops focus to <body> as it unmounts. Focus
+    // elsewhere (the command run from a list) stays where it is, but the
+    // collapse still arms "none": its frame replaces a pending expand's, and
+    // its count is the baseline its own restore inherits. Its frame claims
+    // only focus that is lost when it lands (such as on a control the commit
+    // hid or unmounted); a composer action that survives the collapse keeps it.
+    const root = rootRef.current;
+    const ours =
+      focusIsLost() ||
+      !!root?.contains(document.activeElement) ||
+      focusInClosingPopup(root);
+    if (setCollapsed(true)) handoff.arm(ours ? "peek" : "none");
+    else handoff.disarm();
   }
 
   /** A refused write is restoring the box to `restoredCollapsed`: arm whatever
    *  that commit's effect owes, since it unmounts (peek button) or hides
    *  (editor) the control focus is on. Gated on focus being in the composer, or
-   *  on its way there in a scheduled hand-off — a user who moved on must not be
-   *  yanked back. */
+   *  on its way there in a pending frame that owes a focus claim, "peek" or
+   *  "focus" (focus can be on <body> or anywhere until that frame lands, which
+   *  decides), or a "none" frame while focus is lost now: a user who moved on
+   *  must not be yanked back. Accepted limit: when this declines (a pending
+   *  "none" with focus live outside), focus lost afterwards and before the
+   *  restored render is nobody's claim and can end on <body>. */
   function rollback(restoredCollapsed: boolean) {
-    if (
-      !handoffRef.current &&
-      !rootRef.current?.contains(document.activeElement)
-    )
+    const owed = scheduledRef.current;
+    const claimPending =
+      handoff.pending() &&
+      (owed === "peek" ||
+        owed === "focus" ||
+        (owed === "none" && focusIsLost()));
+    if (!claimPending && !rootRef.current?.contains(document.activeElement))
       return;
     if (restoredCollapsed) {
-      pendingPeekRef.current = true;
+      handoff.arm("peek", "restore");
       return;
     }
     repinRef.current = measurePinRegion();
-    pendingRef.current = "focus";
+    handoff.arm("focus", "restore");
   }
 
   // No dependency list: the handle closes over `collapsed` and over locals the
@@ -254,24 +287,35 @@ export function CommentComposer({
   // takes its own blur-dismiss path rather than relying on browser behavior.
   useLayoutEffect(() => {
     if (!collapsed) return;
+    // Preview can hold a focused element of any namespace (an inline SVG,
+    // MathML), so the guard asks for a callable `blur`, not a class.
     const active = document.activeElement;
     if (
-      active instanceof HTMLElement &&
-      editorWrapRef.current?.contains(active)
+      active !== null &&
+      editorWrapRef.current?.contains(active) &&
+      "blur" in active &&
+      typeof active.blur === "function"
     ) {
       active.blur();
     }
-    if (!pendingPeekRef.current) return;
-    pendingPeekRef.current = false;
-    // The commit that mounts the strip schedules focus for the next frame,
-    // giving Base UI's close-time fallback a chance to run first if the
-    // palette couldn't refocus its opener before dispatch.
-    handoffRef.current = true;
-    requestAnimationFrame(() => {
-      handoffRef.current = false;
-      peekRef.current?.focus();
-    });
-  }, [collapsed]);
+    // The strip's focus waits one frame past the commit that mounts it, giving
+    // Base UI's close-time fallback a chance to run first if the palette
+    // couldn't refocus its opener before dispatch. A "none" frame takes focus
+    // only when it is lost as the frame lands, whatever lost it (this commit
+    // hiding or unmounting the control included); `matches` schedules a frame.
+    handoff.commit(
+      (owed) => {
+        const schedules = owed === "peek" || owed === "none";
+        if (schedules) scheduledRef.current = owed;
+        return schedules;
+      },
+      (owed, claim) => {
+        const owesStrip =
+          (owed === "peek" && claim) || (owed === "none" && focusIsLost());
+        if (owesStrip) peekRef.current?.focus();
+      },
+    );
+  }, [collapsed, handoff]);
 
   // The expand commit. Re-pin before focusing — and the two can't fight anyway:
   // the scroll region is the composer's SIBLING, not an ancestor, so the
@@ -283,19 +327,24 @@ export function CommentComposer({
       repinRef.current = null;
       region.scrollTop = region.scrollHeight;
     }
-    const pending = pendingRef.current;
-    if (!pending) return;
-    pendingRef.current = null;
-    // One frame, inside the commit that revealed the editor: a quote reply fires
-    // from a Base UI menu whose close-time focus-return would otherwise steal it.
-    handoffRef.current = true;
-    requestAnimationFrame(() => {
-      handoffRef.current = false;
-      if (pending === "preview") editorRef.current?.showPreview();
-      else if (readOnlyRef.current) submitRef.current?.focus();
-      else editorRef.current?.focus();
-    });
-  }, [collapsed]);
+    // One frame past the commit that revealed the editor: a quote reply fires
+    // from a Base UI menu whose close-time focus-return would otherwise steal
+    // it. Preview only switches the editor's mode, so it ignores the claim.
+    handoff.commit(
+      (owed) => {
+        const schedules = owed === "focus" || owed === "preview";
+        if (schedules) scheduledRef.current = owed;
+        return schedules;
+      },
+      (owed, claim) => {
+        if (owed === "preview") editorRef.current?.showPreview();
+        else if (claim) {
+          if (readOnlyRef.current) submitRef.current?.focus();
+          else editorRef.current?.focus();
+        }
+      },
+    );
+  }, [collapsed, handoff]);
 
   // The hold engaging under the typing user (an archived latch, a lock answer)
   // disables the editor, so focus moves to the held submit, which carries the

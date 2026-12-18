@@ -1121,3 +1121,73 @@ describe("Create pull request: a clean close and Keep editing discard nothing", 
     expect(titleBox()).toHaveValue("My title");
   });
 });
+
+describe("Create pull request: Preview of a description the AI is still writing", () => {
+  const FENCE = "```";
+  const partial = `Parser fix\n\nIntro.\n\n${FENCE}mermaid\nflowchart LR\n  A --> B\n${FENCE}\n\nMore.`;
+  const preview = () =>
+    (dialog() as HTMLElement).querySelector(".markdown-body") as HTMLElement;
+
+  // Control: drop `streaming={streaming}` from the Description field; first
+  // failure: the diagram's note shows while the run still writes.
+  it("holds a diagram fence as code until the run settles", async () => {
+    const gate = deferred<void>();
+    vi.mocked(createAiClient).mockResolvedValue({
+      stream: () =>
+        (async function* () {
+          yield partial;
+          await gate.promise;
+        })(),
+      testConnection: async () => ({ ok: true }),
+    } as never);
+    const { user } = await mount();
+    await startGeneration(user);
+    await waitFor(() =>
+      expect((bodyBox() as HTMLTextAreaElement).value).toContain("More."),
+    );
+    await user.click(
+      inDialog().getAllByRole("button", { name: "Preview", hidden: true })[0],
+    );
+    expect(preview().textContent).toContain("Intro.");
+    expect(preview().querySelector("pre[data-mermaid-source]")).not.toBeNull();
+    // No palette tokens in this document: a text the run no longer writes
+    // settles at once as a diagram that couldn't be drawn, so the hold shows
+    // as no note while paused and the note once the run settles.
+    expect(preview().querySelector("[data-mermaid-note]")).toBeNull();
+    expect(preview().querySelector("img")).toBeNull();
+    await act(async () => gate.resolve());
+    await waitFor(() =>
+      expect(preview().querySelector("[data-mermaid-note]")).not.toBeNull(),
+    );
+  });
+
+  // Control: pass `generating` to the Description field again; first failure:
+  // no note while the label pick is still out.
+  it("draws once the description is complete, while the label pick is still out", async () => {
+    const pick = heldLabelPick();
+    vi.mocked(createAiClient).mockResolvedValue({
+      stream: () =>
+        (async function* () {
+          yield partial;
+        })(),
+      testConnection: async () => ({ ok: true }),
+    } as never);
+    const { user } = await mount();
+    await user.click(inDialog().getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(generateText).toHaveBeenCalledTimes(1));
+    expect((bodyBox() as HTMLTextAreaElement).value).toContain("More.");
+    await user.click(
+      inDialog().getAllByRole("button", { name: "Preview", hidden: true })[0],
+    );
+    // No palette tokens here: a body the run no longer writes settles at once
+    // as a diagram that couldn't be drawn.
+    await waitFor(() =>
+      expect(preview().querySelector("[data-mermaid-note]")).not.toBeNull(),
+    );
+    // The run is still out: its own Cancel sits beside the footer's.
+    expect(pick.signal?.aborted).toBe(false);
+    expect(
+      inDialog().getAllByRole("button", { name: "Cancel", hidden: true }),
+    ).toHaveLength(2);
+  });
+});

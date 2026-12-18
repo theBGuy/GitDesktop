@@ -697,3 +697,32 @@ describe("text only Generate wrote", () => {
     await screen.findByRole("dialog", { name: "Discard this draft?" });
   });
 });
+
+describe("Preview of notes the AI is still writing", () => {
+  const FENCE = "```";
+  const partial = `Intro.\n\n${FENCE}mermaid\nflowchart LR\n  A --> B\n${FENCE}\n`;
+  const preview = () =>
+    (dialog() as HTMLElement).querySelector(".markdown-body") as HTMLElement;
+
+  // Control: drop `streaming={aiNotes.generating}` from the notes editor;
+  // first failure: the diagram's note shows while the run still writes.
+  it("holds a diagram fence as code until the run settles", async () => {
+    const user = userEvent.setup();
+    mount();
+    const run = await startAiRun(user, partial);
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: "Preview",
+        hidden: true,
+      }),
+    );
+    expect(preview().querySelector("pre[data-mermaid-source]")).not.toBeNull();
+    expect(preview().querySelector("[data-mermaid-note]")).toBeNull();
+    // No palette tokens in this document: a finished text settles at once as
+    // a diagram that couldn't be drawn, which is the hold's end made visible.
+    await settleAiRun(run, partial);
+    await waitFor(() =>
+      expect(preview().querySelector("[data-mermaid-note]")).not.toBeNull(),
+    );
+  });
+});

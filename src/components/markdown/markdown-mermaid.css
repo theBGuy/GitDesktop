@@ -1,0 +1,97 @@
+/* A drawn mermaid fence (markdown-mermaid-blocks.ts). Unlayered, like
+   markdown-highlight.css, so these outrank the body's `[&_img]:` and `[&_pre]:`
+   utilities where they overlap; that also outranks the body's edge reset, which
+   is restated here for the block. */
+.markdown-body [data-mermaid-block] {
+  margin-block: 0.625rem;
+}
+.markdown-body > [data-mermaid-block]:first-child {
+  margin-top: 0;
+}
+.markdown-body > [data-mermaid-block]:last-child {
+  margin-bottom: 0;
+}
+/* A diagram wider than the body scrolls here, never the page. */
+.markdown-body [data-mermaid-frame] {
+  display: flex;
+  border: 1px solid var(--border);
+  background-color: var(--background);
+  padding: 0.75rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+/* Always drawn at its natural size (its width and height attributes), so its
+   labels stay at body size: `max-width: none` beats the body's
+   `[&_img]:max-w-full` and Tailwind preflight's `img` max-width, both layered,
+   and `flex: none` keeps the flex frame from shrinking it. Centered by auto
+   margins, which drop to zero on overflow: a centered overflow would push the
+   drawing's left edge out of scroll reach. */
+.markdown-body [data-mermaid-frame] > img {
+  display: block;
+  flex: none;
+  margin: 0 auto;
+  max-width: none;
+}
+/* The block's `pre` in source view keeps its own margins out of the stack. */
+.markdown-body [data-mermaid-block] > pre {
+  margin: 0;
+}
+/* The view switch: a quiet text button in layout flow under the drawing. */
+.markdown-body [data-mermaid-block] > button {
+  display: block;
+  margin-top: 0.25rem;
+  /* Inline padding keeps the focus ring off the text; the negative start
+     margin keeps the text where a 0.125rem padding put it. */
+  margin-inline-start: -0.125rem;
+  padding: 0 0.25rem;
+  border: 0;
+  border-radius: 0.25rem;
+  background: none;
+  color: var(--muted-foreground);
+  font: inherit;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  cursor: pointer;
+}
+.markdown-body [data-mermaid-block] > button:hover {
+  color: var(--foreground);
+}
+/* The app Button's keyboard ring (`focus-visible:border-ring ring-1
+   ring-ring/50`): its 1px border drawn as an inset shadow, so the layout never
+   moves. The outline is hidden the way `outline-hidden` hides it, so forced
+   colors still paint it. */
+.markdown-body [data-mermaid-block] > button:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow:
+    inset 0 0 0 1px var(--ring),
+    0 0 0 1px color-mix(in oklab, var(--ring) 50%, transparent);
+}
+/* Mirrors the image caption (`[data-repo-image-caption]` in markdown.tsx). */
+.markdown-body [data-mermaid-note] {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  align-items: center;
+  gap: 0.25rem;
+  /* Collapses with the `pre`'s bottom margin to the button's 0.25rem gap. */
+  margin-block: -0.375rem 0.625rem;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  background-color: color-mix(in oklab, var(--muted) 40%, transparent);
+  padding: 0.125rem 0.375rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  color: var(--muted-foreground);
+}
+.markdown-body > [data-mermaid-note]:last-child {
+  margin-bottom: 0;
+}
+.markdown-body [data-mermaid-note] > svg {
+  width: 0.75rem;
+  height: 0.75rem;
+  flex-shrink: 0;
+}
+.markdown-body [data-mermaid-note] > span {
+  min-width: 0;
+}

@@ -995,6 +995,7 @@ export const EditTitleBodyDialog = withForm({
                     // locked outright while this session's own save carries
                     // images, whose partial outcome re-seeds it.
                     readOnly={ownSaveRunning}
+                    streaming={generating}
                     disabled={
                       attachments
                         ? shownSave.own && attachments.posting > 0

@@ -1044,7 +1044,9 @@ export function PrReviewPanel({
             </div>
           ) : text.trim() ? (
             <>
-              <Markdown refs={refs}>{text}</Markdown>
+              <Markdown refs={refs} streaming={generating}>
+                {text}
+              </Markdown>
               {thoughts.trim() && <ThoughtsDisclosure thoughts={thoughts} />}
             </>
           ) : generating ? (

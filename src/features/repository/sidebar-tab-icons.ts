@@ -17,7 +17,7 @@ import {
 } from "@phosphor-icons/react";
 import type { RepoTab } from "@/lib/stores/ui";
 
-/** Each tab's glyph on the collapsed rail and in the Appearance pickers. Total
+/** Each tab's glyph in the sidebar's tab bar and in the Appearance pickers. Total
  *  over RepoTab, so a new tab fails to compile until it has one. */
 export const SIDEBAR_TAB_ICON: Record<RepoTab, Icon> = {
   changes: FilesIcon,

@@ -1,8 +1,8 @@
 // Pins how the conflict views hand keyboard focus back after a write settles
 // (src/features/repository/ConflictFileView.tsx, ConflictResolveView.tsx): the
 // region headers a landing finds by conflict ordinal, the landing helper's
-// focus-then-scroll rule, the landing effect's hold gate and never-steal
-// precondition, the handlers that arm it, and `landingOrdinal`'s table.
+// focus rule, the landing effect's hold gate and never-steal precondition, the
+// handlers that arm it, and `landingOrdinal`'s table.
 //
 // Where ConflictResolveView's Accept arms land focus, and the toast each one
 // shows, is pinned by src/test/conflict-accept-arms.test.tsx; what stays here
@@ -89,9 +89,76 @@ function pinHelper(viewSource, resolveSource) {
     /\bheader\.focus\(\{\s*preventScroll:\s*true\s*\}\)/,
     "landConflictRegion must focus the header with preventScroll",
   );
-  assert.match(body, /\bscroller\.scrollBy\(/, "the scroller must move itself");
-  assert.match(body, /behavior:\s*"instant"/, "the reveal must be instant");
   assert.doesNotMatch(body, /"smooth"/, "the reveal must never animate");
+}
+
+/** Who takes focus: the post-write landing and the jumps pass `true`, the
+ *  on-open landing passes `false`. Keyed on each call's guard and arguments in
+ *  the masked source; no other call of the helper exists. */
+function pinLandingCallers(viewSource) {
+  const view = load(viewSource);
+  const calls = [...view.masked.matchAll(/\blandConflictRegion\s*\(/g)].filter(
+    (m) => !/\bfunction\s+$/.test(view.masked.slice(0, m.index)),
+  );
+  assert.equal(
+    calls.length,
+    3,
+    `exactly three landConflictRegion( calls, found ${calls.length}`,
+  );
+  for (const [site, pattern, takesFocus] of [
+    [
+      "the post-write landing",
+      /\bif\s*\(\s*scroller\s*&&\s*header\s*\)\s*landConflictRegion\(\s*scroller\s*,\s*header\s*,\s*(\w+)\s*\)/g,
+      "true",
+    ],
+    [
+      "a jump",
+      /\bif\s*\(\s*target\s*!==\s*null\s*\)\s*landConflictRegion\(\s*scroller\s*,\s*headers\[target\]\s*,\s*(\w+)\s*\)/g,
+      "true",
+    ],
+    [
+      "the on-open landing",
+      /\bif\s*\(\s*shouldLandOnOpen\([^()]*\)\s*\)\s*landConflictRegion\(\s*scroller\s*,\s*first\s*,\s*(\w+)\s*\)/g,
+      "false",
+    ],
+  ]) {
+    const hits = [...view.masked.matchAll(pattern)];
+    assert.equal(
+      hits.length,
+      1,
+      `${site}: expected one call, found ${hits.length}`,
+    );
+    assert.equal(
+      hits[0][1],
+      takesFocus,
+      `${site} must pass focus = ${takesFocus}`,
+    );
+  }
+}
+
+/** The conflict view's outer reveal: one call in the whole file, inside
+ *  `landConflictRegion` and gated on `focus`, so the on-open scroll never moves
+ *  the view. Read over the masked source, so a comment can't satisfy it. */
+function pinOuterReveal(viewSource) {
+  const view = load(viewSource);
+  const calls = [...view.masked.matchAll(/\brevealInConflictView\s*\(/g)];
+  assert.equal(
+    calls.length,
+    1,
+    `exactly one revealInConflictView( call, found ${calls.length}`,
+  );
+  const { open, close } = functionBody(view, "landConflictRegion");
+  const body = view.masked.slice(open, close);
+  assert.match(
+    body,
+    /\brevealInConflictView\s*\(/,
+    "landConflictRegion must make the outer reveal itself, never a call site",
+  );
+  assert.match(
+    body,
+    /\bif\s*\(\s*focus\s*\)\s*revealInConflictView\(\s*scroller\s*,\s*header\s*\)/,
+    "the outer reveal must run only on a landing that takes focus",
+  );
 }
 
 /** The landing effect: one `useLayoutEffect` gated on `landRequest` and the
@@ -430,8 +497,13 @@ test("the region header is focusable and carries its conflict ordinal", () => {
   pinHeader(read(VIEW), read(RESOLVE));
 });
 
-test("the landing helper focuses without scrolling and moves the body itself", () => {
+test("the landing helper focuses with preventScroll and never calls scrollIntoView", () => {
   pinHelper(read(VIEW), read(RESOLVE));
+});
+
+test("the post-write landing and the jumps take focus and reveal through the conflict view's scrollers; the on-open landing does neither", () => {
+  pinLandingCallers(read(VIEW));
+  pinOuterReveal(read(VIEW));
 });
 
 test("every conflict editor write handler arms a landing the effect gates", () => {
@@ -506,6 +578,73 @@ test("the pins fail on a mutated view", () => {
         mutate(res, "useLayoutEffect(", "x.scrollIntoView(); useLayoutEffect("),
       ),
       /scroll the body via scrollBy/,
+    ],
+    [
+      pinLandingCallers.bind(
+        null,
+        mutate(
+          view,
+          "if (scroller && header) landConflictRegion(scroller, header, true);",
+          "if (scroller && header) landConflictRegion(scroller, header, false);",
+        ),
+      ),
+      /the post-write landing must pass focus = true/,
+    ],
+    [
+      pinLandingCallers.bind(
+        null,
+        mutate(
+          view,
+          "landConflictRegion(scroller, first, false);",
+          "landConflictRegion(scroller, first, true);",
+        ),
+      ),
+      /the on-open landing must pass focus = false/,
+    ],
+    [
+      pinOuterReveal.bind(
+        null,
+        mutate(
+          view,
+          "if (focus) revealInConflictView(scroller, header);",
+          "revealInConflictView(scroller, header);",
+        ),
+      ),
+      /only on a landing that takes focus/,
+    ],
+    [
+      pinOuterReveal.bind(
+        null,
+        mutate(view, "if (focus) revealInConflictView(scroller, header);", ""),
+      ),
+      /exactly one revealInConflictView\( call, found 0/,
+    ],
+    // Moved out to the jumps' call site: the count still holds.
+    [
+      pinOuterReveal.bind(
+        null,
+        mutate(
+          mutate(
+            view,
+            "if (focus) revealInConflictView(scroller, header);",
+            "",
+          ),
+          "if (target !== null) landConflictRegion(scroller, headers[target], true);",
+          "if (target !== null) {\n      landConflictRegion(scroller, headers[target], true);\n      revealInConflictView(scroller, header);\n    }",
+        ),
+      ),
+      /must make the outer reveal itself, never a call site/,
+    ],
+    [
+      pinOuterReveal.bind(
+        null,
+        mutate(
+          view,
+          "if (target !== null) landConflictRegion(scroller, headers[target], true);",
+          "if (target !== null) {\n      landConflictRegion(scroller, headers[target], true);\n      revealInConflictView(scroller, header);\n    }",
+        ),
+      ),
+      /exactly one revealInConflictView\( call, found 2/,
     ],
     [
       pinViewArms.bind(null, mutate(view, "active !== document.body &&", "")),

@@ -4,7 +4,7 @@ import DOMPurify from "dompurify";
 // with no flicker. Rarer tags trigger a one-time lazy load of the full ~192-lang
 // build (see markdown-hljs.ts), which registers into this same core singleton.
 import hljs from "highlight.js/lib/common";
-import { Marked } from "marked";
+import { Marked, Renderer, type Tokens } from "marked";
 import {
   useEffect,
   useId,
@@ -28,6 +28,7 @@ import {
   stagedSourceState,
   subscribeAttachments,
 } from "@/lib/attachments/store";
+import { focusIsLost } from "@/lib/focus-lost";
 import { type FileBytes, forgeRepoUrl } from "@/lib/git/api";
 import { fileAtRevOptions, issueDetailsOptions } from "@/lib/git/queries";
 import type { ForgeProvider, ForgeStatus } from "@/lib/git/types";
@@ -96,6 +97,12 @@ import {
   unitNeedsWalk,
 } from "./markdown-images";
 import {
+  isMermaidDiagram,
+  MERMAID_CODE_CLASS,
+  MERMAID_SOURCE_ATTR,
+  useMermaidBlocks,
+} from "./markdown-mermaid-blocks";
+import {
   cachedRefKind,
   isPullRefUrl,
   type MarkdownForgeTarget,
@@ -112,6 +119,7 @@ import {
   setActiveMarkdownRefs,
 } from "./markdown-refs";
 import "./markdown-highlight.css";
+import "./markdown-mermaid.css";
 
 export type { MarkdownHostedImages } from "./markdown-images";
 
@@ -150,9 +158,32 @@ function resolveCodeLang(info: string | undefined): string | null {
  * falls back to its default escaped block.
  */
 const md = new Marked({ gfm: true });
+/** marked's own block writer, so a mermaid placeholder's text is escaped
+ *  byte for byte as any other fence's. */
+const defaultRenderer = new Renderer();
+
+/**
+ * A fence tagged `mermaid` (any casing) becomes a diagram candidate: marked's
+ * default block with the class lowercased and the placeholder marker on its
+ * `pre`, which markdown-mermaid-blocks.ts draws. It never reaches
+ * resolveCodeLang, since `mermaid` is no highlight.js language and its miss
+ * would load the full build for nothing.
+ */
+function mermaidPlaceholder(token: Tokens.Code): string | false {
+  if (token.lang?.trim().split(/\s+/)[0]?.toLowerCase() !== "mermaid")
+    return false;
+  const block = defaultRenderer.code({ ...token, lang: "mermaid" });
+  const head = `<pre><code class="${MERMAID_CODE_CLASS}">`;
+  if (!block.startsWith(head)) return false;
+  return `<pre ${MERMAID_SOURCE_ATTR}>${block.slice("<pre>".length)}`;
+}
+
 md.use({
   renderer: {
-    code({ text, lang }) {
+    code(token) {
+      const placeholder = mermaidPlaceholder(token);
+      if (placeholder !== false) return placeholder;
+      const { text, lang } = token;
       const language = resolveCodeLang(lang);
       if (!language) return false;
       const { value } = hljs.highlight(text, {
@@ -163,6 +194,18 @@ md.use({
     },
   },
 });
+/** The bodies' own sanitizer, so a body's sanitize runs only the hooks this
+ *  module installs: a hook another user of the shared DOMPurify instance adds,
+ *  mermaid included, never reaches it. */
+const purify = DOMPurify(window);
+// No body element may carry the id `cy`: mermaid's architecture renderer draws
+// into the document's first `#cy`, and a body committing between the engine's
+// strip and mermaid's lookup would hand it an element of the comment's. Exact
+// and case-sensitive, as getElementById matches; marked mints no ids of its own.
+purify.addHook("afterSanitizeAttributes", (node) => {
+  if (node.getAttribute("id") === "cy") node.removeAttribute("id");
+});
+
 // Forge references (`#N` / `!N` / `@user`) are GitHub-style post-processing, not
 // GFM, so they only linkify through this extension — and only while a body's
 // active context names a provider (see markdown-refs.ts).
@@ -313,7 +356,9 @@ const LIGHTBOX_MIN_PX = 48;
  *  one in a `<summary>` belongs to the disclosure, whose toggle the viewer's own
  *  `preventDefault` would swallow, one inside a collapsed `<details>` isn't on
  *  screen to be opened or navigated past, and an image that hasn't loaded (or
- *  failed) reports 0 for both axes, which the floor rejects on its own. */
+ *  failed) reports 0 for both axes, which the floor rejects on its own. A
+ *  diagram the body drew skips the floor, never the load: however small, it
+ *  is the fence's content, not a badge, and the guide promises it opens. */
 function isLightboxImage(img: HTMLImageElement): boolean {
   if (
     img.closest("a") ||
@@ -321,6 +366,8 @@ function isLightboxImage(img: HTMLImageElement): boolean {
     img.closest("details:not([open])")
   )
     return false;
+  if (isMermaidDiagram(img))
+    return img.naturalWidth > 0 && img.naturalHeight > 0;
   return (
     img.naturalWidth >= LIGHTBOX_MIN_PX && img.naturalHeight >= LIGHTBOX_MIN_PX
   );
@@ -380,7 +427,14 @@ function reconcileLightboxImage(
     return;
   }
   const focused = img.ownerDocument.activeElement === img;
-  if (unmarkLightboxImage(img) && focused) rescueFocus(home);
+  // Focus stays on the image until the browser's own fixup moves it, so only
+  // a move elsewhere (a handler run by a blur) keeps the landing away.
+  if (
+    unmarkLightboxImage(img) &&
+    focused &&
+    (focusIsLost() || img.ownerDocument.activeElement === img)
+  )
+    rescueFocus(home);
 }
 
 /**
@@ -477,9 +531,15 @@ function toLightboxImage(img: HTMLImageElement, owns: Owns): LightboxImage {
     shown.raw === null
       ? null
       : hostedWebUrl(shown.raw, undefined, undefined, owns);
+  // Only a drawing this body painted: a body's own image keeps the attribute
+  // through the sanitizer.
+  const description = isMermaidDiagram(img)
+    ? img.getAttribute("aria-description")
+    : null;
   return {
     src: shown.url,
     alt: img.alt,
+    ...(description ? { description } : {}),
     ...(label === null ? {} : { label }),
     ...(webUrl === null ? {} : { webUrl }),
     naturalWidth: img.naturalWidth,
@@ -741,7 +801,7 @@ function applyImageUnit(
       const active = unit.slot.ownerDocument.activeElement;
       const heldFocus = active !== null && unit.slot.contains(active);
       unit.slot.replaceWith(unit.root);
-      if (heldFocus) rescueFocus(home);
+      if (heldFocus && focusIsLost()) rescueFocus(home);
     }
     unit.root.setAttribute(RUN_ATTR, runKey);
   };
@@ -820,7 +880,7 @@ function applyImageUnit(
   for (const shelved of unit.root.querySelectorAll("img"))
     unmarkLightboxImage(shelved);
   if (unit.root instanceof HTMLImageElement) unmarkLightboxImage(unit.root);
-  if (heldFocus) rescueFocus(home);
+  if (heldFocus && focusIsLost()) rescueFocus(home);
 }
 
 /** The relative source candidate whose loaded URL a fallback image took, or
@@ -1096,9 +1156,16 @@ export function Markdown({
   repoImages,
   stagedImages,
   hostedImages,
+  streaming = false,
 }: {
   children: string;
   className?: string;
+  /** This body's text may still change (a reply mid-stream). While true a new
+   *  or changed mermaid fence is held as code, since one paused mid-stream
+   *  would otherwise be drawn half-written; a diagram already drawn from an
+   *  unchanged fence stays drawn. Feeds the diagram pass only, never the
+   *  parse. */
+  streaming?: boolean;
   /** Forge context that linkifies `#N` / `!N` / `@user` and routes a click on
    *  one in-app. Omitted (or before forge status resolves) the body renders
    *  exactly as it did without the extension. */
@@ -1198,13 +1265,13 @@ export function Markdown({
       // navigation with no anchor for the dispatch below to claim, and the
       // webview ships no CSP to fall back on — so the tags that carry them
       // don't survive sanitization at all.
-      // DOMPurify's hooks live on the shared instance, so the image hook is
+      // Hooks live on this module's own instance, so the image hook is
       // installed around this one call and removed with the refs context.
       // DOMPurify removes a hook by identity: both calls take this one closure.
-      DOMPurify.addHook("afterSanitizeAttributes", neutralize);
-      return DOMPurify.sanitize(raw, { FORBID_TAGS: ["form", "area", "map"] });
+      purify.addHook("afterSanitizeAttributes", neutralize);
+      return purify.sanitize(raw, { FORBID_TAGS: ["form", "area", "map"] });
     } finally {
-      DOMPurify.removeHook("afterSanitizeAttributes", neutralize);
+      purify.removeHook("afterSanitizeAttributes", neutralize);
       setActiveMarkdownRefs(null);
     }
   }, [
@@ -1375,6 +1442,16 @@ export function Markdown({
   }));
   const cardId = useId();
   const bodyRef = useRef<HTMLDivElement>(null);
+  // A drawn diagram that comes back into the body already loaded gets the
+  // marks its `load` would have given it here.
+  const markDiagram = (img: HTMLImageElement) => {
+    const root = bodyRef.current;
+    if (root)
+      reconcileLightboxImage(img, root, (v) =>
+        ownsImageUrl(v, hostedHost ?? null),
+      );
+  };
+  useMermaidBlocks(bodyRef, htmlProp, rescueFocus, streaming, markDiagram);
   // Null is closed. The viewer copies src strings rather than nodes, so this
   // holds nothing a re-parse could detach; retaining the last set keeps the
   // close fade from playing over an empty field.

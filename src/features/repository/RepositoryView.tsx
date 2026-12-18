@@ -2,7 +2,6 @@ import {
   CaretDownIcon,
   ChatCircleIcon,
   CircleDashedIcon,
-  DotsThreeIcon,
   GitBranchIcon,
   GitCommitIcon,
   GitPullRequestIcon,
@@ -14,9 +13,7 @@ import {
 } from "@phosphor-icons/react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  type KeyboardEvent,
   lazy,
-  type ReactNode,
   Suspense,
   useDeferredValue,
   useEffect,
@@ -26,6 +23,7 @@ import {
   useState,
   useTransition,
 } from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { LazyPanelFallback } from "@/components/lazy-panel-fallback";
 import {
   DropdownMenu,
@@ -50,6 +48,7 @@ import { ComparePanel } from "@/features/compare/ComparePanel";
 import { detailKeyOf } from "@/features/conversations/detail-key";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import { DiffRestingFallback } from "@/features/diff/DiffRestingFallback";
+import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
 import { DiscussionsPanel } from "@/features/discussions/DiscussionsPanel";
 import { DiscussionView } from "@/features/discussions/DiscussionView";
 import { BlameDialog } from "@/features/history/BlameDialog";
@@ -67,6 +66,7 @@ import { PullRequestsPanel } from "@/features/pulls/PullRequestsPanel";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
 import { useCleanupResolveWorktrees } from "@/features/pulls/useCleanupResolveWorktrees";
 import { useWatchPrHeads } from "@/features/pulls/useWatchPrHeads";
+import { dropHeldActivation } from "@/features/repo-tabs/strip-focus";
 import { RunTaskPicker } from "@/features/scripts/RunTaskPicker";
 import { TaskRunConfirm } from "@/features/scripts/TaskRunConfirm";
 import { TaskRunView } from "@/features/scripts/TaskRunView";
@@ -76,6 +76,7 @@ import { FindingsPanel } from "@/features/security-findings/FindingsPanel";
 import { TagDetailView } from "@/features/tags/TagDetailView";
 import { TagsPanel } from "@/features/tags/TagsPanel";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { useFocusHandoff } from "@/lib/focus-handoff";
 import {
   forgeFeatureReady,
   useForgeSessionHealth,
@@ -89,7 +90,6 @@ import {
 } from "@/lib/hotkeys/binding";
 import { useEffectiveBindings, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useJiraLink, useJiraPermissions } from "@/lib/jira/queries";
-import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { useLensGate, useSetRepoLens } from "@/lib/repo-lens/queries";
 import { useScripts, useTaskRepoKeys } from "@/lib/scripts/queries";
@@ -100,14 +100,18 @@ import {
   useSettings,
   useSettingsFieldWriter,
 } from "@/lib/settings/queries";
-import { useSidebarTabs } from "@/lib/settings/sidebar-tabs";
+import {
+  useSidebarTabNames,
+  useSidebarTabPosition,
+  useSidebarTabs,
+} from "@/lib/settings/sidebar-tabs";
 import {
   hiddenSidebarTabs,
   moreTabRows,
-  type SidebarSlot,
   type SidebarTabDef,
-  type SidebarTabs,
+  type SidebarTabPosition,
   shownSidebarTabs,
+  sidebarBarRows,
   sidebarTabDef,
 } from "@/lib/sidebar-tabs";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
@@ -117,6 +121,7 @@ import {
   type SelectedFinding,
   useUiStore,
 } from "@/lib/stores/ui";
+import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
 import { AppCreateHotkeys } from "./AppCreateHotkeys";
 import { ChangesPanel } from "./ChangesPanel";
@@ -125,7 +130,7 @@ import { OpRecoveryBanner } from "./OpRecoveryBanner";
 import { PrCreateBanner } from "./PrCreateBanner";
 import { PublishPendingBanner } from "./PublishPendingBanner";
 import { RepoHeader } from "./RepoHeader";
-import { SIDEBAR_TAB_ICON } from "./sidebar-tab-icons";
+import { SidebarTabBar } from "./SidebarTabBar";
 import { TabPanel } from "./TabPanel";
 import { useNavLensSync } from "./use-nav-lens-sync";
 import { useRepoDeferred } from "./use-repo-deferred";
@@ -196,40 +201,32 @@ function findingKey(f: SelectedFinding): string {
   return (FINDING_KEY[f.type] as (finding: SelectedFinding) => string)(f);
 }
 
-const RAIL_BUTTON_CLASS =
-  "relative flex h-9 w-full shrink-0 items-center justify-center outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset";
-// Active carries a shape cue as well as the tokens — the edge bar is the
-// vendored tab trigger's `after:` underline turned onto the rail's right edge.
-const RAIL_ACTIVE_CLASS =
-  "bg-accent text-accent-foreground after:absolute after:inset-y-0 after:right-0 after:w-0.5 after:bg-foreground";
-const RAIL_IDLE_CLASS =
-  "text-muted-foreground hover:bg-muted/60 hover:text-foreground";
-
-// A running task marks the one control the Tasks tab sits behind: its own row
-// trigger or rail button, else More. Both modes' strings and dots live here so
-// More and the Tasks control can't drift apart.
+// A running task marks the one control the Tasks tab sits behind on the open
+// row: its own trigger, else More. The bar marks its Tasks button itself.
 const TASK_RUNNING_TITLE = "A task is running";
-function railTitle(label: string, taskRunning: boolean): string {
-  return taskRunning ? `${label} — a task is running` : label;
-}
 const ROW_TASK_DOT = (
   <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-hidden />
 );
-const RAIL_TASK_DOT = (
-  <span
-    className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-primary ring-2 ring-background"
-    aria-hidden
-  />
-);
 
-/** A rail roving stop: a slot of the row, or More. Keyed by slot so a slot
- *  change re-targets the focused button in place instead of stranding focus. */
-type RailStop = SidebarSlot | "more";
-const RAIL_STOPS: RailStop[] = [0, 1, 2, "more"];
+/** Which strip the sidebar draws: the open row (Top), the bar beside the open
+ *  list (Side), or the bar alone (collapsed, either position). */
+type SidebarLayout = SidebarTabPosition | "collapsed";
+// Under Side the aside takes the bar's width plus the list's, so the list
+// keeps its clamp and the content pane gives up the bar.
+const ASIDE_CLASS: Record<SidebarLayout, string> = {
+  top: "w-[clamp(288px,32vw,384px)]",
+  side: "",
+  collapsed: "w-12",
+};
+const PANELS_CLASS: Record<SidebarLayout, string> = {
+  top: "min-w-0 flex-1",
+  side: "w-[clamp(288px,32vw,384px)] shrink-0",
+  collapsed: "hidden",
+};
 
 type MoreTabRow = SidebarTabDef & { binding: string | null };
 
-/** The More trigger's accessible name in both modes: the active overflow
+/** The row's More trigger's accessible name: the active overflow
  *  tab's label first (it is what the trigger shows), then what it opens. */
 function moreTabsName(activeLabel: string | null): string {
   return activeLabel === null ? "More tabs" : `${activeLabel}, more tabs`;
@@ -290,168 +287,6 @@ function MoreMenuItems({
   );
 }
 
-/**
- * The collapsed sidebar: the row's three shown tabs as icons, then the same
- * More menu. Module scope (like TabPanel) so it isn't a fresh component type
- * each render. Selection stays in settings/ui state; the rail only owns which
- * of its buttons the roving tabindex sits on.
- */
-function SidebarRail({
-  repoTab,
-  shown,
-  onChangeTab,
-  onSelectMore,
-  onCustomize,
-  customizeBinding,
-  moreTabs,
-  activeMoreLabel,
-  taskRunning,
-  toggle,
-}: {
-  repoTab: RepoTab;
-  shown: SidebarTabs;
-  onChangeTab: (tab: RepoTab) => void;
-  /** Picking a More tab also expands the sidebar — its list is the surface. */
-  onSelectMore: (tab: RepoTab) => void;
-  onCustomize: () => void;
-  customizeBinding: string | null;
-  moreTabs: MoreTabRow[];
-  activeMoreLabel: string | null;
-  /** A task runs in the open folder and the open tab isn't Tasks. */
-  taskRunning: boolean;
-  /** The expand control, pinned to the rail's head above the tabs. An action,
-   *  not a tab: it stays out of the arrow-key order and is reached by Tab. */
-  toggle: ReactNode;
-}) {
-  const shownIndex = shown.indexOf(repoTab);
-  const activeStop: RailStop =
-    shownIndex === -1 ? "more" : (shownIndex as SidebarSlot);
-  // The roving target is the stop that last took focus (Tab, click or arrow),
-  // so a row change under a focused button never moves the stop away from it;
-  // before any focus it follows the active surface. More opens a menu rather
-  // than switching tabs, so focus there has no selection to derive itself from.
-  const [focusedStop, setFocusedStop] = useState<RailStop | null>(null);
-  const currentStop = focusedStop ?? activeStop;
-  const railNav = listKeyboardNav<RailStop>({
-    items: RAIL_STOPS,
-    activeIndex: RAIL_STOPS.indexOf(currentStop),
-    onActivate: (stop) => {
-      setFocusedStop(stop);
-      if (stop !== "more") onChangeTab(shown[stop]);
-    },
-    // The helper focuses the button whose `data-rail-tab` equals this key.
-    rowKey: (stop) => (stop === "more" ? "more" : shown[stop]),
-    rowAttr: "data-rail-tab",
-  });
-  // Capture phase: the More button is a Base UI menu trigger, which opens the
-  // menu on ArrowUp/ArrowDown and stops the event before it could bubble to the
-  // rail. Arrows rove the rail; Enter/Space/click still open the menu.
-  function onKeyDownCapture(e: KeyboardEvent) {
-    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-    if (!(e.target instanceof HTMLElement)) return;
-    // Only the tab buttons rove — the toggle shares the rail but is an action.
-    if (e.target.closest("[data-rail-tab]") === null) return;
-    // An open menu owns the arrows: a pointer-opened popup can leave focus on
-    // the trigger, and its own list navigation must win there.
-    if (e.target.closest("[data-popup-open]") !== null) return;
-    e.stopPropagation();
-    railNav(e);
-  }
-
-  const moreLabel = activeMoreLabel ?? "More tabs";
-  const moreRunning = taskRunning && !shown.includes("tasks");
-
-  return (
-    <nav
-      aria-label="Repository tabs"
-      className="flex min-h-0 flex-1 flex-col overflow-y-auto"
-      onKeyDownCapture={onKeyDownCapture}
-      // Focus leaving the roving buttons (for the expand control, or the More
-      // menu's portaled popup) drops the roving stop, so the next Tab in lands
-      // on the active surface.
-      onBlur={(e) => {
-        const to = e.relatedTarget;
-        if (
-          !(to instanceof Element) ||
-          !e.currentTarget.contains(to) ||
-          to.closest("[data-rail-tab]") === null
-        )
-          setFocusedStop(null);
-      }}
-    >
-      {toggle}
-      {/* Separates the action from the tab icons so it doesn't read as a
-          fourth tab; sitting at the head keeps it at the top in both modes. */}
-      <div aria-hidden className="mx-3 my-1 h-px shrink-0 bg-border" />
-      {shown.map((tab, i) => {
-        const slot = i as SidebarSlot;
-        const Icon = SIDEBAR_TAB_ICON[tab];
-        const { rowLabel } = sidebarTabDef(tab);
-        const running = taskRunning && tab === "tasks";
-        return (
-          <button
-            key={slot}
-            type="button"
-            data-rail-tab={tab}
-            tabIndex={slot === currentStop ? 0 : -1}
-            aria-current={slot === activeStop ? "page" : undefined}
-            aria-label={rowLabel}
-            title={railTitle(rowLabel, running)}
-            onFocus={() => setFocusedStop(slot)}
-            onClick={() => {
-              setFocusedStop(slot);
-              onChangeTab(tab);
-            }}
-            className={cn(
-              RAIL_BUTTON_CLASS,
-              slot === activeStop ? RAIL_ACTIVE_CLASS : RAIL_IDLE_CLASS,
-            )}
-          >
-            <Icon className="size-4" />
-            {running && RAIL_TASK_DOT}
-          </button>
-        );
-      })}
-      <DropdownMenu>
-        <DropdownMenuTrigger
-          title={railTitle(moreLabel, moreRunning)}
-          render={
-            <button
-              type="button"
-              data-rail-tab="more"
-              tabIndex={currentStop === "more" ? 0 : -1}
-              aria-current={activeStop === "more" ? "page" : undefined}
-              aria-label={moreTabsName(activeMoreLabel)}
-              onFocus={() => setFocusedStop("more")}
-              onClick={() => setFocusedStop("more")}
-              className={cn(
-                RAIL_BUTTON_CLASS,
-                activeStop === "more" ? RAIL_ACTIVE_CLASS : RAIL_IDLE_CLASS,
-              )}
-            />
-          }
-        >
-          <DotsThreeIcon className="size-4" weight="bold" />
-          {moreRunning && RAIL_TASK_DOT}
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="start"
-          side="right"
-          className={MORE_MENU_CLASS}
-        >
-          <MoreMenuItems
-            rows={moreTabs}
-            repoTab={repoTab}
-            onSelect={onSelectMore}
-            onCustomize={onCustomize}
-            customizeBinding={customizeBinding}
-          />
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </nav>
-  );
-}
-
 export function RepositoryView() {
   const repoPath = useUiStore((s) => s.repoPath);
   const closeRepo = useUiStore((s) => s.closeRepo);
@@ -509,7 +344,13 @@ export function RepositoryView() {
   // The write-capable agent is an AI feature — hide its tab when AI is hidden.
   const aiEnabled = useAiEnabled();
   const hiddenTabs = hiddenSidebarTabs(aiEnabled);
-  const shownTabs = shownSidebarTabs(useSidebarTabs(), hiddenTabs);
+  const savedTabs = useSidebarTabs();
+  const shownTabs = shownSidebarTabs(savedTabs, hiddenTabs);
+  // The bar's rows and the collapsed switch-in-place rule both read `pinned`
+  // from this one derivation (the saved triple, no stand-in).
+  const barRows = sidebarBarRows(savedTabs, hiddenTabs);
+  const tabPosition = useSidebarTabPosition();
+  const tabNames = useSidebarTabNames();
   const branchHead = status.data?.branch;
   const currentName = branchHead?.name ?? null;
   // A detached HEAD (mid-rebase, or a raw `git checkout <sha>`) has no branch
@@ -574,7 +415,8 @@ export function RepositoryView() {
     (s) => runForFolder(s, repoPath)?.status === "running",
   );
   // Sidebar collapse: persisted, and only ever flipped by the user (the toggle,
-  // the shortcut, or the palette) — the app never collapses it on their behalf.
+  // its shortcut, the palette, or a press on a tab outside the chosen three in
+  // the collapsed bar, which expands it); window width never changes it.
   const settings = useSettings();
   const sidebarCollapsed = settings.data?.sidebarCollapsed ?? false;
   // The empty PR and run panes' nouns name the saved provider until the probe
@@ -586,19 +428,26 @@ export function RepositoryView() {
   const prNoun = PR_NOUN[shown ?? "github"];
   const sidebarRef = useRef<HTMLElement>(null);
   const sidebarToggleRef = useRef<HTMLButtonElement>(null);
+  const sidebarPanelsRef = useRef<HTMLDivElement>(null);
   const sidebarPanelsId = useId();
+  // The strip's control for the open tab: the bar's button whenever the bar is
+  // drawn, else the row's trigger (More while the open tab is outside the row).
+  // A position flip from the palette with the sidebar open unmounts the strip
+  // under focus (collapsed, both positions draw the same bar). After the
+  // commit, since the row's triggers are composite items it mounts.
+  const stripFocusRef = useRef<HTMLButtonElement | null>(null);
+  useFocusOnControlsSwap(tabPosition, stripFocusRef, undefined, {
+    afterCommit: true,
+  });
   const bindings = useEffectiveBindings();
   const sidebarBinding = bindings.get("toggle-sidebar") ?? null;
-  // Holds the collapse value whose commit should hand focus to the toggle (null
-  // = nothing pending). Each mode renders its own toggle, so the hand-off can
-  // only happen once the new one exists — and it is consumed on that commit
-  // rather than from a frame scheduled in the handler, because the preference
-  // lives in react-query, whose notify-batched re-render can land after one.
-  const refocusToggleRef = useRef<boolean | null>(null);
-  // A hand-off frame is scheduled but hasn't landed. Focus sits on <body> for
-  // that whole window (longer still if the window is backgrounded, where rAF is
-  // suspended), so a rejection arriving inside it must read as "focus is ours".
-  const handoffRef = useRef(false);
+  // The toggle's focus claim, owed to the commit that renders the collapse
+  // value it was armed for (under Top that commit replaces the toggle, under
+  // Side it keeps it): the preference lives in react-query, whose
+  // notify-batched re-render can land after a frame scheduled in the handler.
+  const toggleHandoff = useFocusHandoff<{ collapsed: boolean }>();
+  // Set while a write that must claim nothing runs, so its `onApply` arms none.
+  const noClaimRef = useRef(false);
 
   // OS notifications for PR/check and workflow-run events while this repo is open.
   usePrNotifications(repoPath ?? "");
@@ -618,35 +467,49 @@ export function RepositoryView() {
   }
 
   // Focus sitting in the sidebar (or in flight to it, mid hand-off) is about to
-  // be hidden (the panels) or unmounted (this mode's toggle, the rail), so it
-  // can't be re-homed until the new mode has rendered its own toggle — arm the
-  // hand-off for that commit rather than focusing a node this flip is about to
-  // take away. A failed write restores synchronously, so the hand-off rides
-  // the rollback's own commit too.
-  const armSidebarHandoff = (collapsed: boolean) => {
+  // be hidden (the panels) or unmounted (under Top, the row's toggle on a
+  // collapse and the whole bar on an expand), so it can't be re-homed until the
+  // new mode has rendered its own toggle — arm the hand-off for that commit
+  // rather than focusing a node this flip is about to take away. A failed write
+  // restores synchronously, so the hand-off rides the rollback's own commit
+  // too. Under Side the bar stays mounted through a flip, so only focus in the
+  // panels box (which a collapse hides) moves. The position is read when the
+  // hand-off arms: a restore runs the closure of the write it undoes, and the
+  // position may have flipped since. A restore inherits the count of the
+  // hand-off it undoes, so the user's move outlives the rollback.
+  const tabPositionRef = useLatestRef(tabPosition);
+  const armSidebarHandoff = (collapsed: boolean, from?: "restore") => {
+    const leaving =
+      tabPositionRef.current === "side" ? sidebarPanelsRef : sidebarRef;
     if (
-      handoffRef.current ||
-      sidebarRef.current?.contains(document.activeElement)
+      toggleHandoff.pending() ||
+      leaving.current?.contains(document.activeElement)
     ) {
-      refocusToggleRef.current = collapsed;
+      toggleHandoff.arm({ collapsed }, from);
     }
   };
   const writeSidebarCollapsed = useSettingsFieldWriter("sidebarCollapsed", {
-    onApply: armSidebarHandoff,
-    onRestore: armSidebarHandoff,
+    onApply: (collapsed) => {
+      if (!noClaimRef.current) armSidebarHandoff(collapsed);
+    },
+    onRestore: (collapsed) => armSidebarHandoff(collapsed, "restore"),
   });
   /** The one writer for the collapse preference. A second press before the
    *  re-render asks for the value the first press already patched into the
    *  cache, so the writer writes nothing (one flip, not two), yet the first
    *  press's transition is still pending, so the hand-off is armed for it.
+   *  `noClaim` arms no hand-off for this write (its restore still arms).
    *  @returns whether a transition to `next` is pending: the writer wrote, or
    *  the cache already holds `next` and the rendered preference doesn't yet.
    *  Callers arming follow-up work on the transition gate on it. */
-  function setSidebarCollapsed(next: boolean): boolean {
-    if (writeSidebarCollapsed(next)) return true;
+  function setSidebarCollapsed(next: boolean, noClaim = false): boolean {
+    noClaimRef.current = noClaim;
+    const wrote = writeSidebarCollapsed(next);
+    noClaimRef.current = false;
+    if (wrote) return true;
     const shown = settings.data?.sidebarCollapsed;
     if (shown === undefined || shown === next) return false;
-    armSidebarHandoff(next);
+    if (!noClaim) armSidebarHandoff(next);
     return true;
   }
 
@@ -654,13 +517,17 @@ export function RepositoryView() {
     setSidebarCollapsed(!sidebarCollapsed);
   }
 
-  // A More tab's own list IS the sidebar, so picking one from the collapsed
-  // rail expands it — selecting into a hidden list would be a dead end. The menu
-  // returns focus to the rail trigger it is about to unmount, so the toggle
-  // claims it instead.
-  function selectMoreFromRail(tab: RepoTab) {
+  // From the collapsed bar, a press on one of the saved pins switches in place
+  // and a press on any other tab also expands the sidebar, so its panel shows.
+  // Under Top the bar unmounts as the sidebar opens, so the row's toggle claims
+  // focus; under Side the pressed button stays and this expand arms nothing, so
+  // a hand-off already pending keeps running through it and may still claim.
+  function selectFromBar(tab: RepoTab) {
     changeTab(tab);
-    if (setSidebarCollapsed(false)) refocusToggleRef.current = false;
+    if (!sidebarCollapsed || barRows.pinned.includes(tab)) return;
+    const top = tabPosition === "top";
+    if (setSidebarCollapsed(false, !top) && top)
+      toggleHandoff.arm({ collapsed: false });
   }
 
   function customizeTabs() {
@@ -797,20 +664,17 @@ export function RepositoryView() {
       .setTitle(`${title} — ${APP_TITLE}`)
       .catch(() => undefined);
   }, [repoName, alias, headLabel]);
+  // The toggle's claim waits one frame past the commit that rendered it: a
+  // view's landing may take the focus this flip left lost in between, and the
+  // claim lands after it.
   useLayoutEffect(() => {
-    if (refocusToggleRef.current === null) return;
-    const matched = refocusToggleRef.current === sidebarCollapsed;
-    refocusToggleRef.current = null;
-    if (!matched) return;
-    // One frame, inside the commit that rendered the new mode's toggle: a Base
-    // UI menu returns focus to its (now unmounted) trigger as it closes and
-    // would otherwise win.
-    handoffRef.current = true;
-    requestAnimationFrame(() => {
-      handoffRef.current = false;
-      sidebarToggleRef.current?.focus();
-    });
-  }, [sidebarCollapsed]);
+    toggleHandoff.commit(
+      (owed) => owed.collapsed === sidebarCollapsed,
+      (_owed, claim) => {
+        if (claim) sidebarToggleRef.current?.focus();
+      },
+    );
+  }, [sidebarCollapsed, toggleHandoff]);
 
   // Reset to the bare title only when the repo view unmounts (repo closed).
   useEffect(() => {
@@ -829,6 +693,10 @@ export function RepositoryView() {
   const activeMore = moreTabs.find((t) => t.tab === repoTab);
   const customizeBinding = bindings.get("customize-sidebar-tabs") ?? null;
   const tasksDot = taskRunning && repoTab !== "tasks";
+  // A tab the hidden set drops is still the store's for one effect, until it
+  // lands on the row's first shown tab; the bar and the focus ref read that.
+  const barTab = hiddenTabs.includes(repoTab) ? shownTabs[0] : repoTab;
+  const barTasksDot = taskRunning && barTab !== "tasks";
   // Tooltip = the action with its effective shortcut appended, e.g. "Collapse
   // sidebar (Ctrl+Shift+B)"; unbound leaves the bare label. `aria-keyshortcuts`
   // carries the chord on the ARIA channel so it stays out of the button's name.
@@ -839,10 +707,9 @@ export function RepositoryView() {
     sidebarBinding === null
       ? sidebarToggleLabel
       : `${sidebarToggleLabel} (${formatBinding(sidebarBinding)})`;
-  // One toggle with two homes — the tab row while expanded, the icon rail's head
-  // while collapsed — and exactly one mounted at a time (each home renders under
-  // the opposite condition), so both can carry the ref the focus-return effect
-  // aims at.
+  // One toggle with two homes: the bar's head wherever the bar is drawn, else
+  // the tab row. Exactly one is mounted at a time, so both can carry the ref
+  // the focus-return effect aims at.
   function sidebarToggleButton(className: string) {
     return (
       <button
@@ -858,6 +725,9 @@ export function RepositoryView() {
         }
         title={sidebarToggleTitle}
         onClick={toggleSidebar}
+        // The toggle is where a collapse or expand hands focus, so an Enter
+        // still held from that press must not press it again.
+        onKeyDown={ignoreHeldEnter}
         className={className}
       >
         <SidebarSimpleIcon className="size-4" />
@@ -875,6 +745,11 @@ export function RepositoryView() {
   // One source for panel visibility: ChangesPanel gates its line-count poll on
   // the same flag that shows the panel, so the two can't drift apart.
   const changesActive = sidebarTabActive("changes");
+  // The bar is drawn collapsed in either position and beside the list under
+  // Side; the row exists under Top only, inside the panels box (hidden while
+  // collapsed), so a flip while collapsed unmounts nothing focusable.
+  const layout: SidebarLayout = sidebarCollapsed ? "collapsed" : tabPosition;
+  const barDrawn = layout !== "top";
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -890,32 +765,30 @@ export function RepositoryView() {
           create entries; their fallback tier, not this position, lets a
           panel's own enabled entry take the action. */}
       <AppCreateHotkeys repoPath={repoPath} />
-      <div className="flex min-h-0 flex-1">
+      <div className="@container/repo-body flex min-h-0 flex-1">
         {/* The sidebar shares the window's shrink with the content pane: it
             gives up width down to a 288px floor (the narrowest that still fits
             its toolbars) instead of the content pane absorbing every pixel. */}
         <aside
           data-repo-sidebar
           ref={sidebarRef}
-          className={cn(
-            "flex shrink-0 flex-col border-r",
-            sidebarCollapsed ? "w-12" : "w-[clamp(288px,32vw,384px)]",
-          )}
+          className={cn("flex shrink-0 border-r", ASIDE_CLASS[layout])}
         >
-          {sidebarCollapsed && (
-            <SidebarRail
-              repoTab={repoTab}
-              shown={shownTabs}
-              onChangeTab={changeTab}
-              onSelectMore={selectMoreFromRail}
+          {/* One element at this position in every layout that draws it, so
+              wherever the bar stays drawn through a collapse, an expand or a
+              flip while collapsed, no button in it remounts. */}
+          {barDrawn && (
+            <SidebarTabBar
+              rows={barRows}
+              repoTab={barTab}
+              names={layout === "side" && tabNames}
+              beside={layout === "side"}
+              taskRunning={barTasksDot}
+              bindings={bindings}
+              onSelectTab={selectFromBar}
               onCustomize={customizeTabs}
-              customizeBinding={customizeBinding}
-              moreTabs={moreTabs}
-              activeMoreLabel={activeMore?.label ?? null}
-              taskRunning={tasksDot}
-              toggle={sidebarToggleButton(
-                cn(RAIL_BUTTON_CLASS, RAIL_IDLE_CLASS),
-              )}
+              renderToggle={sidebarToggleButton}
+              activeTabRef={stripFocusRef}
             />
           )}
           {/* Hidden, never unmounted: the panels keep the state their Activity
@@ -924,81 +797,98 @@ export function RepositoryView() {
               order and the accessibility tree. */}
           <div
             id={sidebarPanelsId}
-            className={cn(
-              "flex min-h-0 flex-1 flex-col",
-              sidebarCollapsed && "hidden",
-            )}
+            ref={sidebarPanelsRef}
+            className={cn("flex min-h-0 flex-col", PANELS_CLASS[layout])}
           >
-            <Tabs
-              value={repoTab}
-              onValueChange={(value) => changeTab(value as RepoTab)}
-            >
-              <TabsList className="w-full" data-repo-sidebar-tabs>
-                {/* Keyed by slot: a slot change re-targets the trigger in
-                    place, so focus on it stays put. */}
-                {shownTabs.map((tab, slot) => {
-                  const running = tasksDot && tab === "tasks";
-                  return (
-                    <TabsTrigger
-                      key={slot}
-                      value={tab}
-                      title={running ? TASK_RUNNING_TITLE : undefined}
-                      className="min-w-0 flex-1"
-                    >
-                      {running && ROW_TASK_DOT}
-                      <span
-                        className="min-w-0 truncate"
-                        onMouseEnter={clipTitleFromText}
+            {tabPosition === "top" && (
+              <Tabs
+                value={repoTab}
+                onValueChange={(value) => changeTab(value as RepoTab)}
+              >
+                <TabsList className="w-full" data-repo-sidebar-tabs>
+                  {/* Keyed by slot: a slot change re-targets the trigger in
+                      place, so focus on it stays put. */}
+                  {shownTabs.map((tab, slot) => {
+                    const running = tasksDot && tab === "tasks";
+                    return (
+                      <TabsTrigger
+                        key={slot}
+                        ref={
+                          !barDrawn && tab === barTab
+                            ? stripFocusRef
+                            : undefined
+                        }
+                        value={tab}
+                        title={running ? TASK_RUNNING_TITLE : undefined}
+                        className="min-w-0 flex-1"
                       >
-                        {sidebarTabDef(tab).rowLabel}
+                        {running && ROW_TASK_DOT}
+                        <span
+                          className="min-w-0 truncate"
+                          onMouseEnter={clipTitleFromText}
+                        >
+                          {sidebarTabDef(tab).rowLabel}
+                        </span>
+                      </TabsTrigger>
+                    );
+                  })}
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      title={
+                        tasksDot && !shownTabs.includes("tasks")
+                          ? TASK_RUNNING_TITLE
+                          : undefined
+                      }
+                      // A flip to Top lands focus here, so an Enter or Space
+                      // still held from that press must not open the menu:
+                      // inside the row's composite, Base UI clicks on a Space
+                      // keydown itself, past a bare preventDefault.
+                      onKeyDown={dropHeldActivation}
+                      render={
+                        <button
+                          ref={
+                            !barDrawn && activeMore ? stripFocusRef : undefined
+                          }
+                          type="button"
+                          aria-label={moreTabsName(activeMore?.label ?? null)}
+                          className={cn(
+                            "relative inline-flex h-[calc(100%-1px)] shrink-0 items-center justify-center gap-1 rounded-none border border-transparent px-2 text-xs font-medium whitespace-nowrap text-foreground/60 transition-all hover:text-foreground data-popup-open:text-foreground dark:text-muted-foreground dark:hover:text-foreground [&_svg]:size-4 [&_svg]:shrink-0",
+                            activeMore &&
+                              "bg-background text-foreground dark:border-input dark:bg-input/30 dark:text-foreground",
+                          )}
+                        />
+                      }
+                    >
+                      {tasksDot && !shownTabs.includes("tasks") && ROW_TASK_DOT}
+                      <span className="max-w-24 truncate">
+                        {activeMore?.label ?? "More"}
                       </span>
-                    </TabsTrigger>
-                  );
-                })}
-                <DropdownMenu>
-                  <DropdownMenuTrigger
-                    title={
-                      tasksDot && !shownTabs.includes("tasks")
-                        ? TASK_RUNNING_TITLE
-                        : undefined
-                    }
-                    render={
-                      <button
-                        type="button"
-                        aria-label={moreTabsName(activeMore?.label ?? null)}
-                        className={cn(
-                          "relative inline-flex h-[calc(100%-1px)] shrink-0 items-center justify-center gap-1 rounded-none border border-transparent px-2 text-xs font-medium whitespace-nowrap text-foreground/60 transition-all hover:text-foreground data-popup-open:text-foreground dark:text-muted-foreground dark:hover:text-foreground [&_svg]:size-4 [&_svg]:shrink-0",
-                          activeMore &&
-                            "bg-background text-foreground dark:border-input dark:bg-input/30 dark:text-foreground",
-                        )}
+                      <CaretDownIcon data-icon="inline-end" />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent
+                      align="end"
+                      className={MORE_MENU_CLASS}
+                    >
+                      <MoreMenuItems
+                        rows={moreTabs}
+                        repoTab={repoTab}
+                        onSelect={changeTab}
+                        onCustomize={customizeTabs}
+                        customizeBinding={customizeBinding}
                       />
-                    }
-                  >
-                    {tasksDot && !shownTabs.includes("tasks") && ROW_TASK_DOT}
-                    <span className="max-w-24 truncate">
-                      {activeMore?.label ?? "More"}
-                    </span>
-                    <CaretDownIcon data-icon="inline-end" />
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className={MORE_MENU_CLASS}>
-                    <MoreMenuItems
-                      rows={moreTabs}
-                      repoTab={repoTab}
-                      onSelect={changeTab}
-                      onCustomize={customizeTabs}
-                      customizeBinding={customizeBinding}
-                    />
-                  </DropdownMenuContent>
-                </DropdownMenu>
-                {/* Rides the tab row rather than a strip of its own: the three
-                    triggers are `flex-1 min-w-0` and truncate, so this and the
-                    More button (both `shrink-0`) come out of label width. */}
-                {!sidebarCollapsed &&
-                  sidebarToggleButton(
-                    "inline-flex h-[calc(100%-1px)] w-7 shrink-0 items-center justify-center rounded-none border border-transparent text-foreground/60 outline-none transition-all hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset dark:text-muted-foreground dark:hover:text-foreground [&_svg]:shrink-0",
-                  )}
-              </TabsList>
-            </Tabs>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                  {/* Rides the tab row rather than a strip of its own: the
+                      three triggers are `flex-1 min-w-0` and truncate, so this
+                      and the More button (both `shrink-0`) come out of label
+                      width. */}
+                  {!barDrawn &&
+                    sidebarToggleButton(
+                      "inline-flex h-[calc(100%-1px)] w-7 shrink-0 items-center justify-center rounded-none border border-transparent text-foreground/60 outline-none transition-all hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset dark:text-muted-foreground dark:hover:text-foreground [&_svg]:shrink-0",
+                    )}
+                </TabsList>
+              </Tabs>
+            )}
             <TabPanel active={changesActive}>
               <ChangesPanel repoPath={repoPath} active={changesActive} />
               <CommitBox repoPath={repoPath} />

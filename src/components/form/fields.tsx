@@ -159,6 +159,7 @@ export function MarkdownField({
   mentions,
   attachments,
   hostedImages,
+  streaming,
 }: {
   label?: ReactNode;
   placeholder?: string;
@@ -180,6 +181,8 @@ export function MarkdownField({
   attachments?: DraftAttachmentsHandle;
   /** Preview's hosted-image source; see `MarkdownEditor`. */
   hostedImages?: MarkdownHostedImages;
+  /** A generator is still writing the value; see `MarkdownEditor`. */
+  streaming?: boolean;
 }) {
   const field = useFieldContext<string>();
   const id = useId();
@@ -212,6 +215,7 @@ export function MarkdownField({
         mentions={mentions}
         attachments={attachments}
         hostedImages={hostedImages}
+        streaming={streaming}
         value={field.state.value}
         onChange={field.handleChange}
       />

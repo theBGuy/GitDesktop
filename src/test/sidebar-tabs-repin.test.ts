@@ -60,6 +60,8 @@ const optimistic = (): AppSettings => ({
   theme: "dark",
   sidebarTabs: ["history", "changes", "pulls"],
   sidebarCollapsed: true,
+  sidebarTabPosition: "side",
+  sidebarTabNames: false,
   commentComposerCollapsed: true,
   zoom: 1.5,
   editHistoryOrder: "oldest-first",

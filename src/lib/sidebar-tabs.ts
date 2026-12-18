@@ -1,5 +1,5 @@
 // The repository sidebar's tab catalog and the rules for its three chosen
-// slots: the row, the rail, the More menus, the Appearance pickers and the
+// slots: the row, the bar, the row's More menu, the Appearance pickers and the
 // landing all read these, never a local list. Type-only imports in the
 // `import type` declaration form, so the installless suites (heal.ts's among
 // them) load this module with no install.
@@ -23,7 +23,7 @@ export interface SidebarTabDef {
   tab: RepoTab;
   /** The tab's name in menus and pickers. */
   label: string;
-  /** The name on the row's trigger and the rail's button. */
+  /** The name on the row's trigger; the bar's buttons read `label`. */
   rowLabel: string;
   /** The tab's switch action, whose effective binding the menus show. */
   action: ActionId;
@@ -153,6 +153,27 @@ export function healSidebarTabs(value: unknown): SidebarTabs {
   return DEFAULT_SIDEBAR_TABS;
 }
 
+/** Where the tabs sit: the row above the list, or a bar down the sidebar's
+ *  left edge that lists every tab. */
+export const SIDEBAR_TAB_POSITIONS = ["top", "side"] as const;
+export type SidebarTabPosition = (typeof SIDEBAR_TAB_POSITIONS)[number];
+export const DEFAULT_SIDEBAR_TAB_POSITION: SidebarTabPosition = "top";
+
+/** The saved position when it is one of {@link SIDEBAR_TAB_POSITIONS}, else
+ *  the default. */
+export function healSidebarTabPosition(value: unknown): SidebarTabPosition {
+  return (
+    SIDEBAR_TAB_POSITIONS.find((p) => p === value) ??
+    DEFAULT_SIDEBAR_TAB_POSITION
+  );
+}
+
+/** Whether the side bar draws names beside its icons: only a saved `false`
+ *  turns them off, so a missing or non-boolean value reads as on. */
+export function healSidebarTabNames(value: unknown): boolean {
+  return value !== false;
+}
+
 export function sameSidebarTabs(a: SidebarTabs, b: SidebarTabs): boolean {
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 }
@@ -182,7 +203,7 @@ export function shownSidebarTabs(
   return [shown[0], shown[1], shown[2]];
 }
 
-/** The More menus' rows: every tab outside the shown row and not hidden, in
+/** The row's More menu rows: every tab outside the shown row and not hidden, in
  *  label order, each with its action's effective binding (null = unbound). */
 export function moreTabRows(
   shown: SidebarTabs,
@@ -192,6 +213,87 @@ export function moreTabRows(
   return SIDEBAR_TAB_DEFS.filter(
     (d) => !shown.includes(d.tab) && !hidden.includes(d.tab),
   ).map((d) => ({ ...d, binding: bindings.get(d.action) ?? null }));
+}
+
+export type SidebarTabGroupId =
+  | "repository"
+  | "collaborate"
+  | "automation"
+  | "code-health";
+
+/** A fixed group of the side bar and the collapsed bar: ids and labels only,
+ *  since icons live in the feature layer (sidebar-tab-icons.ts). */
+export interface SidebarTabGroup {
+  id: SidebarTabGroupId;
+  label: string;
+  tabs: readonly RepoTab[];
+}
+
+/** Identity at runtime; at compile time it refuses a group list that leaves
+ *  any `RepoTab` out, naming the missing tabs. */
+function totalOverTabs<const G extends readonly SidebarTabGroup[]>(
+  groups: G &
+    ([Exclude<RepoTab, G[number]["tabs"][number]>] extends [never]
+      ? unknown
+      : { ungrouped: Exclude<RepoTab, G[number]["tabs"][number]> }),
+): G {
+  return groups;
+}
+
+/** The bar's groups in drawn order, each tab's order within its group fixed.
+ *  Total over RepoTab, so a new tab fails to compile until it is in a group. */
+export const SIDEBAR_TAB_GROUPS: readonly SidebarTabGroup[] = totalOverTabs([
+  {
+    id: "repository",
+    label: "Repository",
+    tabs: ["changes", "history", "compare", "tags"],
+  },
+  {
+    id: "collaborate",
+    label: "Collaborate",
+    tabs: ["pulls", "issues", "discussions", "projects"],
+  },
+  {
+    id: "automation",
+    label: "Automation",
+    tabs: ["actions", "tasks", "agent"],
+  },
+  {
+    id: "code-health",
+    label: "Code health",
+    tabs: ["findings", "code-todos", "insights"],
+  },
+]);
+
+/** The bar's caption over the pinned tabs. */
+export const PINNED_GROUP_LABEL = "Pinned";
+
+export interface SidebarBarRows {
+  /** The saved triple less the hidden tabs, in slot order. No stand-in: only
+   *  the user's visible picks lead the bar and switch in place, and a stand-in
+   *  would lift a tab they did not choose out of its group and give it that
+   *  rule. */
+  pinned: readonly RepoTab[];
+  /** Each group's tabs less the pinned and hidden ones, in group order; a
+   *  group left empty is absent. */
+  groups: readonly SidebarTabGroup[];
+}
+
+/** The bar's rows, from the SAVED triple (never `shownSidebarTabs`) and the
+ *  hidden set. The collapsed bar's switch-in-place rule reads `pinned` too. */
+export function sidebarBarRows(
+  saved: SidebarTabs,
+  hidden: readonly RepoTab[],
+): SidebarBarRows {
+  const pinned = saved.filter((tab) => !hidden.includes(tab));
+  const groups: SidebarTabGroup[] = [];
+  for (const group of SIDEBAR_TAB_GROUPS) {
+    const tabs = group.tabs.filter(
+      (tab) => !pinned.includes(tab) && !hidden.includes(tab),
+    );
+    if (tabs.length > 0) groups.push({ ...group, tabs });
+  }
+  return { pinned, groups };
 }
 
 /** Puts `tab` in `slot` of the SAVED triple. Null when the slot already holds

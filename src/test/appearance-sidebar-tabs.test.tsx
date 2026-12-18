@@ -1,5 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppearanceSection } from "@/features/settings/AppearanceSection";
@@ -11,6 +18,7 @@ import {
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import type { SidebarTabs } from "@/lib/sidebar-tabs";
+import { useUiStore } from "@/lib/stores/ui";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -44,7 +52,9 @@ beforeEach(() => {
 async function renderSection(
   tabs: SidebarTabs = ["changes", "history", "pulls"],
   hideAi = false,
+  extra: Partial<AppSettings> = {},
 ) {
+  stored = { ...stored, ...extra };
   stored.sidebarTabs = tabs;
   stored.hideAi = hideAi;
   // A non-default theme marks the settings read as landed.
@@ -115,7 +125,7 @@ describe("Settings → Appearance sidebar tabs", () => {
     expect(cell).toHaveClass("min-w-[min(120px,100%)]", "max-w-44");
     expect(
       screen.getByText(
-        "The other tabs stay in the More ▾ menu. Each tab keeps its shortcut wherever it sits. Picking a tab that is already in another slot swaps the two.",
+        "The other tabs stay in the row's More ▾ menu. Each tab keeps its shortcut wherever it sits. Picking a tab that is already in another slot swaps the two.",
       ),
     ).toBeInTheDocument();
     expect(resetButton()).toHaveAttribute("aria-disabled", "true");
@@ -240,6 +250,170 @@ describe("Settings → Appearance sidebar tabs", () => {
     expect(status()).toHaveTextContent("");
   });
 
+  // Customize lands focus on the First picker, and the Enter that pressed it
+  // can still be held: its repeats arrive here.
+  it("ignores a held Enter on the landed picker; a fresh Enter opens it", async () => {
+    // jsdom has no scrollIntoView, which the landing calls on the group.
+    Element.prototype.scrollIntoView = vi.fn();
+    act(() => useUiStore.setState({ settingsAnchor: "sidebar-tabs" }));
+    try {
+      const user = await renderSection(["agent", "changes", "history"], true);
+      await waitFor(() => expect(picker("First")).toHaveFocus());
+      for (let i = 0; i < 2; i++) {
+        const target = document.activeElement as HTMLElement;
+        const unprevented = fireEvent.keyDown(target, {
+          key: "Enter",
+          repeat: true,
+        });
+        // A browser activates a button on an Enter keydown left unprevented.
+        if (unprevented) fireEvent.click(target);
+        expect(unprevented, `repeat ${i}`).toBe(false);
+      }
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(screen.queryByRole("option")).toBeNull();
+      expect(saveSettingsPatch).not.toHaveBeenCalled();
+      await user.keyboard("{Enter}");
+      expect(await screen.findAllByRole("option")).not.toHaveLength(0);
+    } finally {
+      act(() => useUiStore.setState({ settingsAnchor: null }));
+      Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    }
+  });
+
+  describe("position and tab names", () => {
+    const TOP_HELP =
+      "The other tabs stay in the row's More ▾ menu. Each tab keeps its shortcut wherever it sits. Picking a tab that is already in another slot swaps the two.";
+    const SIDE_HELP =
+      "Your chosen tabs lead the bar. The other tabs follow in groups, so every tab is one click away. Each tab keeps its shortcut wherever it sits. Picking a tab that is already in another slot swaps the two.";
+    const HELD = "Applies when the tabs are on the side";
+    const NARROW = "In a narrow window the bar shows icons only.";
+    const positionGroup = () => screen.getByRole("group", { name: "Position" });
+    const segment = (name: "Top" | "Side") =>
+      within(positionGroup()).getByRole("button", { name });
+    const namesSwitch = () =>
+      screen.getByRole("switch", { name: "Show tab names" });
+
+    it("shows the saved position and writes only the position on a pick", async () => {
+      const user = await renderSection();
+      expect(segment("Top")).toHaveAttribute("aria-pressed", "true");
+      expect(segment("Side")).toHaveAttribute("aria-pressed", "false");
+      expect(screen.getByText(TOP_HELP)).toBeInTheDocument();
+      await user.click(segment("Side"));
+      expect(saveSettingsPatch).toHaveBeenCalledExactlyOnceWith({
+        sidebarTabPosition: "side",
+      });
+      await waitFor(() =>
+        expect(segment("Side")).toHaveAttribute("aria-pressed", "true"),
+      );
+      expect(screen.getByText(SIDE_HELP)).toBeInTheDocument();
+      expect(screen.queryByText(TOP_HELP)).toBeNull();
+    });
+
+    it.each([
+      ["top", "Top"],
+      ["side", "Side"],
+    ] as const)(
+      "writes nothing on a re-press of %s and keeps it selected",
+      async (position, name) => {
+        const user = await renderSection(undefined, false, {
+          sidebarTabPosition: position,
+        });
+        await user.click(segment(name));
+        await user.click(segment(name));
+        expect(saveSettingsPatch).not.toHaveBeenCalled();
+        expect(segment(name)).toHaveAttribute("aria-pressed", "true");
+      },
+    );
+
+    it.each([true, false])(
+      "holds the names switch under Top with its reason (saved %s)",
+      async (saved) => {
+        const user = await renderSection(undefined, false, {
+          sidebarTabNames: saved,
+        });
+        const sw = namesSwitch();
+        expect(sw).toHaveAttribute("aria-disabled", "true");
+        expect(sw).toHaveAttribute("aria-checked", String(saved));
+        expect(sw).not.toHaveAttribute("tabindex", "-1");
+        // The reason is announced once: the visible line is not a describer.
+        expect(reasonOf(sw)).toBe(HELD);
+        expect(screen.getByText(HELD, { selector: "p" })).toBeInTheDocument();
+        await user.click(sw);
+        sw.focus();
+        await user.keyboard(" ");
+        await user.keyboard("{Enter}");
+        expect(saveSettingsPatch).not.toHaveBeenCalled();
+        expect(sw).toHaveAttribute("aria-checked", String(saved));
+        expect(sw).toHaveFocus();
+      },
+    );
+
+    it("flips only the names field under Side", async () => {
+      const user = await renderSection(undefined, false, {
+        sidebarTabPosition: "side",
+      });
+      const sw = namesSwitch();
+      expect(sw).not.toHaveAttribute("aria-disabled");
+      expect(sw).toHaveAttribute("aria-checked", "true");
+      expect(screen.getByText(NARROW)).toBeInTheDocument();
+      expect(screen.queryByText(HELD)).toBeNull();
+      await user.click(sw);
+      expect(saveSettingsPatch).toHaveBeenCalledExactlyOnceWith({
+        sidebarTabNames: false,
+      });
+      await waitFor(() => expect(sw).toHaveAttribute("aria-checked", "false"));
+    });
+
+    it("describes the names switch with the narrow-window line under Side", async () => {
+      await renderSection(undefined, false, { sidebarTabPosition: "side" });
+      expect(namesSwitch()).toHaveAccessibleDescription(NARROW);
+    });
+
+    // Under Top the line repeats the hold reason, which the switch already
+    // carries as its description.
+    it("describes the held names switch by its reason alone under Top", async () => {
+      await renderSection(undefined, false, { sidebarTabPosition: "top" });
+      // An exact match: the visible line, the same sentence, adds no second
+      // reading.
+      expect(namesSwitch()).toHaveAccessibleDescription(HELD);
+      expect(screen.getByText(HELD, { selector: "p" })).toBeInTheDocument();
+    });
+
+    // jsdom lays out nothing, so the class tokens are the pin: the basis gives
+    // the column a 12rem preferred width on Position's wrapping row.
+    it("gives the names column a 12rem basis in a wrapping row", async () => {
+      await renderSection(undefined, false, { sidebarTabPosition: "side" });
+      // The column holds the switch and its hint line.
+      const column = screen.getByText(NARROW).parentElement;
+      expect(column).toContainElement(namesSwitch());
+      expect(column).toHaveClass("min-w-0", "grow", "basis-48");
+      expect(column?.parentElement).toContainElement(positionGroup());
+      expect(column?.parentElement).toHaveClass("flex", "flex-wrap");
+    });
+
+    it("Reset changes neither field", async () => {
+      const user = await renderSection(["compare", "history", "pulls"], false, {
+        sidebarTabPosition: "side",
+        sidebarTabNames: false,
+      });
+      await user.click(resetButton());
+      expect(saveSettingsPatch).toHaveBeenCalledExactlyOnceWith({
+        sidebarTabs: ["changes", "history", "pulls"],
+      });
+      expect(segment("Side")).toHaveAttribute("aria-pressed", "true");
+      expect(namesSwitch()).toHaveAttribute("aria-checked", "false");
+    });
+
+    it("says Agent is out of the bar under Side with AI features off", async () => {
+      await renderSection(["agent", "history", "pulls"], true, {
+        sidebarTabPosition: "side",
+      });
+      expect(status()).toHaveTextContent(
+        "AI features are off, so Agent is out of the bar until they are back on. Its slot is kept.",
+      );
+    });
+  });
+
   describe("with AI features off", () => {
     it("offers no Agent and names the stand-in of a saved Agent slot", async () => {
       const user = await renderSection(["agent", "history", "pulls"], true);
@@ -248,7 +422,7 @@ describe("Settings → Appearance sidebar tabs", () => {
       for (const n of ["First", "Second", "Third"] as const)
         expect(valueIcon(n)).not.toBeNull();
       expect(status()).toHaveTextContent(
-        "AI features are off, so the first slot shows Changes until they are back on.",
+        "AI features are off, so the tab row's first slot shows Changes until they are back on.",
       );
       // A saved Agent is not the default, whatever the row shows.
       expect(resetButton()).not.toHaveAttribute("aria-disabled");
@@ -264,7 +438,7 @@ describe("Settings → Appearance sidebar tabs", () => {
         sidebarTabs: ["agent", "changes", "pulls"],
       });
       expect(status()).toHaveTextContent(
-        "AI features are off, so the first slot shows History until they are back on.",
+        "AI features are off, so the tab row's first slot shows History until they are back on.",
       );
     });
 
@@ -300,7 +474,7 @@ describe("Settings → Appearance sidebar tabs", () => {
       // The swap moved Agent to the second slot, whose AI-off line outranks
       // the swap's own.
       expect(status()).toHaveTextContent(
-        "AI features are off, so the second slot shows Changes until they are back on.",
+        "AI features are off, so the tab row's second slot shows Changes until they are back on.",
       );
       await waitFor(() => expect(picker("First")).toHaveFocus());
       expect(picker("First")).toHaveTextContent("History");
@@ -315,7 +489,7 @@ describe("Settings → Appearance sidebar tabs", () => {
       async (tabs, slot, label) => {
         await renderSection(tabs, true);
         expect(status()).toHaveTextContent(
-          `AI features are off, so the ${slot} slot shows ${label} until they are back on.`,
+          `AI features are off, so the tab row's ${slot} slot shows ${label} until they are back on.`,
         );
       },
     );

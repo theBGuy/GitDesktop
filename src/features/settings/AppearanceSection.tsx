@@ -7,9 +7,12 @@ import {
   useRef,
   useState,
 } from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { HeldSwitch } from "@/components/held-switch";
 import { ButtonGroup, ButtonGroupText } from "@/components/ui/button-group";
 import { Kbd } from "@/components/ui/kbd";
+import { Label } from "@/components/ui/label";
 import {
   Select,
   SelectContent,
@@ -17,6 +20,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { SIDEBAR_TAB_ICON } from "@/features/repository/sidebar-tab-icons";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { formatBinding } from "@/lib/hotkeys/binding";
@@ -27,7 +31,11 @@ import {
   useSettings,
 } from "@/lib/settings/queries";
 import {
+  useApplySidebarTabNames,
+  useApplySidebarTabPosition,
   useApplySidebarTabs,
+  useSidebarTabNames,
+  useSidebarTabPosition,
   useSidebarTabs,
 } from "@/lib/settings/sidebar-tabs";
 import {
@@ -35,7 +43,9 @@ import {
   hiddenSidebarTabs,
   pickSidebarTab,
   SIDEBAR_TAB_DEFS,
+  SIDEBAR_TAB_POSITIONS,
   type SidebarSlot,
+  type SidebarTabPosition,
   type SidebarTabs,
   SLOT_CAPTIONS,
   sameSidebarTabs,
@@ -136,14 +146,67 @@ const SLOTS: readonly SidebarSlot[] = [0, 1, 2];
 
 const slotWord = (slot: SidebarSlot) => SLOT_CAPTIONS[slot].toLowerCase();
 
+const POSITION_LABELS: Record<SidebarTabPosition, string> = {
+  top: "Top",
+  side: "Side",
+};
+
+// The pressed segment reads by weight and fill, not colour alone.
+const SEGMENT_CLASS =
+  "h-6 font-normal text-muted-foreground hover:bg-muted/50 hover:text-muted-foreground aria-pressed:bg-secondary aria-pressed:font-medium aria-pressed:text-secondary-foreground aria-pressed:hover:bg-secondary aria-pressed:hover:text-secondary-foreground";
+
+const NAMES_HELD_REASON = "Applies when the tabs are on the side";
+
+// Only the side bar draws names, so under Top the switch holds its saved value.
+const NAMES_HELD: Record<SidebarTabPosition, string | undefined> = {
+  top: NAMES_HELD_REASON,
+  side: undefined,
+};
+
+const NAMES_HINT: Record<SidebarTabPosition, string> = {
+  top: NAMES_HELD_REASON,
+  side: "In a narrow window the bar shows icons only.",
+};
+
+// Under Side the line describes the switch. Under Top it repeats the hold
+// reason, which HeldSwitch already gives the switch as its description.
+const NAMES_HINT_DESCRIBES: Record<SidebarTabPosition, boolean> = {
+  top: false,
+  side: true,
+};
+
+const POSITION_HELP: Record<SidebarTabPosition, string> = {
+  top: "The other tabs stay in the row's More ▾ menu. Each tab keeps its shortcut wherever it sits. Picking a tab that is already in another slot swaps the two.",
+  side: "Your chosen tabs lead the bar. The other tabs follow in groups, so every tab is one click away. Each tab keeps its shortcut wherever it sits. Picking a tab that is already in another slot swaps the two.",
+};
+
+// The side bar draws no stand-in for a saved Agent; only the open Top row does.
+const AI_OFF_STATUS: Record<
+  SidebarTabPosition,
+  (slot: SidebarSlot, standIn: RepoTab) => string
+> = {
+  top: (slot, standIn) =>
+    `AI features are off, so the tab row's ${slotWord(slot)} slot shows ${sidebarTabDef(standIn).label} until they are back on.`,
+  side: () =>
+    "AI features are off, so Agent is out of the bar until they are back on. Its slot is kept.",
+};
+
 /**
- * Which three tabs sit in the repository sidebar's row, apply-on-change like
- * the theme. Values and hints read the SAVED slots; the AI-off stand-in is
- * display-only, so the status line derives it from the saved triple at render.
+ * Where the repository sidebar's tabs sit and which three lead them,
+ * apply-on-change like the theme. Values and hints read the SAVED slots; the
+ * AI-off stand-in is display-only, so the status line derives it from the
+ * saved triple at render.
  */
 function SidebarTabsGroup() {
   const saved = useSidebarTabs();
   const applyTabs = useApplySidebarTabs();
+  const position = useSidebarTabPosition();
+  const applyPosition = useApplySidebarTabPosition();
+  const tabNames = useSidebarTabNames();
+  const applyTabNames = useApplySidebarTabNames();
+  const positionCaptionId = useId();
+  const namesSwitchId = useId();
+  const namesHintId = useId();
   const aiEnabled = useAiEnabled();
   const hidden = hiddenSidebarTabs(aiEnabled);
   const shown = shownSidebarTabs(saved, hidden);
@@ -221,7 +284,10 @@ function SidebarTabsGroup() {
   const status = (() => {
     switch (true) {
       case agentSlot !== -1:
-        return `AI features are off, so the ${slotWord(agentSlot as SidebarSlot)} slot shows ${sidebarTabDef(shown[agentSlot]).label} until they are back on.`;
+        return AI_OFF_STATUS[position](
+          agentSlot as SidebarSlot,
+          shown[agentSlot],
+        );
       case note !== null && sameSidebarTabs(note.tabs, saved):
         return note.text;
       default:
@@ -239,6 +305,58 @@ function SidebarTabsGroup() {
       <span id={captionId} className="text-xs font-medium">
         Sidebar tabs
       </span>
+      <div className="flex flex-wrap gap-x-6 gap-y-2">
+        <div className="flex flex-col gap-1">
+          <span
+            id={positionCaptionId}
+            className="text-xs text-muted-foreground"
+          >
+            Position
+          </span>
+          <ToggleGroup
+            aria-labelledby={positionCaptionId}
+            variant="outline"
+            size="sm"
+            spacing={0}
+            value={[position]}
+            onValueChange={(next) => {
+              // Pressing the pressed segment reports [], which keeps it.
+              const picked = SIDEBAR_TAB_POSITIONS.find((p) => p === next[0]);
+              if (picked === undefined || picked === position) return;
+              applyPosition(picked);
+            }}
+          >
+            {SIDEBAR_TAB_POSITIONS.map((p) => (
+              <ToggleGroupItem key={p} value={p} className={SEGMENT_CLASS}>
+                {POSITION_LABELS[p]}
+              </ToggleGroupItem>
+            ))}
+          </ToggleGroup>
+        </div>
+        {/* A flex line is filled on its items' preferred widths, so the basis
+            gives the column 12rem, not the hint's full text width: the hint
+            wraps inside it and the column keeps Position's line down to that
+            width. */}
+        <div className="flex min-w-0 grow basis-48 flex-col gap-1">
+          <span className="flex w-fit items-center gap-2 pt-5">
+            <HeldSwitch
+              id={namesSwitchId}
+              checked={tabNames}
+              heldReason={NAMES_HELD[position]}
+              aria-describedby={
+                NAMES_HINT_DESCRIBES[position] ? namesHintId : undefined
+              }
+              onCheckedChange={applyTabNames}
+            />
+            <Label htmlFor={namesSwitchId} className="text-xs">
+              Show tab names
+            </Label>
+          </span>
+          <p id={namesHintId} className="text-xs text-muted-foreground">
+            {NAMES_HINT[position]}
+          </p>
+        </div>
+      </div>
       {/* Shrink, then wrap: Reset drops to its own line first, then the pickers
           shrink to their floor, where a long name truncates, then they wrap. */}
       <div className="flex flex-wrap items-end gap-2">
@@ -265,6 +383,11 @@ function SidebarTabsGroup() {
                     onBlur={(e) =>
                       e.currentTarget.removeAttribute("data-anchor-landed")
                     }
+                    // Customize lands focus here, so an Enter still held from
+                    // that press must not open the picker and pick for it. The
+                    // trigger is a native button: preventing the keydown cancels
+                    // its click, the only way Enter opens it.
+                    onKeyDown={ignoreHeldEnter}
                     className="w-full min-w-0 data-anchor-landed:ring-2 data-anchor-landed:ring-ring data-anchor-landed:ring-offset-2 data-anchor-landed:ring-offset-background"
                   >
                     <SelectValue className="min-w-0">
@@ -316,11 +439,7 @@ function SidebarTabsGroup() {
           Reset
         </DisabledReasonButton>
       </div>
-      <p className="text-xs text-muted-foreground">
-        The other tabs stay in the More ▾ menu. Each tab keeps its shortcut
-        wherever it sits. Picking a tab that is already in another slot swaps
-        the two.
-      </p>
+      <p className="text-xs text-muted-foreground">{POSITION_HELP[position]}</p>
       <p role="status" className="min-h-4 text-xs text-muted-foreground">
         {status}
       </p>

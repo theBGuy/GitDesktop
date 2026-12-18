@@ -61,7 +61,10 @@ import {
   useSettings,
   useThemeFollowsSettings,
 } from "@/lib/settings/queries";
-import { useSidebarTabs } from "@/lib/settings/sidebar-tabs";
+import {
+  useSidebarTabs,
+  useToggleSidebarTabPosition,
+} from "@/lib/settings/sidebar-tabs";
 import { hiddenSidebarTabs } from "@/lib/sidebar-tabs";
 import { useUiStore } from "@/lib/stores/ui";
 import { COLD_INSTANCE_ID, COLD_START } from "@/lib/test-mode";
@@ -210,6 +213,7 @@ function App() {
   const hideAi = settings.data?.hideAi;
   // Ahead of the hidden-tabs push, so a hide that moves the user reads the saved row.
   const sidebarTabs = useSidebarTabs();
+  const toggleSidebarTabPosition = useToggleSidebarTabPosition();
   useEffect(() => {
     useUiStore.getState().setSidebarTabs(sidebarTabs);
   }, [sidebarTabs]);
@@ -260,6 +264,13 @@ function App() {
   useHotkeyAction(
     "customize-sidebar-tabs",
     () => openSettings("appearance", "sidebar-tabs"),
+    gitInstalled.isSuccess,
+  );
+  useHotkeyAction(
+    "toggle-sidebar-tab-position",
+    () => {
+      toggleSidebarTabPosition();
+    },
     gitInstalled.isSuccess,
   );
   // The palette closes before it dispatches, so both the repo and the settings
