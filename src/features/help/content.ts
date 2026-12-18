@@ -3133,8 +3133,8 @@ CLI's own setting, or choose **Low** through **Max** for a lighter or deeper pas
 opencode 2 the levels follow the reviewing model, and a level that model lacks is shown
 as unavailable with the reason. A deeper pass takes longer, so pair a high effort with a
 roomier **Review timeout**. Codex and the API providers always run at their own
-defaults, and Antigravity takes its effort from the review model you pick (one ending
-in -low, -medium, -high or -xhigh). **Review timeout** (shown when an agent CLI drives
+defaults, and Antigravity takes its effort from the review model you pick (one whose
+name ends in low, medium, high or xhigh). **Review timeout** (shown when an agent CLI drives
 reviews or security audits)
 caps how long such a review may run before it's stopped: **Auto** allows 5 minutes (20
 when the review is agentic — always, for Codex), or pin a fixed limit that applies to
@@ -4601,8 +4601,8 @@ repository's files by path, without editing files or running commands.
 opens on your **Settings → AI** default agent), **model**, and **reasoning effort**
 (Low / Medium / High / Max; on opencode 2 the levels follow the chosen model, and levels
 it lacks show as unavailable with the reason; Antigravity sets effort through the model,
-so its levels all show as unavailable and you pick a model ending in -low, -medium, -high
-or -xhigh instead), and send. The model box (the same one on research and plan runs)
+so its levels all show as unavailable and you pick a model whose name ends in low, medium,
+high or xhigh instead), and send. The model box (the same one on research and plan runs)
 filters its suggestions as you type and takes any model id you type, so a custom
 provider's models work without being on the list; for opencode, Codex, Copilot, and
 Antigravity it lists the models your CLI reports (opencode's custom providers included).
@@ -4924,7 +4924,7 @@ Bring your own model:
   before any run. Google Antigravity runs on Windows only in this release and needs agy
   1.5.20 or newer; an older agy, or another operating system, is named in the same
   places. Each Antigravity run draws on your weekly Antigravity quota, and its effort
-  comes from the model you pick (one ending in -low, -medium, -high or -xhigh).
+  comes from the model you pick (one whose name ends in low, medium, high or xhigh).
 
 You can set **separate models** for generation (commit/PR messages) versus review. Toggle
 **Use a different model for security audits** under the review model to give audits their own

@@ -118,7 +118,7 @@ describe("effortControlState", () => {
 
   describe("Antigravity's answer", () => {
     const AGY_REASON =
-      "Antigravity sets effort through the model: pick a model ending in -low, -medium, -high or -xhigh.";
+      "Antigravity sets effort through the model: pick a model whose name ends in low, medium, high or xhigh.";
     const AGY_SUPPORT: EffortSupport = {
       perModel: true,
       levels: LEVELS.map((level) => ({

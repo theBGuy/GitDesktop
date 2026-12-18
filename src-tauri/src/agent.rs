@@ -3527,7 +3527,7 @@ const EFFORT_LEVEL_UNAVAILABLE: &str = "Not offered by {model} in opencode.";
 const EFFORT_CONTAINER_NEEDS_HOST: &str = "Effort isn't available for this container session. GitDesktop reads each model's effort settings from the opencode installed on this computer, and that needs opencode 2.2 or later here.";
 
 /// Per model so the frontend closes the control; a level open there would send nothing.
-const EFFORT_IN_MODEL_SLUG: &str = "Antigravity sets effort through the model: pick a model ending in -low, -medium, -high or -xhigh.";
+const EFFORT_IN_MODEL_SLUG: &str = "Antigravity sets effort through the model: pick a model whose name ends in low, medium, high or xhigh.";
 
 /// The control every CLI but opencode 2 has: one set of levels for all models.
 fn effort_not_per_model() -> EffortSupport {

@@ -215,7 +215,7 @@ describe("ComposerOptions per-model effort", () => {
 
   it("Antigravity: every level is held and the line is the backend's sentence", async () => {
     const reason =
-      "Antigravity sets effort through the model: pick a model ending in -low, -medium, -high or -xhigh.";
+      "Antigravity sets effort through the model: pick a model whose name ends in low, medium, high or xhigh.";
     listMock.mockResolvedValue(answer(LEVELS, reason));
     setup({ effort: "", agent: "antigravity", model: "" });
     await openOptions();

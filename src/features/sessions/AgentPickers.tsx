@@ -67,6 +67,18 @@ export function imageMissingAgentText(agent: AgentKind): string {
   return `The agent image wasn't built with ${AGENT_LABELS[agent]} — add it under Settings → AI and rebuild.`;
 }
 
+/** Floor fits the "Default model" placeholder; the class's max width caps the box. */
+export const MODEL_INPUT_SIZE_MIN = 14;
+export const MODEL_INPUT_SIZE_MAX = 40;
+
+/** The model input's `size`: the value's length plus one for the caret, clamped. */
+export function modelInputSize(value: string): number {
+  return Math.min(
+    MODEL_INPUT_SIZE_MAX,
+    Math.max(MODEL_INPUT_SIZE_MIN, value.length + 1),
+  );
+}
+
 /** The model for a run: the agent's models are searchable — its live catalog
  *  where the CLI can list one (opencode, Codex, Copilot), else that CLI's static
  *  suggestions — and any other id typed here reaches the CLI verbatim (custom
@@ -118,10 +130,12 @@ export function ModelPicker({
       <ComboboxInput
         aria-label="Agent model"
         placeholder="Default model"
-        // Long ids outrun the capped width with the caret hiding the tail, and
-        // an input has no truncation tooltip of its own.
+        // Sized by `size`, not `field-sizing` (absent from some shipped webviews),
+        // so an id's distinguishing tail shows at rest. Ids past the cap still
+        // clip, and an input has no truncation tooltip of its own.
+        size={modelInputSize(value)}
         title={value || undefined}
-        className="h-7 w-auto max-w-44 min-w-28 border-transparent text-muted-foreground hover:bg-muted dark:bg-transparent"
+        className="h-7 w-auto max-w-64 min-w-28 border-transparent text-muted-foreground hover:bg-muted dark:bg-transparent"
         onFocus={() => setWanted(true)}
       />
       {/* The input is narrow, so the default `w-(--anchor-width)` popup clips

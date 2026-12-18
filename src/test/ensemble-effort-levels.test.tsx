@@ -230,7 +230,7 @@ describe("Best-of-N with an agent that can't run in a container", () => {
     "Antigravity runs on this computer only. Set Isolation to Worktree.";
   const QUOTA = " · Antigravity arms use your weekly Antigravity quota";
   const AGY_EFFORT =
-    "Antigravity sets effort through the model: pick a model ending in -low, -medium, -high or -xhigh.";
+    "Antigravity sets effort through the model: pick a model whose name ends in low, medium, high or xhigh.";
   const CLAUDE: EnsembleArm = { agent: "claude", model: "", effort: "" };
   const AGY: EnsembleArm = { agent: "antigravity", model: "", effort: "" };
   const plain: EffortSupport = { perModel: false, levels: [], reason: null };

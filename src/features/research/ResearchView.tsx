@@ -300,7 +300,7 @@ export function ResearchComposer({
           <p className="text-[11px] leading-relaxed text-muted-foreground">
             {copy.note}
           </p>
-          <div className="flex items-center gap-2 border-t pt-2">
+          <div className="flex flex-wrap items-center gap-2 border-t pt-2">
             <IntentPicker value={depth} onChange={setDepth} />
             <AgentPicker
               value={agent}
@@ -770,7 +770,7 @@ function ResearchFollowUp({ run }: { run: ResearchRun }) {
         aria-label="Continue the research"
         className="max-h-32 min-h-9 w-full resize-none overflow-y-auto bg-transparent text-xs leading-relaxed outline-none placeholder:text-muted-foreground disabled:opacity-60"
       />
-      <div className="flex items-center gap-2 border-t pt-2">
+      <div className="flex flex-wrap items-center gap-2 border-t pt-2">
         <IntentPicker value={depth} onChange={setDepth} />
         {/* The agent is fixed for the conversation — a quiet label, not a picker. */}
         <span
