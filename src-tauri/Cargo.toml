@@ -85,7 +85,7 @@ winreg = "0.56"
 # Broadcasting WM_SETTINGCHANGE so a freshly-added PATH entry (the "add gitdesktop
 # to PATH" launcher) reaches new terminals without a logout (path_launcher.rs), and
 # job objects so an abandoned child takes its whole process tree with it (proc_tree.rs).
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
