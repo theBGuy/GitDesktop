@@ -575,6 +575,47 @@ describe("focus across a re-parse", () => {
     reparse("Two.");
     expect(document.activeElement).toBe(button);
   });
+
+  // jsdom focuses a connected button under a `hidden` ancestor; a browser
+  // doesn't, which the stubbed `focus` stands in for.
+  it("lands on the body when the control refuses focus", async () => {
+    const { view, button, reparse } = await drawnWithLink();
+    button.focus();
+    vi.spyOn(button, "focus").mockImplementation(() => undefined);
+    reparse("Two.");
+    expect(document.activeElement).toBe(bodyOf(view.container));
+  });
+
+  it("leaves focus that another handler moved during the attempt", async () => {
+    const { button, reparse } = await drawnWithLink();
+    const elsewhere = document.createElement("button");
+    document.body.append(elsewhere);
+    try {
+      button.focus();
+      vi.spyOn(button, "focus").mockImplementation(() => elsewhere.focus());
+      reparse("Two.");
+      expect(document.activeElement).toBe(elsewhere);
+    } finally {
+      elsewhere.remove();
+    }
+  });
+
+  it("leaves focus that another handler moved while the diagram was tried, never trying the button", async () => {
+    const { img, button, reparse } = await drawnWithLink();
+    const elsewhere = document.createElement("input");
+    document.body.append(elsewhere);
+    try {
+      img.focus();
+      expect(document.activeElement).toBe(img);
+      vi.spyOn(img, "focus").mockImplementation(() => elsewhere.focus());
+      const buttonFocus = vi.spyOn(button, "focus");
+      reparse("Two.");
+      expect(document.activeElement).toBe(elsewhere);
+      expect(buttonFocus).not.toHaveBeenCalled();
+    } finally {
+      elsewhere.remove();
+    }
+  });
 });
 
 describe("a settle that lands mid-toggle", () => {
@@ -627,6 +668,48 @@ describe("a settle that lands mid-toggle", () => {
   });
 });
 
+describe("an unrelated settle", () => {
+  it("leaves a block already showing its drawing untouched", async () => {
+    const [first, second, late] = [fresh(), fresh(), fresh()];
+    const held = deferred<string>();
+    engine.mockImplementation(async (source) =>
+      source === late ? held.promise : MERMAID_SVG,
+    );
+    const view = renderWithClient(
+      <Markdown>{[first, second, late].map(fence).join("\n\n")}</Markdown>,
+    );
+    await settle();
+    const drawn = diagramsIn(view.container);
+    expect(drawn).toHaveLength(2);
+    const blocks = drawn.map((img) => img.closest("[data-mermaid-block]"));
+    const reads = drawn.map((img) => vi.spyOn(img, "getAttribute"));
+    const changes: MutationRecord[] = [];
+    const observer = new MutationObserver((records) =>
+      changes.push(...records),
+    );
+    for (const block of blocks)
+      observer.observe(block as Element, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        characterData: true,
+      });
+    held.resolve(MERMAID_SVG);
+    await flush();
+    changes.push(...observer.takeRecords());
+    observer.disconnect();
+    expect(diagramsIn(view.container)).toHaveLength(3);
+    expect(diagramsIn(view.container).slice(0, 2)).toEqual(drawn);
+    expect(drawn.map((img) => img.closest("[data-mermaid-block]"))).toEqual(
+      blocks,
+    );
+    // Without the skip nothing is written either (each write is guarded); the
+    // `src` read the skip saves is what tells the two apart.
+    expect(changes).toEqual([]);
+    for (const read of reads) expect(read).not.toHaveBeenCalled();
+  });
+});
+
 describe("a source holding focus when its diagram settles", () => {
   /** An overflowing `pre` takes focus in Chromium; jsdom needs a tab stop. */
   function focusSource(root: ParentNode) {
@@ -648,6 +731,45 @@ describe("a source holding focus when its diagram settles", () => {
     expect(pre.isConnected).toBe(false);
     expect(diagramsIn(view.container)).toHaveLength(1);
     expect(document.activeElement).toBe(buttonsIn(view.container)[0]);
+  });
+
+  // jsdom focuses a button inside a disabled fieldset; a browser doesn't,
+  // which the stubbed `focus` stands in for.
+  it("lands on the body when a settle swaps in a block whose controls refuse focus", async () => {
+    const held = deferred<string>();
+    engine.mockImplementationOnce(() => held.promise);
+    const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
+    await settle();
+    const pre = focusSource(view.container);
+    vi.spyOn(HTMLButtonElement.prototype, "focus").mockImplementation(
+      () => undefined,
+    );
+    held.resolve(MERMAID_SVG);
+    await flush();
+    expect(pre.isConnected).toBe(false);
+    expect(buttonsIn(view.container)).toHaveLength(1);
+    expect(document.activeElement).toBe(bodyOf(view.container));
+  });
+
+  it("leaves focus a handler moved while a settle's swap tried the block", async () => {
+    const held = deferred<string>();
+    engine.mockImplementationOnce(() => held.promise);
+    const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
+    await settle();
+    focusSource(view.container);
+    const elsewhere = document.createElement("input");
+    document.body.append(elsewhere);
+    try {
+      vi.spyOn(HTMLButtonElement.prototype, "focus").mockImplementation(() =>
+        elsewhere.focus(),
+      );
+      held.resolve(MERMAID_SVG);
+      await flush();
+      expect(buttonsIn(view.container)).toHaveLength(1);
+      expect(document.activeElement).toBe(elsewhere);
+    } finally {
+      elsewhere.remove();
+    }
   });
 
   it.each([false, true])(
@@ -672,7 +794,7 @@ describe("a source holding focus when its diagram settles", () => {
     },
   );
 
-  it("spends a landing that found nothing, so a later re-parse takes no focus", async () => {
+  it("lands on the body when the block has nothing focusable yet, and spends the landing", async () => {
     const held = deferred<string>();
     engine.mockImplementationOnce(() => held.promise);
     const source = fresh();
@@ -681,18 +803,72 @@ describe("a source holding focus when its diagram settles", () => {
     await settle();
     expect(engine).toHaveBeenCalledTimes(1);
     const pre = focusSource(view.container);
-    // The block has no control yet: the landing finds nothing to focus.
+    // The block's diagram is pending, so it has no control yet.
     view.rerender(<Markdown>{text("Two.")}</Markdown>);
     expect(pre.isConnected).toBe(false);
     expect(buttonsIn(view.container)).toHaveLength(0);
-    expect(document.activeElement).toBe(document.body);
+    expect(document.activeElement).toBe(bodyOf(view.container));
+    // The user moves on; neither the settle nor a later re-parse pulls focus.
+    const elsewhere = document.createElement("button");
+    document.body.append(elsewhere);
+    try {
+      elsewhere.focus();
+      held.resolve(MERMAID_SVG);
+      await flush();
+      expect(diagramsIn(view.container)).toHaveLength(1);
+      expect(document.activeElement).toBe(elsewhere);
+      view.rerender(<Markdown>{text("Three.")}</Markdown>);
+      expect(buttonsIn(view.container)).toHaveLength(1);
+      expect(document.activeElement).toBe(elsewhere);
+    } finally {
+      elsewhere.remove();
+    }
+  });
+
+  it("leaves focus on the body after its landing when a later settle draws the block", async () => {
+    const held = deferred<string>();
+    engine.mockImplementationOnce(() => held.promise);
+    const source = fresh();
+    const text = (intro: string) => `${intro}\n\n${fence(source)}`;
+    const view = renderWithClient(<Markdown>{text("One.")}</Markdown>);
+    await settle();
+    focusSource(view.container);
+    view.rerender(<Markdown>{text("Two.")}</Markdown>);
+    expect(document.activeElement).toBe(bodyOf(view.container));
     held.resolve(MERMAID_SVG);
     await flush();
-    expect(diagramsIn(view.container)).toHaveLength(1);
-    expect(document.activeElement).toBe(document.body);
-    view.rerender(<Markdown>{text("Three.")}</Markdown>);
     expect(buttonsIn(view.container)).toHaveLength(1);
+    expect(document.activeElement).toBe(bodyOf(view.container));
+    // The landing spent the record: focus leaving the body, then a re-parse
+    // before the focusout's microtask could clear anything, takes no focus.
+    bodyOf(view.container).blur();
+    view.rerender(<Markdown>{text("Three.")}</Markdown>);
     expect(document.activeElement).toBe(document.body);
+  });
+
+  it("lands on the new source when it takes focus while the diagram is pending", async () => {
+    const held = deferred<string>();
+    engine.mockImplementationOnce(() => held.promise);
+    const source = fresh();
+    const view = renderWithClient(
+      <Markdown>{`One.\n\n${fence(source)}`}</Markdown>,
+    );
+    await settle();
+    const pre = focusSource(view.container);
+    // A body's own `pre` of the same source, carrying a tab stop.
+    const code = source.replace(">", "&gt;");
+    view.rerender(
+      <Markdown>
+        {`Two.\n\n<pre data-mermaid-source tabindex="0"><code class="language-mermaid">${code}\n</code></pre>`}
+      </Markdown>,
+    );
+    const next = sourcePre(view.container);
+    expect(next).not.toBe(pre);
+    expect(next?.getAttribute("tabindex")).toBe("0");
+    expect(document.activeElement).toBe(next);
+    held.resolve(MERMAID_SVG);
+    await flush();
+    expect(engine).toHaveBeenCalledTimes(1);
   });
 
   it("hands focus to the diagram when its image is a viewer image", async () => {

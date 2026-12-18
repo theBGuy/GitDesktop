@@ -614,12 +614,11 @@ describe("New local pull request: Preview of a description the AI is still writi
     );
     expect(preview().textContent).toContain("Intro.");
     expect(preview().querySelector("pre[data-mermaid-source]")).not.toBeNull();
-    // Past the quiet period, still paused: the fence stays code with no note.
-    await act(() => new Promise((r) => setTimeout(r, 400)));
+    // No palette tokens in this document: a text the run no longer writes
+    // settles at once as a diagram that couldn't be drawn, so the hold shows
+    // as no note while paused and the note once the run settles.
     expect(preview().querySelector("[data-mermaid-note]")).toBeNull();
     expect(preview().querySelector("img")).toBeNull();
-    // No palette tokens in this document: a finished text settles at once as
-    // a diagram that couldn't be drawn, which is the hold's end made visible.
     await act(async () => held.resolve());
     await waitFor(() =>
       expect(preview().querySelector("[data-mermaid-note]")).not.toBeNull(),

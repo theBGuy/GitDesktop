@@ -1152,9 +1152,11 @@ export function Markdown({
 }: {
   children: string;
   className?: string;
-  /** This body's text may still change (a reply mid-stream). While true its
-   *  mermaid fences stay code: a fence paused mid-stream would otherwise be
-   *  drawn half-written. Feeds the diagram pass only, never the parse. */
+  /** This body's text may still change (a reply mid-stream). While true a new
+   *  or changed mermaid fence is held as code, since one paused mid-stream
+   *  would otherwise be drawn half-written; a diagram already drawn from an
+   *  unchanged fence stays drawn. Feeds the diagram pass only, never the
+   *  parse. */
   streaming?: boolean;
   /** Forge context that linkifies `#N` / `!N` / `@user` and routes a click on
    *  one in-app. Omitted (or before forge status resolves) the body renders

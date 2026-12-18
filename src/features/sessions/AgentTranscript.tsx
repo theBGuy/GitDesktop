@@ -524,8 +524,9 @@ export function AgentTranscript({
   editDiffBase?: string;
   /** The session is still running, so an open edit diff polls to stay fresh. */
   editDiffLive?: boolean;
-  /** This turn's reply is still streaming, so its text segments hold their
-   *  mermaid fences as code until the reply ends. */
+  /** This turn's reply is still streaming, so its text segments hold a new or
+   *  changed mermaid fence as code until the reply ends; a diagram already
+   *  drawn from an unchanged fence stays drawn. */
   streaming?: boolean;
 }) {
   if (segments.length === 0) return null;

@@ -115,7 +115,8 @@ export function AgentNarration({
 }: {
   text: string;
   baseDir: string;
-  /** The text may still change; its mermaid fences stay code until it can't. */
+  /** The text may still change: a new or changed mermaid fence is held as
+   *  code until it can't, while one already drawn and unchanged stays drawn. */
   streaming?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);

@@ -225,4 +225,20 @@ describe("sweepMermaidLeftovers", () => {
     expect(Array.from(document.body.children)).toEqual(keep);
     expect(nested.isConnected).toBe(true);
   });
+
+  it("keeps every child the page had before the render, whatever its id", () => {
+    const child = (id: string) => {
+      const el = document.createElement("div");
+      el.id = id;
+      return el;
+    };
+    const pageOwn = ["katex-temp", "cy", "drx", "irx"].map(child);
+    document.body.append(...pageOwn);
+    const before = new Set<Element>(document.body.children);
+    const stray = child("katex-temp");
+    document.body.append(stray);
+    sweepMermaidLeftovers("rx", before);
+    expect(Array.from(document.body.children)).toEqual(pageOwn);
+    expect(stray.isConnected).toBe(false);
+  });
 });

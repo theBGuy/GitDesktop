@@ -2,8 +2,17 @@ import { act, cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Markdown } from "@/components/markdown/markdown";
 import {
+  cachedDiagram,
+  type DiagramVerdict,
+  PROVISIONAL_FAILURE,
+  requestDiagram,
+} from "@/components/markdown/markdown-mermaid";
+import {
   MERMAID_RENDER_BOUND_MS,
   MermaidBusyError,
+  MermaidTimeoutError,
+  mermaidRecoveries,
+  onMermaidRecovered,
   renderMermaidSvg,
 } from "@/components/markdown/markdown-mermaid-engine";
 import { readMermaidPalette } from "@/components/markdown/markdown-mermaid-palette";
@@ -13,6 +22,7 @@ import {
   diagramsIn,
   fence,
   flowchart,
+  flush,
   installPalette,
   MERMAID_SVG,
   renderWithClient,
@@ -163,6 +173,9 @@ describe("the page's Image during a render", () => {
   // Every image the page constructs, built by the real constructor.
   let built: HTMLImageElement[];
   let pageImage: typeof Image;
+  // What ends each held render and each native decode, so a failed test
+  // leaves no stuck render behind for the next one.
+  const releases: (() => void)[] = [];
   beforeEach(() => {
     built = [];
     const PageImage = function PageImage(
@@ -179,14 +192,29 @@ describe("the page's Image during a render", () => {
     Object.defineProperty(HTMLImageElement.prototype, "decode", {
       configurable: true,
       writable: true,
-      value: () => deferred<void>().promise,
+      value: () => {
+        const pending = deferred<void>();
+        releases.push(() => pending.reject(new Error("test over")));
+        return pending.promise;
+      },
     });
   });
-  afterEach(() => {
-    globalThis.Image = realImage;
-    if (realDecode)
-      Object.defineProperty(HTMLImageElement.prototype, "decode", realDecode);
-    else Reflect.deleteProperty(HTMLImageElement.prototype, "decode");
+  afterEach(async () => {
+    try {
+      // A released render can go on to build an image and wait on a new
+      // decode, which adds a release: drained until none is left.
+      for (let round = 0; releases.length > 0; round++) {
+        if (round === 20) throw new Error("releases keep coming");
+        for (const release of releases.splice(0)) release();
+        await vi.runAllTimersAsync();
+      }
+    } finally {
+      releases.length = 0;
+      globalThis.Image = realImage;
+      if (realDecode)
+        Object.defineProperty(HTMLImageElement.prototype, "decode", realDecode);
+      else Reflect.deleteProperty(HTMLImageElement.prototype, "decode");
+    }
   });
 
   const palette = () => {
@@ -206,6 +234,9 @@ describe("the page's Image during a render", () => {
   /** A render mermaid holds until the returned `finish` runs. */
   async function holdRender() {
     const held = deferred<{ svg: string; diagramType: string }>();
+    releases.push(() =>
+      held.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" }),
+    );
     render.mockImplementationOnce(() => held.promise);
     const drawing = renderMermaidSvg(flowchart("Held"), palette());
     await vi.advanceTimersByTimeAsync(0);
@@ -290,6 +321,34 @@ describe("the page's Image during a render", () => {
     await vi.runAllTimersAsync();
   });
 
+  it("fails a draw that reaches an image node after its bound, so the stuck render settles", async () => {
+    const gate = deferred<void>();
+    releases.push(() => gate.resolve());
+    render.mockImplementationOnce(async () => {
+      await gate.promise;
+      return imageShape();
+    });
+    const before = mermaidRecoveries();
+    let outcome: unknown;
+    void renderMermaidSvg(flowchart("LateImage"), palette()).catch(
+      (e: unknown) => {
+        outcome = e;
+      },
+    );
+    await vi.advanceTimersByTimeAsync(MERMAID_RENDER_BOUND_MS);
+    expect(outcome).toBeInstanceOf(MermaidTimeoutError);
+    expect(globalThis.Image).not.toBe(pageImage);
+    gate.resolve();
+    await vi.advanceTimersByTimeAsync(1);
+    // The late image node got the stand-in's decode, so the render settled.
+    expect(built).toHaveLength(1);
+    expect(mermaidRecoveries()).toBe(before + 1);
+    expect(globalThis.Image).toBe(pageImage);
+    await expect((outcome as MermaidTimeoutError).late).rejects.toThrow(
+      "Diagram images are not loaded",
+    );
+  });
+
   it("shows the body's code for it, and puts the page's Image back on every path", async () => {
     render.mockImplementationOnce(imageShape);
     const view = renderWithClient(
@@ -330,73 +389,267 @@ describe("a render past its bound", () => {
   it("fails, fails later requests at once, and resumes once it settles", async () => {
     const cy = plantCy();
     const realImage = globalThis.Image;
+    // What the page looked like each time the recovery signal fired.
+    const heard: { mount: boolean | undefined; cy: string | null }[] = [];
+    const unsubscribe = onMermaidRecovered(() =>
+      heard.push({ mount: mount?.isConnected, cy: cy.getAttribute("id") }),
+    );
+    const recoveredBefore = mermaidRecoveries();
     const hung = deferred<{ svg: string; diagramType: string }>();
     let mount: HTMLElement | undefined;
     render.mockImplementationOnce((_id, _text, el) => {
       mount = el;
       return hung.promise;
     });
-    const first = renderMermaidSvg(flowchart("Slow"), palette());
-    let firstError: unknown;
-    const firstOutcome = first.then(
-      () => "drawn",
-      (e: unknown) => {
-        firstError = e;
-        return e instanceof Error ? e.message : "rejected";
-      },
-    );
-    await vi.advanceTimersByTimeAsync(MERMAID_RENDER_BOUND_MS - 1);
-    expect(render).toHaveBeenCalledTimes(1);
-    expect(mount?.isConnected).toBe(true);
-    let early: string | null = null;
-    void firstOutcome.then((o) => {
-      early = o;
+    try {
+      const first = renderMermaidSvg(flowchart("Slow"), palette());
+      let firstError: unknown;
+      const firstOutcome = first.then(
+        () => "drawn",
+        (e: unknown) => {
+          firstError = e;
+          return e instanceof Error ? e.message : "rejected";
+        },
+      );
+      await vi.advanceTimersByTimeAsync(MERMAID_RENDER_BOUND_MS - 1);
+      expect(render).toHaveBeenCalledTimes(1);
+      expect(mount?.isConnected).toBe(true);
+      let early: string | null = null;
+      void firstOutcome.then((o) => {
+        early = o;
+      });
+      await Promise.resolve();
+      expect(early).toBeNull();
+      expect(globalThis.Image).not.toBe(realImage);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await firstOutcome).toBe("Diagram took too long to draw");
+      // The expired render ran, so it is no refusal; it carries the render.
+      expect(firstError).toBeInstanceOf(MermaidTimeoutError);
+      expect(firstError).not.toBeInstanceOf(MermaidBusyError);
+
+      // Still stuck: nothing reaches mermaid, and no bound is waited out.
+      const start = Date.now();
+      const second = renderMermaidSvg(flowchart("Next"), palette());
+      let secondError: unknown;
+      const secondOutcome = second.then(
+        () => "drawn",
+        (e: unknown) => {
+          secondError = e;
+          return "failed";
+        },
+      );
+      // Runs the chain's yields; a wait on a bound would move the clock.
+      await vi.runAllTimersAsync();
+      expect(await secondOutcome).toBe("failed");
+      expect(secondError).toBeInstanceOf(MermaidBusyError);
+      expect((secondError as Error).message).toBe(
+        "An earlier diagram is still drawing",
+      );
+      expect(Date.now() - start).toBeLessThan(MERMAID_RENDER_BOUND_MS);
+      expect(render).toHaveBeenCalledTimes(1);
+      // The stuck render's page changes stay until it settles: the stand-in
+      // for `Image` too, so a late image node still fails fast.
+      expect(mount?.isConnected).toBe(true);
+      expect(cy.hasAttribute("id")).toBe(false);
+      expect(globalThis.Image).not.toBe(realImage);
+      expect(heard).toEqual([]);
+      expect(mermaidRecoveries()).toBe(recoveredBefore);
+
+      hung.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" });
+      await vi.runAllTimersAsync();
+      expect(mount?.isConnected).toBe(false);
+      expect(cy.getAttribute("id")).toBe("cy");
+      expect(globalThis.Image).toBe(realImage);
+      expect(heard).toEqual([{ mount: false, cy: "cy" }]);
+      expect(mermaidRecoveries()).toBe(recoveredBefore + 1);
+
+      render.mockResolvedValueOnce({ svg: MERMAID_SVG, diagramType: "x" });
+      await expect(
+        renderMermaidSvg(flowchart("After"), palette()),
+      ).resolves.toBe(MERMAID_SVG);
+      expect(render).toHaveBeenCalledTimes(2);
+      // The chain's last yield, before this test's clock goes away.
+      await vi.runAllTimersAsync();
+      // An ordinary render announces nothing.
+      expect(heard).toHaveLength(1);
+    } finally {
+      unsubscribe();
+      hung.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" });
+      await vi.runAllTimersAsync();
+      globalThis.Image = realImage;
+    }
+  });
+
+  it("leaves a newer page Image alone when a stuck render settles", async () => {
+    const realImage = globalThis.Image;
+    const hung = deferred<{ svg: string; diagramType: string }>();
+    render.mockImplementationOnce(() => hung.promise);
+    const newer = vi.fn() as unknown as typeof Image;
+    try {
+      void renderMermaidSvg(flowchart("Newer"), palette()).catch(
+        () => undefined,
+      );
+      await vi.advanceTimersByTimeAsync(MERMAID_RENDER_BOUND_MS);
+      globalThis.Image = newer;
+      hung.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" });
+      await vi.runAllTimersAsync();
+      expect(globalThis.Image).toBe(newer);
+    } finally {
+      hung.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" });
+      await vi.runAllTimersAsync();
+      globalThis.Image = realImage;
+    }
+  });
+
+  it.each(["hangs", "draws"])(
+    "answers a timed-out source at once until its late answer is cached, while the draw queued behind it %s",
+    async (next) => {
+      const pal = palette();
+      const slow = flowchart(`QueueSlow${next}`);
+      const queued = flowchart(`QueueNext${next}`);
+      const slowHeld = deferred<{ svg: string; diagramType: string }>();
+      const queuedHeld = deferred<{ svg: string; diagramType: string }>();
+      render.mockImplementation((_id, text) =>
+        text === slow ? slowHeld.promise : queuedHeld.promise,
+      );
+      const before = mermaidRecoveries();
+      const first = requestDiagram(slow, pal);
+      void requestDiagram(queued, pal);
+      await vi.advanceTimersByTimeAsync(MERMAID_RENDER_BOUND_MS - 1);
+      // Fires just after the bound and before the queue moves on: a second
+      // body asks for the timed-out source, then its late answer arrives.
+      let answer: DiagramVerdict | undefined;
+      let countAtAnswer: number | undefined;
+      setTimeout(() => {
+        void requestDiagram(slow, pal).then((verdict) => {
+          answer = verdict;
+          countAtAnswer = mermaidRecoveries();
+        });
+        slowHeld.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" });
+      }, 1);
+      try {
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await first).toBe(PROVISIONAL_FAILURE);
+        // Answered before the recovery, so that recovery asks again.
+        expect(answer).toBe(PROVISIONAL_FAILURE);
+        expect(countAtAnswer).toBe(before);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(mermaidRecoveries()).toBe(before + 1);
+        expect(cachedDiagram(slow, pal.key)?.state).toBe("drawn");
+        if (next === "draws")
+          queuedHeld.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" });
+        await vi.advanceTimersByTimeAsync(MERMAID_RENDER_BOUND_MS);
+        // The timed-out source was drawn once; nothing queued it again.
+        expect(render.mock.calls.map(([, text]) => text)).toEqual([
+          slow,
+          queued,
+        ]);
+        expect((await requestDiagram(slow, pal)).state).toBe("drawn");
+      } finally {
+        // No stuck render outlives the test.
+        slowHeld.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" });
+        queuedHeld.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" });
+        await vi.runAllTimersAsync();
+      }
+    },
+  );
+
+  it("caches a late rejection as final and lets a refused body draw", async () => {
+    const hung = deferred<{ svg: string; diagramType: string }>();
+    render.mockImplementationOnce(() => hung.promise);
+    render.mockResolvedValue({ svg: MERMAID_SVG, diagramType: "flowchart" });
+    let heard = 0;
+    const unsubscribe = onMermaidRecovered(() => {
+      heard += 1;
     });
-    await Promise.resolve();
-    expect(early).toBeNull();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(await firstOutcome).toBe("Diagram took too long to draw");
-    // The expired render ran, so its failure is an ordinary one.
-    expect(firstError).toBeInstanceOf(Error);
-    expect(firstError).not.toBeInstanceOf(MermaidBusyError);
+    const before = mermaidRecoveries();
+    const noteIn = (root: ParentNode) =>
+      root.querySelector("[data-mermaid-note]");
+    try {
+      const failing = renderWithClient(
+        <Markdown>{fence(flowchart("LateReject"))}</Markdown>,
+      );
+      await settle();
+      await act(() => vi.advanceTimersByTimeAsync(MERMAID_RENDER_BOUND_MS));
+      await flush();
+      const refused = renderWithClient(
+        <Markdown>{fence(flowchart("LateRejectOther"))}</Markdown>,
+      );
+      await settle();
+      expect(noteIn(refused.container)).not.toBeNull();
+      expect(render).toHaveBeenCalledTimes(1);
 
-    // Still stuck: nothing reaches mermaid, and no bound is waited out.
-    const start = Date.now();
-    const second = renderMermaidSvg(flowchart("Next"), palette());
-    let secondError: unknown;
-    const secondOutcome = second.then(
-      () => "drawn",
-      (e: unknown) => {
-        secondError = e;
-        return "failed";
-      },
-    );
-    // Runs the chain's yields; a wait on a bound would move the clock.
-    await vi.runAllTimersAsync();
-    expect(await secondOutcome).toBe("failed");
-    expect(secondError).toBeInstanceOf(MermaidBusyError);
-    expect((secondError as Error).message).toBe(
-      "An earlier diagram is still drawing",
-    );
-    expect(Date.now() - start).toBeLessThan(MERMAID_RENDER_BOUND_MS);
-    expect(render).toHaveBeenCalledTimes(1);
-    // The stuck render's page changes stay until it settles.
-    expect(mount?.isConnected).toBe(true);
-    expect(cy.hasAttribute("id")).toBe(false);
+      hung.reject(new Error("parse error"));
+      await flush();
+      await flush();
+      expect(heard).toBe(1);
+      expect(mermaidRecoveries()).toBe(before + 1);
+      // A final failure, never the provisional one that looks the same.
+      const cached = cachedDiagram(flowchart("LateReject"), palette().key);
+      expect(cached).toEqual({ state: "failed" });
+      expect(cached).not.toBe(PROVISIONAL_FAILURE);
+      expect(noteIn(failing.container)).not.toBeNull();
+      expect(diagramsIn(refused.container)).toHaveLength(1);
+      expect(render).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe();
+      // Resolved, never rejected: a test that failed before the render took
+      // this promise would leave a rejection nobody handles.
+      hung.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" });
+      await vi.runAllTimersAsync();
+    }
+  });
 
-    hung.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" });
-    await vi.runAllTimersAsync();
-    expect(mount?.isConnected).toBe(false);
-    expect(cy.getAttribute("id")).toBe("cy");
-    expect(globalThis.Image).toBe(realImage);
-
-    render.mockResolvedValueOnce({ svg: MERMAID_SVG, diagramType: "x" });
-    await expect(renderMermaidSvg(flowchart("After"), palette())).resolves.toBe(
-      MERMAID_SVG,
+  it("refuses a remount at once while stuck, and draws every mounted body once it settles", async () => {
+    const hung = deferred<{ svg: string; diagramType: string }>();
+    render.mockImplementationOnce(() => hung.promise);
+    render.mockResolvedValue({ svg: MERMAID_SVG, diagramType: "flowchart" });
+    const stuckSource = fence(flowchart("StuckA"));
+    const refusedSource = fence(flowchart("StuckB"));
+    const noteIn = (root: ParentNode) =>
+      root.querySelector("[data-mermaid-note]");
+    // The late answer is cached before anyone hears of the recovery.
+    const cachedWhenHeard: unknown[] = [];
+    const unsubscribe = onMermaidRecovered(() =>
+      cachedWhenHeard.push(
+        cachedDiagram(flowchart("StuckA"), palette().key)?.state,
+      ),
     );
-    expect(render).toHaveBeenCalledTimes(2);
-    // The chain's last yield, before this test's clock goes away.
-    await vi.runAllTimersAsync();
+    try {
+      const first = renderWithClient(<Markdown>{stuckSource}</Markdown>);
+      await settle();
+      await act(() => vi.advanceTimersByTimeAsync(MERMAID_RENDER_BOUND_MS));
+      await flush();
+      expect(noteIn(first.container)).not.toBeNull();
+      const other = renderWithClient(<Markdown>{refusedSource}</Markdown>);
+      await settle();
+      expect(noteIn(other.container)).not.toBeNull();
+
+      // A remount of the stuck source is refused too: no second bound to wait.
+      first.unmount();
+      const start = Date.now();
+      const again = renderWithClient(<Markdown>{stuckSource}</Markdown>);
+      await settle();
+      expect(noteIn(again.container)).not.toBeNull();
+      expect(Date.now() - start).toBeLessThan(MERMAID_RENDER_BOUND_MS);
+      expect(render).toHaveBeenCalledTimes(1);
+      expect(cachedWhenHeard).toEqual([]);
+
+      // Both mounted bodies ask again: only the refused source draws anew.
+      hung.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" });
+      await flush();
+      await flush();
+      expect(diagramsIn(again.container)).toHaveLength(1);
+      expect(diagramsIn(other.container)).toHaveLength(1);
+      expect(noteIn(again.container)).toBeNull();
+      expect(render).toHaveBeenCalledTimes(2);
+      expect(render.mock.calls[1][1]).toBe(flowchart("StuckB"));
+      expect(cachedWhenHeard).toEqual(["drawn"]);
+    } finally {
+      unsubscribe();
+      hung.resolve({ svg: MERMAID_SVG, diagramType: "flowchart" });
+      await vi.runAllTimersAsync();
+    }
   });
 
   it("settles a render inside its bound as drawn, with no stuck state", async () => {

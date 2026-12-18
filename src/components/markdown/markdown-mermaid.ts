@@ -1,10 +1,21 @@
-import { MermaidBusyError, renderMermaidSvg } from "./markdown-mermaid-engine";
+import {
+  MermaidBusyError,
+  MermaidTimeoutError,
+  renderMermaidSvg,
+} from "./markdown-mermaid-engine";
 import type { MermaidPalette } from "./markdown-mermaid-palette";
 import { type DiagramImage, diagramImageFromSvg } from "./markdown-mermaid-svg";
 
 export type DiagramVerdict =
   | { state: "drawn"; image: DiagramImage }
   | { state: "failed" };
+
+/** The answer for a request refused or timed out because a render is stuck:
+ *  shown as failed, told apart by identity. Never cached; the engine's
+ *  recovery signal is when to ask again. */
+export const PROVISIONAL_FAILURE: DiagramVerdict = Object.freeze({
+  state: "failed",
+});
 
 /** How long a body's fence text must stay unchanged before it is drawn. */
 export const MERMAID_SETTLE_MS = 300;
@@ -46,8 +57,19 @@ export function cachedDiagram(
   return verdict;
 }
 
+function verdictOfSvg(svg: string, palette: MermaidPalette): DiagramVerdict {
+  try {
+    const image = diagramImageFromSvg(svg, palette.background);
+    return image ? { state: "drawn", image } : FAILED;
+  } catch {
+    return FAILED;
+  }
+}
+
 /** Draws a source once however many bodies ask, and caches what it settles
- *  to. Never rejects: a failed load, parse or draw is a `failed` verdict. */
+ *  to. Never rejects: a failed load, parse or draw is a `failed` verdict, and
+ *  a request refused or timed out behind a stuck render is
+ *  `PROVISIONAL_FAILURE`. */
 export function requestDiagram(
   source: string,
   palette: MermaidPalette,
@@ -63,27 +85,34 @@ export function requestDiagram(
   } catch (e) {
     rendered = Promise.reject(e);
   }
-  // A refusal while another render is stuck says nothing about this source, so
-  // it stays out of the warm cache and a later mount asks again.
-  let refused = false;
   const settled = rendered
     .then(
-      (svg): DiagramVerdict => {
-        try {
-          const image = diagramImageFromSvg(svg, palette.background);
-          return image ? { state: "drawn", image } : FAILED;
-        } catch {
-          return FAILED;
-        }
-      },
+      (svg) => verdictOfSvg(svg, palette),
       (e: unknown) => {
-        refused = e instanceof MermaidBusyError;
-        return FAILED;
+        // A refusal says nothing about this source. A timed-out render's own
+        // answer arrives later and is the one cached; until then the key
+        // answers provisionally at once, so no request for it queues behind
+        // the stuck render and runs, or is refused, after that answer lands.
+        if (e instanceof MermaidTimeoutError) {
+          const held = Promise.resolve(PROVISIONAL_FAILURE);
+          inFlight.set(key, held);
+          const land = (verdict: DiagramVerdict) => {
+            remember(key, verdict);
+            if (inFlight.get(key) === held) inFlight.delete(key);
+          };
+          e.late.then(
+            (svg) => land(verdictOfSvg(svg, palette)),
+            () => land(FAILED),
+          );
+        }
+        return e instanceof MermaidBusyError || e instanceof MermaidTimeoutError
+          ? PROVISIONAL_FAILURE
+          : FAILED;
       },
     )
     .then((verdict) => {
-      if (!refused) remember(key, verdict);
-      inFlight.delete(key);
+      if (verdict !== PROVISIONAL_FAILURE) remember(key, verdict);
+      if (inFlight.get(key) === settled) inFlight.delete(key);
       return verdict;
     });
   inFlight.set(key, settled);

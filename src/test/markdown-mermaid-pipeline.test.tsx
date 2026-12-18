@@ -17,10 +17,12 @@ import {
   MERMAID_CACHE_MAX,
   MERMAID_MAX_SOURCE_CHARS,
   MERMAID_SETTLE_MS,
+  PROVISIONAL_FAILURE,
   requestDiagram,
 } from "@/components/markdown/markdown-mermaid";
 import {
   MermaidBusyError,
+  MermaidTimeoutError,
   renderMermaidSvg,
 } from "@/components/markdown/markdown-mermaid-engine";
 import {
@@ -41,11 +43,23 @@ import {
   settle,
 } from "./markdown-mermaid-fixtures";
 
+// The engine's recovery signal, driven by the tests through `recover`.
+const recovery = vi.hoisted(() => ({
+  count: 0,
+  listeners: new Set<() => void>(),
+}));
 vi.mock("@/components/markdown/markdown-mermaid-engine", async (orig) => ({
   ...(await orig<
     typeof import("@/components/markdown/markdown-mermaid-engine")
   >()),
   renderMermaidSvg: vi.fn(),
+  onMermaidRecovered: (listener: () => void) => {
+    recovery.listeners.add(listener);
+    return () => {
+      recovery.listeners.delete(listener);
+    };
+  },
+  mermaidRecoveries: () => recovery.count,
 }));
 vi.mock("@/components/markdown/markdown-mermaid", async (orig) => {
   const real =
@@ -379,7 +393,7 @@ describe("timing", () => {
     await settle();
     expect(engine).toHaveBeenCalledTimes(2);
     expect(diagramsIn(later.container)).toHaveLength(1);
-    // Any other rejection is cached as before.
+    // An ordinary render failure is cached as a final verdict.
     const broken = fresh();
     engine.mockRejectedValueOnce(new Error("bad"));
     renderWithClient(<Markdown>{fence(broken)}</Markdown>);
@@ -540,6 +554,170 @@ describe("timing", () => {
     await settle();
     expect(engine).toHaveBeenCalledTimes(1);
     expect(engine.mock.calls[0][1].key).toBe(key);
+  });
+});
+
+describe("a stuck engine", () => {
+  /** The engine announcing that its stuck render settled. */
+  const recover = async () => {
+    await act(async () => {
+      recovery.count += 1;
+      for (const listener of Array.from(recovery.listeners)) listener();
+    });
+    await flush();
+  };
+  const notesIn = (root: ParentNode) =>
+    root.querySelectorAll("[data-mermaid-note]").length;
+  const callsFor = (source: string) =>
+    engine.mock.calls.filter(([s]) => s === source).length;
+  /** The engine refusing `source` the first time, as it does while stuck. */
+  const refuseOnce = (source: string) => {
+    let refused = false;
+    return (s: string) => {
+      if (s !== source || refused) return false;
+      refused = true;
+      return true;
+    };
+  };
+
+  it("draws a refused source once the timed-out one settles late, and the timed-out one from its late answer", async () => {
+    const slow = fresh();
+    const refused = fresh();
+    const late = deferred<string>();
+    const refuse = refuseOnce(refused);
+    engine.mockImplementation(async (source, palette) => {
+      if (source === slow) throw new MermaidTimeoutError(late.promise);
+      if (refuse(source)) throw new MermaidBusyError();
+      return svgFor(palette.dark);
+    });
+    const view = renderWithClient(
+      <Markdown>{`${fence(slow)}\n\n${fence(refused)}`}</Markdown>,
+    );
+    await settle();
+    expect(notesIn(view.container)).toBe(2);
+    expect(cachedDiagram(slow, mermaidPaletteStore.getSnapshot())).toBeNull();
+    late.resolve(svgFor(false));
+    await flush();
+    // The late answer is cached, but nothing asks before the signal.
+    expect(
+      cachedDiagram(slow, mermaidPaletteStore.getSnapshot()),
+    ).toMatchObject({ state: "drawn" });
+    expect(notesIn(view.container)).toBe(2);
+    await recover();
+    expect(diagramsIn(view.container)).toHaveLength(2);
+    expect(notesIn(view.container)).toBe(0);
+    expect(callsFor(slow)).toBe(1);
+    expect(callsFor(refused)).toBe(2);
+  });
+
+  it("answers a timed-out source at once until its late answer lands, then releases it", async () => {
+    const palette = readMermaidPalette();
+    if (palette === null) throw new Error("no palette");
+    const slow = fresh();
+    const late = deferred<string>();
+    engine.mockImplementationOnce(() =>
+      Promise.reject(new MermaidTimeoutError(late.promise)),
+    );
+    expect(await requestDiagram(slow, palette)).toBe(PROVISIONAL_FAILURE);
+    expect(await requestDiagram(slow, palette)).toBe(PROVISIONAL_FAILURE);
+    expect(callsFor(slow)).toBe(1);
+    late.resolve(svgFor(false));
+    await flush();
+    // Once evicted, the source is drawn anew rather than held.
+    for (const other of Array.from({ length: MERMAID_CACHE_MAX }, fresh))
+      await requestDiagram(other, palette);
+    expect(cachedDiagram(slow, palette.key)).toBeNull();
+    expect((await requestDiagram(slow, palette)).state).toBe("drawn");
+    expect(callsFor(slow)).toBe(2);
+  });
+
+  it("keeps the note for a timed-out source whose late answer is a failure", async () => {
+    const slow = fresh();
+    const late = deferred<string>();
+    engine.mockImplementationOnce(() =>
+      Promise.reject(new MermaidTimeoutError(late.promise)),
+    );
+    const view = renderWithClient(<Markdown>{fence(slow)}</Markdown>);
+    await settle();
+    expect(notesIn(view.container)).toBe(1);
+    late.reject(new Error("parse error"));
+    await flush();
+    // A final failure, never the provisional one that looks the same.
+    const cached = cachedDiagram(slow, mermaidPaletteStore.getSnapshot());
+    expect(cached).toEqual({ state: "failed" });
+    expect(cached).not.toBe(PROVISIONAL_FAILURE);
+    await recover();
+    expect(notesIn(view.container)).toBe(1);
+    expect(diagramsIn(view.container)).toHaveLength(0);
+    expect(engine).toHaveBeenCalledTimes(1);
+  });
+
+  it("draws a theme refused before the signal when it comes back after it", async () => {
+    const source = fresh();
+    engine.mockRejectedValueOnce(new MermaidBusyError());
+    const view = renderWithClient(<Markdown>{fence(source)}</Markdown>);
+    await settle();
+    expect(notesIn(view.container)).toBe(1);
+    engine.mockRejectedValueOnce(new MermaidBusyError());
+    document.documentElement.className = "dark";
+    await flush();
+    expect(engine).toHaveBeenCalledTimes(2);
+    expect(notesIn(view.container)).toBe(1);
+    await recover();
+    expect(engine).toHaveBeenCalledTimes(3);
+    expect(diagramsIn(view.container)).toHaveLength(1);
+    document.documentElement.className = "";
+    await flush();
+    expect(engine).toHaveBeenCalledTimes(4);
+    expect(engine.mock.calls[3][1].dark).toBe(false);
+    expect(diagramsIn(view.container)).toHaveLength(1);
+    expect(notesIn(view.container)).toBe(0);
+  });
+
+  it("retries every fence of a refused source in the body with it", async () => {
+    const source = fresh();
+    engine.mockRejectedValueOnce(new MermaidBusyError());
+    const view = renderWithClient(
+      <Markdown>{`${fence(source)}\n\nAgain:\n\n${fence(source)}`}</Markdown>,
+    );
+    await settle();
+    expect(notesIn(view.container)).toBe(2);
+    await recover();
+    expect(diagramsIn(view.container)).toHaveLength(2);
+    expect(notesIn(view.container)).toBe(0);
+    expect(engine).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks nothing while the engine stays stuck, from a streaming body, or after unmount", async () => {
+    const source = fresh();
+    engine.mockRejectedValue(new MermaidBusyError());
+    const text = (intro: string) => `${intro}\n\n${fence(source)}`;
+    const view = renderWithClient(<Markdown>{text("One.")}</Markdown>);
+    await settle();
+    expect(notesIn(view.container)).toBe(1);
+    view.rerender(<Markdown>{text("Two.")}</Markdown>);
+    await act(() => vi.advanceTimersByTimeAsync(MERMAID_SETTLE_MS * 10));
+    await flush();
+    expect(engine).toHaveBeenCalledTimes(1);
+    expect(notesIn(view.container)).toBe(1);
+
+    // Held as code while streaming: the signal asks nothing until it stops.
+    view.rerender(<Markdown streaming>{text("Two.")}</Markdown>);
+    await recover();
+    expect(engine).toHaveBeenCalledTimes(1);
+    engine.mockResolvedValue(svgFor(false));
+    view.rerender(<Markdown>{text("Two.")}</Markdown>);
+    await flush();
+    expect(engine).toHaveBeenCalledTimes(2);
+    expect(diagramsIn(view.container)).toHaveLength(1);
+
+    const gone = fresh();
+    engine.mockRejectedValueOnce(new MermaidBusyError());
+    const other = renderWithClient(<Markdown>{fence(gone)}</Markdown>);
+    await settle();
+    other.unmount();
+    await recover();
+    expect(callsFor(gone)).toBe(1);
   });
 });
 

@@ -1128,7 +1128,7 @@ describe("Create pull request: Preview of a description the AI is still writing"
   const preview = () =>
     (dialog() as HTMLElement).querySelector(".markdown-body") as HTMLElement;
 
-  // Control: drop `streaming={generating}` from the Description field; first
+  // Control: drop `streaming={streaming}` from the Description field; first
   // failure: the diagram's note shows while the run still writes.
   it("holds a diagram fence as code until the run settles", async () => {
     const gate = deferred<void>();
@@ -1150,12 +1150,11 @@ describe("Create pull request: Preview of a description the AI is still writing"
     );
     expect(preview().textContent).toContain("Intro.");
     expect(preview().querySelector("pre[data-mermaid-source]")).not.toBeNull();
-    // Past the quiet period, still paused: the fence stays code with no note.
-    await act(() => new Promise((r) => setTimeout(r, 400)));
+    // No palette tokens in this document: a text the run no longer writes
+    // settles at once as a diagram that couldn't be drawn, so the hold shows
+    // as no note while paused and the note once the run settles.
     expect(preview().querySelector("[data-mermaid-note]")).toBeNull();
     expect(preview().querySelector("img")).toBeNull();
-    // No palette tokens in this document: a finished text settles at once as
-    // a diagram that couldn't be drawn, which is the hold's end made visible.
     await act(async () => gate.resolve());
     await waitFor(() =>
       expect(preview().querySelector("[data-mermaid-note]")).not.toBeNull(),

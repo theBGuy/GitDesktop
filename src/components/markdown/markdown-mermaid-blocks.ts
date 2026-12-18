@@ -24,8 +24,13 @@ import {
   type DiagramVerdict,
   MERMAID_MAX_SOURCE_CHARS,
   MERMAID_SETTLE_MS,
+  PROVISIONAL_FAILURE,
   requestDiagram,
 } from "./markdown-mermaid";
+import {
+  mermaidRecoveries,
+  onMermaidRecovered,
+} from "./markdown-mermaid-engine";
 import {
   type MermaidPalette,
   mermaidPaletteStore,
@@ -87,9 +92,14 @@ function acceptedSource(pre: Element, root: Element): string | null {
   return text.endsWith("\n") ? text.slice(0, -1) : text;
 }
 
+/** A provisional verdict as a body holds it: shown as failed, and dropped
+ *  (so asked again) once the engine's recovery count moves past `recoveries`,
+ *  the count when it arrived. */
+type Held = { state: "failed"; recoveries: number };
+
 /** A body's own verdict for a (source, palette): `pending` until it settles,
  *  noting whether this body has asked for the render. */
-type Entry = { state: "pending"; asked: boolean } | DiagramVerdict;
+type Entry = { state: "pending"; asked: boolean } | DiagramVerdict | Held;
 
 /** One fence of the body, keyed by its source and that source's ordinal. The
  *  object lives as long as its key does, so its nodes and view survive a
@@ -153,6 +163,7 @@ const newInstance = (): Instance => ({
 
 const NO_SUBSCRIPTION = () => () => undefined;
 const NO_PALETTE = () => "";
+const NO_RECOVERIES = () => 0;
 
 /** Whether `block` is one this body still shows. */
 const isLive = (inst: Instance, block: Block) =>
@@ -259,14 +270,16 @@ function showDiagram(
   image: DiagramImage,
   paletteKey: string,
   onImageError: (img: HTMLImageElement) => void,
+  root: HTMLElement,
+  rescueFocus: (home: HTMLElement) => void,
 ) {
   removeNote(block);
   if (block.img === null) buildBlock(inst, block, onImageError);
   const img = block.img as HTMLImageElement;
   // Rewriting an unchanged src would decode the image again.
   if (img.getAttribute("src") !== image.src) {
-    // The name is read on every focus, so it stays short; the description is
-    // an attribute (no node for find in page to count, no id to keep unique).
+    // The alt is the title, else "Diagram"; the description goes apart, as an
+    // attribute (no node for find in page to count, no id to keep unique).
     img.alt = image.title ?? "Diagram";
     if (image.description)
       img.setAttribute("aria-description", image.description);
@@ -290,17 +303,43 @@ function showDiagram(
     entered = true;
   }
   if (arrange(block) || entered) markIfLoaded(inst, img);
-  // A source that scrolls sideways takes focus; what took its place keeps it.
-  if (focused) focusBlock(block, block.view === "diagram");
+  // A source that scrolls sideways takes focus; what took its place keeps it,
+  // or the body when nothing there takes it. Only while the swap's own loss
+  // stands: focus a handler moved meanwhile stays where it went.
+  if (
+    focused &&
+    focusIsLost() &&
+    !focusBlock(block, block.view === "diagram")
+  ) {
+    if (inst.focus?.key === block.key) inst.focus = null;
+    if (focusIsLost()) rescueFocus(root);
+  }
+}
+
+/** Whether focus is on nothing or on `<body>`. */
+const focusIsLost = () => {
+  const active = document.activeElement;
+  return active === null || active === document.body;
+};
+
+/** Focuses `el` and reports whether it took focus: a connected node can
+ *  still refuse it (a `hidden` ancestor, a collapsed disclosure). */
+function focusOn(el: Element | null | undefined): boolean {
+  if (!(el instanceof HTMLElement) || !el.isConnected) return false;
+  el.focus({ preventScroll: true });
+  return document.activeElement === el;
 }
 
 /** Focuses the block's diagram while the image viewer's marks make it
- *  focusable, else its button. */
-function focusBlock(block: Block, diagram: boolean) {
+ *  focusable, else its button; false when neither took focus. The button is
+ *  tried only while focus is still lost, never over focus a handler moved. */
+function focusBlock(block: Block, diagram: boolean): boolean {
   const { img, button } = block;
-  if (diagram && img?.isConnected && img.hasAttribute("data-lightbox"))
-    img.focus({ preventScroll: true });
-  else if (button?.isConnected) button.focus({ preventScroll: true });
+  if (diagram && img?.hasAttribute("data-lightbox")) {
+    if (focusOn(img)) return true;
+    if (!focusIsLost()) return false;
+  }
+  return focusOn(button);
 }
 
 /** Puts the parse output back where the block was, with no note. */
@@ -355,12 +394,12 @@ function showFailed(
 
 /** Hands focus back to the recorded control after a re-parse removed it: only
  *  when focus fell to the document, and the diagram only while the image
- *  viewer's marks make it focusable, else its block's button. A record whose
- *  block is gone is dropped, so a returning source never takes focus later,
- *  and the focus its removal dropped lands on `root`. A record outlives only
- *  a removal of its control (focus that moved elsewhere ends it, a move to
- *  the document once a microtask finds the control still there), so focus on
- *  the document here is focus that removal dropped. */
+ *  viewer's marks make it focusable, else its block's button. Whatever takes
+ *  no focus, a gone block included, drops the record, so a returning source
+ *  never takes focus later, and focus still lost lands on `root`. A record
+ *  outlives only a removal of its control (focus that moved elsewhere ends it,
+ *  a move to the document once a microtask finds the control still there), so
+ *  focus on the document here is focus that removal dropped. */
 function landFocus(
   inst: Instance,
   root: HTMLElement,
@@ -368,8 +407,7 @@ function landFocus(
 ) {
   const record = inst.focus;
   if (record === null) return;
-  const active = document.activeElement;
-  const fell = active === null || active === document.body;
+  const fell = focusIsLost();
   const block = inst.blocks.get(record.key);
   if (!block) {
     inst.focus = null;
@@ -378,16 +416,21 @@ function landFocus(
   }
   if (!fell) return;
   // One attempt per record, landed or not: a block with nothing focusable yet
-  // must not take focus at some later re-parse. A landing records itself
-  // afresh through its own `focusin`.
+  // must not take focus at some later settle. A landing records itself afresh
+  // through its own `focusin`.
   inst.focus = null;
-  // A source lands on what stands in its place, as a settle that swaps it does.
-  focusBlock(
-    block,
-    record.control === "source"
-      ? block.view === "diagram"
-      : record.control === "diagram",
-  );
+  // A source shown as code lands on the new `pre` when it takes focus; one a
+  // drawing stands in for lands on what stands there, as a settle's swap does.
+  const landed =
+    record.control === "source" && !block.shown
+      ? focusOn(block.pre)
+      : focusBlock(
+          block,
+          record.control === "source"
+            ? block.view === "diagram"
+            : record.control === "diagram",
+        );
+  if (!landed && focusIsLost()) rescueFocus(root);
 }
 
 /**
@@ -396,7 +439,7 @@ function landFocus(
  * no load; the second keeps only the drawings it already shows. Each body
  * owns the verdicts it paints from, so a shared cache dropping an entry never
  * sends a shown diagram back to code, and one body's settle wakes only that
- * body.
+ * body; the engine's recovery wakes every active body.
  */
 export function useMermaidBlocks(
   bodyRef: RefObject<HTMLElement | null>,
@@ -411,13 +454,21 @@ export function useMermaidBlocks(
     active ? mermaidPaletteStore.subscribe : NO_SUBSCRIPTION,
     active ? mermaidPaletteStore.getSnapshot : NO_PALETTE,
   );
+  // Moves a task after a render past its bound finished and cleaned up, so a
+  // body holding a provisional verdict asks again. Another render may already
+  // be under way by then; a refusal behind it waits for the next move.
+  const recoveries = useSyncExternalStore(
+    active ? onMermaidRecovered : NO_SUBSCRIPTION,
+    active ? mermaidRecoveries : NO_RECOVERIES,
+  );
   // Bumped once per settle of this body's own renders (and by its quiet-period
   // timer); render reads nothing else from the pipeline.
   const [settles, setSettles] = useState(0);
-  // Built on first need, so a body that never held a fence allocates nothing.
+  // Built on first need: a body that never held a fence and never streamed
+  // allocates nothing.
   const instanceRef = useRef<Instance | null>(null);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the palette key and settle count are the intentional repaint triggers; the paint reads the palette live
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the palette key, recovery count and settle count are the intentional repaint triggers; the paint reads the palette and the count live
   useLayoutEffect(() => {
     const root = bodyRef.current;
     if (!root) return;
@@ -510,15 +561,27 @@ export function useMermaidBlocks(
       return cleanup;
     }
 
-    // Read live, never captured at render: the snapshot only schedules this.
+    // Read live, never captured at render: the snapshots only schedule this.
     const palette = readMermaidPalette();
+    const recovered = mermaidRecoveries();
+    // A provisional verdict from before the last recovery answers nothing any
+    // more: dropped, so the source is asked again when it is next painted.
+    for (const forSource of inst.verdicts.values())
+      for (const [key, entry] of forSource)
+        if ("recoveries" in entry && entry.recoveries !== recovered)
+          forSource.delete(key);
     const ask = (source: string, pal: MermaidPalette, entry: Entry) => {
       if (entry.state !== "pending") return;
       entry.asked = true;
       void requestDiagram(source, pal).then((verdict) => {
         const forSource = inst.verdicts.get(source);
         if (forSource?.get(pal.key) !== entry) return;
-        forSource.set(pal.key, verdict);
+        forSource.set(
+          pal.key,
+          verdict === PROVISIONAL_FAILURE
+            ? { state: "failed", recoveries: mermaidRecoveries() }
+            : verdict,
+        );
         if (inst.attached) setSettles((n) => n + 1);
       });
     };
@@ -570,8 +633,26 @@ export function useMermaidBlocks(
     };
     for (const block of inst.blocks.values()) {
       const entry = verdictOf(block.source);
+      // Untouched by a settle that walked nothing: it already shows this very
+      // drawing for this key.
+      if (
+        !rewalked &&
+        entry.state === "drawn" &&
+        block.shown &&
+        block.image === entry.image &&
+        block.imageKey === palette?.key
+      )
+        continue;
       if (entry.state === "drawn" && palette !== null)
-        showDiagram(inst, block, entry.image, palette.key, onImageError);
+        showDiagram(
+          inst,
+          block,
+          entry.image,
+          palette.key,
+          onImageError,
+          root,
+          rescueFocus,
+        );
       else if (entry.state === "failed") showFailed(block, root, rescueFocus);
       // Pending keeps the image the block shows unless that image's own key
       // failed (it broke): then plain code, no note, until the current key settles.
@@ -589,7 +670,7 @@ export function useMermaidBlocks(
         if (inst.attached) setSettles((n) => n + 1);
       }, wait);
     return cleanup;
-  }, [htmlProp, paletteKey, settles, streaming]);
+  }, [htmlProp, paletteKey, recoveries, settles, streaming]);
 
   // Every commit, not only the paint's: a toggle press reads the marking of
   // the latest render.

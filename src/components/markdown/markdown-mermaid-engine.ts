@@ -193,10 +193,12 @@ export function newMermaidRenderId(): string {
 }
 
 /** Removes what a render can leave on `<body>` itself: its own temp nodes, the
- *  fixed-id strays two diagram types append there, and any `<svg>` not among
- *  `before` (text measurement appends an id-less one and removes it only when
- *  it measured). Direct children only, since portals and toasts live beside
- *  them; those root in HTML elements, so a new `<svg>` there is mermaid's. */
+ *  fixed-id strays two diagram types append there, and any new `<svg>` (text
+ *  measurement appends an id-less one and removes it only when it measured).
+ *  Direct children only, since portals and toasts live beside them; those root
+ *  in HTML elements, so a new `<svg>` there is mermaid's. An element that was a
+ *  direct child of `<body>` before the render (in `before`) is kept, whatever
+ *  its id. */
 export function sweepMermaidLeftovers(
   id: string,
   before: ReadonlySet<Element>,
@@ -204,14 +206,16 @@ export function sweepMermaidLeftovers(
   const strays = new Set([`d${id}`, `i${id}`, "cy", "katex-temp"]);
   for (const child of Array.from(document.body.children))
     if (
-      strays.has(child.id) ||
-      (child.localName === "svg" && !before.has(child))
+      !before.has(child) &&
+      (strays.has(child.id) || child.localName === "svg")
     )
       child.remove();
 }
 
-/** How long a render may wait before it settles as failed: a bound on a render
- *  held by an await that never settles, not a CPU budget. A timer can't
+/** How long a render may wait before its request is answered as timed out
+ *  (provisionally failed); the render itself goes on, and later requests are
+ *  refused until it settles. A bound on a render held by an await that never
+ *  settles, not a CPU budget. A timer can't
  *  interrupt synchronous layout (mermaid's own size caps bound that), so it
  *  fires only while the render waits on the event loop; a render that finishes
  *  without waiting on a task is accepted however long its layout took. */
@@ -226,6 +230,10 @@ let chain: Promise<unknown> = Promise.resolve();
 // later `render` behind it, so requests fail at once until it settles.
 let stuck: Promise<string> | null = null;
 
+// How many renders past their bound have settled, and who hears of each.
+let recoveries = 0;
+const recoveryListeners = new Set<() => void>();
+
 /** A request refused unrun because an earlier render is past its bound: says
  *  nothing about its own source, so callers keep it out of any verdict cache. */
 export class MermaidBusyError extends Error {
@@ -234,6 +242,31 @@ export class MermaidBusyError extends Error {
     this.name = "MermaidBusyError";
   }
 }
+
+/** A render past its bound. `late` is that render itself, whose eventual
+ *  answer is a real one about the source. */
+export class MermaidTimeoutError extends Error {
+  readonly late: Promise<string>;
+  constructor(late: Promise<string>) {
+    super("Diagram took too long to draw");
+    this.name = "MermaidTimeoutError";
+    this.late = late;
+  }
+}
+
+/** Calls `listener` a task after each render past its bound has finished and
+ *  cleaned up, the earliest a refused or timed-out diagram can draw. By then
+ *  another render may already be under way. Returns the unsubscribe. */
+export function onMermaidRecovered(listener: () => void): () => void {
+  recoveryListeners.add(listener);
+  return () => {
+    recoveryListeners.delete(listener);
+  };
+}
+
+/** How many renders past their bound have settled, as `onMermaidRecovered`
+ *  last announced. */
+export const mermaidRecoveries = (): number => recoveries;
 
 const refuseDecode = () =>
   Promise.reject(new Error("Diagram images are not loaded"));
@@ -245,8 +278,9 @@ const refuseDecode = () =>
  * fails. Every caller still gets a real, working image (Base UI's avatar builds
  * one with `new window.Image()` and waits on its load events), except that its
  * `decode()` rejects for any image built through the page's `Image` while a
- * render runs, or for the rest of the session after a render that never
- * settles. The override sits on the instance, since the legacy factory
+ * render runs. It stays until the render itself settles, past its bound too:
+ * a late image node must still fail fast, or one unanswered URL keeps the
+ * engine stuck. The override sits on the instance, since the legacy factory
  * ignores a subclass prototype.
  * The request for the URL still leaves, as the Markdown image policy allows.
  */
@@ -260,6 +294,17 @@ function decodeRefusingImage(original: typeof Image): typeof Image {
   };
   DecodeRefusingImage.prototype = original.prototype;
   return DecodeRefusingImage as unknown as typeof Image;
+}
+
+/** Installs the stand-in; the returned restore puts the page's `Image` back
+ *  only while it still holds this stand-in, so it never undoes a newer value. */
+function standInForImage(): () => void {
+  const original = globalThis.Image;
+  const standIn = decodeRefusingImage(original);
+  globalThis.Image = standIn;
+  return () => {
+    if (globalThis.Image === standIn) globalThis.Image = original;
+  };
 }
 
 function loadMermaid(palette: MermaidPalette): Promise<Mermaid> {
@@ -295,9 +340,15 @@ async function renderNow(
       stuck = drawing;
       const settled = () => {
         if (stuck === drawing) stuck = null;
+        // A task later, so whatever answers the late render's own promise
+        // (the warm cache) has run before anyone asks again.
+        setTimeout(() => {
+          recoveries += 1;
+          for (const listener of Array.from(recoveryListeners)) listener();
+        }, 0);
       };
       drawing.then(settled, settled);
-      reject(new Error("Diagram took too long to draw"));
+      reject(new MermaidTimeoutError(drawing));
     }, MERMAID_RENDER_BOUND_MS);
   });
   try {
@@ -307,8 +358,9 @@ async function renderNow(
   }
 }
 
-/** One render in a hidden mount; everything it changed on the page is put back
- *  when the render itself settles, which may be after its bound. */
+/** One render in a hidden mount. When the render itself settles, which may be
+ *  after its bound, the mount is removed, strays are swept, and the `cy` ids
+ *  and the page's `Image` are put back. */
 async function draw(
   mermaid: Mermaid,
   source: string,
@@ -323,8 +375,7 @@ async function draw(
   const before = new Set<Element>(document.body.children);
   let id: string | null = null;
   let mount: HTMLDivElement | null = null;
-  const image = globalThis.Image;
-  globalThis.Image = decodeRefusingImage(image);
+  const restoreImage = standInForImage();
   try {
     id = newMermaidRenderId();
     mount = document.createElement("div");
@@ -356,10 +407,8 @@ async function draw(
     const result = await mermaid.render(id, source, mount);
     return result.svg;
   } finally {
-    globalThis.Image = image;
+    restoreImage();
     mount?.remove();
-    // Before the restore, so a restored direct child of `<body>` isn't swept as
-    // mermaid's own stray.
     if (id !== null) sweepMermaidLeftovers(id, before);
     for (const el of hidden)
       if (el.isConnected && !el.hasAttribute("id")) el.id = "cy";
