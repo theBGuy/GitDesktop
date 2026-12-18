@@ -1119,8 +1119,9 @@ describe("a hand-off re-armed before its frame under Top", () => {
     expect(document.activeElement).toBe(toggle());
   });
 
-  // The restore counts from its arm, which runs before its cache write, so a
-  // press after the first frame landed still counts against its claim.
+  // The restore takes the count of the hand-off it restores (its frame still
+  // pending at the arm, or the one that landed), never a count of its own, so
+  // a press after the first frame landed still counts against its claim.
   it.each([
     [
       "a press",

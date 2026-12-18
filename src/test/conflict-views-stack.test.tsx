@@ -986,17 +986,21 @@ describe("a jump in the conflict editor", () => {
     expect(scrollBy.mock.calls).toEqual([[{ top: -100, behavior: "instant" }]]);
   });
 
-  it("leaves the body still for a header wholly inside its viewport", async () => {
+  // The body's viewport spans 120 to 320 px and the header is 32 px tall, so
+  // the flush cases sit exactly on its top and bottom edges.
+  it.each([
+    ["flush with its top edge", 120],
+    ["inside it", 150],
+    ["flush with its bottom edge", 288],
+  ])("leaves the body still for a header %s", async (_where, headerTop) => {
     const user = userEvent.setup();
     const { next, headers, body } = await renderFileEditor(true);
     const scrollBy = vi.fn();
     body.scrollBy = scrollBy;
     vi.spyOn(body, "clientHeight", "get").mockReturnValue(200);
-    // The body's viewport spans 120 to 320 px; the first header spans 150 to
-    // 182 px.
     vi.spyOn(body, "getBoundingClientRect").mockReturnValue(rectAt(120, 200));
     vi.spyOn(headers[0], "getBoundingClientRect").mockReturnValue(
-      rectAt(150, 32),
+      rectAt(headerTop, 32),
     );
     await user.click(next);
     expect(document.activeElement).toBe(headers[0]);

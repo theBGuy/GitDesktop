@@ -497,7 +497,7 @@ test("the region header is focusable and carries its conflict ordinal", () => {
   pinHeader(read(VIEW), read(RESOLVE));
 });
 
-test("the landing helper focuses without scrolling and never scrolls into view", () => {
+test("the landing helper focuses with preventScroll and never calls scrollIntoView", () => {
   pinHelper(read(VIEW), read(RESOLVE));
 });
 

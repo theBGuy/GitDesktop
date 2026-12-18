@@ -259,13 +259,161 @@ describe("the collapse hand-off", () => {
 });
 
 // The toggle command, as a shortcut or a palette pick (which returns focus to
-// its opener first), claims for the strip only from inside the box or from
-// lost focus.
+// its opener first), claims for the strip from inside the box, from lost focus
+// or from a closing popup. Run with focus elsewhere, it takes focus for the
+// strip only when focus is lost as its frame lands (a control the user moved
+// to after the command, which the commit hid or unmounted).
 describe("a collapse by the toggle command", () => {
   const toggleBox = () =>
     act(() => {
       dispatchAction("toggle-comment-composer");
     });
+
+  /** Runs the command with focus outside and the flip held from the view,
+   *  runs `move` while the box still shows expanded, then lets it collapse. */
+  async function toggleThenMoveBeforeCommit(move: () => void) {
+    act(() => outside().focus());
+    const notifies = holdNotifies();
+    try {
+      toggleBox();
+      expect(notifies.count()).toBeGreaterThan(0);
+      expanded();
+      move();
+    } finally {
+      await notifies.release();
+    }
+    await waitFor(collapsed);
+  }
+
+  /** The collapse commit's blur of the hidden editor, as Chromium runs it:
+   *  jsdom ignores `blur()` on an element under `display: none`, so the test
+   *  lifts the `hidden` ancestor around it and puts it back. */
+  function blurHiddenFocus() {
+    const active = document.activeElement;
+    const box = active?.closest("[hidden]");
+    if (!(active instanceof HTMLElement) || !(box instanceof HTMLElement))
+      throw new Error("focus is not inside a hidden box");
+    act(() => {
+      box.hidden = false;
+      active.blur();
+      box.hidden = true;
+    });
+  }
+
+  // The commit hides the editor the press focused, dropping focus to <body>.
+  it("moves focus a press put in the editor before the commit to the peek strip", async () => {
+    renderComposer({ collapsed: false });
+    const blur = vi.spyOn(editor(), "blur");
+    const held = hold();
+    await toggleThenMoveBeforeCommit(() => press(editor()));
+    expect(blur).toHaveBeenCalled();
+    blurHiddenFocus();
+    expect(document.activeElement).toBe(document.body);
+    expect(held.count()).toBe(1);
+    held.run();
+    expect(document.activeElement).toBe(peek());
+  });
+
+  // Focus left on the hidden editor is lost though it is still connected (a
+  // browser that keeps it there until its next style pass).
+  it("moves focus left on the hidden editor to the peek strip", async () => {
+    renderComposer({ collapsed: false });
+    const held = hold();
+    const textarea = editor();
+    await toggleThenMoveBeforeCommit(() => press(textarea));
+    expect(document.activeElement).toBe(textarea);
+    expect(held.count()).toBe(1);
+    held.run();
+    expect(document.activeElement).toBe(peek());
+  });
+
+  // The commit unmounts the control a key moved focus to.
+  it.each([
+    ["the caret", () => caret()],
+    ["the submit", () => screen.getByRole("button", { name: "Comment" })],
+  ])(
+    "moves focus a key put on %s before the commit to the peek strip",
+    async (_what, control) => {
+      renderComposer({ collapsed: false });
+      const held = hold();
+      await toggleThenMoveBeforeCommit(() => {
+        const target = control();
+        fireEvent.keyDown(window, { key: "Tab" });
+        act(() => target.focus());
+        expect(document.activeElement).toBe(target);
+      });
+      expect(held.count()).toBe(1);
+      held.run();
+      expect(document.activeElement).toBe(peek());
+    },
+  );
+
+  it("returns focus a press put in the editor when the save is refused before the frame", async () => {
+    renderComposer({ collapsed: false });
+    const reject = rejectNextSave();
+    const held = hold();
+    await toggleThenMoveBeforeCommit(() => press(editor()));
+    blurHiddenFocus();
+    expect(document.activeElement).toBe(document.body);
+    await reject();
+    await waitFor(expanded);
+    expect(held.count()).toBe(2);
+    held.run();
+    expect(document.activeElement).toBe(editor());
+  });
+
+  // The frame claims only focus that is lost when it lands.
+  it("leaves focus moved outside after the commit stranded it, before the frame", async () => {
+    renderComposer({ collapsed: false });
+    const held = hold();
+    await toggleThenMoveBeforeCommit(() => press(editor()));
+    blurHiddenFocus();
+    expect(document.activeElement).toBe(document.body);
+    act(() => outside().focus());
+    expect(held.count()).toBe(1);
+    held.run();
+    expect(document.activeElement).toBe(outside());
+  });
+
+  it("leaves focus a key put on a composer action that survives the collapse", async () => {
+    renderComposer({
+      collapsed: false,
+      leadingActions: <button type="button">Close issue</button>,
+    });
+    const held = hold();
+    const action = screen.getByRole("button", { name: "Close issue" });
+    await toggleThenMoveBeforeCommit(() => {
+      fireEvent.keyDown(window, { key: "Tab" });
+      act(() => action.focus());
+    });
+    expect(document.activeElement).toBe(action);
+    expect(held.count()).toBe(1);
+    held.run();
+    expect(document.activeElement).toBe(action);
+  });
+
+  // Preview can render a focusable inline SVG; the stand-in is appended to
+  // the editor's box, which React leaves alone. jsdom gives a MathML element
+  // no blur, so that namespace has no case here.
+  it("calls blur on an SVG focused in the editor's box and moves focus to the peek strip", async () => {
+    renderComposer({ collapsed: false });
+    const box = document.getElementById(
+      caret().getAttribute("aria-controls") ?? "",
+    );
+    if (box === null) throw new Error("no editor box");
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("tabindex", "0");
+    box.append(svg);
+    act(() => svg.focus());
+    expect(document.activeElement).toBe(svg);
+    const blur = vi.spyOn(svg, "blur");
+    const held = hold();
+    toggleBox();
+    await waitFor(collapsed);
+    expect(blur).toHaveBeenCalled();
+    held.run();
+    expect(document.activeElement).toBe(peek());
+  });
 
   it("leaves focus on a control outside the composer", async () => {
     renderComposer({ collapsed: false });
@@ -316,8 +464,9 @@ describe("a collapse by the toggle command", () => {
     expect(document.activeElement).toBe(input);
   });
 
-  // The collapse's commit records that its frame claims nothing, so the
-  // expand's frame it replaced no longer arms an editor restore.
+  // The collapse's commit records a "none" frame, which claims only focus lost
+  // when it lands, so the expand's frame it replaced no longer arms an editor
+  // restore while focus is live outside.
   it("leaves focus outside when a collapse over a pending expand is refused", async () => {
     renderComposer({ collapsed: true });
     const held = hold();
