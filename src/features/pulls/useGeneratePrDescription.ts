@@ -493,5 +493,14 @@ export function useGeneratePrDescription(repoPath: string) {
     [runFromDiff],
   );
 
-  return { generate, generateFromDiff, cancel, generating, pickingLabels };
+  // `streaming` is the phase in which title and body still take chunks; the
+  // label pick after it never writes them.
+  return {
+    generate,
+    generateFromDiff,
+    cancel,
+    generating,
+    streaming,
+    pickingLabels,
+  };
 }

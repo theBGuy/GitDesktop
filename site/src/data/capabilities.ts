@@ -869,6 +869,11 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
+      "Mermaid flowcharts drawn in rendered Markdown — descriptions, comments, READMEs and Markdown previews show the diagram in your theme's colors; it opens in the image viewer, and its source stays one click away",
+  },
+  {
+    group: "Keyboard & Markdown",
+    label:
       "Collapsible comment box — reclaim reading space, actions stay docked",
   },
   {

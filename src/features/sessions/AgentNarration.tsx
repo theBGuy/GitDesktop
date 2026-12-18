@@ -111,9 +111,13 @@ function isFilePath(raw: string): boolean {
 export function AgentNarration({
   text,
   baseDir,
+  streaming = false,
 }: {
   text: string;
   baseDir: string;
+  /** The text may still change: a new or changed mermaid fence is held as
+   *  code until it can't, while one already drawn and unchanged stays drawn. */
+  streaming?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const openFile = useOpenFile();
@@ -191,7 +195,9 @@ export function AgentNarration({
       onAuxClick={onAuxClick}
       onKeyDown={onKeyDown}
     >
-      <Markdown className="px-0.5">{text}</Markdown>
+      <Markdown className="px-0.5" streaming={streaming}>
+        {text}
+      </Markdown>
     </div>
   );
 }

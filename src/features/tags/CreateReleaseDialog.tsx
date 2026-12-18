@@ -944,6 +944,7 @@ export function CreateReleaseDialog({
                 onChange={(v) => form.setFieldValue("notes", v)}
                 placeholder="What's changed… (or generate notes above)"
                 readOnly={isSubmitting}
+                streaming={aiNotes.generating}
                 fill
                 // No `rows`/`resize-y` in fill mode: the explicit floor plus
                 // `flex-1` set the height, and a manual drag fights the flex sizing.

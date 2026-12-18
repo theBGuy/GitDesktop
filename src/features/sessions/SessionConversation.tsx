@@ -316,10 +316,17 @@ function TurnView({
             baseDir={baseDir}
             editDiffBase={editDiffBase}
             editDiffLive={editDiffLive}
+            // Only "running" can still change the text: "committing" starts
+            // once the agent run has returned.
+            streaming={turn.status === "running"}
           />
         ) : turn.narration ? (
           // Reloaded session (segments are in-memory) or a whole-message agent.
-          <AgentNarration text={turn.narration} baseDir={baseDir} />
+          <AgentNarration
+            text={turn.narration}
+            baseDir={baseDir}
+            streaming={turn.status === "running"}
+          />
         ) : (
           !running &&
           turn.status !== "error" && (

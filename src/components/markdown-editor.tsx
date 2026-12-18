@@ -458,6 +458,7 @@ export function MarkdownEditor({
   mentions,
   attachments,
   hostedImages,
+  streaming = false,
   "aria-label": ariaLabel,
 }: {
   ref?: Ref<MarkdownEditorHandle>;
@@ -512,6 +513,9 @@ export function MarkdownEditor({
   /** Where Preview loads the draft's GitHub-hosted images from
    *  (hostedImagesFor). Omitted, Preview never calls the hosted loader. */
   hostedImages?: MarkdownHostedImages;
+  /** A generator is still writing the value, so Preview holds what only a
+   *  finished text may draw (see `Markdown`'s `streaming`). */
+  streaming?: boolean;
   "aria-label"?: string;
 }) {
   const [mode, setMode] = useState<"write" | "preview">("write");
@@ -1296,6 +1300,7 @@ export function MarkdownEditor({
             // repository; the text renders exactly as typed.
             <Markdown
               hostedImages={hostedImages}
+              streaming={streaming}
               stagedImages={
                 attachments
                   ? {

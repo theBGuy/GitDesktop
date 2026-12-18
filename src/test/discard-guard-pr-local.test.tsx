@@ -585,3 +585,43 @@ describe("New local pull request: a created draft stays created", () => {
     await settle();
   });
 });
+
+describe("New local pull request: Preview of a description the AI is still writing", () => {
+  const FENCE = "```";
+  const partial = `Parser fix\n\nIntro.\n\n${FENCE}mermaid\nflowchart LR\n  A --> B\n${FENCE}\n\nMore.`;
+  const preview = () =>
+    (dialog() as HTMLElement).querySelector(".markdown-body") as HTMLElement;
+
+  // Control: drop `streaming={generating}` from the Description field; first
+  // failure: the diagram's note shows while the run still writes.
+  it("holds a diagram fence as code until the run settles", async () => {
+    const held = deferred<void>();
+    vi.mocked(createAiClient).mockResolvedValue({
+      stream: () =>
+        (async function* () {
+          yield partial;
+          await held.promise;
+        })(),
+      testConnection: async () => ({ ok: true }),
+    } as never);
+    const { user } = await mount();
+    await user.click(inDialog().getByRole("button", { name: "Generate" }));
+    await waitFor(() =>
+      expect((bodyBox() as HTMLTextAreaElement).value).toContain("More."),
+    );
+    await user.click(
+      inDialog().getAllByRole("button", { name: "Preview", hidden: true })[0],
+    );
+    expect(preview().textContent).toContain("Intro.");
+    expect(preview().querySelector("pre[data-mermaid-source]")).not.toBeNull();
+    // No palette tokens in this document: a text the run no longer writes
+    // settles at once as a diagram that couldn't be drawn, so the hold shows
+    // as no note while paused and the note once the run settles.
+    expect(preview().querySelector("[data-mermaid-note]")).toBeNull();
+    expect(preview().querySelector("img")).toBeNull();
+    await act(async () => held.resolve());
+    await waitFor(() =>
+      expect(preview().querySelector("[data-mermaid-note]")).not.toBeNull(),
+    );
+  });
+});

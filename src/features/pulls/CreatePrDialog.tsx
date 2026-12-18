@@ -435,7 +435,7 @@ export function CreatePrDialog({
   const isGitLab = forge.data?.provider === "gitlab";
   const remoteLabel = providerLabel(forge.data?.provider);
   const prNoun = isGitLab ? "merge request" : "pull request";
-  const { generate, cancel, generating, pickingLabels } =
+  const { generate, cancel, generating, streaming, pickingLabels } =
     useGeneratePrDescription(repoPath);
   const aiEnabled = useAiEnabled();
   // Closing mid-generation never cancels the run (a confirmed discard does):
@@ -2221,6 +2221,9 @@ export function CreatePrDialog({
                   hostedImages={descHostedImages}
                   rows={7}
                   readOnly={isSubmitting}
+                  // The body is final once the stream ends: a label pick after
+                  // it leaves the text alone, so its diagrams may draw.
+                  streaming={streaming}
                   longForm
                   expand={expand.editor}
                   textareaClassName="ph-no-capture"
