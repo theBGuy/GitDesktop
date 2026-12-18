@@ -7,7 +7,13 @@ import { REVIEW_CONTEXT_SIZES } from "@/lib/ai/review-context-size";
 import { REVIEW_EFFORTS } from "@/lib/ai/review-effort";
 import { REVIEW_TIMEOUTS } from "@/lib/ai/review-timeout";
 import type { AiSettings } from "@/lib/ai/types";
-import { DEFAULT_SIDEBAR_TABS, healSidebarTabs } from "@/lib/sidebar-tabs";
+import {
+  DEFAULT_SIDEBAR_TAB_POSITION,
+  DEFAULT_SIDEBAR_TABS,
+  healSidebarTabNames,
+  healSidebarTabPosition,
+  healSidebarTabs,
+} from "@/lib/sidebar-tabs";
 import type { ThemeSetting } from "@/lib/theme";
 import { healZoom, ZOOM_DEFAULT } from "@/lib/zoom/steps";
 import type {
@@ -211,6 +217,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   diffFileListCollapsed: false,
   sidebarCollapsed: false,
   sidebarTabs: DEFAULT_SIDEBAR_TABS,
+  sidebarTabPosition: DEFAULT_SIDEBAR_TAB_POSITION,
+  sidebarTabNames: true,
   bitbucketTokenExpiresAt: null,
 };
 
@@ -384,11 +392,11 @@ export function healNotifications(saved: unknown): NotificationSettings {
  * value simply rides the next natural settings write.
  *
  * Deliberately not healed: terminal / terminalPath / externalEditor (their own custom
- * sentinels), syntaxMap (user-defined language ids), hotkeys, and MCP server scopes,
- * whose membership is only known at runtime; plus agentImageProviders, which is
- * statically enumerable but validated where it is consumed (render_dockerfile refuses
- * an agent it has no package for) and rendered by no picker, so a stray entry sits
- * inert in the file.
+ * sentinels), syntaxMap (user-defined language ids), hotkeys' entries (only their
+ * container's shape is healed), and MCP server scopes, whose membership is only
+ * known at runtime; plus agentImageProviders, which is statically enumerable but
+ * validated where it is consumed (render_dockerfile refuses an agent it has no
+ * package for) and rendered by no picker, so a stray entry sits inert in the file.
  */
 function healEnumerated(settings: AppSettings): AppSettings {
   // Destructured out because an off-list agent must heal to ABSENT — that absence is
@@ -434,6 +442,8 @@ function healEnumerated(settings: AppSettings): AppSettings {
     theme: pick(settings.theme, THEMES, DEFAULT_SETTINGS.theme),
     zoom: healZoom(settings.zoom),
     sidebarTabs: healSidebarTabs(settings.sidebarTabs),
+    sidebarTabPosition: healSidebarTabPosition(settings.sidebarTabPosition),
+    sidebarTabNames: healSidebarTabNames(settings.sidebarTabNames),
     diffViewMode: pick(
       settings.diffViewMode,
       DIFF_VIEW_MODES,
@@ -457,6 +467,14 @@ function healEnumerated(settings: AppSettings): AppSettings {
       EDIT_HISTORY_ORDERS,
       DEFAULT_SETTINGS.editHistoryOrder,
     ),
+    // Every hotkeys reader keys into the map by action id, and a container that is
+    // no plain object holds no id-to-binding pair, so substituting {} loses nothing.
+    hotkeys:
+      typeof settings.hotkeys === "object" &&
+      settings.hotkeys !== null &&
+      !Array.isArray(settings.hotkeys)
+        ? settings.hotkeys
+        : {},
     // A corrupt container is passed through, never substituted: every writer in the
     // serialized RMW chain re-reads through loadSettings, so a stand-in [] would
     // persist on the next unrelated write and destroy whatever definitions the shape

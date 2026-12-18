@@ -96,6 +96,10 @@ const PICK: SidebarTabs = ["compare", "tags", "tasks"];
 /** What disk holds. */
 let stored: AppSettings;
 
+// jsdom lays nothing out, so it has no scrollIntoView for the bar's reveal of
+// the open tab.
+Element.prototype.scrollIntoView ??= () => undefined;
+
 beforeEach(() => {
   stored = { ...structuredClone(DEFAULT_SETTINGS), sidebarCollapsed: false };
   vi.mocked(loadSettings).mockReset();

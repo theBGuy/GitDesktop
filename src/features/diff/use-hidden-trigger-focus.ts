@@ -36,13 +36,19 @@ export function useHiddenTriggerFocus(): {
  * it counting. `heldFocusRef` narrows it to the true -> false edge while the
  * leaving control held focus (the caller keeps the flag), so an edge the user
  * didn't cause from that control never pulls focus off `<body>`.
+ * `afterCommit` lands a microtask after the swap's commit, checking `<body>`
+ * then: a composite item the same commit mounts (a Base UI `TabsList`
+ * trigger) learns its roving index only after that commit, and one focused
+ * sooner takes none, leaving its composite with no tab stop.
  */
 export function useFocusOnControlsSwap(
   active: boolean | string,
   controlsRef: RefObject<HTMLElement | null>,
   heldFocusRef?: RefObject<boolean>,
+  options?: { afterCommit?: boolean },
 ) {
   const prevRef = useRef(active);
+  const afterCommit = options?.afterCommit ?? false;
   useLayoutEffect(() => {
     if (prevRef.current === active) return;
     prevRef.current = active;
@@ -51,6 +57,13 @@ export function useFocusOnControlsSwap(
       heldFocusRef.current = false;
       if (active || !held) return;
     }
+    if (afterCommit) {
+      queueMicrotask(() => {
+        if (document.activeElement === document.body)
+          controlsRef.current?.focus();
+      });
+      return;
+    }
     if (document.activeElement === document.body) controlsRef.current?.focus();
-  }, [active, controlsRef, heldFocusRef]);
+  }, [active, controlsRef, heldFocusRef, afterCommit]);
 }

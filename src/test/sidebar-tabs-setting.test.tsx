@@ -1,6 +1,7 @@
-// The sidebarTabs setting: outside the bulk settings form, and applied through
-// a field-only patch whose failure restores only that field, and only while no
-// newer apply has started.
+// The sidebarTabs, sidebarTabPosition and sidebarTabNames settings: outside the
+// bulk settings form, and applied through a field-only patch whose failure
+// restores only that field. The sidebarTabs suite also pins overlapping writes:
+// an older write's failure leaves a newer pick in place, pending or landed.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
@@ -14,8 +15,13 @@ import {
 } from "@/lib/settings/api";
 import { settingsKeys } from "@/lib/settings/queries";
 import {
+  useApplySidebarTabNames,
+  useApplySidebarTabPosition,
   useApplySidebarTabs,
+  useSidebarTabNames,
+  useSidebarTabPosition,
   useSidebarTabs,
+  useToggleSidebarTabPosition,
 } from "@/lib/settings/sidebar-tabs";
 import { pickSidebarTab, type SidebarTabs } from "@/lib/sidebar-tabs";
 import { toastError } from "@/lib/toast";
@@ -259,5 +265,144 @@ describe("the sidebarTabs setting", () => {
     expect(cached()?.sidebarTabs).toEqual(ISSUES);
     await act(async () => rejects[1](new Error("disk")));
     expect(cached()?.sidebarTabs).toEqual(["changes", "history", "pulls"]);
+  });
+});
+
+function setupPlacement() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  const hook = renderHook(
+    () => ({
+      position: useSidebarTabPosition(),
+      names: useSidebarTabNames(),
+      applyPosition: useApplySidebarTabPosition(),
+      togglePosition: useToggleSidebarTabPosition(),
+      applyNames: useApplySidebarTabNames(),
+    }),
+    { wrapper },
+  );
+  const cached = () => client.getQueryData<AppSettings>(settingsKeys.settings);
+  return { client, cached, ...hook };
+}
+
+describe("the sidebarTabPosition and sidebarTabNames settings", () => {
+  it.each(["sidebarTabPosition", "sidebarTabNames"])(
+    "%s stays out of the bulk settings form",
+    (field) => {
+      expect(field in toDraft(DEFAULT_SETTINGS)).toBe(false);
+      expect(field in settingsFormOpts.defaultValues).toBe(false);
+    },
+  );
+
+  it("reads top with names until settings load", () => {
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise<never>(() => undefined),
+    );
+    const { result } = setupPlacement();
+    expect(result.current.position).toBe("top");
+    expect(result.current.names).toBe(true);
+    expect(result.current.togglePosition()).toBeNull();
+    expect(saveSettingsPatch).not.toHaveBeenCalled();
+  });
+
+  it("an older settings file with neither field reads top with names", async () => {
+    const {
+      sidebarTabPosition: _p,
+      sidebarTabNames: _n,
+      ...older
+    } = DEFAULT_SETTINGS;
+    stored = structuredClone(older) as AppSettings;
+    const { result, cached } = setupPlacement();
+    await waitFor(() => expect(cached()).toBeDefined());
+    expect(result.current.position).toBe("top");
+    expect(result.current.names).toBe(true);
+  });
+
+  it("each writes only its field, and nothing for an equal value", async () => {
+    const { result, cached } = setupPlacement();
+    await waitFor(() => expect(cached()).toBeDefined());
+    act(() => result.current.applyPosition("top"));
+    act(() => result.current.applyNames(true));
+    expect(saveSettingsPatch).not.toHaveBeenCalled();
+    act(() => result.current.applyPosition("side"));
+    await waitFor(() => expect(result.current.position).toBe("side"));
+    // A re-press of the selected position writes nothing.
+    act(() => result.current.applyPosition("side"));
+    act(() => result.current.applyNames(false));
+    await waitFor(() => expect(result.current.names).toBe(false));
+    await waitFor(() =>
+      expect(vi.mocked(saveSettingsPatch).mock.calls).toEqual([
+        [{ sidebarTabPosition: "side" }],
+        [{ sidebarTabNames: false }],
+      ]),
+    );
+    await waitFor(() => expect(stored.sidebarTabPosition).toBe("side"));
+    expect(stored.sidebarTabNames).toBe(false);
+  });
+
+  it("the toggle flips the cached position through the same writer", async () => {
+    const { result, cached } = setupPlacement();
+    await waitFor(() => expect(cached()).toBeDefined());
+    let written: string | null = null;
+    act(() => {
+      written = result.current.togglePosition();
+    });
+    expect(written).toBe("side");
+    expect(cached()?.sidebarTabPosition).toBe("side");
+    // Read from the cache at call time, so a second press flips back.
+    act(() => {
+      written = result.current.togglePosition();
+    });
+    expect(written).toBe("top");
+    await waitFor(() =>
+      expect(vi.mocked(saveSettingsPatch).mock.calls).toEqual([
+        [{ sidebarTabPosition: "side" }],
+        [{ sidebarTabPosition: "top" }],
+      ]),
+    );
+    await waitFor(() => expect(stored.sidebarTabPosition).toBe("top"));
+  });
+
+  it("a rejected position write restores only the position", async () => {
+    const { client, result, cached } = setupPlacement();
+    await waitFor(() => expect(cached()).toBeDefined());
+    vi.mocked(saveSettingsPatch).mockRejectedValueOnce(new Error("disk"));
+    act(() => result.current.applyPosition("side"));
+    expect(cached()?.sidebarTabPosition).toBe("side");
+    // Another field written between the pick and the rejection survives.
+    act(() => {
+      client.setQueryData<AppSettings>(settingsKeys.settings, (s) =>
+        s === undefined ? s : { ...s, theme: "dark", sidebarTabNames: false },
+      );
+    });
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    await waitFor(() => expect(cached()?.sidebarTabPosition).toBe("top"));
+    expect(cached()?.theme).toBe("dark");
+    expect(cached()?.sidebarTabNames).toBe(false);
+    expect(result.current.position).toBe("top");
+  });
+
+  it("a rejected names write restores only the names option", async () => {
+    const { client, result, cached } = setupPlacement();
+    await waitFor(() => expect(cached()).toBeDefined());
+    vi.mocked(saveSettingsPatch).mockRejectedValueOnce(new Error("disk"));
+    act(() => result.current.applyNames(false));
+    expect(cached()?.sidebarTabNames).toBe(false);
+    act(() => {
+      client.setQueryData<AppSettings>(settingsKeys.settings, (s) =>
+        s === undefined
+          ? s
+          : { ...s, theme: "dark", sidebarTabPosition: "side" },
+      );
+    });
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    await waitFor(() => expect(cached()?.sidebarTabNames).toBe(true));
+    expect(cached()?.theme).toBe("dark");
+    expect(cached()?.sidebarTabPosition).toBe("side");
+    expect(result.current.names).toBe(true);
   });
 });

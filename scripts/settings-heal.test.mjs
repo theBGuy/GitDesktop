@@ -329,6 +329,46 @@ const BRANCH_CHECKS = {
     assertIdempotent(heal, { sidebarTabs: saved });
     assertSeedEqualsReread(heal, { ...heal(null), sidebarTabs: saved });
   },
+  "an unreadable sidebar tab position heals to top": (heal) => {
+    assert.equal(DEFAULT_SETTINGS.sidebarTabPosition, "top");
+    for (const junk of [undefined, null, "left", "Side", "", 1, true, {}, []])
+      assert.equal(
+        heal({ sidebarTabPosition: junk }).sidebarTabPosition,
+        "top",
+        JSON.stringify(junk),
+      );
+    assert.equal(
+      heal({ sidebarTabPosition: "side" }).sidebarTabPosition,
+      "side",
+    );
+    assertIdempotent(heal, { sidebarTabPosition: "side" });
+  },
+  "a non-boolean sidebar tab names value heals to true": (heal) => {
+    assert.equal(DEFAULT_SETTINGS.sidebarTabNames, true);
+    for (const junk of [undefined, null, "false", 0, "", {}, []])
+      assert.equal(
+        heal({ sidebarTabNames: junk }).sidebarTabNames,
+        true,
+        JSON.stringify(junk),
+      );
+    assert.equal(heal({ sidebarTabNames: false }).sidebarTabNames, false);
+    assertIdempotent(heal, { sidebarTabNames: false });
+  },
+  "a hotkeys container that is no plain object heals to empty; entries stay": (
+    heal,
+  ) => {
+    for (const junk of [undefined, null, 0, "mod+1", true, [], ["mod+1"]])
+      assert.deepEqual(
+        heal({ hotkeys: junk }).hotkeys,
+        {},
+        JSON.stringify(junk),
+      );
+    // Entries are not healed: a stray value reaches the resolver as stored.
+    const stored = { "go-back": "mod+1", "go-forward": null, "tab-tags": 7 };
+    assert.deepEqual(heal({ hotkeys: stored }).hotkeys, stored);
+    assertIdempotent(heal, { hotkeys: null });
+    assertSeedEqualsReread(heal, { ...heal(null), hotkeys: stored });
+  },
 };
 
 for (const [name, check] of Object.entries(BRANCH_CHECKS)) {
@@ -377,6 +417,27 @@ const BRANCH_MUTANTS = {
   // An unhealed triple keeps every junk value.
   "sidebar tabs heal to the default unless three distinct known tabs": [
     ["healSidebarTabs(settings.sidebarTabs)", "settings.sidebarTabs"],
+  ],
+  // An unhealed position keeps every junk value.
+  "an unreadable sidebar tab position heals to top": [
+    [
+      "healSidebarTabPosition(settings.sidebarTabPosition)",
+      "settings.sidebarTabPosition",
+    ],
+  ],
+  // An unhealed names value keeps every non-boolean.
+  "a non-boolean sidebar tab names value heals to true": [
+    [
+      "healSidebarTabNames(settings.sidebarTabNames)",
+      "settings.sidebarTabNames",
+    ],
+  ],
+  // An unhealed container keeps a null, a primitive or an array.
+  "a hotkeys container that is no plain object heals to empty; entries stay": [
+    [
+      "        ? settings.hotkeys\n        : {},",
+      "        ? settings.hotkeys\n        : settings.hotkeys,",
+    ],
   ],
 };
 

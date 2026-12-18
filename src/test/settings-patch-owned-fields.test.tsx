@@ -493,6 +493,8 @@ const DISK_FLIPPED: Pick<AppSettings, PatchOwned> = {
   theme: "dark",
   sidebarTabs: ["compare", "tags", "tasks"],
   sidebarCollapsed: true,
+  sidebarTabPosition: "side",
+  sidebarTabNames: false,
   commentComposerCollapsed: true,
   zoom: 1.5,
   editHistoryOrder: "oldest-first",
@@ -504,12 +506,14 @@ const DISK_FLIPPED: Pick<AppSettings, PatchOwned> = {
 };
 
 describe("the merged save and the Settings draft", () => {
-  it("owns exactly the eleven fields the optimistic writers write", () => {
+  it("owns exactly the thirteen fields the optimistic writers write", () => {
     expect([...PATCH_OWNED_SETTINGS].sort()).toEqual(
       [
         "theme",
         "sidebarTabs",
         "sidebarCollapsed",
+        "sidebarTabPosition",
+        "sidebarTabNames",
         "commentComposerCollapsed",
         "zoom",
         "editHistoryOrder",

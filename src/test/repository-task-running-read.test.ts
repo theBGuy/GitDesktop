@@ -85,29 +85,32 @@ vi.mock("@/features/repository/WorktreeRemovalBanner", stub);
 const A = "C:/Repos/A";
 const B = "C:/Repos/B";
 
-/** The More control of the mode shown: the collapsed rail's button, or the
- *  expanded tab strip's. */
-function moreButton(): HTMLElement {
-  if (!sidebar.collapsed) {
-    // Named for the open tab while that tab is in More, so found by its menu.
-    const more = within(screen.getByRole("tablist"))
-      .getAllByRole("button")
-      .find((b) => b.getAttribute("aria-haspopup") === "menu");
-    if (!more) throw new Error("no More button");
-    return more;
-  }
+/** The collapsed bar's button for a tab. */
+function barButton(tab: string): HTMLElement {
   const nav = screen.getByRole("navigation", { name: "Repository tabs" });
-  const more = nav.querySelector('[data-rail-tab="more"]');
-  if (!(more instanceof HTMLElement)) throw new Error("no More button");
+  const button = nav.querySelector(`[data-rail-tab="${tab}"]`);
+  if (!(button instanceof HTMLElement)) throw new Error(`no ${tab} button`);
+  return button;
+}
+
+/** The control the Tasks tab sits behind in the mode shown: the collapsed
+ *  bar's Tasks button, or the expanded tab strip's More. */
+function tasksControl(): HTMLElement {
+  if (sidebar.collapsed) return barButton("tasks");
+  // Named for the open tab while that tab is in More, so found by its menu.
+  const more = within(screen.getByRole("tablist"))
+    .getAllByRole("button")
+    .find((b) => b.getAttribute("aria-haspopup") === "menu");
+  if (!more) throw new Error("no More button");
   return more;
 }
 
-/** What More shows of a running task: its dot and its title. */
+/** What that control shows of a running task: its dot and its title. */
 function indicator(): { dot: boolean; title: string | null } {
-  const more = moreButton();
+  const control = tasksControl();
   return {
-    dot: more.querySelector("span.rounded-full") !== null,
-    title: more.getAttribute("title"),
+    dot: control.querySelector("span.rounded-full") !== null,
+    title: control.getAttribute("title"),
   };
 }
 
@@ -139,16 +142,20 @@ function showTab(tab: "insights" | "tasks") {
   });
 }
 
+// jsdom lays nothing out, so it has no scrollIntoView for the bar's reveal of
+// the open tab.
+Element.prototype.scrollIntoView ??= () => undefined;
+
 afterEach(() => {
   cleanup();
   setRun(null);
 });
 
 describe.each([
-  ["collapsed rail", true, "Insights — a task is running", "Insights"],
+  ["collapsed bar", true, "Tasks — a task is running", "Tasks"],
   ["expanded tab strip", false, "A task is running", null],
 ])("RepositoryView's %s", (_mode, collapsed, runningTitle, idleTitle) => {
-  it("marks More while the open folder runs a task, off the Tasks tab only", () => {
+  it("marks the Tasks control while the open folder runs a task, off the Tasks tab only", () => {
     sidebar.collapsed = collapsed;
     act(() => {
       useUiStore.setState({
@@ -165,8 +172,9 @@ describe.each([
         createElement(RepositoryView),
       ),
     );
-    // A tab outside the row is showing, so More stands for it.
-    if (collapsed) expect(moreButton()).toHaveAttribute("aria-current", "page");
+    // A tab outside the row is showing; the bar marks its own button.
+    if (collapsed)
+      expect(barButton("insights")).toHaveAttribute("aria-current", "page");
     const idle = { dot: false, title: idleTitle };
     expect(indicator()).toEqual(idle);
 

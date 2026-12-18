@@ -1,10 +1,12 @@
-// App's `cycle-theme` handler toasts only a theme it actually wrote.
+// App's settings palette actions: `cycle-theme` toasts only a theme it
+// actually wrote, and `toggle-sidebar-tab-position` flips the saved position.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
 import { dispatchAction } from "@/lib/hotkeys/handler-registry";
+import { ACTIONS, resolveDefaultBinding } from "@/lib/hotkeys/registry";
 import {
   type AppSettings,
   DEFAULT_SETTINGS,
@@ -218,5 +220,52 @@ describe("cycle-theme", () => {
     });
     expect(vi.mocked(saveSettingsPatch)).not.toHaveBeenCalled();
     expect(vi.mocked(toast.success)).not.toHaveBeenCalled();
+  });
+});
+
+describe("toggle-sidebar-tab-position", () => {
+  it("flips the saved position and writes only that field", async () => {
+    await mountLoaded();
+    act(() => {
+      dispatchAction("toggle-sidebar-tab-position");
+    });
+    await waitFor(() => expect(stored.sidebarTabPosition).toBe("side"));
+    expect(vi.mocked(saveSettingsPatch).mock.calls).toEqual([
+      [{ sidebarTabPosition: "side" }],
+    ]);
+    act(() => {
+      dispatchAction("toggle-sidebar-tab-position");
+    });
+    await waitFor(() => expect(stored.sidebarTabPosition).toBe("top"));
+    expect(vi.mocked(saveSettingsPatch).mock.lastCall).toEqual([
+      { sidebarTabPosition: "top" },
+    ]);
+  });
+
+  it("writes nothing while settings are still loading", async () => {
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise<AppSettings>(() => undefined),
+    );
+    mountApp();
+    await screen.findByTestId("welcome");
+    let ran = false;
+    act(() => {
+      ran = dispatchAction("toggle-sidebar-tab-position");
+    });
+    expect(ran).toBe(true);
+    // A write would reach the save only after the mutation's awaited onMutate.
+    await act(async () => {
+      for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(client.isMutating()).toBe(0);
+    expect(client.getMutationCache().getAll()).toEqual([]);
+    expect(vi.mocked(saveSettingsPatch)).not.toHaveBeenCalled();
+  });
+
+  it("ships unbound on every platform: a palette-only action", () => {
+    const action = ACTIONS.find((a) => a.id === "toggle-sidebar-tab-position");
+    if (action === undefined) throw new Error("no position action");
+    for (const mac of [true, false])
+      expect(resolveDefaultBinding(action, mac), `mac=${mac}`).toBeNull();
   });
 });

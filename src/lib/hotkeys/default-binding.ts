@@ -16,15 +16,27 @@ export function defaultBindingOf(action: {
  * override wins (null = explicitly unbound); otherwise its default, except that
  * a default yields, reading as unassigned, when another current action's
  * non-null override holds the same chord. An override stored under an id that
- * is no current action shadows nothing.
+ * is no current action shadows nothing, and one that is neither a string nor
+ * null counts as absent, as does a container that is no plain object: the
+ * settings file is hand-editable and the map's entries are not healed, while
+ * every resolved binding must be a string or null (the formatting helpers need
+ * a string).
  */
 export function effectiveBindings(
   overrides: Readonly<Record<string, string | null>> | undefined,
 ): Map<ActionId, string | null> {
-  const own = (id: string): string | null | undefined =>
-    overrides !== undefined && Object.hasOwn(overrides, id)
-      ? overrides[id]
-      : undefined;
+  const table: unknown = overrides;
+  const own = (id: string): string | null | undefined => {
+    if (
+      typeof table !== "object" ||
+      table === null ||
+      Array.isArray(table) ||
+      !Object.hasOwn(table, id)
+    )
+      return undefined;
+    const value: unknown = (table as Record<string, unknown>)[id];
+    return typeof value === "string" || value === null ? value : undefined;
+  };
   const overridden = new Set<string>();
   for (const action of ACTIONS) {
     const override = own(action.id);

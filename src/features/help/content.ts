@@ -59,7 +59,8 @@ A few things to know up front:
 - **Make it yours.** Pick a theme (**System**, **Light**, **Dark**, or a softer
   **Slate** that's easier on the eyes) in **Settings → Appearance**, or cycle
   themes from the command palette ({{kbd:command-palette}}). Choose which three tabs
-  sit in the repository sidebar's row, and in what order, under **Sidebar tabs**.
+  lead the repository sidebar, and in what order, under **Sidebar tabs**, and whether
+  its tabs sit in a row on top or in a bar down the side.
 {{ai}}- **AI is optional.** Commit messages, PR descriptions, reviews, CI debugging, and
   agent sessions can use Anthropic, OpenAI, Google AI Studio, OpenRouter, Ollama
   (local or cloud), an OpenAI-compatible endpoint, or the Claude Code / Codex /
@@ -93,15 +94,29 @@ holds the rest (to start, **Actions**, {{ai}}**Agent**, {{/ai}}**Code TODOs**,
 **Tags**, and **Tasks**), each showing its shortcut when it has one. When the open tab
 isn't in the row, the More button shows its name, so the sidebar always says where you
 are. **Customize tabs…** at the bottom of the More menu goes straight to the setting.
-A repository opens on the first tab in the row, unless GitDesktop remembers where you
-left it; opening a pull request, issue, run or task still takes you to its own tab.
+
+Set **Position** to **Side** in the same setting and the tabs leave the row for a bar
+down the sidebar's left edge: your chosen tabs first under **Pinned**, then every other
+tab in its group (**Repository**, **Collaborate**, **Automation**, and **Code health**),
+each one click away, with **Customize** at the foot. Turn off **Show tab names** for a
+slim icon bar; in a narrow window the bar switches to icons on its own. *Switch the
+sidebar tab position between top and side* in the command palette flips between the two.
+A repository opens on the first of your three tabs, unless GitDesktop remembers where
+you left it; opening a pull request, issue, run or task still takes you to its own tab.
+If that first tab is hidden along with AI features, the first of **Changes**,
+**History** and **Pull Requests** that isn't one of your three takes its place.
 
 The lists those tabs open (by default changes, commits, pull requests) fill the
 **sidebar** down the left. It narrows as you narrow the window, and collapses to a strip
-of tab icons: use the button at the end of the tab row, {{kbd:toggle-sidebar}}, or the
-command palette. Collapsed, that same button sits at the top of the icon strip, the
-detail pane takes the full width, and the icons still switch tabs; your filters,
-selections, and scroll position are all where you left them when you expand it again.
+of tab icons: use the button at the end of the tab row (at the top of the bar when the
+tabs are on the side), {{kbd:toggle-sidebar}}, or the command palette. Collapsed, that
+same button sits at the top of the icon strip and the detail pane takes the rest of the
+width. The strip lists every tab, your chosen tabs first and the rest in their groups,
+with the **Customize sidebar tabs** button at the foot. Selecting any of your chosen
+tabs switches to it and keeps the sidebar collapsed; any other tab also reopens the
+sidebar. {{key:up}} and {{key:down}} move along the strip without switching tabs, and
+{{key:enter}} or {{key:space}} opens the one you land on. Your filters, selections, and
+scroll position are all where you left them when you expand it again.
 
 Switch tabs with the number keys ({{kbd:tab-changes}} through {{kbd:tab-insights}}; see
 *Keyboard & navigation*). Issues, Discussions, Actions, and Tags need \`gh\` and a
@@ -137,13 +152,13 @@ location{{ai}}, as do its automations and MCP server settings{{/ai}}.
 
 Keep the repositories you're working in as **tabs** in a strip above every screen, the
 welcome screen included. The strip appears with your first tab and goes when you close the
-last one. Click a tab to open its repository where you left it (after a restart, on the
-first tab in the sidebar's row); a click on the tab you're on does nothing in the
-repository itself, and from **My work**, **Settings** or another screen takes you back to
-it. Step through your tabs with {{kbd:next-repo-tab}} and {{kbd:previous-repo-tab}}; they
-wrap around at the ends, and from a repository without a tab they go to the first or the
-last tab. *Go to repository tab 1* to *9* are in the command palette, ready for a key of
-your own.
+last one. Click a tab to open its repository where you left it or, after a restart, on
+the first of your three sidebar tabs (see *Finding your way around*); a click on the
+tab you're on does nothing in the repository itself, and from **My work**, **Settings** or
+another screen takes you back to it. Step through your tabs with {{kbd:next-repo-tab}}
+and {{kbd:previous-repo-tab}}; they wrap around at the ends, and from a repository
+without a tab they go to the first or the last tab. *Go to repository tab 1* to *9* are
+in the command palette, ready for a key of your own.
 
 **Adding tabs.** **+** at the end of the strip opens your repository list, and the one you
 pick opens in a new tab; one that already has a tab switches to it. A repository's
@@ -187,9 +202,10 @@ too. A repository without a tab starts its lists at the top and on the default f
 each time it opens (**Open**, no searches or picks, archived local pull requests and
 issues hidden), apart from the **Mine** rows and the **Needs review** grouping each
 repository remembers (see *GitHub PRs*). Your tabs and their order are kept across
-restarts, and after a restart each repository tab opens its repository on the first tab
-in the sidebar's row, in the checkout it last used, its lists back at the top and on those
-starting filters. At launch nothing opens until you pick a tab.
+restarts, and after a restart each repository tab opens its repository on the first
+of your three sidebar tabs (see *Finding your way around*), in the checkout it last
+used, its lists back at the top and on those starting filters. At launch nothing opens
+until you pick a tab.
 
 **What a tab you aren't on shows.** A tab you aren't on keeps watching its repository, in
 the checkout it would open in. A number shows how many files have changed there (staged,
@@ -5317,12 +5333,17 @@ Sections:
   project boards, tables and roadmaps), {{key:mod}}+scroll scrolls the list
   instead, so you can keep adding to a selection. While *Zoom in* keeps its default
   shortcut, the plus key ({{key:mod++}}, numpad included) zooms in too, unless you
-  bind that key to another action. **Sidebar tabs** picks the three tabs in the
-  repository sidebar's row with the **First**, **Second**, and **Third** pickers; the
-  other tabs stay in the More ▾ menu, and each keeps its shortcut wherever it sits.
-  Picking a tab that's already in another slot swaps the two, and **Reset** returns to
-  Changes, History, and Pull Requests. *Customize sidebar tabs* in the command palette
-  opens it.
+  bind that key to another action. **Sidebar tabs** sets the repository sidebar's
+  tabs. **Position** is **Top**, a row above the list, or **Side**, a bar down the
+  sidebar's left edge that lists your chosen tabs first and every other tab in groups
+  (*Switch the sidebar tab position between top and side* in the command palette
+  flips it). **Show tab names** puts each tab's name beside its icon in that bar while
+  the sidebar is open, and applies only on the side; in a narrow window the bar shows
+  icons only. The **First**, **Second**, and **Third** pickers choose the three tabs
+  that lead: in the row the other tabs stay in the More ▾ menu, and on the side they
+  follow in groups. Each tab keeps its shortcut wherever it sits. Picking a tab that's
+  already in another slot swaps the two, and **Reset** returns the pickers to Changes,
+  History, and Pull Requests. *Customize sidebar tabs* in the command palette opens it.
 {{ai}}- **AI** — providers, models, keys, instructions, and agent-session defaults: the
   default agent, isolation (worktree / container), and the container image.
 - **Slash commands** — manage built-in and custom agent commands.
