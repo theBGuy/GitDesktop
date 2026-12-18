@@ -364,15 +364,20 @@ function controlOf(block: Block, el: Element | null): FocusControl {
 
 /** Where focus that `control` held goes once a mutation removed it, in order:
  *  a source to the block's current `pre` while that stands in the document as
- *  code, a source or a diagram to the diagram while the image viewer's marks
- *  make it focusable, then the button. */
+ *  code, then to that `pre`'s first descendant carrying a `tabindex` attribute
+ *  (a body's raw HTML can give the inner `code` the only tab stop; read without
+ *  layout, so it can't see focusability any other way), a source or a diagram
+ *  to the diagram while the image viewer's marks make it focusable, then the
+ *  button. */
 function successors(block: Block, control: FocusControl): (Element | null)[] {
   const asCode = !block.shown || block.view === "source";
   const viewerImage = block.img?.hasAttribute("data-lightbox")
     ? block.img
     : null;
+  const sourceAsCode = control === "source" && asCode;
   return [
-    control === "source" && asCode ? block.pre : null,
+    sourceAsCode ? block.pre : null,
+    sourceAsCode ? block.pre.querySelector("[tabindex]") : null,
     control === "button" ? null : viewerImage,
     block.button,
   ];
@@ -431,14 +436,16 @@ function restorePre(
 ) {
   const { element, pre } = block;
   if (!block.shown || element === null) return;
-  // Read before the removal, which moves focus to the document first.
+  // Read before the removal, which moves focus to the document first; resolved
+  // as `focusin` does, so focus on a source's inner `code` counts as the source.
   const active = document.activeElement;
   const focused = element.contains(active);
+  const held = controlAt(inst, active, root)?.node ?? active;
   element.before(pre);
   element.remove();
   block.shown = false;
   if (focused)
-    land(inst, block.key, block, controlOf(block, active), root, rescueFocus);
+    land(inst, block.key, block, controlOf(block, held), root, rescueFocus);
 }
 
 function showFailed(
@@ -565,6 +572,9 @@ export function useMermaidBlocks(
         if (source === null || source.trim() === "") continue;
         const ordinal = ordinals.get(source) ?? 0;
         ordinals.set(source, ordinal + 1);
+        // A block follows its ordinal among identical sources, not its fence:
+        // an identical fence added or removed above it hands its drawing and
+        // view to another fence. Only focus is guarded, by the count rule below.
         const key = `${ordinal}\n${source}`;
         if (!inst.firstSeen.has(source)) inst.firstSeen.set(source, now);
         const old = inst.blocks.get(key);

@@ -56,10 +56,15 @@ const notesIn = (root: ParentNode) =>
   Array.from(root.querySelectorAll("[data-mermaid-note]"));
 const sourcePre = (root: ParentNode) =>
   root.querySelector("pre[data-mermaid-source]");
-/** A body's own placeholder for `source` carrying a tab stop, so the `pre` a
- *  re-parse makes can take focus in jsdom too. */
-const rawFence = (source: string) =>
-  `<pre data-mermaid-source tabindex="0"><code class="language-mermaid">${source.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}\n</code></pre>`;
+/** A body's own placeholder for `source` carrying a tab stop on its `pre`, its
+ *  `code` or both, so the nodes a re-parse makes can take focus in jsdom too. */
+const rawFence = (
+  source: string,
+  tabStops: "pre" | "code" | "both" = "pre",
+) => {
+  const stop = (on: boolean) => (on ? ' tabindex="0"' : "");
+  return `<pre data-mermaid-source${stop(tabStops !== "code")}><code class="language-mermaid"${stop(tabStops !== "pre")}>${source.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}\n</code></pre>`;
+};
 
 /** Gives a diagram a natural size and fires its load, so the body's marking
  *  effect makes it a viewer image. */
@@ -424,24 +429,31 @@ describe("the failed state", () => {
     }
   });
 
-  it("keeps focus on a source in Show source view when a failed verdict puts it back as code", async () => {
-    const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
-    await settle();
-    const [button] = buttonsIn(view.container);
-    fireEvent.click(button);
-    const pre = sourcePre(view.container) as HTMLElement;
-    expect(pre.parentElement).toBe(button.parentElement);
-    // An overflowing `pre` takes focus in Chromium; jsdom needs a tab stop.
-    pre.tabIndex = 0;
-    pre.focus();
-    expect(document.activeElement).toBe(pre);
-    engine.mockRejectedValue(new Error("bad"));
-    document.documentElement.className = "dark";
-    await flush();
-    expectFailed(view.container);
-    expect(sourcePre(view.container)).toBe(pre);
-    expect(document.activeElement).toBe(pre);
-  });
+  it.each(["pre", "code"] as const)(
+    "keeps focus on a source in Show source view when a failed verdict puts it back as code, from its %s",
+    async (target) => {
+      const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
+      await settle();
+      const [button] = buttonsIn(view.container);
+      fireEvent.click(button);
+      const pre = sourcePre(view.container) as HTMLElement;
+      expect(pre.parentElement).toBe(button.parentElement);
+      // An overflowing `pre` takes focus in Chromium; jsdom needs a tab stop.
+      // A body's raw HTML can give the inner `code` one as well.
+      pre.tabIndex = 0;
+      const code = pre.querySelector("code") as HTMLElement;
+      code.tabIndex = 0;
+      const focused = { pre, code }[target];
+      focused.focus();
+      expect(document.activeElement).toBe(focused);
+      engine.mockRejectedValue(new Error("bad"));
+      document.documentElement.className = "dark";
+      await flush();
+      expectFailed(view.container);
+      expect(sourcePre(view.container)).toBe(pre);
+      expect(document.activeElement).toBe(pre);
+    },
+  );
 
   it("shows no note while streaming, over a cached failed verdict too", async () => {
     engine.mockRejectedValue(new Error("bad"));
@@ -835,11 +847,7 @@ describe("focus across a re-parse", () => {
 
   it("lands focus on a source's inner code on the replacement source while streaming", async () => {
     const source = fresh();
-    // The body's own placeholder whose `code` keeps a tab stop too.
-    const body = rawFence(source).replace(
-      '<code class="language-mermaid">',
-      '<code class="language-mermaid" tabindex="0">',
-    );
+    const body = rawFence(source, "both");
     const view = renderWithClient(<Markdown streaming>{body}</Markdown>);
     const pre = sourcePre(view.container) as HTMLElement;
     const code = pre.querySelector("code") as HTMLElement;
@@ -851,6 +859,28 @@ describe("focus across a re-parse", () => {
     expect(next).not.toBe(pre);
     expect(next?.getAttribute("tabindex")).toBe("0");
     expect(document.activeElement).toBe(next);
+  });
+
+  it("lands focus on a source's inner code on the replacement's inner code when only the code has a tab stop", async () => {
+    const source = fresh();
+    const text = (outro: string) => `${rawFence(source, "code")}\n\n${outro}`;
+    const view = renderWithClient(<Markdown>{text("One.")}</Markdown>);
+    await settle();
+    const [button] = buttonsIn(view.container);
+    fireEvent.click(button);
+    const pre = sourcePre(view.container) as HTMLElement;
+    expect(pre.parentElement).toBe(button.parentElement);
+    expect(pre.hasAttribute("tabindex")).toBe(false);
+    const code = pre.querySelector("code") as HTMLElement;
+    code.focus();
+    expect(document.activeElement).toBe(code);
+    view.rerender(<Markdown>{text("Two.")}</Markdown>);
+    const next = sourcePre(view.container);
+    expect(next).not.toBe(pre);
+    expect(next?.parentElement).toBe(button.parentElement);
+    const nextCode = next?.querySelector("code");
+    expect(nextCode?.getAttribute("tabindex")).toBe("0");
+    expect(document.activeElement).toBe(nextCode);
   });
 
   it("lands back on the second of two identical fences across an unrelated re-parse", async () => {
