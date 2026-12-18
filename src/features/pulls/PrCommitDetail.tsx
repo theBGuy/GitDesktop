@@ -738,6 +738,9 @@ function PrCommitFileDiffSlot({
     <div ref={setDiffRoot} className="contents">
       <SlotRowsBehindContext value={slotBehind}>
         <DiffContent
+          // The column scrolls when the window is short: find's bar and
+          // matches may scroll it into view.
+          revealInScrollHost
           filePath={path}
           data={shownData}
           isPending={shownPending}

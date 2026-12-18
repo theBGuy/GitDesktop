@@ -1,6 +1,8 @@
 import { toast } from "sonner";
 import { focusIsLost, isRendered } from "@/lib/focus-lost";
 import { type Platform, platform } from "@/lib/hotkeys/binding";
+import { type ModalScope, topModalScope } from "@/lib/hotkeys/modal-scope";
+import { anyOpenDrawer, anyOpenModal } from "@/lib/hotkeys/open-modal";
 import {
   FIND_PROSE_SELECTOR,
   hasSearchableProse,
@@ -28,6 +30,13 @@ interface Scope {
   root: HTMLElement | null;
   available: boolean;
   revealInScrollHost?: boolean;
+  /** The screen's diff pane: it answers when focus sits in no usable pane
+   *  and no bar is open. */
+  diffPane: boolean;
+  /** The modal the hook was called in; null at page level. */
+  modal: ModalScope | null;
+  /** Where a close lands focus in place of the pane; null means the pane. */
+  landing: () => HTMLElement | null;
 }
 
 export interface FindSnapshot {
@@ -118,22 +127,45 @@ export { highlightsSupported };
 function ensureScope(id: string): Scope {
   let scope = scopes.get(id);
   if (!scope) {
-    scope = { pane: null, root: null, available: false };
+    scope = {
+      pane: null,
+      root: null,
+      available: false,
+      diffPane: false,
+      modal: null,
+      landing: noLanding,
+    };
     scopes.set(id, scope);
   }
   return scope;
 }
 
-export function registerScope(id: string) {
-  ensureScope(id);
+const noLanding = () => null;
+
+/** `modal` is fixed for the hook's life (React position); `landing` is read
+ *  at close time, so the hook hands a stable reader of its latest option. */
+export function registerScope(
+  id: string,
+  modal: ModalScope | null,
+  landing: () => HTMLElement | null,
+) {
+  const scope = ensureScope(id);
+  scope.modal = modal;
+  scope.landing = landing;
 }
 
-/** Whether a Base UI floating layer is open and drawn anywhere in the
- *  document: every popup mounts in a `data-base-ui-portal` node, whose
- *  outermost state-marked element carries `data-open` while open. A layer left
- *  open in a hidden `<Activity>` keeps its marks but is not rendered. */
-export function floatingLayerOpen(doc: Document): boolean {
-  for (const portal of doc.querySelectorAll("[data-base-ui-portal]")) {
+/** Whether Escape in `from` (the press's bar or pane) is left to an open,
+ *  drawn Base UI floating layer: every popup mounts in a `data-base-ui-portal`
+ *  node, whose outermost state-marked element carries `data-open` while open.
+ *  A pane hosted by a popup (a dialog) never defers: the host's own Escape
+ *  handler sits between the pane and any layer's document listener, so the
+ *  layer could not take the press and the host would close instead. A layer
+ *  left open in a hidden `<Activity>` keeps its marks but is not rendered. */
+export function floatingLayerOpen(from: Element): boolean {
+  if (from.closest("[data-base-ui-portal]") !== null) return false;
+  for (const portal of from.ownerDocument.querySelectorAll(
+    "[data-base-ui-portal]",
+  )) {
     const layer = portal.querySelector("[data-open],[data-closed]");
     if (layer?.hasAttribute("data-open") && isRendered(layer)) return true;
   }
@@ -176,19 +208,39 @@ function usable(scope: Scope | undefined, alreadyOpen = false): boolean {
   );
 }
 
-/** Only a non-inert scope answers: its bar is open (a pane that lost
- *  its body keeps the bar, reading no matches), or it can open. */
-export function scopeAnswers(id: string): boolean {
-  return usable(scopes.get(id), snapshot.openOn === id);
+/** The modal level whose scopes answer keys, the rule `dispatchShortcut`
+ *  applies: page level while no modal is open, else the topmost modal's own
+ *  content. A DOM-only modal mints no scope, so its null top never matches a
+ *  page scope; a drawer opens no scope, so under one nothing answers. */
+function atAnsweringLevel(modal: ModalScope | null): boolean {
+  if (!anyOpenModal()) return modal === null;
+  return modal !== null && !anyOpenDrawer() && modal === topModalScope();
 }
 
-// Each scope answers F3 and the filter chord from its own document listener,
-// which is sound only while one scope is usable at a time: the guide and
-// the repository view never mount together (App.tsx), and a hidden tab's
-// <Activity> tears its scope down before the shown tab's registers.
+/** Only a non-inert scope at the answering modal level answers: its bar is
+ *  open (a pane that lost its body keeps the bar, reading no matches), or it
+ *  can open. */
+export function scopeAnswers(id: string): boolean {
+  const scope = scopes.get(id);
+  if (!scope || !atAnsweringLevel(scope.modal)) return false;
+  return usable(scope, snapshot.openOn === id);
+}
+
+// Every route asks `answeringScope`, which orders a diff pane beside one
+// other pane; any other pair of usable scopes (two unmarked, or two diff
+// panes) has no defined order, so the newest registered answers. A pair at
+// different modal levels never answers together. A hidden tab's <Activity>
+// tears its scope down before the shown tab's registers.
 function assertOneUsable(id: string) {
+  const scope = scopes.get(id);
+  if (!scope) return;
   for (const [other, s] of scopes)
-    if (other !== id && usable(s))
+    if (
+      other !== id &&
+      s.modal === scope.modal &&
+      s.diffPane === scope.diffPane &&
+      usable(s)
+    )
       console.error(`find: scopes ${other} and ${id} are both available`);
 }
 
@@ -196,24 +248,52 @@ export function setScopeOptions(
   id: string,
   available: boolean,
   revealInScrollHost: boolean,
+  diffPane: boolean,
 ) {
   const scope = scopes.get(id);
   if (!scope) return;
   scope.available = available;
   scope.revealInScrollHost = revealInScrollHost;
+  scope.diffPane = diffPane;
   if (import.meta.env.DEV && usable(scope)) assertOneUsable(id);
 }
 
-/** The scope a list filter on this screen opens find on: the open one, else
- *  a usable one. */
-export function availableScope(): string | null {
-  let found: string | null = null;
-  for (const id of scopes.keys()) {
+/**
+ * The scope every route that opens find acts on, given where focus is: among
+ * the answering scopes, the one whose pane holds focus (the innermost, when
+ * panes nest), else the one whose bar is open, else the diff pane (the newest
+ * of several), else the newest registered.
+ */
+export function answeringScope(focus: Element | null): string | null {
+  let focusedPane: HTMLElement | null = null;
+  let focusedId: string | null = null;
+  let diffPane: string | null = null;
+  let last: string | null = null;
+  for (const [id, scope] of scopes) {
     if (!scopeAnswers(id)) continue;
-    if (snapshot.openOn === id) return id;
-    found = id;
+    last = id;
+    if (scope.diffPane) diffPane = id;
+    const pane = scope.pane;
+    if (
+      focus !== null &&
+      pane?.contains(focus) &&
+      (focusedPane === null || focusedPane.contains(pane))
+    ) {
+      focusedPane = pane;
+      focusedId = id;
+    }
   }
-  return found;
+  if (focusedId !== null) return focusedId;
+  const openOn = snapshot.openOn;
+  if (openOn !== null && scopeAnswers(openOn)) return openOn;
+  return diffPane ?? last;
+}
+
+/** The scope F3 steps or opens: an open bar keeps it wherever focus is. */
+export function steppingScope(focus: Element | null): string | null {
+  const openOn = snapshot.openOn;
+  if (openOn !== null && scopeAnswers(openOn)) return openOn;
+  return answeringScope(focus);
 }
 
 function search(scope: Scope | undefined): Range[] {
@@ -398,7 +478,8 @@ export function open(id: string, dir?: 1 | -1) {
 function closeBar(land: boolean, reason: CloseReason = "forced") {
   const id = snapshot.openOn;
   if (id === null) return;
-  const pane = scopes.get(id)?.pane ?? null;
+  const scope = scopes.get(id);
+  const pane = scope?.pane ?? null;
   const bar = pane?.querySelector(`[${FIND_BAR_ATTR}]`);
   // A host arm that renders no row has already removed the bar, and the
   // focus it held with it: lost focus then counts as the bar's.
@@ -411,19 +492,21 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
   opener = null;
   set({ openOn: null, count: 0, current: -1, session: {} });
   if (!land || !pane || !pane.isConnected || !isRendered(pane)) return;
+  // A pane whose root must not take focus names where focus lands instead.
+  const landing = scope?.landing() ?? pane;
   if (reason === "forced") {
     // The row unmounts in the commit this close schedules, so focus held in
     // the bar is about to be lost; focus anywhere else stays where it is.
-    if (heldFocus) pane.focus({ preventScroll: true });
+    if (heldFocus) landing.focus({ preventScroll: true });
     return;
   }
   if (back instanceof HTMLElement && back.isConnected && isRendered(back)) {
     back.focus({ preventScroll: true });
     // An opener that stopped being focusable (a temporary tabindex removed on
-    // blur) refuses silently: the pane takes focus instead.
+    // blur) refuses silently: the landing takes focus instead.
     if (document.activeElement === back) return;
   }
-  pane.focus({ preventScroll: true });
+  landing.focus({ preventScroll: true });
 }
 
 /** Closes the bar wherever it is open. Escape and the close button return

@@ -405,12 +405,12 @@ test("each reading-pane host wires its pane, search root and bar in JSX", {
   skip,
 }, () => {
   const hosts = roster("PANE_HOSTS");
-  assert.equal(hosts.length, 16);
+  assert.equal(hosts.length, 18);
   const counts = hosts.map((file) => [
     file,
     pinPaneHost(readSource(file), file),
   ]);
-  assert.equal(counts.length, 16, "hosts visited");
+  assert.equal(counts.length, 18, "hosts visited");
   for (const [file, n] of counts) assert.ok(n > 0, `${file}: no pane element`);
   assert.equal(Object.fromEntries(counts)[FINDING], 5);
 });
@@ -419,10 +419,40 @@ test("each list filter input passes the find handler as its onKeyDown", {
   skip,
 }, () => {
   const files = roster("FILTER_INPUTS");
-  assert.equal(files.length, 6);
+  assert.equal(files.length, 8);
   const counts = files.map((file) => pinFilterInput(readSource(file), file));
-  assert.equal(counts.length, 6, "filter files visited");
+  assert.equal(counts.length, 8, "filter files visited");
   for (const n of counts) assert.ok(n > 0);
+});
+
+test("control: the rail's field group without the find handler fails", {
+  skip,
+}, () => {
+  const file = "src/components/detail-rail.tsx";
+  const text = replaceCount(
+    readSource(file),
+    " onKeyDown={findFromFilter}>",
+    ">",
+  );
+  assert.throws(
+    () => pinFilterInput(text, file),
+    /no onKeyDown attribute passes findFromFilter/,
+  );
+});
+
+test("control: the Changes filter input without the find handler fails", {
+  skip,
+}, () => {
+  const file = "src/features/repository/ChangesPanel.tsx";
+  const text = replaceCount(
+    readSource(file),
+    "                onKeyDown={findFromFilter}\n",
+    "",
+  );
+  assert.throws(
+    () => pinFilterInput(text, file),
+    /no onKeyDown attribute passes findFromFilter/,
+  );
 });
 
 test("control: a look-alike attribute, a comment or a standalone call does not wire", {

@@ -2587,6 +2587,28 @@ one grep away on the named symbol. Grows via Conventions-sync.
   DiffContent: while its rows haven't reported, a read failed with nothing to
   show, or the host says the paint is another commit's (`paintsOtherCommit`;
   History derives it from the same expression that gates its anchors).
+- **Find in page** — a reading pane adopts find through `useFindScope` and a
+  list filter's second press through `useFindFromFilter`
+  (`src/features/find/use-find-scope.tsx`); both join the rosters in
+  `scripts/find-in-page.test.mjs`. Every route that opens find asks the store's
+  one resolver (`answeringScope`, `find-store.ts`): with several usable scopes
+  the pane holding focus answers, else the scope whose bar is open, else the
+  scope marked `diffPane`; F3 steps an open bar wherever focus is
+  (`steppingScope`), except in a text field that is not the bar's own, which
+  keeps the key. A host's `available` is true only while it draws searchable
+  prose (the diff pane: a preview body or a drawn anchor), since the palette
+  lists the action from it. A diff pane takes the filter chord only while it
+  shows a Markdown preview (`filterChord`) and names a `landing`, since its
+  root is never focusable. A scope answers only at the modal level it
+  registered in: page level while no modal is open, or inside the topmost
+  modal (the rule `dispatchShortcut` applies: an open drawer, or a modal that
+  mints no scope while none other does, leaves no scope answering), so a diff
+  pane in the Stashes or File history dialog answers while the page under it
+  stays silent. Escape in its bar or pane closes the bar, not the dialog:
+  `floatingLayerOpen` never defers a press from inside a portal, since the
+  dialog's own Escape handler sits between the pane and any layer's document
+  listener, so a menu left open over the bar closes after it. At page level
+  an open, rendered layer still takes the press first.
 
 ## Rust / Tauri conventions
 

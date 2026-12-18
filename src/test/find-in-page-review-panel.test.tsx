@@ -20,11 +20,13 @@ import {
 } from "vitest";
 import { create } from "zustand";
 import {
+  getSnapshot,
   resetFindStoreForTests,
   setPainterForTests,
 } from "@/features/find/find-store";
 import { highlightsSupported } from "@/features/find/highlight-registry";
 import { PrReviewPanel } from "@/features/pulls/PrReviewPanel";
+import { TabPanel } from "@/features/repository/TabPanel";
 import { getAvailableSnapshot } from "@/lib/hotkeys/handler-registry";
 import {
   dispatchAction,
@@ -32,7 +34,10 @@ import {
   useHotkeyAction,
   useHotkeysListener,
 } from "@/lib/hotkeys/hotkeys";
-import { getLatestPartialReview } from "@/lib/pulls/reviews-history";
+import {
+  getLatestPartialReview,
+  type PersistedReview,
+} from "@/lib/pulls/reviews-history";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import {
@@ -64,12 +69,42 @@ vi.mock("@/lib/settings/queries", async (importOriginal) => ({
 }));
 vi.mock("@/lib/pulls/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/queries")>()),
-  useReviewHistory: () => ({ data: [] }),
-  useReviewPartials: () => ({ data: [] }),
+  useReviewHistory: (
+    _repo: string,
+    _lens: string,
+    _kind: string,
+    ref: string,
+  ) => ({
+    data: useSaved((s) => s.byRef[ref] ?? NO_RECORDS),
+  }),
+  useReviewPartials: (
+    _repo: string,
+    _lens: string,
+    _kind: string,
+    ref: string,
+  ) => ({
+    data: useSaved((s) => s.partialsByRef[ref] ?? NO_RECORDS),
+  }),
   useExternalReviews: () => ({ data: undefined }),
   useReviewerNotes: () => ({ data: undefined }),
-  useDeleteReview: () => ({ mutateAsync: vi.fn() }),
-  useClearReviews: () => ({ mutateAsync: vi.fn() }),
+  // Drops the record as the real delete's refetch would.
+  useDeleteReview: (
+    _repo: string,
+    _lens: string,
+    _kind: string,
+    ref: string,
+  ) => ({
+    mutateAsync: vi.fn(async (id: string) => dropSaved(ref, id)),
+  }),
+  // Empties the scope, kept partials included, as the real clear does.
+  useClearReviews: (
+    _repo: string,
+    _lens: string,
+    _kind: string,
+    ref: string,
+  ) => ({
+    mutateAsync: vi.fn(async () => clearSaved(ref)),
+  }),
   useUpdateReviewText: () => ({ mutateAsync: vi.fn() }),
 }));
 vi.mock("@/lib/git/queries", async (importOriginal) => ({
@@ -104,6 +139,62 @@ function Host({ children }: { children: ReactNode }) {
   );
 }
 
+const NO_RECORDS: PersistedReview[] = [];
+const useSaved = create<{
+  byRef: Record<string, PersistedReview[]>;
+  partialsByRef: Record<string, PersistedReview[]>;
+}>(() => ({
+  byRef: {},
+  partialsByRef: {},
+}));
+function clearSaved(ref: string) {
+  useSaved.setState((s) => ({
+    byRef: { ...s.byRef, [ref]: NO_RECORDS },
+    partialsByRef: { ...s.partialsByRef, [ref]: NO_RECORDS },
+  }));
+}
+function dropSaved(ref: string, id: string) {
+  useSaved.setState((s) => ({
+    byRef: {
+      ...s.byRef,
+      [ref]: (s.byRef[ref] ?? NO_RECORDS).filter((r) => r.id !== id),
+    },
+  }));
+}
+function saved(
+  id: string,
+  text: string,
+  finishedAt: number,
+  extra: Partial<PersistedReview> = {},
+): PersistedReview {
+  return {
+    schemaVersion: 1,
+    id,
+    kind: "remote",
+    ref: "7",
+    mode: "general",
+    model: "model-b",
+    title: "Review",
+    text,
+    headSha: "abc",
+    startedAt: finishedAt - 1_000,
+    finishedAt,
+    ...extra,
+  };
+}
+const SAVED_TEXT = "A second look at the parser.";
+
+// Opens the Previous reviews list if it is folded, then toggles the row.
+function toggleSaved(id: string) {
+  const list = screen.getByRole("button", { name: /Previous reviews/ });
+  if (list.getAttribute("aria-expanded") !== "true") fireEvent.click(list);
+  const row = document.querySelector<HTMLElement>(`[data-row="${id}"]`);
+  if (!row) throw new Error(`no row ${id}`);
+  fireEvent.click(row);
+}
+
+let currentMatch: Range | null = null;
+
 const TEXT = "Check the zebra and the second zebra.";
 const useLive = create<{ text: string; phase: ReviewPhase }>(() => ({
   text: TEXT,
@@ -119,22 +210,29 @@ const context: ReviewContext = {
 };
 const copy = () => screen.getByRole("button", { name: "Copy" });
 
-async function mount(stale = false) {
+function mountView(stale: boolean) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  const view = (prRef: string) => (
+  const view = (prRef: string, shown = true) => (
     <QueryClientProvider client={client}>
       <Host>
-        <PrReviewPanel
-          context={context}
-          prKind="remote"
-          prRef={prRef}
-          stale={stale}
-        />
+        <TabPanel active={shown}>
+          <PrReviewPanel
+            context={context}
+            prKind="remote"
+            prRef={prRef}
+            stale={stale}
+          />
+        </TabPanel>
       </Host>
     </QueryClientProvider>
   );
+  return { client, view };
+}
+
+async function mount(stale = false) {
+  const { client, view } = mountView(stale);
   const result = render(view("7"));
   await screen.findByText("mod+f");
   await waitFor(() => expect(client.isFetching()).toBe(0));
@@ -142,6 +240,15 @@ async function mount(stale = false) {
     result.rerender(view("8"));
     await waitFor(() => expect(client.isFetching()).toBe(0));
   };
+}
+
+/** Mounts PR 7 in a tab panel; the returned setter hides or shows its tab. */
+async function mountTab() {
+  const { client, view } = mountView(false);
+  const result = render(view("7"));
+  await screen.findByText("mod+f");
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  return (shown: boolean) => act(() => result.rerender(view("7", shown)));
 }
 
 async function mountPartial() {
@@ -199,7 +306,14 @@ beforeEach(() => {
       timedOut: false,
     };
   });
-  setPainterForTests(() => ({ paint: vi.fn(), clear: vi.fn() }));
+  useSaved.setState({ byRef: {}, partialsByRef: {} });
+  currentMatch = null;
+  setPainterForTests(() => ({
+    paint: (_all, current) => {
+      currentMatch = current;
+    },
+    clear: vi.fn(),
+  }));
 });
 
 afterEach(() => {
@@ -255,15 +369,61 @@ describe("find in the pull request review panel", () => {
     );
   });
 
-  it("draws the bar's row between the header and the output", async () => {
+  it("draws the bar's row above the header", async () => {
     await mount();
     openByAction();
     const search = await screen.findByRole("search", { name: "Find in page" });
     const row = search.parentElement;
     const header = copy().closest("[data-confirm-host]");
     const output = screen.getByText(TEXT).closest('[data-slot="scroll-area"]');
-    expect(row?.previousElementSibling).toBe(header);
-    expect(row?.nextElementSibling).toBe(output);
+    expect(row?.previousElementSibling).toBeNull();
+    const below = row?.nextElementSibling;
+    expect(below?.children[0]).toBe(header);
+    expect(below?.children[1]).toBe(output);
+    await waitFor(() => expect(below?.children).toHaveLength(2));
+  });
+
+  // jsdom has no layout, so the classes that share a short column are the contract:
+  // the header shrinks and scrolls to its floor, the output keeps its own floor, and
+  // the root scrolls the two floors when they don't both fit.
+  it("keeps a floor under the header and the output in a short panel", async () => {
+    await mount();
+    const header = copy().closest<HTMLElement>("[data-confirm-host]");
+    const output = screen
+      .getByText(TEXT)
+      .closest<HTMLElement>('[data-slot="scroll-area"]');
+    const root = header?.parentElement;
+    expect(output?.parentElement).toBe(root);
+    expect([...(root?.classList ?? [])]).toEqual(
+      expect.arrayContaining(["min-h-0", "flex-1", "overflow-y-auto", "pb-2"]),
+    );
+    expect([...(header?.classList ?? [])]).toEqual(
+      expect.arrayContaining(["min-h-24", "overflow-y-auto", "p-3"]),
+    );
+    expect(header?.classList.contains("shrink-0")).toBe(false);
+    expect([...(output?.classList ?? [])]).toEqual(
+      expect.arrayContaining(["min-h-24", "flex-1", "overflow-hidden"]),
+    );
+    await waitFor(() =>
+      expect(output?.classList.contains("min-h-0")).toBe(false),
+    );
+  });
+
+  it("counts an expanded saved review's match before the live one", async () => {
+    useSaved.setState({ byRef: { "7": [saved("s1", SAVED_TEXT, 1_700_000)] } });
+    await mount();
+    toggleSaved("s1");
+    expect(screen.getByText(SAVED_TEXT)).toBeInTheDocument();
+    openByAction();
+    const field = screen.getByRole("textbox", { name: "Find" });
+    await userEvent.setup().type(field, "second");
+    await waitFor(() => expect(screen.getByText("1 of 2")).toBeVisible());
+    const header = screen
+      .getByText(SAVED_TEXT)
+      .closest<HTMLElement>("[data-confirm-host]");
+    await waitFor(() =>
+      expect(header?.contains(currentMatch?.startContainer ?? null)).toBe(true),
+    );
   });
 
   it("opens nothing while the panel is stale", async () => {
@@ -326,5 +486,261 @@ describe("find in the pull request review panel", () => {
     await user.keyboard(chord);
     expect(document.activeElement).toBe(screen.getByLabelText("filter"));
     expect(bar()).toBeNull();
+  });
+});
+
+const available = () => getAvailableSnapshot().has("find-in-page");
+const field = () => screen.getByRole("textbox", { name: "Find" });
+
+// Live output empty, so only the saved list can offer find.
+async function mountSavedOnly(
+  byRef: Record<string, PersistedReview[]>,
+  stale = false,
+) {
+  useLive.setState({ text: "", phase: "idle" });
+  useSaved.setState({ byRef });
+  const changePullRequest = await mount(stale);
+  expect(available()).toBe(false);
+  return changePullRequest;
+}
+
+describe("find over saved reviews in the review panel", () => {
+  it("offers find over an expanded saved review and counts its match", async () => {
+    await mountSavedOnly({ "7": [saved("s1", SAVED_TEXT, 1_700_000)] });
+    toggleSaved("s1");
+    expect(available()).toBe(true);
+    openByAction();
+    await userEvent.setup().type(field(), "second");
+    await waitFor(() => expect(screen.getByText("1 of 1")).toBeVisible());
+  });
+
+  it("closes when the saved review's row collapses", async () => {
+    await mountSavedOnly({ "7": [saved("s1", SAVED_TEXT, 1_700_000)] });
+    toggleSaved("s1");
+    openByAction();
+    expect(bar()).not.toBeNull();
+    toggleSaved("s1");
+    expect(bar()).toBeNull();
+    await waitFor(() => expect(available()).toBe(false));
+  });
+
+  it("closes when the Previous reviews list folds", async () => {
+    await mountSavedOnly({ "7": [saved("s1", SAVED_TEXT, 1_700_000)] });
+    toggleSaved("s1");
+    openByAction();
+    expect(bar()).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Previous reviews/ }));
+    expect(bar()).toBeNull();
+    await waitFor(() => expect(available()).toBe(false));
+  });
+
+  it("closes on Trim and leaves focus in the trim box", async () => {
+    await mountSavedOnly({ "7": [saved("s1", SAVED_TEXT, 1_700_000)] });
+    toggleSaved("s1");
+    openByAction();
+    expect(bar()).not.toBeNull();
+    await userEvent
+      .setup()
+      .click(screen.getByRole("button", { name: /Trim before re-running/ }));
+    expect(bar()).toBeNull();
+    expect(available()).toBe(false);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole("textbox", {
+          name: "Edit the previous review's findings",
+        }),
+      ),
+    );
+  });
+
+  it("withholds find over an expanded saved review with blank text", async () => {
+    await mountSavedOnly({ "7": [saved("s1", "  ", 1_700_000)] });
+    toggleSaved("s1");
+    expect(
+      document.querySelector('[data-row="s1"]')?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    openByAction();
+    expect(bar()).toBeNull();
+    await waitFor(() => expect(available()).toBe(false));
+  });
+
+  it("withholds find over an expanded saved review while stale", async () => {
+    await mountSavedOnly({ "7": [saved("s1", SAVED_TEXT, 1_700_000)] }, true);
+    toggleSaved("s1");
+    expect(screen.getByText(SAVED_TEXT)).toBeInTheDocument();
+    openByAction();
+    expect(bar()).toBeNull();
+    await waitFor(() => expect(available()).toBe(false));
+  });
+
+  it("offers find over live text whatever the saved list shows", async () => {
+    useSaved.setState({ byRef: { "7": [saved("s1", SAVED_TEXT, 1_700_000)] } });
+    await mount();
+    expect(available()).toBe(true);
+    toggleSaved("s1");
+    toggleSaved("s1");
+    await waitFor(() => expect(available()).toBe(true));
+  });
+
+  it("searches a saved review's thought process only while it is open", async () => {
+    await mountSavedOnly({
+      "7": [
+        saved("s1", SAVED_TEXT, 1_700_000, {
+          thoughts: "Walked the lexer first.",
+        }),
+      ],
+    });
+    toggleSaved("s1");
+    openByAction();
+    await userEvent.setup().type(field(), "lexer");
+    await waitFor(() => expect(getSnapshot().query).toBe("lexer"));
+    expect(getSnapshot().count).toBe(0);
+    fireEvent.click(screen.getByRole("button", { name: /Thought process/ }));
+    await waitFor(() => expect(getSnapshot().count).toBe(1));
+  });
+
+  it("stays open through a run start over an expanded saved review", async () => {
+    useSaved.setState({ byRef: { "7": [saved("s1", SAVED_TEXT, 1_700_000)] } });
+    await mount();
+    toggleSaved("s1");
+    openByAction();
+    await userEvent.setup().type(field(), "second");
+    await waitFor(() => expect(screen.getByText("1 of 2")).toBeVisible());
+    act(() => useLive.setState({ text: "", phase: "queued" }));
+    expect(bar()).not.toBeNull();
+    await waitFor(() => expect(getSnapshot().count).toBe(1));
+    act(() => useLive.setState({ phase: "running" }));
+    expect(bar()).not.toBeNull();
+    act(() => useLive.setState({ text: "The second pass." }));
+    await waitFor(() => {
+      expect(getSnapshot().count).toBe(2);
+      expect(bar()).not.toBeNull();
+    });
+  });
+
+  it("lands focus on the pane when a refresh drops the expanded review", async () => {
+    await mountSavedOnly({
+      "7": [
+        saved("s1", SAVED_TEXT, 1_700_002),
+        saved("s2", "Another pass over the parser.", 1_700_001),
+      ],
+    });
+    toggleSaved("s1");
+    openByAction();
+    const pane = bar()?.parentElement?.parentElement;
+    act(() => field().focus());
+    expect(document.activeElement).toBe(field());
+    act(() => dropSaved("7", "s1"));
+    expect(bar()).toBeNull();
+    expect(available()).toBe(false);
+    await waitFor(() => expect(document.activeElement).toBe(pane));
+  });
+
+  it("closes when the expanded review is deleted and keeps focus off the page", async () => {
+    await mountSavedOnly({
+      "7": [
+        saved("s1", SAVED_TEXT, 1_700_002),
+        saved("s2", "Another pass over the parser.", 1_700_001),
+      ],
+    });
+    toggleSaved("s1");
+    openByAction();
+    expect(bar()).not.toBeNull();
+    const row = document
+      .querySelector('[data-row="s1"]')
+      ?.closest<HTMLElement>('[role="listitem"]');
+    const trash = row?.querySelector<HTMLElement>(
+      '[aria-label="Delete this review from history"]',
+    );
+    if (!trash) throw new Error("no delete button");
+    await userEvent.setup().click(trash);
+    await waitFor(() => expect(bar()).toBeNull());
+    expect(available()).toBe(false);
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+      expect(document.activeElement).toBe(
+        document.querySelector('[data-row="s2"]'),
+      );
+    });
+  });
+
+  it("closes on a pull request switch and stays withheld there", async () => {
+    const changePullRequest = await mountSavedOnly({
+      "7": [saved("s1", SAVED_TEXT, 1_700_000)],
+      "8": [
+        saved("s2", "Another pass over the parser.", 1_700_001, { ref: "8" }),
+      ],
+    });
+    toggleSaved("s1");
+    openByAction();
+    expect(bar()).not.toBeNull();
+    await changePullRequest();
+    expect(document.querySelector('[data-row="s2"]')).not.toBeNull();
+    expect(bar()).toBeNull();
+    await waitFor(() => expect(available()).toBe(false));
+  });
+
+  it("finds the text of an expanded kept partial", async () => {
+    useSaved.setState({
+      partialsByRef: {
+        "7": [
+          saved("p1", "Stopped while reading the lexer.", 1_700_000, {
+            phase: "error",
+          }),
+        ],
+      },
+    });
+    await mountSavedOnly({});
+    expect(screen.queryByText(/Stopped early/)).toBeNull();
+    toggleSaved("p1");
+    expect(screen.getByText("Stopped early")).toBeInTheDocument();
+    expect(available()).toBe(true);
+    openByAction();
+    await userEvent.setup().type(field(), "lexer");
+    await waitFor(() => expect(screen.getByText("1 of 1")).toBeVisible());
+  });
+
+  it("closes on a confirmed clear and lands focus on the provider picker", async () => {
+    await mountSavedOnly({ "7": [saved("s1", SAVED_TEXT, 1_700_000)] });
+    toggleSaved("s1");
+    openByAction();
+    expect(bar()).not.toBeNull();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Clear history" }));
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+    await waitFor(() => expect(bar()).toBeNull());
+    expect(available()).toBe(false);
+    expect(screen.queryByRole("button", { name: /Previous reviews/ })).toBe(
+      null,
+    );
+    const picker = document.querySelector(
+      "[data-confirm-host] [data-confirm-fallback]",
+    );
+    expect(picker).not.toBeNull();
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+      expect(document.activeElement).toBe(picker);
+    });
+  });
+
+  it("offers find again when its tab is hidden and shown with a saved review expanded", async () => {
+    useLive.setState({ text: "", phase: "idle" });
+    useSaved.setState({ byRef: { "7": [saved("s1", SAVED_TEXT, 1_700_000)] } });
+    const setShown = await mountTab();
+    expect(available()).toBe(false);
+    toggleSaved("s1");
+    expect(available()).toBe(true);
+    openByAction();
+    expect(bar()).not.toBeNull();
+    setShown(false);
+    await waitFor(() => expect(available()).toBe(false));
+    setShown(true);
+    expect(
+      document.querySelector('[data-row="s1"]')?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    await waitFor(() => expect(available()).toBe(true));
+    openByAction();
+    await userEvent.setup().type(field(), "second");
+    await waitFor(() => expect(screen.getByText("1 of 1")).toBeVisible());
   });
 });

@@ -1,0 +1,451 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { type ComponentProps, useRef } from "react";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { DetailRail, DetailRailRow } from "@/components/detail-rail";
+import { Markdown } from "@/components/markdown/markdown";
+import { useFileListFilter } from "@/components/use-file-list-filter";
+import { DiffContent } from "@/features/diff/DiffSurface";
+import {
+  FileSlots,
+  keyedPaneView,
+  useFileSlots,
+} from "@/features/diff/file-slot";
+import {
+  resetFindStoreForTests,
+  setPainterForTests,
+} from "@/features/find/find-store";
+import { useFindFromFilter } from "@/features/find/use-find-scope";
+import { TabPanel } from "@/features/repository/TabPanel";
+import type { FileDiff } from "@/lib/git/types";
+import { dispatchShortcut } from "@/lib/hotkeys/dispatch-shortcut";
+import { getAvailableSnapshot } from "@/lib/hotkeys/handler-registry";
+import { useHotkeyAction, useHotkeysListener } from "@/lib/hotkeys/hotkeys";
+import { loadSettings } from "@/lib/settings/api";
+import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { settingsKeys } from "@/lib/settings/queries";
+import { bodies, renderBody } from "./anchor-bodies";
+import { stubCanvas } from "./canvas-stub";
+import { unmockedCommands } from "./setup";
+
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: vi.fn(),
+}));
+vi.mock("@/lib/use-container-width", () => ({
+  useContainerWidth: () => [() => undefined, null],
+}));
+vi.mock("@/features/find/highlight-registry", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/find/highlight-registry")
+  >()),
+  highlightsSupported: vi.fn(() => true),
+}));
+// Windows stays off, so the native find-key guard never prevents a chord.
+vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
+  get isWindows() {
+    return false;
+  },
+  get isMac() {
+    return false;
+  },
+}));
+
+Element.prototype.scrollIntoView = vi.fn();
+
+const header = `diff --git a/n.txt b/n.txt\nindex 1111aaa..2222bbb 100644\n--- a/n.txt\n+++ b/n.txt\n`;
+const CODE = `${header}@@ -1,3 +1,3 @@\n a\n-zzcode\n+zzcode two\n c\n`;
+const CODE_NEXT = `${header}@@ -1,3 +1,3 @@\n a\n-zzcode\n+zzcode three\n c\n`;
+const diff = (text: string): FileDiff => ({
+  filePath: "n.txt",
+  text,
+  isBinary: false,
+  isTruncated: false,
+});
+const MOD_F = "{Control>}f{/Control}";
+
+function Prose() {
+  return (
+    <div>
+      <Markdown>{"anchor prose words"}</Markdown>
+      <button type="button">in anchor</button>
+    </div>
+  );
+}
+const PROSE = bodies([{ side: "new", line: 2, render: () => <Prose /> }]);
+
+function LaterProse() {
+  return <Markdown>{"later prose words"}</Markdown>;
+}
+const TWO_PROSE = bodies([
+  { side: "new", line: 2, render: () => <Prose /> },
+  { side: "new", line: 3, render: () => <LaterProse /> },
+]);
+
+function HalfProse() {
+  return <Markdown>{"half prose words"}</Markdown>;
+}
+/** A symlink turned into a binary file: the text half is the removed link. */
+const TYPECHANGE =
+  "diff --git a/link b/link\ndeleted file mode 120000\nindex 1111111..0000000\n--- a/link\n+++ /dev/null\n" +
+  "@@ -1 +0,0 @@\n-old-target\n\\ No newline at end of file\n" +
+  "diff --git a/link b/link\nnew file mode 100644\nindex 0000000..3333333\nBinary files /dev/null and b/link differ\n";
+
+/** A list filter with a live `focus-filter` handler, as a file rail has. */
+function FilterList() {
+  const ref = useRef<HTMLInputElement>(null);
+  const findFromFilter = useFindFromFilter();
+  useHotkeyAction("focus-filter", () => ref.current?.focus(), true);
+  return <input ref={ref} aria-label="filter" onKeyDown={findFromFilter} />;
+}
+
+type PaneProps = Partial<ComponentProps<typeof DiffContent>>;
+
+function Screen({
+  p,
+  shown,
+  slot,
+}: {
+  p: PaneProps;
+  shown: boolean;
+  slot: string;
+}) {
+  useHotkeysListener();
+  const target = keyedPaneView("/repo", "commit-1", slot, slot);
+  const slots = useFileSlots(target);
+  return (
+    <>
+      <FilterList />
+      <button type="button">outside</button>
+      <TabPanel active={shown}>
+        <FileSlots slots={slots} target={target}>
+          {() => (
+            <DiffContent
+              filePath="n.txt"
+              data={diff(CODE)}
+              isPending={false}
+              isError={false}
+              lineAnchors={PROSE}
+              renderAnchor={renderBody}
+              {...p}
+            />
+          )}
+        </FileSlots>
+      </TabPanel>
+    </>
+  );
+}
+
+const RAIL_FILES = [{ path: "n.txt" }];
+
+/** A real filter rail beside the pane, as the file-rail hosts render it. */
+function RailScreen({ p }: { p: PaneProps }) {
+  useHotkeysListener();
+  const target = keyedPaneView("/repo", "commit-1", "n", "n");
+  const slots = useFileSlots(target);
+  const filter = useFileListFilter({
+    scope: "rail",
+    claimFocusFilter: true,
+    files: RAIL_FILES,
+    settled: true,
+    picked: "n.txt",
+    onPick: () => undefined,
+  });
+  return (
+    <DetailRailRow>
+      <DetailRail ariaLabel="Changed files" role="listbox" filter={filter.rail}>
+        <button type="button" data-path="n.txt">
+          n.txt
+        </button>
+      </DetailRail>
+      <FileSlots slots={slots} target={target}>
+        {() => (
+          <DiffContent
+            filePath="n.txt"
+            data={diff(CODE)}
+            isPending={false}
+            isError={false}
+            lineAnchors={PROSE}
+            renderAnchor={renderBody}
+            {...p}
+          />
+        )}
+      </FileSlots>
+    </DetailRailRow>
+  );
+}
+
+function renderRail(p: PaneProps = {}) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  client.setQueryData(settingsKeys.settings, structuredClone(DEFAULT_SETTINGS));
+  render(
+    <QueryClientProvider client={client}>
+      <RailScreen p={p} />
+    </QueryClientProvider>,
+  );
+}
+
+const railField = () =>
+  screen.getByRole("textbox", { name: "Filter changed files" });
+
+function renderScreen(p: PaneProps = {}) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  client.setQueryData(settingsKeys.settings, structuredClone(DEFAULT_SETTINGS));
+  const ui = (next: PaneProps, shown = true, slot = "n") => (
+    <QueryClientProvider client={client}>
+      <Screen p={next} shown={shown} slot={slot} />
+    </QueryClientProvider>
+  );
+  const view = render(ui(p));
+  return {
+    rerender: (next: PaneProps, shown = true, slot = "n") =>
+      view.rerender(ui(next, shown, slot)),
+  };
+}
+
+const bar = () => screen.queryByRole("search", { name: "Find in page" });
+const field = () => screen.getByRole("textbox", { name: "Find" });
+const filterInput = () => screen.getByRole("textbox", { name: "filter" });
+const barStatus = () =>
+  within(screen.getByRole("search", { name: "Find in page" })).getByRole(
+    "status",
+  );
+const available = () => getAvailableSnapshot().has("find-in-page");
+
+async function press(on: HTMLElement, text: string) {
+  act(() => on.focus());
+  await userEvent.setup().keyboard(text);
+}
+
+function findInPage() {
+  act(() => {
+    dispatchShortcut("find-in-page");
+  });
+}
+
+beforeAll(stubCanvas);
+beforeEach(() => {
+  unmockedCommands.length = 0;
+  vi.mocked(loadSettings).mockImplementation(async () =>
+    structuredClone(DEFAULT_SETTINGS),
+  );
+  setPainterForTests(() => ({ paint: vi.fn(), clear: vi.fn() }));
+});
+afterEach(() => {
+  cleanup();
+  resetFindStoreForTests();
+  setPainterForTests(null);
+  vi.clearAllMocks();
+  expect(unmockedCommands).toEqual([]);
+});
+
+describe("find over a diff pane's anchor rows in Raw view", () => {
+  it("is available on a fresh mount whose rows draw a comment, and counts its prose but no code", async () => {
+    renderScreen();
+    await screen.findByText("anchor prose words");
+    // Settled by the rows' own mount, with no later render to wait for.
+    expect(available()).toBe(true);
+    act(() => screen.getByRole("button", { name: "outside" }).focus());
+    findInPage();
+    expect(bar()).not.toBeNull();
+    const user = userEvent.setup();
+    await user.type(field(), "prose");
+    await waitFor(() => expect(barStatus()).toHaveTextContent("1 of 1"));
+    await user.clear(field());
+    await user.type(field(), "zzcode");
+    await waitFor(() => expect(barStatus()).toHaveTextContent("No matches"));
+  });
+
+  it("offers no find over code-only rows, or anchors whose bodies are all null", async () => {
+    const view = renderScreen({ lineAnchors: undefined });
+    await waitFor(() =>
+      expect(document.querySelector("[data-line-new-num]")).not.toBeNull(),
+    );
+    expect(available()).toBe(false);
+    view.rerender({ renderAnchor: () => null });
+    await waitFor(() =>
+      expect(screen.queryByText("anchor prose words")).toBeNull(),
+    );
+    expect(available()).toBe(false);
+    findInPage();
+    expect(bar()).toBeNull();
+  });
+
+  it("leaves the filter chord in the pane to the file filter, whose second press opens find", async () => {
+    renderScreen();
+    await screen.findByText("anchor prose words");
+    await waitFor(() => expect(available()).toBe(true));
+    await press(screen.getByRole("button", { name: "in anchor" }), MOD_F);
+    expect(bar()).toBeNull();
+    expect(document.activeElement).toBe(filterInput());
+    await press(filterInput(), MOD_F);
+    expect(bar()).not.toBeNull();
+  });
+
+  it("keeps the bar across a rebuild of the same file and closes it when the rows leave", async () => {
+    const view = renderScreen();
+    await screen.findByText("anchor prose words");
+    await waitFor(() => expect(available()).toBe(true));
+    await press(screen.getByRole("button", { name: "in anchor" }), "{F3}");
+    expect(bar()).not.toBeNull();
+    view.rerender({ data: diff(CODE_NEXT) });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("zzcode three"),
+    );
+    expect(bar()).not.toBeNull();
+    act(() => field().focus());
+    view.rerender({ data: diff("") });
+    await waitFor(() => expect(bar()).toBeNull());
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  // The drawn-anchor state survives the hide, so this case pins the hide and
+  // show alone; the fresh-mount case above is the mount gate's control.
+  // The diff library clears its cached lines in an effect cleanup, which a tab
+  // hide runs; on show its extend row reads a cleared line and throws, and the
+  // pane's error boundary catches it. Only that error may be logged here.
+  it("is withheld while its tab panel is hidden and available again once shown", async () => {
+    const errors = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    try {
+      const view = renderScreen();
+      await screen.findByText("anchor prose words");
+      await waitFor(() => expect(available()).toBe(true));
+      view.rerender({}, false);
+      expect(available()).toBe(false);
+      view.rerender({}, true);
+      expect(available()).toBe(true);
+      act(() => screen.getByRole("button", { name: "outside" }).focus());
+      findInPage();
+      expect(bar()).not.toBeNull();
+      // Lets the show's deferred re-render, the one that throws, land in here.
+      await act(() => new Promise((r) => setTimeout(r, 0)));
+      for (const call of errors.mock.calls)
+        expect(call.map(String).join(" ")).toMatch(
+          /reading '(new|old)LineNumber'/,
+        );
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("closes the bar when its slot turns held, focus landing on the slots' sink", async () => {
+    const view = renderScreen();
+    await screen.findByText("anchor prose words");
+    await waitFor(() => expect(available()).toBe(true));
+    await press(screen.getByRole("button", { name: "in anchor" }), "{F3}");
+    await waitFor(() => expect(document.activeElement).toBe(field()));
+    // Another file selected: this slot is held while the next one prepares.
+    view.rerender({}, true, "m");
+    await waitFor(() => expect(bar()).toBeNull());
+    const sink = document.activeElement as HTMLElement;
+    expect(sink).not.toBe(document.body);
+    expect(sink.tagName).toBe("SPAN");
+    expect(sink.tabIndex).toBe(-1);
+    expect(sink.classList.contains("sr-only")).toBe(true);
+    // The slots' own sink: the first child of the slots' root, beside them.
+    expect(sink.parentElement?.firstElementChild).toBe(sink);
+    expect(sink.parentElement?.querySelector("[data-line-new-num]")).not.toBe(
+      null,
+    );
+  });
+
+  it("closes on Escape pressed in the pane and returns focus to the opener", async () => {
+    renderScreen();
+    await screen.findByText("anchor prose words");
+    await waitFor(() => expect(available()).toBe(true));
+    const opener = screen.getByRole("button", { name: "outside" });
+    act(() => opener.focus());
+    findInPage();
+    await waitFor(() => expect(document.activeElement).toBe(field()));
+    // A pointer press ends the bar's opening-focus hold.
+    const inAnchor = screen.getByRole("button", { name: "in anchor" });
+    await userEvent.setup().click(inAnchor);
+    expect(document.activeElement).toBe(inAnchor);
+    await userEvent.setup().keyboard("{Escape}");
+    expect(bar()).toBeNull();
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it("counts an anchor body that mounts while the bar is open on the next re-count", async () => {
+    const view = renderScreen();
+    await screen.findByText("anchor prose words");
+    await waitFor(() => expect(available()).toBe(true));
+    await press(screen.getByRole("button", { name: "in anchor" }), "{F3}");
+    await userEvent.setup().type(field(), "prose");
+    await waitFor(() => expect(barStatus()).toHaveTextContent("1 of 1"));
+    view.rerender({ lineAnchors: TWO_PROSE });
+    await screen.findByText("later prose words");
+    await waitFor(() => expect(barStatus()).toHaveTextContent("of 2"));
+  });
+
+  it("leaves a typechange's text half out of find on a host that does not anchor it", async () => {
+    const half = {
+      filePath: "link",
+      data: { ...diff(TYPECHANGE), filePath: "link", isBinary: true },
+      lineAnchors: bodies([
+        { side: "old", line: 1, render: () => <HalfProse /> },
+      ]),
+    };
+    const view = renderScreen(half);
+    await waitFor(() =>
+      expect(document.querySelector("[data-line-old-num]")).not.toBeNull(),
+    );
+    expect(screen.queryByText("half prose words")).toBeNull();
+    expect(available()).toBe(false);
+    // Control: the same half on a host that anchors it offers find.
+    view.rerender({ ...half, typechangeAnchors: true });
+    await screen.findByText("half prose words");
+    expect(available()).toBe(true);
+    act(() => screen.getByRole("button", { name: "outside" }).focus());
+    findInPage();
+    expect(bar()).not.toBeNull();
+  });
+});
+
+describe("the real filter rail beside a diff pane", () => {
+  it("takes the first press into its field and opens find on the second", async () => {
+    renderRail();
+    await screen.findByText("anchor prose words");
+    await waitFor(() => expect(available()).toBe(true));
+    await press(screen.getByRole("button", { name: "in anchor" }), MOD_F);
+    expect(bar()).toBeNull();
+    expect(document.activeElement).toBe(railField());
+    await press(railField(), MOD_F);
+    expect(bar()).not.toBeNull();
+    expect(document.activeElement).toBe(field());
+  });
+
+  it("leaves the second press alone over code-only rows, the field keeping focus", async () => {
+    renderRail({ lineAnchors: undefined });
+    await waitFor(() =>
+      expect(document.querySelector("[data-line-new-num]")).not.toBeNull(),
+    );
+    expect(available()).toBe(false);
+    await press(railField(), MOD_F);
+    expect(bar()).toBeNull();
+    expect(document.activeElement).toBe(railField());
+  });
+});

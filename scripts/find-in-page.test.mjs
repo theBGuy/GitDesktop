@@ -828,6 +828,8 @@ const PANE_HOSTS = [
   "src/features/pulls/PrReviewPanel.tsx",
   "src/features/pulls/CommitComments.tsx",
   "src/features/projects/ProjectStatusStrip.tsx",
+  "src/features/diff/DiffSurface.tsx",
+  "src/features/diff/DiffViewer.tsx",
 ];
 const FILTER_INPUTS = [
   "src/features/conversations/ConversationListPanel.tsx",
@@ -836,6 +838,8 @@ const FILTER_INPUTS = [
   "src/features/security-findings/FindingsPanel.tsx",
   "src/features/sessions/SessionList.tsx",
   "src/features/history/HistoryPanel.tsx",
+  "src/components/detail-rail.tsx",
+  "src/features/repository/ChangesPanel.tsx",
 ];
 
 /** Files outside the find module and the tests that call either hook;
@@ -863,6 +867,34 @@ test("no file outside the roster calls either hook", () => {
   assert.deepEqual(hookCallers(), [...PANE_HOSTS, ...FILTER_INPUTS].sort());
 });
 
+test("control: a diff host that loses its useFindScope call fails the roster", () => {
+  const rel = "src/features/diff/DiffSurface.tsx";
+  const text = readFileSync(join(REPO_ROOT, rel), "utf8");
+  assert.equal(text.split("useFindScope({").length, 2, "one call to drop");
+  const callers = hookCallers({
+    [rel]: text.replace("useFindScope({", "useFindScoped({"),
+  });
+  assert.ok(!callers.includes(rel), "the mutated host is no caller");
+  assert.throws(
+    () => assert.deepEqual(callers, [...PANE_HOSTS, ...FILTER_INPUTS].sort()),
+    /DiffSurface\.tsx/,
+  );
+});
+
+test("control: the working-tree diff host that loses its useFindScope call fails the roster", () => {
+  const rel = "src/features/diff/DiffViewer.tsx";
+  const text = readFileSync(join(REPO_ROOT, rel), "utf8");
+  assert.equal(text.split("useFindScope({").length, 2, "one call to drop");
+  const callers = hookCallers({
+    [rel]: text.replace("useFindScope({", "useFindScoped({"),
+  });
+  assert.ok(!callers.includes(rel), "the mutated host is no caller");
+  assert.throws(
+    () => assert.deepEqual(callers, [...PANE_HOSTS, ...FILTER_INPUTS].sort()),
+    /DiffViewer\.tsx/,
+  );
+});
+
 // Every file under src/ that imports the Markdown component (under any local
 // name, as a namespace, or through a re-export under another name) is a pane
 // host, sits under one (a host reaches it through its static or lazy imports),
@@ -871,6 +903,7 @@ const UNDER_HOST = {
   "src/components/markdown-editor.tsx": "src/features/pulls/RemotePrView.tsx",
   "src/features/conversations/LocalComment.tsx":
     "src/features/pulls/LocalPrView.tsx",
+  "src/features/diff/MarkdownPreview.tsx": "src/features/diff/DiffSurface.tsx",
   "src/features/conversations/Thread.tsx":
     "src/features/pulls/RemotePrView.tsx",
   "src/features/pulls/PendingReviewBar.tsx":
@@ -889,8 +922,6 @@ const NON_ADOPTERS = {
   "src/features/actions/DebugJobDialog.tsx": "a dialog over a CI log",
   "src/features/automations/AutomationResultDialog.tsx":
     "a dialog showing one automation result",
-  "src/features/diff/MarkdownPreview.tsx":
-    "the diff pane's preview; diff find is a separate surface",
   "src/features/projects/BoardCard.tsx": "a board card, not a reading pane",
   "src/features/projects/TableCell.tsx": "a table cell, not a reading pane",
   "src/features/updates/WhatsNew.tsx": "the release-notes dialog",
