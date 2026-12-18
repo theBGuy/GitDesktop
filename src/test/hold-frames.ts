@@ -19,7 +19,8 @@ export function holdFrames() {
     });
   return {
     count: () => queued.size,
-    /** Runs every held frame, and any a frame queues, in order. */
+    /** Runs every held frame in order, and in the same pass any frame they
+     *  queue, which a browser would run on the next frame. */
     run: () =>
       act(() => {
         for (const [id, cb] of queued) {

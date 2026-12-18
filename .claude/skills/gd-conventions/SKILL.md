@@ -1185,8 +1185,7 @@ the ratchet is `scripts/popup-scroller-containment.test.mjs`.
   gestures made before the failure still count. The sidebar toggle
   (`RepositoryView`) and `CommentComposer` are the adopters; existing frame
   claims elsewhere are not yet adopted (for example
-  `src/features/diff/use-hidden-trigger-focus.ts`,
-  `src/components/markdown-editor.tsx` and
+  `src/features/diff/use-hidden-trigger-focus.ts` and
   `src/components/mention-autocomplete.tsx`).
 - A mode swap that unmounts the control holding focus (a toolbar cluster
   swapping its controls) drops focus to `<body>` on the PALETTE route — the

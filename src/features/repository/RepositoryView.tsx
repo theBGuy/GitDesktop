@@ -520,8 +520,8 @@ export function RepositoryView() {
   // From the collapsed bar, a press on one of the saved pins switches in place
   // and a press on any other tab also expands the sidebar, so its panel shows.
   // Under Top the bar unmounts as the sidebar opens, so the row's toggle claims
-  // focus; under Side the pressed button stays, and so does focus: the expand
-  // arms nothing, so a hand-off already pending keeps running through it.
+  // focus; under Side the pressed button stays and this expand arms nothing, so
+  // a hand-off already pending keeps running through it and may still claim.
   function selectFromBar(tab: RepoTab) {
     changeTab(tab);
     if (!sidebarCollapsed || barRows.pinned.includes(tab)) return;

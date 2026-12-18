@@ -102,7 +102,8 @@ function createFocusHandoff<T>(): FocusHandoff<T> {
 
 /** A focus claim one frame past the commit of a state flip, armed in the
  *  handler that flips it. The claim yields when the user pressed or keyed since
- *  the arm and focus is not lost. Its state lives outside render, so a stale
+ *  the arm (for a restore, since the hand-off it restores) and focus is not
+ *  lost. Its state lives outside render, so a stale
  *  closure (a restore running the write it undoes) acts on live state. Gestures
  *  are counted while the caller's effects are live. */
 export function useFocusHandoff<T>(): FocusHandoff<T> {

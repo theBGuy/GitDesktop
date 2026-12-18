@@ -2,7 +2,12 @@
 // and a refused write's restore: each yields to a press or fresh key the user
 // made since it armed, unless focus is lost. The real editor and settings hooks
 // over a seeded cache, with the settings api mocked so a test can refuse a save.
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  defaultScheduler,
+  notifyManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import {
   act,
   fireEvent,
@@ -32,6 +37,7 @@ import {
 // `<CommentComposer` mount, and these harness mounts dock on no pane.
 import { CommentComposer as Composer } from "@/features/conversations/CommentComposer";
 import { trackGestures } from "@/lib/focus-handoff";
+import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import {
   type AppSettings,
   DEFAULT_SETTINGS,
@@ -103,6 +109,7 @@ function rejectNextSave() {
 function composerTree(
   handle: RefObject<MarkdownEditorHandle | null>,
   extra?: ReactNode,
+  leadingActions?: ReactNode,
 ) {
   return (
     <>
@@ -116,6 +123,7 @@ function composerTree(
         submitLabel="Comment"
         ariaLabel="Leave a comment"
         placeholder="Leave a comment…"
+        leadingActions={leadingActions}
       />
     </>
   );
@@ -124,9 +132,11 @@ function composerTree(
 function renderComposer({
   collapsed,
   extra,
+  leadingActions,
 }: {
   collapsed: boolean;
   extra?: (handle: RefObject<MarkdownEditorHandle | null>) => ReactNode;
+  leadingActions?: ReactNode;
 }) {
   stored = { ...stored, commentComposerCollapsed: collapsed };
   const client = new QueryClient({
@@ -136,10 +146,10 @@ function renderComposer({
   const handle = createRef<MarkdownEditorHandle>();
   const view = render(
     <QueryClientProvider client={client}>
-      {composerTree(handle, extra?.(handle))}
+      {composerTree(handle, extra?.(handle), leadingActions)}
     </QueryClientProvider>,
   );
-  return { handle, view };
+  return { handle, view, client };
 }
 
 const outside = () => screen.getByRole("button", { name: "Outside" });
@@ -154,6 +164,47 @@ const collapsed = () => expect(peek()).toBeInTheDocument();
 function press(el: HTMLElement) {
   fireEvent.pointerDown(el);
   act(() => el.focus());
+}
+
+/** Holds react-query's notifications, so a cache write reaches no view until
+ *  `release`; the default scheduler is back once `release` returns. */
+function holdNotifies() {
+  const notifies: (() => void)[] = [];
+  notifyManager.setScheduler((cb) => {
+    notifies.push(cb);
+  });
+  return {
+    count: () => notifies.length,
+    release: async () => {
+      try {
+        await act(async () => {
+          while (notifies.length > 0) notifies.shift()?.();
+        });
+      } finally {
+        notifyManager.setScheduler(defaultScheduler);
+      }
+    },
+  };
+}
+
+/** Presses `button` with the flip it writes held from the view, presses
+ *  Outside while the view still shows `before`, then lets the flip render. */
+async function pressThenMoveBeforeCommit(
+  button: HTMLElement,
+  before: () => void,
+  committed: () => void,
+) {
+  const notifies = holdNotifies();
+  try {
+    fireEvent.pointerDown(button);
+    fireEvent.click(button);
+    expect(notifies.count()).toBeGreaterThan(0);
+    before();
+    press(outside());
+  } finally {
+    await notifies.release();
+  }
+  await waitFor(committed);
 }
 
 /** Presses the caret and waits for the peek strip with its frame held. */
@@ -184,11 +235,205 @@ describe("the collapse hand-off", () => {
     expect(document.activeElement).toBe(outside());
   });
 
+  // One frame only: a landing deferred to a later frame would miss it.
   it("moves focus to the peek strip when no gesture came", async () => {
     renderComposer({ collapsed: false });
     const held = hold();
     await collapseHeld(held);
     act(() => outside().focus());
+    held.runOldest();
+    expect(document.activeElement).toBe(peek());
+  });
+
+  // The baseline is the press that asked, so a press made before the flip
+  // renders still counts against the claim.
+  it("leaves focus a press moved before the collapse rendered", async () => {
+    renderComposer({ collapsed: false });
+    act(() => editor().focus());
+    const held = hold();
+    await pressThenMoveBeforeCommit(caret(), expanded, collapsed);
+    expect(held.count()).toBe(1);
+    held.run();
+    expect(document.activeElement).toBe(outside());
+  });
+});
+
+// The toggle command, as a shortcut or a palette pick (which returns focus to
+// its opener first), claims for the strip only from inside the box or from
+// lost focus.
+describe("a collapse by the toggle command", () => {
+  const toggleBox = () =>
+    act(() => {
+      dispatchAction("toggle-comment-composer");
+    });
+
+  it("leaves focus on a control outside the composer", async () => {
+    renderComposer({ collapsed: false });
+    const held = hold();
+    act(() => outside().focus());
+    toggleBox();
+    await waitFor(collapsed);
+    expect(held.count()).toBe(1);
+    held.run();
+    expect(document.activeElement).toBe(outside());
+  });
+
+  // A palette picked with no opener to return to dispatches while its input,
+  // inside the closing popup, still holds focus.
+  it("moves focus from a closing popup to the peek strip", async () => {
+    renderComposer({
+      collapsed: false,
+      extra: () => (
+        <div role="dialog" data-closed="">
+          <input aria-label="Search commands" />
+        </div>
+      ),
+    });
+    const held = hold();
+    act(() => screen.getByRole("textbox", { name: "Search commands" }).focus());
+    toggleBox();
+    await waitFor(collapsed);
+    expect(held.count()).toBe(1);
+    held.run();
+    expect(document.activeElement).toBe(peek());
+  });
+
+  it("leaves focus in a popup that stays open", async () => {
+    renderComposer({
+      collapsed: false,
+      extra: () => (
+        <div role="dialog">
+          <input aria-label="Search commands" />
+        </div>
+      ),
+    });
+    const held = hold();
+    const input = screen.getByRole("textbox", { name: "Search commands" });
+    act(() => input.focus());
+    toggleBox();
+    await waitFor(collapsed);
+    held.run();
+    expect(document.activeElement).toBe(input);
+  });
+
+  // The collapse's commit records that its frame claims nothing, so the
+  // expand's frame it replaced no longer arms an editor restore.
+  it("leaves focus outside when a collapse over a pending expand is refused", async () => {
+    renderComposer({ collapsed: true });
+    const held = hold();
+    await expandHeld(held);
+    act(() => outside().focus());
+    const reject = rejectNextSave();
+    toggleBox();
+    await waitFor(collapsed);
+    await reject();
+    await waitFor(expanded);
+    expect(held.count()).toBe(2);
+    held.run();
+    expect(document.activeElement).toBe(outside());
+  });
+
+  it("claims nothing against a pending expand's frame", async () => {
+    renderComposer({ collapsed: true });
+    const held = hold();
+    await expandHeld(held);
+    // The editor is hidden by the time the frames run, so jsdom would refuse
+    // its focus anyway: the spy shows the expand's callback never ran.
+    const editorFocus = vi.spyOn(editor(), "focus");
+    act(() => outside().focus());
+    toggleBox();
+    await waitFor(collapsed);
+    expect(held.count()).toBe(2);
+    held.run();
+    expect(editorFocus).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(outside());
+  });
+
+  // The collapse's own count is the baseline its restore inherits, so keys
+  // made while the save runs still count against the restore's claim.
+  it("leaves focus a key moved onto a composer action before the save failed", async () => {
+    renderComposer({
+      collapsed: false,
+      leadingActions: <button type="button">Close issue</button>,
+    });
+    const reject = rejectNextSave();
+    const held = hold();
+    act(() => outside().focus());
+    toggleBox();
+    await waitFor(collapsed);
+    const action = screen.getByRole("button", { name: "Close issue" });
+    fireEvent.keyDown(window, { key: "Tab" });
+    act(() => action.focus());
+    await reject();
+    await waitFor(expanded);
+    // The collapse's frame and the restore's: the restore armed, then yields.
+    expect(held.count()).toBe(2);
+    held.run();
+    expect(document.activeElement).toBe(action);
+  });
+
+  it("leaves focus outside when a collapse that claimed nothing is refused", async () => {
+    renderComposer({ collapsed: false });
+    const reject = rejectNextSave();
+    const held = hold();
+    act(() => outside().focus());
+    toggleBox();
+    await waitFor(collapsed);
+    await reject();
+    await waitFor(expanded);
+    expect(held.count()).toBe(1);
+    held.run();
+    expect(document.activeElement).toBe(outside());
+  });
+
+  // With no settings cached the write declines; a record armed earlier and
+  // never committed must not ride the next collapse's commit.
+  it("drops a record still armed when the write declines", async () => {
+    const { client } = renderComposer({ collapsed: false });
+    vi.mocked(saveSettingsPatch).mockImplementationOnce(
+      () => new Promise(() => undefined),
+    );
+    vi.mocked(loadSettings).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    const held = hold();
+    act(() => editor().focus());
+    await act(async () => {
+      dispatchAction("toggle-comment-composer");
+      void client.resetQueries({ queryKey: settingsKeys.settings });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(client.getQueryData(settingsKeys.settings)).toBeUndefined();
+    expanded();
+    toggleBox();
+    act(() =>
+      client.setQueryData(settingsKeys.settings, {
+        ...stored,
+        commentComposerCollapsed: true,
+      }),
+    );
+    await waitFor(collapsed);
+    expect(held.count()).toBe(0);
+  });
+
+  it("moves focus from the editor to the peek strip", async () => {
+    renderComposer({ collapsed: false });
+    const held = hold();
+    act(() => editor().focus());
+    toggleBox();
+    await waitFor(collapsed);
+    expect(held.count()).toBe(1);
+    held.run();
+    expect(document.activeElement).toBe(peek());
+  });
+
+  it("moves lost focus to the peek strip", async () => {
+    renderComposer({ collapsed: false });
+    const held = hold();
+    expect(document.activeElement).toBe(document.body);
+    toggleBox();
+    await waitFor(collapsed);
+    expect(held.count()).toBe(1);
     held.run();
     expect(document.activeElement).toBe(peek());
   });
@@ -204,14 +449,26 @@ describe("the expand hand-off", () => {
     expect(document.activeElement).toBe(outside());
   });
 
+  // One frame only: a landing deferred to a later frame would miss it.
   it("takes focus a press left lost", async () => {
     renderComposer({ collapsed: true });
     const held = hold();
     await expandHeld(held);
     fireEvent.pointerDown(document.body);
     expect(document.activeElement).toBe(document.body);
-    held.run();
+    held.runOldest();
     expect(document.activeElement).toBe(editor());
+  });
+
+  // The baseline is the press that asked, so a press made before the flip
+  // renders still counts against the claim.
+  it("leaves focus a press moved before the expand rendered", async () => {
+    renderComposer({ collapsed: true });
+    const held = hold();
+    await pressThenMoveBeforeCommit(peek(), collapsed, expanded);
+    expect(held.count()).toBe(1);
+    held.run();
+    expect(document.activeElement).toBe(outside());
   });
 
   it.each(["Shift", "Control", "Alt", "Meta", "AltGraph"])(
@@ -226,6 +483,16 @@ describe("the expand hand-off", () => {
       expect(document.activeElement).toBe(editor());
     },
   );
+
+  it("counts an auto-repeat key as no gesture", async () => {
+    renderComposer({ collapsed: true });
+    const held = hold();
+    await expandHeld(held);
+    fireEvent.keyDown(window, { key: "a", repeat: true });
+    act(() => outside().focus());
+    held.run();
+    expect(document.activeElement).toBe(editor());
+  });
 
   // The composer's hook is the second holder: an extra stop of the first
   // holder must not take the listeners it still needs.
@@ -252,6 +519,47 @@ describe("the expand hand-off", () => {
   });
 });
 
+// Preview only switches the editor's mode: it lands whatever the user did
+// since the arm, and takes no focus.
+describe("an expand to Preview", () => {
+  it.each([
+    ["no gesture", false],
+    ["a press", true],
+  ] as const)(
+    "shows Preview after %s and leaves focus where it is",
+    async (_what, pressed) => {
+      const { handle } = renderComposer({ collapsed: true });
+      const held = hold();
+      act(() => outside().focus());
+      act(() => handle.current?.showPreview());
+      await waitFor(expanded);
+      expect(held.count()).toBe(1);
+      if (pressed) press(outside());
+      held.run();
+      expect(
+        screen.getByRole("button", { name: "Preview", pressed: true }),
+      ).toBeInTheDocument();
+      expect(document.activeElement).toBe(outside());
+    },
+  );
+
+  // A pending Preview frame claims no focus, so it never puts focus on its
+  // way into the composer.
+  it("leaves focus outside when the expand is refused before its frame", async () => {
+    const { handle } = renderComposer({ collapsed: true });
+    const reject = rejectNextSave();
+    const held = hold();
+    act(() => outside().focus());
+    act(() => handle.current?.showPreview());
+    await waitFor(expanded);
+    expect(held.count()).toBe(1);
+    await reject();
+    await waitFor(collapsed);
+    held.run();
+    expect(document.activeElement).toBe(outside());
+  });
+});
+
 describe("a refused collapse's restore", () => {
   /** Collapses from the focused editor with the save held, runs `beforeReject`
    *  with the collapse's frame still held, refuses the save and waits for the
@@ -267,6 +575,19 @@ describe("a refused collapse's restore", () => {
     await waitFor(expanded);
     return held;
   }
+
+  // A programmatic move is no gesture; the restored editor takes focus back.
+  // Focus is outside the composer before the refusal, so only the pending
+  // strip frame can arm the restore.
+  it("returns focus to the editor when no gesture came", async () => {
+    const held = await collapseThenFail(() => {
+      act(() => outside().focus());
+      expect(document.activeElement).toBe(outside());
+    });
+    expect(held.count()).toBe(2);
+    held.run();
+    expect(document.activeElement).toBe(editor());
+  });
 
   it("leaves focus a press moved before the save failed", async () => {
     const held = await collapseThenFail(() => press(outside()));
@@ -295,6 +616,43 @@ describe("a refused collapse's restore", () => {
     await reject();
     await waitFor(expanded);
     expect(held.count()).toBe(0);
+    expect(document.activeElement).toBe(outside());
+  });
+});
+
+describe("a refused expand's restore", () => {
+  it("returns focus to the peek strip when no gesture came", async () => {
+    renderComposer({ collapsed: true });
+    const reject = rejectNextSave();
+    act(() => peek().focus());
+    const held = hold();
+    await expandHeld(held);
+    // Outside the composer before the refusal: only the pending editor frame
+    // can arm the restore.
+    act(() => outside().focus());
+    expect(document.activeElement).toBe(outside());
+    await reject();
+    await waitFor(collapsed);
+    expect(held.count()).toBe(2);
+    held.run();
+    expect(document.activeElement).toBe(peek());
+  });
+
+  // The Preview expand's commit records that its frame claims no focus, so
+  // the strip frame it replaced no longer arms a strip restore.
+  it("leaves focus outside when a Preview expand over a pending collapse is refused", async () => {
+    const { handle } = renderComposer({ collapsed: false });
+    act(() => editor().focus());
+    const held = hold();
+    await collapseHeld(held);
+    act(() => outside().focus());
+    const reject = rejectNextSave();
+    act(() => handle.current?.showPreview());
+    await waitFor(expanded);
+    await reject();
+    await waitFor(collapsed);
+    expect(held.count()).toBe(2);
+    held.run();
     expect(document.activeElement).toBe(outside());
   });
 });

@@ -1151,6 +1151,33 @@ describe("a hand-off re-armed before its frame under Top", () => {
     },
   );
 
+  // With nothing pending, the restore counts from the hand-off that landed, so
+  // a press made after that landing still counts against the restore's claim.
+  it("leaves focus moved out of the sidebar after a press that followed the landed expand", async () => {
+    mount({ position: "top", collapsed: true, repoTab: "tags" });
+    const reject = rejectNextSave();
+    act(() => toggle().focus());
+    const held = holdFrames();
+    frames = held;
+    act(() => {
+      dispatchAction("toggle-sidebar");
+    });
+    await waitFor(expanded);
+    held.run();
+    const rowToggle = screen.getByRole("button", { name: "Collapse sidebar" });
+    expect(document.activeElement).toBe(rowToggle);
+    fireEvent.pointerDown(rowToggle);
+    await reject();
+    await waitFor(() =>
+      expect(toggle()).toHaveAccessibleName("Expand sidebar"),
+    );
+    expect(held.count()).toBe(1);
+    const inPane = paneButton();
+    act(() => inPane.focus());
+    held.run();
+    expect(document.activeElement).toBe(inPane);
+  });
+
   it("stands a replaced frame down", async () => {
     mount({ position: "top", collapsed: true, repoTab: "tags" });
     const reject = rejectNextSave();

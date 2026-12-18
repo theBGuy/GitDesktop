@@ -986,6 +986,40 @@ describe("a jump in the conflict editor", () => {
     expect(scrollBy.mock.calls).toEqual([[{ top: -100, behavior: "instant" }]]);
   });
 
+  it("leaves the body still for a header wholly inside its viewport", async () => {
+    const user = userEvent.setup();
+    const { next, headers, body } = await renderFileEditor(true);
+    const scrollBy = vi.fn();
+    body.scrollBy = scrollBy;
+    vi.spyOn(body, "clientHeight", "get").mockReturnValue(200);
+    // The body's viewport spans 120 to 320 px; the first header spans 150 to
+    // 182 px.
+    vi.spyOn(body, "getBoundingClientRect").mockReturnValue(rectAt(120, 200));
+    vi.spyOn(headers[0], "getBoundingClientRect").mockReturnValue(
+      rectAt(150, 32),
+    );
+    await user.click(next);
+    expect(document.activeElement).toBe(headers[0]);
+    expect(scrollBy.mock.calls).toEqual([]);
+  });
+
+  it("scrolls the body to a header cut off by its bottom edge", async () => {
+    const user = userEvent.setup();
+    const { next, headers, body } = await renderFileEditor(true);
+    const scrollBy = vi.fn();
+    body.scrollBy = scrollBy;
+    vi.spyOn(body, "clientHeight", "get").mockReturnValue(200);
+    // The body's viewport spans 120 to 320 px; the first header starts inside
+    // it and ends 12 px below it.
+    vi.spyOn(body, "getBoundingClientRect").mockReturnValue(rectAt(120, 200));
+    vi.spyOn(headers[0], "getBoundingClientRect").mockReturnValue(
+      rectAt(300, 32),
+    );
+    await user.click(next);
+    expect(document.activeElement).toBe(headers[0]);
+    expect(scrollBy.mock.calls).toEqual([[{ top: 180, behavior: "instant" }]]);
+  });
+
   it("lands a file's first region on open without focus, a sideways reset or a reveal through the conflict view's scroller", async () => {
     // The body is created by the render, so every stand-in sits on the
     // prototype, each undone however far the installs got; jsdom defines no
