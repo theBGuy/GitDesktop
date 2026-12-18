@@ -10,6 +10,7 @@ import {
   type MockInstance,
   vi,
 } from "vitest";
+import { LABEL_CREATE_REMOTE_CHANGED } from "@/features/conversations/label-picker-model";
 import {
   forgeCreateLabel,
   forgePrView,
@@ -275,7 +276,12 @@ describe("a label create settling after an in-app remote change", () => {
       let created = false;
       await act(async () => {
         void hook.result.current.create
-          .mutateAsync({ name: "needs", color: "6e7781", description: null })
+          .mutateAsync({
+            name: "needs",
+            color: "6e7781",
+            description: null,
+            epoch: remoteEpochOf(client, REPO),
+          })
           .then(() => {
             created = true;
           });
@@ -323,6 +329,7 @@ describe("a label create settling after an in-app remote change", () => {
           name: "needs",
           color: "6e7781",
           description: null,
+          epoch: remoteEpochOf(client, REPO),
         });
       });
       let settled: Promise<unknown> = Promise.resolve();
@@ -349,13 +356,14 @@ describe("a label create settling after an in-app remote change", () => {
     },
   );
 
-  it("a create that starts and settles inside one write writes and records nothing while the write runs", async () => {
+  it("a create started while a write runs is refused unsent, records nothing and re-reads nothing", async () => {
     const held = deferred<never>();
     vi.mocked(gitRemoteSetUrl).mockReturnValue(held.promise);
     vi.mocked(forgeCreateLabel).mockResolvedValue(lbl("needs"));
     const client = newClient();
     client.setQueryData(LabelsKey(REPO), [lbl("bug")]);
     const cancels = vi.spyOn(client, "cancelQueries");
+    const invalidate = vi.spyOn(client, "invalidateQueries");
     const hook = mountCreate(client);
     let settled: Promise<unknown> = Promise.resolve();
     await act(async () => {
@@ -364,14 +372,26 @@ describe("a label create settling after an in-app remote change", () => {
         .catch(() => null);
     });
     await flush(10);
+    let refusal: unknown = null;
     await act(async () => {
-      await hook.result.current.create.mutateAsync({
-        name: "needs",
-        color: "6e7781",
-        description: null,
-      });
+      await hook.result.current.create
+        .mutateAsync({
+          name: "needs",
+          color: "6e7781",
+          description: null,
+          epoch: remoteEpochOf(client, REPO),
+        })
+        .catch((e: unknown) => {
+          refusal = e;
+        });
     });
     await flush(10);
+    expect((refusal as Error | null)?.message).toBe(
+      LABEL_CREATE_REMOTE_CHANGED,
+    );
+    expect(forgeCreateLabel, "the forge is never asked").not.toHaveBeenCalled();
+    expect(exactRereads(invalidate), "nothing was sent to re-read").toBe(0);
+    expect(forgeRepoLabels, "no labels read ran").not.toHaveBeenCalled();
     expect(
       names(client.getQueryData<RepoLabel[]>(LabelsKey(REPO))),
       "nothing is written into the list while the write runs",
@@ -400,6 +420,7 @@ describe("a label create settling after an in-app remote change", () => {
         name: "needs",
         color: "6e7781",
         description: null,
+        epoch: remoteEpochOf(client, REPO),
       });
     });
     await flush();
@@ -421,6 +442,7 @@ describe("a label create settling after an in-app remote change", () => {
         name: "needs",
         color: "6e7781",
         description: null,
+        epoch: remoteEpochOf(client, REPO),
       });
     });
     await flush();
@@ -496,6 +518,7 @@ describe("a remote write's settle drops the checkout's labels lists", () => {
           name: "made",
           color: "6e7781",
           description: null,
+          epoch: remoteEpochOf(client, REPO),
         });
       });
       await flush(10);

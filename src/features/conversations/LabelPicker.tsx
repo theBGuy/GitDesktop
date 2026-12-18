@@ -54,6 +54,7 @@ import {
   createRowLabel,
   DEFAULT_LABEL_COLOR,
   LABEL_COLOR_PRESETS,
+  LABEL_CREATE_REMOTE_CHANGED,
   LABEL_DESCRIPTION_MAX_GITHUB,
   LABEL_KEYS_FORM,
   LABEL_KEYS_LIST,
@@ -128,6 +129,9 @@ type View = "list" | "form";
  *  taken under. */
 type RowRecord = { query: string; landed: number; labels: RepoLabel[] };
 
+/** What the create form collects; the remote epoch is the picker's. */
+type LabelFields = Omit<CreateLabelVars, "epoch">;
+
 const itemName = (item: PickerItem) => item.name;
 
 const PICKER_MARK = { [LABEL_PICKER_ATTR]: "" };
@@ -191,6 +195,8 @@ function LabelPickerBody({
   // The run a continuation may land in this form; gone once the form, the
   // popover or this body goes away.
   const runRef = useRef<object | null>(null);
+  // The remote epoch the form opened under: its create belongs to that remote.
+  const formEpoch = useRef(0);
   const landing = useRef<"search" | "name" | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
@@ -348,6 +354,7 @@ function LabelPickerBody({
   })();
 
   const openForm = (name: string) => {
+    formEpoch.current = remoteEpochOf(queryClient, repoPath);
     setFormName(name);
     setFormFailure(null);
     setFormSent(null);
@@ -426,21 +433,20 @@ function LabelPickerBody({
     setInputValue("");
   };
 
-  const submitCreate = async (vars: CreateLabelVars) => {
+  const submitCreate = async (fields: LabelFields) => {
     if (busyRef.current !== null || refuseWhileOffline()) return;
     const run = {};
     busyRef.current = run;
     setBusy(run);
     runRef.current = run;
-    setFormSent(formKey(vars));
+    setFormSent(formKey(fields));
     setFormFailure(null);
-    // The remote the create was sent to: when an in-app remote write starts,
-    // settles or still runs by the time the create settles, the checkout may
-    // point elsewhere, so the label is reported in a toast, never written into
-    // the list here nor picked.
-    const epoch = remoteEpochOf(queryClient, repoPath);
+    // The remote the form opened on: the hook refuses a create sent after it may
+    // have changed, and one settling after a remote write started, or while one
+    // runs, is only reported in a toast, never listed nor picked.
+    const epoch = formEpoch.current;
     try {
-      const label = await createLabel.mutateAsync(vars);
+      const label = await createLabel.mutateAsync({ ...fields, epoch });
       if (!remoteUnchangedSince(queryClient, repoPath, epoch)) {
         if (runRef.current === run) backToList();
         toast.success(
@@ -468,6 +474,13 @@ function LabelPickerBody({
       setView("list");
       landing.current = "search";
     } catch (e) {
+      // The form's epoch is fixed, so a retry could never pass: not a failure
+      // line in the form.
+      if (e instanceof Error && e.message === LABEL_CREATE_REMOTE_CHANGED) {
+        if (runRef.current === run) backToList();
+        toast.info(LABEL_CREATE_REMOTE_CHANGED);
+        return;
+      }
       if (runRef.current !== run) {
         toastError(e);
         return;
@@ -665,7 +678,7 @@ function emitLabelToggles(
 
 /** A create's fields as one comparable value: a form's failure belongs to the
  *  fields it was sent with. */
-function formKey(vars: CreateLabelVars): string {
+function formKey(vars: LabelFields): string {
   return JSON.stringify([vars.name, vars.color, vars.description]);
 }
 
@@ -770,7 +783,7 @@ function LabelCreateForm({
   /** Receives the fields' `formKey` at each commit, for the picker's effects. */
   liveKeyRef: RefObject<string | null>;
   onCancel: () => void;
-  onSubmit: (vars: CreateLabelVars) => void;
+  onSubmit: (vars: LabelFields) => void;
 }) {
   const id = useId();
   const [name, setName] = useState(initialName);
@@ -784,7 +797,7 @@ function LabelCreateForm({
   // A rule that settles after a paste can find the field past its limit.
   const descriptionProblem = labelDescriptionProblem(description, rule);
   const github = rule === "github";
-  const vars: CreateLabelVars = {
+  const vars: LabelFields = {
     name: trimmed,
     color: color ?? "",
     description: description.trim() === "" ? null : description.trim(),

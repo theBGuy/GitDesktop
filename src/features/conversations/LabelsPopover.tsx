@@ -25,7 +25,9 @@ import {
   LABEL_CREATE_NEEDS_WRITE,
   LABELS_REMOTE_CHANGED_NOTE,
   labelForgeRule,
+  labelIdsToSend,
   labelsNotAddedLine,
+  labelsNotRemovedLine,
   removesOfGoneLabels,
 } from "./label-picker-model";
 import { LabelChip } from "./Thread";
@@ -150,26 +152,44 @@ export function LabelsPopover({
       toast.info(LABELS_REMOTE_CHANGED_NOTE);
       return;
     }
-    // One rule for every forge and rule answer: an empty id counts as none,
-    // and an add with no id goes out only when the loaded list holds its name,
-    // since a name-only add of a missing label can create it. A remove is
-    // sent unless GitHub's whole list lacks its name: a deleted label's node
-    // id would fail the edit, and a renamed one stays under its new name.
+    // An empty id counts as none; an id-less add goes out only when the list
+    // holds its name, since a name-only add can create a label. Neither an add
+    // nor a remove goes out under a held id the list now gives another name.
     const gone =
       rule === "github"
         ? removesOfGoneLabels(removeNames, repoLabels.data)
         : [];
-    const sentRemoves = removeNames.filter((n) => !gone.includes(n));
     const idByName = new Map(
       (repoLabels.data ?? []).map((l) => [l.name, l.id]),
     );
     const appliedIds = new Map(labels.map((l) => [l.name, l.id]));
-    const idOf = (n: string) =>
-      idByName.get(n) || handed.current.get(n)?.id || appliedIds.get(n) || "";
-    const withheld = addNames.filter((n) => !idOf(n) && !idByName.has(n));
-    const sentAdds = addNames.filter((n) => !withheld.includes(n));
-    const ids = (names: string[]) => names.map(idOf).filter((id) => id !== "");
-    if (withheld.length > 0) toast.info(labelsNotAddedLine(withheld));
+    const fallbackIdOf = (n: string) =>
+      handed.current.get(n)?.id || appliedIds.get(n) || "";
+    const unlisted = addNames.filter(
+      (n) => !idByName.has(n) && !fallbackIdOf(n),
+    );
+    const adds = labelIdsToSend(
+      addNames.filter((n) => !unlisted.includes(n)),
+      repoLabels.data,
+      fallbackIdOf,
+      rule,
+    );
+    const removes = labelIdsToSend(
+      removeNames.filter((n) => !gone.includes(n)),
+      repoLabels.data,
+      fallbackIdOf,
+      rule,
+    );
+    const notAdded = addNames.filter(
+      (n) => unlisted.includes(n) || adds.withheld.includes(n),
+    );
+    const sentAdds = addNames.filter((n) => !notAdded.includes(n));
+    const sentRemoves = removeNames.filter(
+      (n) => !gone.includes(n) && !removes.withheld.includes(n),
+    );
+    if (notAdded.length > 0) toast.info(labelsNotAddedLine(notAdded));
+    if (removes.withheld.length > 0)
+      toast.info(labelsNotRemovedLine(removes.withheld));
     // Guard on NAMES, not ids: GitLab labels carry no node id, so an id-based guard
     // would skip every GitLab edit. GitHub keys on the ids derived here; GitLab on
     // the names — the forge command takes whichever pair its provider addresses by.
@@ -180,10 +200,11 @@ export function LabelsPopover({
         kind: target,
         number,
         labelableId,
-        addIds: ids(sentAdds),
-        removeIds: ids(sentRemoves),
+        addIds: adds.ids,
+        removeIds: removes.ids,
         addNames: sentAdds,
         removeNames: sentRemoves,
+        epoch: openEpoch.current,
       });
     }
   }

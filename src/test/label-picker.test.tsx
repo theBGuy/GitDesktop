@@ -21,17 +21,26 @@ import { Button } from "@/components/ui/button";
 import { LabelPicker } from "@/features/conversations/LabelPicker";
 import {
   LABEL_CREATE_NEEDS_WRITE,
+  LABEL_CREATE_REMOTE_CHANGED,
   LABEL_NAME_INVALID,
   LABEL_NOT_LOADED_REASON,
+  LABELS_EDIT_REMOTE_CHANGED,
 } from "@/features/conversations/label-picker-model";
 import { offlinePendingMessage } from "@/features/conversations/remote-section-state";
-import { forgeCreateLabel, forgeRepoLabels, forgeStatus } from "@/lib/git/api";
+import {
+  forgeCreateLabel,
+  forgeEditLabels,
+  forgeRepoLabels,
+  forgeStatus,
+} from "@/lib/git/api";
 import {
   beginRemoteWrite,
   CREATED_LABEL_TTL_MS,
   markLabelCreated,
+  remoteEpochOf,
   repoLabelsOptions,
   useCreateLabel,
+  useEditPrLabels,
 } from "@/lib/git/queries";
 import type { ForgeStatus, RemoteLens, RepoLabel } from "@/lib/git/types";
 
@@ -40,6 +49,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeStatus: vi.fn(),
   forgeRepoLabels: vi.fn(),
   forgeCreateLabel: vi.fn(),
+  forgeEditLabels: vi.fn(),
 }));
 vi.mock("sonner", async (importOriginal) => ({
   ...(await importOriginal<typeof import("sonner")>()),
@@ -310,6 +320,7 @@ beforeEach(() => {
   vi.mocked(forgeCreateLabel).mockReset();
   vi.mocked(forgeRepoLabels).mockReset();
   vi.mocked(forgeStatus).mockReset();
+  vi.mocked(forgeEditLabels).mockReset();
   vi.mocked(toast.success).mockReset();
   vi.mocked(toast.error).mockReset();
   vi.mocked(toast.info).mockReset();
@@ -1512,34 +1523,72 @@ describe("label picker, create form", () => {
     expect(rowNames(popup), "no row lists it").not.toContain("needs");
   });
 
-  it("a create that lands while an in-app remote write still runs neither checks nor lists the label", async () => {
-    const create = deferred<RepoLabel>();
-    vi.mocked(forgeCreateLabel).mockReturnValue(create.promise);
+  it.each([
+    ["started and settled", true],
+    ["still running", false],
+  ])(
+    "a remote write %s after the form opened refuses the create unsent and returns to the list",
+    async (_shape, settles) => {
+      vi.mocked(forgeCreateLabel).mockResolvedValue(lbl("needs"));
+      const { user, client, onToggle } = setup();
+      const popup = await openPicker(user);
+      await openForm(user, popup);
+      let settleWrite: () => void = () => undefined;
+      act(() => {
+        settleWrite = beginRemoteWrite(client, REPO);
+        if (settles) settleWrite();
+      });
+      await user.click(
+        within(popup).getByRole("button", { name: "Create label" }),
+      );
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(LABEL_CREATE_REMOTE_CHANGED),
+      );
+      await waitFor(() => expect(search(popup)).toHaveFocus());
+      expect(
+        forgeCreateLabel,
+        "the forge is never asked",
+      ).not.toHaveBeenCalled();
+      expect(within(popup).queryByLabelText("Name")).toBeNull();
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(onToggle, "nothing is checked").not.toHaveBeenCalled();
+      act(() => settleWrite());
+    },
+  );
+
+  it("a remote write that settled before the form opened leaves the create to go out and land", async () => {
+    vi.mocked(forgeCreateLabel).mockResolvedValue(lbl("needs", "6e7781"));
     const { user, client, onToggle } = setup();
     const popup = await openPicker(user);
+    act(() => beginRemoteWrite(client, REPO)());
     await openForm(user, popup);
-    // Begun before the press reads its epoch, so the epoch stays equal and
-    // only the write still running can stop the pick.
+    await user.click(
+      within(popup).getByRole("button", { name: "Create label" }),
+    );
+    await waitFor(() => expect(search(popup)).toHaveFocus());
+    expect(forgeCreateLabel).toHaveBeenCalledTimes(1);
+    expect(onToggle).toHaveBeenCalledWith("needs", true, row("needs"));
+    expect(toast.info).not.toHaveBeenCalled();
+  });
+
+  it("a form opened while a remote write runs refuses the create after the write settles", async () => {
+    vi.mocked(forgeCreateLabel).mockResolvedValue(lbl("needs"));
+    const { user, client, onToggle } = setup();
+    const popup = await openPicker(user);
     let settleWrite: () => void = () => undefined;
     act(() => {
       settleWrite = beginRemoteWrite(client, REPO);
     });
+    await openForm(user, popup);
+    act(() => settleWrite());
     await user.click(
       within(popup).getByRole("button", { name: "Create label" }),
     );
-    await waitFor(() => expect(forgeCreateLabel).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      create.resolve(lbl("needs"));
-    });
     await waitFor(() =>
-      expect(toast.success).toHaveBeenCalledWith(
-        `Created label "needs". It wasn't checked because a change to this repository's remotes ran while it was being created.`,
-      ),
+      expect(toast.info).toHaveBeenCalledWith(LABEL_CREATE_REMOTE_CHANGED),
     );
-    expect(onToggle, "nothing is checked").not.toHaveBeenCalled();
-    expect(selectedText()).toBe("");
-    expect(rowNames(popup), "no row lists it").not.toContain("needs");
-    act(() => settleWrite());
+    expect(forgeCreateLabel).not.toHaveBeenCalled();
+    expect(onToggle).not.toHaveBeenCalled();
   });
 
   it("an Enter held on the Create row never submits the new form; a fresh Enter does", async () => {
@@ -1943,6 +1992,7 @@ describe("label picker, create hook", () => {
         name: "needs",
         color: "6e7781",
         description: null,
+        epoch: remoteEpochOf(client, REPO),
       }),
     );
     expect(invalidate).toHaveBeenCalledWith({
@@ -1970,6 +2020,84 @@ describe("label picker, create hook", () => {
     expect(upstream.map((l) => l.name)).toEqual(["bug"]);
     const origin = await client.fetchQuery(repoLabelsOptions(REPO, LENS));
     expect(origin.map((l) => l.name)).toEqual(["bug", "needs"]);
+  });
+});
+
+describe("label picker, edit hook", () => {
+  function mountEdit() {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const hook = renderHook(() => useEditPrLabels(REPO, LENS), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    const vars = () => ({
+      kind: "issue" as const,
+      number: 7,
+      labelableId: "I_7",
+      addIds: ["id-bug"],
+      removeIds: [],
+      addNames: ["bug"],
+      removeNames: [],
+      epoch: remoteEpochOf(client, REPO),
+    });
+    return { client, hook, vars };
+  }
+
+  const pausedIn = (client: QueryClient) =>
+    client
+      .getMutationCache()
+      .getAll()
+      .some((m) => m.state.isPaused);
+
+  it("an edit whose epoch no longer holds is refused unsent and says why", async () => {
+    const { client, hook, vars } = mountEdit();
+    const sent = vars();
+    act(() => beginRemoteWrite(client, REPO)());
+    act(() => {
+      // The hook toasts the failure; the rejection is the caller's to drop.
+      void hook.result.current.mutateAsync(sent).catch(() => undefined);
+    });
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        LABELS_EDIT_REMOTE_CHANGED,
+        expect.anything(),
+      ),
+    );
+    expect(forgeEditLabels).not.toHaveBeenCalled();
+  });
+
+  it("an edit parked offline is refused on reconnect when the remote changed meanwhile", async () => {
+    const { client, hook, vars } = mountEdit();
+    act(() => onlineManager.setOnline(false));
+    act(() => {
+      void hook.result.current.mutateAsync(vars()).catch(() => undefined);
+    });
+    await waitFor(() => expect(pausedIn(client)).toBe(true));
+    act(() => beginRemoteWrite(client, REPO)());
+    act(() => onlineManager.setOnline(true));
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        LABELS_EDIT_REMOTE_CHANGED,
+        expect.anything(),
+      ),
+    );
+    expect(forgeEditLabels).not.toHaveBeenCalled();
+  });
+
+  it("an edit parked offline with no remote change goes out on reconnect", async () => {
+    vi.mocked(forgeEditLabels).mockResolvedValue(undefined);
+    const { client, hook, vars } = mountEdit();
+    act(() => onlineManager.setOnline(false));
+    act(() => {
+      void hook.result.current.mutateAsync(vars()).catch(() => undefined);
+    });
+    await waitFor(() => expect(pausedIn(client)).toBe(true));
+    act(() => onlineManager.setOnline(true));
+    await waitFor(() => expect(forgeEditLabels).toHaveBeenCalledTimes(1));
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });
 

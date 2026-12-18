@@ -271,6 +271,7 @@ const NEUTRAL_CALLEES = [
   // cache-only bookkeeping (epoch bumps, its running count, the labels removal
   // and reset) around the command it is handed; no I/O of their own.
   "remoteEpochOf",
+  "remoteUnchangedSince",
   "runRemoteWrite",
 ];
 

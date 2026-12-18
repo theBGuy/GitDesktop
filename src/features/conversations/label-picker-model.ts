@@ -118,6 +118,56 @@ export function labelsNotAddedLine(names: readonly string[]): string {
     : `${quoteNames(names)} weren't added: they aren't in this repository's loaded labels.`;
 }
 
+/** The detail popover's toast for removes it withheld at close because the
+ *  loaded labels hold their id under another name. */
+export function labelsNotRemovedLine(names: readonly string[]): string {
+  return names.length === 1
+    ? `${quoteNames(names)} wasn't removed: this repository's labels now list it under another name.`
+    : `${quoteNames(names)} weren't removed: this repository's labels now list them under other names.`;
+}
+
+/** Why a label create was refused before it was sent. */
+export const LABEL_CREATE_REMOTE_CHANGED =
+  "The label wasn't created: a change to this repository's remotes ran while the form was open.";
+
+/** Why a label edit was refused before it was sent. */
+export const LABELS_EDIT_REMOTE_CHANGED =
+  "Labels weren't changed: a change to this repository's remotes ran before the change was sent.";
+
+/** The node ids a detail edit sends for `names`, and the names it withholds.
+ *  A name's non-empty id in the loaded list always goes out. A fallback id (a
+ *  row handed over, an applied label's) is withheld when the loaded list holds
+ *  that id under another name by the forge's rule, as sending it would change
+ *  that label; one the list lacks still goes out. A name with no id at all
+ *  yields none. */
+export function labelIdsToSend(
+  names: readonly string[],
+  list: readonly { name: string; id: string }[] | undefined,
+  fallbackIdOf: (name: string) => string,
+  rule: LabelForgeRule,
+): { ids: string[]; withheld: string[] } {
+  const idByName = new Map((list ?? []).map((l) => [l.name, l.id]));
+  const nameById = new Map(
+    (list ?? []).filter((l) => l.id !== "").map((l) => [l.id, l.name]),
+  );
+  const ids: string[] = [];
+  const withheld: string[] = [];
+  for (const name of names) {
+    const own = idByName.get(name);
+    if (own) {
+      ids.push(own);
+      continue;
+    }
+    const fallback = fallbackIdOf(name);
+    if (fallback === "") continue;
+    const listedAs = nameById.get(fallback);
+    if (listedAs !== undefined && !sameLabelName(listedAs, name, rule))
+      withheld.push(name);
+    else ids.push(fallback);
+  }
+  return { ids, withheld };
+}
+
 /** The selection against the labels read: `listed` in the read's order,
  *  `unlisted` in the selection's. With no answer, `loaded` is false and both
  *  lists are empty, so "not in the list" is claimed only from a read. */
@@ -202,18 +252,23 @@ export function labelForgeRule(
   }
 }
 
-/** Whether the forge would refuse `query` as a duplicate of a loaded name:
- *  GitHub's names are unique ignoring case, GitLab's only exactly. */
+/** Whether two names name one label: GitHub's names ignore case, GitLab's
+ *  (and an unknown rule's) match only exactly. */
+export function sameLabelName(
+  a: string,
+  b: string,
+  rule: LabelForgeRule,
+): boolean {
+  return rule === "github" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/** Whether the forge would refuse `query` as a duplicate of a loaded name. */
 export function labelNameTaken(
   names: readonly string[],
   query: string,
   rule: LabelForgeRule,
 ): boolean {
-  if (rule === "github") {
-    const lower = query.toLowerCase();
-    return names.some((n) => n.toLowerCase() === lower);
-  }
-  return names.includes(query);
+  return names.some((n) => sameLabelName(n, query, rule));
 }
 
 /** Snapshot members first, then the rest, each in list order. */

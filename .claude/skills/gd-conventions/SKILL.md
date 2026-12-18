@@ -2117,9 +2117,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   side effects, `useGlMergingWatch` before it marks, `RemotePrView`'s queued
   record, the picker's create before it lists or picks the label, and
   `LabelsPopover`'s close, which sends nothing once the remote may have moved
-  since the open. Uncovered: the unwired remote writers (publish, repository
-  delete, rename, transfer), a sibling worktree of the same repository, and a
-  remote changed outside the app.
+  since the open. The label writes carry the epoch they were drafted under in
+  their variables (`CreateLabelVars` from the create form's open,
+  `EditLabelsVars` from the detail picker's open), and each mutationFn throws
+  unsent when `remoteUnchangedSince` is false immediately before the forge call,
+  which also covers a write parked offline and resumed after a change; the
+  backend resolves the remote when the command runs, so a remote write that
+  starts after that check is not covered. Uncovered: the unwired remote
+  writers (publish, repository delete, rename, transfer), a sibling worktree
+  of the same repository, and a remote changed outside the app.
 - **Run-scoped forge reads** — an automation pass shares its diff and each
   action's review-activity read, and an interactive review run shares its one
   review-activity read, through `createRunReads`

@@ -48,9 +48,10 @@ export function remoteUnchangedSince(
  *  bumps the epoch again and stops counting it; a second call does nothing, so
  *  the running count can't go unbalanced. Both edges bump because the command
  *  changes the remote before its call returns, and a failed write can still
- *  have changed it. A bump is never free: it ends the read overlays, keeps a
- *  label create settling after it out of the list, and makes an open detail
- *  label picker apply nothing at close. */
+ *  have changed it. A bump is never free: it ends the read overlays, refuses
+ *  a label create or edit drafted before it and not yet sent (each carries its
+ *  epoch), keeps a label create settling after it out of the list, and makes
+ *  an open detail label picker apply nothing at close. */
 export function beginRemoteWrite(
   queryClient: QueryClient,
   repo: string,

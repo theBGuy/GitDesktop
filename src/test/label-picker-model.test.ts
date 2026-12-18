@@ -8,9 +8,11 @@ import {
   LABELS_REMOTE_CHANGED_NOTE,
   labelDescriptionProblem,
   labelForgeRule,
+  labelIdsToSend,
   labelNameProblem,
   labelNameTaken,
   labelsNotAddedLine,
+  labelsNotRemovedLine,
   normalizeHex,
   orderLabels,
   presetForHex,
@@ -68,6 +70,12 @@ describe("label copy", () => {
     expect(labelsNotAddedLine(["a", "b"])).toBe(
       `"a" and "b" weren't added: they aren't in this repository's loaded labels.`,
     );
+    expect(labelsNotRemovedLine(["docs"])).toBe(
+      `"docs" wasn't removed: this repository's labels now list it under another name.`,
+    );
+    expect(labelsNotRemovedLine(["docs", "old"])).toBe(
+      `"docs" and "old" weren't removed: this repository's labels now list them under other names.`,
+    );
     for (const line of [
       LABEL_NOT_LOADED_REASON,
       LABELS_REMOTE_CHANGED_NOTE,
@@ -76,6 +84,70 @@ describe("label copy", () => {
     ])
       expect(line).not.toMatch(/deleted|removed from|unavailable/i);
   });
+});
+
+describe("labelIdsToSend", () => {
+  const ids = (map: Record<string, string>) => (name: string) =>
+    map[name] ?? "";
+
+  it("sends the loaded list's own id for a name over any fallback", () => {
+    expect(
+      labelIdsToSend(
+        ["bug"],
+        [label("bug")],
+        ids({ bug: "held-bug" }),
+        "github",
+      ),
+    ).toEqual({ ids: ["id-bug"], withheld: [] });
+  });
+
+  it("withholds a fallback id the loaded list holds under another name", () => {
+    const list = [{ ...label("security"), id: "id-docs" }, label("bug")];
+    expect(
+      labelIdsToSend(["docs", "bug"], list, ids({ docs: "id-docs" }), "github"),
+    ).toEqual({ ids: ["id-bug"], withheld: ["docs"] });
+  });
+
+  it("sends a fallback id the loaded list does not hold", () => {
+    expect(
+      labelIdsToSend(
+        ["docs"],
+        [label("bug")],
+        ids({ docs: "id-docs" }),
+        "github",
+      ),
+    ).toEqual({ ids: ["id-docs"], withheld: [] });
+  });
+
+  it("with no loaded list withholds nothing", () => {
+    expect(
+      labelIdsToSend(["docs"], undefined, ids({ docs: "id-docs" }), "github"),
+    ).toEqual({ ids: ["id-docs"], withheld: [] });
+  });
+
+  it("GitLab's empty ids yield no ids and withhold nothing", () => {
+    const list = [{ ...label("security"), id: "" }];
+    expect(
+      labelIdsToSend(["docs", "security"], list, ids({}), "gitlab"),
+    ).toEqual({ ids: [], withheld: [] });
+  });
+
+  it("on GitHub a case-only rename still sends the held id", () => {
+    const list = [{ ...label("Docs"), id: "id-docs" }];
+    expect(
+      labelIdsToSend(["docs"], list, ids({ docs: "id-docs" }), "github"),
+    ).toEqual({ ids: ["id-docs"], withheld: [] });
+  });
+
+  it.each(["gitlab", "unknown"] as const)(
+    "under the %s rule a case-only rename withholds the held id",
+    (rule) => {
+      const list = [{ ...label("Docs"), id: "id-docs" }];
+      expect(
+        labelIdsToSend(["docs"], list, ids({ docs: "id-docs" }), rule),
+      ).toEqual({ ids: [], withheld: ["docs"] });
+    },
+  );
 });
 
 describe("labelDescriptionProblem", () => {

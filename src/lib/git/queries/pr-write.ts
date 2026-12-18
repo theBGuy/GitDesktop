@@ -4,6 +4,10 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useCallback } from "react";
+import {
+  LABEL_CREATE_REMOTE_CHANGED,
+  LABELS_EDIT_REMOTE_CHANGED,
+} from "@/features/conversations/label-picker-model";
 import { createdNumberOf } from "@/lib/attachments/references";
 import { useMutation } from "@/lib/started-mutation";
 import { toastError } from "@/lib/toast";
@@ -30,7 +34,7 @@ import {
 } from "./pr-writes";
 import { markLabelCreated, prDetailsOptions, repoLabelsOptions } from "./prs";
 import { recheckRunsAfterPush } from "./push-writes";
-import { remoteEpochOf, remoteUnchangedSince } from "./remote-epoch";
+import { remoteUnchangedSince } from "./remote-epoch";
 
 type EditPrArgs = EditSaveArgs & {
   /** Retarget the PR onto this base branch. Omit to leave the base alone —
@@ -102,17 +106,21 @@ export type CreateLabelVars = {
   name: string;
   color: string;
   description: string | null;
+  /** The checkout's remote epoch the create was drafted under. */
+  epoch: number;
 };
 
 /** Create a repository label. The labels entry is keyed at mutate time and read
  *  back from the context. Success records the label for the read overlay and
  *  writes it into the cached list without refetching: a read right after the
  *  write could predate it. Failure re-reads the list, which a taken name or a
- *  create that may have landed puts behind. No toast: the caller owns failure.
- *  The checkout's remote epoch is read at mutate time too: a success settling
- *  after an in-app remote write started, or while one runs, writes nothing
- *  into the cached list and only re-reads it, since the label belongs to a
- *  remote the key may no longer name.
+ *  create that may have landed puts behind; a refusal sent nothing and re-reads
+ *  nothing. No toast: the caller owns failure. The create is refused unsent
+ *  unless its epoch still holds and no remote write runs
+ *  (`remoteUnchangedSince`), and a success settling after an in-app remote
+ *  write started, or while one runs, writes nothing into the cached list and
+ *  only re-reads it, since the label belongs to a remote the key may no longer
+ *  name.
  *  Moved before the record, nothing is recorded; moved during the cancel, the
  *  record already minted carries the old epoch, so the overlay reads it as
  *  absent. */
@@ -120,16 +128,26 @@ export function useCreateLabel(repo: string, lens: RemoteLens) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationKey: ["create-label", repo, lens],
-    mutationFn: (vars: CreateLabelVars) =>
-      api.forgeCreateLabel(repo, vars.name, vars.color, vars.description, lens),
+    mutationFn: async (vars: CreateLabelVars) => {
+      // The backend resolves the remote when the command runs, so a remote
+      // write starting after this check is not caught here.
+      if (!remoteUnchangedSince(queryClient, repo, vars.epoch))
+        throw new Error(LABEL_CREATE_REMOTE_CHANGED);
+      return api.forgeCreateLabel(
+        repo,
+        vars.name,
+        vars.color,
+        vars.description,
+        lens,
+      );
+    },
     onMutate: () => ({
       key: repoLabelsOptions(repo, lens).queryKey,
       repo,
-      epoch: remoteEpochOf(queryClient, repo),
     }),
-    onSuccess: async (label, _vars, ctx) => {
+    onSuccess: async (label, vars, ctx) => {
       const moved = () =>
-        !remoteUnchangedSince(queryClient, ctx.repo, ctx.epoch);
+        !remoteUnchangedSince(queryClient, ctx.repo, vars.epoch);
       const reread = () =>
         void queryClient.invalidateQueries({ queryKey: ctx.key, exact: true });
       if (moved()) return reread();
@@ -146,8 +164,10 @@ export function useCreateLabel(repo: string, lens: RemoteLens) {
         void queryClient.invalidateQueries({ queryKey: ctx.key, exact: true });
       }
     },
-    onError: (_e, _vars, ctx) => {
-      if (ctx)
+    onError: (e, _vars, ctx) => {
+      const refused =
+        e instanceof Error && e.message === LABEL_CREATE_REMOTE_CHANGED;
+      if (ctx && !refused)
         void queryClient.invalidateQueries({ queryKey: ctx.key, exact: true });
     },
   });
@@ -171,8 +191,13 @@ export function useEditPrLabels(repo: string, lens: RemoteLens) {
     // The entity rides the variables, so a picker remounted on it still finds the
     // write ({@link usePendingLabelEdit}) and a switch never detaches it.
     mutationKey: prWriteKey("labels", repo),
-    mutationFn: (args: EditLabelsVars) =>
-      api.forgeEditLabels(
+    // A write parked offline runs here on reconnect, so the check covers it.
+    // The backend resolves the remote when the command runs, so a remote write
+    // starting after this check is not caught here.
+    mutationFn: async (args: EditLabelsVars) => {
+      if (!remoteUnchangedSince(queryClient, repo, args.epoch))
+        throw new Error(LABELS_EDIT_REMOTE_CHANGED);
+      return api.forgeEditLabels(
         repo,
         args.kind === "mr" ? "mr" : "issue",
         // GitHub Discussions use the node-id path; the wire number is unused and
@@ -183,7 +208,8 @@ export function useEditPrLabels(repo: string, lens: RemoteLens) {
         args.removeIds,
         args.addNames ?? [],
         args.removeNames ?? [],
-      ),
+      );
+    },
     // Mutation-level: see useTimeTrackingMutation. The label pickers are keyed per
     // entity, so a switch mid-flight used to drop the failure silently.
     onError: (e) => toastError(e),

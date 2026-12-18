@@ -22,6 +22,7 @@ import {
   LABEL_LIST_BOUND,
   LABELS_REMOTE_CHANGED_NOTE,
   labelsNotAddedLine,
+  labelsNotRemovedLine,
   unlistedLabelsLine,
   unloadedLabelsLine,
 } from "@/features/conversations/label-picker-model";
@@ -613,6 +614,90 @@ describe("detail labels popover", () => {
       await waitFor(() => expect(forgeEditLabels).toHaveBeenCalledTimes(1));
       expect(sent().addNames).toEqual(["docs"]);
       expect(sent().addIds).toEqual([]);
+    });
+
+    /** A refetch answers the labels list with `from` renamed `to`, id kept. */
+    async function refetchRenamed(
+      client: QueryClient,
+      from: string,
+      to: string,
+    ) {
+      await act(async () => {
+        client.setQueryData(LABELS_KEY, (prev: RepoLabel[] | undefined) =>
+          (prev ?? []).map((l) => (l.name === from ? { ...l, name: to } : l)),
+        );
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+
+    it("GitHub: a label checked, then renamed by a refetch, is reported and its held id not sent", async () => {
+      const { user, client } = setup({ canPush: true });
+      const popup = await open(user);
+      await user.click(within(popup).getByRole("option", { name: "bug" }));
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await refetchRenamed(client, "docs", "security");
+      await closePicker(user);
+      await waitFor(() => expect(forgeEditLabels).toHaveBeenCalledTimes(1));
+      expect(sent()).toEqual({
+        addIds: ["id-bug"],
+        removeIds: [],
+        addNames: ["bug"],
+        removeNames: [],
+      });
+      expect(toast.info).toHaveBeenCalledWith(labelsNotAddedLine(["docs"]));
+    });
+
+    it("GitHub: an applied label renamed under a list at the walk's bound is not removed, and says so", async () => {
+      const { user, client } = setup({
+        canPush: true,
+        applied: [lbl("docs")],
+      });
+      const popup = await open(user);
+      await refetchRenamed(client, "docs", "security");
+      act(() => {
+        client.setQueryData(LABELS_KEY, (prev: RepoLabel[] | undefined) => [
+          ...(prev ?? []),
+          ...Array.from(
+            { length: LABEL_LIST_BOUND - (prev ?? []).length },
+            (_, i) => lbl(`filler-${i}`),
+          ),
+        ]);
+      });
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await closePicker(user);
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(labelsNotRemovedLine(["docs"])),
+      );
+      expect(forgeEditLabels).not.toHaveBeenCalled();
+    });
+
+    it("GitLab: an applied label renamed by a refetch still goes out by name", async () => {
+      const { user, client } = setup({
+        provider: "gitlab",
+        applied: [{ ...lbl("docs"), id: "" }],
+      });
+      const popup = await open(user);
+      await refetchRenamed(client, "docs", "security");
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await closePicker(user);
+      await waitFor(() => expect(forgeEditLabels).toHaveBeenCalledTimes(1));
+      expect(sent()).toEqual({
+        addIds: [],
+        removeIds: [],
+        addNames: [],
+        removeNames: ["docs"],
+      });
+      expect(toast.info).not.toHaveBeenCalled();
+    });
+
+    it("a remote write that settled before the picker opened leaves the edit to go out", async () => {
+      const { user, client } = setup({ canPush: true });
+      act(() => beginRemoteWrite(client, REPO)());
+      const popup = await open(user);
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await closePicker(user);
+      await waitFor(() => expect(forgeEditLabels).toHaveBeenCalledTimes(1));
+      expect(sent().addIds).toEqual(["id-docs"]);
     });
 
     it("a remote change while the picker is open sends nothing and says so", async () => {
