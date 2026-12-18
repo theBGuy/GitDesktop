@@ -1,8 +1,8 @@
 // Pins how the conflict views hand keyboard focus back after a write settles
 // (src/features/repository/ConflictFileView.tsx, ConflictResolveView.tsx): the
 // region headers a landing finds by conflict ordinal, the landing helper's
-// focus-then-scroll rule, the landing effect's hold gate and never-steal
-// precondition, the handlers that arm it, and `landingOrdinal`'s table.
+// focus rule, the landing effect's hold gate and never-steal precondition, the
+// handlers that arm it, and `landingOrdinal`'s table.
 //
 // Where ConflictResolveView's Accept arms land focus, and the toast each one
 // shows, is pinned by src/test/conflict-accept-arms.test.tsx; what stays here
@@ -90,54 +90,6 @@ function pinHelper(viewSource, resolveSource) {
     "landConflictRegion must focus the header with preventScroll",
   );
   assert.doesNotMatch(body, /"smooth"/, "the reveal must never animate");
-  pinBodyScrolls(view);
-}
-
-/** The body moves itself through exactly two instant `scroller.scrollBy` calls:
- *  sideways back to its left edge on a landing that takes focus, and vertically
- *  to a header outside its viewport. Each call is found in the masked source,
- *  then its arguments are read from the real one at the same offsets. */
-function pinBodyScrolls(view) {
-  const { open, close } = functionBody(view, "landConflictRegion");
-  const masked = view.masked.slice(open, close);
-  const calls = [...masked.matchAll(/\bscroller\.scrollBy\s*\(/g)].map((m) => {
-    const paren = open + m.index + m[0].length - 1;
-    const end = matchBrace(view.masked, paren);
-    assert.ok(end > paren, "landConflictRegion: unbalanced scrollBy call");
-    return {
-      masked: view.masked.slice(paren + 1, end),
-      source: view.source.slice(paren + 1, end),
-    };
-  });
-  assert.equal(
-    calls.length,
-    2,
-    `the body must move through exactly two scrollBy calls, found ${calls.length}`,
-  );
-  for (const [axis, key] of [
-    ["vertical", "top"],
-    ["sideways", "left"],
-  ]) {
-    const hits = calls.filter((c) =>
-      new RegExp(`^\\s*\\{\\s*${key}\\s*:`).test(c.masked),
-    );
-    assert.equal(hits.length, 1, `exactly one ${axis} scrollBy (\`${key}\`)`);
-    assert.match(
-      hits[0].source,
-      /\bbehavior:\s*"instant"/,
-      `the ${axis} scroll must be instant`,
-    );
-  }
-  assert.match(
-    masked,
-    /\bif\s*\(\s*headerRect\.top\s*<\s*top\s*\|\|\s*headerRect\.bottom\s*>\s*top\s*\+\s*scroller\.clientHeight\s*\)\s*\{\s*scroller\.scrollBy\(\s*\{\s*top\s*:/,
-    "the vertical scroll must run only for a header outside the body's viewport",
-  );
-  assert.match(
-    masked,
-    /\bif\s*\(\s*focus\s*&&\s*scroller\.scrollLeft\s*!==\s*0\s*\)\s*scroller\.scrollBy\(\s*\{\s*left\s*:\s*-\s*scroller\.scrollLeft\s*,/,
-    "the sideways reset must run only on a landing that takes focus",
-  );
 }
 
 /** Who takes focus: the post-write landing and the jumps pass `true`, the
@@ -545,7 +497,7 @@ test("the region header is focusable and carries its conflict ordinal", () => {
   pinHeader(read(VIEW), read(RESOLVE));
 });
 
-test("the landing helper focuses without scrolling and moves the body itself", () => {
+test("the landing helper focuses without scrolling and never scrolls into view", () => {
   pinHelper(read(VIEW), read(RESOLVE));
 });
 
@@ -626,42 +578,6 @@ test("the pins fail on a mutated view", () => {
         mutate(res, "useLayoutEffect(", "x.scrollIntoView(); useLayoutEffect("),
       ),
       /scroll the body via scrollBy/,
-    ],
-    [
-      pinHelper.bind(
-        null,
-        mutate(
-          view,
-          /\n\s*scroller\.scrollBy\(\{ top: headerRect\.top - top, behavior: "instant" \}\);/,
-          "",
-        ),
-        res,
-      ),
-      /exactly two scrollBy calls, found 1/,
-    ],
-    [
-      pinHelper.bind(
-        null,
-        mutate(
-          view,
-          /\n\s*if \(focus && scroller\.scrollLeft !== 0\)\n\s*scroller\.scrollBy\(\{ left: -scroller\.scrollLeft, behavior: "instant" \}\);/,
-          "",
-        ),
-        res,
-      ),
-      /exactly two scrollBy calls, found 1/,
-    ],
-    [
-      pinHelper.bind(
-        null,
-        mutate(
-          view,
-          "if (focus && scroller.scrollLeft !== 0)",
-          "if (scroller.scrollLeft !== 0)",
-        ),
-        res,
-      ),
-      /sideways reset must run only on a landing that takes focus/,
     ],
     [
       pinLandingCallers.bind(

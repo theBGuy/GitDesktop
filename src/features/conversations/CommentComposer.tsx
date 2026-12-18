@@ -15,6 +15,7 @@ import {
 import { partialCommentNotice } from "@/lib/attachments/comment-post";
 import { ATTACHING_REASON } from "@/lib/attachments/references";
 import type { DraftAttachmentsHandle } from "@/lib/attachments/use-draft-attachments";
+import { useFocusHandoff } from "@/lib/focus-handoff";
 import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
@@ -151,16 +152,11 @@ export function CommentComposer({
   // answer with a different element than the one the pin decision was made
   // against.
   const repinRef = useRef<HTMLElement | null>(null);
-  // What the expanded/collapsed render owes the user once it commits. The
-  // un-hide rides a react-query cache notify, whose batching can land after any
-  // frame we might have scheduled, so every follow-up is keyed on the render
-  // that actually flipped `collapsed` — never on wall clock.
-  const pendingRef = useRef<"focus" | "preview" | null>(null);
-  const pendingPeekRef = useRef(false);
-  // A hand-off frame is scheduled but hasn't landed. Focus sits on <body> for
-  // that whole window (longer still if the window is backgrounded, where rAF is
-  // suspended), so a rejection arriving inside it must read as "focus is ours".
-  const handoffRef = useRef(false);
+  // What the collapsed ("peek") or expanded render owes the user, armed in the
+  // handler and landed a frame past the commit that flips `collapsed`: the
+  // flip rides a react-query cache notify, whose batching can land after a
+  // frame the handler scheduled.
+  const handoff = useFocusHandoff<"peek" | "focus" | "preview">();
 
   const { collapsed, setCollapsed, toggle } = useComposerCollapsed(
     () => expand("focus"),
@@ -200,37 +196,40 @@ export function CommentComposer({
    *  Preview tab. */
   function expand(then: "focus" | "preview") {
     const pinned = measurePinRegion();
-    // Arm follow-ups only on a real transition: a write the hook declined leaves
-    // no commit to consume them, and a stale flag would fire on a later expand.
+    // Arm follow-ups only on a real transition: a write the hook declined
+    // leaves no commit to consume them, and a stale hand-off record would land
+    // on a later expand.
     const changed = setCollapsed(false);
     repinRef.current = changed ? pinned : null;
-    pendingRef.current = changed ? then : null;
+    if (changed) handoff.arm(then);
+    else handoff.disarm();
   }
 
   function collapse() {
     // The caret button unmounts on collapse, and a palette pick can return
     // focus to a control the collapse hides or removes. Both routes move
     // focus to the peek strip on the frame after the collapse commits.
-    pendingPeekRef.current = setCollapsed(true);
+    if (setCollapsed(true)) handoff.arm("peek");
+    else handoff.disarm();
   }
 
   /** A refused write is restoring the box to `restoredCollapsed`: arm whatever
    *  that commit's effect owes, since it unmounts (peek button) or hides
    *  (editor) the control focus is on. Gated on focus being in the composer, or
-   *  on its way there in a scheduled hand-off — a user who moved on must not be
-   *  yanked back. */
+   *  on its way there in a scheduled hand-off (focus sits on <body> until that
+   *  frame lands): a user who moved on must not be yanked back. */
   function rollback(restoredCollapsed: boolean) {
     if (
-      !handoffRef.current &&
+      !handoff.pending() &&
       !rootRef.current?.contains(document.activeElement)
     )
       return;
     if (restoredCollapsed) {
-      pendingPeekRef.current = true;
+      handoff.arm("peek", "restore");
       return;
     }
     repinRef.current = measurePinRegion();
-    pendingRef.current = "focus";
+    handoff.arm("focus", "restore");
   }
 
   // No dependency list: the handle closes over `collapsed` and over locals the
@@ -261,17 +260,16 @@ export function CommentComposer({
     ) {
       active.blur();
     }
-    if (!pendingPeekRef.current) return;
-    pendingPeekRef.current = false;
-    // The commit that mounts the strip schedules focus for the next frame,
-    // giving Base UI's close-time fallback a chance to run first if the
-    // palette couldn't refocus its opener before dispatch.
-    handoffRef.current = true;
-    requestAnimationFrame(() => {
-      handoffRef.current = false;
-      peekRef.current?.focus();
-    });
-  }, [collapsed]);
+    // The strip's focus waits one frame past the commit that mounts it, giving
+    // Base UI's close-time fallback a chance to run first if the palette
+    // couldn't refocus its opener before dispatch.
+    handoff.commit(
+      (owed) => owed === "peek",
+      (_owed, claim) => {
+        if (claim) peekRef.current?.focus();
+      },
+    );
+  }, [collapsed, handoff]);
 
   // The expand commit. Re-pin before focusing — and the two can't fight anyway:
   // the scroll region is the composer's SIBLING, not an ancestor, so the
@@ -283,19 +281,20 @@ export function CommentComposer({
       repinRef.current = null;
       region.scrollTop = region.scrollHeight;
     }
-    const pending = pendingRef.current;
-    if (!pending) return;
-    pendingRef.current = null;
-    // One frame, inside the commit that revealed the editor: a quote reply fires
-    // from a Base UI menu whose close-time focus-return would otherwise steal it.
-    handoffRef.current = true;
-    requestAnimationFrame(() => {
-      handoffRef.current = false;
-      if (pending === "preview") editorRef.current?.showPreview();
-      else if (readOnlyRef.current) submitRef.current?.focus();
-      else editorRef.current?.focus();
-    });
-  }, [collapsed]);
+    // One frame past the commit that revealed the editor: a quote reply fires
+    // from a Base UI menu whose close-time focus-return would otherwise steal
+    // it. Preview only switches the editor's mode, so it ignores the claim.
+    handoff.commit(
+      (owed) => owed !== "peek",
+      (owed, claim) => {
+        if (owed === "preview") editorRef.current?.showPreview();
+        else if (claim) {
+          if (readOnlyRef.current) submitRef.current?.focus();
+          else editorRef.current?.focus();
+        }
+      },
+    );
+  }, [collapsed, handoff]);
 
   // The hold engaging under the typing user (an archived latch, a lock answer)
   // disables the editor, so focus moves to the held submit, which carries the

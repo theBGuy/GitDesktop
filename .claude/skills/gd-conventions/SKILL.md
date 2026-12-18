@@ -1175,9 +1175,19 @@ the ratchet is `scripts/popup-scroller-containment.test.mjs`.
   `requestAnimationFrame` from the event handler: when the state lives in
   react-query, the notify-batched re-render can land AFTER that rAF, so the
   callback hits a still-hidden node and silently no-ops. Arm a pending ref and
-  consume it in a `useLayoutEffect` keyed on the flipped state's commit
-  (reference: `CommentComposer`'s collapse/expand pending flags); an rAF
+  consume it in a `useLayoutEffect` keyed on the flipped state's commit; an rAF
   belongs inside that effect only to outlast Base UI's close-time focus-return.
+  A new one-frame focus claim after a state flip's commit goes through
+  `useFocusHandoff` (`src/lib/focus-handoff.ts`), which is that idiom: `arm` in
+  the handler, `commit` in the layout effect. It counts pointer presses and
+  fresh non-modifier keys from the arm and leaves focus alone when one came
+  and focus is not lost; a refused write's restore arms with `"restore"`, so
+  gestures made before the failure still count. The sidebar toggle
+  (`RepositoryView`) and `CommentComposer` are the adopters; existing frame
+  claims elsewhere are not yet adopted (for example
+  `src/features/diff/use-hidden-trigger-focus.ts`,
+  `src/components/markdown-editor.tsx` and
+  `src/components/mention-autocomplete.tsx`).
 - A mode swap that unmounts the control holding focus (a toolbar cluster
   swapping its controls) drops focus to `<body>` on the PALETTE route — the
   palette closes-then-dispatches, so its focus-restore lands on the

@@ -56,6 +56,7 @@ import {
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
 import { type RepoTab, useUiStore } from "@/lib/stores/ui";
+import { holdFrames } from "./hold-frames";
 import { unmockedCommands } from "./setup";
 
 /** A module whose every export is an inert component or hook. */
@@ -951,39 +952,6 @@ describe("focus across a collapse under Side", () => {
   });
 });
 
-/** Holds every animation frame until the test runs them: jsdom's frame is a
- *  short timer that an awaited rejection can outlast. */
-function holdFrames() {
-  const queued = new Map<number, FrameRequestCallback>();
-  let next = 0;
-  const request = vi
-    .spyOn(window, "requestAnimationFrame")
-    .mockImplementation((cb) => {
-      queued.set(++next, cb);
-      return next;
-    });
-  const cancel = vi
-    .spyOn(window, "cancelAnimationFrame")
-    .mockImplementation((id) => {
-      queued.delete(id);
-    });
-  return {
-    count: () => queued.size,
-    /** Runs every held frame, and any a frame queues, in order. */
-    run: () =>
-      act(() => {
-        for (const [id, cb] of queued) {
-          queued.delete(id);
-          cb(performance.now());
-        }
-      }),
-    restore: () => {
-      request.mockRestore();
-      cancel.mockRestore();
-    },
-  };
-}
-
 // A hand-off's frame waits one frame past its commit; under Top the focused
 // toggle sits in the box a flip takes away, so every flip arms one. A failed
 // save or a second toggle before that frame arms another.
@@ -1125,8 +1093,8 @@ describe("a hand-off re-armed before its frame under Top", () => {
     expect(document.activeElement).toBe(inPane);
   });
 
-  // The restore's hand-off reads the gesture its predecessor holds when the
-  // rollback commits, not one copied when the restore armed.
+  // The restore's hand-off inherits its predecessor's count, so a press after
+  // the restore armed counts against the restore's claim, which then yields.
   it("leaves focus a press made after the restore moved into the detail pane", async () => {
     const inPane = await frameBeforeRollback({
       afterRestore: (button) => {
@@ -1148,6 +1116,63 @@ describe("a hand-off re-armed before its frame under Top", () => {
         act(() => button.focus());
       },
     });
+    expect(document.activeElement).toBe(toggle());
+  });
+
+  // The restore counts from its arm, which runs before its cache write, so a
+  // press after the first frame landed still counts against its claim.
+  it.each([
+    [
+      "a press",
+      (button: HTMLButtonElement) => {
+        fireEvent.pointerDown(button);
+        act(() => button.focus());
+      },
+    ],
+    [
+      "a fresh key",
+      (button: HTMLButtonElement) => {
+        fireEvent.keyDown(window, { key: "Tab" });
+        act(() => button.focus());
+      },
+    ],
+  ])(
+    "leaves focus %s made after the first frame landed before the rollback",
+    async (_what, move) => {
+      const inPane = await frameBeforeRollback({
+        between: (button) => {
+          expect(document.activeElement).toBe(
+            screen.getByRole("button", { name: "Collapse sidebar" }),
+          );
+          move(button);
+        },
+      });
+      expect(document.activeElement).toBe(inPane);
+    },
+  );
+
+  it("stands a replaced frame down", async () => {
+    mount({ position: "top", collapsed: true, repoTab: "tags" });
+    const reject = rejectNextSave();
+    act(() => toggle().focus());
+    const held = holdFrames();
+    frames = held;
+    act(() => {
+      dispatchAction("toggle-sidebar");
+    });
+    await waitFor(expanded);
+    expect(held.count()).toBe(1);
+    await reject();
+    await waitFor(() =>
+      expect(toggle()).toHaveAccessibleName("Expand sidebar"),
+    );
+    expect(held.count()).toBe(2);
+    const inPane = paneButton();
+    act(() => inPane.focus());
+    held.runOldest();
+    expect(document.activeElement).toBe(inPane);
+    expect(held.count()).toBe(1);
+    held.run();
     expect(document.activeElement).toBe(toggle());
   });
 
@@ -1176,6 +1201,66 @@ describe("a hand-off re-armed before its frame under Top", () => {
     expect(document.activeElement).toBe(
       screen.getByRole("button", { name: "Collapse sidebar" }),
     );
+  });
+});
+
+// Under Side a strip press that expands arms no hand-off of its own, and its
+// commit takes no record, so a collapse's frame still pending keeps running.
+describe("a bar press over a pending collapse under Side", () => {
+  let frames: ReturnType<typeof holdFrames> | undefined;
+  afterEach(() => {
+    try {
+      frames?.run();
+    } finally {
+      frames?.restore();
+      frames = undefined;
+    }
+  });
+
+  /** Collapses from a button inside the panels box with frames held, then
+   *  runs `press` on the Tags bar button and waits for the expanded sidebar. */
+  async function pressOverCollapse(press: (tags: HTMLElement) => void) {
+    mount({ position: "side" });
+    const panels = document.getElementById(
+      toggle().getAttribute("aria-controls") ?? "",
+    );
+    const inside = document.createElement("button");
+    panels?.append(inside);
+    act(() => inside.focus());
+    const held = holdFrames();
+    frames = held;
+    act(() => {
+      dispatchAction("toggle-sidebar");
+    });
+    await waitFor(() =>
+      expect(toggle()).toHaveAccessibleName("Expand sidebar"),
+    );
+    expect(held.count()).toBe(1);
+    const tags = barButton("tags");
+    press(tags);
+    await waitFor(() =>
+      expect(toggle()).toHaveAccessibleName("Collapse sidebar"),
+    );
+    expect(held.count()).toBe(1);
+    held.run();
+    return tags;
+  }
+
+  it("leaves focus on the pressed tab", async () => {
+    const tags = await pressOverCollapse((button) => {
+      fireEvent.pointerDown(button);
+      act(() => button.focus());
+      fireEvent.click(button);
+    });
+    expect(document.activeElement).toBe(tags);
+  });
+
+  // The click assistive technology sends comes with no pointer or key event.
+  it("hands focus to the toggle after a click with no press", async () => {
+    await pressOverCollapse((button) => {
+      fireEvent.click(button);
+    });
+    expect(document.activeElement).toBe(toggle());
   });
 });
 

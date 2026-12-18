@@ -76,7 +76,7 @@ import { FindingsPanel } from "@/features/security-findings/FindingsPanel";
 import { TagDetailView } from "@/features/tags/TagDetailView";
 import { TagsPanel } from "@/features/tags/TagsPanel";
 import { clipTitleFromText } from "@/lib/clip-title";
-import { focusIsLost } from "@/lib/focus-lost";
+import { useFocusHandoff } from "@/lib/focus-handoff";
 import {
   forgeFeatureReady,
   useForgeSessionHealth,
@@ -441,22 +441,13 @@ export function RepositoryView() {
   });
   const bindings = useEffectiveBindings();
   const sidebarBinding = bindings.get("toggle-sidebar") ?? null;
-  type SidebarHandoff = { gesture: boolean };
-  // Holds the collapse value whose commit should hand focus to the toggle (null
-  // = nothing pending). The hand-off waits for the commit that renders the
-  // destination layout (under Top it replaces the toggle, under Side it keeps
-  // it), consumed on that commit rather than from a frame scheduled in the
-  // handler: the preference lives in react-query, whose notify-batched
-  // re-render can land after one. `from` is the hand-off a restore re-armed
-  // over, held by reference so its gesture counts even after its frame landed.
-  const refocusToggleRef = useRef<{
-    collapsed: boolean;
-    from: SidebarHandoff | null;
-  } | null>(null);
-  // The newest hand-off until its frame lands (longer while backgrounded, where
-  // rAF is suspended), else null. `gesture` records a pointer press or fresh key
-  // since the hand-off began, one inherited across a restore included.
-  const handoffRef = useRef<SidebarHandoff | null>(null);
+  // The toggle's focus claim, owed to the commit that renders the collapse
+  // value it was armed for (under Top that commit replaces the toggle, under
+  // Side it keeps it): the preference lives in react-query, whose
+  // notify-batched re-render can land after a frame scheduled in the handler.
+  const toggleHandoff = useFocusHandoff<{ collapsed: boolean }>();
+  // Set while a write that must claim nothing runs, so its `onApply` arms none.
+  const noClaimRef = useRef(false);
 
   // OS notifications for PR/check and workflow-run events while this repo is open.
   usePrNotifications(repoPath ?? "");
@@ -484,39 +475,41 @@ export function RepositoryView() {
   // too. Under Side the bar stays mounted through a flip, so only focus in the
   // panels box (which a collapse hides) moves. The position is read when the
   // hand-off arms: a restore runs the closure of the write it undoes, and the
-  // position may have flipped since. Only a restore passes the pending hand-off
-  // as `from`, so the user's move outlives the rollback; a user toggle passes
-  // null, being itself the press or key that hand-off recorded.
+  // position may have flipped since. A restore inherits the count of the
+  // hand-off it undoes, so the user's move outlives the rollback.
   const tabPositionRef = useLatestRef(tabPosition);
-  const armSidebarHandoff = (
-    collapsed: boolean,
-    from: SidebarHandoff | null,
-  ) => {
+  const armSidebarHandoff = (collapsed: boolean, from?: "restore") => {
     const leaving =
       tabPositionRef.current === "side" ? sidebarPanelsRef : sidebarRef;
     if (
-      handoffRef.current !== null ||
+      toggleHandoff.pending() ||
       leaving.current?.contains(document.activeElement)
     ) {
-      refocusToggleRef.current = { collapsed, from };
+      toggleHandoff.arm({ collapsed }, from);
     }
   };
   const writeSidebarCollapsed = useSettingsFieldWriter("sidebarCollapsed", {
-    onApply: (collapsed) => armSidebarHandoff(collapsed, null),
-    onRestore: (collapsed) => armSidebarHandoff(collapsed, handoffRef.current),
+    onApply: (collapsed) => {
+      if (!noClaimRef.current) armSidebarHandoff(collapsed);
+    },
+    onRestore: (collapsed) => armSidebarHandoff(collapsed, "restore"),
   });
   /** The one writer for the collapse preference. A second press before the
    *  re-render asks for the value the first press already patched into the
    *  cache, so the writer writes nothing (one flip, not two), yet the first
    *  press's transition is still pending, so the hand-off is armed for it.
+   *  `noClaim` arms no hand-off for this write (its restore still arms).
    *  @returns whether a transition to `next` is pending: the writer wrote, or
    *  the cache already holds `next` and the rendered preference doesn't yet.
    *  Callers arming follow-up work on the transition gate on it. */
-  function setSidebarCollapsed(next: boolean): boolean {
-    if (writeSidebarCollapsed(next)) return true;
+  function setSidebarCollapsed(next: boolean, noClaim = false): boolean {
+    noClaimRef.current = noClaim;
+    const wrote = writeSidebarCollapsed(next);
+    noClaimRef.current = false;
+    if (wrote) return true;
     const shown = settings.data?.sidebarCollapsed;
     if (shown === undefined || shown === next) return false;
-    armSidebarHandoff(next, null);
+    if (!noClaim) armSidebarHandoff(next);
     return true;
   }
 
@@ -527,12 +520,14 @@ export function RepositoryView() {
   // From the collapsed bar, a press on one of the saved pins switches in place
   // and a press on any other tab also expands the sidebar, so its panel shows.
   // Under Top the bar unmounts as the sidebar opens, so the row's toggle claims
-  // focus; under Side the pressed button stays, and so does focus.
+  // focus; under Side the pressed button stays, and so does focus: the expand
+  // arms nothing, so a hand-off already pending keeps running through it.
   function selectFromBar(tab: RepoTab) {
     changeTab(tab);
     if (!sidebarCollapsed || barRows.pinned.includes(tab)) return;
-    if (setSidebarCollapsed(false) && tabPosition === "top")
-      refocusToggleRef.current = { collapsed: false, from: null };
+    const top = tabPosition === "top";
+    if (setSidebarCollapsed(false, !top) && top)
+      toggleHandoff.arm({ collapsed: false });
   }
 
   function customizeTabs() {
@@ -669,38 +664,17 @@ export function RepositoryView() {
       .setTitle(`${title} — ${APP_TITLE}`)
       .catch(() => undefined);
   }, [repoName, alias, headLabel]);
+  // The toggle's claim waits one frame past the commit that rendered it: a
+  // view's landing may take the focus this flip left lost in between, and the
+  // claim lands after it.
   useLayoutEffect(() => {
-    const pending = refocusToggleRef.current;
-    if (pending === null) return;
-    refocusToggleRef.current = null;
-    if (pending.collapsed !== sidebarCollapsed) return;
-    // The toggle's claim waits one frame past the commit that rendered it:
-    // a view's landing may take the focus this flip left lost in between,
-    // and the claim lands after it. A restore's claim starts from the gesture
-    // its `from` hand-off recorded, whether or not that frame has landed.
-    const handoff = { gesture: pending.from?.gesture ?? false };
-    handoffRef.current = handoff;
-    // The toggle takes focus unless a pointer press or a fresh key came before
-    // the frame and focus then sits on a rendered element. The frame isn't
-    // cancelled, so it removes the listeners itself; once a newer hand-off
-    // has replaced this one, the frame leaves focus and the ref to it.
-    const onPointerDown = () => {
-      handoff.gesture = true;
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!e.repeat) handoff.gesture = true;
-    };
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    requestAnimationFrame(() => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-      if (handoffRef.current !== handoff) return;
-      handoffRef.current = null;
-      if (handoff.gesture && !focusIsLost()) return;
-      sidebarToggleRef.current?.focus();
-    });
-  }, [sidebarCollapsed]);
+    toggleHandoff.commit(
+      (owed) => owed.collapsed === sidebarCollapsed,
+      (_owed, claim) => {
+        if (claim) sidebarToggleRef.current?.focus();
+      },
+    );
+  }, [sidebarCollapsed, toggleHandoff]);
 
   // Reset to the bare title only when the repo view unmounts (repo closed).
   useEffect(() => {
