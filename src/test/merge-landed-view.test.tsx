@@ -31,6 +31,7 @@ import {
   forgeStatus,
   readRepoBranchRules,
 } from "@/lib/git/api";
+import { noteRemoteChanged } from "@/lib/git/queries";
 import type {
   ForgeStatus,
   GitLabMrMergeState,
@@ -41,7 +42,7 @@ import { getAvailableSnapshot } from "@/lib/hotkeys/handler-registry";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
-import { useUiStore } from "@/lib/stores/ui";
+import { queuedMergeKey, useUiStore } from "@/lib/stores/ui";
 import { invoke } from "@/lib/tauri/invoke";
 import { unmockedCommands } from "./setup";
 
@@ -405,6 +406,54 @@ describe("RemotePrView after a landed merge", () => {
     expect(focused).toHaveAttribute("tabindex", "-1");
     expect(focused?.parentElement?.closest('[tabindex="-1"]')).toBeNull();
     expect(focused).toHaveTextContent("Merge request 7");
+  });
+});
+
+describe("RemotePrView after a queued merge", () => {
+  const WARNING =
+    "Merging !7 was queued and will land when the train completes.";
+  const QUEUED = { queued: true, cleanupWarning: WARNING, stacked: false };
+  const queuedHere = () =>
+    Boolean(
+      useUiStore.getState().queuedMerges[queuedMergeKey(REPO, 7, "origin")],
+    );
+
+  async function mergeQueued(changeRemote: boolean) {
+    act(() => useUiStore.setState({ queuedMerges: {} }));
+    const user = userEvent.setup();
+    const { client } = mount();
+    const dialog = await openMerge(user, "Squash and merge");
+    await within(dialog).findByText("Squash 7");
+    const run = deferred<unknown>();
+    vi.mocked(invoke).mockImplementationOnce(() => run.promise);
+    await user.click(confirmIn(dialog));
+    await waitFor(() => expect(invoke).toHaveBeenCalled());
+    if (changeRemote) act(() => noteRemoteChanged(client, REPO));
+    await act(async () => run.resolve(QUEUED));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(WARNING));
+    await settle();
+  }
+
+  it("records the queue and shows its chip", async () => {
+    await mergeQueued(false);
+    expect(queuedHere()).toBe(true);
+    expect(screen.getByText("Queued to merge")).toHaveAttribute(
+      "title",
+      WARNING,
+    );
+  });
+
+  it("records nothing when an in-app remote change settled during the merge", async () => {
+    await mergeQueued(true);
+    expect(queuedHere()).toBe(false);
+    expect(screen.queryByText("Queued to merge")).toBeNull();
+    // The warning is view state the chip reads only once a queue is recorded, so a
+    // later record for the key shows whether the moved merge left its warning.
+    act(() =>
+      useUiStore.getState().markMergeQueued(queuedMergeKey(REPO, 7, "origin")),
+    );
+    const chip = await screen.findByText("Queued to merge");
+    expect(chip.getAttribute("title"), "no warning was kept").not.toBe(WARNING);
   });
 });
 

@@ -20,6 +20,7 @@ import {
 import type {
   ForgeProvider,
   ForgeUserRef,
+  GitLabMrMergeState,
   IssueDetails,
   MergeMessage,
   PrDetails,
@@ -60,6 +61,7 @@ import {
   recheckListsLater,
   recheckRunsAfterPush,
 } from "./push-writes";
+import { remoteEpochOf } from "./remote-epoch";
 import {
   type ApproveRunVars,
   NO_PENDING_RUN_WRITES,
@@ -610,6 +612,11 @@ function stackLayersMergedWith(
   return cascadedStackNumbers(details.stackMembers, details.stack?.position);
 }
 
+/** The checkout's remote epoch each merge was started under, keyed on the
+ *  outcome object its onSuccess receives, so the resolved value keeps the
+ *  forge outcome's own shape. */
+const mergeRemoteEpochs = new WeakMap<object, number>();
+
 /** Merge a PR on the forge. The variables name the PR they target (`number` +
  *  `lens`), so the view can scope its busy hold to that PR. `stack` names the
  *  native stack the merge cascades through: every member's view holds while it
@@ -637,6 +644,8 @@ export function useMergePr(repo: string) {
       // details refetch mid-merge can already report them merged, which the
       // open-only filter would then drop. The cache is untrusted, so no read throws.
       const cascaded = stackLayersMergedWith(queryClient, repo, args);
+      // The remote the backend resolves for the merge is the one at this read.
+      const remoteEpoch = remoteEpochOf(queryClient, repo);
       const outcome = await api.forgePrMerge(
         repo,
         args.number,
@@ -657,7 +666,9 @@ export function useMergePr(repo: string) {
         .gitFetch(repo)
         .then(() => invalidateRepoAfterWrite(queryClient, repo))
         .catch(() => undefined);
-      return { ...outcome, cascaded: outcome.stacked ? cascaded : [] };
+      const result = { ...outcome, cascaded: outcome.stacked ? cascaded : [] };
+      mergeRemoteEpochs.set(result, remoteEpoch);
+      return result;
     },
     {
       identity: prWriteKey("merge", repo),
@@ -672,18 +683,25 @@ export function useMergePr(repo: string) {
       // armed, but every outcome owes the one delayed re-read, the queued one
       // with the PR's own details, so a late-reported merge corrects itself. The
       // re-read also owes the lens's issue lists and issue details: the forge
-      // closes the issues a merge resolves after it answers.
+      // closes the issues a merge resolves after it answers. A landed merge that
+      // settles after an in-app remote write of the checkout still arms that
+      // delayed re-read, but marks no details landed, re-files no list row and
+      // arms no run recheck: those keys may name another remote now, and the
+      // whole-repo settle re-reads them.
       onSuccess: (data, args) => {
         recheckListsLater(queryClient, repo, [
           ...prStateRecheckKeys(repo, args.lens),
           [...repoKeys.issueList(repo), args.lens],
           ["repo", repo, "issue", args.lens],
-          // A landed merge's details are held by markMergeLanded instead.
+          // A landed merge's details are left out: markMergeLanded holds them, or
+          // after an in-app remote write the whole-repo settle re-reads them.
           ...(data.queued
             ? [prDetailsOptions(repo, args.number, args.lens).queryKey]
             : []),
         ]);
         if (!data.queued) {
+          if (mergeRemoteEpochs.get(data) !== remoteEpochOf(queryClient, repo))
+            return;
           // The details twin of the re-file below, for the merged request only:
           // the cascaded layers come from cached stack membership, so they keep
           // just the row re-file and its delayed re-read.
@@ -838,12 +856,22 @@ export function useGlMrMergeState(repo: string, number: number | null) {
   });
 }
 
+/** The slim read's answer plus the checkout's remote epoch when its read started;
+ *  absent on an entry no read wrote, which describes no known remote. */
+export type GlMrMergeStateRead = GitLabMrMergeState & {
+  readonly remoteEpoch?: number;
+};
+
 /** Shared by {@link useGlMrMergeState} and the PR view's switch prefetch, which
- *  reads it once: the poll stays the hook's. */
+ *  reads it once: the poll stays the hook's. The epoch is read before the await,
+ *  since an observer mounted later can join this read already in flight. */
 export const glMrMergeStateOptions = (repo: string, number: number) =>
   queryOptions({
     queryKey: ["repo", repo, "pr", "origin", number, "gl-merge-state"] as const,
-    queryFn: () => api.forgeGlMrMergeState(repo, number),
+    queryFn: async (context): Promise<GlMrMergeStateRead> => {
+      const remoteEpoch = remoteEpochOf(context.client, repo);
+      return { ...(await api.forgeGlMrMergeState(repo, number)), remoteEpoch };
+    },
     staleTime: 5_000,
     retry: false,
   });
@@ -877,8 +905,9 @@ export const WATCH_POLLS = 10;
  *  the episode started count, failures included. Every unlocked answer invalidates
  *  the details, again per answer while they still read MERGING, joining a details
  *  read already in flight; an unlocked MERGED also marks the merge landed (the
- *  `/changes` details read can lag it). Never on a timer of its own, and by exact
- *  key only: the align's arm keys share the prefix. */
+ *  `/changes` details read can lag it), unless the checkout's remote epoch moved
+ *  since that answer's read started. Never on a timer of its own, and by exact key
+ *  only: the align's arm keys share the prefix. */
 export function useGlMergingWatch(repo: string, number: number | null): void {
   const queryClient = useQueryClient();
   useEffect(() => {
@@ -914,7 +943,11 @@ export function useGlMergingWatch(repo: string, number: number | null): void {
         (newErrors <= 0 || state.dataUpdatedAt >= state.errorUpdatedAt);
       const answer = answered ? state.data : undefined;
       if (answer && answer.locked !== true) {
-        if (answer.state === "MERGED")
+        // An answer whose read started before an in-app remote change may
+        // describe the old remote's request, so it marks nothing.
+        const sameRemote =
+          answer.remoteEpoch === remoteEpochOf(queryClient, repo);
+        if (answer.state === "MERGED" && sameRemote)
           markMergeLanded(queryClient, repo, "origin", number);
         // Never cancels a slower details read in flight, which would keep the
         // view MERGING until the budget runs out.

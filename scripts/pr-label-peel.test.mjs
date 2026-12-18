@@ -429,3 +429,75 @@ test("the Labels section lists the first 100 labels, and a later one still parse
   assert.deepEqual(d.labels, ["label-120"]);
   assert.deepEqual(d.droppedLabels, []);
 });
+
+// One hundred and twenty names with `bug` at index `at` and `Bug` at `atToo`.
+function twinRepo(at, atToo) {
+  const names = Array.from({ length: 120 }, (_, i) => `label-${i}`);
+  names[at] = "bug";
+  names[atToo] = "Bug";
+  return names;
+}
+
+test("case twins resolve by exact spelling and an ambiguous case is dropped", () => {
+  for (const [what, repo] of [
+    ["both listed", ["bug", "Bug", "enhancement"]],
+    ["lower inside the cap, upper past it", twinRepo(5, 110)],
+    ["upper inside the cap, lower past it", twinRepo(110, 5)],
+  ]) {
+    for (const [trailer, labels, dropped] of [
+      ["Labels: Bug", ["Bug"], []],
+      ["Labels: bug", ["bug"], []],
+      ["Labels: bug, Bug", ["bug", "Bug"], []],
+      ["Labels: **Bug**", ["Bug"], []],
+      ["Labels: BUG", [], ["BUG"]],
+    ]) {
+      const d = extractPrDraft(draft(trailer), repo);
+      assert.deepEqual(d.labels, labels, `${what}: ${trailer}`);
+      assert.deepEqual(d.droppedLabels, dropped, `${what}: ${trailer}`);
+      assert.equal(d.labelsAnswered, true, `${what}: ${trailer}`);
+    }
+  }
+});
+
+test("every emitted label is a passed-in name, trimmed, in its own letter case", () => {
+  const repo = ["  Needs Review ", "bug", "Bug", "enhancement"];
+  const d = extractPrDraft(
+    draft("Labels: needs review, BUG, Enhancement, bug"),
+    repo,
+  );
+  assert.deepEqual(d.labels, ["Needs Review", "enhancement", "bug"]);
+  assert.deepEqual(d.droppedLabels, ["BUG"]);
+  const passed = new Set(repo.map((n) => n.trim()));
+  for (const name of d.labels) assert.ok(passed.has(name), name);
+});
+
+test("a label named like an abstention is picked only by exact spelling, only when shown", () => {
+  const shownNone = ["bug", "None"];
+  for (const [trailer, labels] of [
+    ["Labels: None", ["None"]],
+    ["Labels: `None`.", ["None"]],
+    ["Labels: none", []],
+    ["Labels: NONE", []],
+  ]) {
+    const d = extractPrDraft(draft(trailer), shownNone);
+    assert.deepEqual(d.labels, labels, trailer);
+    assert.deepEqual(d.droppedLabels, [], trailer);
+    assert.equal(d.labelsAnswered, true, trailer);
+  }
+  // Past the prompt's cap the model never saw it, so the word is an abstention.
+  const pastCap = Array.from({ length: 120 }, (_, i) => `label-${i}`);
+  pastCap[110] = "None";
+  for (const trailer of ["Labels: None", "Labels: none"]) {
+    const d = extractPrDraft(draft(trailer), pastCap);
+    assert.deepEqual(d.labels, [], trailer);
+    assert.deepEqual(d.droppedLabels, [], trailer);
+    assert.equal(d.labelsAnswered, true, trailer);
+  }
+  // Inside the cap of a long list, the exact spelling still picks it.
+  const insideCap = [...pastCap];
+  insideCap[110] = "label-110";
+  insideCap[3] = "None";
+  assert.deepEqual(extractPrDraft(draft("Labels: None"), insideCap).labels, [
+    "None",
+  ]);
+});

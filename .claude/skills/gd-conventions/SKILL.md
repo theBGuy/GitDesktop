@@ -904,7 +904,10 @@ chords).
   `expand={…}`, the argument `open`; it targets accidental omissions, not
   where `contentClass` lands). `composeKeyDown` runs the dialog's handler first,
   and a key that handler prevents is never the chord's, so the dialog's own
-  keys (mod+enter submit) win over a rebinding. Both dialog-local chords
+  keys (mod+enter submit) win over a rebinding. Its optional second argument
+  `skip` hands keys to a popup that owns them: a key it accepts reaches
+  neither the dialog's handler nor the chord, and the event is left
+  untouched (the label picker's `fromLabelPicker`). Both dialog-local chords
   (Expand and `useGenerateChord`) decline any key a control inside the dialog
   already prevented (a chip's arrows, an option's Enter, a formatting chord,
   a Base UI checkbox's Space held with any modifier, a disabled Base
@@ -1841,6 +1844,33 @@ one grep away on the named symbol. Grows via Conventions-sync.
   chip then writes a second one) but must never count one a forge renders as
   code or hides. Its doc comment lists what is out of its sight, where that
   direction isn't guaranteed; a new skip or stop rule keeps the direction.
+- **Label picker** — the detail views' `LabelsPopover` and both create
+  dialogs mount the one `LabelPicker`
+  (`src/features/conversations/LabelPicker.tsx`; pure logic and copy in
+  `label-picker-model.ts`). The host owns the selected set and applies it;
+  `onToggle(name, on, label)` always hands over the listed row's `RepoLabel`
+  (or the create's result), so a host can address a name the live list no
+  longer holds by the id it showed. A name the loaded labels lack is
+  reported, never sent by name: the create dialogs take chips and payload
+  from `splitSelectedLabels(...).listed` and name the rest in a `role="status"`
+  line, and `LabelsPopover` sends such an add only with the handed row's id,
+  reporting the rest in a toast. With no labels answer, Create issue sends its
+  whole selection and Create pull request none.
+  `openHeld` refuses every request to open, a key typed into the closing
+  popup included. The Create row is held with `createDisabledReason` as its
+  second line, never hidden. A dialog host passes `fromLabelPicker` as
+  `composeKeyDown`'s `skip`, so the popup's keys reach neither the dialog's
+  handler nor its chords.
+- **Held combobox rows** — a Base UI Combobox holds its highlight by row
+  index, so a popup whose rows a refetch or a pick could move records its
+  rows while open and re-takes them only when the trimmed query changes
+  (`LabelPicker` also on the labels' first arrival and when its own create
+  lands); the record lasts until the popup unmounts, and only checked state
+  (and the filter popover's free-entry slot) is live. Adopters:
+  `ConversationFilterPopover` and `LabelPicker`. In `LabelPicker` a row the
+  live list no longer holds keeps its place with `LABEL_NOT_LOADED_REASON`
+  as its description: unchecked it is held (`aria-disabled`, still in arrow
+  order, picks nothing), checked it can be unchecked and is held after.
 - **Settings dirty compare** — a settings form holding a list the forge
   normalises (topics) compares its draft through `settingsDirty`
   (`src/features/repo-settings/settings-dirty.ts`), never through a raw
@@ -2060,6 +2090,22 @@ one grep away on the named symbol. Grows via Conventions-sync.
   MERGED, CLOSED and MERGING (GitLab's `locked`); MERGING behaves as CLOSED in
   every list and align predicate, and its words come from `prStateWord` /
   `prPill` (`src/lib/pulls/pr-state.ts`).
+- **Remote epoch** — `noteRemoteChanged`
+  (`src/lib/git/queries/remote-epoch.ts`) bumps a per-QueryClient count for the
+  raw checkout path on the first line and in a `finally` of the mutationFn of
+  `useSetRemoteUrl`, `useAddRemote`, `useRemoveRemote` (`queries/remotes.ts`)
+  and `useForkRepo` (`queries/repo-access.ts`), so the write's start bumps (the
+  command changes the remote before its call returns) and every settle, a
+  failed one included, bumps before the settle invalidation. Created-label
+  records and landed-merge marks (`queries/prs.ts`) keep the epoch of their mint
+  and read as absent under any other. Continuations re-check against
+  `remoteEpochOf`: `useCreateLabel` at success and after its cancel (moved: one
+  exact re-read and no list write), `useMergePr` before its landed side
+  effects, `useGlMergingWatch` before it marks, the picker's create before it
+  lists or picks the label, and `LabelsPopover`'s close, which sends nothing
+  once the epoch moved since the open. Uncovered: the unwired remote writers
+  (publish, repository delete, rename, transfer), a sibling worktree of the same
+  repository, and a remote changed outside the app.
 - **Run-scoped forge reads** — an automation pass shares its diff and each
   action's review-activity read, and an interactive review run shares its one
   review-activity read, through `createRunReads`

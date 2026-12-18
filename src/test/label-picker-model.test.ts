@@ -2,15 +2,97 @@ import { describe, expect, it } from "vitest";
 import {
   fromLabelPicker,
   LABEL_COLOR_PRESETS,
+  LABEL_DESCRIPTION_MAX_GITHUB,
   LABEL_NAME_INVALID,
+  LABEL_NOT_LOADED_REASON,
+  LABELS_REMOTE_CHANGED_NOTE,
+  labelDescriptionProblem,
   labelForgeRule,
   labelNameProblem,
   labelNameTaken,
+  labelsNotAddedLine,
   normalizeHex,
   orderLabels,
   presetForHex,
+  splitSelectedLabels,
   swatchInk,
+  unlistedLabelsLine,
 } from "@/features/conversations/label-picker-model";
+
+const label = (name: string) => ({ id: `id-${name}`, name, color: "0e8a16" });
+
+describe("splitSelectedLabels", () => {
+  it("with no answer, claims nothing either way", () => {
+    expect(splitSelectedLabels(undefined, new Set(["bug"]))).toEqual({
+      loaded: false,
+      listed: [],
+      unlisted: [],
+    });
+  });
+
+  it("lists held picks in the read's order and the rest in the selection's", () => {
+    const live = [label("a"), label("b"), label("c")];
+    expect(splitSelectedLabels(live, new Set(["z", "c", "y", "a"]))).toEqual({
+      loaded: true,
+      listed: [live[0], live[2]],
+      unlisted: ["z", "y"],
+    });
+  });
+
+  it("matches names exactly, letter case included", () => {
+    const split = splitSelectedLabels([label("bug")], new Set(["Bug"]));
+    expect(split.listed).toEqual([]);
+    expect(split.unlisted).toEqual(["Bug"]);
+  });
+
+  it("an empty answer is loaded, and every pick is unlisted", () => {
+    expect(splitSelectedLabels([], new Set(["bug"]))).toEqual({
+      loaded: true,
+      listed: [],
+      unlisted: ["bug"],
+    });
+  });
+});
+
+describe("label copy", () => {
+  it("quotes names straight and claims only the loaded labels", () => {
+    expect(unlistedLabelsLine(["bug"])).toBe(
+      `"bug" isn't in this repository's loaded labels and won't be added.`,
+    );
+    expect(unlistedLabelsLine(["a", "b", "c"])).toBe(
+      `"a", "b", and "c" aren't in this repository's loaded labels and won't be added.`,
+    );
+    expect(labelsNotAddedLine(["bug"])).toBe(
+      `"bug" wasn't added: it isn't in this repository's loaded labels.`,
+    );
+    expect(labelsNotAddedLine(["a", "b"])).toBe(
+      `"a" and "b" weren't added: they aren't in this repository's loaded labels.`,
+    );
+    for (const line of [
+      LABEL_NOT_LOADED_REASON,
+      LABELS_REMOTE_CHANGED_NOTE,
+      unlistedLabelsLine(["x"]),
+      labelsNotAddedLine(["x"]),
+    ])
+      expect(line).not.toMatch(/deleted|removed from|unavailable/i);
+  });
+});
+
+describe("labelDescriptionProblem", () => {
+  const atLimit = "x".repeat(LABEL_DESCRIPTION_MAX_GITHUB);
+  it("holds only a GitHub description past the limit, untrimmed", () => {
+    expect(labelDescriptionProblem(atLimit, "github")).toBeNull();
+    expect(labelDescriptionProblem(`${atLimit} `, "github")).toContain(
+      String(LABEL_DESCRIPTION_MAX_GITHUB),
+    );
+  });
+
+  it("GitLab and an unknown rule take any length", () => {
+    const long = "x".repeat(500);
+    expect(labelDescriptionProblem(long, "gitlab")).toBeNull();
+    expect(labelDescriptionProblem(long, "unknown")).toBeNull();
+  });
+});
 
 describe("normalizeHex", () => {
   it("accepts six hex digits with or without one leading #, lowercased", () => {

@@ -14,15 +14,23 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Activity, createElement } from "react";
+import { toast } from "sonner";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { LabelsPopover } from "@/features/conversations/LabelsPopover";
-import { LABEL_CREATE_NEEDS_WRITE } from "@/features/conversations/label-picker-model";
+import {
+  LABEL_CREATE_NEEDS_WRITE,
+  LABEL_LIST_BOUND,
+  LABELS_REMOTE_CHANGED_NOTE,
+  labelsNotAddedLine,
+  unlistedLabelsLine,
+} from "@/features/conversations/label-picker-model";
 import { CreateIssueDialog } from "@/features/issues/CreateIssueDialog";
 import { CreatePrDialog } from "@/features/pulls/CreatePrDialog";
 import {
   forgeCreateLabel,
   forgeEditLabels,
   forgeIssueCreate,
+  forgePrsForBranch,
   forgeRepoLabels,
   forgeRepoWriteAccess,
   forgeStatus,
@@ -31,7 +39,7 @@ import {
   gitRemoteBranches,
   gitRemotes,
 } from "@/lib/git/api";
-import { repoLabelsOptions } from "@/lib/git/queries";
+import { noteRemoteChanged, repoLabelsOptions } from "@/lib/git/queries";
 import type {
   Branch,
   CommitSummary,
@@ -47,6 +55,16 @@ import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { usePrCreateStore } from "@/lib/stores/pr-create";
 import { useUiStore } from "@/lib/stores/ui";
 
+vi.mock("sonner", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("sonner")>()),
+  toast: Object.assign(vi.fn(), {
+    success: vi.fn(),
+    error: vi.fn(),
+    info: vi.fn(),
+    warning: vi.fn(),
+    dismiss: vi.fn(),
+  }),
+}));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
@@ -209,6 +227,15 @@ async function createLabel(user: User, popup: HTMLElement, name: string) {
   await waitFor(() => expect(search(popup)).toHaveFocus());
 }
 
+/** Delivers a labels answer through the shared entry the picker and the host
+ *  read, and waits out react-query's notify batch (a zero timeout). */
+async function answerLabels(client: QueryClient, labels: RepoLabel[]) {
+  await act(async () => {
+    client.setQueryData(LABELS_KEY, labels);
+    await new Promise((r) => setTimeout(r, 0));
+  });
+}
+
 async function closePicker(user: User) {
   await user.keyboard("{Escape}");
   await waitFor(() =>
@@ -233,6 +260,7 @@ beforeEach(() => {
     prDraft.generate,
   ])
     vi.mocked(fn).mockReset();
+  vi.mocked(toast.info).mockReset();
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   useUiStore.setState({ repoPath: REPO });
   // A create in one case leaves its lane behind; every case starts with none.
@@ -247,8 +275,11 @@ describe("detail labels popover", () => {
     mode = "visible",
     authenticated = true,
     disabledReason,
+    statusAnswered = true,
   }: {
     provider?: "github" | "gitlab";
+    /** False leaves the forge status with no data (the "unknown" rule). */
+    statusAnswered?: boolean;
     /** Absent leaves the write-access probe unanswered. */
     canPush?: boolean;
     applied?: RepoLabel[];
@@ -259,12 +290,19 @@ describe("detail labels popover", () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    const labels = [lbl("bug"), lbl("docs")];
+    // GitLab's labels carry no node id.
+    const labels = [lbl("bug"), lbl("docs")].map((l) =>
+      provider === "gitlab" ? { ...l, id: "" } : l,
+    );
     client.setQueryData(LABELS_KEY, labels);
     vi.mocked(forgeRepoLabels).mockResolvedValue(labels);
     const status = { provider, authenticated } as ForgeStatus;
-    client.setQueryData(["repo", REPO, "forge-status"], status);
-    vi.mocked(forgeStatus).mockResolvedValue(status);
+    if (statusAnswered) {
+      client.setQueryData(["repo", REPO, "forge-status"], status);
+      vi.mocked(forgeStatus).mockResolvedValue(status);
+    } else {
+      vi.mocked(forgeStatus).mockReturnValue(new Promise(() => undefined));
+    }
     vi.mocked(forgeRepoWriteAccess).mockReturnValue(
       new Promise(() => undefined),
     );
@@ -487,6 +525,117 @@ describe("detail labels popover", () => {
       expect(forgeEditLabels).not.toHaveBeenCalled();
     });
 
+    /** A refetch answers the labels list without `name`, while the popup shows. */
+    async function refetchWithout(client: QueryClient, name: string) {
+      await act(async () => {
+        client.setQueryData(LABELS_KEY, (prev: RepoLabel[] | undefined) =>
+          (prev ?? []).filter((l) => l.name !== name),
+        );
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+
+    const sent = () => {
+      const call = vi.mocked(forgeEditLabels).mock.calls[0];
+      return {
+        addIds: call[4],
+        removeIds: call[5],
+        addNames: call[6],
+        removeNames: call[7],
+      };
+    };
+
+    it("GitHub: a label checked, then dropped by a refetch, goes out with the id its row showed", async () => {
+      const { user, client } = setup({ canPush: true });
+      const popup = await open(user);
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await refetchWithout(client, "docs");
+      await closePicker(user);
+      await waitFor(() => expect(forgeEditLabels).toHaveBeenCalledTimes(1));
+      expect(sent()).toEqual({
+        addIds: ["id-docs"],
+        removeIds: [],
+        addNames: ["docs"],
+        removeNames: [],
+      });
+      expect(toast.info).not.toHaveBeenCalled();
+    });
+
+    it("GitHub: a departed applied label unchecked under a list at the walk's bound sends the remove id from its row", async () => {
+      // Details-embedded labels carry an empty id.
+      const { user, client } = setup({
+        canPush: true,
+        applied: [{ ...lbl("docs"), id: "" }],
+      });
+      const popup = await open(user);
+      await refetchWithout(client, "docs");
+      // A list that long may be cut, so the label may still exist past it.
+      act(() => {
+        client.setQueryData(LABELS_KEY, (prev: RepoLabel[] | undefined) => [
+          ...(prev ?? []),
+          ...Array.from(
+            { length: LABEL_LIST_BOUND - (prev ?? []).length },
+            (_, i) => lbl(`filler-${i}`),
+          ),
+        ]);
+      });
+      const docs = within(popup).getByRole("option", { name: "docs" });
+      expect(docs).not.toHaveAttribute("aria-disabled");
+      await user.click(docs);
+      await closePicker(user);
+      await waitFor(() => expect(forgeEditLabels).toHaveBeenCalledTimes(1));
+      expect(sent()).toEqual({
+        addIds: [],
+        removeIds: ["id-docs"],
+        addNames: [],
+        removeNames: ["docs"],
+      });
+    });
+
+    it("GitLab: a label checked, then dropped by a refetch, is reported and not sent", async () => {
+      const { user, client } = setup({ provider: "gitlab" });
+      const popup = await open(user);
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await refetchWithout(client, "docs");
+      await closePicker(user);
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(labelsNotAddedLine(["docs"])),
+      );
+      expect(forgeEditLabels).not.toHaveBeenCalled();
+    });
+
+    it("GitLab with no forge status yet: a listed label ticked goes out by name", async () => {
+      const { user } = setup({ provider: "gitlab", statusAnswered: false });
+      const popup = await open(user);
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      await closePicker(user);
+      await waitFor(() => expect(forgeEditLabels).toHaveBeenCalledTimes(1));
+      expect(sent().addNames).toEqual(["docs"]);
+      expect(sent().addIds).toEqual([]);
+    });
+
+    it("a remote change while the picker is open sends nothing and says so", async () => {
+      const { user, client } = setup({ canPush: true });
+      const popup = await open(user);
+      await user.click(within(popup).getByRole("option", { name: "docs" }));
+      act(() => noteRemoteChanged(client, REPO));
+      await closePicker(user);
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(LABELS_REMOTE_CHANGED_NOTE),
+      );
+      expect(forgeEditLabels).not.toHaveBeenCalled();
+    });
+
+    it("a remote change while the picker is open with nothing ticked says nothing", async () => {
+      const { user, client } = setup({ canPush: true });
+      await open(user);
+      act(() => noteRemoteChanged(client, REPO));
+      await closePicker(user);
+      await act(() => new Promise((r) => setTimeout(r, 0)));
+      expect(toast.info).not.toHaveBeenCalled();
+      expect(forgeEditLabels).not.toHaveBeenCalled();
+    });
+
     it("an Activity hide and show commits nothing and keeps the open draft", async () => {
       const { user, setMode } = setup({ canPush: true });
       const popup = await open(user);
@@ -670,7 +819,17 @@ const expandToggle = () =>
   });
 
 describe("Create issue dialog", () => {
-  function mount({ labelsLoading = false } = {}) {
+  function mount({
+    labelsLoading = false,
+    labelsRead,
+    seeded,
+  }: {
+    labelsLoading?: boolean;
+    /** The labels read's answer, delivered when the caller resolves it. */
+    labelsRead?: Promise<RepoLabel[]>;
+    /** Labels the dialog opens with, as a duplicate seeds them. */
+    seeded?: string[];
+  } = {}) {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -678,7 +837,8 @@ describe("Create issue dialog", () => {
     // No forge answer: the dialog's forge-gated reads stay off.
     vi.mocked(forgeStatus).mockReturnValue(new Promise(() => undefined));
     vi.mocked(gitRemotes).mockReturnValue(new Promise(() => undefined));
-    if (labelsLoading)
+    if (labelsRead) vi.mocked(forgeRepoLabels).mockReturnValue(labelsRead);
+    else if (labelsLoading)
       vi.mocked(forgeRepoLabels).mockReturnValue(new Promise(() => undefined));
     else
       vi.mocked(forgeRepoLabels).mockResolvedValue([lbl("bug"), lbl("docs")]);
@@ -699,11 +859,71 @@ describe("Create issue dialog", () => {
           open
           onOpenChange={onOpenChange}
           host="issues-panel"
+          initialDraft={
+            seeded ? { title: "Seeded", body: "", labels: seeded } : undefined
+          }
         />
       </QueryClientProvider>,
     );
     return { client, onOpenChange, user: userEvent.setup() };
   }
+
+  const sentLabels = () =>
+    vi.mocked(forgeIssueCreate).mock.calls[0][3] as string[];
+  const status = () =>
+    within(dialog())
+      .getAllByRole("status", { hidden: true })
+      .find((el) => el.tagName === "P" && el.textContent?.includes("loaded"));
+
+  it("a pick the loaded list no longer holds loses its chip, stays unsent and is named", async () => {
+    const { user, client } = mount();
+    await user.type(titleBox(), "Broken build");
+    const popup = await openPicker(user, "Add labels");
+    await user.click(await within(popup).findByRole("option", { name: "bug" }));
+    await user.click(within(popup).getByRole("option", { name: "docs" }));
+    await closePicker(user);
+    await answerLabels(client, [lbl("bug")]);
+    expect(within(dialog()).getByText("bug")).toBeTruthy();
+    expect(within(dialog()).queryByText("docs")).toBeNull();
+    expect(
+      within(dialog()).getByText(unlistedLabelsLine(["docs"])),
+    ).toHaveAttribute("role", "status");
+    await user.click(createButton());
+    await waitFor(() => expect(forgeIssueCreate).toHaveBeenCalledTimes(1));
+    expect(sentLabels()).toEqual(["bug"]);
+  });
+
+  it("seeded labels with no labels answer show neutral chips and go out as seeded", async () => {
+    const { user } = mount({ labelsLoading: true, seeded: ["bug", "docs"] });
+    expect(await within(dialog()).findByText("bug")).toBeTruthy();
+    expect(within(dialog()).getByText("docs")).toBeTruthy();
+    expect(status(), "no status line without a labels answer").toBeUndefined();
+    await user.click(createButton());
+    await waitFor(() => expect(forgeIssueCreate).toHaveBeenCalledTimes(1));
+    expect(sentLabels()).toEqual(["bug", "docs"]);
+  });
+
+  it("seeded labels re-judged when the read answers without one", async () => {
+    let answer!: (labels: RepoLabel[]) => void;
+    const labelsRead = new Promise<RepoLabel[]>((r) => {
+      answer = r;
+    });
+    const { user } = mount({ labelsRead, seeded: ["bug", "docs"] });
+    expect(await within(dialog()).findByText("docs")).toBeTruthy();
+    await act(async () => {
+      answer([lbl("bug")]);
+    });
+    await waitFor(() =>
+      expect(within(dialog()).queryByText("docs")).toBeNull(),
+    );
+    expect(within(dialog()).getByText("bug")).toBeTruthy();
+    expect(
+      within(dialog()).getByText(unlistedLabelsLine(["docs"])),
+    ).toBeTruthy();
+    await user.click(createButton());
+    await waitFor(() => expect(forgeIssueCreate).toHaveBeenCalledTimes(1));
+    expect(sentLabels()).toEqual(["bug"]);
+  });
 
   const dialog = () =>
     screen.getByRole("dialog", { name: "Create issue", hidden: true });
@@ -874,21 +1094,29 @@ describe("Create pull request dialog", () => {
     forgePrCreate.mockReturnValue(new Promise(() => undefined));
     prDraft.generate.mockResolvedValue(undefined);
     const onOpenChange = vi.fn();
-    render(
+    const tree = (repoPath: string) => (
       <QueryClientProvider client={client}>
         <CreatePrDialog
-          repoPath={REPO}
+          repoPath={repoPath}
           defaultHead="feat"
           defaultBase="main"
           open
           onOpenChange={onOpenChange}
           host="compare"
         />
-      </QueryClientProvider>,
+      </QueryClientProvider>
     );
+    const view = render(tree(REPO));
     expect(await screen.findByText("1 commit to merge.")).toBeInTheDocument();
     await screen.findByRole("combobox", { name: "Add labels", hidden: true });
-    return { client, onOpenChange, user: userEvent.setup() };
+    return {
+      client,
+      onOpenChange,
+      user: userEvent.setup(),
+      /** Re-renders the open dialog on another checkout: its label picks
+       *  carry over, since only the dialog's own reseed clears them. */
+      moveTo: (repoPath: string) => view.rerender(tree(repoPath)),
+    };
   }
 
   const titleBox = () =>
@@ -912,6 +1140,136 @@ describe("Create pull request dialog", () => {
     );
     await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
     expect([...prLabels()].sort()).toEqual(["bug", "needs"]);
+  });
+
+  it("a pick the loaded list no longer holds loses its chip, stays unsent and is named", async () => {
+    const { user, client } = await mount();
+    await user.type(titleBox(), "A title");
+    const popup = await openPicker(user, "Add labels");
+    await user.click(within(popup).getByRole("option", { name: "bug" }));
+    await user.click(within(popup).getByRole("option", { name: "docs" }));
+    await closePicker(user);
+    await answerLabels(client, [lbl("bug")]);
+    expect(screen.getByText("bug")).toBeTruthy();
+    expect(screen.queryByText("docs")).toBeNull();
+    expect(screen.getByText(unlistedLabelsLine(["docs"]))).toHaveAttribute(
+      "role",
+      "status",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Create pull request", hidden: true }),
+    );
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(prLabels()).toEqual(["bug"]);
+  });
+
+  it("a pick a refetch drops while the duplicate re-check runs stays unsent", async () => {
+    const { user, client } = await mount();
+    await user.type(titleBox(), "A title");
+    const popup = await openPicker(user, "Add labels");
+    await user.click(within(popup).getByRole("option", { name: "bug" }));
+    await user.click(within(popup).getByRole("option", { name: "docs" }));
+    await closePicker(user);
+    // The duplicate probe goes stale with its re-read held open, so the submit
+    // awaits it.
+    let release: (rows: never[]) => void = () => undefined;
+    vi.mocked(forgePrsForBranch).mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          release = r;
+        }),
+    );
+    const probes = vi.mocked(forgePrsForBranch).mock.calls.length;
+    act(() => {
+      void client.invalidateQueries({
+        queryKey: ["repo", REPO, "prs", LENS, "feat"],
+        exact: true,
+      });
+    });
+    await waitFor(() =>
+      expect(vi.mocked(forgePrsForBranch).mock.calls.length).toBe(probes + 1),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Create pull request", hidden: true }),
+    );
+    await answerLabels(client, [lbl("bug")]);
+    expect(screen.getByText(unlistedLabelsLine(["docs"]))).toBeTruthy();
+    expect(forgePrCreate).not.toHaveBeenCalled();
+    await act(async () => release([]));
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(prLabels()).toEqual(["bug"]);
+  });
+
+  it("a pick made while the duplicate re-check runs stays out of that submit", async () => {
+    const { user, client } = await mount();
+    await user.type(titleBox(), "A title");
+    let popup = await openPicker(user, "Add labels");
+    await user.click(within(popup).getByRole("option", { name: "bug" }));
+    await closePicker(user);
+    let release: (rows: never[]) => void = () => undefined;
+    vi.mocked(forgePrsForBranch).mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          release = r;
+        }),
+    );
+    const probes = vi.mocked(forgePrsForBranch).mock.calls.length;
+    act(() => {
+      void client.invalidateQueries({
+        queryKey: ["repo", REPO, "prs", LENS, "feat"],
+        exact: true,
+      });
+    });
+    await waitFor(() =>
+      expect(vi.mocked(forgePrsForBranch).mock.calls.length).toBe(probes + 1),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Create pull request", hidden: true }),
+    );
+    popup = await openPicker(user, "Add labels");
+    await user.click(within(popup).getByRole("option", { name: "docs" }));
+    await closePicker(user);
+    expect(screen.getByText("docs"), "the later pick shows").toBeTruthy();
+    expect(forgePrCreate).not.toHaveBeenCalled();
+    await act(async () => release([]));
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(prLabels()).toEqual(["bug"]);
+  });
+
+  it("a pick carried onto a checkout whose labels read never answers shows no chip and sends no labels", async () => {
+    const OTHER = "C:/other";
+    const { user, moveTo } = await mount();
+    const popup = await openPicker(user, "Add labels");
+    await user.click(within(popup).getByRole("option", { name: "bug" }));
+    await closePicker(user);
+    expect(
+      screen.getByText("bug"),
+      "the pick shows under its own list",
+    ).toBeTruthy();
+    vi.mocked(forgeRepoLabels).mockImplementation((repo) =>
+      repo === OTHER
+        ? new Promise(() => undefined)
+        : Promise.resolve([lbl("bug"), lbl("docs")]),
+    );
+    act(() => useUiStore.setState({ repoPath: OTHER }));
+    moveTo(OTHER);
+    await waitFor(() =>
+      expect(
+        vi.mocked(forgeRepoLabels).mock.calls.some(([r]) => r === OTHER),
+        "the new checkout's labels read started",
+      ).toBe(true),
+    );
+    await user.type(titleBox(), "A title");
+    expect(screen.queryByText("bug"), "no chip without a labels answer").toBe(
+      null,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Create pull request", hidden: true }),
+    );
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(forgePrCreate.mock.calls[0][0]).toBe(OTHER);
+    // An omitted `labels` key reaches the api as `undefined` at its position.
+    expect(prLabels()).toBeUndefined();
   });
 
   it.each(PLACES)(

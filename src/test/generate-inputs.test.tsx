@@ -1386,7 +1386,7 @@ describe("labelPickChoices", () => {
     const choices = labelPickChoices(many);
     if (choices === null) throw new Error("no choices");
     const first100 = many.slice(0, 100).map((l) => l.name);
-    expect([...choices.canonical.values()]).toEqual(first100);
+    expect(choices.names).toEqual(first100);
     expect(
       choices.schema.shape.labels.element.options,
       "the schema offers exactly the first 100 names",
@@ -1397,6 +1397,28 @@ describe("labelPickChoices", () => {
     expect(
       choices.schema.safeParse({ labels: ["label-100"] }).success,
       "the first label past the prompt's list is not offered",
+    ).toBe(false);
+  });
+
+  it("keeps case twins as separate choices, only those inside the prompt's list", () => {
+    const repo = (at: number, atToo: number) =>
+      Array.from({ length: 120 }, (_, i) => ({
+        name: i === at ? "bug" : i === atToo ? " Bug " : `label-${i}`,
+        description: null,
+      }));
+    const both = labelPickChoices(repo(3, 7));
+    if (both === null) throw new Error("no choices");
+    expect(both.names.filter((n) => n.toLowerCase() === "bug")).toEqual([
+      "bug",
+      "Bug",
+    ]);
+    expect(both.schema.safeParse({ labels: ["Bug"] }).success).toBe(true);
+    const one = labelPickChoices(repo(3, 110));
+    if (one === null) throw new Error("no choices");
+    expect(one.names.filter((n) => n.toLowerCase() === "bug")).toEqual(["bug"]);
+    expect(
+      one.schema.safeParse({ labels: ["Bug"] }).success,
+      "the twin past the prompt's list is not offered",
     ).toBe(false);
   });
 });

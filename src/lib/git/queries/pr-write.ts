@@ -30,6 +30,7 @@ import {
 } from "./pr-writes";
 import { markLabelCreated, prDetailsOptions, repoLabelsOptions } from "./prs";
 import { recheckRunsAfterPush } from "./push-writes";
+import { remoteEpochOf } from "./remote-epoch";
 
 type EditPrArgs = EditSaveArgs & {
   /** Retarget the PR onto this base branch. Omit to leave the base alone —
@@ -107,18 +108,34 @@ export type CreateLabelVars = {
  *  back from the context. Success records the label for the read overlay and
  *  writes it into the cached list without refetching: a read right after the
  *  write could predate it. Failure re-reads the list, which a taken name or a
- *  create that may have landed puts behind. No toast: the caller owns failure. */
+ *  create that may have landed puts behind. No toast: the caller owns failure.
+ *  The checkout's remote epoch is read at mutate time too: a success settling
+ *  after an in-app remote write writes nothing into the cached list and only
+ *  re-reads it, since the label belongs to a remote the key may no longer name.
+ *  Moved before the record, nothing is recorded; moved during the cancel, the
+ *  record already minted carries the old epoch, so the overlay reads it as
+ *  absent. */
 export function useCreateLabel(repo: string, lens: RemoteLens) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationKey: ["create-label", repo, lens],
     mutationFn: (vars: CreateLabelVars) =>
       api.forgeCreateLabel(repo, vars.name, vars.color, vars.description, lens),
-    onMutate: () => ({ key: repoLabelsOptions(repo, lens).queryKey }),
+    onMutate: () => ({
+      key: repoLabelsOptions(repo, lens).queryKey,
+      repo,
+      epoch: remoteEpochOf(queryClient, repo),
+    }),
     onSuccess: async (label, _vars, ctx) => {
+      const moved = () => remoteEpochOf(queryClient, ctx.repo) !== ctx.epoch;
+      const reread = () =>
+        void queryClient.invalidateQueries({ queryKey: ctx.key, exact: true });
+      if (moved()) return reread();
       markLabelCreated(queryClient, ctx.key, label);
       // A read in flight would land a list without the label over the write.
       await queryClient.cancelQueries({ queryKey: ctx.key, exact: true });
+      // The cancel still pairs with a re-read.
+      if (moved()) return reread();
       const current = queryClient.getQueryData(ctx.key);
       if (Array.isArray(current)) {
         queryClient.setQueryData(ctx.key, withCreatedLabel(current, label));

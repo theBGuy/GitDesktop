@@ -1,7 +1,7 @@
 // Pure logic and copy for the shared label picker. Import-free at runtime, so
 // the picker component's module stays Fast-Refresh-clean and tests reach this
 // file without the component graph.
-import type { ForgeStatus } from "@/lib/git/types";
+import type { ForgeStatus, RepoLabel } from "@/lib/git/types";
 
 /** The repo-labels picker's empty-list words. */
 export const LABELS_PICKER_COPY = {
@@ -45,6 +45,83 @@ export const DEFAULT_LABEL_COLOR = "6e7781";
 
 /** GitHub refuses a longer description and the backend passes that through. */
 export const LABEL_DESCRIPTION_MAX_GITHUB = 100;
+
+/** Why GitHub would refuse `description`, or null. Measured untrimmed, the
+ *  value the counter and the field's `maxLength` read; GitLab and an unknown
+ *  rule take any length. */
+export function labelDescriptionProblem(
+  description: string,
+  rule: LabelForgeRule,
+): string | null {
+  return rule === "github" && description.length > LABEL_DESCRIPTION_MAX_GITHUB
+    ? `A GitHub label description can be at most ${LABEL_DESCRIPTION_MAX_GITHUB} characters.`
+    : null;
+}
+
+/** A listed row whose name the labels read no longer holds. The read can't
+ *  tell a deleted label from one past its size limit, so the words claim
+ *  only the loaded list. */
+export const LABEL_NOT_LOADED_REASON = "No longer in the loaded labels.";
+
+/** The detail popover's note when an in-app remote write (set URL, add,
+ *  remove, fork) started or settled while its picker was open: its draft, ids and number
+ *  may belong to another remote. A refused write counts too, as it may still
+ *  have changed one, so the words claim the attempt, not a change. */
+export const LABELS_REMOTE_CHANGED_NOTE =
+  "Labels weren't changed: a change to this repository's remotes ran while the picker was open.";
+
+const quoteNames = (names: readonly string[]) =>
+  new Intl.ListFormat("en", { type: "conjunction" }).format(
+    names.map((n) => `"${n}"`),
+  );
+
+/** The GitHub label walk's bound: a list this long may have been cut there.
+ *  Equals `USER_LIST_PAGE_SIZE` × `USER_LIST_MAX_PAGES` in forge/mod.rs.
+ *  Pinned by scripts/label-list-bound.test.mjs. */
+export const LABEL_LIST_BOUND = 1000;
+
+/** The removes a GitHub edit leaves out: names a loaded list shorter than the
+ *  walk's bound lacks. Such a list is the whole repository's, so the label was
+ *  deleted (GitHub refuses its node id) or renamed (it stays under its new name).
+ *  At the bound, or with no list, every remove goes out. */
+export function removesOfGoneLabels(
+  names: readonly string[],
+  list: readonly { name: string }[] | undefined,
+): string[] {
+  if (list === undefined || list.length >= LABEL_LIST_BOUND) return [];
+  const listed = new Set(list.map((l) => l.name));
+  return names.filter((n) => !listed.has(n));
+}
+
+/** A create dialog's line for picks the loaded labels lack; never sent. */
+export function unlistedLabelsLine(names: readonly string[]): string {
+  return names.length === 1
+    ? `${quoteNames(names)} isn't in this repository's loaded labels and won't be added.`
+    : `${quoteNames(names)} aren't in this repository's loaded labels and won't be added.`;
+}
+
+/** The detail popover's toast for adds it withheld at close. */
+export function labelsNotAddedLine(names: readonly string[]): string {
+  return names.length === 1
+    ? `${quoteNames(names)} wasn't added: it isn't in this repository's loaded labels.`
+    : `${quoteNames(names)} weren't added: they aren't in this repository's loaded labels.`;
+}
+
+/** The selection against the labels read: `listed` in the read's order,
+ *  `unlisted` in the selection's. With no answer, `loaded` is false and both
+ *  lists are empty, so "not in the list" is claimed only from a read. */
+export function splitSelectedLabels(
+  live: readonly RepoLabel[] | undefined,
+  selected: ReadonlySet<string>,
+): { loaded: boolean; listed: RepoLabel[]; unlisted: string[] } {
+  if (live === undefined) return { loaded: false, listed: [], unlisted: [] };
+  const names = new Set(live.map((l) => l.name));
+  return {
+    loaded: true,
+    listed: live.filter((l) => selected.has(l.name)),
+    unlisted: [...selected].filter((n) => !names.has(n)),
+  };
+}
 
 /** The backend refuses the same names. */
 export const LABEL_NAME_INVALID =

@@ -1,6 +1,7 @@
 import { Combobox as ComboboxPrimitive } from "@base-ui/react";
 import { Radio as RadioPrimitive } from "@base-ui/react/radio";
 import { CheckIcon, PlusIcon } from "@phosphor-icons/react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   type KeyboardEvent,
   type ReactElement,
@@ -27,6 +28,7 @@ import { clipTitle } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
 import {
   type CreateLabelVars,
+  remoteEpochOf,
   useCreateLabel,
   useForgeStatus,
   useRepoLabels,
@@ -53,12 +55,14 @@ import {
   LABEL_DESCRIPTION_MAX_GITHUB,
   LABEL_KEYS_FORM,
   LABEL_KEYS_LIST,
+  LABEL_NOT_LOADED_REASON,
   LABEL_PICKER_ATTR,
   LABEL_SEARCH_PLACEHOLDER,
   LABELS_CREATE_HINT,
   LABELS_NO_MATCH,
   LABELS_PICKER_COPY,
   type LabelForgeRule,
+  labelDescriptionProblem,
   labelForgeRule,
   labelNameProblem,
   labelNameTaken,
@@ -78,7 +82,9 @@ export interface LabelPickerProps {
   enabled: boolean;
   /** Names checked right now; the host owns the selection model. */
   selected: ReadonlySet<string>;
-  onToggle: (name: string, on: boolean) => void;
+  /** Always handed the listed row's label (or the create's result), so a host
+   *  can address a name the live list no longer holds by the id it showed. */
+  onToggle: (name: string, on: boolean, label: RepoLabel) => void;
   /** After an open or a close is committed; never for a refused close, and
    *  never from an effect cleanup (a hide or an unmount closes nothing). */
   onOpenChange?: (open: boolean) => void;
@@ -98,8 +104,10 @@ export interface LabelPickerProps {
 /**
  * The searchable label picker shared by the detail views and the create
  * dialogs: a height-capped combobox list that can also create a repository
- * label. The host owns the selection; a created label reaches it only as
- * `onToggle(name, true)`, and its record lives in the query layer.
+ * label. The host owns the selection and applies it; a created label reaches
+ * it only as `onToggle(name, true, label)`, and its record lives in the query
+ * layer. A listed row the live labels no longer hold keeps its place and shows
+ * why: unchecked it is held and picks nothing, checked it can be unchecked.
  */
 export function LabelPicker(props: LabelPickerProps) {
   // Keyed here so no host can forget it: a repo or lens switch unmounts the
@@ -138,6 +146,7 @@ function LabelPickerBody({
   createDisabledReason,
   openHeld = false,
 }: LabelPickerProps) {
+  const queryClient = useQueryClient();
   const repoLabels = useRepoLabels(repoPath, enabled, lens);
   const rule = labelForgeRule(useForgeStatus(repoPath).data);
   const createLabel = useCreateLabel(repoPath, lens);
@@ -272,6 +281,9 @@ function LabelPickerBody({
       rule,
     );
   const colorOf = new Map(labels.map((l) => [l.name, l.color]));
+  // Rows stay as listed; only whether each is still in the live read is live.
+  const liveNames = new Set((data ?? []).map((l) => l.name));
+  const departed = (name: string) => hasData && !liveNames.has(name);
   const items: PickerItem[] = labels.map((l) => ({ name: l.name }));
   if (canCreate) items.push({ name: query, create: true });
   // Rebuilt from the host's set alone, so the Create sentinel is never
@@ -408,8 +420,19 @@ function LabelPickerBody({
     runRef.current = run;
     setFormSent(formKey(vars));
     setFormFailure(null);
+    // The remote the create was sent to: when an in-app remote write starts or
+    // settles before the create does, the checkout may point elsewhere, so the
+    // label is reported in a toast, never written into the list here nor picked.
+    const epoch = remoteEpochOf(queryClient, repoPath);
     try {
       const label = await createLabel.mutateAsync(vars);
+      if (remoteEpochOf(queryClient, repoPath) !== epoch) {
+        if (runRef.current === run) backToList();
+        toast.success(
+          `Created label "${label.name}". It wasn't checked because a change to this repository's remotes ran while it was being created.`,
+        );
+        return;
+      }
       if (runRef.current !== run) {
         // The popup may still be open (an <Activity> hide took the form away
         // mid-create): append, so no row moves and Create stops offering it.
@@ -422,7 +445,7 @@ function LabelPickerBody({
         return;
       }
       runRef.current = null;
-      onToggle(label.name, true);
+      onToggle(label.name, true, label);
       // The create hook wrote the label into the cached list before this
       // resolved, so the re-take lists it.
       setLandedCreates((n) => n + 1);
@@ -505,7 +528,7 @@ function LabelPickerBody({
           // picking it does nothing.
           if (!createHeld) openForm(query);
         } else {
-          emitLabelToggles(labels, next, selected, onToggle);
+          emitLabelToggles(labels, next, selected, departed, onToggle);
         }
       }}
     >
@@ -545,17 +568,32 @@ function LabelPickerBody({
           {noMatchText}
         </ComboboxEmpty>
         <ComboboxList className={cn("min-h-0", formShowing && "hidden")}>
-          {(item: PickerItem) => (
-            <LabelRow
-              key={item.create ? "create" : `label:${item.name}`}
-              item={item}
-              checked={!item.create && selected.has(item.name)}
-              color={colorOf.get(item.name)}
-              heldReason={
-                item.create && createHeld ? createDisabledReason : undefined
+          {(item: PickerItem) => {
+            const checked = !item.create && selected.has(item.name);
+            const { reason, held } = (() => {
+              switch (true) {
+                case item.create === true:
+                  return {
+                    reason: createHeld ? createDisabledReason : undefined,
+                    held: createHeld,
+                  };
+                case departed(item.name):
+                  return { reason: LABEL_NOT_LOADED_REASON, held: !checked };
+                default:
+                  return { reason: undefined, held: false };
               }
-            />
-          )}
+            })();
+            return (
+              <LabelRow
+                key={item.create ? "create" : `label:${item.name}`}
+                item={item}
+                checked={checked}
+                color={colorOf.get(item.name)}
+                reason={reason}
+                held={held}
+              />
+            );
+          }}
         </ComboboxList>
         {formShowing && (
           <LabelCreateForm
@@ -590,19 +628,23 @@ function LabelPickerBody({
   );
 }
 
-/** One `onToggle` per name whose membership changed, over the listed (held)
- *  names and the incoming selection; a selected name the list doesn't hold is
- *  left alone. */
+/** One `onToggle` per listed row whose membership changed, handed that row;
+ *  the incoming selection only ever names listed rows, and a selected name
+ *  the list doesn't hold is left alone. A departed row is never checked:
+ *  Base UI still reports a pick of an aria-disabled row. */
 function emitLabelToggles(
   labels: RepoLabel[],
   next: PickerItem[],
   selected: ReadonlySet<string>,
-  onToggle: (name: string, on: boolean) => void,
+  departed: (name: string) => boolean,
+  onToggle: (name: string, on: boolean, label: RepoLabel) => void,
 ) {
   const on = new Set(next.map((item) => item.name));
-  for (const name of new Set([...labels.map((l) => l.name), ...on])) {
-    const want = on.has(name);
-    if (want !== selected.has(name)) onToggle(name, want);
+  for (const label of labels) {
+    const want = on.has(label.name);
+    if (want === selected.has(label.name)) continue;
+    if (want && departed(label.name)) continue;
+    onToggle(label.name, want, label);
   }
 }
 
@@ -629,21 +671,24 @@ function LabelRow({
   item,
   checked,
   color,
-  heldReason,
+  reason,
+  held,
 }: {
   item: PickerItem;
   checked: boolean;
   color: string | undefined;
-  /** Holds the row: shown as its second line and read as its description. */
-  heldReason?: string;
+  /** Shown as the row's second line and read as its description. */
+  reason?: string;
+  /** Marks the row aria-disabled; the picker ignores a pick of it. */
+  held: boolean;
 }) {
   const reasonId = useId();
   const text = item.create ? createRowLabel(item.name) : item.name;
   return (
     <ComboboxPrimitive.Item
       value={item}
-      aria-disabled={heldReason ? true : undefined}
-      aria-describedby={heldReason ? reasonId : undefined}
+      aria-disabled={held ? true : undefined}
+      aria-describedby={reason ? reasonId : undefined}
       className="relative flex w-full cursor-default items-center gap-2 rounded-none py-1.5 pr-2 pl-2 text-xs outline-hidden select-none data-highlighted:bg-accent data-highlighted:text-accent-foreground data-highlighted:**:text-accent-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0"
     >
       {item.create ? (
@@ -664,13 +709,13 @@ function LabelRow({
         </span>
         {/* aria-hidden keeps it out of the row's name; aria-describedby still
             reads it. */}
-        {heldReason ? (
+        {reason ? (
           <span
             id={reasonId}
             aria-hidden
             className="text-[11px] text-muted-foreground"
           >
-            {heldReason}
+            {reason}
           </span>
         ) : null}
       </span>
@@ -721,6 +766,8 @@ function LabelCreateForm({
   const preset = presetForHex(color);
   const trimmed = name.trim();
   const nameProblem = labelNameProblem(name);
+  // A rule that settles after a paste can find the field past its limit.
+  const descriptionProblem = labelDescriptionProblem(description, rule);
   const github = rule === "github";
   const vars: CreateLabelVars = {
     name: trimmed,
@@ -746,6 +793,8 @@ function LabelCreateForm({
         return nameProblem;
       case color === null:
         return "Enter a six-digit hex color";
+      case descriptionProblem !== null:
+        return descriptionProblem;
       default:
         return undefined;
     }
@@ -757,10 +806,17 @@ function LabelCreateForm({
     if (valid !== null) setLastValid(valid);
   };
 
-  // Enter in a field submits past an aria-disabled button, so every hold is
+  // Enter's implicit submit is a click on the held button, which Base UI
+  // cancels, but the submit chord bypasses the button, so every hold is
   // re-checked here; the picker re-checks offline and a running create.
   const submit = () => {
-    if (busy || trimmed === "" || nameProblem !== null || color === null)
+    if (
+      busy ||
+      trimmed === "" ||
+      nameProblem !== null ||
+      color === null ||
+      descriptionProblem !== null
+    )
       return;
     onSubmit(vars);
   };
@@ -896,6 +952,7 @@ function LabelCreateForm({
         <Input
           id={`${id}-description`}
           aria-describedby={github ? `${id}-description-count` : undefined}
+          aria-invalid={descriptionProblem !== null ? true : undefined}
           value={description}
           onChange={(e) => setDescription(e.target.value)}
           placeholder="What this label means"

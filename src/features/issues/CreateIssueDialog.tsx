@@ -33,7 +33,12 @@ import {
 } from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { LabelPicker } from "@/features/conversations/LabelPicker";
-import { fromLabelPicker } from "@/features/conversations/label-picker-model";
+import {
+  DEFAULT_LABEL_COLOR,
+  fromLabelPicker,
+  splitSelectedLabels,
+  unlistedLabelsLine,
+} from "@/features/conversations/label-picker-model";
 import {
   NO_ACCESS_REASON,
   projectScopeMissing,
@@ -90,6 +95,7 @@ import type {
   IssueType,
   ProjectV2Ref,
   RemoteLens,
+  RepoLabel,
 } from "@/lib/git/types";
 import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
@@ -136,6 +142,22 @@ const LINK_FAILED: Record<"project" | "projects" | "sub-issue", string> = {
 };
 
 const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
+
+/** The labels a create shows as chips and sends, one list for both. With the
+ *  labels read answered, only picks it holds; with no answer the dialog can't
+ *  judge, so the whole selection, in neutral chips. */
+function issueLabelChips(
+  live: readonly RepoLabel[] | undefined,
+  selected: ReadonlySet<string>,
+): RepoLabel[] {
+  const split = splitSelectedLabels(live, selected);
+  if (split.loaded) return split.listed;
+  return [...selected].map((name) => ({
+    id: "",
+    name,
+    color: DEFAULT_LABEL_COLOR,
+  }));
+}
 
 /** Which panel hosts a dialog instance; both can be mounted at once. */
 export type CreateIssueHost = "issues-panel" | "sub-issue";
@@ -327,7 +349,7 @@ export function CreateIssueDialog({
           created = await createIssue.mutateAsync({
             title: value.title.trim(),
             body: value.body,
-            labels: [...labels],
+            labels: issueLabelChips(repoLabels.data, labels).map((l) => l.name),
             assignees: assignees.map((a) => a.id),
             milestone,
             type: issueType?.name ?? null,
@@ -700,9 +722,8 @@ export function CreateIssueDialog({
     }
   })();
 
-  const selectedChips = (repoLabels.data ?? []).filter((l) =>
-    labels.has(l.name),
-  );
+  const selectedChips = issueLabelChips(repoLabels.data, labels);
+  const unlistedLabels = splitSelectedLabels(repoLabels.data, labels).unlisted;
 
   // Shared by the Draft-with-AI button and the generate chord below.
   async function runGenerate() {
@@ -856,26 +877,44 @@ export function CreateIssueDialog({
                 description: those are the pickers a draft is filed under once it
                 says something, where these two are what you reach for while
                 writing it. */}
-            <div className="flex flex-wrap items-center gap-1.5">
-              <LabelPicker
-                repoPath={repoPath}
-                lens={lens}
-                enabled={open}
-                selected={labels}
-                onToggle={toggleLabel}
-                trigger={
-                  <Button variant="outline" size="xs" aria-label="Add labels" />
-                }
-                triggerChildren={
-                  <>
-                    <TagIcon data-icon="inline-start" />
-                    Labels
-                  </>
-                }
-              />
-              {selectedChips.map((label) => (
-                <LabelChip key={label.name} label={label} />
-              ))}
+            <div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <LabelPicker
+                  repoPath={repoPath}
+                  lens={lens}
+                  enabled={open}
+                  selected={labels}
+                  onToggle={toggleLabel}
+                  trigger={
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      aria-label="Add labels"
+                    />
+                  }
+                  triggerChildren={
+                    <>
+                      <TagIcon data-icon="inline-start" />
+                      Labels
+                    </>
+                  }
+                />
+                {selectedChips.map((label) => (
+                  <LabelChip key={label.name} label={label} />
+                ))}
+              </div>
+              {/* Mounted unconditionally: assistive tech announces a
+                  role="status" only when the region was already in the DOM
+                  before its text arrived. `empty:mt-0` keeps the silent state
+                  from reserving space under the row. */}
+              <p
+                role="status"
+                className="mt-1.5 text-xs text-muted-foreground empty:mt-0"
+              >
+                {unlistedLabels.length > 0
+                  ? unlistedLabelsLine(unlistedLabels)
+                  : ""}
+              </p>
             </div>
             <AssigneesPopover
               repoPath={repoPath}

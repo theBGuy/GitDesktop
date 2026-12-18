@@ -8,11 +8,23 @@ import { useForgeStatus } from "./accounts";
 import { invalidateKeyHealingStraddles, repoKeys } from "./core";
 import { cachedStarSeries, invalidateStarHistory } from "./insights";
 import { useRepoMutation } from "./internal";
+import { noteRemoteChanged } from "./remote-epoch";
 
 export function useForkRepo(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (contributeToParent: boolean) => api.ghRepoFork(repo, contributeToParent),
+    // A fork re-points origin at the new repository (`gh repo fork --remote`)
+    // before its call returns, so the start and every settle bump the
+    // checkout's remote epoch, as the remote writes do.
+    async (contributeToParent: boolean) => {
+      noteRemoteChanged(queryClient, repo);
+      try {
+        return await api.ghRepoFork(repo, contributeToParent);
+      } finally {
+        noteRemoteChanged(queryClient, repo);
+      }
+    },
     // `invalidate` replaces the default, so the repo subtree is named again
     // (on every settle: its forge status moves star history to the fork's
     // series) alongside the own-repos list the new fork joins. GitHub by

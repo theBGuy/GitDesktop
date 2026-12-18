@@ -52,6 +52,7 @@ import {
   prWriteKey,
   type ThreadWriteVars,
 } from "./pr-writes";
+import { remoteEpochOf } from "./remote-epoch";
 
 export function usePrsForBranch(
   repo: string,
@@ -365,7 +366,19 @@ export const repoLabelsOptions = (repo: string, lens: RemoteLens) =>
  *  read may still lag the create (the landed-merge window). */
 export const CREATED_LABEL_TTL_MS = 60_000;
 
-type CreatedLabelRecord = { label: RepoLabel; expiresAt: number };
+type CreatedLabelRecord = {
+  label: RepoLabel;
+  expiresAt: number;
+  /** The checkout's remote epoch at the mint; any other value reads as absent. */
+  epoch: number;
+};
+
+/** The remote epoch of the checkout a repo-rooted query key names (its second
+ *  element, the raw path); read from the key, never parsed out of its hash. */
+function keyRemoteEpoch(client: QueryClient, queryKey: QueryKey): number {
+  const repo = queryKey[1];
+  return typeof repo === "string" ? remoteEpochOf(client, repo) : 0;
+}
 
 /** Per QueryClient, keyed on the labels query's hash, then on the exact name.
  *  No cache listener or expiry timer: nothing but the create hook's insert
@@ -379,7 +392,9 @@ const createdLabels = new WeakMap<
  *  it until the TTL ends even when the forge's answer predates the create. A
  *  second create of the same exact name replaces its record. Accepted window: a
  *  label deleted or renamed on the forge within the TTL reappears until the TTL
- *  ends, since a deletion can't be told apart from a lagging read. */
+ *  ends, since a deletion can't be told apart from a lagging read. A record
+ *  minted under an earlier remote epoch of the checkout is dropped here and
+ *  ignored by the overlay. */
 export function markLabelCreated(
   queryClient: QueryClient,
   queryKey: QueryKey,
@@ -397,13 +412,18 @@ export function markLabelCreated(
     byKey.set(hash, records);
   }
   const now = Date.now();
+  const epoch = keyRemoteEpoch(queryClient, queryKey);
   for (const [name, record] of records)
-    if (record.expiresAt <= now) records.delete(name);
-  records.set(label.name, { label, expiresAt: now + CREATED_LABEL_TTL_MS });
+    if (record.expiresAt <= now || record.epoch !== epoch) records.delete(name);
+  records.set(label.name, {
+    label,
+    expiresAt: now + CREATED_LABEL_TTL_MS,
+    epoch,
+  });
 }
 
-/** The answer plus every unexpired record whose exact name it lacks, appended.
- *  Never touches the records. */
+/** The answer plus every unexpired record of the checkout's current remote
+ *  epoch whose exact name it lacks, appended. Never touches the records. */
 function overlayCreatedLabels(
   client: QueryClient,
   queryKey: QueryKey,
@@ -412,10 +432,16 @@ function overlayCreatedLabels(
   const records = createdLabels.get(client)?.get(hashKey(queryKey));
   if (!records) return labels;
   const now = Date.now();
+  const epoch = keyRemoteEpoch(client, queryKey);
   const listed = new Set(labels.map((l) => l.name));
   const missing: RepoLabel[] = [];
-  for (const { label, expiresAt } of records.values())
-    if (expiresAt > now && !listed.has(label.name)) missing.push(label);
+  for (const record of records.values())
+    if (
+      record.expiresAt > now &&
+      record.epoch === epoch &&
+      !listed.has(record.label.name)
+    )
+      missing.push(record.label);
   return missing.length > 0 ? [...labels, ...missing] : labels;
 }
 
@@ -456,6 +482,8 @@ export const LANDED_MERGE_TTL_MS = 60_000;
 
 type LandedMark = {
   expiresAt: number;
+  /** The checkout's remote epoch at the mint; any other value reads as absent. */
+  epoch: number;
   timer: ReturnType<typeof setTimeout>;
   unsubscribe: () => void;
 };
@@ -482,7 +510,9 @@ const lagsLandedMerge = (details: unknown): boolean => {
  *  queryClient.js 199) and its fetch stores without (query.js 455), so a
  *  discarded read never reaches the listener. A re-mint replaces the record, and
  *  only the newest record's expiry deletes it and invalidates the details once,
- *  by exact key: an active view re-reads, an inactive entry is only marked stale. */
+ *  by exact key: an active view re-reads, an inactive entry is only marked stale.
+ *  Once the checkout's remote epoch moves the record reads as absent: nothing is
+ *  patched, and the listener retires it on its next event for the key. */
 export function markMergeLanded(
   queryClient: QueryClient,
   repo: string,
@@ -506,6 +536,7 @@ export function markMergeLanded(
   if (previous) retire(previous);
   const mark: LandedMark = {
     expiresAt: Date.now() + LANDED_MERGE_TTL_MS,
+    epoch: remoteEpochOf(queryClient, repo),
     timer: setTimeout(() => {
       if (owner.get(key) !== mark) return;
       retire(mark);
@@ -526,6 +557,10 @@ export function markMergeLanded(
     if (Date.now() >= mark.expiresAt) return;
     if (event.type !== "updated" || event.query.queryHash !== key) return;
     if (owner.get(key) !== mark) return;
+    if (mark.epoch !== remoteEpochOf(queryClient, repo)) {
+      retire(mark);
+      return;
+    }
     const { action } = event;
     if (
       action.type === "success" &&
@@ -541,15 +576,21 @@ export function markMergeLanded(
   patch();
 }
 
-/** A details answer under a live record: OPEN or MERGING lags the landed merge
- *  and reads MERGED; anything else returns as answered. Never touches the record. */
+/** A details answer under a live record of the checkout's current remote epoch:
+ *  OPEN or MERGING lags the landed merge and reads MERGED; anything else returns
+ *  as answered. Never touches the record. */
 function overlayLandedMerge(
   client: QueryClient,
   queryKey: QueryKey,
   details: PrDetails,
 ): PrDetails {
   const mark = landedMerges.get(client)?.get(hashKey(queryKey));
-  if (!mark || Date.now() >= mark.expiresAt) return details;
+  if (
+    !mark ||
+    Date.now() >= mark.expiresAt ||
+    mark.epoch !== keyRemoteEpoch(client, queryKey)
+  )
+    return details;
   return lagsLandedMerge(details) ? { ...details, state: "MERGED" } : details;
 }
 

@@ -57,6 +57,11 @@ const CONTENT_BASE_CLASS = "transition-none";
  * without toggling. An input-method keydown
  * never matches, since `eventToBinding` answers null. The dialog's own handler
  * runs first, and a key it prevents is never the chord's.
+ *
+ * `composeKeyDown`'s `skip` hands keys to a popup that owns them (the label
+ * picker's `fromLabelPicker`): a key it accepts reaches neither the dialog's
+ * handler nor the chord, and the event is left untouched, neither prevented
+ * nor stopped.
  */
 export function useExpandableEditor(open: boolean): {
   expanded: boolean;

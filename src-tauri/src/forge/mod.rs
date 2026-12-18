@@ -4697,8 +4697,31 @@ pub async fn forge_edit_labels(
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
             "Bitbucket labels aren't supported yet.".into(),
         )),
-        _ => github::edit_labels(&repo_path, &labelable_id, add_ids, remove_ids).await,
+        _ => {
+            refuse_dropped_label_ids(&add_ids, &add_names, &remove_ids, &remove_names)?;
+            github::edit_labels(&repo_path, &labelable_id, add_ids, remove_ids).await
+        }
     }
+}
+
+pub(crate) const LABEL_ADD_IDS_MISSING: &str = "Some labels to add couldn't be matched to this repository's labels, so no labels were changed. Reload the labels and try again.";
+pub(crate) const LABEL_REMOVE_IDS_MISSING: &str = "Some labels to remove couldn't be matched to this repository's labels, so no labels were changed. Reload the labels and try again.";
+
+/// GitHub edits by node id, so a name the caller could not pair with an id would silently
+/// drop out of the edit: fewer ids than names on either side refuses the whole edit unsent.
+fn refuse_dropped_label_ids(
+    add_ids: &[String],
+    add_names: &[String],
+    remove_ids: &[String],
+    remove_names: &[String],
+) -> AppResult<()> {
+    if add_ids.len() < add_names.len() {
+        return Err(AppError::InvalidArgument(LABEL_ADD_IDS_MISSING.into()));
+    }
+    if remove_ids.len() < remove_names.len() {
+        return Err(AppError::InvalidArgument(LABEL_REMOVE_IDS_MISSING.into()));
+    }
+    Ok(())
 }
 
 /// Set an issue's assignees (the full desired set, by login), behind the abstraction.
@@ -6343,6 +6366,132 @@ pub(crate) async fn forge_pr_create_with_attachments(
 mod tests {
     use super::*;
     use crate::source_scan::{appended, flips, holds, open_text, spliced, Kind, Node, Scan};
+
+    #[test]
+    fn a_github_label_edit_refuses_names_without_ids() {
+        let v = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let (one, none) = (v(&["LA_1"]), v(&[]));
+        let names = v(&["bug"]);
+        let refusal =
+            |add_ids: &[String], add: &[String], remove_ids: &[String], remove: &[String]| {
+                match refuse_dropped_label_ids(add_ids, add, remove_ids, remove) {
+                    Ok(()) => None,
+                    Err(AppError::InvalidArgument(m)) => Some(m),
+                    Err(other) => panic!("{other:?}"),
+                }
+            };
+        assert_eq!(refusal(&one, &names, &one, &names), None, "all equal");
+        assert_eq!(refusal(&none, &none, &none, &none), None, "empty");
+        assert_eq!(
+            refusal(&v(&["a", "b"]), &names, &v(&["c", "d"]), &names),
+            None,
+            "more ids than names"
+        );
+        let add = Some(LABEL_ADD_IDS_MISSING.to_string());
+        let remove = Some(LABEL_REMOVE_IDS_MISSING.to_string());
+        assert_eq!(refusal(&none, &names, &one, &names), add, "add short");
+        assert_eq!(refusal(&one, &names, &none, &names), remove, "remove short");
+        assert_eq!(refusal(&none, &names, &none, &names), add, "both short");
+    }
+
+    /// One `refuse_dropped_label_ids(..)?` statement inside the arm that holds the
+    /// `github::edit_labels` call and ahead of it: GitLab edits by name and sends no ids, so
+    /// the check anywhere else would refuse its every edit.
+    fn backstop_guards_only_the_github_edit(scan: &Scan) -> Result<(), String> {
+        let checks = scan.calls("refuse_dropped_label_ids");
+        let Some(check) = checks.first() else {
+            return Err("no `refuse_dropped_label_ids` call".into());
+        };
+        if checks.len() != 1 {
+            return Err(format!(
+                "{} `refuse_dropped_label_ids` calls, want 1",
+                checks.len()
+            ));
+        }
+        let edits = scan
+            .calls("edit_labels")
+            .filter(|c| c.path() == "github::edit_labels");
+        let Some(edit) = edits.first().filter(|_| edits.len() == 1) else {
+            return Err(format!(
+                "{} `github::edit_labels` calls, want 1",
+                edits.len()
+            ));
+        };
+        let holds = |outer: std::ops::Range<usize>, inner: std::ops::Range<usize>| {
+            outer.start <= inner.start && inner.end <= outer.end
+        };
+        let arms = scan.nodes().kind(Kind::Arm);
+        let arm = arms.iter().filter(|a| holds(a.at(), edit.at())).last();
+        if !arm.is_some_and(|a| holds(a.at(), check.at())) {
+            return Err("the check is outside the GitHub arm".into());
+        }
+        if check.at().end > edit.at().start {
+            return Err("the check is not ahead of `github::edit_labels`".into());
+        }
+        let chain = check.chain();
+        let whole = check.chain_names() == ["?"]
+            && chain.first().is_some_and(|tried| {
+                tried.stmt().is_some_and(|s| {
+                    s.kind() == Kind::Stmt
+                        && s.has_semi()
+                        && s.expr().is_some_and(|e| e.at() == tried.at())
+                })
+            });
+        if !whole {
+            return Err("the check is not a whole `?` statement".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_label_id_backstop_guards_only_the_github_edit() {
+        let name = "forge_edit_labels";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("mod.rs"), name);
+        let scan = Scan::body(name, &body);
+        assert_eq!(
+            backstop_guards_only_the_github_edit(&scan),
+            Ok(()),
+            "{name}"
+        );
+        let open = open_text(&scan);
+        let call = scan.calls("refuse_dropped_label_ids").expect_one();
+        let stmt = call.stmt().expect("the check's statement");
+        let hoisted = crate::source_scan::prepended(
+            name,
+            &spliced(&open, stmt.at(), ""),
+            stmt.src().trim_end(),
+        );
+        let deleted = crate::source_scan::respell_first_callee(
+            name,
+            &body,
+            "refuse_dropped_label_ids",
+            "other",
+        );
+        let s = stmt.at();
+        let q = s.start + open[s].rfind('?').expect("the check's `?`");
+        let unchecked = spliced(&open, q..q + 1, "");
+        for (what, mutant, clause) in [
+            (
+                "hoisted above the match",
+                &hoisted,
+                "the check is outside the GitHub arm",
+            ),
+            ("deleted", &deleted, "no `refuse_dropped_label_ids` call"),
+            (
+                "its `?` dropped",
+                &unchecked,
+                "the check is not a whole `?` statement",
+            ),
+        ] {
+            flips(
+                &backstop_guards_only_the_github_edit,
+                &scan,
+                mutant,
+                what,
+                clause,
+            );
+        }
+    }
 
     /// The command's own host gate refuses an unsafe authority for every provider
     /// before dispatch, Bitbucket's (which ignores the host) included. GitLab leads:

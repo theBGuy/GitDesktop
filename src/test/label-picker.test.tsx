@@ -22,12 +22,14 @@ import { LabelPicker } from "@/features/conversations/LabelPicker";
 import {
   LABEL_CREATE_NEEDS_WRITE,
   LABEL_NAME_INVALID,
+  LABEL_NOT_LOADED_REASON,
 } from "@/features/conversations/label-picker-model";
 import { offlinePendingMessage } from "@/features/conversations/remote-section-state";
 import { forgeCreateLabel, forgeRepoLabels, forgeStatus } from "@/lib/git/api";
 import {
   CREATED_LABEL_TTL_MS,
   markLabelCreated,
+  noteRemoteChanged,
   repoLabelsOptions,
   useCreateLabel,
 } from "@/lib/git/queries";
@@ -61,6 +63,9 @@ const lbl = (name: string, color = "0e8a16"): RepoLabel => ({
   color,
 });
 
+/** The row label `onToggle` hands over, matched on its name. */
+const row = (name: string) => expect.objectContaining({ name });
+
 type Provider = "github" | "gitlab" | null;
 
 function deferred<T>() {
@@ -86,7 +91,7 @@ function Harness({
   repoPath?: string;
   lens?: RemoteLens;
   initial?: string[];
-  onToggle?: (name: string, on: boolean) => void;
+  onToggle?: (name: string, on: boolean, row: RepoLabel) => void;
   onOpenChange?: (open: boolean) => void;
   name?: string;
 }) {
@@ -98,8 +103,8 @@ function Harness({
         lens={lens}
         enabled
         selected={selected}
-        onToggle={(label, on) => {
-          onToggle?.(label, on);
+        onToggle={(label, on, row) => {
+          onToggle?.(label, on, row);
           setSelected((prev) => {
             const next = new Set(prev);
             if (on) next.add(label);
@@ -212,6 +217,10 @@ const optionNames = (popup: HTMLElement) =>
   within(popup)
     .queryAllByRole("option")
     .map((o) => o.textContent);
+
+/** The rows' names alone, without a held row's reason line. */
+const rowNames = (popup: HTMLElement) =>
+  optionNames(popup).map((t) => t?.replace(LABEL_NOT_LOADED_REASON, ""));
 
 async function openForm(
   user: ReturnType<typeof userEvent.setup>,
@@ -333,7 +342,7 @@ describe("label picker, list view", () => {
     const popup = await openPicker(user);
     expect(optionNames(popup)).toEqual(["c", "a", "b"]);
     await user.click(within(popup).getByRole("option", { name: "b" }));
-    expect(onToggle).toHaveBeenCalledWith("b", true);
+    expect(onToggle).toHaveBeenCalledWith("b", true, row("b"));
     expect(optionNames(popup)).toEqual(["c", "a", "b"]);
     expect(selectedText()).toBe("b,c");
   });
@@ -349,14 +358,18 @@ describe("label picker, list view", () => {
       search(popup),
       "the search text is still `needs` after toggling a row",
     ).toHaveValue("needs");
-    expect(onToggle).toHaveBeenCalledWith("needs-docs", true);
+    expect(onToggle).toHaveBeenCalledWith(
+      "needs-docs",
+      true,
+      row("needs-docs"),
+    );
   });
 
   it("Enter toggles the highlighted row", async () => {
     const { user, onToggle } = setup();
     const popup = await openPicker(user);
     await user.keyboard("{ArrowDown}{Enter}");
-    expect(onToggle).toHaveBeenCalledWith("bug", true);
+    expect(onToggle).toHaveBeenCalledWith("bug", true, row("bug"));
     expect(within(popup).getByRole("option", { name: "bug" })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -392,7 +405,7 @@ describe("label picker, list view", () => {
     const popup = await openPicker(user);
     expect(optionNames(popup)).toHaveLength(150);
     await user.keyboard(`${"{ArrowDown}".repeat(40)}{Enter}`);
-    expect(onToggle).toHaveBeenCalledWith("label-039", true);
+    expect(onToggle).toHaveBeenCalledWith("label-039", true, row("label-039"));
   });
 });
 
@@ -540,7 +553,7 @@ describe("label picker, rows held while open", () => {
     expect(
       onToggle,
       "Enter toggles the highlighted label",
-    ).toHaveBeenCalledWith("build", true);
+    ).toHaveBeenCalledWith("build", true, row("build"));
     expect(onToggle).toHaveBeenCalledTimes(1);
   });
 
@@ -561,31 +574,63 @@ describe("label picker, rows held while open", () => {
     expect(
       onToggle,
       "Enter toggles the highlighted label",
-    ).toHaveBeenCalledWith("build", true);
+    ).toHaveBeenCalledWith("build", true, row("build"));
     expect(onToggle).toHaveBeenCalledTimes(1);
   });
 
-  it("a refetch removing a label above the highlighted row keeps that row, and Enter toggles it", async () => {
+  it("a refetch removing labels keeps their rows; an unchecked one is held and a checked one can only be unchecked", async () => {
     const { user, client, onToggle } = setup({
       labels: SIX.map((n) => lbl(n)),
       initial: ["docs"],
     });
     const popup = await openPicker(user);
     await arrowTo(user, popup, "build");
-    const before = optionNames(popup);
+    const before = rowNames(popup);
     await refetchAnswers(
       client,
-      SIX.filter((n) => n !== "bug"),
+      SIX.filter((n) => n !== "bug" && n !== "docs"),
     );
-    expect(optionNames(popup), "the removed label keeps its row").toEqual(
+    expect(rowNames(popup), "the removed labels keep their rows").toEqual(
       before,
     );
+    expect(highlighted(popup)).toContain("build");
     await user.keyboard("{Enter}");
     expect(
       onToggle,
       "Enter toggles the highlighted label",
-    ).toHaveBeenCalledWith("build", true);
+    ).toHaveBeenCalledWith("build", true, row("build"));
     expect(onToggle).toHaveBeenCalledTimes(1);
+    onToggle.mockClear();
+
+    // Unchecked and gone from the read: held, with its reason, and inert.
+    const bug = within(popup).getByRole("option", { name: "bug" });
+    expect(bug).toHaveAttribute("aria-disabled", "true");
+    expect(bug).toHaveAccessibleDescription(LABEL_NOT_LOADED_REASON);
+    await user.keyboard("{ArrowUp}");
+    expect(highlighted(popup)).toContain("bug");
+    await user.keyboard("{Enter}");
+    await user.click(bug);
+    expect(onToggle, "a held row toggles nothing").not.toHaveBeenCalled();
+    expect(bug).toHaveAttribute("aria-selected", "false");
+
+    // Checked and gone: shows the reason, stays enabled, and unchecks once.
+    const docs = within(popup).getByRole("option", { name: "docs" });
+    expect(docs).not.toHaveAttribute("aria-disabled");
+    expect(docs).toHaveAccessibleDescription(LABEL_NOT_LOADED_REASON);
+    await user.keyboard("{ArrowUp}");
+    expect(highlighted(popup)).toContain("docs");
+    await user.keyboard("{Enter}");
+    expect(onToggle).toHaveBeenCalledTimes(1);
+    expect(onToggle).toHaveBeenCalledWith("docs", false, row("docs"));
+    expect(docs, "once unchecked, it is held").toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    await user.keyboard("{Enter}");
+    expect(onToggle, "a second Enter toggles nothing").toHaveBeenCalledTimes(1);
+    expect(rowNames(popup), "no row moved").toEqual(before);
+    expect(highlighted(popup)).toContain("docs");
+    expect(selectedText()).toBe("build");
   });
 
   it("a label a refetch added shows at the next query change and at the next open", async () => {
@@ -716,7 +761,7 @@ describe("label picker, Enter after typing", () => {
     );
     await user.keyboard("{Enter}");
     expect(onToggle).toHaveBeenCalledTimes(1);
-    expect(onToggle).toHaveBeenCalledWith("bug", true);
+    expect(onToggle).toHaveBeenCalledWith("bug", true, row("bug"));
     expectStillOpen(onOpenChange);
     expect(search(popup)).toHaveValue("bu");
   });
@@ -788,14 +833,14 @@ describe("label picker, Enter after typing", () => {
     await user.keyboard("{ArrowDown}");
     expect(highlighted(popup)).toBe("bugfix");
     await user.keyboard("{Enter}");
-    expect(onToggle).toHaveBeenLastCalledWith("bugfix", true);
+    expect(onToggle).toHaveBeenLastCalledWith("bugfix", true, row("bugfix"));
     expect(search(popup)).toHaveValue("bu");
     expect(optionNames(popup)).toEqual(["bug", "bugfix", 'Create label "bu"']);
     expect(highlighted(popup), "the picked row keeps the highlight").toBe(
       "bugfix",
     );
     await user.keyboard("{Enter}");
-    expect(onToggle).toHaveBeenLastCalledWith("bugfix", false);
+    expect(onToggle).toHaveBeenLastCalledWith("bugfix", false, row("bugfix"));
     expect(highlighted(popup)).toBe("bugfix");
     expectStillOpen(onOpenChange);
   });
@@ -906,7 +951,7 @@ describe("label picker, Create row", () => {
     ).toEqual(["bug", "Bug", 'Create label "BUG"']);
     await user.click(within(popup).getByRole("option", { name: "Bug" }));
     expect(onToggle).toHaveBeenCalledTimes(1);
-    expect(onToggle).toHaveBeenCalledWith("Bug", true);
+    expect(onToggle).toHaveBeenCalledWith("Bug", true, row("Bug"));
   });
 
   it("GitLab offers Create for a lower-case twin of one loaded label", async () => {
@@ -1137,7 +1182,7 @@ describe("label picker, held Create row", () => {
     await waitFor(() =>
       expect(within(popup).queryByLabelText("Name")).toBeNull(),
     );
-    expect(onToggle).toHaveBeenCalledWith("needs", true);
+    expect(onToggle).toHaveBeenCalledWith("needs", true, row("needs"));
     expect(selectedText()).toBe("needs");
     expect(search(popup)).toHaveValue("needs");
     expect(toast.success).not.toHaveBeenCalled();
@@ -1340,23 +1385,59 @@ describe("label picker, create form", () => {
     await user.click(desc);
     await user.paste("y".repeat(120));
     expect(desc).toHaveValue("y".repeat(120));
+    expect(desc).not.toHaveAttribute("aria-invalid");
+    vi.mocked(forgeCreateLabel).mockResolvedValue(lbl("needs"));
+    await user.click(
+      within(popup).getByRole("button", { name: "Create label" }),
+    );
+    await waitFor(() => expect(forgeCreateLabel).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(forgeCreateLabel).mock.calls[0][3]).toBe("y".repeat(120));
   });
 
-  it("shows the count over the limit when the rule settles after typing, without holding", async () => {
-    const { user, client } = setup({ provider: "none" });
-    const popup = await openPicker(user);
-    await openForm(user, popup);
-    const desc = within(popup).getByLabelText("Description (optional)");
-    await user.click(desc);
-    await user.paste("z".repeat(150));
-    client.setQueryData(["repo", REPO, "forge-status"], {
-      provider: "github",
-    } as ForgeStatus);
-    expect(await within(popup).findByText("150/100")).toBeTruthy();
-    expect(
-      within(popup).getByRole("button", { name: "Create label" }),
-    ).not.toHaveAttribute("aria-disabled");
-  });
+  it.each([
+    // Enter's implicit submit is a click on the held button, which swallows
+    // it; the chord bypasses the button, so only submit()'s re-check stops it.
+    ["Enter, whose implicit submit the held button swallows", "{Enter}"],
+    [
+      "the submit chord, which only the submit re-check stops",
+      "{Control>}{Enter}{/Control}",
+    ],
+  ])(
+    "holds a description over GitHub's limit when the rule settles after typing; a click and %s send nothing",
+    async (_name, keys) => {
+      const { user, client } = setup({ provider: "none" });
+      const popup = await openPicker(user);
+      await openForm(user, popup);
+      const desc = within(popup).getByLabelText("Description (optional)");
+      await user.click(desc);
+      await user.paste("z".repeat(150));
+      act(() => {
+        client.setQueryData(["repo", REPO, "forge-status"], {
+          provider: "github",
+        } as ForgeStatus);
+      });
+      expect(await within(popup).findByText("150/100")).toBeTruthy();
+      const submit = within(popup).getByRole("button", {
+        name: "Create label",
+      });
+      expect(submit).toHaveAttribute("aria-disabled", "true");
+      expect(submit).toHaveAccessibleDescription(
+        "A GitHub label description can be at most 100 characters.",
+      );
+      expect(desc).toHaveAttribute("aria-invalid", "true");
+      const settle = () =>
+        act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      await user.click(submit);
+      await settle();
+      expect(forgeCreateLabel, "a click sends nothing").not.toHaveBeenCalled();
+      await user.click(desc);
+      await user.keyboard(keys);
+      await settle();
+      expect(forgeCreateLabel, "the key sends nothing").not.toHaveBeenCalled();
+    },
+  );
 
   it("success lands the label checked, back in the list", async () => {
     vi.mocked(forgeCreateLabel).mockResolvedValue(lbl("needs", "6e7781"));
@@ -1369,12 +1450,37 @@ describe("label picker, create form", () => {
     await waitFor(() => expect(search(popup)).toHaveFocus());
     expect(within(popup).queryByLabelText("Name")).toBeNull();
     expect(search(popup)).toHaveValue("needs");
-    expect(onToggle).toHaveBeenCalledWith("needs", true);
+    expect(onToggle).toHaveBeenCalledWith("needs", true, row("needs"));
     expect(selectedText()).toBe("needs");
     expect(optionNames(popup)).toEqual(["needs"]);
     expect(
       within(popup).getByRole("option", { name: "needs" }),
     ).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("a create that lands after an in-app remote change neither checks nor lists the label", async () => {
+    const create = deferred<RepoLabel>();
+    vi.mocked(forgeCreateLabel).mockReturnValue(create.promise);
+    const { user, client, onToggle } = setup();
+    const popup = await openPicker(user);
+    await openForm(user, popup);
+    await user.click(
+      within(popup).getByRole("button", { name: "Create label" }),
+    );
+    await waitFor(() => expect(forgeCreateLabel).toHaveBeenCalledTimes(1));
+    act(() => noteRemoteChanged(client, REPO));
+    await act(async () => {
+      create.resolve(lbl("needs"));
+    });
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        `Created label "needs". It wasn't checked because a change to this repository's remotes ran while it was being created.`,
+      ),
+    );
+    await waitFor(() => expect(search(popup)).toHaveFocus());
+    expect(onToggle, "nothing is checked").not.toHaveBeenCalled();
+    expect(selectedText()).toBe("");
+    expect(rowNames(popup), "no row lists it").not.toContain("needs");
   });
 
   it("an Enter held on the Create row never submits the new form; a fresh Enter does", async () => {

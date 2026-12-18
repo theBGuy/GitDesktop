@@ -7,7 +7,9 @@ import {
   glMrMergeStateOptions,
   LANDED_MERGE_TTL_MS,
   markMergeLanded,
+  noteRemoteChanged,
   prDetailsOptions,
+  repoKeys,
   useGlArmAutoMerge,
   useGlMergingWatch,
   useMergePr,
@@ -645,6 +647,85 @@ describe("the record's scope", () => {
   });
 });
 
+describe("a merge settling after an in-app remote change", () => {
+  const LIST_KEY = () => [...repoKeys.prList(REPO), "origin", "open"];
+  const rowState = (client: QueryClient) =>
+    (
+      client.getQueryData(LIST_KEY()) as
+        | { number: number; state: string }[]
+        | undefined
+    )?.find((r) => r.number === 7)?.state;
+
+  async function mergeAcrossChange(outcome: unknown) {
+    const wire = deferred<void>();
+    answerWire(outcome, false, wire.promise);
+    const { client, hook } = mount();
+    await flush();
+    client.setQueryData(LIST_KEY(), [{ number: 7, state: "OPEN" }]);
+    let resolved = false;
+    await act(async () => {
+      void hook.result.current.merge
+        .mutateAsync({
+          number: 7,
+          lens: "origin",
+          stack: null,
+          strategy: "squash",
+          deleteBranch: false,
+        })
+        .then(() => {
+          resolved = true;
+        });
+    });
+    await flush(10);
+    act(() => noteRemoteChanged(client, REPO));
+    await act(async () => wire.resolve());
+    await flush();
+    expect(resolved).toBe(true);
+    return client;
+  }
+
+  it("a landed merge patches no details entry and re-files no list row", async () => {
+    const client = await mergeAcrossChange(LANDED);
+    expect(stateOf(client)).toBe("OPEN");
+    expect(rowState(client)).toBe("OPEN");
+    act(() => {
+      client.setQueryData(K(), details("OPEN", { title: "after" }));
+    });
+    expect(stateOf(client), "no mark holds the details").toBe("OPEN");
+  });
+
+  it("a queued merge is unchanged", async () => {
+    const client = await mergeAcrossChange({
+      queued: true,
+      cleanupWarning: "queued",
+      stacked: false,
+    });
+    expect(stateOf(client)).toBe("OPEN");
+    expect(rowState(client)).toBe("OPEN");
+  });
+
+  it("with no remote change, a landed merge still re-files its row", async () => {
+    const wire = deferred<void>();
+    answerWire(LANDED, false, wire.promise);
+    const { client, hook } = mount();
+    await flush();
+    client.setQueryData(LIST_KEY(), [{ number: 7, state: "OPEN" }]);
+    await act(async () => {
+      void hook.result.current.merge.mutateAsync({
+        number: 7,
+        lens: "origin",
+        stack: null,
+        strategy: "squash",
+        deleteBranch: false,
+      });
+    });
+    await act(async () => wire.resolve());
+    await flush();
+    expect(stateOf(client)).toBe("MERGED");
+    expect(rowState(client)).toBe("MERGED");
+  });
+});
+
 describe("a failed merge re-reads the details (AC9)", () => {
   for (const which of ["merge", "arm"] as const)
     it(`${which}: the rejection is followed by a details read`, async () => {
@@ -728,6 +809,56 @@ describe("the MERGING watch (AC14)", () => {
     expect(stateOf(client)).toBe("MERGED");
     await flush(WATCH_POLL_MS * 5);
     expect(slimCalls()).toBe(1);
+  });
+
+  it("a MERGED answer read across an in-app remote change marks nothing, once", async () => {
+    views = [details("MERGING")];
+    const slim = deferred<unknown>();
+    let slimReads = 0;
+    vi.mocked(forgeGlMrMergeState).mockImplementation(async () => {
+      slimReads += 1;
+      const next = slimReads === 1 ? await slim.promise : slims[0];
+      return mergeState(next as Partial<GitLabMrMergeState>);
+    });
+    slims = [{ locked: false, state: "MERGED" }];
+    const { client } = mountWatch();
+    await flush();
+    expect(slimReads).toBe(1);
+    act(() => noteRemoteChanged(client, REPO));
+    await act(async () => slim.resolve({ locked: false, state: "MERGED" }));
+    await flush();
+    expect(viewCalls(), "the details are still re-read").toBe(2);
+    expect(stateOf(client)).toBe("MERGING");
+    await flush(WATCH_POLL_MS);
+    expect(slimReads).toBe(2);
+    expect(viewCalls()).toBe(3);
+    expect(stateOf(client), "the next answer marks as before").toBe("MERGED");
+  });
+
+  it("a MERGED answer the watch joined after a remote change, from a read started before it, marks nothing", async () => {
+    views = [details("MERGING")];
+    const slim = deferred<unknown>();
+    let slimReads = 0;
+    vi.mocked(forgeGlMrMergeState).mockImplementation(async () => {
+      slimReads += 1;
+      const next = slimReads === 1 ? await slim.promise : slims[0];
+      return mergeState(next as Partial<GitLabMrMergeState>);
+    });
+    slims = [{ locked: true, state: "MERGING" }];
+    const client = newClient();
+    // A prefetch's read, in flight under the old remote.
+    void client.prefetchQuery(glMrMergeStateOptions(REPO, 7));
+    await flush(10);
+    expect(slimReads).toBe(1);
+    act(() => noteRemoteChanged(client, REPO));
+    mountWatch(client);
+    await flush(10);
+    expect(stateOf(client)).toBe("MERGING");
+    expect(slimReads, "the watch joined the read in flight").toBe(1);
+    await act(async () => slim.resolve({ locked: false, state: "MERGED" }));
+    await flush();
+    expect(viewCalls(), "the details are still re-read").toBe(2);
+    expect(stateOf(client)).toBe("MERGING");
   });
 
   it("counts the first answer after a reset of the slim read", async () => {

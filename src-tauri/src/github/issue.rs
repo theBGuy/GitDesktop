@@ -531,7 +531,8 @@ pub async fn gh_issue_summary(
 
 /// Creates an issue via the REST API so labels/assignees (arrays) and milestone
 /// (by number) go in one call and the response carries the new number + URL
-/// directly. `labels` and `assignees` are applied by name/login (must exist).
+/// directly. `labels` and `assignees` are applied by name/login; the labels are confirmed
+/// by `refuse_unknown_labels` first, since the POST creates a missing one.
 #[allow(clippy::too_many_arguments)]
 pub async fn gh_issue_create(
     repo_path: String,
@@ -568,6 +569,13 @@ pub async fn gh_issue_create(
     // parent gh would auto-detect from an `upstream` remote (on a non-fork this is a
     // no-op).
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
+    crate::github::pr::refuse_unknown_labels(
+        &repo_path,
+        &slug,
+        &labels,
+        crate::github::pr::ISSUE_LABELS_NOTHING_SENT,
+    )
+    .await?;
     let endpoint = format!("repos/{slug}/issues");
     // Same disabled-issues remap as `gh_issue_list`.
     let result = run_gh_input(
@@ -612,9 +620,10 @@ fn created_issue_ref(stdout: &str) -> AppResult<PrRef> {
 const ISSUE_NUMBER_UNREAD: &str =
     "The new issue's number couldn't be read from gh's output, so its remaining details weren't sent.";
 
-/// Splits the chosen labels into (those for `--label`, those for the follow-up PATCH);
-/// one side is always empty. gh splits a `--label` value on commas and parses quotes,
-/// so a list holding such a label (or a line break) goes whole to the PATCH.
+/// Splits labels into (the flag route's, the REST route's); one side is always empty: the
+/// issue create's `--label` or follow-up PATCH, the PR create's `gh pr edit --add-label` or
+/// REST add. gh splits a flag value on commas and parses quotes, so a list holding a comma,
+/// a quote or a line break (`\n` or `\r`) goes whole to REST.
 pub(crate) fn issue_label_routes(labels: &[String]) -> (&[String], &[String]) {
     if labels.iter().any(|l| l.contains([',', '"', '\n', '\r'])) {
         (&[], labels)
@@ -643,7 +652,8 @@ fn issue_create_attach_args<'a>(
 }
 
 /// The follow-up PATCH body: only the keys that are set, never `type` (the type goes
-/// through `gh issue edit --type`). `None` when nothing is set.
+/// through `gh issue edit --type`). `None` when nothing is set. It also builds the PR
+/// create's REST label body, which carries the labels key only.
 pub(crate) fn issue_followup_payload(
     patch_labels: &[String],
     assignees: &[String],
@@ -749,6 +759,15 @@ pub async fn gh_issue_create_attached(
         ));
     }
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
+    // Every name, flag side and PATCH side alike: gh's ordering of the upload, the create
+    // and a label refusal under the attach tail is unmeasured.
+    crate::github::pr::refuse_unknown_labels(
+        &repo_path,
+        &slug,
+        &labels,
+        crate::github::pr::ISSUE_LABELS_NOTHING_SENT,
+    )
+    .await?;
     let args = issue_create_attach_args(&slug, &title, &labels, &staged.names);
     let result = run_gh_maybe_attached(
         &repo_path,

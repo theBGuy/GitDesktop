@@ -3691,6 +3691,465 @@ mod attach_tests {
         }
     }
 
+    /// One `refuse_unknown_labels(..).await?` statement, passing `slug` and `names`, that ends
+    /// before the last `anchor` call starts: the first write on the path the check guards (the
+    /// origin path's push for the PR create, the gh create for an issue, the REST add after a
+    /// PR create). No condition, loop, closure or `let` holds the statement, so every run
+    /// that reaches the write ran the check. The slug is never rebound after the check, and
+    /// when `let_bound` it is the function's last binding of that name before it (otherwise a
+    /// parameter), so the writes that follow address the repository the check read.
+    fn confirms_names_first(
+        scan: &Scan,
+        anchor: &str,
+        slug: &str,
+        names: &str,
+        let_bound: bool,
+    ) -> Result<(), String> {
+        let checks = scan.calls("refuse_unknown_labels");
+        let Some(check) = checks.first() else {
+            return Err("no `refuse_unknown_labels` call".into());
+        };
+        if checks.len() != 1 {
+            return Err(format!(
+                "{} `refuse_unknown_labels` calls, want 1",
+                checks.len()
+            ));
+        }
+        if !check.arg(2).is_some_and(|a| a.is(names)) {
+            return Err(format!("the names argument is not `{names}`"));
+        }
+        if !check.arg(1).is_some_and(|a| a.is(slug)) {
+            return Err(format!("the slug argument is not `{slug}`"));
+        }
+        let binding = slug.trim_start_matches('&');
+        let binds = scan
+            .nodes()
+            .kind(Kind::Local)
+            .filter(|l| l.pat() == Some(tokens(binding)));
+        if let_bound && binds.before(&check).is_empty() {
+            return Err(format!("no `let {binding}` ahead of the check"));
+        }
+        if !binds.after(&check).is_empty() {
+            return Err(format!("`{binding}` is rebound after the check"));
+        }
+        let chain = check.chain();
+        let whole = check.chain_names() == ["await", "?"]
+            && chain.get(1).is_some_and(|tried| {
+                tried.stmt().is_some_and(|s| {
+                    s.kind() == Kind::Stmt
+                        && s.has_semi()
+                        && s.expr().is_some_and(|e| e.at() == tried.at())
+                })
+            });
+        if !whole {
+            return Err(
+                "the `refuse_unknown_labels` call is not a whole `.await?` statement".into(),
+            );
+        }
+        let at = check.at();
+        let holders = scan.nodes().filter(|n| {
+            matches!(
+                n.kind(),
+                Kind::If
+                    | Kind::Match
+                    | Kind::Loop
+                    | Kind::While
+                    | Kind::ForLoop
+                    | Kind::Closure
+                    | Kind::Async
+                    | Kind::Local
+            ) && n.at().start < at.start
+                && at.end <= n.at().end
+        });
+        if !holders.is_empty() {
+            return Err(
+                "a condition, loop, closure or `let` holds the `refuse_unknown_labels` call".into(),
+            );
+        }
+        let writes = scan.calls(anchor);
+        let Some(write) = writes.last() else {
+            return Err(format!("no `{anchor}` call"));
+        };
+        if check.at().end > write.at().start {
+            return Err(format!(
+                "`refuse_unknown_labels` is not ahead of `{anchor}`"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn label_creating_writes_confirm_names_first() {
+        use crate::source_scan::{appended, open_text};
+        let pr = include_str!("pr.rs");
+        let issue = include_str!("issue.rs");
+        // The PR create checks the REST side of the split inline, so its text pins which side.
+        const REST_SIDE: &str = "crate::github::issue::issue_label_routes(&labels).1";
+        let rows = [
+            (
+                "gh_pr_create_core",
+                pr,
+                "run_git_mutating_with_creds_for_branch",
+                "&origin_slug",
+                REST_SIDE,
+                true,
+            ),
+            (
+                "gh_pr_add_labels",
+                pr,
+                "run_gh_api_write_json",
+                "slug",
+                "&names",
+                false,
+            ),
+            (
+                "gh_issue_create",
+                issue,
+                "run_gh_input",
+                "&slug",
+                "&labels",
+                true,
+            ),
+            (
+                "gh_issue_create_attached",
+                issue,
+                "run_gh_maybe_attached",
+                "&slug",
+                "&labels",
+                true,
+            ),
+        ];
+        for (name, source, anchor, slug, names, let_bound) in rows {
+            let body = crate::github::repo_meta::tests::wiring_body(source, name);
+            let scan = Scan::body(name, &body);
+            let check = |s: &Scan| confirms_names_first(s, anchor, slug, names, let_bound);
+            assert_eq!(check(&scan), Ok(()), "{name}");
+            let open = open_text(&scan);
+            let call = scan.calls("refuse_unknown_labels").expect_one();
+            let stmt = call.stmt().expect("the check's statement");
+            let lone = stmt.src().trim_end().trim_end_matches(';');
+            let moved = appended(name, &spliced(&open, stmt.at(), ""), lone);
+            let wrapped = spliced(
+                &open,
+                stmt.at(),
+                &format!("if labels.is_empty() {{ {} }}", stmt.src()),
+            );
+            let second = appended(
+                name,
+                &open,
+                &format!("refuse_unknown_labels(&a, &b, {names}, X).await?"),
+            );
+            let s = stmt.at();
+            let q = s.start + open[s].find(".await?").expect("the check's `.await?`") + 6;
+            let unchecked = spliced(&open, q..q + 1, ".ok()");
+            let arg = call.arg(2).expect("the names argument").at();
+            let routed = spliced(&open, arg, "issue_label_routes(&labels).1");
+            let deleted = crate::source_scan::respell_first_callee(
+                name,
+                &body,
+                "refuse_unknown_labels",
+                "other",
+            );
+            let ahead = format!("`refuse_unknown_labels` is not ahead of `{anchor}`");
+            let argument = format!("the names argument is not `{names}`");
+            for (what, mutant, clause) in [
+                ("deleted", &deleted, "no `refuse_unknown_labels` call"),
+                ("moved after the write", &moved, ahead.as_str()),
+                (
+                    "wrapped in a condition",
+                    &wrapped,
+                    "a condition, loop, closure or `let` holds the `refuse_unknown_labels` call",
+                ),
+                (
+                    "a second check",
+                    &second,
+                    "2 `refuse_unknown_labels` calls, want 1",
+                ),
+                (
+                    "its result dropped",
+                    &unchecked,
+                    "the `refuse_unknown_labels` call is not a whole `.await?` statement",
+                ),
+                ("the flag side's names", &routed, argument.as_str()),
+            ] {
+                flips(&check, &scan, mutant, what, clause);
+            }
+            let binding = slug.trim_start_matches('&');
+            let end = stmt.at().end;
+            let rebound = spliced(&open, end..end, &format!("\n    let {binding} = other;"));
+            let at = call.arg(1).expect("the slug argument").at();
+            let elsewhere = spliced(&open, at, "&other_slug");
+            for (what, mutant, clause) in [
+                (
+                    "the slug rebound after the check",
+                    rebound,
+                    format!("`{binding}` is rebound after the check"),
+                ),
+                (
+                    "another slug checked",
+                    elsewhere,
+                    format!("the slug argument is not `{slug}`"),
+                ),
+            ] {
+                flips(&check, &scan, &mutant, what, &clause);
+            }
+            if names == REST_SIDE {
+                let a = call.arg(2).expect("the names argument").at();
+                let flag_side = spliced(&open, a.end - 1..a.end, "0");
+                flips(&check, &scan, &flag_side, "the swapped tuple", &argument);
+            }
+        }
+    }
+
+    /// Answers each looked-up name with `ID-<name>`, or null for a name starting `missing`.
+    fn lookup_body(chunk: &[String]) -> String {
+        let repository: serde_json::Map<String, serde_json::Value> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let node = if n.starts_with("missing") {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({ "id": format!("ID-{n}"), "name": n })
+                };
+                (format!("l{i}"), node)
+            })
+            .collect();
+        serde_json::json!({ "data": { "repository": repository } }).to_string()
+    }
+
+    fn owned(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn label_lookup_argv_carries_each_name_only_as_a_raw_variable() {
+        let names = ["x\"){ y }", "@file", "a\nb"];
+        let query = label_lookup_query(names.len());
+        for i in 0..names.len() {
+            assert!(query.contains(&format!("$l{i}:String!")), "{query}");
+            let field = format!("l{i}: label(name:$l{i})");
+            let at = query
+                .find(&field)
+                .unwrap_or_else(|| panic!("{field}: {query}"));
+            // The parse reads each node's `id` and `name`; a selection without either fails it.
+            let rest = &query[at + field.len()..];
+            let selection = rest
+                .strip_prefix('{')
+                .and_then(|s| s.split_once('}'))
+                .map(|(inner, _)| inner)
+                .unwrap_or_else(|| panic!("no selection after {field}: {query}"));
+            let mut fields: Vec<&str> = selection.split_whitespace().collect();
+            fields.sort_unstable();
+            assert_eq!(fields, ["id", "name"], "{query}");
+        }
+        assert!(!query.contains("$l3"), "{query}");
+        for bad in ["\"", "@", "\n", "{ y }"] {
+            assert!(!query.contains(bad), "{bad:?} in {query}");
+        }
+        let args = label_lookup_args("o", "r", &names);
+        assert!(!args.iter().any(|a| a == "-F"), "{args:?}");
+        assert_eq!(&args[..2], ["api", "graphql"]);
+        assert_eq!(&args[4..8], ["-f", "owner=o", "-f", "name=r"]);
+        for (i, name) in names.iter().enumerate() {
+            let value = format!("l{i}={name}");
+            let at: Vec<usize> = (0..args.len())
+                .filter(|&k| args[k].contains(name))
+                .collect();
+            assert_eq!(at.len(), 1, "{name:?}: {args:?}");
+            assert_eq!(args[at[0]], value);
+            assert_eq!(args[at[0] - 1], "-f", "{name:?}");
+        }
+        assert_eq!(args.len(), 8 + 2 * names.len());
+    }
+
+    #[test]
+    fn label_lookup_parse_reads_null_as_absent_and_nothing_else() {
+        let asked = ["bug", "x"];
+        let body = r#"{"data":{"repository":{"l0":{"id":"LA_1","name":"bug"},"l1":null}}}"#;
+        assert_eq!(
+            parse_label_lookup(body, &asked).ok(),
+            Some(vec![Some("LA_1".to_string()), None])
+        );
+        // A node named other than asked is not the label the REST write would send.
+        let renamed = r#"{"data":{"repository":{"l0":{"id":"LA_1","name":"Bug"},"l1":{"id":"LA_2","name":"y"}}}}"#;
+        assert_eq!(
+            parse_label_lookup(renamed, &asked).ok(),
+            Some(vec![None, None])
+        );
+        let unreadable = [
+            (
+                "node without name",
+                r#"{"data":{"repository":{"l0":{"id":"LA_1"},"l1":null}}}"#,
+            ),
+            (
+                "name not a string",
+                r#"{"data":{"repository":{"l0":{"id":"LA_1","name":7},"l1":null}}}"#,
+            ),
+            ("alias missing", r#"{"data":{"repository":{"l0":null}}}"#),
+            ("no repository", r#"{"data":{"repository":null}}"#),
+            (
+                "answer not a node",
+                r#"{"data":{"repository":{"l0":"bug","l1":null}}}"#,
+            ),
+            ("not json", "not json"),
+            ("errors only", r#"{"errors":[{"message":"x"}]}"#),
+        ];
+        for (what, body) in unreadable {
+            match parse_label_lookup(body, &asked) {
+                Err(AppError::Gh(m)) => assert!(m.contains("the labels"), "{what}: {m}"),
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+        // Each node carries the asked name, so only its id can be what refuses it.
+        let no_id = gh_unreadable("the labels", "a looked-up label carried no id".into());
+        let idless = [
+            (
+                "node without id",
+                r#"{"data":{"repository":{"l0":{"name":"bug"},"l1":null}}}"#,
+            ),
+            (
+                "empty id",
+                r#"{"data":{"repository":{"l0":{"id":"","name":"bug"},"l1":null}}}"#,
+            ),
+            (
+                "id not a string",
+                r#"{"data":{"repository":{"l0":{"id":7,"name":"bug"},"l1":null}}}"#,
+            ),
+        ];
+        for (what, body) in idless {
+            match parse_label_lookup(body, &asked) {
+                Err(e) => assert_eq!(e.to_string(), no_id.to_string(), "{what}"),
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn labels_by_name_asks_each_distinct_name_once_in_chunks() {
+        let none = labels_by_name_with(&[], |_| -> std::future::Ready<AppResult<String>> {
+            panic!("no fetch for an empty list")
+        })
+        .await;
+        assert_eq!(none.ok(), Some(vec![]));
+
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let names = owned(&["bug", "missing-1", "bug", "ENHANCEMENT"]);
+        let got = labels_by_name_with(&names, |chunk| {
+            let body = lookup_body(&chunk);
+            calls.push(chunk);
+            std::future::ready(Ok(body))
+        })
+        .await;
+        assert_eq!(calls, [owned(&["bug", "missing-1", "ENHANCEMENT"])]);
+        let id = |n: &str| Some(format!("ID-{n}"));
+        assert_eq!(
+            got.ok(),
+            Some(vec![id("bug"), None, id("bug"), id("ENHANCEMENT")])
+        );
+
+        let mut sizes = Vec::new();
+        let many: Vec<String> = (0..101).map(|i| format!("n{i}")).collect();
+        let got = labels_by_name_with(&many, |chunk| {
+            let body = lookup_body(&chunk);
+            sizes.push(chunk.len());
+            std::future::ready(Ok(body))
+        })
+        .await
+        .expect("101 names");
+        assert_eq!(sizes, [100, 1]);
+        assert_eq!(got, many.iter().map(|n| id(n.as_str())).collect::<Vec<_>>());
+
+        let failed = labels_by_name_with(&names, |_| {
+            std::future::ready(Err::<String, _>(AppError::Timeout(30)))
+        })
+        .await;
+        assert!(matches!(failed, Err(AppError::Timeout(30))), "{failed:?}");
+    }
+
+    /// Pins the empty-list early return itself: a slug without `/` makes the lookup refuse
+    /// before any spawn, so only that return answers Ok.
+    #[tokio::test]
+    async fn refuse_unknown_labels_reads_nothing_for_no_names() {
+        let got =
+            refuse_unknown_labels("/no/such/repo", "no-slug", &[], PR_LABELS_NOTHING_SENT).await;
+        assert!(got.is_ok(), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn refuse_unknown_labels_refuses_a_name_the_lookup_answers_null() {
+        let names = owned(&["bug", "missing-x"]);
+        let got = refuse_unknown_labels_with(&names, PR_LABELS_NOTHING_SENT, || {
+            labels_by_name_with(&names, |chunk| std::future::ready(Ok(lookup_body(&chunk))))
+        })
+        .await;
+        match got {
+            Err(AppError::InvalidArgument(m)) => assert_eq!(
+                m,
+                unknown_labels_message(&["missing-x"], PR_LABELS_NOTHING_SENT)
+            ),
+            other => panic!("{other:?}"),
+        }
+        let known = owned(&["bug"]);
+        let got = refuse_unknown_labels_with(&known, PR_LABELS_NOTHING_SENT, || {
+            labels_by_name_with(&known, |chunk| std::future::ready(Ok(lookup_body(&chunk))))
+        })
+        .await;
+        assert!(got.is_ok(), "{got:?}");
+    }
+
+    /// The re-check before a created pull request's REST add asks exactly the names the add
+    /// would send, and a name gone since the push is the follow-up's cause.
+    #[tokio::test]
+    async fn the_rest_add_recheck_names_a_label_gone_since_the_push() {
+        let labels = owned(&["needs, triage", "missing-x"]);
+        let body = pr_create_label_routes(&labels).1.expect("the REST side");
+        let names = rest_label_names(&body);
+        assert_eq!(names, labels);
+        let got = refuse_unknown_labels_with(&names, PR_LABELS_NOT_ADDED, || {
+            labels_by_name_with(&names, |chunk| std::future::ready(Ok(lookup_body(&chunk))))
+        })
+        .await;
+        match got {
+            Err(AppError::InvalidArgument(m)) => assert_eq!(
+                m,
+                "The label \"missing-x\" doesn't exist in this repository, so the new pull request's labels weren't added. Label names must match exactly, letter case included; check the spelling or create the label first."
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_labels_are_refused_by_name_once_each_in_order() {
+        let names = owned(&["bug", "ENHANCEMENT", "needs, triage"]);
+        let all = vec![Some("a".into()), Some("b".into()), Some("c".into())];
+        assert!(unknown_labels_outcome(&names, &all, ISSUE_LABELS_NOTHING_SENT).is_ok());
+        let message = |found: &[Option<String>], names: &[String], outcome: &str| {
+            match unknown_labels_outcome(names, found, outcome) {
+                Err(AppError::InvalidArgument(m)) => m,
+                other => panic!("{other:?}"),
+            }
+        };
+        let one = vec![Some("a".into()), None, Some("c".into())];
+        assert_eq!(
+            message(&one, &names, ISSUE_LABELS_NOTHING_SENT),
+            "The label \"ENHANCEMENT\" doesn't exist in this repository, so the issue wasn't created. Label names must match exactly, letter case included; check the spelling or create the label first."
+        );
+        let names = owned(&["say \"hi\"", "bug", "a\nb", "say \"hi\""]);
+        let two = vec![None, Some("b".into()), None, None];
+        assert_eq!(
+            message(&two, &names, PR_LABELS_NOTHING_SENT),
+            r#"These labels don't exist in this repository, so nothing was pushed or created: "say \"hi\"", "a\nb". Label names must match exactly, letter case included; check the spelling or create the labels first."#
+        );
+        // A missing answer counts as unknown, never as found.
+        let short = vec![Some("a".into())];
+        let names = owned(&["bug", "needs, triage"]);
+        assert_eq!(
+            message(&short, &names, ISSUE_LABELS_NOTHING_SENT),
+            "The label \"needs, triage\" doesn't exist in this repository, so the issue wasn't created. Label names must match exactly, letter case included; check the spelling or create the label first."
+        );
+    }
+
     // Clean releases every posted file, partial keeps only the failed ones, and either
     // Err arm keeps them all for the next save.
     #[tokio::test]
@@ -8415,6 +8874,203 @@ pub async fn gh_repo_labels(repo_path: String, lens: Option<String>) -> AppResul
         })
         .await?;
     Ok(labels)
+}
+
+/// One by-name label query for `count` names: alias `l<i>` reads `label(name:$l<i>)`, so
+/// the query text holds only indices and each name rides a `-f` variable.
+fn label_lookup_query(count: usize) -> String {
+    let vars: String = (0..count).map(|i| format!(", $l{i}:String!")).collect();
+    let fields: String = (0..count)
+        .map(|i| format!(" l{i}: label(name:$l{i}){{ id name }}"))
+        .collect();
+    format!(
+        "query($owner:String!, $name:String!{vars}){{ repository(owner:$owner, name:$name){{{fields} }} }}"
+    )
+}
+
+/// The `gh api graphql` argv for one by-name label lookup, in `repo_label_page_args`'
+/// shape: every value raw through `-f`, so a name leading with `@` is never a file read.
+fn label_lookup_args(owner: &str, name: &str, names: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "api".to_string(),
+        "graphql".to_string(),
+        "-f".to_string(),
+        format!("query={}", label_lookup_query(names.len())),
+        "-f".to_string(),
+        format!("owner={owner}"),
+        "-f".to_string(),
+        format!("name={name}"),
+    ];
+    for (i, label) in names.iter().enumerate() {
+        args.extend(["-f".to_string(), format!("l{i}={label}")]);
+    }
+    args
+}
+
+/// One lookup's answers by alias, `names[i]` asked as `l<i>`: a node's id, or `None` for an
+/// explicit null or a node named other than asked (the REST write sends the asked spelling
+/// raw). A body without the repository, an alias, or a node's non-empty `id` and string
+/// `name` is unreadable, never absent: absence lets a create through to a write.
+fn parse_label_lookup(body: &str, names: &[&str]) -> AppResult<Vec<Option<String>>> {
+    let unreadable = |detail: String| gh_unreadable("the labels", detail);
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| unreadable(format!("could not parse the label lookup: {e}")))?;
+    let repository = value
+        .pointer("/data/repository")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| unreadable("the label lookup carried no repository".into()))?;
+    (0..names.len())
+        .map(|i| match repository.get(&format!("l{i}")) {
+            None => Err(unreadable(format!(
+                "the label lookup carried no answer for name {}",
+                i + 1
+            ))),
+            Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::Object(node)) => {
+                let id = node.get("id").and_then(serde_json::Value::as_str);
+                let name = node.get("name").and_then(serde_json::Value::as_str);
+                match (id.filter(|id| !id.is_empty()), name) {
+                    (None, _) => Err(unreadable("a looked-up label carried no id".into())),
+                    (Some(_), None) => Err(unreadable("a looked-up label carried no name".into())),
+                    (Some(id), Some(name)) => Ok((name == names[i]).then(|| id.to_string())),
+                }
+            }
+            Some(_) => Err(unreadable(
+                "the label lookup carried an answer that is not a label".into(),
+            )),
+        })
+        .collect()
+}
+
+/// The by-name lookup over an injected fetch `chunk names -> body`: one entry per input
+/// name in input order, each distinct name asked once, `USER_LIST_PAGE_SIZE` names per
+/// request, chunks one at a time. A failed chunk's error is returned as it came back.
+async fn labels_by_name_with<F, Fut>(
+    names: &[String],
+    mut fetch: F,
+) -> AppResult<Vec<Option<String>>>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: Future<Output = AppResult<String>>,
+{
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut distinct: Vec<&str> = Vec::new();
+    for name in names {
+        index.entry(name.as_str()).or_insert_with(|| {
+            distinct.push(name.as_str());
+            distinct.len() - 1
+        });
+    }
+    let mut found = Vec::with_capacity(distinct.len());
+    for chunk in distinct.chunks(crate::forge::USER_LIST_PAGE_SIZE) {
+        let body = fetch(chunk.iter().map(|n| n.to_string()).collect()).await?;
+        found.extend(parse_label_lookup(&body, chunk)?);
+    }
+    Ok(names
+        .iter()
+        .map(|name| found[index[name.as_str()]].clone())
+        .collect())
+}
+
+/// Each name's label node id in `slug` (`None` for a name it doesn't hold), matched exactly,
+/// letter case included. A failed read is its own Err, a timeout the bare one: it runs
+/// before a write.
+pub(crate) async fn gh_labels_by_name(
+    repo_path: &str,
+    slug: &str,
+    names: &[String],
+) -> AppResult<Vec<Option<String>>> {
+    let Some((owner, name)) = slug.split_once('/') else {
+        return Err(AppError::Gh(
+            "could not determine the repository owner".into(),
+        ));
+    };
+    validate_graphql_embed(owner, "repository owner")?;
+    validate_graphql_embed(name, "repository name")?;
+    labels_by_name_with(names, |chunk| async move {
+        let chunk: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        let args = label_lookup_args(owner, name, &chunk);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_gh(Some(repo_path), &args, GH_NETWORK_TIMEOUT)
+            .await
+            .map(|out| out.stdout_lossy())
+    })
+    .await
+}
+
+/// What a refused pull request create did not do, for `unknown_labels_message`.
+pub(crate) const PR_LABELS_NOTHING_SENT: &str = "nothing was pushed or created";
+/// What a refused issue create did not do, for `unknown_labels_message`.
+pub(crate) const ISSUE_LABELS_NOTHING_SENT: &str = "the issue wasn't created";
+
+/// The refusal naming each unknown label once; a missing answer counts as unknown.
+fn unknown_labels_outcome(
+    names: &[String],
+    found: &[Option<String>],
+    outcome: &str,
+) -> AppResult<()> {
+    let mut unknown: Vec<&str> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let known = found.get(i).is_some_and(Option::is_some);
+        if !known && !unknown.contains(&name.as_str()) {
+            unknown.push(name);
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(AppError::InvalidArgument(unknown_labels_message(
+        &unknown, outcome,
+    )))
+}
+
+/// Names are `{:?}`-quoted, so a comma, quote or line break inside one can't blur the list.
+fn unknown_labels_message(unknown: &[&str], outcome: &str) -> String {
+    match unknown {
+        [one] => format!(
+            "The label {one:?} doesn't exist in this repository, so {outcome}. Label names must match exactly, letter case included; check the spelling or create the label first."
+        ),
+        _ => {
+            let list = unknown
+                .iter()
+                .map(|n| format!("{n:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "These labels don't exist in this repository, so {outcome}: {list}. Label names must match exactly, letter case included; check the spelling or create the labels first."
+            )
+        }
+    }
+}
+
+/// Refuses a create naming a label `slug` lacks: GitHub's REST label writes would create one
+/// (color `ededed`). No read for an empty list; a failed read refuses with its own error.
+/// The check narrows the window and does not lock the label: one deleted between this read
+/// and the write is still created by it.
+pub(crate) async fn refuse_unknown_labels(
+    repo_path: &str,
+    slug: &str,
+    names: &[String],
+    outcome: &str,
+) -> AppResult<()> {
+    refuse_unknown_labels_with(names, outcome, || gh_labels_by_name(repo_path, slug, names)).await
+}
+
+/// `refuse_unknown_labels` over an injected `lookup` answering one entry per name.
+async fn refuse_unknown_labels_with<F, Fut>(
+    names: &[String],
+    outcome: &str,
+    lookup: F,
+) -> AppResult<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = AppResult<Vec<Option<String>>>>,
+{
+    if names.is_empty() {
+        return Ok(());
+    }
+    let found = lookup().await?;
+    unknown_labels_outcome(names, &found, outcome)
 }
 
 /// A label create's REST body; `description` only when given.
@@ -13425,6 +14081,15 @@ pub(crate) async fn gh_pr_create_core(
 
     // Origin lens (default): pin origin so this is a same-repo PR on the fork.
     let origin_slug = crate::github::gh_lens_slug(&repo_path, None).await?;
+    // The REST label add creates a name the repository lacks, so the names it would send
+    // are confirmed before the push; `--add-label` refuses an unknown name on its own.
+    refuse_unknown_labels(
+        &repo_path,
+        &origin_slug,
+        crate::github::issue::issue_label_routes(&labels).1,
+        PR_LABELS_NOTHING_SENT,
+    )
+    .await?;
 
     let mut args = vec![
         "pr",
@@ -13538,10 +14203,29 @@ fn pr_create_label_routes(labels: &[String]) -> (&[String], Option<serde_json::V
 const PR_NUMBER_UNREAD_LABELS: &str =
     "The new pull request's number couldn't be read from gh's output, so its labels weren't applied.";
 
+/// What a pull request create whose REST label add was refused did not do, for
+/// `unknown_labels_message`; the pull request itself exists.
+const PR_LABELS_NOT_ADDED: &str = "the new pull request's labels weren't added";
+
+/// The names a REST label add body sends, in its order.
+fn rest_label_names(body: &serde_json::Value) -> Vec<String> {
+    body.get("labels")
+        .and_then(serde_json::Value::as_array)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(|l| l.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Adds labels to a created pull request through the REST labels endpoint, through
 /// [`run_gh_api_write_json`]: both streams on a refusal, a timeout read as
 /// may-have-landed. The endpoint creates a name the repository lacks (color `ededed`)
-/// and applies it, where `--add-label` refuses one (measured on github.com).
+/// and applies it, where `--add-label` refuses one (measured on github.com), so the
+/// create confirms these names with `refuse_unknown_labels` before its push, and again
+/// here right before the add, since the push leaves seconds for a label to be deleted.
 async fn gh_pr_add_labels(
     repo_path: &str,
     slug: &str,
@@ -13554,6 +14238,8 @@ async fn gh_pr_add_labels(
     if number == 0 {
         return Err(AppError::Gh(PR_NUMBER_UNREAD_LABELS.into()));
     }
+    let names = rest_label_names(&body);
+    refuse_unknown_labels(repo_path, slug, &names, PR_LABELS_NOT_ADDED).await?;
     let endpoint = format!("repos/{slug}/issues/{number}/labels");
     run_gh_api_write_json(repo_path, "POST", &endpoint, &body.to_string()).await?;
     Ok(())

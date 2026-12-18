@@ -35,7 +35,11 @@ import {
 } from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { LabelPicker } from "@/features/conversations/LabelPicker";
-import { fromLabelPicker } from "@/features/conversations/label-picker-model";
+import {
+  fromLabelPicker,
+  splitSelectedLabels,
+  unlistedLabelsLine,
+} from "@/features/conversations/label-picker-model";
 import { failedSinceLastSuccess } from "@/features/conversations/remote-section-state";
 import { LabelChip } from "@/features/conversations/Thread";
 import {
@@ -77,6 +81,7 @@ import * as api from "@/lib/git/api";
 import { useForgeGhHost } from "@/lib/git/host";
 import {
   forgeFeatureReady,
+  repoLabelsOptions,
   useBranchAhead,
   useBranches,
   useCreatePr,
@@ -674,6 +679,16 @@ export function CreatePrDialog({
             canJiraMention && jiraChips.length > 0
               ? composeBodyWithJiraRefs(value.body, jiraChips)
               : composeBodyWithRefs(value.body, linkedIssues);
+          // The submit's own picks (this closure's), filtered by the list as it
+          // reads after the last await: a labels refetch during the duplicate
+          // re-check can drop a name the dialog then shows as left off, while a
+          // pick made after the submit started belongs to a later draft.
+          const sentLabels = splitSelectedLabels(
+            queryClient.getQueryData(
+              repoLabelsOptions(repoPath, createLens).queryKey,
+            ),
+            selectedLabels,
+          ).listed;
           // Begun after every early return, so a refusal leaves the chips as they were.
           const ticket = beginAttachmentPost(attachDraftKey, finalBody, false);
           let createdRef: Awaited<ReturnType<typeof createPr.mutateAsync>>;
@@ -703,8 +718,8 @@ export function CreatePrDialog({
               // backend leaves create behavior untouched. The displayed chips, not
               // the raw selection: a name the target doesn't carry fails the
               // forge's whole post-create label edit.
-              ...(canPickLabels && selectedChips.length > 0
-                ? { labels: selectedChips.map((l) => l.name) }
+              ...(canPickLabels && sentLabels.length > 0
+                ? { labels: sentLabels.map((l) => l.name) }
                 : {}),
               ...(canPickAssignees && assignees.length > 0
                 ? { assignees: assignees.map((a) => a.id) }
@@ -1597,10 +1612,11 @@ export function CreatePrDialog({
     current: labelTarget,
   });
   // What renders is exactly what submits: names the current target doesn't
-  // carry (another target's proposal, a pick made there) stay out of both.
-  const selectedChips = (repoLabels.data ?? []).filter((l) =>
-    selectedLabels.has(l.name),
-  );
+  // carry (another target's proposal, a pick made there, a label its loaded
+  // list no longer holds) stay out of both, and with no list data nothing is
+  // sent. A held name the loaded list lacks is named under the row.
+  const labelSplit = splitSelectedLabels(repoLabels.data, selectedLabels);
+  const selectedChips = labelSplit.listed;
   const shownDroppedLabels = namesForTarget(droppedLabels, labelTarget);
 
   // AI title+description generation — shared by the Generate button and the
@@ -2124,10 +2140,17 @@ export function CreatePrDialog({
                       // label pick runs, so say what the wait is for.
                       case pickingLabels:
                         return "Choosing labels…";
-                      case shownDroppedLabels.length > 0:
-                        return droppedLabelsHint(shownDroppedLabels);
                       default:
-                        return "";
+                        return [
+                          labelSplit.unlisted.length > 0
+                            ? unlistedLabelsLine(labelSplit.unlisted)
+                            : "",
+                          shownDroppedLabels.length > 0
+                            ? droppedLabelsHint(shownDroppedLabels)
+                            : "",
+                        ]
+                          .filter((line) => line !== "")
+                          .join(" ");
                     }
                   })()}
                 </p>

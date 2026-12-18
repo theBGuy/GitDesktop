@@ -1259,10 +1259,49 @@ export function splitCommitMessage(raw: string): {
   return { title, body };
 }
 
-/** Tokens a model emits to mean "no labels" rather than omitting the line. Consulted
- *  only after the repo lookup misses, so a repo label with one of these names still
- *  wins — a sentinel must never be reported as an invented label. */
+/** Tokens a model emits to mean "no labels" rather than omitting the line. A value
+ *  whose bare form lowercases to one of these resolves to a label only by EXACT
+ *  spelling and only against the labels the prompt showed (`promptLabels`), so a
+ *  shown `None` is picked by `None` while `none` abstains; otherwise it is an
+ *  abstention, never reported as an invented label. */
 const NO_LABEL_SENTINELS = new Set(["none", "n/a", "na", "-"]);
+
+/** The trimmed repo label whose trimmed name equals `candidate` exactly. */
+function exactLabelName(
+  names: readonly string[],
+  candidate: string,
+): string | undefined {
+  const want = candidate.trim();
+  if (!want) return undefined;
+  return names.find((n) => n.trim() === want)?.trim();
+}
+
+/** The trimmed repo label equal to `candidate` ignoring case, only when exactly one
+ *  distinct name has that form: a guess between case twins would emit a spelling
+ *  the model never chose, and each twin is its own label. */
+function foldedLabelName(
+  names: readonly string[],
+  candidate: string,
+): string | undefined {
+  const want = candidate.trim().toLowerCase();
+  if (!want) return undefined;
+  const hits = new Set<string>();
+  for (const n of names) {
+    const trimmed = n.trim();
+    if (trimmed && trimmed.toLowerCase() === want) hits.add(trimmed);
+  }
+  return hits.size === 1 ? [...hits][0] : undefined;
+}
+
+/** The repository's own spelling for `candidate`: its exact (trimmed) match, else
+ *  the one label that matches ignoring case, else undefined. Every name it returns
+ *  is a passed-in name with its edge whitespace removed. */
+export function resolveLabelName(
+  names: readonly string[],
+  candidate: string,
+): string | undefined {
+  return exactLabelName(names, candidate) ?? foldedLabelName(names, candidate);
+}
 
 /** Markdown emphasis and code markers a model wraps a directive line in. */
 const DIRECTIVE_MARKUP = /\*\*|__|`/g;
@@ -1337,13 +1376,16 @@ function isBulletedRefProse(line: string, m: RegExpMatchArray): boolean {
  *   sacrificed to that guarantee. A BULLETED `Closes:`/`Relates:` line whose value
  *   holds internal whitespace ({@link isBulletedRefProse}) stays body instead, on
  *   every chunk alike, so it shows once its second word streams in.
- * - Labels match case-insensitively against `availableLabels`, trying three forms of
- *   each value in order: as written, edge-unwrapped, then also without trailing
- *   sentence punctuation. They come back in the repo's canonical casing; anything not
- *   in the set is DROPPED and reported in `droppedLabels` in its edge-unwrapped form,
- *   punctuation kept, so a caller can surface the mismatch — except a
- *   {@link NO_LABEL_SENTINELS} token, which is skipped silently. Empty whenever there
- *   is no directive or no `availableLabels` — a run with the feature off drops nothing.
+ * - Labels resolve against `availableLabels` over three forms of each value, in
+ *   order: as written, edge-unwrapped, then also without trailing sentence
+ *   punctuation. An exact match on any form wins; only then does a match ignoring
+ *   case count, and only when one label has that form ({@link resolveLabelName}).
+ *   They come back in the repo's own spelling; anything else is DROPPED and reported
+ *   in `droppedLabels` in its edge-unwrapped form, punctuation kept, so a caller can
+ *   surface the mismatch. A {@link NO_LABEL_SENTINELS} value takes the exact pass
+ *   only, against the labels the prompt showed, and is otherwise skipped silently
+ *   as an abstention. Empty whenever there is no directive or no `availableLabels`;
+ *   a run with the feature off drops nothing.
  * - `Closes:`/`Relates:` numbers are comma-split, reduced by `bareDirectiveValue`,
  *   `#`-stripped, digits-only, validated against `candidateIssueNumbers` and deduped;
  *   a number in both lands in `relates`.
@@ -1416,7 +1458,7 @@ export function extractPrDraft(
       ? lines.slice(0, bodyEnd).join("\n").trimEnd()
       : fullBody;
 
-  // Validate the label names against the repo's set (canonical casing). A name the
+  // Validate the label names against the repo's set (its own spelling). A name the
   // set doesn't hold is reported edge-unwrapped, punctuation kept, so the caller can
   // say so.
   const labels: string[] = [];
@@ -1425,12 +1467,11 @@ export function extractPrDraft(
   // no-label sentinel. An empty or markup-only value leaves it false.
   let labelsAnswered = false;
   if (availableLabels.length > 0 && captured.labels) {
-    const canonical = new Map<string, string>();
-    for (const name of availableLabels) {
-      const trimmed = name.trim();
-      if (trimmed) canonical.set(trimmed.toLowerCase(), trimmed);
-    }
-    const seen = new Set<string>();
+    const shown = promptLabels(availableLabels.map((name) => ({ name }))).map(
+      (l) => l.name,
+    );
+    const picked = new Set<string>();
+    const missed = new Set<string>();
     for (const part of captured.labels.split(",")) {
       // Tried in order, first hit wins: raw (a repo label may itself start or end
       // with a wrapper character), edge-unwrapped, then without trailing sentence
@@ -1439,17 +1480,25 @@ export function extractPrDraft(
       const raw = part.trim();
       const unwrapped = unwrapDirectiveValue(part);
       const bare = bareDirectiveValue(part);
-      const hit = [raw, unwrapped, bare].find((t) =>
-        canonical.has(t.toLowerCase()),
-      );
-      const key = (hit ?? bare).toLowerCase();
-      if (!key) continue;
+      const forms = [raw, unwrapped, bare];
+      const abstention = NO_LABEL_SENTINELS.has(bare.toLowerCase());
+      const exactPool = abstention ? shown : availableLabels;
+      let match: string | undefined;
+      for (const t of forms) match ??= exactLabelName(exactPool, t);
+      if (!abstention)
+        for (const t of forms) match ??= foldedLabelName(availableLabels, t);
+      if (!match && !bare) continue;
       labelsAnswered = true;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const match = hit === undefined ? undefined : canonical.get(key);
-      if (match) labels.push(match);
-      else if (!NO_LABEL_SENTINELS.has(key)) droppedLabels.push(unwrapped);
+      if (match) {
+        // Deduped on the exact name, so two case twins named exactly both land.
+        if (!picked.has(match)) labels.push(match);
+        picked.add(match);
+        continue;
+      }
+      const key = bare.toLowerCase();
+      if (missed.has(key)) continue;
+      missed.add(key);
+      if (!abstention) droppedLabels.push(unwrapped);
     }
   }
 

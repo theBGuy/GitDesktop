@@ -24,6 +24,7 @@ import {
   publishRepoKey,
 } from "./pr-writes";
 import { recheckRunsAfterPush } from "./push-writes";
+import { noteRemoteChanged } from "./remote-epoch";
 
 export function remotesOptions(repo: string) {
   return {
@@ -256,11 +257,24 @@ export function useRemoteUrl(repo: string, name: string, enabled: boolean) {
   });
 }
 
+/** The remote writes below bump the checkout's remote epoch in the mutationFn,
+ *  when it starts (the command changes the remote before its call returns) and
+ *  again on every settle, ahead of the settle invalidation: the created-label
+ *  and landed-merge overlays recorded before either bump then end. A refused
+ *  write bumps too, since it may still have changed a remote; an extra bump
+ *  also makes an open detail label picker apply nothing at close. */
 export function useSetRemoteUrl(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (args: { name: string; url: string }) =>
-      api.gitRemoteSetUrl(repo, args.name, args.url),
+    async (args: { name: string; url: string }) => {
+      noteRemoteChanged(queryClient, repo);
+      try {
+        return await api.gitRemoteSetUrl(repo, args.name, args.url);
+      } finally {
+        noteRemoteChanged(queryClient, repo);
+      }
+    },
     {
       // Local git-config write — never park it offline. Its whole-repo settle
       // refreshes the forge status, which moves star history to a new origin's
@@ -274,10 +288,17 @@ export function useSetRemoteUrl(repo: string) {
  *  invalidation prefix-covers `remotes`/`remote-url`, so `useLensGate` re-reads and the
  *  fork/upstream UI lights up live. */
 export function useAddRemote(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (args: { name: string; url: string }) =>
-      api.gitRemoteAdd(repo, args.name, args.url),
+    async (args: { name: string; url: string }) => {
+      noteRemoteChanged(queryClient, repo);
+      try {
+        return await api.gitRemoteAdd(repo, args.name, args.url);
+      } finally {
+        noteRemoteChanged(queryClient, repo);
+      }
+    },
     {
       // Local git-config write — never park it offline.
       networkMode: "always",
@@ -289,9 +310,17 @@ export function useAddRemote(repo: string) {
  *  `remotes`/`remote-url`, so `useLensGate` re-reads and every fork-identity surface
  *  collapses live. */
 export function useRemoveRemote(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (args: { name: string }) => api.gitRemoteRemove(repo, args.name),
+    async (args: { name: string }) => {
+      noteRemoteChanged(queryClient, repo);
+      try {
+        return await api.gitRemoteRemove(repo, args.name);
+      } finally {
+        noteRemoteChanged(queryClient, repo);
+      }
+    },
     {
       // Local git-config write — never park it offline.
       networkMode: "always",

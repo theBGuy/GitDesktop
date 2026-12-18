@@ -1,10 +1,13 @@
 import { TagIcon } from "@phosphor-icons/react";
-import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useRef, useState } from "react";
+import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { MetaValueCell } from "@/components/meta-field-cells";
 import { Spinner } from "@/components/ui/spinner";
 import { PICKER_APPLY_NOTE } from "@/components/user-picker-model";
 import {
+  remoteEpochOf,
   useEditPrLabels,
   useForgeStatus,
   usePendingLabelEdit,
@@ -17,7 +20,13 @@ import {
   SAVING_LAST_CHANGE_REASON,
 } from "@/lib/offline-writes";
 import { LabelPicker } from "./LabelPicker";
-import { LABEL_CREATE_NEEDS_WRITE, labelForgeRule } from "./label-picker-model";
+import {
+  LABEL_CREATE_NEEDS_WRITE,
+  LABELS_REMOTE_CHANGED_NOTE,
+  labelForgeRule,
+  labelsNotAddedLine,
+  removesOfGoneLabels,
+} from "./label-picker-model";
 import { LabelChip } from "./Thread";
 
 /**
@@ -63,6 +72,15 @@ export function LabelsPopover({
   const labelEdit = usePendingLabelEdit(repoPath, target, number);
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<Set<string>>(new Set());
+  // Read only at close: the rows the picker handed over this open session
+  // (their ids address a label the live list lost), the remote epoch at open,
+  // and the applied names the draft was seeded from (null once a close has
+  // consumed them). The hosts key this popover per item, so a seed never
+  // outlives the item it was taken from.
+  const handed = useRef(new Map<string, RepoLabel>());
+  const openEpoch = useRef(0);
+  const seeded = useRef<ReadonlySet<string> | null>(null);
+  const queryClient = useQueryClient();
   // Creating a label on GitHub needs write access, held only on the probe's
   // explicit denial. The probe runs while the picker is open under GitHub's
   // rule, sharing the detail views' cache entry; pending or failed, the row
@@ -93,7 +111,8 @@ export function LabelsPopover({
     }
   })();
 
-  function toggleDraft(name: string, on: boolean) {
+  function toggleDraft(name: string, on: boolean, label: RepoLabel) {
+    handed.current.set(name, label);
     setDraft((prev) => {
       const next = new Set(prev);
       if (on) next.add(name);
@@ -104,33 +123,65 @@ export function LabelsPopover({
 
   function handleOpenChange(o: boolean) {
     if (o) {
-      setDraft(new Set(labels.map((l) => l.name)));
+      const applied = new Set(labels.map((l) => l.name));
+      seeded.current = applied;
+      setDraft(new Set(applied));
+      handed.current = new Map();
+      openEpoch.current = remoteEpochOf(queryClient, repoPath);
       setOpen(true);
       return;
     }
     setOpen(false);
-    const applied = new Set(labels.map((l) => l.name));
+    const seed = seeded.current;
+    seeded.current = null;
+    if (seed === null) return;
+    // Only what the user toggled since the open goes out, so a label someone
+    // else added or removed meanwhile is left alone; a toggle the live labels
+    // already show done is dropped.
+    const live = new Set(labels.map((l) => l.name));
+    const addNames = [...draft].filter((n) => !seed.has(n) && !live.has(n));
+    const removeNames = [...seed].filter((n) => !draft.has(n) && live.has(n));
+    if (addNames.length === 0 && removeNames.length === 0) return;
+    // The draft, its ids and the item number belong to the remote the picker
+    // opened on.
+    if (remoteEpochOf(queryClient, repoPath) !== openEpoch.current) {
+      toast.info(LABELS_REMOTE_CHANGED_NOTE);
+      return;
+    }
+    // One rule for every forge and rule answer: an empty id counts as none,
+    // and an add with no id goes out only when the loaded list holds its name,
+    // since a name-only add of a missing label can create it. A remove is
+    // sent unless GitHub's whole list lacks its name: a deleted label's node
+    // id would fail the edit, and a renamed one stays under its new name.
+    const gone =
+      rule === "github"
+        ? removesOfGoneLabels(removeNames, repoLabels.data)
+        : [];
+    const sentRemoves = removeNames.filter((n) => !gone.includes(n));
     const idByName = new Map(
       (repoLabels.data ?? []).map((l) => [l.name, l.id]),
     );
-    const ids = (names: string[]) =>
-      names.map((n) => idByName.get(n)).filter((id): id is string => !!id);
-    const addNames = [...draft].filter((n) => !applied.has(n));
-    const removeNames = [...applied].filter((n) => !draft.has(n));
+    const appliedIds = new Map(labels.map((l) => [l.name, l.id]));
+    const idOf = (n: string) =>
+      idByName.get(n) || handed.current.get(n)?.id || appliedIds.get(n) || "";
+    const withheld = addNames.filter((n) => !idOf(n) && !idByName.has(n));
+    const sentAdds = addNames.filter((n) => !withheld.includes(n));
+    const ids = (names: string[]) => names.map(idOf).filter((id) => id !== "");
+    if (withheld.length > 0) toast.info(labelsNotAddedLine(withheld));
     // Guard on NAMES, not ids: GitLab labels carry no node id, so an id-based guard
     // would skip every GitLab edit. GitHub keys on the ids derived here; GitLab on
     // the names — the forge command takes whichever pair its provider addresses by.
-    if (addNames.length > 0 || removeNames.length > 0) {
+    if (sentAdds.length > 0 || sentRemoves.length > 0) {
       editLabels.mutate({
         // `target` is this popover's surface; it doubles as the reconcile `kind`,
         // which is what picks the wire shape and the caches to invalidate.
         kind: target,
         number,
         labelableId,
-        addIds: ids(addNames),
-        removeIds: ids(removeNames),
-        addNames,
-        removeNames,
+        addIds: ids(sentAdds),
+        removeIds: ids(sentRemoves),
+        addNames: sentAdds,
+        removeNames: sentRemoves,
       });
     }
   }

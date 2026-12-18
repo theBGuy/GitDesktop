@@ -2057,7 +2057,8 @@ label needs write access on GitHub, so once the app has confirmed you lack it, t
 **Create label** row in a pull request's, issue's or discussion's **Labels** picker
 stays listed, disabled, and says why. In **Create pull request** (**Create merge
 request** on GitLab) and **Create issue** the row stays available, and if the forge
-refuses the new label, the form says why and stays open.
+refuses the new label, the form says why and stays open. **Create pull request** shows no
+**Labels** picker while **Create in** is **Parent**.
 
 ## Fork · Upstream lens
 
@@ -2094,9 +2095,13 @@ message you can edit first; see *Merge commit message* below), and **close**.
 The **Labels** picker lists the labels already applied first and narrows as you type,
 highlighting the first label that matches (or the **Create label** row when none does);
 {{key:up}} and {{key:down}} move through it, {{key:enter}} checks or unchecks the
-highlighted label, and your changes apply when the picker closes. Type a name no label
-has and pick the **Create label** row to make it: choose one of eight colors or enter a
-hex, add an optional description, and the new label arrives checked (GitHub and GitLab).
+highlighted label, and your changes apply when the picker closes. If a label you checked
+is no longer available when the picker closes, or you changed this repository's remotes
+in GitDesktop while it was open, GitDesktop shows a note or an error instead of applying
+it, so you can pick again.
+Type a name no label has and pick the **Create label** row to make it: choose one of
+eight colors or enter a hex, add an optional description, and the new label arrives
+checked (GitHub and GitLab).
 A pull request opened from outside the list (from a notification, **My work**, a board
 card or a link) switches the list to the **Open**, **Merged** or **Closed** tab that
 lists it and scrolls to its row when the list shows it. A local pull request that opens
@@ -2770,7 +2775,10 @@ a **draft** if you like (**Create pull requests as drafts** in **Settings → Ge
 starts the box checked), and set its **labels** and **assignees** right in the dialog
 (GitHub and GitLab; Bitbucket PRs have neither, so it shows only its reviewers picker
 instead); the label picker searches as you type, can create a label the repository
-doesn't have yet, and says when labels couldn't be loaded.
+doesn't have yet, and says when labels couldn't be loaded. On a GitHub fork with an
+\`upstream\` remote, when the dialog's **Create in** choice is **Parent**, neither picker
+shows, and the dialog notes that labels and assignees can be added on the parent
+repository after the pull request opens.
 
 The dialog's pickers read **Merge** into **Base**. It opens with your current branch as Merge
 and the repository's default branch as Base. On your own repository's default branch, or on a
