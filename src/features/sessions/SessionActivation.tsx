@@ -119,9 +119,11 @@ export function SessionActivation({ repoPath }: { repoPath: string }) {
                 Delegate a task to an agent
               </h2>
               <p className="text-xs leading-relaxed text-muted-foreground">
-                The agent runs full-auto in an isolated worktree — your working
-                tree, index, and branch are never touched. Review its changes
-                and keep them when you're happy. Run several at once.
+                The agent runs full-auto and starts in its own worktree on its
+                own branch. On the host its commands are not confined to that
+                worktree, except under Codex's OS sandbox; a container session
+                is confined. Review its changes and keep them when you're happy.
+                Run several at once.
               </p>
             </div>
           </div>

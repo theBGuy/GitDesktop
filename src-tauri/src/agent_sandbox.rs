@@ -250,23 +250,22 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The host credentials file an agent's container home is seeded from. `None` for an
-/// agent with no mountable creds file — Copilot (login is in the OS keychain; it auths
-/// from an env token instead). opencode's is the 1.x `auth.json`, which the container's
-/// 2.x imports only when it creates its database; a 2.x host may have none (its
-/// sign-ins are exported instead).
+/// The host credentials file an agent's container home is seeded from. An allow-list:
+/// an agent it does not name gets no sign-in file (Copilot signs in from an environment
+/// token, Antigravity from the operating system's keyring), so no agent is handed
+/// Claude's. opencode's is the 1.x `auth.json`, which the container's 2.x imports only
+/// when it creates its database; a 2.x host may have none (its sign-ins are exported).
 fn host_creds(agent: &str) -> Option<PathBuf> {
-    if agent == "copilot" {
-        return None;
-    }
-    home_dir().map(|h| match agent {
-        "codex" => h.join(".codex").join("auth.json"),
-        "opencode" => h
-            .join(".local")
-            .join("share")
-            .join("opencode")
-            .join("auth.json"),
-        _ => h.join(".claude").join(".credentials.json"),
+    home_dir().and_then(|h| match agent {
+        "claude" => Some(h.join(".claude").join(".credentials.json")),
+        "codex" => Some(h.join(".codex").join("auth.json")),
+        "opencode" => Some(
+            h.join(".local")
+                .join("share")
+                .join("opencode")
+                .join("auth.json"),
+        ),
+        _ => None,
     })
 }
 
@@ -2805,6 +2804,32 @@ mod tests {
         let err = remove_seeded_creds(home, "opencode").unwrap_err();
         assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
         assert!(seeded.is_dir());
+    }
+
+    #[test]
+    fn unlisted_agents_get_no_credentials_file() {
+        assert_eq!(host_creds("antigravity"), None);
+        assert_eq!(host_creds("copilot"), None);
+        assert_eq!(host_creds("no-such-agent"), None);
+        // Also proves home_dir() resolves here, so the None cases above are the arm's.
+        let claude = host_creds("claude").expect("the test machine has a home folder");
+        assert!(claude.ends_with(Path::new(".claude").join(".credentials.json")));
+    }
+
+    #[test]
+    fn an_unlisted_agents_cleanup_removes_nothing() {
+        let dir = private_temp_dir("gd-test-ag-home-").unwrap();
+        let home = dir.path();
+        let planted = home.join(".credentials.json");
+        std::fs::write(&planted, "{}").unwrap();
+        assert!(remove_seeded_creds(home, "antigravity").is_ok());
+        assert!(planted.is_file(), "Claude's sign-in file stays");
+    }
+
+    #[test]
+    fn antigravity_has_no_container_package_or_mcp_config() {
+        assert_eq!(agent_npm_package("antigravity"), None);
+        assert_eq!(container_mcp_config("antigravity"), None);
     }
 
     #[test]

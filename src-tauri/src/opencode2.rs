@@ -99,6 +99,16 @@ pub(crate) struct Version {
     patch: u32,
 }
 
+impl Version {
+    pub(crate) const fn new(major: u32, minor: u32, patch: u32) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+}
+
 /// The oldest 2.x GitDesktop runs: the tested set starts there, and only from it does 2.x
 /// accept `--standalone` in any position.
 const MIN_V2: Version = Version {
@@ -156,7 +166,7 @@ fn parse_version(text: &str) -> Option<(usize, Version)> {
 }
 
 /// `[v|V]MAJOR.MINOR.PATCH`, optionally followed by a `-` or `+` suffix.
-fn version_token(token: &str) -> Option<Version> {
+pub(crate) fn version_token(token: &str) -> Option<Version> {
     let token = token.strip_prefix(['v', 'V']).unwrap_or(token);
     let mut parts = token.splitn(3, '.');
     let major = version_number(parts.next()?)?;
@@ -1663,6 +1673,7 @@ mod tests {
                 }
             }
         }
+        assert_eq!(version_token("1.5.20"), Some(Version::new(1, 5, 20)));
     }
 
     #[test]

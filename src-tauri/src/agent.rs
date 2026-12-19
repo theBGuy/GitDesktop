@@ -86,7 +86,8 @@ fn timeout_message(noun: &str, timeout: Duration, hint: bool) -> String {
 }
 
 /// Which agent CLI to drive. Frontend sends `"claude"` / `"codex"` / `"copilot"` /
-/// `"opencode"`; all four run reviews (host) and sessions (host or container).
+/// `"opencode"` / `"antigravity"`. The first four run reviews (host) and sessions (host
+/// or container); Antigravity runs on the host only.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum AgentKind {
@@ -94,6 +95,7 @@ pub enum AgentKind {
     Codex,
     Copilot,
     Opencode,
+    Antigravity,
 }
 
 impl AgentKind {
@@ -103,17 +105,19 @@ impl AgentKind {
             AgentKind::Codex => &["codex"],
             AgentKind::Copilot => &["copilot"],
             AgentKind::Opencode => &["opencode"],
+            AgentKind::Antigravity => &["agy"],
         }
     }
 
     /// Args for a non-interactive "am I logged in?" check (exit 0 = authed), or
     /// `None` for a CLI with no such command — Copilot authenticates via the OS
-    /// credential store / a token env var, with no status subcommand.
+    /// credential store / a token env var, with no status subcommand, and Antigravity
+    /// keeps its sign-in in the OS keyring with no status command wired.
     fn auth_status_args(self) -> Option<&'static [&'static str]> {
         match self {
             AgentKind::Claude => Some(&["auth", "status"]),
             AgentKind::Codex => Some(&["login", "status"]),
-            AgentKind::Copilot | AgentKind::Opencode => None,
+            AgentKind::Copilot | AgentKind::Opencode | AgentKind::Antigravity => None,
         }
     }
 
@@ -122,7 +126,7 @@ impl AgentKind {
         match self {
             AgentKind::Codex => Some(&["debug", "models"]),
             AgentKind::Copilot => Some(&["help", "config"]),
-            AgentKind::Opencode => Some(&["models"]),
+            AgentKind::Opencode | AgentKind::Antigravity => Some(&["models"]),
             AgentKind::Claude => None,
         }
     }
@@ -133,6 +137,7 @@ impl AgentKind {
             AgentKind::Codex => "Codex",
             AgentKind::Copilot => "GitHub Copilot",
             AgentKind::Opencode => "opencode",
+            AgentKind::Antigravity => "Antigravity",
         }
     }
 
@@ -144,6 +149,7 @@ impl AgentKind {
             AgentKind::Codex => 1,
             AgentKind::Copilot => 2,
             AgentKind::Opencode => 3,
+            AgentKind::Antigravity => 4,
         }
     }
 }
@@ -168,8 +174,9 @@ pub struct AgentInfo {
     pub version: Option<String>,
     pub authed: AuthStatus,
     /// Why GitDesktop will not run this binary, as the sentence a run would be refused
-    /// with. `None` when it is supported, is not opencode, or the `--version` check could
-    /// not run.
+    /// with. `None` when it is supported, is neither opencode nor Antigravity, or the
+    /// `--version` check could not run. Off Windows, Antigravity always carries the
+    /// Windows-only sentence, found or not.
     pub unsupported: Option<String>,
 }
 
@@ -188,9 +195,7 @@ pub struct AgentInfo {
 pub enum ReviewEvent {
     /// A chunk of assistant text to append to the rendered review.
     Delta { text: String },
-    /// Transient progress note (Tier 2 tool activity, e.g. "Reading files…").
-    // Reserved for Tier-2 progress notes; declared but not emitted yet.
-    #[allow(dead_code)]
+    /// A transient progress line, sent by an Antigravity review for a blocked or skipped step.
     Status { text: String },
     /// One structured tool step for the activity timeline — a normalized `tool`
     /// category (read/search/list/edit/write/run/web-fetch/web-search/other) plus
@@ -219,11 +224,12 @@ pub enum ReviewEvent {
         partial_text: Option<String>,
         timed_out: bool,
     },
-    /// The CLI's own generated resume id, captured on turn 1 — Codex's thread id
-    /// (`thread.started`) or opencode's `sessionID`. The frontend persists it so a
-    /// **host** session resumes the *right* conversation (Codex `exec resume <id>`,
-    /// opencode `--session <id>`) instead of "continue last", which could grab a
-    /// concurrent session sharing the CLI's home. Ignored for reviews / Claude / container.
+    /// The CLI's own generated resume id, captured on turn 1: Codex's thread id
+    /// (`thread.started`), opencode's `sessionID` or Antigravity's conversation id. The
+    /// frontend persists it so a **host** session resumes the *right* conversation (Codex
+    /// `exec resume <id>`, opencode `--session <id>`, Antigravity `--conversation <id>`),
+    /// never "continue last", which could grab another session's conversation. Ignored for
+    /// reviews / Claude / container.
     /// For opencode the id is an opaque token: it is passed back verbatim, and nothing but
     /// `parse_native_ref` and `opencode1_must_restart` may parse, trim, compare, display or
     /// put it in a command.
@@ -256,6 +262,71 @@ impl EventSink for Channel<ReviewEvent> {
         // Fully qualified so this forwards to the inherent method instead of
         // recursing into the trait impl.
         let _ = Channel::send(self, ev);
+    }
+}
+
+/// Forwards every event to `inner`, except a `Delta` while `whole_answer` is set: an
+/// append-only caller then gets the run's answer from its terminal `done` alone.
+pub(crate) struct WholeAnswerSink<'a> {
+    pub(crate) inner: &'a dyn EventSink,
+    pub(crate) whole_answer: bool,
+}
+
+impl EventSink for WholeAnswerSink<'_> {
+    fn send(&self, ev: ReviewEvent) {
+        if self.whole_answer && matches!(ev, ReviewEvent::Delta { .. }) {
+            return;
+        }
+        self.inner.send(ev);
+    }
+}
+
+/// What `agent_review` returns: its terminal event (null when cancelled) and the text of
+/// every `notice` the run sent, so the frontend recovers a notice whose channel event was
+/// lost, as it recovers a lost terminal. No `skip_serializing_if`: both keys always travel.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewOutcome {
+    pub terminal: Option<ReviewEvent>,
+    pub notices: Vec<String>,
+}
+
+/// Forwards every event to `inner` unchanged and keeps each `Notice`'s text in send
+/// order. One per run, built in `agent_review` only, so a notice is recorded once.
+struct NoticeRecorder<'a> {
+    inner: &'a dyn EventSink,
+    notices: Mutex<Vec<String>>,
+}
+
+impl<'a> NoticeRecorder<'a> {
+    fn new(inner: &'a dyn EventSink) -> Self {
+        Self {
+            inner,
+            notices: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Drains the recorded texts into the run's outcome.
+    fn outcome(&self, terminal: Option<ReviewEvent>) -> ReviewOutcome {
+        let notices = std::mem::take(
+            &mut *self
+                .notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        ReviewOutcome { terminal, notices }
+    }
+}
+
+impl EventSink for NoticeRecorder<'_> {
+    fn send(&self, ev: ReviewEvent) {
+        if let ReviewEvent::Notice { text, .. } = &ev {
+            self.notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(text.clone());
+        }
+        self.inner.send(ev);
     }
 }
 
@@ -533,6 +604,12 @@ fn candidate_dirs() -> Vec<PathBuf> {
     #[cfg(windows)]
     if let Some(appdata) = std::env::var_os("APPDATA") {
         dirs.push(PathBuf::from(appdata).join("npm")); // npm global shims
+    }
+    // agy's installer puts its binary here and adds it to the user PATH, which a GUI
+    // app started before the install never sees.
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("agy").join("bin"));
     }
     #[cfg(not(windows))]
     {
@@ -1545,7 +1622,7 @@ async fn capture_shell_path() -> Option<String> {
 }
 
 /// One cache slot per [`AgentKind`].
-const RESOLVE_SLOTS: usize = 4;
+const RESOLVE_SLOTS: usize = 5;
 
 type ResolveCache = [Option<(Instant, Option<PathBuf>)>; RESOLVE_SLOTS];
 
@@ -1925,6 +2002,9 @@ fn fresh_start_note(kind: AgentKind) -> String {
 /// Whether a resume turn must start a new conversation: a host Codex or opencode 1.x
 /// turn with no captured id would otherwise ask for "the latest" one, which can be
 /// another conversation of the repository. A container home holds only this session's.
+/// An Antigravity turn with no captured id would start a new conversation without its
+/// system prompt, since a resume sends the user prompt alone; a stored Antigravity id
+/// that agy would misread counts as missing, so the turn starts fresh instead of failing.
 fn resume_starts_fresh(
     kind: AgentKind,
     container: bool,
@@ -1933,8 +2013,14 @@ fn resume_starts_fresh(
 ) -> bool {
     resume
         && !container
-        && matches!(kind, AgentKind::Codex | AgentKind::Opencode)
-        && native.is_none_or(|id| id.trim().is_empty())
+        && matches!(
+            kind,
+            AgentKind::Codex | AgentKind::Opencode | AgentKind::Antigravity
+        )
+        && native.is_none_or(|id| {
+            id.trim().is_empty()
+                || (kind == AgentKind::Antigravity && !crate::agy::resumable_agy_id(id))
+        })
 }
 
 /// A turn-1 prompt on stdin or `-p`: the system prompt ahead of the user's, or the
@@ -1956,6 +2042,11 @@ const NOTICE_SESSION_REKEY: &str = "nativeSessionRekey";
 const NOTICE_SIGN_INS_COPIED: &str = "signInsCopied";
 const NOTICE_SIGN_INS_NOT_COPIED: &str = "signInsNotCopied";
 const NOTICE_NO_SIGN_INS: &str = "noSignIns";
+
+/// Code of the notice that a permission rule blocked an Antigravity step.
+pub(crate) const NOTICE_AGY_TOOL_BLOCKED: &str = "agyToolBlocked";
+/// Code of the notice that Antigravity skipped a step for a permission the run does not have.
+pub(crate) const NOTICE_AGY_AUTO_DENIED: &str = "agyAutoDenied";
 
 const SIGN_INS_COPIED: &str = "Copied your opencode sign-ins into this session's container. Sign-ins you add later reach new sessions only.";
 
@@ -2918,6 +3009,19 @@ pub(crate) fn exit_code_auth(result: AppResult<(i32, String)>) -> AuthStatus {
 
 #[tauri::command]
 pub async fn agent_detect(kind: AgentKind, bin_path: Option<String>) -> AppResult<AgentInfo> {
+    // Off Windows the Antigravity row reports its platform refusal whether or not a binary
+    // resolves, so it is answered before any lookup.
+    if kind == AgentKind::Antigravity {
+        if let Some(refusal) = crate::agy::platform_refusal(cfg!(windows)) {
+            return Ok(AgentInfo {
+                found: false,
+                path: None,
+                version: None,
+                authed: AuthStatus::Unknown,
+                unsupported: Some(refusal.to_string()),
+            });
+        }
+    }
     let Some(binary) = resolve(kind, bin_path.as_deref()).await else {
         return Ok(AgentInfo {
             found: false,
@@ -2932,6 +3036,9 @@ pub async fn agent_detect(kind: AgentKind, bin_path: Option<String>) -> AppResul
     // observation, shown before the first run.
     let (printed, unsupported) = if kind == AgentKind::Opencode {
         let detection = Box::pin(opencode_detection(&binary)).await;
+        (detection.printed, detection.unsupported)
+    } else if kind == AgentKind::Antigravity {
+        let detection = Box::pin(crate::agy::agy_detection(&binary)).await;
         (detection.printed, detection.unsupported)
     } else {
         let printed = run_capture(&binary, &["--version"], DETECT_TIMEOUT)
@@ -2962,7 +3069,7 @@ pub async fn agent_detect(kind: AgentKind, bin_path: Option<String>) -> AppResul
 /// Upper bound on ids handed to the (non-virtualized) model pickers; a
 /// credentialed opencode catalog measured 423, so this only bounds pathological
 /// output.
-const MODELS_LIMIT: usize = 2000;
+pub(crate) const MODELS_LIMIT: usize = 2000;
 
 /// Picks model ids out of a catalog listing: one bare `provider/model` id per
 /// line, everything else dropped. The whitespace, control-character, and
@@ -2995,7 +3102,7 @@ fn parse_models_output(stdout: &str) -> Vec<String> {
 
 /// A catalog id safe to offer as `--model`: non-empty, no whitespace or control
 /// characters.
-fn plain_model_id(id: &str) -> bool {
+pub(crate) fn plain_model_id(id: &str) -> bool {
     !id.is_empty()
         && !id
             .chars()
@@ -3120,16 +3227,29 @@ fn catalog_listing_error(kind: AgentKind, e: AppError) -> AppError {
 /// no catalog surface answer with an empty list rather than an error, so a caller
 /// can ask about any agent unconditionally.
 #[tauri::command]
-pub async fn agent_models(kind: AgentKind, bin_path: Option<String>) -> AppResult<Vec<String>> {
+pub async fn agent_models(
+    app: tauri::AppHandle,
+    kind: AgentKind,
+    bin_path: Option<String>,
+) -> AppResult<Vec<String>> {
     let Some(args) = kind.models_args() else {
         return Ok(Vec::new());
     };
+    // Off Windows the answer is the platform's whatever the binary, so no lookup runs.
+    if kind == AgentKind::Antigravity {
+        if let Some(refusal) = crate::agy::platform_refusal(cfg!(windows)) {
+            return Err(AppError::Command(refusal.into()));
+        }
+    }
     let binary = resolve(kind, bin_path.as_deref()).await.ok_or_else(|| {
         AppError::Command(format!(
             "{} CLI not found. Install it or set its path in Settings.",
             kind.label()
         ))
     })?;
+    if kind == AgentKind::Antigravity {
+        return Box::pin(agy_models(&app, &binary, args)).await;
+    }
     let v2 = kind == AgentKind::Opencode
         && matches!(
             Box::pin(opencode_cli(&binary)).await?,
@@ -3147,8 +3267,27 @@ pub async fn agent_models(kind: AgentKind, bin_path: Option<String>) -> AppResul
     } else {
         run_capture_parts(&binary, args, MODELS_TIMEOUT).await
     };
+    let stdout = listing_stdout(kind, listed)?;
+    // Each CLI has its own listing shape; opencode's `/`-gated line parser would
+    // drop every codex and copilot id. Antigravity left above, before the shared
+    // listing ran under the real home.
+    Ok(match kind {
+        AgentKind::Codex => parse_codex_models(&stdout, codex_chatgpt_auth(&binary).await),
+        AgentKind::Copilot => parse_copilot_models(&stdout),
+        AgentKind::Claude | AgentKind::Opencode => parse_models_output(&stdout),
+        AgentKind::Antigravity => return Err(AppError::Command(crate::agy::AGY_OWN_PATH.into())),
+    })
+}
+
+/// A listing's stdout on exit 0; otherwise its first non-empty stderr line (for
+/// Antigravity, read through `agy_listing_stderr`), or the exit code when none is left.
+fn listing_stdout(kind: AgentKind, listed: AppResult<(i32, String, String)>) -> AppResult<String> {
     let (code, stdout, stderr) = listed.map_err(|e| catalog_listing_error(kind, e))?;
     if code != 0 {
+        let stderr = match kind {
+            AgentKind::Antigravity => agy_listing_stderr(&stderr),
+            _ => stderr,
+        };
         let reason = stderr
             .lines()
             .map(str::trim)
@@ -3157,13 +3296,111 @@ pub async fn agent_models(kind: AgentKind, bin_path: Option<String>) -> AppResul
             .unwrap_or_else(|| format!("{} models exited with code {code}", kind.label()));
         return Err(AppError::Command(reason));
     }
-    // Each CLI has its own listing shape; opencode's `/`-gated line parser would
-    // drop every codex and copilot id.
-    Ok(match kind {
-        AgentKind::Codex => parse_codex_models(&stdout, codex_chatgpt_auth(&binary).await),
-        AgentKind::Copilot => parse_copilot_models(&stdout),
-        AgentKind::Claude | AgentKind::Opencode => parse_models_output(&stdout),
+    Ok(stdout)
+}
+
+// --- Antigravity models ------------------------------------------------------------
+
+/// The line `agy models` prints to stderr before it lists anything.
+const AGY_MODELS_BANNER: &str = "Fetching available models...";
+
+/// A failed listing's stderr without the banner, which would otherwise stand as the
+/// failure's reason, and without agy's own advice and error-record lines.
+fn agy_listing_stderr(stderr: &str) -> String {
+    crate::agy::agy_stderr_detail(stderr)
+        .lines()
+        .filter(|line| line.trim() != AGY_MODELS_BANNER)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `agy models` writes logs and caches under its home, so the listing runs with a
+/// throwaway home, after the version gate and never under the real one.
+async fn agy_models(
+    app: &tauri::AppHandle,
+    binary: &Path,
+    args: &[&str],
+) -> AppResult<Vec<String>> {
+    use tauri::Manager;
+    crate::agy::agy_require_supported(binary).await?;
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+    let stdout = listing_stdout(
+        AgentKind::Antigravity,
+        agy_models_listing(&root, binary, args, crate::agy::git_entry_on_disk).await,
+    )?;
+    Ok(crate::agy::parse_agy_models(&stdout))
+}
+
+/// A folder the listing hands the child as text; one that is not valid Unicode is
+/// refused before anything is created, since the child would get a lossy spelling.
+fn agy_listing_folder<'a>(path: &'a Path, role: &str) -> AppResult<&'a str> {
+    path.to_str().ok_or_else(|| {
+        AppError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "the Antigravity model listing's {role} folder is not valid Unicode: {}",
+                path.display()
+            ),
+        ))
     })
+}
+
+/// One `agy models` run under a fresh base folder (`home/` and the empty work folder
+/// `agy_prepare_run` makes), which is removed whatever the run's outcome before the
+/// result is read. `probe` is the repository check's (see `agy_prepare_run`).
+async fn agy_models_listing(
+    root: &Path,
+    binary: &Path,
+    args: &[&str],
+    probe: crate::agy::GitEntryProbe,
+) -> AppResult<(i32, String, String)> {
+    let base = crate::agy::agy_run_dir(root, &agy_models_run_id())?;
+    let home = crate::agy::agy_home_dir(&base);
+    agy_listing_folder(&home, "home")?;
+    agy_listing_folder(&crate::agy::agy_work_dir(&base), "work")?;
+    if let Some(parent) = base.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // `create_dir`, never `create_dir_all`: an existing folder of this name is not adopted.
+    std::fs::create_dir(&base)?;
+    let prepared = std::fs::create_dir(&home)
+        .map_err(AppError::from)
+        .and_then(|()| {
+            crate::agy::agy_prepare_run(&base, crate::agy::AgyAccess::Isolated, None, probe)
+        });
+    let captured = match prepared {
+        Ok(run) => match agy_listing_folder(run.cwd(), "work") {
+            Ok(work) => Box::pin(capture_tree(agy_models_request(binary, args, &home, work))).await,
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    crate::agy::remove_dir_with_retry(&base).await;
+    opencode2_listing(captured)
+}
+
+fn agy_models_request<'a>(
+    binary: &'a Path,
+    args: &[&str],
+    home: &Path,
+    work: &'a str,
+) -> CaptureRequest<'a> {
+    CaptureRequest {
+        program: binary,
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+        cwd: Some(work),
+        env: crate::agy::agy_env(home, None),
+        stdin: None,
+        timeout: MODELS_TIMEOUT,
+        cancel: None,
+    }
+}
+
+fn agy_models_run_id() -> String {
+    format!("models-{:032x}", uuid::Uuid::new_v4().as_u128())
 }
 
 // --- opencode 2 models and effort ------------------------------------------------
@@ -3368,7 +3605,11 @@ const EFFORT_LEVEL_UNAVAILABLE: &str = "Not offered by {model} in opencode.";
 
 const EFFORT_CONTAINER_NEEDS_HOST: &str = "Effort isn't available for this container session. GitDesktop reads each model's effort settings from the opencode installed on this computer, and that needs opencode 2.2 or later here.";
 
-/// The control every CLI but opencode 2 has: one set of levels for all models.
+/// Per model so the frontend closes the control; a level open there would send nothing.
+const EFFORT_IN_MODEL_SLUG: &str = "Antigravity sets effort through the model: pick a model whose name ends in low, medium, high or xhigh.";
+
+/// One set of levels for all models: every CLI but opencode 2, which reads levels per
+/// model, and Antigravity, which withholds effort per model (`EFFORT_IN_MODEL_SLUG`).
 fn effort_not_per_model() -> EffortSupport {
     EffortSupport {
         per_model: false,
@@ -3436,6 +3677,8 @@ fn effort_support(model: &str, catalog: Option<&crate::opencode2::ModelCatalog>)
 /// Which effort levels `model` offers. Only opencode 2 has per-model levels, read from
 /// the model catalog of the opencode on this computer; a container session's are read
 /// there too, so a host without opencode 2 leaves a container session without effort.
+/// Antigravity withholds every level without resolving a binary: its models carry the
+/// effort in their names.
 #[tauri::command]
 pub async fn agent_effort_levels(
     kind: AgentKind,
@@ -3443,6 +3686,9 @@ pub async fn agent_effort_levels(
     model: String,
     isolation: Option<String>,
 ) -> AppResult<EffortSupport> {
+    if kind == AgentKind::Antigravity {
+        return Ok(effort_withheld(EFFORT_IN_MODEL_SLUG.to_string()));
+    }
     if kind != AgentKind::Opencode {
         return Ok(effort_not_per_model());
     }
@@ -5052,7 +5298,9 @@ fn review_env(
         AgentKind::Copilot if !repo_aware && mcp_config_path.is_none() => {
             vec![("COPILOT_ALLOW_ALL", "false".to_string())]
         }
-        AgentKind::Copilot | AgentKind::Claude | AgentKind::Codex => Vec::new(),
+        AgentKind::Copilot | AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity => {
+            Vec::new()
+        }
     }
 }
 
@@ -5796,6 +6044,12 @@ async fn wait_exit_unreaped(pid: u32, grace: Duration) {
     }
 }
 
+/// A deadline kill is the run's outcome unless its result line was already read, since
+/// that turn finished.
+fn deadline_stands(timed_out: bool, result_read: bool) -> bool {
+    timed_out && !result_read
+}
+
 /// Sends `ev`, keeping it as the run's outcome when it is the FIRST terminal
 /// (`Done`/`Error`) sent: the one the frontend settles on, whatever follows it.
 fn send_noting_terminal(
@@ -5906,6 +6160,11 @@ async fn stream_agent(
     if wait_for_executing_capture(&cancel).await {
         return Ok(None);
     }
+    // A permit stored before this call ends the run before anything is spawned, for every
+    // caller; one stored later is the select's cancel arm's.
+    if turn_cancel_fired(&cancel) {
+        return Ok(None);
+    }
     let mut cmd = Command::new(binary);
     sanitize_child_env(&mut cmd);
     cmd.args(args)
@@ -5975,16 +6234,31 @@ async fn stream_agent(
     let mut copilot_error: Option<String> = None;
     let mut cancelled = false;
     let mut timed_out = false;
-    // Only an opencode 2 run reads it: the other parsers keep a read error as EOF.
+    // Only opencode 2 and Antigravity runs read it: the other parsers keep a read error
+    // as EOF.
     let mut read_failed = false;
     let mut terminal: Option<ReviewEvent> = None;
+    // An Antigravity run's parser state; a review's notes go to its status line, a
+    // session's to its transcript.
+    let mut agy = (kind == AgentKind::Antigravity).then(|| {
+        crate::agy::AgyStream::new(if kill_tree_on_exit {
+            crate::agy::AgySurface::Review
+        } else {
+            crate::agy::AgySurface::Session
+        })
+    });
+    let mut agy_result_seen = false;
+    // Unarmed until the result line resets it; a year is past any run's timeout.
+    let post_result = tokio::time::sleep(Duration::from_secs(365 * 24 * 60 * 60));
+    tokio::pin!(post_result);
 
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
 
     loop {
         tokio::select! {
-            _ = &mut deadline => {
+            // Once an Antigravity result was read, the post-result timer ends the read.
+            _ = &mut deadline, if !agy_result_seen => {
                 timed_out = true;
                 kill_process_tree(&mut child, &tree);
                 break;
@@ -6027,6 +6301,21 @@ async fn stream_agent(
                                     &mut opencode_step_text,
                                 ),
                             },
+                            AgentKind::Antigravity => {
+                                if let Some(st) = agy.as_mut() {
+                                    for ev in crate::agy::parse_agy_line(&l, st) {
+                                        send_noting_terminal(on_event, &mut terminal, ev);
+                                    }
+                                    if !agy_result_seen && st.result_seen() {
+                                        agy_result_seen = true;
+                                        post_result.as_mut().reset(
+                                            tokio::time::Instant::now()
+                                                + crate::agy::AGY_POST_RESULT_GRACE,
+                                        );
+                                    }
+                                }
+                                None
+                            }
                         };
                         if let Some(ev) = ev {
                             send_noting_terminal(on_event, &mut terminal, ev);
@@ -6039,6 +6328,7 @@ async fn stream_agent(
                     }
                 }
             }
+            _ = &mut post_result, if agy_result_seen => break,
         }
     }
 
@@ -6104,7 +6394,7 @@ async fn stream_agent(
         // The frontend tore down its UI on cancel; nothing to emit.
         return Ok(None);
     }
-    if timed_out {
+    if deadline_stands(timed_out, agy_result_seen) {
         // Codex accumulates whole messages and only surfaces them at `turn.completed`, so
         // a kill at the deadline would drop everything it wrote; the streaming CLIs already
         // sent theirs as deltas and carry none.
@@ -6142,17 +6432,25 @@ async fn stream_agent(
             send_noting_terminal(on_event, &mut terminal, ev);
         }
     }
+    if let Some(st) = agy {
+        for ev in crate::agy::agy_conclusion(st, read_failed, &stderr_text) {
+            send_noting_terminal(on_event, &mut terminal, ev);
+        }
+    }
     if terminal.is_none() {
         // No terminal result event — surface stderr. Covers auth/quota
         // failures and the empty-stdout-without-a-TTY class of CLI bugs.
-        let msg = stderr_text.trim();
+        let msg = match kind {
+            AgentKind::Antigravity => crate::agy::agy_stderr_detail(&stderr_text),
+            _ => stderr_text.trim().to_string(),
+        };
         send_noting_terminal(
             on_event,
             &mut terminal,
             ReviewEvent::error(if msg.is_empty() {
                 format!("The {noun} process ended without producing any output.")
             } else {
-                msg.to_string()
+                msg
             }),
         );
     }
@@ -6169,7 +6467,8 @@ pub async fn agent_review(
     model: String,
     // Reasoning/effort level ("" = provider default; else low/medium/high/xhigh).
     // Mapped per-CLI: Codex `-c model_reasoning_effort`, Copilot `--effort`,
-    // opencode `--variant`, Claude a "thinking" keyword appended to the prompt.
+    // opencode `--variant`, Claude a "thinking" keyword appended to the prompt;
+    // Antigravity carries it in the model name instead.
     effort: String,
     system_prompt: String,
     user_prompt: String,
@@ -6187,9 +6486,12 @@ pub async fn agent_review(
     // (false) for generation / Debug-with-AI, which share the command but not the
     // setting. Only gates the timeout message's "adjust the limit" hint.
     timeout_configurable: Option<bool>,
+    // An append-only caller's ask for the answer alone: an Antigravity run then sends no
+    // `delta`, only its terminal `done`. Absent = false; the other CLIs ignore it.
+    whole_answer: Option<bool>,
     review_id: String,
     on_event: Channel<ReviewEvent>,
-) -> AppResult<Option<ReviewEvent>> {
+) -> AppResult<ReviewOutcome> {
     if !valid_cancel_id(&review_id) {
         return Err(AppError::InvalidArgument("invalid review id".into()));
     }
@@ -6198,12 +6500,20 @@ pub async fn agent_review(
     // register adopts. The guard clears the entry on every exit path.
     let cancel = AgentCancelGuard::register(&state, &review_id);
 
+    // Off Windows the answer is the platform's whatever the binary, so no lookup runs.
+    if kind == AgentKind::Antigravity {
+        if let Some(refusal) = crate::agy::platform_refusal(cfg!(windows)) {
+            return Err(AppError::Command(refusal.into()));
+        }
+    }
     let binary = resolve(kind, bin_path.as_deref()).await.ok_or_else(|| {
         AppError::Command(format!(
             "{} CLI not found. Install it or set its path in Settings.",
             kind.label()
         ))
     })?;
+    let recorder = NoticeRecorder::new(&on_event);
+    let on_event: &dyn EventSink = &recorder;
     if kind == AgentKind::Opencode {
         if let (crate::opencode2::Cli::V2(version), identity) = opencode_cli(&binary).await? {
             return Box::pin(opencode2_review(
@@ -6224,16 +6534,38 @@ pub async fn agent_review(
                 review_id,
                 on_event,
             ))
-            .await;
+            .await
+            .map(|terminal| recorder.outcome(terminal));
         }
+    }
+    // agy runs read-only from an empty folder of its own; nothing below runs for it.
+    if kind == AgentKind::Antigravity {
+        return Box::pin(agy_review(
+            app,
+            cancel.notify.clone(),
+            &binary,
+            model,
+            system_prompt,
+            user_prompt,
+            repo_path,
+            repo_aware,
+            timeout_secs,
+            timeout_configurable,
+            review_id,
+            on_event,
+            whole_answer.unwrap_or(false),
+        ))
+        .await
+        .map(|terminal| recorder.outcome(terminal));
     }
 
     // Per-review MCP config exposing EXACTLY one server — GitDesktop itself,
     // read-only against `repo_path`. Written under `<app_data>/mcp` keyed by
     // `review_id`, same lifecycle as sessions; removed after the run on every path.
     // Codex is excluded: host `codex exec` cancels every MCP tool call (stdin EOF →
-    // "declined", upstream), and its reviews self-explore anyway.
-    let self_mcp_wanted = mcp_self && !matches!(kind, AgentKind::Codex);
+    // "declined", upstream), and its reviews self-explore anyway. Antigravity takes no
+    // MCP config from GitDesktop.
+    let self_mcp_wanted = mcp_self && !matches!(kind, AgentKind::Codex | AgentKind::Antigravity);
     let self_specs = if self_mcp_wanted {
         vec![crate::mcp::self_server_spec(&repo_path)?]
     } else {
@@ -6252,8 +6584,9 @@ pub async fn agent_review(
             AgentKind::Opencode => {
                 crate::mcp::write_opencode_config(&app, &review_id, &self_specs, false)?
             }
-            // Codex was filtered out of `self_specs` above; unreachable in practice.
-            AgentKind::Codex => None,
+            // Codex and Antigravity were filtered out of `self_specs` above; unreachable
+            // in practice.
+            AgentKind::Codex | AgentKind::Antigravity => None,
         }
         .map(|p| p.to_string_lossy().into_owned())
     };
@@ -6302,6 +6635,7 @@ pub async fn agent_review(
             opencode_review_args(&model, repo_aware, &effort, &repo_path),
             format!("{system_prompt}\n\n{user_prompt}"),
         ),
+        AgentKind::Antigravity => return Err(AppError::Command(crate::agy::AGY_OWN_PATH.into())),
     };
 
     // opencode reads its MCP config from `OPENCODE_CONFIG` (no flag); the others carry
@@ -6342,7 +6676,7 @@ pub async fn agent_review(
         None,
         true,
         &extra_env,
-        &on_event,
+        on_event,
         None,
     )
     .await;
@@ -6350,7 +6684,7 @@ pub async fn agent_review(
     if mcp_config_path.is_some() {
         crate::mcp::cleanup_host_config(&app, &review_id);
     }
-    result
+    result.map(|terminal| recorder.outcome(terminal))
 }
 
 #[tauri::command]
@@ -6376,8 +6710,9 @@ pub async fn agent_review_cancel(
 /// call's entry is gone). `session_id` still names the conversation (Claude's
 /// `--session-id` / `--resume`), the container and the MCP config file.
 ///
-/// `agent` picks the CLI; each runs worktree-confined on the **host** (see its
-/// `*_session_args` doc for the mechanism) or in a **container** (kernel
+/// `agent` picks the CLI; each runs on the **host**, starting in the worktree
+/// with only Codex's OS sandbox confining its commands (see its `*_session_args`
+/// doc), or, every agent but Antigravity, in a **container** (kernel
 /// boundary — and for Codex the only mode where MCP works). Copilot's container
 /// authenticates from a `gh auth token` passed by env.
 #[tauri::command]
@@ -6386,12 +6721,13 @@ pub async fn agent_session(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     bin_path: Option<String>,
-    // "claude" (default), "codex", "copilot", or "opencode".
+    // "claude" (default), "codex", "copilot", "opencode", or "antigravity".
     agent: String,
     model: String,
     // Reasoning/effort level ("" = provider default; else low/medium/high/xhigh).
     // Mapped per-CLI: Codex `-c model_reasoning_effort`, Copilot `--effort`, Claude
-    // a "thinking" keyword appended to the user turn.
+    // a "thinking" keyword appended to the user turn; Antigravity carries it in the
+    // model name instead.
     effort: String,
     system_prompt: String,
     user_prompt: String,
@@ -6409,6 +6745,8 @@ pub async fn agent_session(
     // Copilot deny-write/shell, opencode its `OPENCODE_PERMISSION` pin), so the turn
     // can explore but never write, even in the live repo (for opencode, unless the
     // repo's own opencode config re-enables a tool; see `opencode_session_env`).
+    // An Antigravity turn runs from an empty GitDesktop folder with read access to the
+    // repository by path.
     read_only: bool,
     // Research profile: each CLI gains its native web tools while still never
     // writing (see each `*_session_args`). Only meaningful alongside `read_only`.
@@ -6417,9 +6755,9 @@ pub async fn agent_session(
     // confined); anything else (incl. None) runs it on the host (worktree-only).
     isolation: Option<String>,
     // The CLI's native resume id captured from turn 1 (Codex thread / opencode
-    // sessionID), so a *host* session resumes the right conversation; None on turn
-    // 1 / Claude / Copilot / container. For opencode an opaque token, read only by
-    // `parse_native_ref` and `opencode1_must_restart`.
+    // sessionID / Antigravity conversation id), so a *host* session resumes the right
+    // conversation; None on turn 1 / Claude / Copilot / container. For opencode an
+    // opaque token, read only by `parse_native_ref` and `opencode1_must_restart`.
     native_session_id: Option<String>,
     // The session's opted-in MCP servers (resolved from the settings registry by
     // the frontend). None/empty = MCP stays off. Honored for host Claude/Copilot/
@@ -6444,6 +6782,7 @@ pub async fn agent_session(
         "codex" => AgentKind::Codex,
         "copilot" => AgentKind::Copilot,
         "opencode" => AgentKind::Opencode,
+        "antigravity" => AgentKind::Antigravity,
         other => {
             return Err(AppError::InvalidArgument(format!(
                 "unknown agent: {other:?}"
@@ -6455,6 +6794,7 @@ pub async fn agent_session(
         AgentKind::Claude => "claude",
         AgentKind::Copilot => "copilot",
         AgentKind::Opencode => "opencode",
+        AgentKind::Antigravity => "antigravity",
     };
     let container = isolation.as_deref() == Some("container");
     // opencode Research: it needs its generated read-only-web agent in OPENCODE_CONFIG
@@ -6472,6 +6812,26 @@ pub async fn agent_session(
     let mcp_tools = crate::mcp::tool_allow_patterns(&mcp_specs);
     // opencode's read-only pin admits each opted-in server's `<name>_*` tools.
     let mcp_names: Vec<&str> = mcp_specs.iter().map(|s| s.name.as_str()).collect();
+    if let Some(e) = crate::agy::phase_one_refusal(kind, container, !mcp_specs.is_empty()) {
+        return Err(e);
+    }
+    if kind == AgentKind::Antigravity {
+        return Box::pin(agy_host_session(
+            app,
+            cancel.notify.clone(),
+            bin_path,
+            model,
+            system_prompt,
+            user_prompt,
+            worktree_path,
+            session_id,
+            resume,
+            read_only,
+            native_session_id,
+            on_event,
+        ))
+        .await;
+    }
     // A host opencode 2 turn leaves here for its own path. A 1.x binary asked to resume
     // a conversation opencode 2 created or re-keyed starts a new one, with a note.
     let (opencode_v1_restart, opencode_v1_binary) = if kind == AgentKind::Opencode && !container {
@@ -6577,6 +6937,9 @@ pub async fn agent_session(
                         remote.name
                     )));
                 }
+            }
+            (AgentKind::Antigravity, _) => {
+                return Err(AppError::Command(crate::agy::AGY_MCP_REFUSAL.into()))
             }
             (AgentKind::Codex, false) => {
                 return Err(AppError::Command(
@@ -6686,6 +7049,7 @@ pub async fn agent_session(
                 prompt,
             )
         }
+        AgentKind::Antigravity => return Err(AppError::Command(crate::agy::AGY_OWN_PATH.into())),
     };
 
     // Container isolation: wrap the same invocation in an ephemeral,
@@ -6838,6 +7202,9 @@ pub async fn agent_session(
                         &mcp_specs,
                         opencode_research,
                     )?)?,
+                    AgentKind::Antigravity => {
+                        return Err(AppError::Command(crate::agy::AGY_CONTAINER_REFUSAL.into()))
+                    }
                 };
                 std::fs::write(&config_path, body)?;
             }
@@ -6897,8 +7264,8 @@ pub async fn agent_session(
         .await;
     }
 
-    // Host: every CLI runs worktree-confined — see each `*_session_args` doc for
-    // the mechanism (Claude bypass = soft; Codex `-s workspace-write` = enforced).
+    // Host: every CLI starts in the worktree, and only Codex's OS sandbox
+    // (`-s workspace-write`) confines its commands; see each `*_session_args` doc.
     // A 1.x opencode runs the binary its version check classified.
     let binary = match opencode_v1_binary {
         Some(binary) => binary,
@@ -6979,7 +7346,7 @@ async fn opencode2_review(
     timeout_secs: Option<u64>,
     timeout_configurable: Option<bool>,
     review_id: String,
-    on_event: Channel<ReviewEvent>,
+    on_event: &dyn EventSink,
 ) -> AppResult<Option<ReviewEvent>> {
     let self_specs = if mcp_self {
         vec![crate::mcp::self_server_spec(&repo_path)?]
@@ -7071,7 +7438,7 @@ async fn opencode2_review(
             None,
             true,
             &run.env,
-            &on_event,
+            on_event,
             Some(Opencode2Stream {
                 parser: crate::opencode2::StreamParser::new(lock.as_ref()),
                 native: None,
@@ -7498,6 +7865,362 @@ async fn opencode2_container_session(
         }),
     )
     .await
+}
+
+/// An Antigravity review or generation run, entered from `agent_review`'s dispatch. agy
+/// loads the agent configuration of its working folder and that folder's git root even
+/// under the deny settings, so the run starts in an empty folder under its own run base,
+/// which is removed on every path out, a refusal and a cancel included.
+#[allow(clippy::too_many_arguments)]
+async fn agy_review(
+    app: tauri::AppHandle,
+    cancel: Arc<Notify>,
+    binary: &Path,
+    model: String,
+    system_prompt: String,
+    user_prompt: String,
+    repo_path: String,
+    repo_aware: bool,
+    timeout_secs: Option<u64>,
+    timeout_configurable: Option<bool>,
+    review_id: String,
+    on_event: &dyn EventSink,
+    whole_answer: bool,
+) -> AppResult<Option<ReviewEvent>> {
+    use tauri::Manager;
+    crate::agy::agy_require_supported(binary).await?;
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+    let access = agy_review_access(repo_aware);
+    let base = crate::agy::agy_run_dir(&root, &review_id)?;
+    // The sweep's folder removals block, so they run off the async worker.
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        agy_sweep_stale_runs(
+            &crate::agy::agy_run_root(&root),
+            std::time::SystemTime::now(),
+            AGY_STALE_RUN_AGE,
+        )
+    })
+    .await;
+    let result = async {
+        let preamble = if access == crate::agy::AgyAccess::RepoRead {
+            Some(agy_repo_read_preamble(&repo_path).await)
+        } else {
+            None
+        };
+        let prompt = agy_review_prompt(preamble.as_deref(), &system_prompt, &user_prompt);
+        let spawn = agy_spawn_setup(
+            &base,
+            access,
+            None,
+            &model,
+            None,
+            &prompt,
+            None,
+            crate::agy::git_entry_on_disk,
+        )?;
+        if turn_cancel_fired(&cancel) {
+            return Ok(None);
+        }
+        stream_agent(
+            cancel.clone(),
+            AgentKind::Antigravity,
+            binary,
+            spawn.args,
+            spawn.stdin,
+            &spawn.cwd,
+            review_timeout(repo_aware, timeout_secs),
+            "review",
+            timeout_configurable.unwrap_or(false),
+            None,
+            true,
+            &spawn.env,
+            &WholeAnswerSink {
+                inner: on_event,
+                whole_answer,
+            },
+            None,
+        )
+        .await
+    }
+    .await;
+    crate::agy::remove_dir_with_retry(&base).await;
+    result
+}
+
+/// A repo-aware review may read the repository by path; every other run reads nothing.
+fn agy_review_access(repo_aware: bool) -> crate::agy::AgyAccess {
+    if repo_aware {
+        crate::agy::AgyAccess::RepoRead
+    } else {
+        crate::agy::AgyAccess::Isolated
+    }
+}
+
+/// The one stdin prompt: the repository preamble when there is one, then the system and
+/// user prompts, each part set apart from the next by one blank line.
+fn agy_review_prompt(preamble: Option<&str>, system_prompt: &str, user_prompt: &str) -> String {
+    match preamble {
+        Some(p) => format!("{p}\n\n{system_prompt}\n\n{user_prompt}"),
+        None => format!("{system_prompt}\n\n{user_prompt}"),
+    }
+}
+
+/// What one agy run or session turn spawns with.
+struct AgySpawn {
+    cwd: String,
+    args: Vec<String>,
+    env: Vec<(&'static str, String)>,
+    stdin: String,
+}
+
+/// Prepares one agy run under `base`: its home (kept across a session's turns), its
+/// settings file and its working folder for `access`, then the argv, environment and stdin
+/// line. A base that is not valid Unicode is refused before anything is written, since the
+/// child would get a lossy spelling; a refused model or resume id comes once the folders
+/// exist, and each caller's own cleanup of its base covers them.
+#[allow(clippy::too_many_arguments)]
+fn agy_spawn_setup(
+    base: &Path,
+    access: crate::agy::AgyAccess,
+    worktree: Option<&Path>,
+    model: &str,
+    resume_id: Option<&str>,
+    prompt: &str,
+    git_global: Option<PathBuf>,
+    probe: crate::agy::GitEntryProbe,
+) -> AppResult<AgySpawn> {
+    let not_unicode = || {
+        AppError::Io(std::io::Error::other(format!(
+            "Antigravity's data folder is not a valid Unicode path: {}",
+            base.display()
+        )))
+    };
+    if base.to_str().is_none() {
+        return Err(not_unicode());
+    }
+    let home = crate::agy::agy_home_dir(base);
+    std::fs::create_dir_all(&home)?;
+    let run = crate::agy::agy_prepare_run(base, access, worktree, probe)?;
+    let cwd = run.cwd().to_str().ok_or_else(not_unicode)?.to_string();
+    let env = crate::agy::agy_env(&home, git_global);
+    let args = crate::agy::agy_args(&run, model, resume_id)?;
+    Ok(AgySpawn {
+        cwd,
+        args,
+        env,
+        stdin: crate::agy::agy_stdin_line(prompt),
+    })
+}
+
+/// The text a repo-read run's prompt leads with: the repository's path and the files git
+/// tracks there. A failed listing still names the path, with the list marked as cut.
+async fn agy_repo_read_preamble(repo: &str) -> String {
+    let (files, truncated) =
+        agy_listing_files(crate::git::ops::git_list_tracked(repo.to_string()).await);
+    crate::agy::agy_repo_preamble(Path::new(repo), &files, truncated)
+}
+
+/// The listed paths agy can open, in git's order. An undecodable name names no real file,
+/// so it is dropped; a dropped name or a failed listing marks the list as cut.
+fn agy_listing_files(
+    listed: AppResult<Vec<crate::git::ops::PathListingEntry>>,
+) -> (Vec<String>, bool) {
+    match listed {
+        Err(_) => (Vec::new(), true),
+        Ok(entries) => {
+            let listed = entries.len();
+            let files: Vec<String> = entries
+                .into_iter()
+                .filter(|entry| !entry.undecodable)
+                .map(|entry| entry.path)
+                .collect();
+            let truncated = files.len() != listed;
+            (files, truncated)
+        }
+    }
+}
+
+/// Twice the longest review budget (`review_timeout` clamps an override to 7,200 s), so no
+/// run of this app that is still going is that old.
+const AGY_STALE_RUN_AGE: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// Removes each folder directly under `run_root` last modified more than `max_age` before
+/// `now` and returns how many went. Files, links and junctions stay, and any error skips
+/// the entry.
+fn agy_sweep_stale_runs(run_root: &Path, now: std::time::SystemTime, max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(run_root) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| {
+            entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|modified| now.duration_since(modified).is_ok_and(|age| age > max_age))
+        })
+        .filter(|entry| std::fs::remove_dir_all(entry.path()).is_ok())
+        .count()
+}
+
+/// An Antigravity session turn, entered from `agent_session`'s dispatch. agy starts the MCP
+/// servers, plugins and hooks of any `.agents` config in its working folder or that folder's
+/// git root, so a read-only turn runs from a fresh empty work folder in the session's base,
+/// with the repository's path and tracked files in a fresh conversation's first prompt; a
+/// write turn runs in the worktree. The base keeps agy's home across turns for
+/// `--conversation`, and `agent_host_home_cleanup` removes it on discard.
+#[allow(clippy::too_many_arguments)]
+async fn agy_host_session(
+    app: tauri::AppHandle,
+    cancel: Arc<Notify>,
+    bin_path: Option<String>,
+    model: String,
+    system_prompt: String,
+    user_prompt: String,
+    worktree_path: String,
+    session_id: String,
+    resume: bool,
+    read_only: bool,
+    native_session_id: Option<String>,
+    on_event: Channel<ReviewEvent>,
+) -> AppResult<Option<ReviewEvent>> {
+    use tauri::Manager;
+    // Off Windows the answer is the platform's whatever the binary, so no lookup runs.
+    if let Some(refusal) = crate::agy::platform_refusal(cfg!(windows)) {
+        return Err(AppError::Command(refusal.into()));
+    }
+    let binary = resolve(AgentKind::Antigravity, bin_path.as_deref())
+        .await
+        .ok_or_else(|| {
+            AppError::Command(format!(
+                "{} CLI not found. Install it or set its path in Settings.",
+                AgentKind::Antigravity.label()
+            ))
+        })?;
+    crate::agy::agy_require_supported(&binary).await?;
+    let fresh_start = resume_starts_fresh(
+        AgentKind::Antigravity,
+        false,
+        resume,
+        native_session_id.as_deref(),
+    );
+    let resume = resume && !fresh_start;
+    // A resumed conversation already holds the listing; it needs only the current root.
+    let preamble = if !read_only {
+        None
+    } else if resume {
+        Some(crate::agy::agy_repo_anchor(Path::new(&worktree_path)))
+    } else {
+        Some(agy_repo_read_preamble(&worktree_path).await)
+    };
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+    let resume_id = if resume {
+        native_session_id.as_deref()
+    } else {
+        None
+    };
+    let prompt = if resume {
+        user_prompt
+    } else {
+        turn_one_prompt(&system_prompt, &user_prompt)
+    };
+    let prompt = match preamble {
+        Some(preamble) => format!("{preamble}\n\n{prompt}"),
+        None => prompt,
+    };
+    // A discarded session writes nothing; one discarded while this turn runs has its base
+    // removed by the guard once the turn ends, on every exit below.
+    let discarded = crate::agy::discarded_sessions();
+    if discarded.holds(&session_id, std::time::Instant::now()) {
+        return Ok(None);
+    }
+    let sweep = crate::agy::DiscardedBaseSweep::new(discarded, &root, &session_id)?;
+    // A turn cancelled before its setup prepares no run folder and writes no settings.
+    if turn_cancel_fired(&cancel) {
+        return Ok(None);
+    }
+    let turn = agy_turn_setup(
+        &root,
+        &session_id,
+        &worktree_path,
+        read_only,
+        &model,
+        resume_id,
+        &prompt,
+        crate::agy::real_git_global(),
+        crate::agy::git_entry_on_disk,
+    )?;
+    if fresh_start {
+        if turn_cancel_fired(&cancel) {
+            return Ok(None);
+        }
+        EventSink::send(
+            &on_event,
+            ReviewEvent::Notice {
+                code: NOTICE_SESSION_RESET,
+                text: fresh_start_note(AgentKind::Antigravity),
+            },
+        );
+    }
+    // Bound before the tail so the finished future, its child and tree guard included,
+    // drops ahead of `sweep`.
+    let result = stream_agent(
+        cancel,
+        AgentKind::Antigravity,
+        &binary,
+        turn.args,
+        turn.stdin,
+        &turn.cwd,
+        SESSION_TIMEOUT,
+        "session",
+        false,
+        None,
+        false,
+        &turn.env,
+        &on_event,
+        None,
+    )
+    .await;
+    drop(sweep);
+    result
+}
+
+/// Prepares one session turn in the session's base: the id check comes before any write,
+/// and the run is prepared for the turn's own mode every turn, since the settings file is
+/// the read-only guard. A read-only turn never gets the worktree or the user's git config;
+/// a write turn gets its global config files, in git's read order, through one path.
+#[allow(clippy::too_many_arguments)]
+fn agy_turn_setup(
+    root: &Path,
+    session_id: &str,
+    worktree_path: &str,
+    read_only: bool,
+    model: &str,
+    resume_id: Option<&str>,
+    prompt: &str,
+    git_global: Vec<PathBuf>,
+    probe: crate::agy::GitEntryProbe,
+) -> AppResult<AgySpawn> {
+    let base = crate::agy::agy_session_dir(root, session_id)?;
+    let (access, worktree, git_global) = if read_only {
+        (crate::agy::AgyAccess::RepoRead, None, None)
+    } else {
+        (
+            crate::agy::AgyAccess::Write,
+            Some(Path::new(worktree_path)),
+            crate::agy::agy_git_global(&base, git_global)?,
+        )
+    };
+    agy_spawn_setup(
+        &base, access, worktree, model, resume_id, prompt, git_global, probe,
+    )
 }
 
 /// Copies the host's opencode sign-ins into a fresh container home: the host's export is
@@ -8930,7 +9653,7 @@ mod child_env_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::source_scan::{first_failing, spliced};
 
@@ -8971,12 +9694,1865 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_wire_id_deserializes() {
+        assert_eq!(
+            serde_json::from_str::<AgentKind>("\"antigravity\"").ok(),
+            Some(AgentKind::Antigravity)
+        );
+    }
+
+    #[test]
+    fn antigravity_listing_stdout_names_a_failed_exit() {
+        let kind = AgentKind::Antigravity;
+        let text = |r: AppResult<String>| match r {
+            Err(AppError::Command(m)) => m,
+            other => panic!("a Command error, got {other:?}"),
+        };
+        assert_eq!(
+            listing_stdout(kind, Ok((0, "out".into(), String::new()))).ok(),
+            Some("out".to_string())
+        );
+        assert_eq!(
+            text(listing_stdout(
+                kind,
+                Ok((2, String::new(), "\n boom \n".into()))
+            )),
+            "boom"
+        );
+        assert_eq!(
+            text(listing_stdout(kind, Ok((3, String::new(), String::new())))),
+            "Antigravity models exited with code 3"
+        );
+        assert_eq!(
+            text(listing_stdout(kind, Err(AppError::Timeout(20)))),
+            "Antigravity model catalog timed out after 20s"
+        );
+    }
+
+    #[test]
+    fn antigravity_models_request_carries_the_throwaway_home() {
+        let bin = Path::new("agy");
+        let home = Path::new("base").join("home");
+        let h = home.to_string_lossy().into_owned();
+        let req = agy_models_request(bin, &["models"], &home, "W");
+        assert_eq!(req.env, vec![("HOME", h.clone()), ("USERPROFILE", h)]);
+        assert_eq!(req.cwd, Some("W"));
+        assert_eq!(req.stdin, None);
+        assert!(req.cancel.is_none());
+        assert_eq!(req.timeout, MODELS_TIMEOUT);
+        assert_eq!(req.args, ["models"]);
+        assert_eq!(req.program, bin);
+    }
+
+    /// A child that prints the home it sees, then its cwd, one per line. On Windows the home
+    /// comes through delayed expansion, so cmd's parser never reads a `&` inside it.
+    fn agy_where_am_i() -> (&'static Path, Vec<&'static str>) {
+        if cfg!(windows) {
+            (
+                Path::new("cmd"),
+                vec!["/V:ON", "/C", "echo", "!USERPROFILE!&cd"],
+            )
+        } else {
+            (Path::new("sh"), vec!["-c", "printf '%s\\n' \"$HOME\"; pwd"])
+        }
+    }
+
+    fn file_name_of(path: &Path) -> String {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn antigravity_models_listing_runs_under_a_throwaway_home() {
+        let root = std::env::temp_dir().join(format!("gd-agy-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("test root");
+        let runs = root.join("agy-run");
+        let (program, args) = agy_where_am_i();
+
+        let (code, stdout, _) = agy_models_listing(&root, program, &args, crate::agy::no_git_entry)
+            .await
+            .expect("the stand-in ran");
+        assert_eq!(code, 0, "{stdout}");
+        let lines: Vec<&str> = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let home = Path::new(lines.first().copied().unwrap_or_default());
+        let work = Path::new(lines.get(1).copied().unwrap_or_default());
+        assert_eq!(file_name_of(home), "home", "{stdout}");
+        assert!(file_name_of(work).starts_with("work-"), "{stdout}");
+        let base = home.parent().map(file_name_of).unwrap_or_default();
+        assert_eq!(work.parent().map(file_name_of), Some(base.clone()));
+        assert!(base.starts_with("models-"), "{base}");
+        let runs_name = home.parent().and_then(Path::parent).map(file_name_of);
+        assert_eq!(runs_name.as_deref(), Some("agy-run"));
+        assert!(!home.exists() && !work.exists(), "{stdout}");
+        assert_eq!(std::fs::read_dir(&runs).expect("agy-run").count(), 0);
+
+        let missing = root.join("no-such-agy");
+        assert!(
+            agy_models_listing(&root, &missing, &["models"], crate::agy::no_git_entry)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&runs).expect("agy-run").count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn antigravity_models_listing_refuses_inside_a_git_repository() {
+        // The planted `.git` is the nearest one, so the refusal holds wherever temp sits.
+        let root = std::env::temp_dir().join(format!("gd-agy-models-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).expect("test root");
+        let (program, args) = agy_where_am_i();
+
+        let refused =
+            agy_models_listing(&root, program, &args, crate::agy::git_entry_on_disk).await;
+        let runs = std::fs::read_dir(root.join("agy-run")).map(|d| d.count());
+        let _ = std::fs::remove_dir_all(&root);
+        match refused {
+            Err(AppError::Command(m)) => assert!(
+                m.starts_with("GitDesktop can't start a read-only Antigravity run:"),
+                "{m}"
+            ),
+            other => panic!("the work-folder refusal, got {other:?}"),
+        }
+        assert_eq!(runs.expect("agy-run"), 0, "the base was not removed");
+    }
+
+    #[test]
+    fn antigravity_failed_listing_reads_past_the_banner() {
+        let failed = |kind: AgentKind, stderr: &str| match listing_stdout(
+            kind,
+            Ok((1, String::new(), stderr.to_string())),
+        ) {
+            Err(AppError::Command(m)) => m,
+            other => panic!("a Command error, got {other:?}"),
+        };
+        assert_eq!(
+            failed(AgentKind::Antigravity, "Fetching available models...\n"),
+            "Antigravity models exited with code 1"
+        );
+        assert_eq!(
+            failed(
+                AgentKind::Antigravity,
+                "Fetching available models...\r\njetski: re-run with --dangerously-skip-permissions\nAGY_ERROR: {\"status\":\"X\"}\nnot signed in\n"
+            ),
+            "not signed in"
+        );
+        assert_eq!(
+            failed(
+                AgentKind::Claude,
+                "Fetching available models...\nnot signed in\n"
+            ),
+            "Fetching available models..."
+        );
+    }
+
+    fn not_unicode(name: &str) -> PathBuf {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut bytes = name.as_bytes().to_vec();
+            bytes.push(0xff);
+            PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = name.encode_utf16().collect();
+            wide.push(0xD800);
+            PathBuf::from(std::ffi::OsString::from_wide(&wide))
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_models_listing_refuses_a_folder_that_is_not_unicode() {
+        let root = std::env::temp_dir().join(not_unicode(&format!(
+            "gd-agy-unicode-{}-",
+            std::process::id()
+        )));
+        let (program, args) = agy_where_am_i();
+        let io_text = |r: AppResult<&str>| match r {
+            Err(AppError::Io(e)) => e.to_string(),
+            other => panic!("an Io error, got {other:?}"),
+        };
+        let refused = agy_models_listing(&root, program, &args, crate::agy::no_git_entry).await;
+        let home_text = match refused {
+            Err(AppError::Io(e)) => e.to_string(),
+            other => panic!("an Io error, got {other:?}"),
+        };
+        assert!(
+            home_text
+                .starts_with("the Antigravity model listing's home folder is not valid Unicode: "),
+            "{home_text}"
+        );
+        assert!(!root.exists(), "the refusal created a folder");
+        let base = root.join("agy-run").join("models-x");
+        assert!(
+            io_text(agy_listing_folder(&crate::agy::agy_work_dir(&base), "work"))
+                .starts_with("the Antigravity model listing's work folder is not valid Unicode: ")
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_effort_is_withheld_for_every_level() {
+        for isolation in [None, Some("container".to_string())] {
+            let support =
+                agent_effort_levels(AgentKind::Antigravity, None, "x".into(), isolation.clone())
+                    .await
+                    .expect("effort answers");
+            assert!(support.per_model, "{isolation:?}");
+            let names: Vec<&str> = support.levels.iter().map(|l| l.level.as_str()).collect();
+            assert_eq!(names, ["low", "medium", "high", "xhigh"]);
+            assert!(support.levels.iter().all(|l| l.variant.is_none()));
+            assert!(support
+                .levels
+                .iter()
+                .all(|l| l.reason.as_deref() == Some(EFFORT_IN_MODEL_SLUG)));
+            assert_eq!(support.reason.as_deref(), Some(EFFORT_IN_MODEL_SLUG));
+            let value = serde_json::to_value(&support).expect("serializes");
+            let obj = value.as_object().expect("an object");
+            for key in ["perModel", "levels", "reason"] {
+                assert!(obj.contains_key(key), "{key}");
+            }
+            assert!(!obj.contains_key("per_model"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn antigravity_dir_is_searched_on_windows() {
+        let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA is set on Windows");
+        let dir = PathBuf::from(local).join("agy").join("bin");
+        assert!(candidate_dirs().contains(&dir), "{}", dir.display());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn antigravity_detect_off_windows_reports_the_platform_refusal_without_a_binary() {
+        let info = agent_detect(
+            AgentKind::Antigravity,
+            Some("/nonexistent/gd-agy-missing/agy".into()),
+        )
+        .await
+        .expect("detect answers");
+        assert!(!info.found);
+        assert_eq!(
+            info.unsupported.as_deref(),
+            Some(crate::agy::AGY_WINDOWS_ONLY)
+        );
+    }
+
+    const AGY_SESSION_REFUSAL: &str = "if let Some(e) = crate::agy::phase_one_refusal(kind, container, !mcp_specs.is_empty()) { return Err(e); }";
+    const AGY_KIND_COND: &str = "kind == AgentKind::Antigravity";
+
+    fn agy_session_order(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        use crate::source_scan::{first_failing, Kind};
+        let refusal = scan.calls("phase_one_refusal");
+        let ifs = scan.nodes().kind(Kind::If);
+        let container_ifs = ifs.filter(|i| i.cond().is_some_and(|c| c.is("container")));
+        let agy_ifs = ifs.filter(|i| i.cond().is_some_and(|c| c.is(AGY_KIND_COND)));
+        first_failing(&[
+            (
+                refusal.len() == 1 && scan.nodes().iter().any(|n| n.is(AGY_SESSION_REFUSAL)),
+                "the phase-one refusal statement",
+            ),
+            (
+                scan.ordered(&[&refusal, &container_ifs]),
+                "the refusal ahead of the container branch",
+            ),
+            (
+                scan.ordered(&[&refusal, &agy_ifs, &scan.calls("resolve")]),
+                "an Antigravity exit between the refusal and the first binary resolve",
+            ),
+        ])
+    }
+
+    #[test]
+    fn antigravity_session_refusal_precedes_the_container_branch() {
+        use crate::source_scan::{appended, flips, open_text, spliced, Kind, Scan};
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_session");
+        assert_eq!(agy_session_order(&scan), Ok(()));
+        let open = open_text(&scan);
+        let stmt = scan
+            .nodes()
+            .filter(|n| n.is(AGY_SESSION_REFUSAL))
+            .expect_first()
+            .at();
+        let text = open[stmt.clone()].to_string();
+        let first = "the phase-one refusal statement";
+        let check = |s: &Scan| agy_session_order(s);
+        let without = spliced(&open, stmt.clone(), "");
+        flips(&check, &scan, &without, "refusal removed", first);
+        let dropped = text.replacen("return Err(e);", "drop(e);", 1);
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, stmt.clone(), &dropped),
+            "refusal dropped",
+            first,
+        );
+        let no_servers = text.replacen("!mcp_specs.is_empty()", "false", 1);
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, stmt.clone(), &no_servers),
+            "servers ignored",
+            first,
+        );
+        let quoted = appended(
+            scan.label(),
+            &without,
+            "let _ = \"crate::agy::phase_one_refusal(kind, container, !mcp_specs.is_empty())\"",
+        );
+        flips(&check, &scan, &quoted, "refusal only quoted", first);
+
+        let seed = scan.calls("seed_session_home").expect_first();
+        let seed_stmt = scan
+            .nodes()
+            .kind(Kind::Local)
+            .filter(|l| l.at().start <= seed.at().start && seed.at().end <= l.at().end)
+            .expect_first()
+            .at();
+        let moved = format!(
+            "{}{}{text}\n        {}",
+            &open[..stmt.start],
+            &open[stmt.end..seed_stmt.start],
+            &open[seed_stmt.start..]
+        );
+        flips(
+            &check,
+            &scan,
+            &moved,
+            "refusal moved into the container branch",
+            "the refusal ahead of the container branch",
+        );
+        let agy_if = scan
+            .nodes()
+            .kind(Kind::If)
+            .filter(|i| i.cond().is_some_and(|c| c.is(AGY_KIND_COND)))
+            .expect_first()
+            .at();
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, agy_if, ""),
+            "Antigravity exit removed",
+            "an Antigravity exit between the refusal and the first binary resolve",
+        );
+    }
+
+    const AGY_MODELS_EXIT: &str =
+        "if kind == AgentKind::Antigravity { return Box::pin(agy_models(&app, &binary, args)).await; }";
+
+    fn agy_models_exit(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        use crate::source_scan::first_failing;
+        let exit = scan.calls("agy_models");
+        first_failing(&[
+            (
+                scan.stmts().iter().any(|s| s.is(AGY_MODELS_EXIT)),
+                "the Antigravity listing's own exit",
+            ),
+            (
+                scan.ordered(&[&exit, &scan.calls("capture_tree")])
+                    && scan.ordered(&[&exit, &scan.calls("run_capture_parts")]),
+                "that exit ahead of the shared listing",
+            ),
+        ])
+    }
+
+    #[test]
+    fn antigravity_models_leave_before_the_shared_listing() {
+        use crate::source_scan::{flips, open_text, spliced, Scan};
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_models");
+        assert_eq!(agy_models_exit(&scan), Ok(()));
+        let open = open_text(&scan);
+        let stmt = scan
+            .stmts()
+            .filter(|s| s.is(AGY_MODELS_EXIT))
+            .expect_one()
+            .at();
+        let text = open[stmt.clone()].to_string();
+        let check = |s: &Scan| agy_models_exit(s);
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, stmt.clone(), ""),
+            "exit removed",
+            "the Antigravity listing's own exit",
+        );
+        let stdout = scan
+            .stmts()
+            .filter(|s| s.is("let stdout = listing_stdout(kind, listed)?;"))
+            .expect_one()
+            .at();
+        let moved = format!(
+            "{}{}{text}\n    {}",
+            &open[..stmt.start],
+            &open[stmt.end..stdout.start],
+            &open[stdout.start..]
+        );
+        flips(
+            &check,
+            &scan,
+            &moved,
+            "exit moved after the listing",
+            "that exit ahead of the shared listing",
+        );
+    }
+
+    /// The open text with the `then` and `else` blocks of the `if` on `cond` swapped.
+    pub(crate) fn then_else_swapped(
+        scan: &crate::source_scan::Scan,
+        open: &str,
+        cond: &str,
+    ) -> String {
+        let arm = scan
+            .nodes()
+            .kind(crate::source_scan::Kind::If)
+            .iter()
+            .find(|i| i.cond().is_some_and(|c| c.is(cond)) && i.else_body().is_some())
+            .expect("the arm");
+        let then = arm.body().expect("a then block").at();
+        let other = arm.else_body().expect("an else block").at();
+        format!(
+            "{}{}{}{}{}",
+            &open[..then.start],
+            &open[other.clone()],
+            &open[then.end..other.start],
+            &open[then],
+            &open[other.end..]
+        )
+    }
+
+    fn agy_detect_arm(scan: &crate::source_scan::Scan, cond: &str) -> Result<(), String> {
+        use crate::source_scan::{first_failing, Kind};
+        let calls = scan.calls("agy_detection");
+        let in_arm = scan.nodes().kind(Kind::If).iter().any(|i| {
+            i.cond().is_some_and(|c| c.is(cond))
+                && i.body().is_some_and(|then| calls.within(&then).len() == 1)
+        });
+        first_failing(&[(
+            calls.len() == 1 && in_arm,
+            "the Antigravity arm reads its row through one `agy_detection` call",
+        )])
+    }
+
+    #[test]
+    fn antigravity_detect_reads_one_agy_detection() {
+        use crate::source_scan::{flips, open_text, respell_first_callee, spliced, Kind, Scan};
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_detect");
+        let check = |s: &Scan| agy_detect_arm(s, AGY_KIND_COND);
+        assert_eq!(check(&scan), Ok(()));
+        let clause = "the Antigravity arm reads its row through one `agy_detection` call";
+        let open = open_text(&scan);
+        let respelled =
+            respell_first_callee(scan.label(), &open, "agy_detection", "opencode_detection");
+        flips(&check, &scan, &respelled, "callee respelled", clause);
+        let swapped = then_else_swapped(&scan, &open, AGY_KIND_COND);
+        flips(&check, &scan, &swapped, "then and else swapped", clause);
+        let call = scan.calls("agy_detection").expect_one();
+        let arm_cond = scan
+            .nodes()
+            .kind(Kind::If)
+            .iter()
+            .filter(|i| i.at().start <= call.at().start && call.at().end <= i.at().end)
+            .filter_map(|i| i.cond())
+            .find(|c| c.is(AGY_KIND_COND))
+            .expect("the arm's condition")
+            .at();
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, arm_cond, "kind == AgentKind::Codex"),
+            "arm condition respelled",
+            clause,
+        );
+    }
+
+    #[test]
+    fn agy_review_access_follows_repo_aware() {
+        assert_eq!(agy_review_access(false), crate::agy::AgyAccess::Isolated);
+        assert_eq!(agy_review_access(true), crate::agy::AgyAccess::RepoRead);
+    }
+
+    #[test]
+    fn agy_review_prompt_puts_the_preamble_first() {
+        assert_eq!(agy_review_prompt(None, "S", "U"), "S\n\nU");
+        assert_eq!(agy_review_prompt(Some("P"), "S", "U"), "P\n\nS\n\nU");
+    }
+
+    #[test]
+    fn agy_spawn_setup_builds_each_review_mode_under_its_base() {
+        use crate::agy::{
+            agy_env, agy_home_dir, agy_run_dir, agy_settings_json, agy_stdin_line, AgyAccess,
+        };
+        let mut written = Vec::new();
+        for access in [AgyAccess::Isolated, AgyAccess::RepoRead] {
+            let root = tempfile::tempdir().expect("temp dir");
+            let base = agy_run_dir(root.path(), "review-0001").expect("run dir");
+            let earlier = base.join("work-0");
+            std::fs::create_dir_all(earlier.join(".agents")).expect("an earlier .agents folder");
+            std::fs::write(earlier.join(".agents").join("config.json"), "{}")
+                .expect("an earlier agent config");
+            std::fs::write(earlier.join("leftover.txt"), "left").expect("an earlier file");
+
+            let spawn = agy_spawn_setup(
+                &base,
+                access,
+                None,
+                "gemini-test",
+                None,
+                "S\n\nU",
+                None,
+                crate::agy::no_git_entry,
+            )
+            .unwrap_or_else(|e| panic!("{access:?}: {e}"));
+
+            let work = Path::new(&spawn.cwd);
+            assert_eq!(work.parent(), Some(base.as_path()), "{access:?}");
+            let name = work.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let hex = name.strip_prefix("work-").unwrap_or("");
+            assert!(
+                hex.len() == 32
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{access:?}: {name}"
+            );
+            let inside = std::fs::read_dir(work).expect("the work folder").count();
+            assert_eq!(inside, 0, "{access:?}: the work folder is not empty");
+            assert!(
+                !earlier.exists(),
+                "{access:?}: the earlier work folder stayed"
+            );
+            let settings = base.join("settings.json");
+            let bytes = std::fs::read_to_string(&settings).expect("the settings file");
+            assert_eq!(bytes, agy_settings_json(access), "{access:?}");
+            let settings_text = settings.to_str().expect("a Unicode settings path");
+            assert_eq!(
+                spawn.args,
+                [
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "--settings",
+                    settings_text,
+                    "--model",
+                    "gemini-test",
+                ],
+                "{access:?}"
+            );
+            assert_eq!(spawn.env, agy_env(&agy_home_dir(&base), None), "{access:?}");
+            assert!(agy_home_dir(&base).is_dir(), "{access:?}: no home folder");
+            assert_eq!(spawn.stdin, agy_stdin_line("S\n\nU"), "{access:?}");
+            written.push(bytes);
+        }
+        assert_ne!(written[0], written[1], "both modes wrote one settings file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_spawn_setup_refuses_a_non_unicode_base() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let base = tmp.path().join(std::ffi::OsStr::from_bytes(b"run-\xff"));
+        let access = crate::agy::AgyAccess::Isolated;
+        match agy_spawn_setup(
+            &base,
+            access,
+            None,
+            "m",
+            None,
+            "p",
+            None,
+            crate::agy::no_git_entry,
+        ) {
+            Err(AppError::Io(_)) => {}
+            Err(other) => panic!("not an Io refusal: {other}"),
+            Ok(_) => panic!("a non-Unicode base was accepted"),
+        }
+        assert!(!base.exists(), "the refused base was created");
+    }
+
+    #[test]
+    fn agy_listing_files_keeps_decodable_paths_and_flags_any_loss() {
+        use crate::git::ops::PathListingEntry;
+        let entry = |path: &str, undecodable: bool| PathListingEntry {
+            path: path.to_string(),
+            undecodable,
+        };
+        let none: Vec<String> = Vec::new();
+        assert_eq!(
+            agy_listing_files(Err(AppError::Command("ls-files failed".into()))),
+            (none.clone(), true)
+        );
+        assert_eq!(agy_listing_files(Ok(Vec::new())), (none, false));
+        assert_eq!(
+            agy_listing_files(Ok(vec![entry("a.txt", false), entry("sub/b.txt", false)])),
+            (vec!["a.txt".to_string(), "sub/b.txt".to_string()], false)
+        );
+        assert_eq!(
+            agy_listing_files(Ok(vec![
+                entry("a.txt", false),
+                entry("b?.txt", true),
+                entry("c.txt", false),
+            ])),
+            (vec!["a.txt".to_string(), "c.txt".to_string()], true)
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_repo_read_preamble_lists_a_repository() {
+        use crate::agy::agy_repo_preamble;
+        use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+        let repo = tempfile::tempdir().expect("temp dir");
+        let dir = repo.path().to_str().expect("a Unicode temp path");
+        std::fs::create_dir_all(repo.path().join("sub")).expect("sub folder");
+        std::fs::write(repo.path().join("a.txt"), "a\n").expect("a.txt");
+        std::fs::write(repo.path().join("sub").join("b.txt"), "b\n").expect("sub/b.txt");
+        let setup: [&[&str]; 5] = [
+            &["init", "-q", "-b", "main"],
+            &["config", "user.name", "GitDesktop Test"],
+            &["config", "user.email", "test@example.invalid"],
+            &["add", "a.txt", "sub/b.txt"],
+            &["commit", "-q", "-m", "init"],
+        ];
+        for args in setup {
+            run_git(Some(dir), args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap_or_else(|e| panic!("git {args:?}: {e}"));
+        }
+        assert_eq!(
+            agy_repo_read_preamble(dir).await,
+            agy_repo_preamble(
+                Path::new(dir),
+                &["a.txt".to_string(), "sub/b.txt".to_string()],
+                false
+            )
+        );
+
+        // A `.git` file git can't read ends discovery there, so the listing fails wherever
+        // the temp folder sits.
+        let plain = tempfile::tempdir().expect("temp dir");
+        std::fs::write(plain.path().join(".git"), "not a gitdir\n").expect("a broken .git");
+        let plain_dir = plain.path().to_str().expect("a Unicode temp path");
+        assert_eq!(
+            agy_repo_read_preamble(plain_dir).await,
+            agy_repo_preamble(Path::new(plain_dir), &[], true)
+        );
+    }
+
+    #[test]
+    fn agy_repo_anchor_names_the_current_repository_alone() {
+        let moved = Path::new("/moved/repo");
+        let anchor = crate::agy::agy_repo_anchor(moved);
+        let full = crate::agy::agy_repo_preamble(moved, &["a.txt".to_string()], false);
+        let lines: Vec<&str> = anchor.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                full.lines().next().expect("the repository line"),
+                "This replaces any repository path given earlier in this conversation."
+            ]
+        );
+        assert_eq!(lines[0], format!("Repository: {}", moved.display()));
+        assert!(!anchor.contains("a.txt"));
+    }
+
+    #[test]
+    fn agy_sweep_removes_only_stale_run_folders() {
+        use std::time::SystemTime;
+        let root = tempfile::tempdir().expect("temp dir");
+        let run_root = crate::agy::agy_run_root(root.path());
+        let old = run_root.join("old-run");
+        let models = run_root.join("models-0001");
+        let stray = run_root.join("stray.txt");
+        std::fs::create_dir_all(old.join("home")).expect("old run");
+        std::fs::write(old.join("home").join("x.txt"), "x").expect("old run file");
+        std::fs::create_dir_all(&models).expect("models base");
+        std::fs::write(&stray, "x").expect("stray file");
+
+        assert_eq!(
+            agy_sweep_stale_runs(&run_root, SystemTime::now(), AGY_STALE_RUN_AGE),
+            0
+        );
+        for kept in [&old, &models, &stray] {
+            assert!(kept.exists(), "{} went while fresh", kept.display());
+        }
+
+        let later = SystemTime::now() + AGY_STALE_RUN_AGE + Duration::from_secs(60);
+        assert_eq!(agy_sweep_stale_runs(&run_root, later, AGY_STALE_RUN_AGE), 2);
+        assert!(!old.exists(), "the stale run stayed");
+        assert!(!models.exists(), "the stale models base stayed");
+        assert!(stray.is_file(), "the stray file went");
+        let missing = root.path().join("missing").join("agy-run");
+        assert_eq!(agy_sweep_stale_runs(&missing, later, AGY_STALE_RUN_AGE), 0);
+    }
+
+    #[test]
+    fn agy_stale_run_age_outlasts_every_review() {
+        assert!(AGY_STALE_RUN_AGE >= 2 * review_timeout(true, Some(u64::MAX)));
+    }
+
+    const AGY_DISPATCH_ARGS: [&str; 13] = [
+        "app",
+        "cancel.notify.clone()",
+        "&binary",
+        "model",
+        "system_prompt",
+        "user_prompt",
+        "repo_path",
+        "repo_aware",
+        "timeout_secs",
+        "timeout_configurable",
+        "review_id",
+        "on_event",
+        "whole_answer.unwrap_or(false)",
+    ];
+
+    /// The nearest `if` holding `node`, and whether a `return` sits between them.
+    fn agy_gate_of<'s>(
+        node: &crate::source_scan::Node<'s>,
+    ) -> (Option<crate::source_scan::Node<'s>>, bool) {
+        use crate::source_scan::Kind;
+        let mut returned = false;
+        let mut up = node.parent();
+        while let Some(n) = up {
+            match n.kind() {
+                Kind::Return => returned = true,
+                Kind::If => return (Some(n), returned),
+                _ => {}
+            }
+            up = n.parent();
+        }
+        (None, returned)
+    }
+
+    fn agy_review_dispatch(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        use crate::source_scan::first_failing;
+        let calls = scan.calls("agy_review");
+        let call = calls.first();
+        let gated = call.as_ref().is_some_and(|c| {
+            let (gate, returned) = agy_gate_of(c);
+            returned
+                && gate
+                    .and_then(|g| g.cond())
+                    .is_some_and(|cond| cond.is(AGY_KIND_COND))
+        });
+        first_failing(&[
+            (calls.len() == 1, "one agy_review call"),
+            (
+                gated,
+                "the dispatch returns under kind == AgentKind::Antigravity",
+            ),
+            (
+                call.is_some_and(|c| c.args_are(&AGY_DISPATCH_ARGS)),
+                "the dispatch passes agent_review's own inputs",
+            ),
+            (
+                scan.ordered(&[
+                    &scan.calls("resolve"),
+                    &calls,
+                    &scan.calls("tool_allow_patterns"),
+                    &scan.calls("review_env"),
+                    &scan.calls("stream_agent"),
+                ]),
+                "the dispatch precedes the shared path",
+            ),
+        ])
+    }
+
+    #[test]
+    fn agy_review_dispatch_is_gated_placed_and_fed() {
+        use crate::source_scan::{appended, flips, open_text, spliced, Kind, Scan};
+        let src = include_str!("agent.rs").replace("\r\n", "\n");
+        let scan = Scan::of_fn("agent.rs", &src, "agent_review");
+        let check = |s: &Scan| agy_review_dispatch(s);
+        assert_eq!(check(&scan), Ok(()));
+        let open = open_text(&scan);
+        let call = scan.calls("agy_review").expect_one();
+        let stmt = scan
+            .stmts()
+            .filter(|s| s.at().start <= call.at().start && call.at().end <= s.at().end)
+            .expect_one()
+            .at();
+        let text = open[stmt.clone()].to_string();
+        flips(
+            &check,
+            &scan,
+            &appended(scan.label(), &open, &text),
+            "a second dispatch",
+            "one agy_review call",
+        );
+        let cond = scan
+            .nodes()
+            .kind(Kind::If)
+            .filter(|i| i.cond().is_some_and(|c| c.is(AGY_KIND_COND)))
+            .filter(|i| call.at().start >= i.at().start && call.at().end <= i.at().end)
+            .expect_one()
+            .cond()
+            .expect("the gate's condition")
+            .at();
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, cond, "kind == AgentKind::Codex"),
+            "the gate on another kind",
+            "the dispatch returns under kind == AgentKind::Antigravity",
+        );
+        let aware = call.arg(7).expect("the repo_aware argument").at();
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, aware, "true"),
+            "a hard-coded repo_aware",
+            "the dispatch passes agent_review's own inputs",
+        );
+        let cut = spliced(&open, stmt, "");
+        flips(
+            &check,
+            &scan,
+            &appended(scan.label(), &cut, &text),
+            "the dispatch after the shared spawn",
+            "the dispatch precedes the shared path",
+        );
+    }
+
+    const AGY_RUN_SPAWN_ARGS: [(usize, &str); 7] = [
+        (1, "AgentKind::Antigravity"),
+        (3, "spawn.args"),
+        (4, "spawn.stdin"),
+        (5, "&spawn.cwd"),
+        (10, "true"),
+        (11, "&spawn.env"),
+        (13, "None"),
+    ];
+
+    fn agy_review_shape(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        use crate::source_scan::{first_failing, Kind, Node};
+        let block = scan.nodes().kind(Kind::Async);
+        let run = scan.calls("agy_spawn_setup");
+        let cancel = scan.calls("turn_cancel_fired");
+        let spawns = scan.calls("stream_agent");
+        let spawn = spawns.first();
+        let sweeps = scan.calls("agy_sweep_stale_runs");
+        let access = scan.calls("agy_review_access");
+        let preambles = scan.calls("agy_repo_read_preamble");
+        let preamble = preambles.first();
+        let removes = scan.calls("remove_dir_with_retry");
+        let one_inside = |calls: &crate::source_scan::Nodes| {
+            calls.len() == 1 && block.first().is_some_and(|b| calls.within(&b).len() == 1)
+        };
+        let stmts = scan.stmts();
+        let body = match (stmts.first(), stmts.last()) {
+            (Some(first), Some(last)) => first.at().start..last.at().end,
+            _ => 0..0,
+        };
+        // Outside the block a `?` skips the base's removal, so only the lookups that come
+        // before the base can exist may use one.
+        let outside_tries_allowed = block.first().is_some_and(|b| {
+            let after = scan.nodes().tries_in(b.at().end..body.end);
+            let before = scan.nodes().tries_in(body.start..b.at().start);
+            let allowed = |t: Node| {
+                !scan.calls("agy_require_supported").within(&t).is_empty()
+                    || !scan.methods("app_local_data_dir").within(&t).is_empty()
+                    || !scan.calls("agy_run_dir").within(&t).is_empty()
+            };
+            after.is_empty() && before.len() == 3 && before.iter().all(allowed)
+        });
+        let repo_path_read_once = preambles.len() == 1
+            && preamble.as_ref().is_some_and(|p| {
+                let at = p.at();
+                scan.idents("repo_path")
+                    .into_iter()
+                    .filter(|r| body.start <= r.start && r.end <= body.end)
+                    .all(|r| at.start <= r.start && r.end <= at.end)
+            });
+        first_failing(&[
+            (
+                scan.ordered(&[
+                    &scan.calls("agy_require_supported"),
+                    &scan.calls("agy_run_dir"),
+                    &sweeps,
+                    &block,
+                ]),
+                "the version gate leads",
+            ),
+            (
+                sweeps.len() == 1
+                    && sweeps
+                        .first()
+                        .and_then(|s| s.arg(0))
+                        .is_some_and(|a| a.is("&crate::agy::agy_run_root(&root)")),
+                "the sweep lists agy-run only",
+            ),
+            (
+                block.len() == 1 && one_inside(&run) && one_inside(&cancel) && one_inside(&spawns),
+                "one async block holds the run",
+            ),
+            (
+                scan.ordered(&[&cancel, &spawns]),
+                "the cancel check precedes the spawn",
+            ),
+            (
+                spawn.as_ref().is_some_and(|s| {
+                    AGY_RUN_SPAWN_ARGS
+                        .iter()
+                        .all(|(k, code)| s.arg(*k).is_some_and(|a| a.is(code)))
+                }),
+                "the spawn takes the run's own folder, argv and env",
+            ),
+            (
+                spawn.as_ref().is_some_and(|s| {
+                    s.arg(6)
+                        .is_some_and(|a| a.is("review_timeout(repo_aware, timeout_secs)"))
+                }),
+                "the budget follows repo_aware",
+            ),
+            (
+                access.len() == 1
+                    && access.first().is_some_and(|a| a.args_are(&["repo_aware"]))
+                    && run
+                        .first()
+                        .and_then(|r| r.arg(1))
+                        .is_some_and(|a| a.is("access")),
+                "the access follows repo_aware",
+            ),
+            (
+                run.first().is_some_and(|r| {
+                    [2, 4, 6]
+                        .into_iter()
+                        .all(|k| r.arg(k).is_some_and(|a| a.is("None")))
+                }),
+                "the run takes no worktree, conversation or git config",
+            ),
+            (
+                repo_path_read_once,
+                "repo_path is read only by the preamble",
+            ),
+            (
+                preamble.as_ref().is_some_and(|p| {
+                    agy_gate_of(p)
+                        .0
+                        .and_then(|g| g.cond())
+                        .is_some_and(|c| c.is("access == crate::agy::AgyAccess::RepoRead"))
+                }),
+                "the preamble is built for RepoRead only",
+            ),
+            (
+                removes.len() == 1
+                    && removes.first().is_some_and(|r| {
+                        r.args_are(&["&base"])
+                            && block.first().is_some_and(|b| {
+                                removes.within(&b).is_empty() && r.at().start >= b.at().end
+                            })
+                    }),
+                "the base is removed once, after the block",
+            ),
+            (
+                outside_tries_allowed,
+                "no `?` outside the block but the gate's, the root's and the base's",
+            ),
+            (
+                spawn.as_ref().is_some_and(|s| {
+                    s.arg(12).is_some_and(|a| {
+                        a.is("&WholeAnswerSink { inner: on_event, whole_answer, }")
+                    })
+                }),
+                "the spawn's sink drops deltas on the run's own flag",
+            ),
+        ])
+    }
+
+    #[test]
+    fn agy_review_runs_from_its_own_folder_and_cleans_up() {
+        use crate::source_scan::{flips, open_text, spliced, Kind, Scan};
+        let src = include_str!("agent.rs").replace("\r\n", "\n");
+        let scan = Scan::of_fn("agent.rs", &src, "agy_review");
+        let check = |s: &Scan| agy_review_shape(s);
+        assert_eq!(check(&scan), Ok(()));
+        let open = open_text(&scan);
+        let stmt_of = |name: &str| {
+            let call = scan.calls(name).expect_one();
+            scan.stmts()
+                .filter(|s| s.at().start <= call.at().start && call.at().end <= s.at().end)
+                .expect_one()
+                .at()
+        };
+        let arg_of = |name: &str, k: usize| {
+            scan.calls(name)
+                .expect_one()
+                .arg(k)
+                .unwrap_or_else(|| panic!("{name} argument {k}"))
+                .at()
+        };
+
+        let unflagged = spliced(
+            &open,
+            arg_of("stream_agent", 12),
+            "&WholeAnswerSink { inner: on_event, whole_answer: false }",
+        );
+        flips(
+            &check,
+            &scan,
+            &unflagged,
+            "the sink's flag hard-coded",
+            "the spawn's sink drops deltas on the run's own flag",
+        );
+
+        let (gate, sweep) = (
+            stmt_of("agy_require_supported"),
+            stmt_of("agy_sweep_stale_runs"),
+        );
+        let swapped = format!(
+            "{}{}{}{}{}",
+            &open[..gate.start],
+            &open[sweep.clone()],
+            &open[gate.end..sweep.start],
+            &open[gate.clone()],
+            &open[sweep.end..]
+        );
+        flips(
+            &check,
+            &scan,
+            &swapped,
+            "the gate after the sweep",
+            "the version gate leads",
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, arg_of("agy_sweep_stale_runs", 0), "&root"),
+            "the sweep over the whole data folder",
+            "the sweep lists agy-run only",
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, arg_of("stream_agent", 5), "&repo_path"),
+            "the spawn in the repository",
+            "the spawn takes the run's own folder, argv and env",
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, arg_of("review_timeout", 0), "true"),
+            "an agentic budget for every run",
+            "the budget follows repo_aware",
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, arg_of("agy_review_access", 0), "true"),
+            "every run repo-aware",
+            "the access follows repo_aware",
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, arg_of("agy_spawn_setup", 0), "Path::new(&repo_path)"),
+            "the run base in the repository",
+            "repo_path is read only by the preamble",
+        );
+        let preamble = scan.calls("agy_repo_read_preamble").expect_one();
+        let cond = agy_gate_of(&preamble)
+            .0
+            .and_then(|g| g.cond())
+            .expect("the preamble's condition")
+            .at();
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, cond, "true"),
+            "a preamble for every run",
+            "the preamble is built for RepoRead only",
+        );
+        let cleanup = stmt_of("remove_dir_with_retry");
+        let block = scan.nodes().kind(Kind::Async).expect_one().at();
+        let brace = block.start + open[block.clone()].find('{').expect("the block's brace") + 1;
+        let moved = spliced(
+            &spliced(&open, cleanup.clone(), ""),
+            brace..brace,
+            &format!("\n        {}", &open[cleanup]),
+        );
+        flips(
+            &check,
+            &scan,
+            &moved,
+            "the cleanup inside the block",
+            "the base is removed once, after the block",
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(
+                &open,
+                arg_of("agy_spawn_setup", 6),
+                "crate::agy::real_git_global()",
+            ),
+            "the user's git config in a review run",
+            "the run takes no worktree, conversation or git config",
+        );
+        let early_exit = format!(
+            "std::fs::metadata(&base)?;\n    {}",
+            &open[stmt_of("remove_dir_with_retry")]
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, stmt_of("remove_dir_with_retry"), &early_exit),
+            "a `?` between the block and the cleanup",
+            "no `?` outside the block but the gate's, the root's and the base's",
+        );
+    }
+
+    /// Whether `cwd` is a `work-<32 lowercase hex>` folder directly in `base`.
+    fn agy_is_fresh_work_folder(base: &Path, cwd: &Path) -> bool {
+        let name = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let hex = name.strip_prefix("work-").unwrap_or("");
+        cwd.parent() == Some(base)
+            && hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    /// The names in `dir` that start with `prefix`.
+    fn agy_entries_named(dir: &Path, prefix: &str) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str().map(String::from))
+                    .filter(|name| name.starts_with(prefix))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn agy_read_only_turn_runs_from_a_fresh_work_folder() {
+        use crate::agy::{
+            agy_env, agy_home_dir, agy_session_dir, agy_settings_json, agy_stdin_line, AgyAccess,
+        };
+        let root = tempfile::tempdir().expect("root");
+        let worktree = tempfile::tempdir().expect("worktree");
+        let w = worktree.path().to_str().expect("a Unicode worktree");
+        let git = tempfile::tempdir().expect("git config folder");
+        let git_config = git.path().join("gitconfig");
+        std::fs::write(&git_config, "[user]\n").expect("git config");
+        let turn = agy_turn_setup(
+            root.path(),
+            "sess-1",
+            w,
+            true,
+            "m",
+            None,
+            "hello",
+            vec![git_config],
+            crate::agy::no_git_entry,
+        );
+        let turn = match turn {
+            Ok(turn) => turn,
+            Err(e) => panic!("the read-only setup failed: {e}"),
+        };
+        let base = agy_session_dir(root.path(), "sess-1").expect("base");
+        let cwd = Path::new(&turn.cwd);
+        assert!(agy_is_fresh_work_folder(&base, cwd), "{}", turn.cwd);
+        assert_ne!(turn.cwd, w);
+        let inside = std::fs::read_dir(cwd).expect("the work folder").count();
+        assert_eq!(inside, 0, "the work folder is not empty");
+        let settings = base.join("settings.json");
+        assert_eq!(
+            std::fs::read_to_string(&settings).expect("settings"),
+            agy_settings_json(AgyAccess::RepoRead)
+        );
+        let s = settings.to_str().expect("a Unicode settings path");
+        assert_eq!(
+            turn.args,
+            [
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--settings",
+                s,
+                "--model",
+                "m",
+            ]
+        );
+        let home = agy_home_dir(&base);
+        assert_eq!(turn.env, agy_env(&home, None));
+        assert!(home.is_dir(), "no home folder");
+        assert_eq!(turn.stdin, agy_stdin_line("hello"));
+    }
+
+    #[test]
+    fn agy_write_turn_runs_in_the_worktree_with_the_git_config() {
+        use crate::agy::{agy_env, agy_home_dir, agy_session_dir, agy_settings_json, AgyAccess};
+        let root = tempfile::tempdir().expect("root");
+        let worktree = tempfile::tempdir().expect("worktree");
+        let w = worktree.path().to_str().expect("a Unicode worktree");
+        let git = tempfile::tempdir().expect("git config folder");
+        let g = git.path().join("gitconfig");
+        std::fs::write(&g, "[user]\n").expect("git config");
+        let turn = agy_turn_setup(
+            root.path(),
+            "sess-1",
+            w,
+            false,
+            "m",
+            Some("conv-1"),
+            "hello",
+            vec![g.clone()],
+            crate::agy::no_git_entry,
+        );
+        let turn = match turn {
+            Ok(turn) => turn,
+            Err(e) => panic!("the write setup failed: {e}"),
+        };
+        let base = agy_session_dir(root.path(), "sess-1").expect("base");
+        assert_eq!(turn.cwd, w);
+        let settings = base.join("settings.json");
+        assert_eq!(
+            std::fs::read_to_string(&settings).expect("settings"),
+            agy_settings_json(AgyAccess::Write)
+        );
+        let s = settings.to_str().expect("a Unicode settings path");
+        assert_eq!(
+            turn.args,
+            [
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "accept-edits",
+                "--settings",
+                s,
+                "--model",
+                "m",
+                "--conversation",
+                "conv-1",
+            ]
+        );
+        assert_eq!(turn.env, agy_env(&agy_home_dir(&base), Some(g)));
+        assert_eq!(
+            agy_entries_named(&base, "work"),
+            Vec::<String>::new(),
+            "a write turn made a work folder"
+        );
+    }
+
+    #[test]
+    fn agy_write_turn_reaches_both_git_global_files_through_an_include_beside_its_settings() {
+        use crate::agy::{agy_env, agy_home_dir, agy_session_dir, git_include_text};
+        let root = tempfile::tempdir().expect("root");
+        let worktree = tempfile::tempdir().expect("worktree");
+        let w = worktree.path().to_str().expect("a Unicode worktree");
+        let git = tempfile::tempdir().expect("git config folder");
+        let files = vec![git.path().join("xdg config"), git.path().join(".gitconfig")];
+        let base = agy_session_dir(root.path(), "sess-1").expect("base");
+        let include = base.join("gitconfig-include");
+
+        let read = agy_turn_setup(
+            root.path(),
+            "sess-1",
+            w,
+            true,
+            "m",
+            None,
+            "p",
+            files.clone(),
+            crate::agy::no_git_entry,
+        )
+        .unwrap_or_else(|e| panic!("the read-only setup failed: {e}"));
+        assert_eq!(read.env, agy_env(&agy_home_dir(&base), None));
+        assert!(!include.exists(), "a read-only turn wrote the include");
+
+        let turn = agy_turn_setup(
+            root.path(),
+            "sess-1",
+            w,
+            false,
+            "m",
+            None,
+            "p",
+            files.clone(),
+            crate::agy::no_git_entry,
+        )
+        .unwrap_or_else(|e| panic!("the write setup failed: {e}"));
+        assert_eq!(
+            turn.env,
+            agy_env(&agy_home_dir(&base), Some(include.clone()))
+        );
+        assert_eq!(include.parent(), base.join("settings.json").parent());
+        assert_eq!(
+            std::fs::read_to_string(&include).expect("the include"),
+            git_include_text(&files)
+        );
+        std::fs::write(&include, "stale").expect("a stale include");
+        agy_turn_setup(
+            root.path(),
+            "sess-1",
+            w,
+            false,
+            "m",
+            None,
+            "p",
+            files.clone(),
+            crate::agy::no_git_entry,
+        )
+        .unwrap_or_else(|e| panic!("the second write setup failed: {e}"));
+        assert_eq!(
+            std::fs::read_to_string(&include).expect("the include"),
+            git_include_text(&files),
+            "the include was not rewritten"
+        );
+    }
+
+    #[test]
+    fn agy_write_turn_refuses_a_non_unicode_base_before_writing_the_include() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = tmp.path().join(not_unicode("root-"));
+        let worktree = tempfile::tempdir().expect("worktree");
+        let w = worktree.path().to_str().expect("a Unicode worktree");
+        let git = tempfile::tempdir().expect("git config folder");
+        let files = vec![git.path().join("config"), git.path().join(".gitconfig")];
+        let base = crate::agy::agy_session_dir(&root, "sess-1").expect("base");
+        match agy_turn_setup(
+            &root,
+            "sess-1",
+            w,
+            false,
+            "m",
+            None,
+            "p",
+            files,
+            crate::agy::no_git_entry,
+        ) {
+            Err(AppError::Io(_)) => {}
+            Err(other) => panic!("not an Io refusal: {other}"),
+            Ok(_) => panic!("a non-Unicode base was accepted"),
+        }
+        assert!(
+            !base.join("gitconfig-include").exists(),
+            "the refused turn wrote the include"
+        );
+        assert!(!root.exists(), "the refused turn created its folders");
+    }
+
+    #[test]
+    fn agy_session_turns_keep_home_and_take_a_fresh_work_folder() {
+        use crate::agy::{agy_home_dir, agy_session_dir, agy_settings_json, AgyAccess};
+        let root = tempfile::tempdir().expect("root");
+        let worktree = tempfile::tempdir().expect("worktree");
+        let w = worktree.path().to_str().expect("a Unicode worktree");
+        let base = agy_session_dir(root.path(), "sess-1").expect("base");
+        let setup = |read_only: bool| {
+            agy_turn_setup(
+                root.path(),
+                "sess-1",
+                w,
+                read_only,
+                "m",
+                None,
+                "p",
+                Vec::new(),
+                crate::agy::no_git_entry,
+            )
+            .unwrap_or_else(|e| panic!("read_only={read_only}: {e}"))
+        };
+        let first = PathBuf::from(setup(true).cwd);
+        let keep = agy_home_dir(&base).join("keep.txt");
+        std::fs::write(&keep, "kept").expect("a home file");
+        std::fs::write(first.join("stale.txt"), "stale").expect("a stale file");
+
+        let second = PathBuf::from(setup(true).cwd);
+        assert!(keep.is_file(), "home/ was emptied");
+        assert_ne!(second, first);
+        assert!(second.is_dir(), "no second work folder");
+        assert_eq!(
+            std::fs::read_dir(&second).expect("second").count(),
+            0,
+            "the second work folder is not empty"
+        );
+        assert!(!first.exists(), "the first work folder stayed");
+
+        let settings = base.join("settings.json");
+        setup(false);
+        assert_eq!(
+            std::fs::read_to_string(&settings).expect("settings"),
+            agy_settings_json(AgyAccess::Write)
+        );
+        setup(true);
+        assert_eq!(
+            std::fs::read_to_string(&settings).expect("settings"),
+            agy_settings_json(AgyAccess::RepoRead)
+        );
+    }
+
+    #[test]
+    fn agy_turn_setup_refuses_a_bad_session_id_before_writing() {
+        let root = tempfile::tempdir().expect("root");
+        let worktree = tempfile::tempdir().expect("worktree");
+        let w = worktree.path().to_str().expect("a Unicode worktree");
+        let got = agy_turn_setup(
+            root.path(),
+            "../x",
+            w,
+            true,
+            "m",
+            None,
+            "p",
+            Vec::new(),
+            crate::agy::no_git_entry,
+        );
+        assert!(
+            matches!(got, Err(AppError::InvalidArgument(_))),
+            "{:?}",
+            got.map(|t| t.cwd)
+        );
+        let left = std::fs::read_dir(root.path()).expect("root").count();
+        assert_eq!(left, 0, "the refused setup wrote under the root");
+    }
+
+    #[test]
+    fn agy_read_only_setup_refuses_a_root_inside_a_repository() {
+        use crate::agy::agy_session_dir;
+        let root = tempfile::tempdir().expect("root");
+        std::fs::create_dir(root.path().join(".git")).expect("a .git folder");
+        let worktree = tempfile::tempdir().expect("worktree");
+        let w = worktree.path().to_str().expect("a Unicode worktree");
+        let base = agy_session_dir(root.path(), "sess-1").expect("base");
+        match agy_turn_setup(
+            root.path(),
+            "sess-1",
+            w,
+            true,
+            "m",
+            None,
+            "p",
+            Vec::new(),
+            crate::agy::git_entry_on_disk,
+        ) {
+            Err(AppError::Command(m)) => assert!(m.contains("inside a Git repository"), "{m}"),
+            other => panic!(
+                "expected the repository refusal, got {:?}",
+                other.map(|t| t.cwd)
+            ),
+        }
+        assert!(
+            !base.join("settings.json").exists(),
+            "the refused turn wrote its settings"
+        );
+        assert_eq!(
+            agy_entries_named(&base, "work-"),
+            Vec::<String>::new(),
+            "the refused turn made a work folder"
+        );
+        let turn = agy_turn_setup(
+            root.path(),
+            "sess-1",
+            w,
+            false,
+            "m",
+            None,
+            "p",
+            Vec::new(),
+            crate::agy::git_entry_on_disk,
+        )
+        .unwrap_or_else(|e| panic!("the write setup failed: {e}"));
+        assert_eq!(turn.cwd, w);
+    }
+
+    const AGY_FRESH_START: &str = "let fresh_start = resume_starts_fresh(AgentKind::Antigravity, false, resume, native_session_id.as_deref(),);";
+    const AGY_RESUME: &str = "let resume = resume && !fresh_start;";
+    const AGY_PREAMBLE: &str = "let preamble = if !read_only { None } else if resume { Some(crate::agy::agy_repo_anchor(Path::new(&worktree_path))) } else { Some(agy_repo_read_preamble(&worktree_path).await) };";
+    const AGY_EARLY_CANCEL: &str = "if turn_cancel_fired(&cancel) { return Ok(None); }";
+    const AGY_RESUME_ID: &str =
+        "let resume_id = if resume { native_session_id.as_deref() } else { None };";
+    const AGY_NOTICE: &str = "if fresh_start { if turn_cancel_fired(&cancel) { return Ok(None); } EventSink::send(&on_event, ReviewEvent::Notice { code: NOTICE_SESSION_RESET, text: fresh_start_note(AgentKind::Antigravity), },); }";
+    const AGY_SETUP_ARGS: [&str; 9] = [
+        "&root",
+        "&session_id",
+        "&worktree_path",
+        "read_only",
+        "&model",
+        "resume_id",
+        "&prompt",
+        "crate::agy::real_git_global()",
+        "crate::agy::git_entry_on_disk",
+    ];
+    const AGY_SESSION_SPAWN_ARGS: [&str; 14] = [
+        "cancel",
+        "AgentKind::Antigravity",
+        "&binary",
+        "turn.args",
+        "turn.stdin",
+        "&turn.cwd",
+        "SESSION_TIMEOUT",
+        "\"session\"",
+        "false",
+        "None",
+        "false",
+        "&turn.env",
+        "&on_event",
+        "None",
+    ];
+
+    const AGY_DISCARDED: &str =
+        "if discarded.holds(&session_id, std::time::Instant::now()) { return Ok(None); }";
+    const AGY_SWEEP: &str =
+        "let sweep = crate::agy::DiscardedBaseSweep::new(discarded, &root, &session_id)?;";
+
+    fn agy_host_session_shape(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        use crate::source_scan::first_failing;
+        let count = |code: &str| scan.stmts().filter(|s| s.is(code)).len();
+        let setups = scan.calls("agy_turn_setup");
+        let spawns = scan.calls("stream_agent");
+        let notice = scan.stmts().filter(|s| s.is(AGY_NOTICE));
+        let discarded = scan.stmts().filter(|s| s.is(AGY_DISCARDED));
+        let sweep = scan.stmts().filter(|s| s.is(AGY_SWEEP));
+        let early_cancel = scan.stmts().filter(|s| s.is(AGY_EARLY_CANCEL));
+        first_failing(&[
+            (
+                count(AGY_FRESH_START) == 1 && count(AGY_RESUME) == 1,
+                "the fresh-start decision",
+            ),
+            (
+                count(AGY_PREAMBLE) == 1,
+                "the listing on a fresh read-only turn, the anchor on a resumed one",
+            ),
+            (
+                count(AGY_RESUME_ID) == 1,
+                "the resume id only on a resumed turn",
+            ),
+            (
+                setups.len() == 1 && setups.first().is_some_and(|c| c.args_are(&AGY_SETUP_ARGS)),
+                "one setup for the turn's own mode",
+            ),
+            (
+                spawns.len() == 1
+                    && spawns
+                        .first()
+                        .is_some_and(|c| c.args_are(&AGY_SESSION_SPAWN_ARGS)),
+                "the spawn runs what the setup built",
+            ),
+            (
+                scan.ordered(&[
+                    &scan.calls("agy_require_supported"),
+                    &scan.calls("agy_repo_read_preamble"),
+                    &setups,
+                    &spawns,
+                ]),
+                "the version gate ahead of every read and write",
+            ),
+            (
+                notice.len() == 1 && scan.ordered(&[&setups, &notice, &spawns]),
+                "the cancel-checked note between the setup and the spawn",
+            ),
+            (
+                discarded.len() == 1
+                    && sweep.len() == 1
+                    && scan.ordered(&[&discarded, &sweep, &setups]),
+                "the discard check and the sweep guard ahead of the setup",
+            ),
+            (
+                early_cancel.len() == 1 && scan.ordered(&[&sweep, &early_cancel, &setups]),
+                "the cancel check after the sweep guard, ahead of the setup",
+            ),
+            (
+                scan.stmts()
+                    .filter(|s| s.text().starts_with("let "))
+                    .iter()
+                    .any(|l| spawns.within(&l).len() == 1),
+                "the spawn is bound by a `let` ahead of the tail",
+            ),
+        ])
+    }
+
+    #[test]
+    fn agy_host_session_spawns_what_its_setup_built() {
+        use crate::source_scan::{appended, flips, open_text, spliced, Kind, Scan};
+        let src = include_str!("agent.rs").replace("\r\n", "\n");
+        let scan = Scan::of_fn("agent.rs", &src, "agy_host_session");
+        let check = |s: &Scan| agy_host_session_shape(s);
+        assert_eq!(check(&scan), Ok(()));
+        let open = open_text(&scan);
+        let stmt_is = |code: &str| scan.stmts().filter(|s| s.is(code)).expect_one().at();
+        let stmt_of = |name: &str| {
+            let call = scan.calls(name).expect_one();
+            scan.stmts()
+                .filter(|s| s.at().start <= call.at().start && call.at().end <= s.at().end)
+                .expect_one()
+                .at()
+        };
+        let arg_of = |name: &str, k: usize| {
+            scan.calls(name)
+                .expect_one()
+                .arg(k)
+                .unwrap_or_else(|| panic!("{name} argument {k}"))
+                .at()
+        };
+        let moved_above = |moved: std::ops::Range<usize>, above: std::ops::Range<usize>| {
+            format!(
+                "{}{}\n    {}{}",
+                &open[..above.start],
+                &open[moved.clone()],
+                &open[above.start..moved.start],
+                &open[moved.end..]
+            )
+        };
+
+        flips(
+            &check,
+            &scan,
+            &moved_above(stmt_of("agy_turn_setup"), stmt_is(AGY_SWEEP)),
+            "the sweep guard moved below the setup",
+            "the discard check and the sweep guard ahead of the setup",
+        );
+        flips(
+            &check,
+            &scan,
+            &moved_above(stmt_of("agy_turn_setup"), stmt_is(AGY_EARLY_CANCEL)),
+            "the cancel check moved below the setup",
+            "the cancel check after the sweep guard, ahead of the setup",
+        );
+        let bound = stmt_of("stream_agent");
+        let tail = scan.stmts().last().expect("the tail").at();
+        let call = scan.calls("stream_agent").expect_one().at();
+        flips(
+            &check,
+            &scan,
+            &spliced(
+                &open,
+                bound.start..tail.end,
+                &format!("{}.await", &open[call]),
+            ),
+            "the spawn turned back into the tail call",
+            "the spawn is bound by a `let` ahead of the tail",
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, stmt_is(AGY_RESUME), ""),
+            "the resume step removed",
+            "the fresh-start decision",
+        );
+        let preamble = stmt_is(AGY_PREAMBLE);
+        let preamble_text = open[preamble.clone()].to_string();
+        let cond = scan
+            .nodes()
+            .kind(Kind::If)
+            .in_range(preamble.clone())
+            .expect_first()
+            .cond()
+            .expect("the preamble's condition")
+            .at();
+        let clause = "the listing on a fresh read-only turn, the anchor on a resumed one";
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, cond, "read_only"),
+            "a preamble on a write turn",
+            clause,
+        );
+        let swapped = preamble_text.replacen("} else if resume {", "} else if !resume {", 1);
+        assert_ne!(swapped, preamble_text);
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, preamble.clone(), &swapped),
+            "the anchor on a fresh turn",
+            clause,
+        );
+        let cut = spliced(&open, preamble.clone(), "");
+        flips(
+            &check,
+            &scan,
+            &appended(scan.label(), &cut, &format!("let _ = \"{preamble_text}\";")),
+            "the preamble only quoted",
+            clause,
+        );
+        let one_line = preamble_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, preamble, &format!("// {one_line}")),
+            "the preamble only commented",
+            clause,
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(
+                &open,
+                stmt_is(AGY_RESUME_ID),
+                "let resume_id = if resume { None } else { native_session_id.as_deref() };",
+            ),
+            "the resume id's arms swapped",
+            "the resume id only on a resumed turn",
+        );
+        let setup_clause = "one setup for the turn's own mode";
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, arg_of("agy_turn_setup", 3), "true"),
+            "every turn read-only",
+            setup_clause,
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, arg_of("agy_turn_setup", 7), "None"),
+            "no git config for a write turn",
+            setup_clause,
+        );
+        let spawn_clause = "the spawn runs what the setup built";
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, arg_of("stream_agent", 5), "&worktree_path"),
+            "the spawn in the worktree",
+            spawn_clause,
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, arg_of("stream_agent", 10), "true"),
+            "the review surface",
+            spawn_clause,
+        );
+        let setup = stmt_of("agy_turn_setup");
+        flips(
+            &check,
+            &scan,
+            &moved_above(setup.clone(), stmt_of("agy_require_supported")),
+            "the setup ahead of the gate",
+            "the version gate ahead of every read and write",
+        );
+        flips(
+            &check,
+            &scan,
+            &moved_above(stmt_is(AGY_NOTICE), setup),
+            "the note ahead of the setup",
+            "the cancel-checked note between the setup and the spawn",
+        );
+    }
+
+    const AGY_SESSION_DISPATCH: &str = "if kind == AgentKind::Antigravity { return Box::pin(agy_host_session(app, cancel.notify.clone(), bin_path, model, system_prompt, user_prompt, worktree_path, session_id, resume, read_only, native_session_id, on_event,)).await; }";
+
+    fn agy_session_dispatch(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        use crate::source_scan::first_failing;
+        let calls = scan.calls("agy_host_session");
+        first_failing(&[
+            (
+                calls.len() == 1 && scan.stmts().filter(|s| s.is(AGY_SESSION_DISPATCH)).len() == 1,
+                "the Antigravity dispatch",
+            ),
+            (
+                scan.ordered(&[
+                    &scan.calls("phase_one_refusal"),
+                    &calls,
+                    &scan.calls("resolve"),
+                ]),
+                "the dispatch between the phase-one refusal and the first resolve",
+            ),
+        ])
+    }
+
+    #[test]
+    fn agy_dispatch_leaves_agent_session_before_the_opencode_block() {
+        use crate::source_scan::{appended, flips, open_text, spliced, Kind, Scan};
+        let src = include_str!("agent.rs").replace("\r\n", "\n");
+        let scan = Scan::of_fn("agent.rs", &src, "agent_session");
+        let check = |s: &Scan| agy_session_dispatch(s);
+        assert_eq!(check(&scan), Ok(()));
+        let open = open_text(&scan);
+        let stmt = scan
+            .stmts()
+            .filter(|s| s.is(AGY_SESSION_DISPATCH))
+            .expect_one()
+            .at();
+        let text = open[stmt.clone()].to_string();
+        let clause = "the Antigravity dispatch";
+        let read_only = scan
+            .calls("agy_host_session")
+            .expect_one()
+            .arg(9)
+            .expect("the read_only argument")
+            .at();
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, read_only, "false"),
+            "every turn a write turn",
+            clause,
+        );
+        let cond = scan
+            .nodes()
+            .kind(Kind::If)
+            .in_range(stmt.clone())
+            .expect_first()
+            .cond()
+            .expect("the dispatch's condition")
+            .at();
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, cond, "kind == AgentKind::Codex"),
+            "the dispatch on another kind",
+            clause,
+        );
+        let cut = spliced(&open, stmt.clone(), "");
+        flips(
+            &check,
+            &scan,
+            &appended(scan.label(), &cut, &format!("let _ = \"{text}\";")),
+            "the dispatch only quoted",
+            clause,
+        );
+        let fresh = scan
+            .stmts()
+            .filter(|s| {
+                s.is("let fresh_start = resume_starts_fresh(kind, container, resume, native_session_id.as_deref());")
+            })
+            .expect_one()
+            .at();
+        let moved = format!(
+            "{}{}{text}\n    {}",
+            &open[..stmt.start],
+            &open[stmt.end..fresh.start],
+            &open[fresh.start..]
+        );
+        flips(
+            &check,
+            &scan,
+            &moved,
+            "the dispatch after the opencode block",
+            "the dispatch between the phase-one refusal and the first resolve",
+        );
+    }
+
+    #[test]
     fn every_agent_kind_owns_a_distinct_cache_slot() {
         let kinds = [
             AgentKind::Claude,
             AgentKind::Codex,
             AgentKind::Copilot,
             AgentKind::Opencode,
+            AgentKind::Antigravity,
         ];
         let mut slots: Vec<usize> = kinds.iter().map(|k| k.slot()).collect();
         assert!(slots.iter().all(|&i| i < RESOLVE_SLOTS));
@@ -9252,6 +11828,7 @@ opencode/x-preview-f-free
             Some(&["help", "config"][..])
         );
         assert_eq!(AgentKind::Opencode.models_args(), Some(&["models"][..]));
+        assert_eq!(AgentKind::Antigravity.models_args(), Some(&["models"][..]));
     }
 
     /// `codex debug models` trimmed to the fields the parser reads plus an unread
@@ -9470,6 +12047,10 @@ opencode/x-preview-f-free
         assert_eq!(
             timed_out.to_string(),
             "GitHub Copilot model catalog timed out after 20s"
+        );
+        assert_eq!(
+            catalog_listing_error(AgentKind::Antigravity, AppError::Timeout(20)).to_string(),
+            "Antigravity model catalog timed out after 20s"
         );
         let other = catalog_listing_error(AgentKind::Codex, AppError::Command("boom".into()));
         assert!(matches!(other, AppError::Command(ref m) if m == "boom"));
@@ -9770,7 +12351,11 @@ opencode/x-preview-f-free
 
     #[test]
     fn host_resume_without_native_id_starts_fresh() {
-        for kind in [AgentKind::Codex, AgentKind::Opencode] {
+        for kind in [
+            AgentKind::Codex,
+            AgentKind::Opencode,
+            AgentKind::Antigravity,
+        ] {
             for container in [false, true] {
                 for native in [None, Some(""), Some("  "), Some("id")] {
                     for resume in [false, true] {
@@ -9792,6 +12377,26 @@ opencode/x-preview-f-free
                 }
             }
         }
+        // A stored Antigravity id agy's argv would refuse counts as missing; the other
+        // kinds keep their ids.
+        for native in [" abc ", "-x", "ab\u{7}c"] {
+            assert!(
+                resume_starts_fresh(AgentKind::Antigravity, false, true, Some(native)),
+                "{native:?}"
+            );
+            for kind in [AgentKind::Codex, AgentKind::Opencode] {
+                assert!(
+                    !resume_starts_fresh(kind, false, true, Some(native)),
+                    "{kind:?} {native:?}"
+                );
+            }
+        }
+        assert!(!resume_starts_fresh(
+            AgentKind::Antigravity,
+            false,
+            true,
+            Some("432879bf-2a4d-4247-80a2-4647c4cb5b01")
+        ));
         let args = opencode_session_args("m", "", true, "", false, false, "C:/wt/gd-session-1");
         assert!(
             !args.iter().any(|a| a == "--session" || a == "--continue"),
@@ -11373,7 +13978,7 @@ opencode/x-preview-f-free
     }
 
     #[tokio::test]
-    async fn agent_effort_levels_is_per_model_for_opencode_only() {
+    async fn agent_effort_levels_is_not_per_model_for_claude_codex_or_copilot() {
         for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::Copilot] {
             for isolation in [None, Some("container".to_string())] {
                 let support = agent_effort_levels(kind, None, "a/b".to_string(), isolation).await;
@@ -12369,8 +14974,9 @@ opencode/x-preview-f-free
 
     #[test]
     fn agent_command_return_is_the_event_or_null() {
-        // `agent_review` / `agent_session` return `Option<ReviewEvent>`, which the TS
-        // mirror reads as `ReviewEvent | null`: Some is the event's own object, None null.
+        // `agent_session` returns `Option<ReviewEvent>` (`agent_review` carries it as
+        // `terminal`), which the TS mirror reads as `ReviewEvent | null`: Some is the
+        // event's own object, None null.
         let done = ReviewEvent::Done {
             text: "body".to_string(),
             is_error: false,
@@ -14425,6 +17031,7 @@ opencode/x-preview-f-free
             AgentKind::Codex,
             AgentKind::Copilot,
             AgentKind::Opencode,
+            AgentKind::Antigravity,
         ];
         let mut rows = 0;
         for kind in kinds {
@@ -14464,7 +17071,7 @@ opencode/x-preview-f-free
                 }
             }
         }
-        assert_eq!(rows, 16);
+        assert_eq!(rows, 20);
     }
 
     #[test]
@@ -14612,8 +17219,9 @@ opencode/x-preview-f-free
 
     #[tokio::test]
     async fn stream_agent_returns_none_only_for_a_cancelled_run() {
-        // The permit is stored before the call, so the cancel arm wins as soon as the
-        // select polls it; the fixture blocks so stdout can't reach EOF first.
+        // The permit is stored before the call, so the run ends before any spawn: at the
+        // stop check, or off Windows at the capture wait when a login-shell capture is in
+        // flight. The fixture blocks, so a spawned run could not reach EOF first either.
         let cancel = Arc::new(Notify::new());
         cancel.notify_one();
         let (bin, args): (&str, Vec<String>) = if cfg!(windows) {
@@ -14657,6 +17265,603 @@ opencode/x-preview-f-free
         assert!(!events
             .iter()
             .any(|e| matches!(e, ReviewEvent::Done { .. } | ReviewEvent::Error { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_permit_stored_before_the_call_ends_every_kind_before_its_spawn() {
+        let dir = std::env::temp_dir();
+        let missing = dir.join(format!("gd-stop-check-missing-{}", std::process::id()));
+        for kind in [
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Copilot,
+            AgentKind::Opencode,
+            AgentKind::Antigravity,
+        ] {
+            let cancel = Arc::new(Notify::new());
+            cancel.notify_one();
+            let sink = collector();
+            let result = stream_agent(
+                cancel,
+                kind,
+                &missing,
+                Vec::new(),
+                String::new(),
+                dir.to_str().expect("utf-8 temp dir"),
+                Duration::from_secs(60),
+                "review",
+                false,
+                None,
+                true,
+                &[],
+                &sink,
+                None,
+            )
+            .await;
+            assert!(matches!(result, Ok(None)), "{kind:?}: {result:?}");
+            assert!(sink.events.into_inner().unwrap().is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_whole_answer_sink_drops_only_deltas_when_asked() {
+        let events = || {
+            vec![
+                ReviewEvent::Status { text: "s".into() },
+                ReviewEvent::Delta { text: "d".into() },
+                ReviewEvent::Tool {
+                    tool: "read".into(),
+                    target: None,
+                },
+                ReviewEvent::Notice {
+                    code: NOTICE_AGY_TOOL_BLOCKED,
+                    text: "n".into(),
+                },
+                ReviewEvent::Done {
+                    text: "t".into(),
+                    is_error: false,
+                    cost_usd: None,
+                },
+                ReviewEvent::error("e"),
+            ]
+        };
+        let kinds = |whole_answer: bool| -> Vec<serde_json::Value> {
+            let inner = collector();
+            let sink = WholeAnswerSink {
+                inner: &inner,
+                whole_answer,
+            };
+            for ev in events() {
+                EventSink::send(&sink, ev);
+            }
+            let sent = inner.events.into_inner().unwrap();
+            sent.iter()
+                .map(|e| serde_json::to_value(e).unwrap()["kind"].clone())
+                .collect()
+        };
+        assert_eq!(
+            kinds(true),
+            ["status", "tool", "notice", "done", "error"].map(serde_json::Value::from)
+        );
+        assert_eq!(
+            kinds(false),
+            ["status", "delta", "tool", "notice", "done", "error"].map(serde_json::Value::from)
+        );
+    }
+
+    #[test]
+    fn the_notice_recorder_keeps_notice_texts_in_order_and_forwards_every_event() {
+        let notice = |text: &str| ReviewEvent::Notice {
+            code: NOTICE_AGY_TOOL_BLOCKED,
+            text: text.into(),
+        };
+        let inner = collector();
+        let recorder = NoticeRecorder::new(&inner);
+        for ev in [
+            ReviewEvent::Status { text: "s".into() },
+            notice("first"),
+            ReviewEvent::Delta { text: "d".into() },
+            ReviewEvent::Tool {
+                tool: "read".into(),
+                target: None,
+            },
+            notice("second"),
+            ReviewEvent::Done {
+                text: "t".into(),
+                is_error: false,
+                cost_usd: None,
+            },
+            ReviewEvent::error("e"),
+        ] {
+            EventSink::send(&recorder, ev);
+        }
+        let outcome = recorder.outcome(None);
+        assert!(outcome.terminal.is_none());
+        assert_eq!(outcome.notices, ["first", "second"]);
+        assert!(recorder.outcome(None).notices.is_empty(), "outcome drains");
+        let sent: Vec<serde_json::Value> = inner
+            .events
+            .into_inner()
+            .unwrap()
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            sent,
+            vec![
+                serde_json::json!({"kind":"status","text":"s"}),
+                serde_json::json!({"kind":"notice","code":NOTICE_AGY_TOOL_BLOCKED,"text":"first"}),
+                serde_json::json!({"kind":"delta","text":"d"}),
+                serde_json::to_value(ReviewEvent::Tool {
+                    tool: "read".into(),
+                    target: None,
+                })
+                .unwrap(),
+                serde_json::json!({"kind":"notice","code":NOTICE_AGY_TOOL_BLOCKED,"text":"second"}),
+                serde_json::json!({"kind":"done","text":"t","isError":false,"costUsd":null}),
+                serde_json::to_value(ReviewEvent::error("e")).unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn review_outcome_wire_shape_keeps_both_keys() {
+        let full = ReviewOutcome {
+            terminal: Some(ReviewEvent::Done {
+                text: "t".into(),
+                is_error: false,
+                cost_usd: None,
+            }),
+            notices: vec!["a".into()],
+        };
+        assert_eq!(
+            serde_json::to_value(&full).unwrap(),
+            serde_json::json!({
+                "terminal": {"kind":"done","text":"t","isError":false,"costUsd":null},
+                "notices": ["a"],
+            })
+        );
+        let empty = ReviewOutcome {
+            terminal: None,
+            notices: vec![],
+        };
+        assert_eq!(
+            serde_json::to_value(&empty).unwrap(),
+            serde_json::json!({"terminal": null, "notices": []})
+        );
+    }
+
+    #[test]
+    fn a_discard_mark_outlives_every_session_turn() {
+        const { assert!(crate::agy::AGY_DISCARD_TTL.as_secs() >= SESSION_TIMEOUT.as_secs() * 2) };
+    }
+
+    // --- Antigravity runs through stream_agent --------------------------------------
+
+    // agy 1.5.32 captures (Windows 10), each `init.tools` cut to two names and every
+    // probe path replaced by a neutral one.
+    const AGY_PLAIN_SUCCESS: &str = r#"{"event":"init","conversation_id":"432879bf-2a4d-4247-80a2-4647c4cb5b01","init":{"cwd":"C:\\repo","tools":["ask_custom_permission","ask_permission"],"permission_mode":"request-review"}}
+{"event":"step_update","step_update":{"conversation_id":"432879bf-2a4d-4247-80a2-4647c4cb5b01","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"432879bf-2a4d-4247-80a2-4647c4cb5b01","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"OK"}}
+{"event":"step_update","step_update":{"conversation_id":"432879bf-2a4d-4247-80a2-4647c4cb5b01","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"\n","duration_seconds":1.3495542999999999,"usage":{"input_tokens":10066,"output_tokens":24,"thinking_tokens":22,"cache_read_tokens":0,"total_tokens":10090}}}
+{"event":"result","result":{"conversation_id":"432879bf-2a4d-4247-80a2-4647c4cb5b01","status":"SUCCESS","response":"OK\n","duration_seconds":1.4511857,"num_turns":1,"usage":{"input_tokens":10066,"output_tokens":24,"thinking_tokens":22,"cache_read_tokens":0,"total_tokens":10090}}}
+"#;
+
+    const AGY_SOFT_DENY: &str = r#"{"event":"step_update","step_update":{"conversation_id":"5d24d28f-b759-4584-bcb6-6360f389725f","step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":2.3794416,"usage":{"input_tokens":10081,"output_tokens":63,"thinking_tokens":17,"cache_read_tokens":0,"total_tokens":10144}}}
+{"event":"step_update","step_update":{"conversation_id":"5d24d28f-b759-4584-bcb6-6360f389725f","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git log --oneline"}}}}
+{"event":"step_update","step_update":{"conversation_id":"5d24d28f-b759-4584-bcb6-6360f389725f","step_index":2,"state":"ERROR","step_type":"tool","tool_name":"run_command","duration_seconds":0.6335426,"tool_info":{"name":"run_command","parameters":{"CommandLine":"git log --oneline"},"error":{"type":"TOOL_ERROR","message":"permission check failed for unsandboxed \"git log --oneline\": user denied permission to run command:\ngit log --oneline\nDo not attempt to circumvent this denial by rephrasing the command, using alternative tools/scripts (e.g. python, sh, curl), or accessing the same target resource. Proceed without performing this action."}}}}
+{"event":"result","result":{"conversation_id":"5d24d28f-b759-4584-bcb6-6360f389725f","status":"SUCCESS","response":"","duration_seconds":2.4609193,"num_turns":1,"usage":{"input_tokens":10081,"output_tokens":63,"thinking_tokens":17,"cache_read_tokens":0,"total_tokens":10144},"denied_actions":[{"action":"command","display_name":"Bash"}]}}
+"#;
+
+    const AGY_BLOCKED_COMMAND: &str = r#"{"event":"init","conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","init":{"cwd":"C:\\repo","tools":["ask_custom_permission","ask_permission"],"permission_mode":"request-review"}}
+{"event":"step_update","step_update":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":1.4327116,"usage":{"input_tokens":10083,"output_tokens":69,"thinking_tokens":29,"cache_read_tokens":0,"total_tokens":10152}}}
+{"event":"step_update","step_update":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git status"}}}}
+{"event":"step_update","step_update":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","step_index":2,"state":"ERROR","step_type":"tool","tool_name":"run_command","duration_seconds":0.0496355,"tool_info":{"name":"run_command","parameters":{"CommandLine":"git status"},"error":{"type":"TOOL_ERROR","message":"permission check failed for unsandboxed \"git status\": Permission denied for unsandboxed(git status). Matches user-configured deny rule."}}}}
+{"event":"step_update","step_update":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"The `run_command` tool f"}}
+{"event":"step_update","step_update":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"ailed with the following"}}
+{"event":"step_update","step_update":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":" error:\n\n```"}}
+{"event":"step_update","step_update":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"text\nEncountered error i"}}
+{"event":"step_update","step_update":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"n tool execution: permission check f"}}
+{"event":"step_update","step_update":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"ailed for unsandboxed \"g"}}
+{"event":"step_update","step_update":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"it status\": Permission denied for unsandboxed(gi"}}
+{"event":"step_update","step_update":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"t status). Matches user-configured deny rule.\n```\n","duration_seconds":1.4803304,"usage":{"input_tokens":2342,"output_tokens":139,"thinking_tokens":84,"cache_read_tokens":7865,"total_tokens":2481}}}
+{"event":"result","result":{"conversation_id":"ce4777fd-f505-4730-bf64-0b575cb6989b","status":"SUCCESS","response":"The `run_command` tool failed with the following error:\n\n```text\nEncountered error in tool execution: permission check failed for unsandboxed \"git status\": Permission denied for unsandboxed(git status). Matches user-configured deny rule.\n```\n","duration_seconds":3.0024352,"num_turns":1,"usage":{"input_tokens":12425,"output_tokens":208,"thinking_tokens":113,"cache_read_tokens":7865,"total_tokens":12633}}}
+"#;
+
+    /// One Antigravity run over a stand-in that prints `stdout` and `stderr` from files in
+    /// its own folder, under a 60 s stream timeout.
+    async fn agy_printed_run(
+        case: &str,
+        kind: AgentKind,
+        stdout: &str,
+        stderr: &str,
+        kill_tree_on_exit: bool,
+    ) -> (AppResult<Option<ReviewEvent>>, Vec<ReviewEvent>) {
+        let sink = collector();
+        let result =
+            agy_printed_run_into(case, kind, stdout, stderr, kill_tree_on_exit, &sink).await;
+        (result, sink.events.into_inner().unwrap())
+    }
+
+    /// `agy_printed_run` sending through the caller's sink.
+    async fn agy_printed_run_into(
+        case: &str,
+        kind: AgentKind,
+        stdout: &str,
+        stderr: &str,
+        kill_tree_on_exit: bool,
+        sink: &dyn EventSink,
+    ) -> AppResult<Option<ReviewEvent>> {
+        let dir = std::env::temp_dir().join(format!("gd-agy-stream-{case}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        std::fs::write(dir.join("out.jsonl"), stdout).expect("fixture stdout");
+        std::fs::write(dir.join("err.txt"), stderr).expect("fixture stderr");
+        let (bin, args): (&str, Vec<String>) = if cfg!(windows) {
+            (
+                "cmd",
+                ["/C", "type", "out.jsonl", "&", "type", "err.txt", "1>&2"]
+                    .map(String::from)
+                    .to_vec(),
+            )
+        } else {
+            (
+                "sh",
+                vec!["-c".into(), "cat out.jsonl; cat err.txt >&2".into()],
+            )
+        };
+        let result = stream_agent(
+            Arc::new(Notify::new()),
+            kind,
+            Path::new(bin),
+            args,
+            String::new(),
+            dir.to_str().expect("utf-8 temp dir"),
+            Duration::from_secs(60),
+            if kill_tree_on_exit {
+                "review"
+            } else {
+                "session"
+            },
+            false,
+            None,
+            kill_tree_on_exit,
+            &[],
+            sink,
+            None,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[tokio::test]
+    async fn a_review_run_returns_its_notice_once_under_the_whole_answer_sink() {
+        let blocked = "A permission rule blocked Antigravity's command step.";
+        for whole_answer in [true, false] {
+            let channel = collector();
+            let recorder = NoticeRecorder::new(&channel);
+            let sink = WholeAnswerSink {
+                inner: &recorder,
+                whole_answer,
+            };
+            let result = agy_printed_run_into(
+                "recorded",
+                AgentKind::Antigravity,
+                AGY_BLOCKED_COMMAND,
+                "",
+                true,
+                &sink,
+            )
+            .await;
+            let terminal = result.expect("the run returns Ok");
+            let expected_terminal = serde_json::to_value(&terminal).unwrap();
+            let outcome = recorder.outcome(terminal);
+            assert_eq!(outcome.notices, vec![blocked.to_string()], "{whole_answer}");
+            assert_eq!(
+                serde_json::to_value(&outcome.terminal).unwrap(),
+                expected_terminal,
+                "{whole_answer}"
+            );
+            let delivered: Vec<String> = channel
+                .events
+                .into_inner()
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e {
+                    ReviewEvent::Notice { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(delivered, vec![blocked.to_string()], "{whole_answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_run_concludes_at_end_of_stream() {
+        let (result, events) =
+            agy_printed_run("done", AgentKind::Antigravity, AGY_PLAIN_SUCCESS, "", true).await;
+        assert!(
+            matches!(&result, Ok(Some(ReviewEvent::Done { is_error: false, text, .. })) if text == "OK\n"),
+            "{result:?}"
+        );
+        let shapes: Vec<serde_json::Value> = events
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .collect();
+        assert_eq!(
+            shapes,
+            vec![
+                serde_json::json!({"kind":"nativeSession","id":"432879bf-2a4d-4247-80a2-4647c4cb5b01"}),
+                serde_json::json!({"kind":"delta","text":"OK"}),
+                serde_json::json!({"kind":"delta","text":"\n"}),
+                serde_json::to_value(result.unwrap().unwrap()).unwrap(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_soft_deny_reaches_the_caller_as_an_error() {
+        let (result, _) =
+            agy_printed_run("deny", AgentKind::Antigravity, AGY_SOFT_DENY, "", true).await;
+        match result {
+            Ok(Some(ReviewEvent::Error { message, .. })) => assert_eq!(
+                message,
+                "Antigravity stopped without an answer: it needed a permission this run does not have (command)."
+            ),
+            other => panic!("an Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_no_result_fallback_filters_agys_stderr() {
+        let advice = "jetski: re-run with --dangerously-skip-permissions\nboom\n";
+        let message = |r: AppResult<Option<ReviewEvent>>| match r {
+            Ok(Some(ReviewEvent::Error { message, .. })) => message,
+            other => panic!("an Error, got {other:?}"),
+        };
+        let (advised, _) =
+            agy_printed_run("noresult", AgentKind::Antigravity, "", advice, true).await;
+        assert_eq!(message(advised), "boom");
+        let (filtered, _) = agy_printed_run(
+            "noresult",
+            AgentKind::Antigravity,
+            "",
+            "jetski: x\nAGY_ERROR: {\"status\":\"X\"}\n",
+            true,
+        )
+        .await;
+        assert_eq!(
+            message(filtered),
+            "The review process ended without producing any output."
+        );
+        let (other_kind, _) =
+            agy_printed_run("noresult", AgentKind::Claude, "", advice, true).await;
+        assert_eq!(
+            message(other_kind),
+            "jetski: re-run with --dangerously-skip-permissions\nboom"
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_surface_follows_the_run_kind() {
+        let is_status = |e: &ReviewEvent| matches!(e, ReviewEvent::Status { .. });
+        let is_notice = |e: &ReviewEvent| matches!(e, ReviewEvent::Notice { .. });
+        let (_, review) = agy_printed_run(
+            "review",
+            AgentKind::Antigravity,
+            AGY_BLOCKED_COMMAND,
+            "",
+            true,
+        )
+        .await;
+        let notes: Vec<serde_json::Value> = review
+            .iter()
+            .filter(|e| is_status(e) || is_notice(e))
+            .map(|e| serde_json::to_value(e).unwrap())
+            .collect();
+        let blocked = "A permission rule blocked Antigravity's command step.";
+        assert_eq!(
+            notes,
+            vec![
+                serde_json::json!({"kind":"status","text":blocked}),
+                serde_json::json!({"kind":"notice","code":NOTICE_AGY_TOOL_BLOCKED,"text":blocked}),
+            ],
+            "{review:?}"
+        );
+        let (_, session) = agy_printed_run(
+            "session",
+            AgentKind::Antigravity,
+            AGY_BLOCKED_COMMAND,
+            "",
+            false,
+        )
+        .await;
+        assert!(
+            session.iter().any(|e| matches!(
+                e,
+                ReviewEvent::Notice { code, .. } if *code == NOTICE_AGY_TOOL_BLOCKED
+            )),
+            "{session:?}"
+        );
+        assert!(!session.iter().any(is_status), "{session:?}");
+    }
+
+    #[test]
+    fn antigravity_notices_keep_their_wire_shape() {
+        for code in [NOTICE_AGY_TOOL_BLOCKED, NOTICE_AGY_AUTO_DENIED] {
+            let notice = ReviewEvent::Notice {
+                code,
+                text: "x".into(),
+            };
+            assert_eq!(
+                serde_json::to_value(&notice).unwrap(),
+                serde_json::json!({"kind":"notice","code":code,"text":"x"})
+            );
+        }
+        assert_eq!(NOTICE_AGY_TOOL_BLOCKED, "agyToolBlocked");
+        assert_eq!(NOTICE_AGY_AUTO_DENIED, "agyAutoDenied");
+        assert_eq!(
+            serde_json::to_value(ReviewEvent::Status { text: "x".into() }).unwrap(),
+            serde_json::json!({"kind":"status","text":"x"})
+        );
+    }
+
+    /// One Antigravity run whose fake CLI prints the plain-success lines while a holder
+    /// keeps both its pipes open, so only the post-result grace can end the read before
+    /// the 60 s stream timeout.
+    async fn agy_grace_run(kill_tree_on_exit: bool) {
+        let kind = if kill_tree_on_exit {
+            "review"
+        } else {
+            "session"
+        };
+        let dir = tree_dir();
+        let holder = Holder::new(dir.path());
+        let (bin, args) = fake_agent(dir.path(), &holder, Keeps::Both, true);
+        std::fs::write(dir.path().join("out.jsonl"), AGY_PLAIN_SUCCESS).expect("write out.jsonl");
+        let sink = collector();
+        let cancel = Arc::new(Notify::new());
+        let mut run = Box::pin(fake_run_as(
+            AgentKind::Antigravity,
+            HANG_GUARD,
+            cancel,
+            &bin,
+            args,
+            dir.path(),
+            kill_tree_on_exit,
+            &sink,
+        ));
+        start_run(&mut run, dir.path(), &holder).await;
+        let_go(dir.path());
+        let result = run.await;
+        assert!(
+            matches!(&result, Ok(Some(ReviewEvent::Done { is_error: false, text, .. })) if text == "OK\n"),
+            "{kind}: expected the result's Done, got {result:?}"
+        );
+        if kill_tree_on_exit {
+            assert!(
+                wait_until(|| !holder.alive(), HANG_GUARD),
+                "{kind}: the holder outlived the run"
+            );
+        } else {
+            assert!(
+                holder.confirm_alive(HANG_GUARD),
+                "{kind}: the read ended through a kill, not the grace"
+            );
+            holder.release();
+            assert!(
+                wait_until(|| !holder.alive(), HANG_GUARD),
+                "{kind}: the released holder never exited"
+            );
+        }
+        remove_when_free(dir);
+    }
+
+    #[tokio::test]
+    async fn antigravity_result_ends_the_read_when_stdout_stays_open() {
+        agy_grace_run(false).await;
+        agy_grace_run(true).await;
+    }
+
+    #[test]
+    fn antigravity_deadline_stands_unless_the_result_was_read() {
+        assert!(deadline_stands(true, false));
+        assert!(!deadline_stands(true, true));
+        assert!(!deadline_stands(false, false));
+        assert!(!deadline_stands(false, true));
+    }
+
+    const AGY_GATE: &str = "deadline_stands(timed_out, agy_result_seen)";
+
+    fn agy_deadline_gate(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        use crate::source_scan::{first_failing, Kind};
+        let gates = scan.calls("deadline_stands");
+        let messages = scan.calls("timeout_message");
+        let holders: Vec<_> = scan
+            .nodes()
+            .kind(Kind::If)
+            .iter()
+            .filter(|i| !messages.within(i).is_empty())
+            .collect();
+        first_failing(&[
+            (
+                gates.len() == 1 && gates.iter().all(|g| g.is(AGY_GATE)),
+                "one deadline gate over `timed_out` and the read result",
+            ),
+            (
+                holders.len() == 1 && holders[0].cond().is_some_and(|c| c.is(AGY_GATE)),
+                "the timed-out return inside that gate",
+            ),
+            (
+                scan.ordered(&[&gates, &scan.calls("agy_conclusion")]),
+                "the conclusion after the gate",
+            ),
+        ])
+    }
+
+    #[test]
+    fn antigravity_timed_out_return_is_gated_on_the_read_result() {
+        use crate::source_scan::{flips, open_text, spliced, Scan};
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "stream_agent");
+        assert_eq!(agy_deadline_gate(&scan), Ok(()));
+        let open = open_text(&scan);
+        let check = |s: &Scan| agy_deadline_gate(s);
+        let gate = scan.calls("deadline_stands").expect_one().at();
+        let first = "one deadline gate over `timed_out` and the read result";
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, gate.clone(), "timed_out"),
+            "gate respelled to bare timed_out",
+            first,
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, gate.clone(), "deadline_stands(timed_out, false)"),
+            "gate's read result respelled false",
+            first,
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(
+                &open,
+                gate.clone(),
+                "deadline_stands(timed_out, agy_result_seen) || timed_out",
+            ),
+            "gate widened",
+            "the timed-out return inside that gate",
+        );
+        let conclusions = scan.calls("agy_conclusion");
+        let conclusion = scan
+            .nodes()
+            .kind(crate::source_scan::Kind::If)
+            .filter(|i| !conclusions.within(i).is_empty())
+            .expect_one()
+            .at();
+        let gate_if = scan
+            .nodes()
+            .kind(crate::source_scan::Kind::If)
+            .filter(|i| i.cond().is_some_and(|c| c.is(AGY_GATE)))
+            .expect_one()
+            .at();
+        let moved = format!(
+            "{}{}\n    {}{}",
+            &open[..gate_if.start],
+            &open[conclusion.clone()],
+            &open[gate_if.start..conclusion.start],
+            &open[conclusion.end..]
+        );
+        flips(
+            &check,
+            &scan,
+            &moved,
+            "conclusion moved before the gate",
+            "the conclusion after the gate",
+        );
     }
 
     // A run's process tree: a fake agent CLI that starts a holder (proc_tree's test
@@ -14757,6 +17962,30 @@ opencode/x-preview-f-free
         kill_tree_on_exit: bool,
         sink: &'a CollectorSink,
     ) -> impl std::future::Future<Output = AppResult<Option<ReviewEvent>>> + 'a {
+        fake_run_as(
+            AgentKind::Claude,
+            Duration::from_secs(600),
+            cancel,
+            bin,
+            args,
+            dir,
+            kill_tree_on_exit,
+            sink,
+        )
+    }
+
+    /// `fake_run` for another kind of CLI, under the given stream timeout.
+    #[allow(clippy::too_many_arguments)]
+    fn fake_run_as<'a>(
+        kind: AgentKind,
+        timeout: Duration,
+        cancel: Arc<Notify>,
+        bin: &'a Path,
+        args: Vec<String>,
+        dir: &'a Path,
+        kill_tree_on_exit: bool,
+        sink: &'a CollectorSink,
+    ) -> impl std::future::Future<Output = AppResult<Option<ReviewEvent>>> + 'a {
         let noun = if kill_tree_on_exit {
             "review"
         } else {
@@ -14764,12 +17993,12 @@ opencode/x-preview-f-free
         };
         stream_agent(
             cancel,
-            AgentKind::Claude,
+            kind,
             bin,
             args,
             String::new(),
             dir.to_str().expect("utf-8 temp dir"),
-            Duration::from_secs(600),
+            timeout,
             noun,
             false,
             None,
@@ -15107,6 +18336,76 @@ opencode/x-preview-f-free
         stripped_fn_body(src, "async fn stream_agent(")
     }
 
+    const DEADLINE_CLAUSE: &str = "the one deadline arm is off once an Antigravity result was read";
+
+    /// The deadline arm sits inside `tokio::select!`, whose body is not parsed into nodes,
+    /// so this reads the stripped text.
+    fn deadline_arm_guarded(body: &str) -> Result<(), String> {
+        let arms = body.matches("_=&mutdeadline").count();
+        if arms == 1 && body.contains("_=&mutdeadline,if!agy_result_seen=>{") {
+            Ok(())
+        } else {
+            Err(format!("{DEADLINE_CLAUSE} ({arms} deadline arms)"))
+        }
+    }
+
+    #[test]
+    fn the_deadline_yields_to_the_post_result_grace() {
+        let body = stream_agent_body(include_str!("agent.rs")).expect("stream_agent's body");
+        assert_eq!(deadline_arm_guarded(&body), Ok(()));
+        let unguarded = body.replacen(",if!agy_result_seen=>{", "=>{", 1);
+        assert_ne!(unguarded, body);
+        assert_eq!(
+            deadline_arm_guarded(&unguarded),
+            Err(format!("{DEADLINE_CLAUSE} (1 deadline arms)"))
+        );
+    }
+
+    const PLATFORM_CLAUSE: &str = "the platform refusal precedes the binary lookup";
+
+    fn platform_refusal_leads(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        let refusals = scan.calls("platform_refusal");
+        let resolves = scan.calls("resolve");
+        let leads = match (refusals.first(), resolves.first()) {
+            (Some(r), Some(l)) => refusals.len() == 1 && r.at().end <= l.at().start,
+            _ => false,
+        };
+        crate::source_scan::first_failing(&[(leads, PLATFORM_CLAUSE)])
+    }
+
+    #[test]
+    fn antigravity_refuses_off_windows_before_any_binary_lookup() {
+        use crate::source_scan::{flips, open_text, Scan};
+        let src = include_str!("agent.rs").replace("\r\n", "\n");
+        for name in ["agent_models", "agent_review", "agy_host_session"] {
+            let scan = Scan::of_fn("agent.rs", &src, name);
+            assert_eq!(platform_refusal_leads(&scan), Ok(()), "{name}");
+            let open = open_text(&scan);
+            let stmt_of = |call: &str| {
+                let call = scan.calls(call).expect_one();
+                scan.stmts()
+                    .filter(|s| s.at().start <= call.at().start && call.at().end <= s.at().end)
+                    .expect_one()
+                    .at()
+            };
+            let (refusal, lookup) = (stmt_of("platform_refusal"), stmt_of("resolve"));
+            let moved = format!(
+                "{}{}\n    {}{}",
+                &open[..refusal.start],
+                &open[refusal.end..lookup.end],
+                &open[refusal.clone()],
+                &open[lookup.end..]
+            );
+            flips(
+                &platform_refusal_leads,
+                &scan,
+                &moved,
+                "refusal moved below the lookup",
+                PLATFORM_CLAUSE,
+            );
+        }
+    }
+
     /// The statement of `body` that starts with `head`, through its `;`, when exactly
     /// one statement does (a statement starts after `;`, `{`, `}` or an attribute's `]`).
     fn sole_statement<'b>(body: &'b str, head: &str) -> Result<&'b str, String> {
@@ -15228,7 +18527,7 @@ opencode/x-preview-f-free
             _ => bad.push(format!("7: no group_killed before the last reap: {span:?}")),
         }
         for (arm, flag) in [
-            ("_=&mutdeadline=>{", "timed_out=true;"),
+            ("_=&mutdeadline,if!agy_result_seen=>{", "timed_out=true;"),
             ("_=cancel.notified()=>{", "cancelled=true;"),
         ] {
             let pinned = format!("{arm}{flag}kill_process_tree(&mutchild,&tree);break;}}");
@@ -15323,7 +18622,7 @@ opencode/x-preview-f-free
         );
         let kill = "kill_process_tree(&mutchild,&tree);break;}";
         for (arm, flag) in [
-            ("_=&mutdeadline=>{", "timed_out=true;"),
+            ("_=&mutdeadline,if!agy_result_seen=>{", "timed_out=true;"),
             ("_=cancel.notified()=>{", "cancelled=true;"),
         ] {
             let whole = format!("{arm}{flag}{kill}");
@@ -15680,6 +18979,11 @@ opencode/x-preview-f-free
                 1,
                 "1 `turn_one_prompt` call(s)",
             ),
+            (
+                "async fn agy_host_session(",
+                1,
+                "1 `turn_one_prompt` call(s)",
+            ),
         ] {
             let count = format!("{calls} `turn_one_prompt` call(s)");
             let pinned = |b: &str| {
@@ -15926,13 +19230,15 @@ opencode/x-preview-f-free
     }
 
     /// Each production `stream_agent` call's fn and run kind, in source order.
-    const RUN_KINDS: [&str; 6] = [
+    const RUN_KINDS: [&str; 8] = [
         "agent_review:true",
         "agent_session:false",
         "agent_session:false",
         "opencode2_review:true",
         "opencode2_host_session:false",
         "opencode2_container_session:false",
+        "agy_review:true",
+        "agy_host_session:false",
     ];
 
     /// stream_agent's run-kind argument (its eleventh) at each production call: reviews
@@ -15997,7 +19303,10 @@ opencode/x-preview-f-free
             );
         }
         let named = |times: usize| {
-            format!("`stream_agent` is named {times} times, not in its definition and 6 calls only")
+            format!(
+                "`stream_agent` is named {times} times, not in its definition and {} calls only",
+                RUN_KINDS.len()
+            )
         };
         // An added or dropped call also moves the name count.
         let extra = format!("{text}\nfn extra() {{\n    stream_agent(a, b, c, d, e, f, g, h, i, None, false, j, k);\n}}\n");
@@ -16007,7 +19316,7 @@ opencode/x-preview-f-free
             run_kind_violations(&extra),
             [
                 format!("the run kinds are {found:?}, expected {RUN_KINDS:?}"),
-                named(8)
+                named(RUN_KINDS.len() + 2)
             ],
             "an extra call"
         );
@@ -16019,12 +19328,16 @@ opencode/x-preview-f-free
             run_kind_violations(&missing),
             [
                 format!("the run kinds are {found:?}, expected {RUN_KINDS:?}"),
-                named(6)
+                named(RUN_KINDS.len())
             ],
             "a missing call"
         );
         let alias = format!("{text}\nfn extra() {{\n    let run = stream_agent;\n}}\n");
-        assert_eq!(run_kind_violations(&alias), [named(8)], "an alias");
+        assert_eq!(
+            run_kind_violations(&alias),
+            [named(RUN_KINDS.len() + 2)],
+            "an alias"
+        );
     }
 
     #[test]

@@ -289,8 +289,8 @@ export function buildReviewTools(ctx: ReviewToolContext): ToolSet {
     const prNumber = ctx.prNumber;
     tools.pull_request_diff = tool({
       description:
-        "The FULL unified diff of this pull request from the forge — beyond any " +
-        "truncation in the review prompt.",
+        "The unified diff of this pull request from the forge, past the review " +
+        "prompt's truncation, up to this tool's size cap.",
       inputSchema: z.object({}),
       execute: async (_input, { abortSignal }) => {
         try {
@@ -444,7 +444,7 @@ export function httpToolStatusLine(toolName: string, input: unknown): string {
   const to = typeof arg.to === "string" ? arg.to : null;
   switch (toolName) {
     case "pull_request_diff":
-      return "Pulling the full PR diff…";
+      return "Pulling the diff…";
     case "read_file":
       return path ? `Reading ${path}…` : "Reading a file…";
     case "grep":
@@ -456,7 +456,7 @@ export function httpToolStatusLine(toolName: string, input: unknown): string {
       return from && to ? `Diffing ${from}..${to}…` : "Diffing revisions…";
     case "get_pull_request":
     case "list_pull_request_comments":
-      return "Reading the PR conversation…";
+      return "Reading the conversation…";
     default:
       return "Working…";
   }

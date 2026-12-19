@@ -329,6 +329,7 @@ describe("the AI review panel", () => {
         phase,
         error: "",
         thoughts: "",
+        notices: [],
         startedAt: 1_700_000_000_000,
         endedAt: undefined,
         recordId: undefined,

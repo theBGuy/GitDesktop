@@ -1,4 +1,6 @@
 import { toast } from "sonner";
+import { providerKind } from "@/lib/ai/agent";
+import { FILES_ON_DISK, READS_REPO_BY_PATH } from "@/lib/ai/agent-capabilities";
 import { createAiClient } from "@/lib/ai/client";
 import { buildAiCommentBody } from "@/lib/ai/comment-branding";
 import { resolveBudgetProfile } from "@/lib/ai/context-budget";
@@ -46,7 +48,8 @@ import {
   tipOf,
 } from "@/lib/git/api";
 import { diffSectionStats } from "@/lib/git/diff-split";
-import { repoKeys } from "@/lib/git/queries";
+import { FULL_OID_RE } from "@/lib/git/oid";
+import { PR_DIFF_MOVED_RECHECK_MS, repoKeys } from "@/lib/git/queries";
 import { repoIdentity } from "@/lib/git/repo-identity";
 import {
   type DiffStatEntry,
@@ -77,9 +80,13 @@ import {
 } from "@/lib/stores/notifications";
 import {
   hasLiveAutomationRun,
+  pinnableHead,
+  REVIEW_HEAD_MOVING,
   type ReviewTarget,
+  readPinnedForgeDiff,
   registerAutomationRun,
   resetReview,
+  reviewPin,
 } from "@/lib/stores/reviews";
 import { errorMessage, invoke } from "@/lib/tauri/invoke";
 import { COLD_START_AUTOMATIONS_OFF } from "@/lib/test-mode";
@@ -819,7 +826,7 @@ async function runOneAction({
       ? cachedPrRef(event.repoPath, event.target.number)
       : undefined;
   // Per-action, so a second mode's run never inherits the first's text or verdict.
-  const progress: RunProgress = { text: "", timedOut: false };
+  const progress: RunProgress = { text: "", timedOut: false, notices: [] };
   // Let-box so the rerun closure carries THIS run's own key (assigned right
   // after registration): a re-run of the fresh row must replace the fresh row,
   // not the stale one it grew from.
@@ -895,6 +902,18 @@ async function runOneAction({
       toast.info(`AI ${label} cancelled.`, { duration: 4000 });
       return;
     }
+    // The forge moved past the head this event named: that head's claim is
+    // released and the newer head is new work, so nothing is recorded as failed.
+    if (result === "head-moved") {
+      releaseClaim();
+      settled.push({ action, code: "head-moved" });
+      await recordProgress();
+      toast.info(
+        `AI ${label} skipped — its head commit changed while it loaded.`,
+      );
+      handle.settle();
+      return;
+    }
     if (result === null || typeof result === "string") {
       const copy = EMPTY_DIFF_COPY[result ?? "empty"];
       releaseClaim();
@@ -908,7 +927,7 @@ async function runOneAction({
       handle.settle(); // no-op run: remove the row as before
       return;
     }
-    const { text, thoughts } = result;
+    const { text, thoughts, notices } = result;
     // Both gates throw BEFORE deliver and persistReviewHistory, so a bad run
     // neither posts a comment nor marks this head covered for pr-sync — it lands
     // in the catch below (failure toast + inbox row with Re-run + released claim).
@@ -941,6 +960,8 @@ async function runOneAction({
       // naming each (owner ruling); the manual panel confirms with the user.
       neutralizeRefs: true,
       text,
+      // A denied or blocked step is disclosed on the posted comment (owner ruling).
+      notices,
     });
     const { resultId, delivered } = await deliver(
       event,
@@ -948,6 +969,7 @@ async function runOneAction({
       body,
       text,
       remoteRef,
+      notices,
     );
     // Seed the review-history store so the next run (manual or auto) builds on these
     // findings and this headSha joins the heads pr-sync treats as covered. Best-effort.
@@ -960,6 +982,8 @@ async function runOneAction({
         thoughts,
         runStartedMs,
         delivered,
+        notices,
+        progress.headSha,
       ).catch(() => undefined);
     }
     // The local PR was deleted mid-run (deliver toasted it), so nothing was
@@ -1009,6 +1033,8 @@ async function runOneAction({
         reviewCfg.model,
         message,
         runStartedMs,
+        progress.notices,
+        progress.headSha,
       )
         .then(() => true)
         .catch(() => false);
@@ -1030,6 +1056,9 @@ async function runOneAction({
         phase: "error",
         error: message,
         timedOut: true,
+        ...(progress.notices.length > 0
+          ? { notices: [...progress.notices] }
+          : {}),
       };
       partialResultId = partial.id;
       keptPartial = await useAutomationResults
@@ -1479,7 +1508,7 @@ export function runAutomationNow(
 
       // The confirm has no deadline, so everything read above is stale by
       // construction. A push while it sat open would have run() claim and persist
-      // the OLD head while `resolveDiff` fetches the provider's CURRENT diff — the
+      // the OLD head while `resolveSnapshot` fetches the provider's CURRENT diff — the
       // review would cover content that no record then marks as covered, leaving the
       // reviewed head eligible for a duplicate paid re-review. A close would slip
       // past the open-state check entirely. Re-read; the SECOND read is what runs.
@@ -1543,6 +1572,8 @@ export function runAutomationNow(
 interface ReviewResult {
   text: string;
   thoughts: string;
+  /** The run's distinct warning sentences, in arrival order (CLI runs only). */
+  notices: string[];
 }
 
 /** The empty-diff outcome's toast tail and history detail, per cause. `empty` is
@@ -1584,79 +1615,182 @@ interface RunProgress {
   text: string;
   /** The backend killed the run at its deadline, rather than the run failing outright. */
   timedOut: boolean;
+  /** The run's distinct warning sentences so far, in arrival order, so a kept
+   *  partial record discloses them too. */
+  notices: string[];
+  /** The commit the run read when the event carried none; set only after a
+   *  successful read, so the saved record names the head the review covered. */
+  headSha?: string;
 }
 
-/** {@link RunReads} keys. The diff names no identity because one instance serves one
- *  pass, whose event is fixed; the review-activity prefix is evicted per action. */
-const DIFF_READ = "diff";
+/** {@link RunReads} keys. The snapshot names no identity because one instance serves
+ *  one pass, whose event is fixed; the review-activity prefix is evicted per action. */
+const SNAPSHOT_READ = "snapshot";
 const EXTERNAL_REVIEWS_READ = "extrev:";
 
-/** The whole unified diff a review event covers, from whichever source can serve
- *  it — every branch here lands unfiltered text that the caller then filters. */
-async function resolveDiff(
-  event: AutomationEvent,
-): Promise<{ text: string; truncated: boolean; files: DiffStatEntry[] }> {
-  if (event.kind === "commit") {
-    return gitCommitDiff(event.repoPath, event.hash, DIFF_MAX_BYTES);
+type EventDiff = { text: string; truncated: boolean; files: DiffStatEntry[] };
+
+/** One pass's diff and the commit it was read at (absent for an unpinned read),
+ *  which every action of the pass reviews, works from and records. */
+interface ReviewSnapshot {
+  diff: EventDiff;
+  head?: string;
+}
+
+/** A forge diff has no numstat, so its file summary comes from the text. */
+const forgeDiff = (text: string): EventDiff => ({
+  text,
+  truncated: false,
+  files: diffSectionStats(text),
+});
+
+/** A remote pull request's diff pinned to one head: the event's when it names
+ *  one in full, the full form a read gives an abbreviated one, else the head a
+ *  fresh read names. A move waits out a replica flipping back, reads the pull
+ *  request again and reads once more; a second move stops the review. An event
+ *  whose head the forge has since replaced answers "head-moved": that head's
+ *  work is gone, the newer head is new work. A failed read pins a full event
+ *  head against the event's base branch, and fails the review for any other
+ *  named head; a read naming no full head reads the diff by number, unchecked. */
+async function forgeSnapshot(
+  repoPath: string,
+  prNumber: number,
+  named: string | undefined,
+  base: string,
+): Promise<ReviewSnapshot | "head-moved"> {
+  // Origin-pinned — the poller is origin-scoped, so this tracks the fork's own PRs.
+  const view = () => forgePrView(repoPath, prNumber, "origin");
+  const recheck = () =>
+    new Promise((resolve) => setTimeout(resolve, PR_DIFF_MOVED_RECHECK_MS));
+  const want = named?.toLowerCase();
+  const fullNamed = want && FULL_OID_RE.test(want) ? named : undefined;
+  const first = await view().then(
+    (pr) => ({ pr, error: undefined }),
+    (error: unknown) => ({ pr: undefined, error }),
+  );
+  let head: string | undefined;
+  let pin: ReturnType<typeof reviewPin>;
+  if (!first.pr) {
+    // A failed read pins a full event head against the event's base branch:
+    // the forge names no base commit then, so the proof rests on the branch.
+    // No unpinned diff is reviewed under any other head the event names.
+    if (!fullNamed || !base) {
+      if (want) throw first.error;
+      const text = await forgePrDiff(repoPath, prNumber, "origin");
+      return { diff: forgeDiff(text), head: undefined };
+    }
+    head = fullNamed;
+    pin = { head, baseRef: base, baseSha: null };
+  } else {
+    head = fullNamed ?? pinnableHead(first.pr);
+    if (!head) {
+      const text = await forgePrDiff(repoPath, prNumber, "origin");
+      return { diff: forgeDiff(text), head: named };
+    }
+    pin = reviewPin(first.pr, head);
+    if (!fullNamed && want && !sameSha(head, want)) {
+      // The only full head read is another commit: a lagging replica or a
+      // push. A read that still names no full form of the event's head stops.
+      await recheck();
+      const fresh = await view().catch(() => undefined);
+      head = fresh && pinnableHead(fresh);
+      if (!fresh || !head || !sameSha(head, want)) return "head-moved";
+      pin = reviewPin(fresh, head);
+    }
   }
-  if (event.kind === "pr-sync" && event.target.type === "remote") {
+  let read = await readPinnedForgeDiff(repoPath, prNumber, "origin", pin);
+  if (read === "moved") {
+    await recheck();
+    // A failed read, or one naming no full head, contradicts nothing.
+    const fresh = await view().catch(() => undefined);
+    const freshHead = fresh && pinnableHead(fresh);
+    if (want && freshHead && !sameSha(freshHead, want)) return "head-moved";
+    if (!want && freshHead) head = freshHead;
+    if (fresh) pin = reviewPin(fresh, head);
+    read = await readPinnedForgeDiff(repoPath, prNumber, "origin", pin);
+    if (read === "moved") throw new Error(REVIEW_HEAD_MOVING);
+  }
+  return { diff: forgeDiff(read.text), head };
+}
+
+/** The whole unified diff a review event covers, read at one commit, from
+ *  whichever source can serve it — every branch here lands unfiltered text that
+ *  the caller then filters. The event's head wins (a pr-sync's full oid when the
+ *  poll abbreviated it); an event naming none pins the head it reads first. */
+async function resolveSnapshot(
+  event: AutomationEvent,
+): Promise<ReviewSnapshot | "head-moved"> {
+  if (event.kind === "commit") {
+    return {
+      diff: await gitCommitDiff(event.repoPath, event.hash, DIFF_MAX_BYTES),
+      head: event.hash,
+    };
+  }
+  const named =
+    (event.kind === "pr-sync" ? event.fetchHeadSha : undefined) ||
+    event.headSha ||
+    undefined;
+  if (event.target.type === "local") {
+    // Local PR targets: both branches are inherently local.
+    const { repoPath, base, head } = event;
+    const tip =
+      named ??
+      (await gitBranchTips(repoPath, [head])
+        .then((tips) => tipOf(tips, head))
+        .catch(() => undefined));
+    return {
+      diff: await gitBranchDiff(repoPath, base, tip ?? head, DIFF_MAX_BYTES),
+      head: tip,
+    };
+  }
+  if (event.kind === "pr-sync") {
     // Remote pr-sync comes from the provider-neutral head-OID poll: no local base/head
-    // branch, and the head may not be local (fork / pushed elsewhere). Use the provider's
-    // PR diff; it has no numstat, so derive the file summary from the diff text.
-    // Origin-pinned — the poller is origin-scoped, so this tracks the fork's own PRs.
-    const text = await forgePrDiff(
+    // branch, and the head may not be local (fork / pushed elsewhere).
+    return forgeSnapshot(
       event.repoPath,
       event.target.number,
-      "origin",
+      named,
+      event.base,
     );
-    return { text, truncated: false, files: diffSectionStats(text) };
   }
-  if (event.target.type === "remote") {
-    // Remote pr-open: the local branches are only a shortcut (they carry numstat) and
-    // are trusted ONLY when provably fresh — a stale-but-present local ref returns a
-    // clean but WRONG diff, which is worse than the unfetched-head case that merely
-    // throws. Head freshness is the event's headSha against the local tip; the poll
-    // payload carries no base OID, so the base's own upstream tracking is the
-    // strongest local signal there is. Everything unverifiable — no headSha, an
-    // unfetched or moved head, a base that is untracked/gone/diverged, a probe that
-    // throws, or an empty local diff (inconclusive for a remote target) — reads the
-    // provider's PR diff, the source of truth this review needs for delivery anyway.
-    // Deliberately no fetch: a review must not mutate refs, and it would still race.
-    // Hoisted: the narrowing to the remote target doesn't flow into the closures.
-    const prNumber = event.target.number;
-    const { repoPath, base, head } = event;
-    const headSha = event.headSha ?? "";
-    // Origin-pinned — the poller is origin-scoped, so this tracks the fork's own PRs.
-    const providerDiff = async () => {
-      const text = await forgePrDiff(repoPath, prNumber, "origin");
-      return { text, truncated: false, files: diffSectionStats(text) };
-    };
-    const localRefsFresh = async (): Promise<boolean> => {
-      // Short-circuit before the probes: with no head sha the answer is false
-      // and the two IPC round-trips would be wasted.
-      if (!headSha) return false;
-      try {
-        const [tips, branches] = await Promise.all([
-          gitBranchTips(repoPath, [head]),
-          gitBranches(repoPath),
-        ]);
-        return refsFresh(tips, branches, headSha, base, head, sameSha);
-      } catch {
-        return false;
-      }
-    };
-    if (!(await localRefsFresh())) return providerDiff();
-    const local = await gitBranchDiff(
-      repoPath,
-      base,
-      head,
-      DIFF_MAX_BYTES,
-    ).catch(() => null);
-    if (!local || !local.text.trim()) return providerDiff();
-    return local;
-  }
-  // Local PR targets: both branches are inherently local.
-  return gitBranchDiff(event.repoPath, event.base, event.head, DIFF_MAX_BYTES);
+  // Remote pr-open: the local branches are only a shortcut (they carry numstat) and
+  // are trusted ONLY when provably fresh — a stale-but-present local ref returns a
+  // clean but WRONG diff, which is worse than the unfetched-head case that merely
+  // throws. Head freshness is the event's headSha against the local tip; the poll
+  // payload carries no base OID, so the base's own upstream tracking is the
+  // strongest local signal there is. Everything unverifiable — no headSha, an
+  // unfetched or moved head, a base that is untracked/gone/diverged, a probe that
+  // throws, or an empty local diff (inconclusive for a remote target) — reads the
+  // provider's PR diff, the source of truth this review needs for delivery anyway.
+  // Deliberately no fetch: a review must not mutate refs, and it would still race.
+  // Hoisted: the narrowing to the remote target doesn't flow into the closures.
+  const prNumber = event.target.number;
+  const { repoPath, base, head } = event;
+  const providerDiff = () => forgeSnapshot(repoPath, prNumber, named, base);
+  const localRefsFresh = async (): Promise<boolean> => {
+    // Short-circuit before the probes: with no head sha the answer is false
+    // and the two IPC round-trips would be wasted.
+    if (!named) return false;
+    try {
+      const [tips, branches] = await Promise.all([
+        gitBranchTips(repoPath, [head]),
+        gitBranches(repoPath),
+      ]);
+      return refsFresh(tips, branches, named, base, head, sameSha);
+    } catch {
+      return false;
+    }
+  };
+  if (!named || !(await localRefsFresh())) return providerDiff();
+  // Pinned to the event's head, which the freshness check found at the tip.
+  const local = await gitBranchDiff(
+    repoPath,
+    base,
+    named,
+    DIFF_MAX_BYTES,
+  ).catch(() => null);
+  if (!local || !local.text.trim()) return providerDiff();
+  return { diff: local, head: named };
 }
 
 /**
@@ -1677,20 +1811,26 @@ async function generateReviewText(
   onCliId: (id: string) => void,
   progress: RunProgress,
   reads: RunReads,
-): Promise<ReviewResult | EmptyDiffCause | null> {
+): Promise<ReviewResult | EmptyDiffCause | "head-moved" | null> {
   // Independent of each other, and the settings are only needed by the filter
   // below (the budget profile reuses the same read) — so they resolve alongside
-  // the diff rather than in front of it. The raw diff is shared across the pass;
-  // each action filters it with its own patterns below.
-  const [diff, appSettings] = await Promise.all([
-    reads.share(DIFF_READ, () => resolveDiff(event)),
+  // the diff rather than in front of it. The raw diff and the commit it was read
+  // at are shared across the pass, so every action reviews and records the same
+  // commit; each action filters the diff with its own patterns below.
+  const [snapshot, appSettings] = await Promise.all([
+    reads.share(SNAPSHOT_READ, () => resolveSnapshot(event)),
     loadSettings(),
   ]);
+  if (snapshot === "head-moved") return snapshot;
+  const { diff } = snapshot;
+  // The record keeps the event's head when it names one, else the head read here.
+  if (event.kind !== "commit" && !event.headSha && snapshot.head)
+    progress.headSha = snapshot.head;
   if (!diff.text.trim()) return null;
   // Cancelled while the diff loaded — don't start the model.
   if (signal.aborted) return null;
   // An automated review is agentic only when the toggle is on AND the provider is
-  // a CLI one: `runCliStream` honors `cliRepoAware` with a detached worktree, but
+  // a CLI one: `runCliStream` gives a reading run a detached worktree, but
   // an automated HTTP review gets no MCP tools and no tool loop, so it can only
   // ever see the diff we hand it.
   const agenticRun = Boolean(ai.cliRepoAware) && isCliProvider(ai.provider);
@@ -1699,7 +1839,7 @@ async function generateReviewText(
     : await aiExcludePatterns(event.repoPath, appSettings.aiIgnorePatterns);
   if (signal.aborted) return null;
 
-  // One filter for every resolution path in `resolveDiff`: each lands a whole
+  // One filter for every resolution path in `resolveSnapshot`: each lands a whole
   // unified diff here, and only `gitBranchDiff` could have excluded server-side.
   const filtered = await filterDiffByAiIgnore({
     repoPath: event.repoPath,
@@ -1723,7 +1863,7 @@ async function generateReviewText(
           event.target.type,
           targetRef(event),
           mode,
-          event.headSha,
+          event.headSha || snapshot.head,
           excludePatterns,
         );
   if (signal.aborted) return null;
@@ -1807,7 +1947,7 @@ async function generateReviewText(
           event.repoPath,
           "remote",
           targetRef(event),
-          event.headSha,
+          event.headSha || snapshot.head,
           false,
           provider,
           { budgetChars: budgetProfile.externalCharBudget, reviews },
@@ -1851,6 +1991,26 @@ async function generateReviewText(
       ? { body: "", bodyState: undefined }
       : reviewBody(event.body, fetchedBody);
 
+  // The commit a CLI run that reads the repository reads its files at: the
+  // snapshot's, so the workspace holds the commit the diff was read at. Never
+  // written back to the event, so a replayed event reads again; a run without
+  // one stops in the stream.
+  const cliHeadSha = snapshot.head;
+  // What the agentic run can do, from the same capability tables the interactive
+  // review reads. An automated run attaches no MCP tools and no HTTP tool loop.
+  const kind = providerKind(ai.provider);
+  const agentic = agenticRun
+    ? {
+        filesOnDisk: Boolean(kind && cliHeadSha && FILES_ON_DISK[kind]),
+        readsRepoByPath: Boolean(
+          kind && cliHeadSha && READS_REPO_BY_PATH[kind],
+        ),
+        mcpTools: false,
+        httpTools: false,
+        prNumber: remoteNumber === undefined ? undefined : String(remoteNumber),
+      }
+    : undefined;
+
   const { system, prompt } = buildReviewPrompt(
     {
       title: event.title,
@@ -1879,6 +2039,7 @@ async function generateReviewText(
       ...external,
       ...notes,
       ...docs,
+      agentic,
     },
     mode,
   );
@@ -1887,6 +2048,7 @@ async function generateReviewText(
   // route them the same way the interactive review does.
   if (isCliProvider(ai.provider)) {
     let thoughts = "";
+    const { notices } = progress;
     await runCliStream({
       ai,
       system,
@@ -1894,12 +2056,8 @@ async function generateReviewText(
       repoPath: event.repoPath,
       // Read the reviewed commit / PR-head's files in a worktree, not whatever
       // branch happens to be checked out.
-      headSha:
-        event.kind === "commit"
-          ? event.hash
-          : event.kind === "pr-sync"
-            ? (event.fetchHeadSha ?? event.headSha)
-            : event.headSha,
+      headSha: cliHeadSha,
+      requireHead: true,
       // The user's Review-timeout override (null = the backend's tier defaults).
       timeoutSecs: reviewTimeoutSecs(appSettings.reviewTimeout),
       timeoutConfigurable: true,
@@ -1922,8 +2080,12 @@ async function generateReviewText(
         progress.timedOut = true;
       },
       isCancelled: () => signal.aborted,
+      // Distinct sentences, as the review panel keeps them.
+      onNotice: (n) => {
+        if (!notices.includes(n)) notices.push(n);
+      },
     });
-    return { text: progress.text, thoughts };
+    return { text: progress.text, thoughts, notices };
   }
 
   const client = await createAiClient(ai);
@@ -1939,8 +2101,8 @@ async function generateReviewText(
   })) {
     buffer += chunk;
   }
-  // The plain HTTP text path has no tool narration.
-  return { text: buffer, thoughts: "" };
+  // The plain HTTP text path has no tool narration and no notices.
+  return { text: buffer, thoughts: "", notices: [] };
 }
 
 /** Delivers one finished review to wherever its event's output belongs. `resultId` is
@@ -1954,8 +2116,16 @@ async function deliver(
   body: string,
   rawText: string,
   remoteRef: string | undefined,
+  /** The run's distinct warning sentences: any turns every arm's toast, inbox row
+   *  and OS notification to a warning saying it was posted with warnings. */
+  notices: readonly string[],
 ): Promise<{ resultId?: string; delivered: boolean }> {
   const label = modeLabel(mode);
+  const warned = notices.length > 0;
+  const withWarnings = warned ? " with warnings" : "";
+  const tone = warned ? "warning" : "success";
+  const announce = (...args: Parameters<typeof toast.success>) =>
+    warned ? toast.warning(...args) : toast.success(...args);
 
   if (event.kind === "commit") {
     // Commits have no comment surface — the results store is this review's only
@@ -1970,6 +2140,7 @@ async function deliver(
       text: rawText,
       createdAt: new Date().toISOString(),
       hash: event.hash,
+      ...(warned ? { notices: [...notices] } : {}),
     };
     // The session insert is synchronous; only the durable write is awaited, and a
     // store failure must never break delivery (the toast still opens the result).
@@ -1977,7 +2148,7 @@ async function deliver(
       .getState()
       .add(result)
       .catch(() => undefined);
-    toast.success(`AI ${label} of ${event.hash.slice(0, 7)} ready`, {
+    announce(`AI ${label} of ${event.hash.slice(0, 7)} ready${withWarnings}`, {
       duration: 15_000,
       action: {
         label: "View",
@@ -1993,8 +2164,8 @@ async function deliver(
       source: "automations",
       row: {
         kind: "review-ready",
-        tone: "success",
-        title: `AI ${label} of ${event.hash.slice(0, 7)} ready`,
+        tone,
+        title: `AI ${label} of ${event.hash.slice(0, 7)} ready${withWarnings}`,
         subtitle: event.title,
         repoPath: event.repoPath,
         repoName: repoNameFromPath(event.repoPath),
@@ -2002,7 +2173,7 @@ async function deliver(
         dedupeKey: `automation-review:${event.repoPath}:commit:${event.hash}:${mode}`,
       },
       os: {
-        title: `AI ${label} ready`,
+        title: `AI ${label} ready${withWarnings}`,
         body: `${event.hash.slice(0, 7)} — ${event.title}`,
         focus: "unfocused",
       },
@@ -2035,13 +2206,13 @@ async function deliver(
     });
     const prNumber = event.target.number;
     const ref = remoteRef ?? cachedPrRef(event.repoPath, prNumber);
-    toast.success(`AI ${label} posted on ${ref}`);
+    announce(`AI ${label} posted on ${ref}${withWarnings}`);
     emitNotification({
       source: "automations",
       row: {
         kind: "review-posted",
-        tone: "success",
-        title: `AI ${label} posted on ${ref}`,
+        tone,
+        title: `AI ${label} posted on ${ref}${withWarnings}`,
         subtitle: `"${event.title}"`,
         repoPath: event.repoPath,
         repoName: repoNameFromPath(event.repoPath),
@@ -2056,7 +2227,7 @@ async function deliver(
         dedupeKey: `automation-review:${event.repoPath}:remote:origin:${prNumber}:${mode}`,
       },
       os: {
-        title: `AI ${label} posted on ${ref}`,
+        title: `AI ${label} posted on ${ref}${withWarnings}`,
         body: event.title,
         focus: "unfocused",
       },
@@ -2087,20 +2258,20 @@ async function deliver(
   await queryClient.invalidateQueries({
     queryKey: ["local-prs", event.repoPath],
   });
-  toast.success(`AI ${label} added to "${pr.title}"`);
+  announce(`AI ${label} added to "${pr.title}"${withWarnings}`);
   emitNotification({
     source: "automations",
     row: {
       kind: "review-posted",
-      tone: "success",
-      title: `AI ${label} added to "${pr.title}"`,
+      tone,
+      title: `AI ${label} added to "${pr.title}"${withWarnings}`,
       repoPath: event.repoPath,
       repoName: repoNameFromPath(event.repoPath),
       target: { type: "pr", kind: "local", ref: targetId, lens: "origin" },
       dedupeKey: `automation-review:${event.repoPath}:local:origin:${targetId}:${mode}`,
     },
     os: {
-      title: `AI ${label} finished`,
+      title: `AI ${label} finished${withWarnings}`,
       body: `Local PR "${pr.title}"`,
       focus: "unfocused",
     },
@@ -2125,6 +2296,10 @@ async function persistReviewHistory(
   /** deliver() actually posted the comment — only then is the record stamped
    *  posted, so its history row never claims a comment that didn't land. */
   delivered: boolean,
+  /** The run's distinct warning sentences; omitted from the record when none. */
+  notices: readonly string[],
+  /** The head the run read when the event carried none; an event head wins. */
+  readHead: string | undefined,
 ): Promise<void> {
   if (!text.trim()) return;
   const kind = event.target.type;
@@ -2142,10 +2317,11 @@ async function persistReviewHistory(
     title: event.title,
     text,
     ...(thoughts.trim() ? { thoughts } : {}),
-    headSha: event.headSha ?? "",
+    headSha: event.headSha || readHead || "",
     startedAt: startedAtMs,
     finishedAt: now,
     ...(delivered ? { postedAt: now } : {}),
+    ...(notices.length > 0 ? { notices: [...notices] } : {}),
   });
   await queryClient.invalidateQueries({
     queryKey: reviewHistoryKey(event.repoPath, "origin", kind, ref),
@@ -2169,6 +2345,10 @@ async function persistPartialReviewHistory(
   /** The failure reason shown with the kept output. */
   error: string,
   startedAtMs: number,
+  /** The run's distinct warning sentences; omitted from the record when none. */
+  notices: readonly string[],
+  /** The head the run read when the event carried none; an event head wins. */
+  readHead: string | undefined,
 ): Promise<void> {
   if (!text.trim()) return;
   const kind = event.target.type;
@@ -2187,9 +2367,10 @@ async function persistPartialReviewHistory(
     phase: "error",
     error,
     timedOut: true,
-    headSha: event.headSha ?? "",
+    headSha: event.headSha || readHead || "",
     startedAt: startedAtMs,
     finishedAt: Date.now(),
+    ...(notices.length > 0 ? { notices: [...notices] } : {}),
   });
   await Promise.all([
     queryClient.invalidateQueries({

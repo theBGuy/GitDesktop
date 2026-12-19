@@ -5,6 +5,7 @@ import {
   markSwapStop,
   useConfirmSwapFocus,
 } from "@/components/confirm-swap-focus";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -15,6 +16,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import type { AgentKind } from "@/lib/ai/agent";
+import {
+  CONTAINER_BLOCKED_FALLBACK,
+  CONTAINER_BLOCKED_REASON,
+  CONTAINER_CAPABLE,
+} from "@/lib/ai/agent-capabilities";
 import { formatUsd, type RunCostEstimate } from "@/lib/ai/cost";
 import { useEffortControl } from "@/lib/ai/effort-levels";
 import {
@@ -40,6 +46,12 @@ export interface EnsembleArm {
 // ceiling (cost climbs linearly and review gets unwieldy past that).
 const MIN_ARMS = 2;
 const MAX_ARMS = 5;
+
+/** The cost notes the summary line adds when any arm runs that agent, in this order. */
+const ARM_NOTES: Partial<Record<AgentKind, string>> = {
+  copilot: " · Copilot arms are premium requests",
+  antigravity: " · Antigravity arms use your weekly Antigravity quota",
+};
 
 /**
  * Sets up and confirms a best-of-N run: one editable arm per agent (its own
@@ -139,18 +151,31 @@ function EnsembleArms({
 
   const { perSession, sampleSize } = estimate;
   const total = perSession != null ? perSession * arms.length : null;
-  const usesCopilot = arms.some((a) => a.agent === "copilot");
+  const armNotes = Object.entries(ARM_NOTES)
+    .filter(([agent]) => arms.some((a) => a.agent === agent))
+    .map(([, note]) => note)
+    .join("");
 
-  // Warn per arm, never block: a stale image can legitimately carry MORE agents
-  // than the saved config lists, and the backend rejects turn 1 anyway.
-  const missingFromImage = (agent: AgentKind) =>
-    imageAgents !== undefined && !imageAgents.includes(agent);
+  // An agent that can't run in a container blocks its arm. A missing image agent
+  // only warns: a stale image can legitimately carry MORE agents than the saved
+  // config lists, and the backend rejects turn 1 anyway.
+  const containerBlocked = (agent: AgentKind) =>
+    isolation === "container" && !CONTAINER_CAPABLE[agent];
+  const armNotice = (agent: AgentKind): string | null => {
+    if (containerBlocked(agent))
+      return CONTAINER_BLOCKED_REASON[agent] ?? CONTAINER_BLOCKED_FALLBACK;
+    if (imageAgents !== undefined && !imageAgents.includes(agent))
+      return imageMissingAgentText(agent);
+    return null;
+  };
+  // Run names the first blocked arm in display order.
+  const firstBlocked = arms.find((a) => containerBlocked(a.agent));
+  const runBlocked = firstBlocked !== undefined;
   const missingSummary = arms
-    .map((arm, i) =>
-      missingFromImage(arm.agent)
-        ? `Arm ${i + 1}: ${imageMissingAgentText(arm.agent)}`
-        : "",
-    )
+    .map((arm, i) => {
+      const notice = armNotice(arm.agent);
+      return notice ? `Arm ${i + 1}: ${notice}` : "";
+    })
     .filter(Boolean)
     .join(" ");
   // Content already present when a live region enters the a11y tree is never
@@ -175,7 +200,7 @@ function EnsembleArms({
             isolation={isolation}
             canRemove={arms.length > MIN_ARMS}
             removeRef={swapFocus(arm.key)}
-            missingFromImage={missingFromImage(arm.agent)}
+            notice={armNotice(arm.agent)}
             onPatch={(patch) => patchArm(i, patch)}
             onRemove={() => removeArm(i)}
           />
@@ -207,7 +232,7 @@ function EnsembleArms({
           ) : (
             <>{arms.length} agents, each billed separately</>
           )}
-          {usesCopilot && " · Copilot arms are premium requests"}
+          {armNotes}
         </p>
       </div>
 
@@ -215,7 +240,14 @@ function EnsembleArms({
         <Button variant="outline" onClick={onCancel}>
           Cancel
         </Button>
-        <Button
+        <DisabledReasonButton
+          disabled={runBlocked}
+          reason={
+            firstBlocked
+              ? (CONTAINER_BLOCKED_REASON[firstBlocked.agent] ??
+                CONTAINER_BLOCKED_FALLBACK)
+              : null
+          }
           onClick={() =>
             onRun(
               arms.map((a) => ({
@@ -227,7 +259,7 @@ function EnsembleArms({
           }
         >
           Run {arms.length} agents
-        </Button>
+        </DisabledReasonButton>
       </DialogFooter>
     </>
   );
@@ -242,7 +274,7 @@ function EnsembleArmRow({
   isolation,
   canRemove,
   removeRef,
-  missingFromImage,
+  notice,
   onPatch,
   onRemove,
 }: {
@@ -251,7 +283,8 @@ function EnsembleArmRow({
   isolation: Isolation | null;
   canRemove: boolean;
   removeRef: ReturnType<ReturnType<typeof useConfirmSwapFocus>>;
-  missingFromImage: boolean;
+  /** The arm's own warning line (a container block or a missing image agent). */
+  notice: string | null;
   onPatch: (patch: Partial<EnsembleArm>) => void;
   onRemove: () => void;
 }) {
@@ -301,7 +334,7 @@ function EnsembleArmRow({
       >
         <XIcon />
       </Button>
-      {missingFromImage && (
+      {notice && (
         // `basis-full` wraps the line under the row's controls; the text
         // carries the meaning, the token only tones it.
         <p className="flex basis-full items-center gap-1.5 text-[11px] text-warning">
@@ -310,7 +343,7 @@ function EnsembleArmRow({
             className="size-3.5 shrink-0"
             aria-hidden
           />
-          {imageMissingAgentText(arm.agent)}
+          {notice}
         </p>
       )}
       {control.line && (

@@ -982,7 +982,7 @@ export const capabilities: Capability[] = [
     group: "AI · generate & review",
     ai: true,
     label:
-      "Agentic review — reads the full diff, files, search & history, read-only",
+      "Agentic review — reads past the prompt's diff cut, plus files, search & history, read-only (Codex and Antigravity reviews reach less)",
   },
   {
     group: "AI · generate & review",
@@ -1017,7 +1017,7 @@ export const capabilities: Capability[] = [
     group: "AI · generate & review",
     ai: true,
     label:
-      "AI ignore patterns — .gitignore syntax, keeping chosen files out of generation and non-agentic reviews",
+      "AI ignore patterns — .gitignore syntax, keeping chosen files out of generation and non-agentic reviews (Codex reviews read the repository either way)",
   },
   {
     group: "AI · generate & review",
@@ -1088,7 +1088,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Delegate a task to a Claude, Codex, Copilot or opencode agent — searchable model picker (live opencode, Codex and Copilot catalogs), any typed id accepted",
+      "Delegate a task to a Claude, Codex, Copilot, opencode or Antigravity agent (Antigravity on Windows) — searchable model picker (live opencode, Codex, Copilot and Antigravity catalogs), any typed id accepted (on Antigravity, one without spaces or a leading dash)",
     highlight: true,
   },
   {
@@ -1117,7 +1117,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Run agents in a Docker/Podman sandbox (opt-in), per session or by default",
+      "Run agents in a Docker/Podman sandbox (opt-in), per session or by default (every agent but Antigravity)",
   },
   {
     group: "AI · agents & sessions",
@@ -1168,7 +1168,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Slash commands & Agent Skills in the agent composer — project and global, the shared .agents/skills folder included",
+      "Slash commands & Agent Skills in the agent composer — project and global, the shared .agents/skills folder included (Antigravity reads the project's .agents/skills only)",
   },
 
   // — AI · MCP & providers —
@@ -1199,7 +1199,8 @@ export const capabilities: Capability[] = [
   {
     group: "AI · MCP & providers",
     ai: true,
-    label: "Bring your own MCP servers, opted in per session",
+    label:
+      "Bring your own MCP servers, opted in per session (Codex in container sessions only, not Antigravity)",
   },
   {
     group: "AI · MCP & providers",
@@ -1217,6 +1218,12 @@ export const capabilities: Capability[] = [
     ai: true,
     label:
       "opencode with no API key or sign-in, on the free models in its hosted catalog (agent sessions & reviews)",
+  },
+  {
+    group: "AI · MCP & providers",
+    ai: true,
+    label:
+      "Google Antigravity CLI with no API key, through your Google account (Windows, agy 1.5.20 or newer) — generation, reviews, agent sessions, Plan & Research; effort follows the model",
   },
   {
     group: "AI · MCP & providers",

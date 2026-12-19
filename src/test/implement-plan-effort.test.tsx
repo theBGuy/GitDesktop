@@ -161,3 +161,68 @@ describe("Implement popover effort", () => {
     expect(mixed()).toEqual([]);
   });
 });
+
+describe("Implement popover with an agent that can't run in a container", () => {
+  const HELD =
+    'Antigravity runs on this computer only. Turn off "Run agent sessions in an isolated container" in Settings → AI.';
+  const agy = { ...run, agent: "antigravity", model: "" } as PlanRun;
+  const startButton = () =>
+    screen.getByRole("button", { name: "Start session" });
+  const popup = () => screen.queryByRole("dialog");
+
+  beforeEach(() =>
+    listMock.mockResolvedValue({ perModel: false, levels: [], reason: null }),
+  );
+
+  it("Antigravity with Settings on Container holds Start session and says why", async () => {
+    const { user } = setup({ agentIsolation: "container" }, agy);
+    await open(user);
+    const button = startButton();
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAccessibleDescription(HELD);
+    button.focus();
+    expect(button).toHaveFocus();
+  });
+
+  it("a held Start starts nothing", async () => {
+    const { start, user } = setup({ agentIsolation: "container" }, agy);
+    await open(user);
+    const button = startButton();
+    await user.click(button);
+    button.focus();
+    await user.keyboard("{Enter}");
+    expect(start).not.toHaveBeenCalled();
+    expect(popup()).not.toBeNull();
+    expect(startButton()).toBeInTheDocument();
+  });
+
+  it("picking Claude releases Start", async () => {
+    const { start, user } = setup({ agentIsolation: "container" }, agy);
+    await open(user);
+    expect(startButton()).toHaveAttribute("aria-disabled", "true");
+    await user.click(screen.getAllByRole("combobox", { name: "Agent" })[0]);
+    await user.click(await screen.findByRole("option", { name: "Claude" }));
+    await waitFor(() =>
+      expect(startButton()).not.toHaveAttribute("aria-disabled"),
+    );
+    expect(startButton()).not.toHaveAccessibleDescription();
+    await user.click(startButton());
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
+  it("Worktree holds nothing", async () => {
+    const { start, user } = setup({ agentIsolation: "worktree" }, agy);
+    await open(user);
+    expect(startButton()).not.toHaveAttribute("aria-disabled");
+    await user.click(startButton());
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
+  it("settings not yet resolved hold nothing", async () => {
+    const { start, user } = setup(undefined, agy);
+    await open(user);
+    expect(startButton()).not.toHaveAttribute("aria-disabled");
+    await user.click(startButton());
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+});

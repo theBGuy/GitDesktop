@@ -417,6 +417,11 @@ fn command_dirs(agent: &str, repo: &Path, home: Option<&Path>) -> Vec<(PathBuf, 
 fn skill_dirs(agent: &str, repo: &Path, home: Option<&Path>) -> Vec<(PathBuf, String)> {
     let mut dirs: Vec<(PathBuf, String)> = Vec::new();
     dirs.push((repo.join(".agents").join("skills"), "project".to_string()));
+    // Antigravity runs under a home of its own, so no global folder reaches it, and its
+    // reading of project `.claude/skills` is unmeasured.
+    if agent == "antigravity" {
+        return dirs;
+    }
     match agent {
         "opencode" => dirs.push((repo.join(".opencode").join("skills"), "project".to_string())),
         "copilot" => dirs.push((repo.join(".github").join("skills"), "project".to_string())),
@@ -578,6 +583,42 @@ mod tests {
         assert_eq!(meta.name, "writing-guidelines");
         assert_eq!(meta.description, "Review docs");
         assert_eq!(meta.argument_hint, "<file>");
+    }
+
+    /// The skill names the walk lists for `agent` over a repo and home holding one skill in
+    /// each of project `.agents/skills`, project `.claude/skills` and global
+    /// `.agents/skills`.
+    fn skill_names_for(agent: &str) -> Vec<String> {
+        let repo = tempfile::tempdir().expect("repo");
+        let home = tempfile::tempdir().expect("home");
+        for (root, store, name) in [
+            (repo.path(), ".agents", "project-agents"),
+            (repo.path(), ".claude", "project-claude"),
+            (home.path(), ".agents", "global-agents"),
+        ] {
+            let dir = root.join(store).join("skills").join(name);
+            std::fs::create_dir_all(&dir).expect("skill folder");
+            std::fs::write(dir.join("SKILL.md"), "---\ndescription: D\n---\nBody\n")
+                .expect("SKILL.md");
+        }
+        let repo_path = repo.path().to_str().expect("a Unicode repo");
+        let mut names: Vec<String> =
+            discover_agent_commands(repo_path, agent, Some(home.path().to_path_buf()))
+                .into_iter()
+                .filter(|c| c.kind == "skill")
+                .map(|c| c.name)
+                .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn antigravity_lists_only_project_agents_skills() {
+        assert_eq!(skill_names_for("antigravity"), ["project-agents"]);
+        assert_eq!(
+            skill_names_for("claude"),
+            ["global-agents", "project-agents", "project-claude"]
+        );
     }
 
     fn ai_ignore_test_repo() -> (tempfile::TempDir, PathBuf) {

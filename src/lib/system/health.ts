@@ -12,8 +12,9 @@ export interface ToolStatus {
   version: string | null;
   /** Login state for tools that have one; `unknown` doubles as "N/A" (git). */
   authed: AuthStatus;
-  /** The backend's standing sentence for a found binary GitDesktop will not run
-   *  (opencode only), else null. Rendered verbatim; only its presence is tested.
+  /** The backend's standing sentence for a binary GitDesktop will not run
+   *  (opencode and Antigravity), else null. Antigravity's platform sentence can
+   *  come with `found: false`. Rendered verbatim; only its presence is tested.
    *  Optional: older literals omit it. */
   unsupported?: string | null;
 }

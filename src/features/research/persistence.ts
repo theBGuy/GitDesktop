@@ -52,12 +52,13 @@ function toPersisted(r: ResearchRun): PersistedResearch {
 }
 
 /** Load persisted research runs, idle (never mid-turn). Drops empty runs that
- *  were interrupted before producing anything. */
+ *  were interrupted before producing anything; a run with earlier turns is kept
+ *  even when its last follow-up produced nothing. */
 export async function loadPersistedResearch(): Promise<ResearchRun[]> {
   const store = await getStore();
   const saved = (await store.get<PersistedResearch[]>("research")) ?? [];
   return saved
-    .filter((r) => r.report || r.text.trim())
+    .filter((r) => r.report || r.text.trim() || (r.history?.length ?? 0) > 0)
     .map((r) => ({ ...r, generating: false, status: "" }));
 }
 

@@ -375,6 +375,7 @@ import {
   type SuggestionApply,
   ThreadReplyHoldContext,
 } from "./ReviewThreads";
+import { remoteReviewDiff } from "./review-diff";
 import {
   StackOffer,
   type StackOfferHandle,
@@ -5208,31 +5209,10 @@ export function RemotePrView({
             lens,
             // Provider-aware review copy (MR/merge-request noun, markdown flavor).
             provider: provider ?? undefined,
-            // The forge-reported head: tools read the tree here and the saved
-            // review records it, and GitHub's capped commits list can end short.
-            headSha: prHeadSha(pr),
-            // Reuse the diff already cached by usePrDiff (mounted above) instead of
-            // re-fetching it — PR diffs are among the slowest loads in the app.
-            loadDiff: () =>
-              queryClient
-                .ensureQueryData(
-                  prDiffOptions(repoPath, shownNumber, lens, prDiffTarget(pr)),
-                )
-                .then(prDiffText)
-                .then((text) => {
-                  // The Files tab's own binary verdict, read from this diff.
-                  const bins = binaryRowPaths(pr.files, splitUnifiedDiff(text));
-                  return {
-                    text,
-                    truncated: false,
-                    files: pr.files.map((f) => ({
-                      path: f.path,
-                      added: f.additions,
-                      deleted: f.deletions,
-                      isBinary: bins.has(f.path),
-                    })),
-                  };
-                }),
+            // Read at the commit the run read; a proven entry usePrDiff cached
+            // for that exact target is reused.
+            loadDiff: (at) =>
+              remoteReviewDiff(repoPath, shownNumber, lens, pr, at),
           }}
           posting={commentPending}
           // The context above is seeded from the rendered PR, so through a switch

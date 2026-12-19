@@ -16,11 +16,17 @@ import {
   type TranscriptSegment,
 } from "@/lib/ai/agent";
 import {
+  HOST_HOME_CLEANUP,
+  READS_REPO_BY_PATH,
+  WEB_PAGE_READS,
+} from "@/lib/ai/agent-capabilities";
+import {
   buildResearchDistillPrompt,
   buildResearchFollowUp,
   buildResearchPrompt,
   extractResearchReport,
 } from "@/lib/ai/prompt";
+import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { terminalErrorMessage } from "@/lib/ai/terminal-error";
 import { presentError } from "@/lib/error-summary";
 import { readRepoInstructions } from "@/lib/git/api";
@@ -36,6 +42,15 @@ import { loadPersistedResearch, savePersistedResearch } from "./persistence";
  *  `.gitdesktop/` metadata folder, so it shows in Changes and is the user's to commit — we
  *  never commit it. */
 const RESEARCH_REPORT_DIR = ".gitdesktop/research";
+
+/** Fire-and-forget removal of a run's per-session agent folder (the agents in
+ *  `HOST_HOME_CLEANUP`), logging a failure: it never blocks a removal or restart. */
+function cleanUpHostHome(run: { agent: AgentKind; sessionId: string }) {
+  if (!HOST_HOME_CLEANUP[run.agent]) return;
+  void cleanupHostAgentHome(run.sessionId).catch((e) =>
+    console.error("[research] session folder cleanup failed", e),
+  );
+}
 
 /** Which research persona drives a turn. "brainstorm" diverges (breadth, options);
  *  "deep" investigates one direction (depth, cited). Set at creation, but the user
@@ -574,6 +589,8 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       repoName: repoNameFromPath(repoPath),
       repoInstructions,
       globalInstructions: settings?.globalInstructions ?? "",
+      webPageReads: WEB_PAGE_READS[args.agent],
+      readsRepoByPath: READS_REPO_BY_PATH[args.agent],
     });
     await runTurn(id, system, prompt, false, token);
   };
@@ -685,6 +702,8 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         message: text,
         depth,
         switched,
+        webPageReads: WEB_PAGE_READS[run.agent],
+        readsRepoByPath: READS_REPO_BY_PATH[run.agent],
       });
       void runTurn(id, "", userPrompt, true);
     },
@@ -843,6 +862,8 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       const run = get().runs.find((r) => r.id === id);
       if (!run || run.generating || run.distilling) return;
       turnOwners.delete(id);
+      // The old conversation's folder goes under the id it ran as, before a new one is minted.
+      cleanUpHostHome(run);
       // Fresh conversation (the stopped one was killed): a new session id so a still-resolving
       // old turn is detected as stale and bails, then re-run turn 1 from the original topic +
       // persona (a mid-session persona switch doesn't carry into a restart).
@@ -876,6 +897,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         d.cancelled = true;
         void cancelAgentSession(d.runId);
       }
+      if (run) cleanUpHostHome(run);
       turnOwners.delete(id);
       distillOwners.delete(id);
       clearResearchFollowUpDraft(id);

@@ -6,7 +6,11 @@ import {
   ComposerOptions,
   type Isolation,
 } from "@/features/sessions/AgentPickers";
-import { type EffortSupport, listAgentEffortLevels } from "@/lib/ai/agent";
+import {
+  type AgentKind,
+  type EffortSupport,
+  listAgentEffortLevels,
+} from "@/lib/ai/agent";
 import { EFFORT_DEFAULT_USED } from "@/lib/ai/effort-levels";
 import { unmockedCommands } from "./setup";
 
@@ -41,6 +45,7 @@ type Props = {
   model?: string;
   withEffortFor?: boolean;
   isolation?: Isolation | null;
+  agent?: AgentKind;
 };
 
 function setup(initial: Props) {
@@ -51,14 +56,13 @@ function setup(initial: Props) {
     model = "m1",
     withEffortFor = true,
     isolation = "worktree",
+    agent = "opencode",
   }: Props) => (
     <QueryClientProvider client={client}>
       <ComposerOptions
         effort={effort}
         onEffort={onEffort}
-        effortFor={
-          withEffortFor ? { agent: "opencode", model, isolation } : undefined
-        }
+        effortFor={withEffortFor ? { agent, model, isolation } : undefined}
       />
     </QueryClientProvider>
   );
@@ -207,6 +211,22 @@ describe("ComposerOptions per-model effort", () => {
     radio("Auto").focus();
     await user.keyboard("{ArrowRight}{ArrowLeft}");
     expect(onEffort).not.toHaveBeenCalled();
+  });
+
+  it("Antigravity: every level is held and the line is the backend's sentence", async () => {
+    const reason =
+      "Antigravity sets effort through the model: pick a model whose name ends in low, medium, high or xhigh.";
+    listMock.mockResolvedValue(answer(LEVELS, reason));
+    setup({ effort: "", agent: "antigravity", model: "" });
+    await openOptions();
+    await screen.findByRole("radio", { name: "Low (unavailable)" });
+    expect(listMock).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "antigravity" }),
+    );
+    for (const r of radios())
+      expect(r).toHaveAttribute("aria-disabled", "true");
+    expect(group()).toHaveAttribute("aria-describedby", lineFor(reason).id);
+    expect(lineFor(reason).textContent).toBe(reason);
   });
 
   it("a call that never settles leaves today's control", async () => {

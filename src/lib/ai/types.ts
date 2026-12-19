@@ -11,7 +11,8 @@ export type AiProviderId =
   | "claude-cli"
   | "codex-cli"
   | "copilot-cli"
-  | "opencode-cli";
+  | "opencode-cli"
+  | "antigravity-cli";
 
 export interface AiSettings {
   provider: AiProviderId;
@@ -274,6 +275,9 @@ export interface ReviewPromptInput {
   agentic?: {
     /** The PR's files are checked out in the agent's working directory. */
     filesOnDisk: boolean;
+    /** The agent reads the PR head's files by absolute path from the repository the
+     *  backend names at the top of the prompt. */
+    readsRepoByPath?: boolean;
     /** GitDesktop is attached as a read-only MCP server (`gitdesktop` tools). */
     mcpTools: boolean;
     /** HTTP provider with a native AI-SDK tool loop — same explore capability,
@@ -281,5 +285,10 @@ export interface ReviewPromptInput {
     httpTools?: boolean;
     /** Forge PR number for the MCP PR tools — remote PRs only. */
     prNumber?: string;
+    /** A local review's revs: `to` is the rev its head is read at, `from` the fork
+     *  point when it was read. Together they are the pair `diff_refs` takes for this
+     *  review's own diff; `to` alone is the `ref` a tool-only reader passes to
+     *  `read_file`. */
+    diffRange?: { from?: string; to: string };
   };
 }

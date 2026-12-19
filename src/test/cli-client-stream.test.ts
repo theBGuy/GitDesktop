@@ -26,13 +26,16 @@ const done = (text: string): ReviewEvent => ({
 
 /** Runs one generation whose backend pushes `events` and resolves, and returns
  *  every chunk the client yielded, in order. */
-async function chunksOf(events: ReviewEvent[]): Promise<string[]> {
+async function chunksOf(
+  events: ReviewEvent[],
+  settings: AiSettings = SETTINGS,
+): Promise<string[]> {
   vi.mocked(runAgentReview).mockImplementationOnce(async (args) => {
     for (const ev of events) args.onEvent(ev);
     return events.at(-1) ?? null;
   });
   const chunks: string[] = [];
-  for await (const chunk of createCliClient(SETTINGS).stream({
+  for await (const chunk of createCliClient(settings).stream({
     system: "",
     prompt: "p",
     repoPath: "C:/repo",
@@ -73,5 +76,23 @@ describe("cli client: the final text's tail", () => {
 
   it("yields nothing for an empty final text with no stream", async () => {
     expect(await chunksOf([done("")])).toEqual([]);
+  });
+});
+
+describe("cli client: a generation asks for the whole answer", () => {
+  const AGY: AiSettings = {
+    ...SETTINGS,
+    provider: "antigravity-cli",
+    model: "",
+  };
+
+  it("sends wholeAnswer, so an Antigravity run streams no narration", async () => {
+    vi.mocked(runAgentReview).mockClear();
+    await chunksOf([done("answer")], AGY);
+    expect(vi.mocked(runAgentReview).mock.calls[0][0].wholeAnswer).toBe(true);
+  });
+
+  it("yields a done that arrives alone exactly once", async () => {
+    expect(await chunksOf([done("answer")], AGY)).toEqual(["answer"]);
   });
 });

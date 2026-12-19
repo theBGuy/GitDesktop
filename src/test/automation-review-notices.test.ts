@@ -1,0 +1,911 @@
+import { toast } from "sonner";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { CHANNEL_TERMINAL_WAIT_MS, runAgentReview } from "@/lib/ai/agent";
+import { REVIEWER_WARNINGS_LEAD } from "@/lib/ai/comment-branding";
+import {
+  REVIEW_HEAD_UNAVAILABLE,
+  REVIEW_HEAD_UNKNOWN,
+  runCliStream,
+} from "@/lib/ai/stream";
+import type { AiSettings } from "@/lib/ai/types";
+import {
+  type AutomationRunResult,
+  useAutomationResults,
+} from "@/lib/automations/results";
+import {
+  type AutomationEvent,
+  runAutomationNow,
+  triggerAutomations,
+} from "@/lib/automations/runner";
+import { loadAutomations } from "@/lib/automations/store";
+import {
+  forgePrComment,
+  forgePrDiff,
+  forgePrDiffAt,
+  forgePrHeadProof,
+  forgePrView,
+  gitBranchDiff,
+  gitReviewWorktree,
+} from "@/lib/git/api";
+import type { ForgeStatus, PrDetails } from "@/lib/git/types";
+import { emitNotification } from "@/lib/notifications/emit";
+import type { LocalPr } from "@/lib/pulls/local";
+import type { PersistedReview } from "@/lib/pulls/reviews-history";
+import { listReviews, saveReview } from "@/lib/pulls/reviews-history";
+import { queryClient } from "@/lib/query-client";
+import { useConfirm } from "@/lib/stores/confirm";
+import { unmockedCommands } from "./setup";
+
+// An automated CLI review whose run sent warnings: every delivery arm discloses
+// them, and the history record keeps them in the order they arrived.
+
+const FIRST = "A step was denied.";
+// Markdown an untrusted notice may carry: a link, a bare URL, an unpaired backtick
+// before a mention, and an underscore.
+const SECOND =
+  "A command was blocked: see [docs](https://x.example/d), https://y.example ` then @alice in snake_case.";
+/** SECOND as the warnings line shows it, inside the line's one code span. */
+const SECOND_SHOWN =
+  "A command was blocked: see docs(https://x.example/d), https://y.example then @alice in snake_case.";
+const LOCAL_HEAD = "feedface12345678";
+
+const h = vi.hoisted(() => ({
+  ai: {} as AiSettings,
+  notices: [] as string[],
+  commands: [] as string[],
+  strays: [] as string[],
+  localBodies: [] as string[],
+  realRunCliStream: null as null | ((...a: never[]) => Promise<void>),
+  realRunAgentReview: null as null | ((...a: never[]) => Promise<unknown>),
+  /** What the mocked `agent_review` command answers. */
+  agentReviewReply: null as unknown,
+}));
+
+vi.mock("@/lib/ai/stream", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/ai/stream")>();
+  h.realRunCliStream = real.runCliStream as never;
+  return { ...real, runCliStream: vi.fn() };
+});
+vi.mock("@/lib/ai/agent", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/ai/agent")>();
+  h.realRunAgentReview = real.runAgentReview as never;
+  return { ...real, runAgentReview: vi.fn() };
+});
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  Channel: class {
+    onmessage: (message: unknown) => void = () => undefined;
+  },
+}));
+vi.mock("sonner", () => ({
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
+}));
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  getSecret: async () => "test-key",
+  forgeStatus: async () => {
+    throw new Error("no forge");
+  },
+  forgePrView: vi.fn(),
+  forgePrPoll: async () => [],
+  forgePrDiff: vi.fn(
+    async () => "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n",
+  ),
+  forgePrDiffAt: vi.fn(),
+  forgePrHeadProof: vi.fn(),
+  forgePrComment: vi.fn(async () => ({ failedAttachments: [] })),
+  forgePrExternalReviews: async () => [],
+  readRepoInstructions: async () => null,
+  gitBranchTips: async (_repo: string, heads: string[]) =>
+    heads.includes("lp-head") ? { "lp-head": LOCAL_HEAD } : {},
+  gitBranches: async () => [],
+  gitBranchDiff: vi.fn(async () => ({
+    text: "diff --git a/f b/f\n+x\n",
+    truncated: false,
+    files: [{ path: "f", added: 1, deleted: 0, isBinary: false }],
+    excludedFiles: 0,
+    unreadableFiles: 0,
+  })),
+  gitCommitDiff: async () => ({
+    text: "diff --git a/f b/f\n+x\n",
+    truncated: false,
+    files: [{ path: "f", added: 1, deleted: 0, isBinary: false }],
+  }),
+  gitFetchObjects: async () => undefined,
+  gitRemoveWorktree: async () => undefined,
+  gitReviewWorktree: vi.fn(),
+}));
+vi.mock("@/lib/pulls/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  reloadLocalPrs: async () => undefined,
+  listLocalPrs: async () => [
+    {
+      id: "lp-1",
+      head: "lp-head",
+      base: "main",
+      title: "Local PR",
+      body: "",
+      status: "open",
+      comments: [],
+    } as unknown as LocalPr,
+  ],
+  updateLocalPr: async (
+    _repo: string,
+    _id: string,
+    update: (cur: LocalPr) => LocalPr,
+  ) => {
+    const next = update({ comments: [] } as unknown as LocalPr);
+    for (const c of next.comments) h.localBodies.push(c.body);
+  },
+}));
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: async () => ({
+    hideAi: false,
+    reviewAi: h.ai,
+    aiIgnorePatterns: [],
+    globalInstructions: "",
+  }),
+  effectiveReviewAi: () => h.ai,
+}));
+vi.mock("@/lib/automations/store", async (importOriginal) => {
+  const config = {
+    schemaVersion: 2,
+    lifecycles: {
+      "pr-open": { actions: { general: { enabled: true } } },
+      "pr-sync": { actions: { general: { enabled: true } } },
+      commit: { actions: { general: { enabled: true } } },
+    },
+    repos: {},
+  };
+  return {
+    ...(await importOriginal<typeof import("@/lib/automations/store")>()),
+    loadAutomations: async () => config,
+    loadAutomationsFresh: async () => config,
+    repoAutomationsFor: async () => undefined,
+  };
+});
+vi.mock("@/lib/automations/history", () => ({
+  recordAutomationActivity: async () => "entry",
+  updateAutomationActivity: async () => undefined,
+}));
+vi.mock("@/lib/stores/reviews", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/stores/reviews")>()),
+  hasLiveAutomationRun: async () => false,
+}));
+// The runner calls the claim commands directly, so there is no api function to mock.
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/tauri/invoke")>()),
+  invoke: async (cmd: string) => {
+    h.commands.push(cmd);
+    switch (cmd) {
+      case "claim_automation_run":
+        return true;
+      case "release_automation_claim":
+      case "touch_automation_claim":
+        return undefined;
+      case "agent_review":
+        return h.agentReviewReply;
+      default:
+        h.strays.push(cmd);
+        throw new Error(`unexpected command ${cmd}`);
+    }
+  },
+}));
+vi.mock("@/lib/ai/ignore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/ignore")>()),
+  aiExcludePatterns: async () => [],
+  filterDiffByAiIgnore: async (a: { text: string; files: unknown[] }) => ({
+    text: a.text,
+    files: a.files,
+    excludedFiles: 0,
+  }),
+}));
+vi.mock("@/lib/ai/prior-context", () => ({
+  resolvePriorContext: async () => ({}),
+}));
+vi.mock("@/lib/ai/external-context", () => ({
+  resolveExternalContext: async () => ({}),
+}));
+vi.mock("@/lib/ai/own-context", () => ({
+  resolveOwnCommentsContext: async () => ({}),
+}));
+vi.mock("@/lib/ai/notes-context", () => ({
+  resolveReviewerNotesContext: async () => ({}),
+}));
+vi.mock("@/lib/ai/docs-context", () => ({
+  resolveDocSurfacesContext: async () => ({}),
+}));
+vi.mock("@/lib/ai/context-budget", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/ai/context-budget")>();
+  return {
+    ...real,
+    resolveBudgetProfile: async () => real.DEFAULT_BUDGET_PROFILE,
+  };
+});
+vi.mock("@/lib/pulls/reviews-history", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/reviews-history")>()),
+  listReviews: vi.fn(async () => []),
+  saveReview: vi.fn(async () => undefined),
+}));
+vi.mock("@/lib/automations/dismissals", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/automations/dismissals")>()),
+  getDismissedHeadMap: async () => ({}),
+  clearDismissedHead: async () => undefined,
+}));
+vi.mock("@/lib/notifications/emit", () => ({ emitNotification: vi.fn() }));
+vi.mock("@/lib/analytics", () => ({ track: vi.fn() }));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentity: async (p: string) => p,
+}));
+
+/** The forge PR read every remote run makes, naming the PR head. */
+const PR_HEAD = "abc1234567abc1234567abc1234567abc1234567";
+const PR_VIEW = {
+  state: "OPEN",
+  title: "Fix",
+  baseRefName: "main",
+  headRefName: "feat",
+  body: "",
+  headSha: PR_HEAD,
+  commits: [],
+  commitsUnknown: false,
+} as unknown as PrDetails;
+
+const addResult = vi.fn(async (_r: AutomationRunResult) => undefined);
+const WARNING_LINE = `_${REVIEWER_WARNINGS_LEAD}\`${FIRST} ${SECOND_SHOWN}\`_`;
+
+/** The body of the one remote comment posted. */
+function remoteBody(): string {
+  expect(forgePrComment).toHaveBeenCalledTimes(1);
+  const args: unknown[] = vi.mocked(forgePrComment).mock.calls[0] ?? [];
+  const body = args.find(
+    (a): a is string => typeof a === "string" && a.includes("Posted by"),
+  );
+  if (body === undefined) throw new Error("no comment body was posted");
+  return body;
+}
+
+/** The record the one history save wrote. */
+function savedRecord(): PersistedReview {
+  expect(saveReview).toHaveBeenCalledTimes(1);
+  const record = vi.mocked(saveReview).mock.calls[0]?.[1];
+  if (!record) throw new Error("no review was saved");
+  return record;
+}
+
+/** The notification the delivery emitted for an inbox row of `kind`. */
+const posted = (kind: string) =>
+  vi
+    .mocked(emitNotification)
+    .mock.calls.map(([n]) => n)
+    .find((n) => n.row.kind === kind);
+
+/** The inbox row the delivery emitted. */
+const postedRow = (kind: string) => posted(kind)?.row;
+
+/** The OS notification's title the delivery emitted. */
+const osTitle = (kind: string) => posted(kind)?.os?.title;
+
+/** Waits until the run toasted its outcome, failing on an error toast. */
+async function settled() {
+  await vi.waitFor(
+    () => {
+      expect(vi.mocked(toast.error).mock.calls).toEqual([]);
+      const done =
+        vi.mocked(toast.success).mock.calls.length +
+        vi.mocked(toast.warning).mock.calls.length;
+      expect(done).toBeGreaterThan(0);
+    },
+    { timeout: 4000 },
+  );
+}
+
+function runRemote(repo: string) {
+  queryClient.setQueryData(["repo", repo, "forge-status"], {
+    provider: "github",
+  } as ForgeStatus);
+  runAutomationNow(repo, { kind: "remote", number: 12 });
+}
+
+beforeEach(() => {
+  h.ai = {
+    provider: "claude-cli",
+    model: "m",
+    cliRepoAware: false,
+  } as AiSettings;
+  h.notices = [FIRST, SECOND, FIRST];
+  h.commands = [];
+  h.localBodies = [];
+  vi.mocked(runCliStream).mockReset();
+  vi.mocked(runCliStream).mockImplementation(async (args) => {
+    for (const n of h.notices) args.onNotice?.(n);
+    args.setText("Looks good.");
+  });
+  vi.mocked(runAgentReview).mockReset();
+  vi.mocked(gitReviewWorktree).mockReset();
+  vi.mocked(forgePrView).mockReset();
+  vi.mocked(forgePrView).mockImplementation(async () => PR_VIEW);
+  vi.mocked(forgePrDiffAt).mockReset();
+  vi.mocked(forgePrDiffAt).mockResolvedValue({
+    diff: "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n",
+    headProof: "proven",
+  });
+  vi.mocked(forgePrHeadProof).mockReset();
+  vi.mocked(forgePrHeadProof).mockResolvedValue("proven");
+  for (const fn of [toast.success, toast.error, toast.info, toast.warning])
+    vi.mocked(fn).mockClear();
+  vi.mocked(forgePrComment).mockClear();
+  vi.mocked(emitNotification).mockClear();
+  vi.mocked(saveReview).mockClear();
+  addResult.mockClear();
+  useAutomationResults.setState({ add: addResult });
+  useConfirm.setState({ ask: vi.fn(async () => true) });
+  queryClient.clear();
+});
+
+describe("an automated review that sent warnings", () => {
+  it("posts a remote comment with one warnings line naming each warning once", async () => {
+    runRemote("/r-remote");
+    await settled();
+    const lines = remoteBody()
+      .split("\n")
+      .filter((l) => l.includes(REVIEWER_WARNINGS_LEAD));
+    expect(lines).toEqual([WARNING_LINE]);
+    expect(toast.warning).toHaveBeenCalledWith(
+      "AI review posted on #12 with warnings",
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(postedRow("review-posted")).toMatchObject({
+      tone: "warning",
+      title: "AI review posted on #12 with warnings",
+    });
+    expect(osTitle("review-posted")).toBe(
+      "AI review posted on #12 with warnings",
+    );
+  });
+
+  it("saves the warnings on the history record in the order they arrived", async () => {
+    runRemote("/r-history");
+    await settled();
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    expect(savedRecord().notices).toEqual([FIRST, SECOND]);
+  });
+
+  it("adds a local comment with the same warnings line", async () => {
+    runAutomationNow("/r-local", { kind: "local", id: "lp-1" });
+    await settled();
+    expect(h.localBodies).toHaveLength(1);
+    const lines = (h.localBodies[0] ?? "")
+      .split("\n")
+      .filter((l) => l.includes(REVIEWER_WARNINGS_LEAD));
+    expect(lines).toEqual([WARNING_LINE]);
+    expect(toast.warning).toHaveBeenCalledWith(
+      'AI review added to "Local PR" with warnings',
+    );
+    expect(postedRow("review-posted")?.tone).toBe("warning");
+    expect(osTitle("review-posted")).toBe("AI review finished with warnings");
+  });
+
+  it("stores the warnings on a commit review's result", async () => {
+    triggerAutomations({
+      kind: "commit",
+      repoPath: "/r-commit",
+      hash: "abcdef1234567",
+      title: "t",
+      branch: "main",
+    });
+    await settled();
+    expect(addResult).toHaveBeenCalledTimes(1);
+    expect(addResult.mock.calls[0]?.[0].notices).toEqual([FIRST, SECOND]);
+    expect(vi.mocked(toast.warning).mock.calls[0]?.[0]).toBe(
+      "AI review of abcdef1 ready with warnings",
+    );
+    expect(postedRow("review-ready")?.tone).toBe("warning");
+    expect(osTitle("review-ready")).toBe("AI review ready with warnings");
+  });
+});
+
+describe("an automated review that sent warnings, then timed out", () => {
+  /** A run that sends the warnings, streams some findings, then hits its deadline. */
+  function timeOutAfterWarnings() {
+    vi.mocked(runCliStream).mockImplementation(async (args) => {
+      for (const n of h.notices) args.onNotice?.(n);
+      args.setText("Partial findings.");
+      args.onTimedOut?.();
+      throw new Error("The review timed out.");
+    });
+  }
+
+  /** Waits until the run toasted its failure. */
+  const failed = () =>
+    vi.waitFor(() => expect(toast.error).toHaveBeenCalled(), {
+      timeout: 4000,
+    });
+
+  it("keeps the warnings on a pull request's partial record", async () => {
+    timeOutAfterWarnings();
+    runRemote("/r-partial");
+    await failed();
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    expect(savedRecord()).toMatchObject({
+      phase: "error",
+      text: "Partial findings.",
+      notices: [FIRST, SECOND],
+    });
+  });
+
+  it("leaves the field off a partial record when the run sent none", async () => {
+    h.notices = [];
+    timeOutAfterWarnings();
+    runRemote("/r-partial-quiet");
+    await failed();
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    expect(savedRecord()).toMatchObject({ phase: "error" });
+    expect(savedRecord()).not.toHaveProperty("notices");
+  });
+
+  it("keeps the warnings on a commit review's partial result", async () => {
+    timeOutAfterWarnings();
+    triggerAutomations({
+      kind: "commit",
+      repoPath: "/r-commit-partial",
+      hash: "abcdef1234567",
+      title: "t",
+      branch: "main",
+    });
+    await failed();
+    await vi.waitFor(() => expect(addResult).toHaveBeenCalledTimes(1));
+    expect(addResult.mock.calls[0]?.[0]).toMatchObject({
+      phase: "error",
+      notices: [FIRST, SECOND],
+    });
+  });
+});
+
+describe("an automated review that sent no warnings", () => {
+  it("posts no warnings line, saves no warnings and announces success", async () => {
+    h.notices = [];
+    runRemote("/r-quiet");
+    await settled();
+    expect(remoteBody()).not.toContain(REVIEWER_WARNINGS_LEAD);
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    expect(savedRecord()).not.toHaveProperty("notices");
+    expect(toast.success).toHaveBeenCalledWith("AI review posted on #12");
+    expect(toast.warning).not.toHaveBeenCalled();
+    expect(osTitle("review-posted")).toBe("AI review posted on #12");
+  });
+});
+
+describe("an automated agentic review whose head worktree can't be prepared", () => {
+  it("fails, posts nothing and gives its claim back", async () => {
+    h.ai = {
+      provider: "claude-cli",
+      model: "m",
+      cliRepoAware: true,
+    } as AiSettings;
+    const real = h.realRunCliStream;
+    if (!real) throw new Error("the real runCliStream was not captured");
+    vi.mocked(runCliStream).mockImplementation(real as typeof runCliStream);
+    vi.mocked(gitReviewWorktree).mockRejectedValue(new Error("no such commit"));
+    runRemote("/r-no-head");
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalled(), {
+      timeout: 4000,
+    });
+    expect(String(vi.mocked(toast.error).mock.calls[0]?.[0])).toContain(
+      REVIEW_HEAD_UNAVAILABLE,
+    );
+    expect(runAgentReview).not.toHaveBeenCalled();
+    expect(forgePrComment).not.toHaveBeenCalled();
+    expect(saveReview).not.toHaveBeenCalled();
+    expect(h.commands).toContain("release_automation_claim");
+  });
+});
+
+describe("an automated review that reads the repository", () => {
+  const done = {
+    kind: "done",
+    text: "Looks good.",
+    isError: false,
+    costUsd: null,
+  } as const;
+
+  beforeEach(() => {
+    h.ai = {
+      provider: "codex-cli",
+      model: "m",
+      cliRepoAware: false,
+    } as AiSettings;
+    h.notices = [];
+    const real = h.realRunCliStream;
+    if (!real) throw new Error("the real runCliStream was not captured");
+    vi.mocked(runCliStream).mockImplementation(real as typeof runCliStream);
+    vi.mocked(runAgentReview).mockImplementation(async (args) => {
+      args.onEvent(done);
+      return done;
+    });
+    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+  });
+
+  /** A pr-open event that carries no head, as a create dialog sends one whose
+   *  comparison was unavailable. */
+  function openEvent(
+    repoPath: string,
+    target: Extract<AutomationEvent, { kind: "pr-open" }>["target"],
+  ): AutomationEvent {
+    queryClient.setQueryData(["repo", repoPath, "forge-status"], {
+      provider: "github",
+    } as ForgeStatus);
+    return {
+      kind: "pr-open",
+      repoPath,
+      base: "main",
+      head: target.type === "local" ? "lp-head" : "feat",
+      title: "Fix",
+      body: "",
+      commitSubjects: [],
+      target,
+    };
+  }
+
+  /** Waits until the run toasted its failure, and returns the toast's text. */
+  async function failure() {
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalled(), {
+      timeout: 4000,
+    });
+    return String(vi.mocked(toast.error).mock.calls[0]?.[0]);
+  }
+
+  it("an automated Codex review with repository access off fails when the worktree can't be prepared, posts nothing and saves nothing", async () => {
+    vi.mocked(gitReviewWorktree).mockRejectedValue(new Error("no such commit"));
+    runRemote("/r-codex-no-worktree");
+    expect(await failure()).toContain(REVIEW_HEAD_UNAVAILABLE);
+    expect(runAgentReview).not.toHaveBeenCalled();
+    expect(forgePrComment).not.toHaveBeenCalled();
+    expect(saveReview).not.toHaveBeenCalled();
+    expect(h.commands).toContain("release_automation_claim");
+  });
+
+  it("an automated review of a remote pull request with no head reads it from the forge", async () => {
+    triggerAutomations(
+      openEvent("/r-open-forge", { type: "remote", number: 12 }),
+    );
+    await settled();
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-forge", PR_HEAD);
+    remoteBody();
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    expect(savedRecord().headSha).toBe(PR_HEAD);
+  });
+
+  it("an automated review of a remote pull request whose event names its head records that head", async () => {
+    const eventHead = PR_HEAD;
+    triggerAutomations({
+      ...openEvent("/r-open-event-head", { type: "remote", number: 12 }),
+      headSha: eventHead,
+    } as AutomationEvent);
+    await settled();
+    expect(gitReviewWorktree).toHaveBeenCalledWith(
+      "/r-open-event-head",
+      eventHead,
+    );
+    remoteBody();
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    expect(savedRecord().headSha).toBe(eventHead);
+  });
+
+  it("a timed-out review of a remote pull request with no head keeps the head it read on its partial record", async () => {
+    vi.mocked(runCliStream).mockImplementation(async (args) => {
+      args.setText("Partial findings.");
+      args.onTimedOut?.();
+      throw new Error("The review timed out.");
+    });
+    triggerAutomations(
+      openEvent("/r-open-partial", { type: "remote", number: 12 }),
+    );
+    await failure();
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    expect(savedRecord()).toMatchObject({ phase: "error", headSha: PR_HEAD });
+  });
+
+  it("a re-run of a stored event with no head resolves it again", async () => {
+    const event = openEvent("/r-open-rerun", { type: "remote", number: 12 });
+    const before = structuredClone(event);
+    vi.mocked(forgePrView).mockRejectedValue(new Error("offline"));
+    triggerAutomations(event);
+    expect(await failure()).toContain(REVIEW_HEAD_UNKNOWN);
+    expect(event).toEqual(before);
+
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(forgePrView).mockImplementation(async () => PR_VIEW);
+    triggerAutomations(event);
+    await settled();
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-rerun", PR_HEAD);
+    remoteBody();
+    expect(event).toEqual(before);
+  });
+
+  it.each([
+    ["fails", () => Promise.reject(new Error("offline"))],
+    [
+      "names no head",
+      () => Promise.resolve({ ...PR_VIEW, headSha: null, commits: [] }),
+    ],
+  ])(
+    "an automated review of a remote pull request whose head the forge can't name fails, posts nothing and saves no completed record (the read %s)",
+    async (_, answer) => {
+      vi.mocked(forgePrView).mockImplementation(answer as typeof forgePrView);
+      triggerAutomations(
+        openEvent("/r-open-no-head", { type: "remote", number: 12 }),
+      );
+      expect(await failure()).toContain(REVIEW_HEAD_UNKNOWN);
+      expect(runAgentReview).not.toHaveBeenCalled();
+      expect(forgePrComment).not.toHaveBeenCalled();
+      expect(saveReview).not.toHaveBeenCalled();
+      expect(emitNotification).toHaveBeenCalled();
+      expect(posted("review-posted")).toBeUndefined();
+    },
+  );
+
+  /** Runs `fn` with the security audit enabled beside the general review. */
+  async function withSecurity(fn: () => Promise<void>) {
+    const config = (await loadAutomations()) as unknown as {
+      lifecycles: Record<string, { actions: Record<string, unknown> }>;
+    };
+    const actions = config.lifecycles["pr-open"].actions;
+    actions.security = { enabled: true };
+    try {
+      await fn();
+    } finally {
+      delete actions.security;
+    }
+  }
+
+  const HEAD_ONE = "1111111111111111111111111111111111111111";
+  const HEAD_TWO = "2222222222222222222222222222222222222222";
+
+  it("a two-action pass over a remote pull request event naming no head reads one snapshot, and both records name its head", async () => {
+    await withSecurity(async () => {
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce({ ...PR_VIEW, headSha: HEAD_ONE })
+        .mockResolvedValue({ ...PR_VIEW, headSha: HEAD_TWO });
+      triggerAutomations(
+        openEvent("/r-open-two-actions", { type: "remote", number: 12 }),
+      );
+      await vi.waitFor(() => expect(saveReview).toHaveBeenCalledTimes(2), {
+        timeout: 4000,
+      });
+    });
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(saveReview).mock.calls.map(([, record]) => record.headSha),
+    ).toEqual([HEAD_ONE, HEAD_ONE]);
+  });
+
+  it("a two-action pass over an event whose head the forge has since replaced skips both actions and posts nothing", async () => {
+    await withSecurity(async () => {
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce({ ...PR_VIEW, headSha: HEAD_ONE })
+        .mockResolvedValue({ ...PR_VIEW, headSha: HEAD_TWO });
+      vi.mocked(forgePrDiffAt).mockResolvedValue({
+        diff: "",
+        headProof: "moved",
+      });
+      triggerAutomations({
+        ...openEvent("/r-open-moved", { type: "remote", number: 12 }),
+        headSha: HEAD_ONE,
+      } as AutomationEvent);
+      await vi.waitFor(() => expect(toast.info).toHaveBeenCalledTimes(2), {
+        timeout: 4000,
+      });
+    });
+    for (const [message] of vi.mocked(toast.info).mock.calls)
+      expect(String(message)).toContain(
+        "skipped — its head commit changed while it loaded.",
+      );
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(forgePrComment).not.toHaveBeenCalled();
+    expect(saveReview).not.toHaveBeenCalled();
+    expect(posted("review-failed")).toBeUndefined();
+    expect(
+      h.commands.filter((c) => c === "release_automation_claim"),
+    ).toHaveLength(2);
+  });
+
+  describe("on a pr-sync event", () => {
+    /** A pr-sync event as a Bitbucket poll fires it: the head as the forge
+     *  abbreviates it, and no full head to fetch. */
+    function syncEvent(repoPath: string, headSha: string, base = "main") {
+      return {
+        ...openEvent(repoPath, { type: "remote", number: 12 }),
+        kind: "pr-sync",
+        base,
+        headSha,
+      } as AutomationEvent;
+    }
+    const SHORT_HEAD = PR_HEAD.slice(0, 12);
+
+    // pr-sync re-reviews only a pull request this mode already reviewed.
+    beforeEach(() => {
+      vi.mocked(listReviews).mockImplementation(async () => [
+        { mode: "general", headSha: HEAD_ONE } as PersistedReview,
+      ]);
+    });
+    afterEach(() => {
+      vi.mocked(listReviews).mockImplementation(async () => []);
+    });
+
+    it("a pr-sync naming an abbreviated head pins the full head the forge names, and records the event's head", async () => {
+      vi.mocked(forgePrDiff).mockClear();
+      triggerAutomations(syncEvent("/r-sync-short", SHORT_HEAD));
+      await settled();
+      expect(forgePrDiffAt).toHaveBeenCalledWith(
+        "/r-sync-short",
+        12,
+        "origin",
+        expect.objectContaining({ head: PR_HEAD, baseRef: "main" }),
+      );
+      expect(forgePrDiff).not.toHaveBeenCalled();
+      expect(gitReviewWorktree).toHaveBeenCalledWith("/r-sync-short", PR_HEAD);
+      remoteBody();
+      await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+      expect(savedRecord().headSha).toBe(SHORT_HEAD);
+    });
+
+    it("a pr-sync naming an abbreviated head pins the full head once a lagging read agrees", async () => {
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce({ ...PR_VIEW, headSha: HEAD_TWO })
+        .mockImplementation(async () => PR_VIEW);
+      triggerAutomations(syncEvent("/r-sync-lagging", SHORT_HEAD));
+      await settled();
+      expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+      expect(forgePrDiffAt).toHaveBeenCalledWith(
+        "/r-sync-lagging",
+        12,
+        "origin",
+        expect.objectContaining({ head: PR_HEAD }),
+      );
+      expect(gitReviewWorktree).toHaveBeenCalledWith(
+        "/r-sync-lagging",
+        PR_HEAD,
+      );
+    });
+
+    it("a pr-sync naming an abbreviated head is skipped when the forge still names another head after the wait", async () => {
+      vi.mocked(forgePrView).mockResolvedValue({
+        ...PR_VIEW,
+        headSha: HEAD_TWO,
+      });
+      triggerAutomations(syncEvent("/r-sync-moved", SHORT_HEAD));
+      await vi.waitFor(() => expect(toast.info).toHaveBeenCalled(), {
+        timeout: 4000,
+      });
+      expect(String(vi.mocked(toast.info).mock.calls[0]?.[0])).toContain(
+        "skipped — its head commit changed while it loaded.",
+      );
+      expect(forgePrView).toHaveBeenCalledTimes(2);
+      expect(forgePrDiffAt).not.toHaveBeenCalled();
+      expect(forgePrComment).not.toHaveBeenCalled();
+      expect(saveReview).not.toHaveBeenCalled();
+    });
+
+    it("a pr-sync naming a full head whose pull request read fails pins that head against the event's base branch", async () => {
+      vi.mocked(forgePrDiff).mockClear();
+      vi.mocked(forgePrView).mockRejectedValue(new Error("offline"));
+      triggerAutomations(syncEvent("/r-sync-unread", PR_HEAD));
+      await settled();
+      expect(forgePrDiffAt).toHaveBeenCalledWith(
+        "/r-sync-unread",
+        12,
+        "origin",
+        { head: PR_HEAD, baseRef: "main", baseSha: null },
+      );
+      expect(forgePrDiff).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+      expect(savedRecord().headSha).toBe(PR_HEAD);
+    });
+
+    it.each([
+      ["a full head and no base branch", PR_HEAD, ""],
+      ["an abbreviated head", SHORT_HEAD, "main"],
+    ])(
+      "a pr-sync naming %s whose pull request read fails stops with the read's error and reads no diff",
+      async (_, head, base) => {
+        vi.mocked(forgePrDiff).mockClear();
+        vi.mocked(forgePrView).mockRejectedValue(new Error("forge offline"));
+        triggerAutomations(syncEvent("/r-sync-fails", head, base));
+        expect(await failure()).toContain("forge offline");
+        expect(forgePrDiff).not.toHaveBeenCalled();
+        expect(forgePrDiffAt).not.toHaveBeenCalled();
+        expect(forgePrComment).not.toHaveBeenCalled();
+        expect(saveReview).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it("an automated review of a local pull request whose event names its head diffs that commit", async () => {
+    vi.mocked(gitBranchDiff).mockClear();
+    triggerAutomations({
+      ...openEvent("/r-open-local-head", { type: "local", id: "lp-1" }),
+      headSha: LOCAL_HEAD,
+    } as AutomationEvent);
+    await settled();
+    expect(gitBranchDiff).toHaveBeenCalledWith(
+      "/r-open-local-head",
+      "main",
+      LOCAL_HEAD,
+      200_000,
+    );
+    expect(gitReviewWorktree).toHaveBeenCalledWith(
+      "/r-open-local-head",
+      LOCAL_HEAD,
+    );
+  });
+
+  it("an automated review of a local pull request with no head reads it from the branch tip", async () => {
+    triggerAutomations(
+      openEvent("/r-open-local", { type: "local", id: "lp-1" }),
+    );
+    await settled();
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-local", LOCAL_HEAD);
+    expect(h.localBodies).toHaveLength(1);
+  });
+});
+
+describe("an automated review whose channel lost a warning", () => {
+  it("a warning the channel lost still reaches the posted comment", async () => {
+    const runCli = h.realRunCliStream;
+    const runAgent = h.realRunAgentReview;
+    if (!runCli || !runAgent)
+      throw new Error("the real runs were not captured");
+    vi.mocked(runCliStream).mockImplementation(runCli as typeof runCliStream);
+    vi.mocked(runAgentReview).mockImplementation(
+      runAgent as typeof runAgentReview,
+    );
+    // The channel delivers nothing; the command returns the terminal and the
+    // notice it sent.
+    h.agentReviewReply = {
+      terminal: {
+        kind: "done",
+        text: "Looks good.",
+        isError: false,
+        costUsd: null,
+      },
+      notices: [FIRST],
+    };
+    vi.useFakeTimers();
+    try {
+      runRemote("/r-lost-warning");
+      await vi.waitFor(() => expect(h.commands).toContain("agent_review"));
+      await vi.advanceTimersByTimeAsync(CHANNEL_TERMINAL_WAIT_MS);
+      await settled();
+      await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    } finally {
+      vi.useRealTimers();
+      h.agentReviewReply = null;
+    }
+    const lines = remoteBody()
+      .split("\n")
+      .filter((l) => l.includes(REVIEWER_WARNINGS_LEAD));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(FIRST);
+    expect(toast.warning).toHaveBeenCalledWith(
+      "AI review posted on #12 with warnings",
+    );
+    expect(savedRecord().notices).toEqual([FIRST]);
+  });
+});
+
+afterAll(() => {
+  expect(unmockedCommands).toEqual([]);
+  expect(h.strays).toEqual([]);
+});

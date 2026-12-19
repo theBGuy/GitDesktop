@@ -12,6 +12,7 @@ export const PROVIDER_LABELS: Record<AiProviderId, string> = {
   "codex-cli": "Codex (CLI)",
   "copilot-cli": "GitHub Copilot (CLI)",
   "opencode-cli": "opencode (CLI)",
+  "antigravity-cli": "Google Antigravity (CLI)",
 };
 
 /** Sent on every Anthropic API call: the Tauri HTTP plugin attaches the
@@ -117,6 +118,7 @@ export const CLI_PROVIDERS: AiProviderId[] = [
   "codex-cli",
   "copilot-cli",
   "opencode-cli",
+  "antigravity-cli",
 ];
 
 export const isCliProvider = (id: AiProviderId): boolean =>
@@ -205,11 +207,20 @@ export const MODEL_SUGGESTIONS: Record<AiProviderId, string[]> = {
     "opencode/nemotron-3.5-lightning-free",
     "opencode/x-preview-f-free",
   ],
+  // `agy models` output from agy 1.5.32 on 2026-12-16. The suffix is the effort
+  // level (agy has no effort flag); blank is agy's own default.
+  "antigravity-cli": [
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low",
+  ],
 };
 
 /** CLI providers whose suggested model ids aren't universally valid, so no single
  *  suggestion is a safe forced default: codex ids depend on the account's ChatGPT
- *  plan, and opencode's hosted catalog rotates ids in and out within days.
+ *  plan, opencode's hosted catalog rotates ids in and out within days, and an
+ *  Antigravity slug carries its effort level, so a forced first pick would pin one.
  *  Switching to one leaves the model blank — the CLI's own account default, which
  *  always works — while the suggestions stay pick-from hints. (Contrast claude-cli
  *  `sonnet` / copilot `auto`, whose first suggestion is a universally-valid
@@ -217,6 +228,7 @@ export const MODEL_SUGGESTIONS: Record<AiProviderId, string[]> = {
 const PROVIDERS_WITHOUT_DEFAULT_MODEL: readonly AiProviderId[] = [
   "codex-cli",
   "opencode-cli",
+  "antigravity-cli",
 ];
 
 /** The model id to pre-select when switching TO a provider with no remembered

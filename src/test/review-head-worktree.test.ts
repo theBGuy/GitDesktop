@@ -1,0 +1,785 @@
+import { renderHook } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  localReviewDiff,
+  remoteReviewDiff,
+} from "@/features/pulls/review-diff";
+import { type ReviewEvent, runAgentReview } from "@/lib/ai/agent";
+import { createAiClient, runAgenticStream } from "@/lib/ai/client";
+import {
+  REVIEW_HEAD_UNAVAILABLE,
+  REVIEW_HEAD_UNKNOWN,
+  runCliStream,
+  streamAi,
+} from "@/lib/ai/stream";
+import type { AiSettings } from "@/lib/ai/types";
+import {
+  forgePrDiffAt,
+  forgePrHeadProof,
+  forgePrView,
+  gitBranchDiff,
+  gitBranchTips,
+  gitFetchObjects,
+  gitRemoveWorktree,
+  gitReviewWorktree,
+} from "@/lib/git/api";
+import { PrDiffMovedError } from "@/lib/git/queries";
+import type { PrDetails } from "@/lib/git/types";
+import { saveReview } from "@/lib/pulls/reviews-history";
+import {
+  cancelReview,
+  REVIEW_HEAD_MOVING,
+  type ReviewContext,
+  type ReviewTarget,
+  resetReview,
+  reviewKey,
+  startReview,
+  useReviewRun,
+} from "@/lib/stores/reviews";
+
+// A repo-aware review reads the pull request's head from a review worktree; when
+// that worktree can't be prepared the review must stop, never read the live checkout.
+
+vi.mock("@/lib/ai/agent", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
+  runAgentReview: vi.fn(),
+}));
+vi.mock("@/lib/ai/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/client")>()),
+  runAgenticStream: vi.fn(async () => undefined),
+  createAiClient: vi.fn(),
+}));
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  getSecret: async () => "test-key",
+  gitFetchObjects: vi.fn(async () => undefined),
+  gitRemoveWorktree: vi.fn(async () => undefined),
+  gitReviewWorktree: vi.fn(),
+  gitBranchTips: vi.fn(),
+  gitBranchDiff: vi.fn(),
+  forgePrView: vi.fn(),
+  forgePrDiffAt: vi.fn(),
+  forgePrHeadProof: vi.fn(),
+  tipOf: (await importOriginal<typeof import("@/lib/git/api")>()).tipOf,
+  forgePrExternalReviews: async () => [],
+  readRepoInstructions: async () => null,
+}));
+vi.mock("@/lib/settings/api", () => ({
+  loadSettings: async () => ({ aiIgnorePatterns: [], globalInstructions: "" }),
+}));
+vi.mock("@/lib/ai/ignore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/ignore")>()),
+  aiExcludePatterns: async () => [],
+  filterDiffByAiIgnore: async (a: { text: string; files: unknown[] }) => ({
+    text: a.text,
+    files: a.files,
+    excludedFiles: 0,
+  }),
+}));
+vi.mock("@/lib/ai/prior-context", () => ({
+  resolvePriorContext: async () => ({}),
+}));
+vi.mock("@/lib/ai/external-context", () => ({
+  resolveExternalContext: async () => ({}),
+}));
+vi.mock("@/lib/ai/own-context", () => ({
+  resolveOwnCommentsContext: async () => ({}),
+}));
+vi.mock("@/lib/ai/notes-context", () => ({
+  resolveReviewerNotesContext: async () => ({}),
+}));
+vi.mock("@/lib/ai/docs-context", () => ({
+  resolveDocSurfacesContext: async () => ({}),
+}));
+vi.mock("@/lib/ai/context-budget", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/ai/context-budget")>();
+  return {
+    ...real,
+    resolveBudgetProfile: async () => real.DEFAULT_BUDGET_PROFILE,
+  };
+});
+vi.mock("@/lib/pulls/reviews-history", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/reviews-history")>()),
+  saveReview: vi.fn(async () => undefined),
+}));
+vi.mock("@/lib/notifications/emit", () => ({ emitNotification: vi.fn() }));
+vi.mock("@/lib/analytics", () => ({ track: vi.fn() }));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentity: async (p: string) => p,
+}));
+
+const HEAD = "0123456789abcdef0123456789abcdef01234567";
+/** A pull request read naming `head`, its base branch "main" and no files. */
+const prAt = (head: string | undefined) =>
+  ({
+    headSha: head,
+    commits: [],
+    files: [],
+    baseRefName: "main",
+    baseSha: null,
+    url: "",
+  }) as unknown as PrDetails;
+const REASON = "the head commit isn't in this repository";
+const ai = {
+  provider: "claude-cli",
+  model: "",
+  cliRepoAware: true,
+} as AiSettings;
+
+/** One streamed run through `runCliStream`, returning its final text. */
+async function streamRun(): Promise<string> {
+  let text = "";
+  await runCliStream({
+    ai,
+    system: "s",
+    prompt: "p",
+    repoPath: "/r",
+    headSha: HEAD,
+    setText: (t) => {
+      text = t;
+    },
+    setStatus: () => undefined,
+    registerId: () => undefined,
+  });
+  return text;
+}
+
+/** The working directory the one agent run was started in. */
+const runDir = () => vi.mocked(runAgentReview).mock.calls[0]?.[0].repoPath;
+
+beforeEach(() => {
+  vi.mocked(gitReviewWorktree).mockReset();
+  vi.mocked(gitBranchTips).mockReset();
+  vi.mocked(forgePrView).mockReset();
+  vi.mocked(forgePrView).mockResolvedValue(prAt(HEAD));
+  vi.mocked(forgePrDiffAt).mockReset();
+  vi.mocked(forgePrHeadProof).mockReset();
+  vi.mocked(gitBranchDiff).mockReset();
+  vi.mocked(gitFetchObjects).mockClear();
+  vi.mocked(gitRemoveWorktree).mockClear();
+  vi.mocked(saveReview).mockClear();
+  vi.mocked(runAgentReview).mockReset();
+  vi.mocked(runAgentReview).mockImplementation(async (args) => {
+    const done: ReviewEvent = {
+      kind: "done",
+      text: "Looks good.",
+      isError: false,
+      costUsd: null,
+    };
+    args.onEvent(done);
+    return done;
+  });
+});
+
+describe("a repo-aware review's head worktree", () => {
+  it("stops before the agent starts when the worktree can't be prepared", async () => {
+    vi.mocked(gitReviewWorktree).mockRejectedValue(new Error(REASON));
+    await expect(streamRun()).rejects.toThrow(
+      `${REVIEW_HEAD_UNAVAILABLE} ${REASON}`,
+    );
+    expect(runAgentReview).not.toHaveBeenCalled();
+  });
+
+  it("runs in the live checkout when it is already at the head", async () => {
+    vi.mocked(gitReviewWorktree).mockResolvedValue(null);
+    expect(await streamRun()).toBe("Looks good.");
+    expect(runDir()).toBe("/r");
+    expect(gitRemoveWorktree).not.toHaveBeenCalled();
+  });
+
+  it("runs in the prepared worktree and releases it after", async () => {
+    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+    expect(await streamRun()).toBe("Looks good.");
+    expect(runDir()).toBe("/wt");
+    expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
+  });
+});
+
+describe("a review cancelled before its agent starts", () => {
+  /** One run through `runCliStream` whose cancel flag the test flips. */
+  function cancellableRun(flag: { cancelled: boolean }) {
+    return runCliStream({
+      ai,
+      system: "s",
+      prompt: "p",
+      repoPath: "/r",
+      headSha: HEAD,
+      requireHead: true,
+      setText: () => undefined,
+      setStatus: () => undefined,
+      registerId: () => undefined,
+      isCancelled: () => flag.cancelled,
+    });
+  }
+
+  it("starts no agent and releases the workspace when cancelled while it is prepared", async () => {
+    const flag = { cancelled: false };
+    vi.mocked(gitReviewWorktree).mockImplementation(async () => {
+      flag.cancelled = true;
+      return "/wt";
+    });
+    await cancellableRun(flag);
+    expect(runAgentReview).not.toHaveBeenCalled();
+    expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
+  });
+
+  it("prepares no workspace when cancelled while the commit is fetched", async () => {
+    const flag = { cancelled: false };
+    vi.mocked(gitFetchObjects).mockImplementationOnce(async () => {
+      flag.cancelled = true;
+      return true;
+    });
+    await cancellableRun(flag);
+    expect(gitReviewWorktree).not.toHaveBeenCalled();
+    expect(runAgentReview).not.toHaveBeenCalled();
+  });
+
+  it("prepares nothing when cancelled before the run registered", async () => {
+    await cancellableRun({ cancelled: true });
+    expect(gitFetchObjects).not.toHaveBeenCalled();
+    expect(gitReviewWorktree).not.toHaveBeenCalled();
+    expect(runAgentReview).not.toHaveBeenCalled();
+  });
+});
+
+describe("an HTTP review's tool loop with no commit", () => {
+  it("stops with a message and runs no model", async () => {
+    await expect(
+      streamAi({
+        ai: { provider: "anthropic", model: "" } as AiSettings,
+        system: "s",
+        prompt: "p",
+        repoPath: "/r",
+        requireHead: true,
+        reviewTools: {},
+        setText: () => undefined,
+        setStatus: () => undefined,
+        onCliId: () => undefined,
+        onAbort: () => undefined,
+      }),
+    ).rejects.toThrow(REVIEW_HEAD_UNKNOWN);
+    expect(runAgenticStream).not.toHaveBeenCalled();
+    expect(createAiClient).not.toHaveBeenCalled();
+  });
+});
+
+describe("the review panel when the head worktree can't be prepared", () => {
+  const target: ReviewTarget = {
+    kind: "remote",
+    repoPath: "/r",
+    repoName: "r",
+    lens: "origin",
+    ref: "7",
+  };
+  const context: ReviewContext = {
+    title: "t",
+    body: "",
+    commitSubjects: [],
+    repoPath: "/r",
+    lens: "origin",
+    loadDiff: async () => ({
+      text: "diff --git a/f b/f\n+x\n",
+      truncated: false,
+      files: [],
+    }),
+  };
+
+  it("ends in the error state with the message and saves nothing", async () => {
+    vi.mocked(gitReviewWorktree).mockRejectedValue(new Error(REASON));
+    resetReview(reviewKey(target));
+    await startReview(target, "t", ai, "general", context);
+    const run = renderHook(() => useReviewRun(target)).result.current;
+    expect(run.phase).toBe("error");
+    expect(run.error).toBe(`${REVIEW_HEAD_UNAVAILABLE} ${REASON}`);
+    expect(run.text).toBe("");
+    expect(runAgentReview).not.toHaveBeenCalled();
+    expect(saveReview).not.toHaveBeenCalled();
+  });
+});
+
+describe("the review panel's kept output after a timed-out run", () => {
+  const target: ReviewTarget = {
+    kind: "remote",
+    repoPath: "/r-partial",
+    repoName: "r",
+    lens: "origin",
+    ref: "8",
+  };
+  const context: ReviewContext = {
+    title: "t",
+    body: "",
+    commitSubjects: [],
+    repoPath: "/r-partial",
+    lens: "origin",
+    loadDiff: async () => ({
+      text: "diff --git a/f b/f\n+x\n",
+      truncated: false,
+      files: [],
+    }),
+  };
+
+  /** A run that sends `notes`, streams some findings, then hits its deadline. */
+  function timedOutRun(notes: string[]) {
+    vi.mocked(gitReviewWorktree).mockResolvedValue(null);
+    vi.mocked(runAgentReview).mockImplementation(async (args) => {
+      for (const text of notes)
+        args.onEvent({ kind: "notice", code: "agyToolBlocked", text });
+      args.onEvent({ kind: "delta", text: "Partial findings." });
+      const failed: ReviewEvent = {
+        kind: "error",
+        message: "The review timed out.",
+        partialText: null,
+        timedOut: true,
+      };
+      args.onEvent(failed);
+      return failed;
+    });
+  }
+
+  /** The one record the failure saved. */
+  async function savedPartial() {
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalledTimes(1));
+    return vi.mocked(saveReview).mock.calls[0]?.[1];
+  }
+
+  it("keeps the run's warnings on the partial record", async () => {
+    timedOutRun(["A step was blocked.", "A step was blocked.", "Another."]);
+    resetReview(reviewKey(target));
+    await startReview(target, "t", ai, "general", context);
+    expect(await savedPartial()).toMatchObject({
+      phase: "error",
+      text: "Partial findings.",
+      notices: ["A step was blocked.", "Another."],
+    });
+  });
+
+  it("leaves the field off a partial record when the run sent none", async () => {
+    timedOutRun([]);
+    resetReview(reviewKey(target));
+    await startReview(target, "t", ai, "general", context);
+    const record = await savedPartial();
+    expect(record).toMatchObject({ phase: "error" });
+    expect(record).not.toHaveProperty("notices");
+  });
+});
+
+const TIP = "89abcdef0123456789abcdef0123456789abcdef";
+const codexOff = {
+  provider: "codex-cli",
+  model: "",
+  cliRepoAware: false,
+} as AiSettings;
+const claudeOff = {
+  provider: "claude-cli",
+  model: "",
+  cliRepoAware: false,
+} as AiSettings;
+const antigravityOn = {
+  provider: "antigravity-cli",
+  model: "",
+  cliRepoAware: true,
+} as AiSettings;
+
+/** One `runCliStream` run with the given settings, head and requirement. */
+function streamWith(
+  settings: AiSettings,
+  headSha: string | undefined,
+  requireHead?: boolean,
+) {
+  return runCliStream({
+    ai: settings,
+    system: "s",
+    prompt: "p",
+    repoPath: "/r",
+    headSha,
+    requireHead,
+    setText: () => undefined,
+    setStatus: () => undefined,
+    registerId: () => undefined,
+  });
+}
+
+describe("which CLI runs prepare the reviewed commit", () => {
+  it("a Codex review with repository access off runs in the prepared worktree", async () => {
+    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+    await streamWith(codexOff, HEAD, true);
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r", HEAD);
+    expect(runDir()).toBe("/wt");
+    expect(vi.mocked(runAgentReview).mock.calls[0]?.[0].repoAware).toBe(false);
+    expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
+  });
+
+  it("a Codex review stops when the worktree can't be prepared", async () => {
+    vi.mocked(gitReviewWorktree).mockRejectedValue(new Error(REASON));
+    await expect(streamWith(codexOff, HEAD, true)).rejects.toThrow(
+      `${REVIEW_HEAD_UNAVAILABLE} ${REASON}`,
+    );
+    expect(runAgentReview).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["absent", undefined],
+    ["empty", ""],
+  ])(
+    "a review that requires a head stops when none is known (%s)",
+    async (_, headSha) => {
+      // An Error argument matches the whole message, not a substring of it.
+      await expect(streamWith(codexOff, headSha, true)).rejects.toThrow(
+        new Error(REVIEW_HEAD_UNKNOWN),
+      );
+      expect(gitFetchObjects).not.toHaveBeenCalled();
+      expect(gitReviewWorktree).not.toHaveBeenCalled();
+      expect(runAgentReview).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a run that requires no head still runs in the repository folder", async () => {
+    await streamWith(codexOff, undefined);
+    expect(runDir()).toBe("/r");
+    expect(gitReviewWorktree).not.toHaveBeenCalled();
+  });
+
+  it("a Claude review with repository access off does not prepare a worktree", async () => {
+    await streamWith(claudeOff, HEAD, true);
+    expect(runDir()).toBe("/r");
+    expect(gitReviewWorktree).not.toHaveBeenCalled();
+  });
+});
+
+describe("the review panel, which reads the head itself", () => {
+  const diff = async () => ({
+    text: "diff --git a/f b/f\n+x\n",
+    truncated: false,
+    files: [],
+  });
+  const localTarget: ReviewTarget = {
+    kind: "local",
+    repoPath: "/r-local",
+    repoName: "r",
+    lens: "origin",
+    ref: "local-1",
+  };
+  const localContext: ReviewContext = {
+    title: "t",
+    body: "",
+    commitSubjects: [],
+    repoPath: "/r-local",
+    lens: "origin",
+    localRefs: { base: "main", head: "feature" },
+    loadDiff: diff,
+  };
+  const remoteTarget: ReviewTarget = {
+    kind: "remote",
+    repoPath: "/r-remote",
+    repoName: "r",
+    lens: "upstream",
+    ref: "9",
+  };
+  const remoteContext: ReviewContext = {
+    title: "t",
+    body: "",
+    commitSubjects: [],
+    repoPath: "/r-remote",
+    lens: "upstream",
+    loadDiff: diff,
+  };
+  const pr = (headSha: string | undefined) =>
+    ({ headSha, commits: [] }) as unknown as PrDetails;
+
+  /** Runs one panel review and returns its live entry. */
+  async function review(
+    target: ReviewTarget,
+    settings: AiSettings,
+    context: ReviewContext,
+  ) {
+    resetReview(reviewKey(target));
+    await startReview(target, "t", settings, "general", context);
+    return renderHook(() => useReviewRun(target)).result.current;
+  }
+
+  /** The one record a finished run saved. */
+  async function saved() {
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalledTimes(1));
+    return vi.mocked(saveReview).mock.calls[0]?.[1];
+  }
+
+  it("a local pull request with no comparison reads its head from the branch tip", async () => {
+    vi.mocked(gitBranchTips).mockResolvedValue({ feature: TIP });
+    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+    const run = await review(localTarget, antigravityOn, localContext);
+    expect(run.phase).toBe("done");
+    expect(gitBranchTips).toHaveBeenCalledWith("/r-local", ["main", "feature"]);
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-local", TIP);
+    expect((await saved())?.headSha).toBe(TIP);
+  });
+
+  it.each([
+    ["omits the branch", () => Promise.resolve({})],
+    ["fails", () => Promise.reject(new Error("git failed"))],
+  ])(
+    "a local pull request whose branch tip can't be read ends in the error state and saves nothing (the read %s)",
+    async (_, answer) => {
+      vi.mocked(gitBranchTips).mockImplementation(answer);
+      const run = await review(localTarget, antigravityOn, localContext);
+      expect(run.phase).toBe("error");
+      expect(run.error).toBe(REVIEW_HEAD_UNKNOWN);
+      expect(runAgentReview).not.toHaveBeenCalled();
+      expect(saveReview).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a remote pull request with no head reads it from the forge", async () => {
+    vi.mocked(forgePrView).mockResolvedValue(pr(TIP));
+    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+    const run = await review(remoteTarget, codexOff, remoteContext);
+    expect(run.phase).toBe("done");
+    expect(forgePrView).toHaveBeenCalledTimes(1);
+    expect(forgePrView).toHaveBeenCalledWith("/r-remote", 9, "upstream");
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-remote", TIP);
+    expect((await saved())?.headSha).toBe(TIP);
+  });
+
+  it.each([
+    ["fails", () => Promise.reject(new Error("offline"))],
+    ["names no head", () => Promise.resolve(pr(undefined))],
+  ])(
+    "a remote pull request whose head the forge can't name ends in the error state and saves nothing (the read %s)",
+    async (_, answer) => {
+      vi.mocked(forgePrView).mockImplementation(answer);
+      const run = await review(remoteTarget, codexOff, remoteContext);
+      expect(run.phase).toBe("error");
+      expect(run.error).toBe(REVIEW_HEAD_UNKNOWN);
+      expect(runAgentReview).not.toHaveBeenCalled();
+      expect(saveReview).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a remote review reads its head from the forge even when the view's pull request names one", async () => {
+    vi.mocked(forgePrView).mockResolvedValue(prAt(TIP));
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: "diff --git a/f b/f\n+x\n",
+      headProof: "proven",
+    });
+    vi.mocked(gitReviewWorktree).mockResolvedValue(null);
+    const run = await review(remoteTarget, codexOff, {
+      ...remoteContext,
+      loadDiff: (at) =>
+        remoteReviewDiff("/r-remote", 9, "upstream", prAt(HEAD), at),
+    });
+    expect(run.phase).toBe("done");
+    expect(forgePrView).toHaveBeenCalledTimes(1);
+    expect(forgePrDiffAt).toHaveBeenCalledWith("/r-remote", 9, "upstream", {
+      head: TIP,
+      baseRef: "main",
+      baseSha: null,
+    });
+    expect((await saved())?.headSha).toBe(TIP);
+  });
+
+  it("a review that does not read the repository still reads its head first and runs unpinned when the read fails, recording no head", async () => {
+    vi.mocked(gitBranchTips).mockRejectedValue(new Error("git failed"));
+    const loadDiff = vi.fn(diff);
+    const run = await review(localTarget, claudeOff, {
+      ...localContext,
+      loadDiff,
+    });
+    expect(run.phase).toBe("done");
+    expect(gitBranchTips).toHaveBeenCalledWith("/r-local", ["main", "feature"]);
+    expect(loadDiff).toHaveBeenCalledWith();
+    expect((await saved())?.headSha).toBe("");
+  });
+});
+
+describe("a review's commit snapshot", () => {
+  const BASE_TIP = "fedcba9876543210fedcba9876543210fedcba98";
+  const NEXT = "1111111111111111111111111111111111111111";
+  const LAST = "2222222222222222222222222222222222222222";
+  const DIFF = "diff --git a/f b/f\n+x\n";
+  const localTarget: ReviewTarget = {
+    kind: "local",
+    repoPath: "/r-snap-local",
+    repoName: "r",
+    lens: "origin",
+    ref: "local-2",
+  };
+  const refs = { base: "main", head: "feature" };
+  const localContext: ReviewContext = {
+    title: "t",
+    body: "",
+    commitSubjects: [],
+    repoPath: "/r-snap-local",
+    lens: "origin",
+    localRefs: refs,
+    loadDiff: (at) => localReviewDiff("/r-snap-local", refs, at),
+  };
+  const remoteTarget: ReviewTarget = {
+    kind: "remote",
+    repoPath: "/r-snap",
+    repoName: "r",
+    lens: "origin",
+    ref: "5",
+  };
+  const remoteContext: ReviewContext = {
+    title: "t",
+    body: "",
+    commitSubjects: [],
+    repoPath: "/r-snap",
+    lens: "origin",
+    loadDiff: (at) => remoteReviewDiff("/r-snap", 5, "origin", prAt(HEAD), at),
+  };
+
+  async function review(
+    target: ReviewTarget,
+    settings: AiSettings,
+    context: ReviewContext,
+  ) {
+    resetReview(reviewKey(target));
+    await startReview(target, "t", settings, "general", context);
+    return renderHook(() => useReviewRun(target)).result.current;
+  }
+
+  async function saved() {
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalledTimes(1));
+    return vi.mocked(saveReview).mock.calls[0]?.[1];
+  }
+
+  /** The heads the pinned forge diff reads named, in call order. */
+  const diffHeads = () =>
+    vi.mocked(forgePrDiffAt).mock.calls.map(([, , , at]) => at.head);
+
+  beforeEach(() => {
+    vi.mocked(gitBranchDiff).mockResolvedValue({
+      text: DIFF,
+      truncated: false,
+      files: [],
+      excludedFiles: 0,
+      unreadableFiles: 0,
+    });
+    vi.mocked(gitReviewWorktree).mockResolvedValue(null);
+  });
+
+  it("a local diff reads the tip's sha, never the branch name, and the record names it", async () => {
+    vi.mocked(gitBranchTips).mockResolvedValue({
+      main: BASE_TIP,
+      feature: TIP,
+    });
+    const run = await review(localTarget, codexOff, localContext);
+    expect(run.phase).toBe("done");
+    expect(gitBranchDiff).toHaveBeenCalledWith(
+      "/r-snap-local",
+      BASE_TIP,
+      TIP,
+      200000,
+    );
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-snap-local", TIP);
+    expect((await saved())?.headSha).toBe(TIP);
+  });
+
+  it("a local base the tips read omits keeps its name", async () => {
+    vi.mocked(gitBranchTips).mockResolvedValue({ feature: TIP });
+    await review(localTarget, codexOff, localContext);
+    expect(gitBranchDiff).toHaveBeenCalledWith(
+      "/r-snap-local",
+      "main",
+      TIP,
+      200000,
+    );
+  });
+
+  it("a remote pull request whose head proof names the read head reads its diff once and records that head", async () => {
+    vi.mocked(forgePrView).mockResolvedValue(prAt(NEXT));
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: DIFF,
+      headProof: "unproven",
+    });
+    vi.mocked(forgePrHeadProof).mockResolvedValue("proven");
+    const run = await review(remoteTarget, codexOff, remoteContext);
+    expect(run.phase).toBe("done");
+    expect(diffHeads()).toEqual([NEXT]);
+    expect(forgePrView).toHaveBeenCalledTimes(1);
+    expect(forgePrHeadProof).toHaveBeenCalledTimes(1);
+    expect((await saved())?.headSha).toBe(NEXT);
+  });
+
+  it("a failed head proof keeps the first head", async () => {
+    vi.mocked(forgePrView).mockResolvedValue(prAt(NEXT));
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: DIFF,
+      headProof: "unproven",
+    });
+    vi.mocked(forgePrHeadProof).mockRejectedValue(new Error("offline"));
+    const run = await review(remoteTarget, codexOff, remoteContext);
+    expect(run.phase).toBe("done");
+    expect((await saved())?.headSha).toBe(NEXT);
+  });
+
+  it("a remote pull request that moves once is read again at its new head, which the record names", async () => {
+    vi.mocked(forgePrView)
+      .mockResolvedValueOnce(prAt(NEXT))
+      .mockResolvedValue(prAt(LAST));
+    vi.mocked(forgePrDiffAt)
+      .mockResolvedValueOnce({ diff: "", headProof: "moved" })
+      .mockResolvedValue({ diff: DIFF, headProof: "proven" });
+    const run = await review(remoteTarget, codexOff, remoteContext);
+    expect(run.phase).toBe("done");
+    expect(diffHeads()).toEqual([NEXT, LAST]);
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-snap", LAST);
+    expect((await saved())?.headSha).toBe(LAST);
+  });
+
+  it("a remote pull request that keeps moving stops the review with a message", async () => {
+    vi.mocked(forgePrView)
+      .mockResolvedValueOnce(prAt(NEXT))
+      .mockResolvedValue(prAt(LAST));
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: "",
+      headProof: "moved",
+    });
+    const run = await review(remoteTarget, claudeOff, remoteContext);
+    expect(run.phase).toBe("error");
+    expect(run.error).toBe(REVIEW_HEAD_MOVING);
+    expect(runAgentReview).not.toHaveBeenCalled();
+    expect(saveReview).not.toHaveBeenCalled();
+  });
+
+  it("a diff read that throws the moved error counts as a move", async () => {
+    vi.mocked(forgePrView)
+      .mockResolvedValueOnce(prAt(NEXT))
+      .mockResolvedValue(prAt(LAST));
+    const loadDiff = vi
+      .fn<ReviewContext["loadDiff"]>()
+      .mockRejectedValueOnce(new PrDiffMovedError())
+      .mockResolvedValue({ text: DIFF, truncated: false, files: [] });
+    const run = await review(remoteTarget, codexOff, {
+      ...remoteContext,
+      loadDiff,
+    });
+    expect(run.phase).toBe("done");
+    expect(loadDiff.mock.calls.map(([at]) => at?.head)).toEqual([NEXT, LAST]);
+    expect((await saved())?.headSha).toBe(LAST);
+  });
+
+  it("a cancel during the first head read starts no diff read", async () => {
+    let answer: (tips: Record<string, string>) => void = () => undefined;
+    vi.mocked(gitBranchTips).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    resetReview(reviewKey(localTarget));
+    const run = startReview(
+      localTarget,
+      "t",
+      codexOff,
+      "general",
+      localContext,
+    );
+    await vi.waitFor(() => expect(gitBranchTips).toHaveBeenCalled());
+    cancelReview(reviewKey(localTarget));
+    answer({ main: BASE_TIP, feature: TIP });
+    await run;
+    expect(gitBranchDiff).not.toHaveBeenCalled();
+    expect(runAgentReview).not.toHaveBeenCalled();
+  });
+});
