@@ -869,7 +869,7 @@ function scanOf(rel, text) {
   return scan;
 }
 const refsOf = (rel, scan) => {
-  scan.refs ??= moduleRefs(rel, scan.plain);
+  scan.refs ??= moduleRefs(rel, scan.plain, scan.masked);
   return scan.refs;
 };
 const stringsOf = (scan) => {
@@ -971,13 +971,12 @@ function clauseOf(clause) {
   return { names, namespace, star: /\*/.test(outside) };
 }
 
-/** One file's imports and re-exports, read from its masked code (comments
- *  and string bodies blanked, the quotes kept) with each specifier sliced from
- *  the text at the same offsets. Type-only forms are kept marked `typeOnly`
- *  (no binding, no graph edge), and a dynamic
+/** One file's imports and re-exports, read from its masked code (`code`:
+ *  comments and string bodies blanked, the quotes kept) with each specifier
+ *  sliced from `plain` at the same offsets. Type-only forms are kept marked
+ *  `typeOnly` (no binding, no graph edge), and a dynamic
  *  import whose path isn't one literal is reported, since it can't be followed. */
-function moduleRefs(rel, plain) {
-  const code = maskNonCode(plain, rel.endsWith(".tsx"));
+function moduleRefs(rel, plain, code) {
   const quoted = (at) => {
     const end = code.indexOf(code[at], at + 1);
     assert.ok(end > at, `${rel}: unclosed specifier at ${at}`);
@@ -1295,7 +1294,7 @@ const HOOK_ROSTERS = [
   ["useFindFromFilter", "FILTER_INPUTS", FILTER_INPUTS],
 ];
 const HOOK_BLIND_SPOTS =
-  "a namespace, star or dynamic import, or any imported name but a hook or an allowed export, counts as both hooks; blind spots: a dynamic import whose path isn't one literal, a specifier built at run time, a hook re-exported under another name by a rostered file, a module specifier written with a JavaScript escape, a .mts or .cts source file, an inline type reference import(\"...\").Name in a type position, which reads as a runtime import and so counts as both hooks (write import type instead), and a value-level typeof import(\"...\"), which reads as type-only and is never rostered";
+  'a namespace, star or dynamic import, or any imported name but a hook or an allowed export, counts as both hooks; blind spots: a dynamic import whose path isn\'t one literal, a specifier built at run time, a hook re-exported under another name by a rostered file, a module specifier written with a JavaScript escape, a .mts or .cts source file, an inline type reference import("...").Name in a type position, which reads as a runtime import and so counts as both hooks (write import type instead), and a value-level typeof import("..."), which reads as type-only and is never rostered';
 
 /** Keyed on the MODULE, per hook: every file under src/ but HOOK_FILE and the
  *  tests (the find module's own files included, so a barrel there counts)

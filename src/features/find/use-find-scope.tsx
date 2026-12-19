@@ -102,9 +102,9 @@ type ChordEvent = KeyboardEvent | ReactKeyboardEvent<HTMLElement>;
 /**
  * Whether a press is the effective filter chord that find may take, under the
  * window listener's own clause (editable, typeahead) and first-holder rule. On
- * macOS a Ctrl-only press in a text field is left to the text system while no
- * filter handler answers at the press's modal level: Ctrl+F is its
- * forward-character key, and the app takes that press only where one does.
+ * macOS find declines a Ctrl-only press in a text field while no filter
+ * handler is registered at the press's modal level, since Ctrl+F is the text
+ * system's forward-character key there.
  */
 function takesFilterChord(
   e: ChordEvent,

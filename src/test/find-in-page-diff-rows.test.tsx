@@ -10,7 +10,12 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { type ComponentProps, useRef, useState } from "react";
+import {
+  type ComponentProps,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   afterEach,
   beforeAll,
@@ -102,6 +107,27 @@ function LaterProse() {
 const TWO_PROSE = bodies([
   { side: "new", line: 2, render: () => <Prose /> },
   { side: "new", line: 3, render: () => <LaterProse /> },
+]);
+
+const INJECTED = "injected anchor render failure";
+let anchorFails = false;
+const failListeners = new Set<() => void>();
+const onFailChange = (listener: () => void) => {
+  failListeners.add(listener);
+  return () => failListeners.delete(listener);
+};
+function failAnchor() {
+  anchorFails = true;
+  for (const listener of failListeners) listener();
+}
+/** Prose that throws {@link INJECTED} from its render once `failAnchor` ran. */
+function FailingProse() {
+  if (useSyncExternalStore(onFailChange, () => anchorFails))
+    throw new Error(INJECTED);
+  return <Prose />;
+}
+const FAILING_PROSE = bodies([
+  { side: "new", line: 2, render: () => <FailingProse /> },
 ]);
 
 function HalfProse() {
@@ -329,11 +355,9 @@ describe("find over a diff pane's anchor rows in Raw view", () => {
     expect(document.activeElement).not.toBe(document.body);
   });
 
-  // The diff library's unmount cleanup (`DiffFile.clear`, which a tab hide
-  // runs) empties the file's lines, and the show's deferred render then throws
-  // reading one (the next case). Here that cleanup does nothing, so the case
-  // isolates find's registration across a hide and show from the library's
-  // cleanup; it says nothing about what the app's build draws after a show.
+  // Each file's `DiffFile.clear` (the diff library's unmount cleanup) does
+  // nothing here, so the case reads find's registration across a hide and show
+  // apart from that cleanup.
   it("is withheld while its tab panel is hidden and counts the anchor again once shown", async () => {
     const realCreate = DiffFile.createInstance.bind(DiffFile);
     const create = vi
@@ -353,11 +377,12 @@ describe("find over a diff pane's anchor rows in Raw view", () => {
       view.rerender({}, false);
       expect(available()).toBe(false);
       view.rerender({}, true);
+      act(() => screen.getByRole("button", { name: "outside" }).focus());
+      findInPage();
+      expect(bar()).not.toBeNull();
       await settle();
       expect(screen.getByText("anchor prose words")).toBeTruthy();
       expect(available()).toBe(true);
-      act(() => screen.getByRole("button", { name: "outside" }).focus());
-      findInPage();
       expect(bar()).not.toBeNull();
       await userEvent.setup().type(field(), "prose");
       await waitFor(() => expect(barStatus()).toHaveTextContent("1 of 1"));
@@ -368,32 +393,33 @@ describe("find over a diff pane's anchor rows in Raw view", () => {
     }
   });
 
-  // The real library: the show's deferred render throws (above) and the
-  // pane's error boundary replaces the rows, so find leaves with them.
-  it("closes an open bar and withholds find once the renderer's error replaces the shown rows", async () => {
+  // An anchor body the case makes throw while find is open: the pane's error
+  // boundary replaces the rows, so find leaves with them.
+  it("closes an open bar and withholds find once a render error replaces the shown rows", async () => {
     const errors = vi
       .spyOn(console, "error")
       .mockImplementation(() => undefined);
     try {
-      const view = renderScreen();
+      renderScreen({ lineAnchors: FAILING_PROSE });
       await screen.findByText("anchor prose words");
       await waitFor(() => expect(available()).toBe(true));
-      view.rerender({}, false);
-      view.rerender({}, true);
       act(() => screen.getByRole("button", { name: "outside" }).focus());
       findInPage();
       expect(bar()).not.toBeNull();
-      await settle();
+      expect(errors).not.toHaveBeenCalled();
+      act(failAnchor);
       await waitFor(() => expect(bar()).toBeNull());
+      expect(
+        screen.getByText("This file's diff couldn't be displayed."),
+      ).toBeTruthy();
       expect(screen.queryByText("anchor prose words")).toBeNull();
       expect(available()).toBe(false);
       expect(errors).toHaveBeenCalled();
       for (const call of errors.mock.calls)
-        expect(call.map(String).join(" ")).toMatch(
-          /reading '(new|old)LineNumber'/,
-        );
+        expect(call.map(String).join(" ")).toContain(INJECTED);
     } finally {
       errors.mockRestore();
+      anchorFails = false;
     }
   });
 

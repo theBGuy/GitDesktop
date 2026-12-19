@@ -367,8 +367,8 @@ describe("nested panes", () => {
   });
 
   it("with both usable, the innermost pane holding focus answers", async () => {
-    await renderScreen({ filter: false, body: nested(true) });
     error.mockImplementation(() => undefined);
+    await renderScreen({ filter: false, body: nested(true) });
     focusOn(inPane("inner"));
     findInPage();
     expect(barIn("inner")).not.toBeNull();
