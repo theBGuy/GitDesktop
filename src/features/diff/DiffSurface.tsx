@@ -54,6 +54,8 @@ import {
   offlinePendingMessage,
   refreshFailed,
 } from "@/features/conversations/remote-section-state";
+import { FIND_SKIP_ATTR } from "@/features/find/find-dom";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { focusIsLost } from "@/lib/focus-lost";
 import { decodeBase64Utf8, type FileBytes } from "@/lib/git/api";
 import {
@@ -73,6 +75,7 @@ import {
   useSetHideWhitespace,
 } from "@/lib/settings/hide-whitespace";
 import { useSettings, useSettingsFieldWriter } from "@/lib/settings/queries";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { useEffectiveSyntax } from "@/lib/syntax/queries";
 import { toastError } from "@/lib/toast";
@@ -2285,10 +2288,12 @@ function RenderedDiff({
         //
         // The attribute's value tells the two composer probes apart
         // (whitespace-mode.ts): every composer holds a layout flip, only a
-        // "whitespace" one a whitespace flip.
+        // "whitespace" one a whitespace flip. Find skips the draft's preview,
+        // as it skips a conversation's own new-comment box.
         <div
           data-diff-line-widget={rebuildsOnWhitespace ? "whitespace" : "layout"}
           className="m-2 rounded-none border bg-popover p-3 font-sans text-xs text-popover-foreground shadow-md"
+          {...{ [FIND_SKIP_ATTR]: "" }}
         >
           <KeptRow
             keep={keep}
@@ -3101,6 +3106,7 @@ export function DiffContent({
   typechangeAnchors = false,
   whitespaceNote: liveWhitespaceNote,
   paintsOtherCommit = false,
+  revealInScrollHost = false,
 }: {
   filePath: string;
   /** Absent only when the source query has nothing to show; never an empty
@@ -3166,6 +3172,9 @@ export function DiffContent({
    *  (History while its header or its diff read lags the selection): the
    *  painted report says pending, so no comment is judged against it. */
   paintsOtherCommit?: boolean;
+  /** Find in page may scroll the nearest vertical host above the pane (a
+   *  column that scrolls when the window is short). */
+  revealInScrollHost?: boolean;
 }) {
   // The pane measures itself: this surface mounts at widths from a full window
   // down to a rail-flanked column, and both the split gate and the toolbar's
@@ -3203,6 +3212,10 @@ export function DiffContent({
   // still drops it, as a rebuild's does.
   const [armNode, setArmNode] = useState<HTMLElement | null>(null);
   const armEditing = useDiffEditorCount(armNode) > 0;
+  // What find in page can search: a Preview that drew a Markdown body, or rows
+  // that drew an anchor's body. Code rows alone offer no find.
+  const [previewBody, setPreviewBody] = useState(false);
+  const [rowsDrawAnchor, setRowsDrawAnchor] = useState(false);
   const liveRecord = armRecordOf(liveForgePatch, liveContentRevs);
   const liveRetainedOther =
     liveData !== undefined &&
@@ -3437,6 +3450,34 @@ export function DiffContent({
     // In Preview the picker isn't mounted, so the action would open nothing.
     interactive && showsToolbar && !previewOn && Boolean(fileExt(filePath)),
   );
+  // One scope per pane over its prose: the preview body or the anchor rows,
+  // with the prose watch dropping folded threads and text-free documents.
+  // The filter chord is find's only over a preview; in Raw view it stays the
+  // file filter's. The root is never focusable (it would take every click into
+  // the code), so a close lands on the path row's controls.
+  const visitKey = useRepoVisitKey(repoPath ?? "");
+  const paintedRecord = armRecordOf(forgePatch, contentRevs) ?? previewRev;
+  const find = useFindScope({
+    scopeKey: JSON.stringify([visitKey, filePath, previewShown, paintedRecord]),
+    available:
+      interactive &&
+      armNode !== null &&
+      (previewShown ? previewBody : rowsDrawAnchor),
+    rowPad: "px-3",
+    diffPane: true,
+    filterChord: previewShown,
+    landing: () => controlsRef.current,
+    revealInScrollHost,
+    watchProse: true,
+  });
+  const findPaneRef = find.paneRef;
+  const shellRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      paneRef(node);
+      findPaneRef(node);
+    },
+    [paneRef, findPaneRef],
+  );
   // Preview unmounts this pane's rows, so an editor open in them holds the
   // toggle with its reason, and the palette route refuses at fire time.
   function flipMdView(next: MarkdownDiffView) {
@@ -3570,7 +3611,11 @@ export function DiffContent({
   // so only a visible (degraded) notice coming or going moves the body on an
   // arm swap; its controls render only over a text diff (`showsToolbar`).
   const shell = (body: ReactNode, notice: ReactNode = null) => (
-    <div ref={paneRef} className={DIFF_PANE_ROOT_CLASS}>
+    <div
+      ref={shellRef}
+      className={DIFF_PANE_ROOT_CLASS}
+      onKeyDown={find.onPaneKeyDown}
+    >
       {notice !== null && (
         <span className="contents" ref={captureHeldRef}>
           {notice}
@@ -3636,7 +3681,10 @@ export function DiffContent({
           </span>
         )}
       </DiffPathRow>
-      {body}
+      {find.bar}
+      <div ref={find.rootRef} className="contents">
+        {body}
+      </div>
     </div>
   );
   // Every arm but the text, image and typechange ones is a focus landing for a
@@ -3718,6 +3766,9 @@ export function DiffContent({
       ? { ...built, cut: "pending" }
       : built;
     latest.current = next;
+    // Ahead of the mount gate: a first mount's and a re-show's rows report
+    // before the mount effect runs.
+    setRowsDrawAnchor(built.drawn.length > 0);
     if (!mounted.current || samePaneReport(published.current, next)) return;
     published.current = next;
     publish(next);
@@ -4040,6 +4091,7 @@ export function DiffContent({
               filePath={filePath}
               oldPath={oldSidePath}
               revs={previewRevs}
+              onBody={setPreviewBody}
             />
           </span>
         ) : (

@@ -111,6 +111,9 @@ describe("the PR commit view on a short window", () => {
     expect(classes(column)).toEqual(
       expect.arrayContaining(["flex-1", "flex-col", "overflow-y-auto"]),
     );
+    // Find's close lands focus here without a tab stop or a ring of its own.
+    expect(column?.getAttribute("tabindex")).toBe("-1");
+    expect(classes(column)).toContain("outline-none");
     // The diff keeps a usable floor instead of collapsing to a sliver.
     const diff = column?.firstElementChild;
     expect(classes(diff)).toEqual(

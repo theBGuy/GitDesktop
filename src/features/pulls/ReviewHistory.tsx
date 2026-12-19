@@ -8,7 +8,7 @@ import {
   TrashIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   InlineConfirm,
@@ -92,6 +92,7 @@ export function ReviewHistory({
   posting,
   stale = false,
   conversationHoldReason = null,
+  onShowsProse,
 }: {
   repoPath: string;
   /** The origin|upstream lens the PR was opened under — a fork's two lenses keep
@@ -108,6 +109,11 @@ export function ReviewHistory({
   /** Why the conversation won't take a comment (locked or archived): holds Post
    *  with it. A post in flight outranks it; it outranks `stale`. */
   conversationHoldReason?: string | null;
+  /** Reports whether an expanded saved review draws Markdown (the list open,
+   *  the row expanded, not in its trim box, its text or thoughts non-blank),
+   *  for the host's find availability; the host's prose watch decides whether
+   *  folded thoughts leave anything to search. */
+  onShowsProse?: (shown: boolean) => void;
 }) {
   const queryClient = useQueryClient();
   // Stored review text cites `#N` the same way a live run does, so it linkifies
@@ -240,6 +246,23 @@ export function ReviewHistory({
     disabled: trimSending,
     reason: ACT_PENDING_REASON,
   });
+  // `find`, not the id alone: the id survives a PR switch, and another PR's list
+  // must not count it.
+  const expandedRecord =
+    open && expandedId !== null && editingId !== expandedId
+      ? records.find((r) => r.id === expandedId)
+      : undefined;
+  const showsProse =
+    expandedRecord !== undefined &&
+    (reviewText(expandedRecord).trim() !== "" ||
+      Boolean(expandedRecord.thoughts?.trim()));
+  // Layout phase, so the host's find bar closes before a collapse paints. The
+  // cleanup reports false (an unmount or `<Activity>` hide); the next setup
+  // re-reports, so a dependency change or a show ends on the live value.
+  useLayoutEffect(() => {
+    onShowsProse?.(showsProse);
+    return () => onShowsProse?.(false);
+  }, [onShowsProse, showsProse]);
   if (records.length === 0) return null;
 
   function requestEditClose(then: (() => void) | null) {
@@ -544,9 +567,9 @@ export function ReviewHistory({
                         ref={swapFocus(rowFormSwapKey("edit", r.id))}
                         className="space-y-2"
                       >
-                        {/* A fixed cap, not the long-form one: the box sits
-                            in the panel's non-scrolling header, where a
-                            taller box pushes Save out of view. */}
+                        {/* A fixed cap, not the long-form one: the box grows
+                            with its text, so uncapped it would put Save a
+                            whole review below the caret in the header. */}
                         {/* Shares the swap ref and attaches before the
                             container, so the box takes focus from the Trim
                             press that opened it. */}
@@ -585,8 +608,8 @@ export function ReviewHistory({
                     ) : (
                       <>
                         {/* Capped + self-scrolling: an expanded review is arbitrarily long,
-                            and this disclosure sits in the panel's fixed header, above the
-                            Close/Merge controls. */}
+                            and this disclosure sits in the panel's header, which shares
+                            the panel's height with the review output. */}
                         <div className="max-h-64 overflow-y-auto">
                           <Markdown refs={refs}>{reviewText(r)}</Markdown>
                           {r.thoughts?.trim() && (

@@ -2664,6 +2664,55 @@ one grep away on the named symbol. Grows via Conventions-sync.
   DiffContent: while its rows haven't reported, a read failed with nothing to
   show, or the host says the paint is another commit's (`paintsOtherCommit`;
   History derives it from the same expression that gates its anchors).
+- **Find in page** — a reading pane adopts find through `useFindScope` and a
+  list filter's second press through `useFindFromFilter`
+  (`src/features/find/use-find-scope.tsx`); any file importing either, under
+  any name, joins the rosters in `scripts/find-in-page.test.mjs`. Every route
+  that opens find asks the store's one resolver (`answeringScope`,
+  `find-store.ts`): with several usable scopes the pane holding focus answers,
+  else the scope whose bar is open, else the scope marked `diffPane`, else the
+  newest registered. F3 uses its own order (`steppingScope`): an open bar
+  first, wherever focus is, then the resolver's; a text field that is not the
+  bar's own keeps the key. A host's `available` follows what it draws, since
+  the palette lists the action from it. A host whose drawn arms can hold no
+  prose (a folded thread, an image-only preview) also passes `watchProse`: the
+  hook then requires `hasSearchableProse` over the root, re-read only on a DOM
+  change that can move prose (`proseMayMove` over `CONTENT_WATCH`), never on a
+  render, and an open bar keeps it. A diff pane takes the filter chord only
+  while it shows a Markdown preview (`filterChord`); the document listener
+  and every pane's own key handler leave a press inside a pane with
+  `filterChord` false, the innermost holding it, to its other owner
+  (`chordLeftToPane`), so a diff nested in another reading pane keeps the
+  chord from that pane too. A diff pane names a `landing`, since its root is
+  never focusable. Escape and the close button give focus, unscrolled, to the
+  first in view (`inView`, `find-dom.ts`) that takes it: the opener, the
+  landing (the pane by default), then under `revealInScrollHost` the scrolling
+  host the reveal uses (`tabIndex={-1}` on it), else the landing; a
+  forced close skips the opener, and moves focus at all only when
+  the bar held it or it was lost. Whether a list filter is live for a press is
+  `hasShortcutHandler` (`src/lib/hotkeys/dispatch-shortcut.ts`), the
+  modal-aware read beside `dispatchShortcut`: a filter registered below an
+  open dialog doesn't count, so a dialog with no filter of its own opens find
+  on the filter chord from anywhere in it but a Raw diff, while
+  `hasLiveHandler` keeps counting every level. A scope answers only at the
+  modal level it registered in: page level while no modal is open, or inside
+  the topmost modal (the rule `dispatchShortcut` applies: an open drawer, or a
+  modal that mints no scope while none other does, leaves no scope
+  answering), so a diff pane in the Stashes or File history dialog answers
+  while the page under it stays silent, and a bar whose scope stopped
+  answering leaves Escape to the newer modal. Escape in its bar or pane
+  (outside the textarea of a new line comment's composer, whose own handler
+  prevents it; a thread Reply's textarea has none, and from the composer's
+  Preview or Cancel it still closes the bar) closes the
+  bar, not the dialog: `floatingLayerOpen` never defers a press from inside
+  a portal, since the dialog's own Escape handler sits between the pane and
+  any layer's document listener, so a menu left open over the bar closes
+  after it. At page level an open, rendered layer still takes the press
+  first. The line widget that starts a new line comment is marked
+  `FIND_SKIP_ATTR` (`find-dom.ts`), so its draft is never searched, as a
+  conversation's own composer sits outside its root; a thread Reply's
+  Preview and a pending review comment draw inside anchor rows and stay
+  searched (find never reads a textarea).
 
 ## Rust / Tauri conventions
 

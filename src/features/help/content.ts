@@ -965,15 +965,17 @@ the last list up, with a line above it saying it couldn't refresh.
   narrows to the paths that contain what you typed, and the count in the field shows
   how many match ("2 of 13"). The open file's diff stays where it is while you type.
   Press {{key:enter}} to open the first match, or {{key:down}} to move into the list.
-  When a commit's comments have focus and text to search, {{kbd:focus-filter}} opens
-  find. Otherwise it focuses the field from the file list or diff, or anywhere on the
-  **Compare** tab while it lists files, expanding a collapsed file
-  list first. {{key:escape}} or the field's clear button empties it. Your text stays as
-  you move from one commit, comparison or pull request to the next (from stash to
-  stash while the stashes dialog is open), and a collapsed list shows a funnel while a
-  filter is applied. The filter is on a commit's files, in **Compare**, on local pull
-  requests, on a pull request's **Files** and **Commits** tabs, in **View stashes**
-  and in **Recover lost work**{{ai}}, plus an agent session's changes{{/ai}}.
+  When a Markdown **Preview** in the diff, or the comments listed under a commit, has
+  focus and text to search, {{kbd:focus-filter}} opens find. Otherwise it focuses the
+  field from the file list or diff, or anywhere on the **Compare** tab while it lists
+  files, expanding a collapsed file list first; pressed again in the field, it opens
+  find when the diff or the commit's comments have text to search. {{key:escape}} or
+  the field's clear button empties it. Your text stays as you move from one commit,
+  comparison or pull request to the next (from stash to stash while the stashes dialog
+  is open), and a collapsed list shows a funnel while a filter is applied. The filter
+  is on a commit's files, in **Compare**, on local pull requests, on a pull request's
+  **Files** and **Commits** tabs, in **View stashes** and in **Recover lost work**{{ai}},
+  plus an agent session's changes{{/ai}}.
 - **Group the file list beside a diff by directory** with the **Directory tree view**
   button beside its filter field. It works wherever that list has a filter (see
   the list above). Fold a folder you're done with by clicking it or pressing
@@ -1061,24 +1063,26 @@ If the history can't be read, the tab says why and offers **Retry**. A failed re
 ## Searching history
 
 The box above the list filters the commits already loaded by subject, author or SHA.
-{{kbd:focus-filter}} focuses the box, or the file filter from a commit's file list
-or diff. When the comments listed under a commit's diff have text to search, press
-{{kbd:focus-filter}} in those comments or a second time in the box to open find.
-In either place, the shortcut works in a text box only if it uses {{key:mod}} or
-{{key:alt}} and isn't reserved for editing text. To look past those commits, choose
-**Search all history for "…"** below the list: it searches the message of every
-commit on the branch, and a query of 4 to 64 hex characters also finds the commit
-with that SHA, so a hash pasted from a terminal, a CI log or a review comment lands
-on its commit even when it isn't loaded yet. A short hash that fits several commits
-lists them, up to the 20 newest; a longer hash narrows the list. A match that isn't
-on this branch shows as a line with its short SHA and an **Open commit** button; past
-three such matches, a last line counts the rest. When nothing matches, the list says
-what it checked. If the message search fails and the SHA lookup has nothing to show,
-the list says the search couldn't run, with a **Retry**. Otherwise, when either one
-fails before it finds anything, a line names the part that failed, with a **Retry**,
-and whatever the other one found stays on screen. A refresh that fails over results
-already on screen keeps them under a line saying so, or under the failed part's line
-when one shows. **Back to recent history** returns to the loaded list.
+{{kbd:focus-filter}} focuses the box, or the file filter from a commit's file list or
+**Raw** diff. When the commit's diff (a Markdown **Preview**, or comments drawn on its
+lines) or the comments listed under it have text to search, press {{kbd:focus-filter}}
+in that **Preview** or in the listed comments, or a second time in the box or the file
+filter, to open find. In either place, the shortcut works in a text box only if it
+uses {{key:mod}} or {{key:alt}} and isn't reserved for editing text. To look past
+those commits, choose **Search all history for "…"** below the list: it searches the
+message of every commit on the branch, and a query of 4 to 64 hex characters also
+finds the commit with that SHA, so a hash pasted from a terminal, a CI log or a review
+comment lands on its commit even when it isn't loaded yet. A short hash that fits
+several commits lists them, up to the 20 newest; a longer hash narrows the list. A
+match that isn't on this branch shows as a line with its short SHA and an **Open
+commit** button; past three such matches, a last line counts the rest. When nothing
+matches, the list says what it checked. If the message search fails and the SHA lookup
+has nothing to show, the list says the search couldn't run, with a **Retry**.
+Otherwise, when either one fails before it finds anything, a line names the part that
+failed, with a **Retry**, and whatever the other one found stays on screen. A refresh
+that fails over results already on screen keeps them under a line saying so, or under
+the failed part's line when one shows. **Back to recent history** returns to the
+loaded list.
 
 ## Commit actions
 
@@ -5230,39 +5234,63 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   {{kbd:back-to-repositories}} back to repositories · {{kbd:focus-filter}} focus the
   filter, or find in the page while you're reading (see *Find in page* below).
 - **Find in page — {{kbd:find-in-page}}.** Search the text of the release notes, the pull
-  request, issue or discussion conversation (local and Jira ones included), the comments
-  listed under a commit, a project's status update history, a README in **Explore**,
-  the description of a Dependabot alert, a security advisory or a GitLab finding{{ai}},
-  the AI review you run on a pull request, an agent's replies in a session, plan
-  or research run{{/ai}} or the guide section you're reading.{{ai}} In an agent
-  conversation find searches the agent's replies; your prompts and the tool steps are
-  not searched. In an AI review it searches the review you ran; saved earlier reviews are
-  not searched.{{/ai}} Every match is highlighted and the bar counts them ("2 of 13");
-  {{key:enter}} / {{key:shift+enter}} in the field, or {{key:f3}} / {{key:shift+f3}}
-  outside a text box, move to the next or previous match, and {{key:escape}} in the
-  bar or the pane you're reading closes the bar unless a menu, popup or preview card is
-  open. Wherever {{kbd:focus-filter}} opens find, the shortcut works in a text box only
-  if it uses {{key:mod}} or {{key:alt}} and isn't reserved for editing text. To open
-  find, press the shortcut in the pane you're reading, including its comment box, or a
-  second time in the list filter. In this guide and **Explore**, {{kbd:focus-filter}}
+  request, issue or discussion conversation (local and Jira ones included), the
+  comments listed under a commit, a project's status update history, a README in
+  **Explore**, the description of a Dependabot alert, a security advisory or a GitLab
+  finding{{ai}}, the AI review you run on a pull request, an agent's replies in a
+  session, plan or research run{{/ai}} or the guide section you're reading. In a diff,
+  find searches a Markdown file's **Preview**, the review threads drawn on a pull
+  request's lines and the commit comments drawn on a commit's lines: on **Changes**, a
+  commit in **History**, **Compare**, local pull requests, a pull request's **Files**
+  and **Commits** tabs, and the diffs in **View stashes**, **Recover lost work** and
+  **File history**{{ai}}, plus an agent session's changes{{/ai}}. Only what the diff
+  draws is searched: the code lines are not, and neither is a folded thread (resolved
+  threads start folded), the box where you start a new comment on a line, or the lines
+  past **Show full diff**; a reply's **Preview** and a pending review comment are
+  searched. The comments drawn on a commit's lines and the comments listed under it are
+  two separate searches.{{ai}} In an agent conversation find searches the agent's
+  replies; your prompts and the tool steps are not searched. In an AI review it
+  searches the review you ran and, while you have one expanded under **Previous
+  reviews**, that saved review, whose matches come first; a folded saved review is not
+  searched, and a **Thought process** is searched only while it's open.{{/ai}} Every
+  match is highlighted and the bar counts them ("2 of 13"); {{key:enter}} /
+  {{key:shift+enter}} in the field, or {{key:f3}} / {{key:shift+f3}} outside a text
+  box, move to the next or previous match, and {{key:escape}} in the bar or the pane
+  you're reading (outside the text box of a new line comment you're writing, which
+  takes it first) closes the bar unless a menu, popup or preview card is open anywhere
+  on the page, which closes first; in a dialog it closes the bar first, then the menu,
+  then the dialog. Wherever {{kbd:focus-filter}} opens find, the shortcut works in a
+  text box only if it uses {{key:mod}} or {{key:alt}} and isn't reserved for editing
+  text. To open find, press the shortcut in the pane you're reading, including its
+  comment box (a diff counts only while it shows a Markdown **Preview**), or a second
+  time in the list or file filter. In this guide and **Explore**, {{kbd:focus-filter}}
   opens find from anywhere. On **Projects**, it does so only while the status history
   is expanded and has text to search. When the history is folded, the shortcut does
   nothing. With the sidebar collapsed on any tab but **Compare**, {{kbd:focus-filter}}
-  opens find outside file lists and diffs if there's text to search. When a file filter
-  is on screen, pressing {{kbd:focus-filter}} in the file list or its diff focuses that
-  filter. On **Compare**, this applies across the tab while it lists files, except in a
-  commit's comments with text to search, where it opens find. To search a reading pane
-  from a file list or its diff, use {{kbd:find-in-page}} or press {{key:f3}} outside a
-  text box. On a pane with no text to search (a code scanning alert{{ai}}, or a run the
+  opens find outside file lists and **Raw** diffs if there's text to search. A dialog
+  with no filter of its own (**File history**) does the same from anywhere in it but a
+  **Raw** diff. When a file filter is on screen, pressing {{kbd:focus-filter}} in the
+  file list or a **Raw** diff focuses that filter. On **Compare**, this applies across
+  the tab while it lists files, except in a Markdown **Preview** or a commit's comments
+  with text to search, where it opens find. To search a reading pane from a file list
+  or a **Raw** diff, use {{kbd:find-in-page}}, press {{kbd:focus-filter}} again in the
+  file filter, or press {{key:f3}} outside a text box. When the diff and another pane
+  on the screen (the comments listed under a commit) both have text to search, find
+  opens on the pane you're in; from anywhere else, on the pane whose bar is already
+  open, and otherwise on the diff. While a bar is open, {{key:f3}} outside a text box
+  steps through its matches from any pane. Moving to another file, or between **Raw**
+  and **Preview**, closes the diff's bar. On a pane with no text to search (a code
+  scanning alert, a diff that shows only code and folded threads{{ai}}, or a run the
   agent hasn't answered yet{{/ai}}), find stays out of the way and {{kbd:focus-filter}}
-  does its usual job, focusing the list or file filter where the screen has one. With the
-  bar closed, {{key:f3}} / {{key:shift+f3}} open it on your last search, at its first or
-  last match when there is one; neither key does anything while you're typing in a text
-  box. **Match case** finds only text with the same capitals. **Match whole word** skips
-  a match where a letter, digit or underscore at its start or end runs on into another
-  one, so \`foo\` finds \`foo-bar\` but not \`food\` or \`foo_bar\`. Your search and both
-  toggles are remembered until the app closes. On an older system web view find can't
-  show matches, and it shows a notice naming what to update instead.
+  does its usual job, focusing the list or file filter where the screen has one. With
+  the bar closed, {{key:f3}} / {{key:shift+f3}} open it on your last search, at its
+  first or last match when there is one; neither key does anything while you're typing
+  in a text box. **Match case** finds only text with the same capitals.
+  **Match whole word** skips a match where a letter, digit or underscore at its start
+  or end runs on into another one, so \`foo\` finds \`foo-bar\` but not \`food\` or
+  \`foo_bar\`. Your search and both toggles are remembered until the app closes. On an
+  older system web view find can't show matches, and it shows a notice naming what to
+  update instead.
 - {{kbd:next-repo-tab}} next · {{kbd:previous-repo-tab}} previous repository tab (see
   *Repository tabs*); *Go to repository tab 1* to *9*, *Add repository to tabs*, *Close
   repository tab*, *Open repository in new tab…*, *Close other repository tabs*, *Move

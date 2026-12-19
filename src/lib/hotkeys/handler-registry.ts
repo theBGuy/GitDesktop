@@ -90,6 +90,15 @@ export function hasLiveHandler(id: ActionId): boolean {
   return (liveHandlers.get(id)?.length ?? 0) > 0;
 }
 
+/** Whether any entry for `id` that `eligible` accepts is registered, enabled
+ *  or not. */
+export function hasEligibleHandler(
+  id: ActionId,
+  eligible: (entry: HandlerEntry) => boolean,
+): boolean {
+  return (liveHandlers.get(id) ?? []).some(eligible);
+}
+
 /** Runs, among the enabled entries `eligible` accepts (all when omitted), the
  *  one in the highest tier, newest within it. True when one ran. The filter
  *  narrows only who runs: whatever it says, hasLiveHandler counts every entry

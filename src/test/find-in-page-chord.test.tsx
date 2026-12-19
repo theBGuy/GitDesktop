@@ -27,6 +27,7 @@ import {
   useHotkeyAction,
   useHotkeysListener,
 } from "@/lib/hotkeys/hotkeys";
+import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import { type AppSettings, loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { unmockedCommands } from "./setup";
@@ -56,6 +57,14 @@ vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
     return platformIs.mac;
   },
 }));
+
+// Counts the document-wide modal query, to pin that a key no arm owns reads
+// no DOM.
+vi.mock("@/lib/hotkeys/open-modal", async (importOriginal) => {
+  const real =
+    await importOriginal<typeof import("@/lib/hotkeys/open-modal")>();
+  return { ...real, anyOpenModal: vi.fn(real.anyOpenModal) };
+});
 
 let stored: AppSettings = DEFAULT_SETTINGS;
 
@@ -328,6 +337,19 @@ describe("a screen with no live list filter", () => {
     expect(document.activeElement).toBe(
       screen.getByRole("textbox", { name: "popup filter" }),
     );
+  });
+
+  it("an ordinary key reads no modal state, in a text field or on the body", async () => {
+    await renderScreen({ filter: false });
+    vi.mocked(anyOpenModal).mockClear();
+    const user = userEvent.setup();
+    act(() => reply().focus());
+    await user.keyboard("ab");
+    await chordOn("body", "x");
+    expect(vi.mocked(anyOpenModal)).not.toHaveBeenCalled();
+    // Control: the filter chord itself does ask.
+    await chordOn("body");
+    expect(vi.mocked(anyOpenModal)).toHaveBeenCalled();
   });
 
   it("leaves the chord alone with no scope mounted", async () => {
