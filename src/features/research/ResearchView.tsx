@@ -31,6 +31,7 @@ import {
   COMPOSER_PICKERS_CLASS,
   COMPOSER_TOOLBAR_CLASS,
   ComposerOptions,
+  DOCKED_CONTENT_MIN_PX,
   ModelPicker,
 } from "@/features/sessions/AgentPickers";
 import { AgentTranscript } from "@/features/sessions/AgentTranscript";
@@ -274,8 +275,9 @@ export function ResearchComposer({
     // Docked like the Delegate/Plan panels: intro floats above, the composer is
     // pinned to the bottom edge so its toolbar holds steady as the textarea grows.
     // Once the intro is at 0 px the column itself scrolls, so a composer taller
-    // than a short window keeps every control reachable.
-    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+    // than a short window keeps every control reachable. Positioned, so an
+    // sr-only description inside overflows this scroller, never the document.
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
       {/* The scroll box carries no vertical padding so it can shrink to 0 px
           and leave a short window's height to the pinned composer. */}
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-y-auto px-6 text-center">
@@ -460,8 +462,8 @@ function ResearchResult({ run }: { run: ResearchRun }) {
     error,
     reportPath,
   } = run;
-  // Measured from the docked stack's wrapper: its top is the action row's, and it
-  // resizes as the follow-up composer below grows, which moves that row up.
+  // Measured from the docked stack's box: its top is the stack's visible top even
+  // while the stack scrolls, and it rises as the follow-up composer below grows.
   const actionRowRef = useRef<HTMLDivElement>(null);
   useToastClearance(actionRowRef, Boolean(report || error));
 
@@ -575,7 +577,14 @@ function ResearchResult({ run }: { run: ResearchRun }) {
         </div>
       )}
 
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+      {/* The report keeps its minimum; below it the docked stack scrolls. Both
+          are positioned, so an sr-only copy or reason inside either overflows
+          that scroller, never the document. */}
+      <div
+        ref={scrollRef}
+        className="relative flex-1 overflow-y-auto px-4 py-3"
+        style={{ minHeight: DOCKED_CONTENT_MIN_PX }}
+      >
         <div ref={find.rootRef} className="flex flex-col gap-4">
           {/* The whole session: each completed earlier turn, then the current one. */}
           {history.map((turn, i, arr) => {
@@ -627,9 +636,15 @@ function ResearchResult({ run }: { run: ResearchRun }) {
       </div>
 
       {(report || error) && (
-        <div ref={actionRowRef} className="shrink-0">
+        <div
+          ref={actionRowRef}
+          className="relative min-h-0 overflow-x-hidden overflow-y-auto"
+        >
           <div className="border-t">
-            <div className="flex items-center gap-2 px-3 py-2.5">
+            {/* Wraps rather than squeezing: line breaks read each item's full
+                width, so the path drops to its own line before it shrinks, and
+                only shrinks (middle-truncating) once it is wider than a line. */}
+            <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
               {costUsd != null && (
                 <span
                   className="text-[11px] text-muted-foreground tabular-nums"
@@ -646,7 +661,7 @@ function ResearchResult({ run }: { run: ResearchRun }) {
                 </span>
               )}
               {report && (
-                <div className="ml-auto flex shrink-0 items-center gap-2">
+                <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                   <Button
                     variant="outline"
                     size="sm"

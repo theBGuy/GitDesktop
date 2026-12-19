@@ -8,11 +8,12 @@ export const ZOOM_STEPS: readonly number[] = [
 export const ZOOM_DEFAULT = 1;
 export const ZOOM_MIN = 0.8;
 export const ZOOM_HARD_MAX = 2;
-/** The smallest viewport (CSS px at 100%) every surface still lays out in;
+/** The smallest viewport (CSS px at 100%) the measured surfaces lay out in;
  *  the window floor scales with the zoom from this. The repo header sets the
  *  width: 592 for a CI or a Jira badge plus counts, and 34 per badge, were
  *  measured (CDP width search, DPR 1, 2026-12-18); 626, both badges, is
- *  derived from them. */
+ *  derived from them. A remote header that also shows the Activity button's
+ *  counts and three-digit ahead/behind counts is wider and still overflows. */
 const ZOOM_LAYOUT_FLOOR = { width: 626, height: 500 } as const;
 
 /** tauri.conf.json's minWidth/minHeight, which no zoom level goes below. */

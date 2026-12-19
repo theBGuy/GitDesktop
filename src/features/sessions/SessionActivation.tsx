@@ -139,8 +139,9 @@ export function SessionActivation({ repoPath }: { repoPath: string }) {
         // in the scrollable area above, the composer is pinned to the bottom edge,
         // so its toolbar never shifts as the textarea grows upward. Once the
         // intro is at 0 px the column itself scrolls, so a composer taller than
-        // a short window keeps every control reachable.
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        // a short window keeps every control reachable. Positioned, so an
+        // sr-only description inside overflows this scroller, never the document.
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
           {/* The scroll box carries no vertical padding so it can shrink to
               0 px and leave a short window's height to the pinned composer. */}
           <div className="flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-y-auto px-6 text-center">

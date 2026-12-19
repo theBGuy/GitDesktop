@@ -18,7 +18,8 @@ import {
   it,
   vi,
 } from "vitest";
-import { PlanComposer } from "@/features/plan/PlanView";
+import { PlanComposer, PlanView } from "@/features/plan/PlanView";
+import { type PlanRun, usePlanStore } from "@/features/plan/store";
 import {
   ResearchComposer,
   ResearchView,
@@ -29,6 +30,7 @@ import {
   setResearchFollowUpDraft,
   useResearchStore,
 } from "@/features/research/store";
+import { DOCKED_CONTENT_MIN_PX } from "@/features/sessions/AgentPickers";
 import { SessionActivation } from "@/features/sessions/SessionActivation";
 import { SessionComposer } from "@/features/sessions/SessionComposer";
 import { type AgentSession, useSessionsStore } from "@/features/sessions/store";
@@ -36,6 +38,7 @@ import { gitListTracked } from "@/lib/git/api";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { useToastClearance } from "@/lib/use-toast-clearance";
 import { RecordingResizeObserver } from "./narrow-layout";
 import { unmockedCommands } from "./setup";
 
@@ -87,6 +90,17 @@ vi.mock("@/features/research/persistence", () => ({
   loadPersistedResearch: vi.fn(async () => []),
   savePersistedResearch: vi.fn(async () => undefined),
 }));
+// The plan canvas reads the forge status for its issue handoff only.
+vi.mock("@/lib/git/queries", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/queries")>()),
+  useForgeStatus: () => ({ data: undefined }),
+}));
+// Recorded, so a test can tell which element a view lifts toasts above.
+vi.mock("@/lib/use-toast-clearance", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/lib/use-toast-clearance")>();
+  return { useToastClearance: vi.fn(actual.useToastClearance) };
+});
 vi.mock("@/features/plan/persistence", () => ({
   loadPersistedPlans: vi.fn(async () => []),
   savePersistedPlans: vi.fn(async () => undefined),
@@ -403,6 +417,47 @@ function listAnchor(field: HTMLElement) {
       toJSON: () => ({}),
     }) as DOMRect;
   return { anchor, place };
+}
+
+/** Gives `span` a 80 px box holding `scrollWidth` px of content. */
+function clipTo(span: Element, scrollWidth: number) {
+  Object.defineProperty(span, "scrollWidth", {
+    configurable: true,
+    value: scrollWidth,
+  });
+  Object.defineProperty(span, "clientWidth", { configurable: true, value: 80 });
+}
+
+/** A clipped label titles itself with its text, and only while clipped. */
+function expectClipTitle(span: Element) {
+  for (const [width, titled] of [
+    [80, false],
+    [200, true],
+    [80, false],
+  ] as const) {
+    clipTo(span, width);
+    fireEvent.mouseEnter(span);
+    if (titled) expect(span).toHaveAttribute("title", span.textContent?.trim());
+    else expect(span).not.toHaveAttribute("title");
+  }
+}
+
+/** A PathText titles its outer span with the full path while a shown part
+ *  clips, read from the parts, never from its own box. */
+function expectPathClipTitle(path: HTMLElement, full: string) {
+  const shownParts = Array.from(path.children).filter(
+    (c) => !c.classList.contains("sr-only"),
+  );
+  for (const [width, titled] of [
+    [80, false],
+    [200, true],
+    [80, false],
+  ] as const) {
+    for (const part of shownParts) clipTo(part, width);
+    fireEvent.mouseEnter(path);
+    if (titled) expect(path).toHaveAttribute("title", full);
+    else expect(path).not.toHaveAttribute("title");
+  }
 }
 
 /** An open list's painted box, read from its inline style: an above list is
@@ -982,27 +1037,6 @@ describe("composer lists beside a tall composer", () => {
     mount(<SessionComposer repoPath={REPO} session={null} />);
     const field = textbox("Describe a task for the agent");
     listAnchor(field).place.top = 600;
-    const expectClipTitle = (span: Element) => {
-      const clip = (scrollWidth: number) => {
-        Object.defineProperty(span, "scrollWidth", {
-          configurable: true,
-          value: scrollWidth,
-        });
-        Object.defineProperty(span, "clientWidth", {
-          configurable: true,
-          value: 80,
-        });
-      };
-      clip(80);
-      fireEvent.mouseEnter(span);
-      expect(span).not.toHaveAttribute("title");
-      clip(200);
-      fireEvent.mouseEnter(span);
-      expect(span).toHaveAttribute("title", span.textContent?.trim());
-      clip(80);
-      fireEvent.mouseEnter(span);
-      expect(span).not.toHaveAttribute("title");
-    };
     await user.type(field, "/");
     const commands = await screen.findByRole("listbox", {
       name: "Slash commands",
@@ -1028,7 +1062,64 @@ describe("composer lists beside a tall composer", () => {
     expect(name).toBe(file);
     expect(dir.textContent).toBe("src/");
     expectClipTitle(name);
-    expectClipTitle(dir);
+    expectPathClipTitle(dir as HTMLElement, "src/");
+  });
+
+  it("renders an @ match's directory as a middle-truncated path, the file name and full directory in its name", async () => {
+    const LONG = "src/features/sessions/composer/deep/";
+    vi.mocked(gitListTracked).mockImplementation(async () =>
+      ["README.md", "src/a.ts", `${LONG}LongName.tsx`].map((path) => ({
+        path,
+        undecodable: false,
+      })),
+    );
+    const user = userEvent.setup();
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    listAnchor(field).place.top = 600;
+    await user.type(field, "@");
+    const files = await screen.findByRole("listbox", {
+      name: "Repository files",
+    });
+    const rowOf = async (text: string) => {
+      const row = (await within(files).findByText(text)).closest(
+        '[role="option"]',
+      );
+      if (!(row instanceof HTMLElement)) throw new Error("no option row");
+      return row;
+    };
+
+    // A top-level file has no directory beside its name.
+    expect((await rowOf("README.md")).children).toHaveLength(1);
+
+    const long = await rowOf("LongName.tsx");
+    const [name, path] = Array.from(long.children) as HTMLElement[];
+    expect(name).toHaveTextContent("LongName.tsx");
+    expect(name).toHaveClass("truncate");
+    expectClipTitle(name);
+    expect(path).toHaveClass("flex", "min-w-0", "text-[11px]");
+    expect(path).toHaveClass("text-muted-foreground");
+    const [head, tail, copy] = Array.from(path.children);
+    expect(head).toHaveAttribute("aria-hidden", "true");
+    expect(head).toHaveClass("truncate");
+    expect(head.textContent).toBe("src/features/sessions/composer");
+    expect(tail).toHaveAttribute("aria-hidden", "true");
+    expect(tail.textContent).toBe("/deep/");
+    expect(copy).toHaveClass("sr-only");
+    expect(copy.textContent).toBe(LONG);
+    // jsdom joins the row's parts with no space, so either spelling passes;
+    // both whole strings must be in the name.
+    expect(long).toHaveAccessibleName(
+      expect.stringMatching(
+        /^LongName\.tsx ?src\/features\/sessions\/composer\/deep\/$/,
+      ),
+    );
+    expectPathClipTitle(path, LONG);
+
+    // A short directory is one span with no hidden copy.
+    const [, short] = Array.from((await rowOf("a.ts")).children);
+    expect(short.textContent).toBe("src/");
+    expect(short.querySelector(".sr-only")).toBeNull();
   });
 
   it("opens above while the room there holds two rows, the room below being larger", async () => {
@@ -1204,6 +1295,9 @@ function expectSafeIntro() {
   const view = region.parentElement as HTMLElement;
   expect(view).toHaveClass("flex", "flex-col", "min-h-0", "flex-1");
   expect(view).toHaveClass("overflow-y-auto");
+  // Positioned, so an sr-only description inside overflows this column, never
+  // the document.
+  expect(view).toHaveClass("relative");
   expect(view.children).toHaveLength(2);
 }
 
@@ -1329,6 +1423,183 @@ describe("plan and research composer folds", () => {
       expectNoOrder(toolbar);
     },
   );
+});
+
+/** A follow-up draft taller than the composer's 120 px growth cap. */
+const LONG_DRAFT = Array.from({ length: 12 }, (_, i) => `Line ${i + 1}`).join(
+  "\n",
+);
+
+/** The docked stack around a follow-up composer and the scroller above it.
+ *  jsdom lays nothing out, so the pin is the classes and style that make the
+ *  stack, not the content, give way at a short pane: the content keeps its
+ *  minimum, the stack shrinks below its natural height and scrolls. */
+function expectDockedStack(field: HTMLElement) {
+  const stack = parts(field).box.parentElement?.parentElement;
+  if (!(stack instanceof HTMLElement)) throw new Error("no docked stack");
+  // Both scrollers are positioned, so an sr-only copy or reason inside either
+  // overflows that scroller, never the document.
+  expect(stack).toHaveClass(
+    "relative",
+    "min-h-0",
+    "overflow-x-hidden",
+    "overflow-y-auto",
+  );
+  expect(stack).not.toHaveClass("shrink-0");
+  const scroller = stack.previousElementSibling;
+  if (!(scroller instanceof HTMLElement)) throw new Error("no scroller");
+  expect(scroller).toHaveClass("relative", "flex-1", "overflow-y-auto");
+  expect(scroller).not.toHaveClass("min-h-0");
+  expect(scroller.style.minHeight).toBe(`${DOCKED_CONTENT_MIN_PX}px`);
+  expect(DOCKED_CONTENT_MIN_PX).toBe(64);
+  const send = within(stack).getByRole("button", { name: "Send" });
+  expect(stack).toContainElement(send);
+  // Toasts clear the stack's box, whose top is its visible top while it scrolls.
+  const lifted = vi
+    .mocked(useToastClearance)
+    .mock.calls.filter(([, active]) => active)
+    .map(([ref]) => ref.current);
+  expect(lifted).toContain(stack);
+  return { stack, scroller };
+}
+
+/** An action row that wraps at a narrow pane instead of squeezing: the row
+ *  and its right-hand button group both wrap, the group stays right-aligned
+ *  and may shrink to its own line. jsdom lays nothing out, so the pin is the
+ *  classes; the layout at 626 px is a render check. Returns the row. */
+function expectWrappingRow(button: HTMLElement) {
+  const group = button.parentElement;
+  const row = group?.parentElement;
+  if (!(group instanceof HTMLElement) || !(row instanceof HTMLElement))
+    throw new Error("no action row");
+  expect(row).toHaveClass("flex", "flex-wrap", "items-center", "gap-2");
+  expect(group).toHaveClass(
+    "ml-auto",
+    "flex",
+    "flex-wrap",
+    "items-center",
+    "justify-end",
+    "gap-2",
+  );
+  expect(group).not.toHaveClass("shrink-0");
+  return row;
+}
+
+const PLAN_BODY = "## Plan\n\nMove the cache into the store.";
+const PLAN: PlanRun = {
+  id: "p1",
+  repoPath: REPO,
+  agent: "claude",
+  model: "",
+  effort: "",
+  sessionId: "sid-p1",
+  nativeSessionId: null,
+  origin: { goal: "Cache the client", issueTitle: null },
+  seed: null,
+  generating: false,
+  stopped: false,
+  text: PLAN_BODY,
+  status: "",
+  segments: [{ type: "text", text: PLAN_BODY }],
+  draft: {
+    title: "Plan",
+    body: PLAN_BODY,
+    unverified: ["src/a.ts", "src/b.ts", "src/c.ts"],
+  },
+  costUsd: null,
+  implementedSessionId: null,
+  error: null,
+};
+
+describe("docked follow-up stacks", () => {
+  beforeEach(() => {
+    vi.mocked(useToastClearance).mockClear();
+    usePlanStore.setState({ runs: [], activePlanId: null });
+  });
+
+  it.each([
+    ["idle, saved to a file", false, "C:/repos/alpha/research/report.md"],
+    ["running, not saved", true, null],
+  ] as const)(
+    "the research report's stack scrolls under a long draft while the report keeps its minimum (%s)",
+    async (_state, generating, reportPath) => {
+      setResearchFollowUpDraft(RUN.id, { text: LONG_DRAFT });
+      useResearchStore.setState({
+        runs: [{ ...RUN, generating, reportPath, costUsd: 0.42 }],
+        activeResearchId: "a",
+      });
+      mount(<ResearchView />);
+      const field = textbox("Continue the research");
+      expect(field).toHaveValue(LONG_DRAFT);
+      const { stack, scroller } = expectDockedStack(field);
+      const row = expectWrappingRow(
+        within(stack).getByRole("button", { name: "Copy" }),
+      );
+      if (reportPath) {
+        // The saved path is a row item of its own, free to take a line and
+        // middle-truncate there, never held at zero beside the buttons.
+        const saved = within(stack).getByText("Saved to").parentElement;
+        expect(saved?.parentElement).toBe(row);
+        expect(saved).toHaveClass("flex", "min-w-0");
+        expect(saved).not.toHaveClass("shrink-0");
+        expect(saved?.lastElementChild).toHaveClass("flex", "min-w-0");
+        expect(saved?.lastElementChild).toHaveTextContent(
+          "C:/repos/alpha/research/report.md",
+        );
+      } else expect(within(stack).queryByText("Saved to")).toBeNull();
+      // The folded follow-up toolbar rides in the stack.
+      const toolbar = parts(field).toolbar;
+      expect(stack).toContainElement(toolbar);
+      expect(toolbar.firstElementChild).toHaveClass(
+        "@max-[30rem]/composer:basis-full",
+      );
+      // The status row above the report keeps its own height.
+      const status = scroller.previousElementSibling;
+      if (generating) {
+        expect(status).toHaveClass("shrink-0");
+        expect(status).toContainElement(
+          within(status as HTMLElement).getByRole("button", { name: "Stop" }),
+        );
+      } else expect(status).toBeNull();
+    },
+  );
+
+  it.each([
+    ["one-line draft", "Split the step"],
+    ["long draft", LONG_DRAFT],
+  ] as const)(
+    "the plan draft's stack scrolls with its warnings and composer while the plan keeps its minimum (%s)",
+    async (_draft, draft) => {
+      usePlanStore.setState({ runs: [PLAN], activePlanId: PLAN.id });
+      mount(<PlanView repoPath={REPO} />);
+      const field = textbox("Refine the plan");
+      fireEvent.change(field, { target: { value: draft } });
+      expect(field).toHaveValue(draft);
+      const { stack } = expectDockedStack(field);
+      expect(stack).toHaveTextContent(/3 cited paths couldn't be matched/);
+      const row = expectWrappingRow(
+        within(stack).getByRole("button", { name: "Implement" }),
+      );
+      expect(row).toContainElement(
+        within(stack).getByRole("button", { name: "Re-plan" }),
+      );
+    },
+  );
+
+  it("the read-only plan's View session row wraps its buttons", async () => {
+    useSessionsStore.setState({ sessions: [SESSION] });
+    usePlanStore.setState({
+      runs: [{ ...PLAN, implementedSessionId: SESSION.id }],
+      activePlanId: PLAN.id,
+    });
+    mount(<PlanView repoPath={REPO} />);
+    const view = screen.getByRole("button", { name: "View session" });
+    const row = expectWrappingRow(view);
+    expect(row).toHaveTextContent(/Being implemented by a session/);
+    expect(view.parentElement).toContainElement(
+      screen.getByRole("button", { name: "Create local issue" }),
+    );
+  });
 });
 
 describe("mode strip", () => {

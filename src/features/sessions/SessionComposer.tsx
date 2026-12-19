@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
 import { usePlanStore } from "@/features/plan/store";
 import { useResearchStore } from "@/features/research/store";
@@ -1388,12 +1389,10 @@ function MentionList({
                 {name}
               </span>
               {dir && (
-                <span
-                  onMouseEnter={clipTitleFromText}
-                  className="truncate text-[11px] text-muted-foreground"
-                >
-                  {dir}
-                </span>
+                <PathText
+                  path={dir}
+                  className="text-[11px] text-muted-foreground"
+                />
               )}
             </button>
           );

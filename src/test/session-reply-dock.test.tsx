@@ -27,7 +27,10 @@ import {
   endSessionShell,
   useSessionShellsStore,
 } from "@/features/terminal/session-shells";
-import { closeLeftoverTerminals } from "@/features/terminal/sessions";
+import {
+  closeLeftoverTerminals,
+  requestTerminalFocus,
+} from "@/features/terminal/sessions";
 import { dockHeight } from "@/features/terminal/TerminalDock";
 import { gitListTracked } from "@/lib/git/api";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
@@ -41,6 +44,12 @@ import { unmockedCommands } from "./setup";
 // live check.
 
 const term = vi.hoisted(() => ({ mounts: 0 }));
+/** The registry's focus requests: one for an attached view focuses it, one
+ *  for a view not attached yet stays armed until a cancel drops it. */
+const focusReqs = vi.hoisted(() => ({
+  attached: true,
+  armed: new Set<string>(),
+}));
 
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
@@ -139,14 +148,21 @@ vi.mock("@/features/terminal/sessions", async (importOriginal) => ({
   attachTerminalSession: vi.fn(() => () => undefined),
   stopTerminalSession: vi.fn(() => Promise.resolve({ ok: true as const })),
   disposeTerminalSession: vi.fn(() => Promise.resolve()),
-  requestTerminalFocus: vi.fn(),
+  requestTerminalFocus: vi.fn((id: string) => {
+    const view = document.querySelector<HTMLElement>("[data-terminal-stub]");
+    if (focusReqs.attached && view) view.focus();
+    else focusReqs.armed.add(id);
+  }),
+  cancelTerminalFocus: vi.fn((id: string) => {
+    focusReqs.armed.delete(id);
+  }),
 }));
 // The terminal view, one counted instance per mount.
 vi.mock("@/features/terminal/LazyTerminal", async () => {
   const { useState } = await import("react");
   function LazyTerminal() {
     const [n] = useState(() => ++term.mounts);
-    return <div data-terminal-stub={n} />;
+    return <div data-terminal-stub={n} tabIndex={-1} />;
   }
   return { LazyTerminal };
 });
@@ -232,11 +248,19 @@ function measureConversation(pane: HTMLElement) {
 
 const reply = () => screen.getByRole("textbox", { name: "Reply to the agent" });
 
+/** The dock's header strip: its top border, the drag handle and the title
+ *  row. */
+const BORDER_PX = 1;
+const HANDLE_PX = 4;
+const TITLE_ROW_PX = 26;
+const STRIP = BORDER_PX + HANDLE_PX + TITLE_ROW_PX;
+
 /** The canvas's boxes, located from the dock's Hide button and the reply box,
  *  with their heights installed. */
 function layout() {
-  let dock = screen.getByRole("button", { name: "Hide terminal" })
+  const row = screen.getByRole("button", { name: "Hide terminal" })
     .parentElement as HTMLElement;
+  let dock = row;
   while (dock.parentElement && !dock.parentElement.contains(reply())) {
     dock = dock.parentElement;
   }
@@ -247,10 +271,19 @@ function layout() {
     pane = pane.parentElement as HTMLElement;
   }
   define(area, "clientHeight", () => geo.area);
+  const handle = dock.firstElementChild as HTMLElement;
+  // The border never compresses, so a collapsed dock still reads it.
+  const dockBox = () =>
+    Math.max(BORDER_PX, Number.parseFloat(dock.style.height) || 0);
+  define(dock, "offsetHeight", dockBox);
+  define(dock, "clientHeight", () => dockBox() - BORDER_PX);
+  define(handle, "offsetHeight", () => HANDLE_PX);
+  define(row, "offsetHeight", () => TITLE_ROW_PX);
   return {
     area,
     dock,
-    handle: dock.firstElementChild as HTMLElement,
+    handle,
+    landing: row.firstElementChild as HTMLElement,
     ...measureConversation(pane),
   };
 }
@@ -305,6 +338,8 @@ beforeEach(() => {
   unmockedCommands.length = 0;
   geo = { ...LONG_REPLY };
   term.mounts = 0;
+  focusReqs.attached = true;
+  focusReqs.armed.clear();
   RecordingResizeObserver.made = [];
   vi.stubGlobal("ResizeObserver", RecordingResizeObserver);
   vi.mocked(loadSettings).mockImplementation(async () =>
@@ -335,13 +370,18 @@ describe("dockHeight", () => {
     ["room above the preference", 400, 900, 400],
     ["room equal to the preference", 400, 400, 400],
     ["room below the preference", 400, 154, 154],
-    ["room below the floor", 400, 50, 120],
-    ["negative room", 400, -200, 120],
+    ["room at the minimum", 400, 120, 120],
+    ["room just below the minimum", 400, 119, 119],
+    ["room at the header strip", 400, STRIP, STRIP],
+    ["room just below the header strip", 400, STRIP - 1, STRIP],
+    ["negative room", 400, -200, STRIP],
     ["a preference above the cap", 900, 2000, 640],
-    ["a preference below the floor", 20, 2000, 120],
+    ["a preference below the minimum", 20, 2000, 120],
+    ["a preference below the minimum, unmeasured", 20, null, 120],
     ["fractional room", 400, 300.9, 300],
+    ["fractional room below the minimum", 400, 80.9, 80],
   ])("%s", (_case, preferred, room, expected) => {
-    expect(dockHeight(preferred, room)).toBe(expected);
+    expect(dockHeight(preferred, room, STRIP)).toBe(expected);
   });
 });
 
@@ -353,7 +393,7 @@ describe("the reply bar keeps its room above the terminal dock", () => {
     fire(l.body);
     // No area notification: the drag is held only by the dock's own range.
     drag(l, 2000);
-    expect(shown(l)).toBe(`${dockHeight(2000, null)}px`);
+    expect(shown(l)).toBe(`${dockHeight(2000, null, STRIP)}px`);
   });
 
   it("shrinks with the window and restores the preference, keeping the draft and the terminal", () => {
@@ -410,14 +450,17 @@ describe("the reply bar keeps its room above the terminal dock", () => {
     expect(shown(l)).toBe("154px");
   });
 
-  it("gives the bar the last resort when even the floor's dock leaves too little", () => {
+  it("gives the bar the last resort when even the header strip leaves too little", () => {
     const { l } = openCanvas();
     prefer(l, 400);
     geo.area = 300;
     fire(l.area);
-    expect(shown(l)).toBe("120px");
+    expect(shown(l)).toBe(`${STRIP}px`);
 
+    // Positioned too, so the composer's sr-only reason line overflows the bar,
+    // never the document (jsdom lays nothing out: the pin is the class).
     expect(l.bar).toHaveClass(
+      "relative",
       "min-h-0",
       "overflow-y-auto",
       "overflow-x-hidden",
@@ -532,6 +575,236 @@ describe("the reply bar keeps its room above the terminal dock", () => {
     const dockObserver = observerOf(l.area);
     view.unmount();
     expect(dockObserver.disconnected).toBe(true);
+  });
+});
+
+/** The modeled height of the composer's last toolbar row (Send or Stop). */
+const LAST_ROW_PX = 32;
+
+describe("the terminal dock yields down to its header strip", () => {
+  /** The long reply's floor: its bar above the transcript's minimum. */
+  const FLOOR = 282 + TRANSCRIPT_MIN_PX;
+
+  it("shows the room below the minimum, the strip below that, and the preference when room returns", () => {
+    const { l } = openCanvas();
+    prefer(l, 400);
+    const stub = terminalStub();
+    for (const [room, expected] of [
+      [120, 120],
+      [119, 119],
+      [STRIP, STRIP],
+      [STRIP - 1, STRIP],
+      [-40, STRIP],
+    ]) {
+      geo.area = FLOOR + room;
+      fire(l.area);
+      expect(shown(l)).toBe(`${expected}px`);
+    }
+    // At the strip the terminal stays mounted, clipped out of view.
+    expect(terminalStub()).toBe(stub);
+    expect(term.mounts).toBe(1);
+
+    geo.area = 900;
+    fire(l.area);
+    expect(shown(l)).toBe("400px");
+  });
+
+  it("never records a cramped drag below the minimum", () => {
+    const { l } = openCanvas();
+    prefer(l, 400);
+    geo.area = FLOOR + 94;
+    fire(l.area);
+    expect(shown(l)).toBe("94px");
+
+    drag(l, 10);
+    expect(shown(l)).toBe("94px");
+    drag(l, -30);
+    expect(shown(l)).toBe("94px");
+
+    geo.area = 900;
+    fire(l.area);
+    expect(shown(l)).toBe("120px");
+  });
+
+  it("keeps Send, then Stop, reachable with Find open in an area too short for the minimum dock", async () => {
+    const { l } = openCanvas();
+    prefer(l, 400);
+    // Find open above the transcript at its minimum, and an area that a
+    // 120 px dock would leave the bar nothing of.
+    geo.rest = 36;
+    geo.area = 120 + geo.rest + TRANSCRIPT_MIN_PX;
+    settle(l);
+    expect(shown(l)).toBe(`${STRIP}px`);
+    // What the column leaves the bar's box once the dock has yielded.
+    const barRoom = () =>
+      geo.area - Number.parseFloat(shown(l)) - geo.rest - TRANSCRIPT_MIN_PX;
+    expect(barRoom()).toBeGreaterThanOrEqual(LAST_ROW_PX);
+    expect(l.bar).toHaveClass("min-h-0", "overflow-y-auto");
+    expect(l.bar).toContainElement(
+      screen.getByRole("button", { name: "Send" }),
+    );
+
+    act(() =>
+      useSessionsStore.setState({ sessions: [{ ...SESSION, running: true }] }),
+    );
+    const stop = await screen.findByRole("button", { name: "Stop" });
+    expect(l.bar).toContainElement(stop);
+    fire(l.body);
+    expect(shown(l)).toBe(`${STRIP}px`);
+    expect(barRoom()).toBeGreaterThanOrEqual(LAST_ROW_PX);
+  });
+
+  it("lands focus from the hidden terminal on the title row, and moves nothing else", () => {
+    const { l } = openCanvas();
+    prefer(l, 400);
+    expect(l.landing).toHaveAttribute("tabindex", "-1");
+    expect(l.landing).toHaveTextContent("Terminal");
+    const squeeze = () => {
+      geo.area = FLOOR + STRIP - 5;
+      fire(l.area);
+      expect(shown(l)).toBe(`${STRIP}px`);
+    };
+    const grow = () => {
+      geo.area = 900;
+      fire(l.area);
+      expect(shown(l)).toBe("400px");
+    };
+
+    const stub = terminalStub();
+    act(() => stub.focus());
+    expect(stub).toHaveFocus();
+    squeeze();
+    expect(l.landing).toHaveFocus();
+    // Growing back leaves focus where it landed.
+    grow();
+    expect(l.landing).toHaveFocus();
+
+    act(() => reply().focus());
+    squeeze();
+    expect(reply()).toHaveFocus();
+    grow();
+
+    act(() => reply().blur());
+    expect(document.body).toHaveFocus();
+    squeeze();
+    expect(document.body).toHaveFocus();
+  });
+
+  it("gives a reopen's focus to the title row while squeezed", () => {
+    const { l } = openCanvas();
+    prefer(l, 400);
+    fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
+    geo.area = FLOOR + STRIP - 5;
+    fire(l.area);
+    act(() => (document.activeElement as HTMLElement).blur());
+    vi.mocked(requestTerminalFocus).mockClear();
+
+    // The view is mounted, so a request would focus the hidden terminal.
+    fireEvent.click(screen.getByTitle("Toggle the terminal"));
+    expect(shown(l)).toBe(`${STRIP}px`);
+    expect(l.landing).toHaveFocus();
+    expect(requestTerminalFocus).not.toHaveBeenCalled();
+    expect(focusReqs.armed.size).toBe(0);
+
+    geo.area = 900;
+    fire(l.area);
+    expect(shown(l)).toBe("400px");
+    expect(l.landing).toHaveFocus();
+  });
+
+  it("gives a first launch's focus to the title row while squeezed", () => {
+    mount(<SessionView repoPath={REPO} />);
+    let pane = reply().parentElement as HTMLElement;
+    while (
+      !(
+        pane.tabIndex === -1 &&
+        pane.lastElementChild?.classList.contains("overflow-y-auto")
+      )
+    ) {
+      pane = pane.parentElement as HTMLElement;
+    }
+    // The column's parent is the box the dock will share with it.
+    const area = pane.parentElement?.parentElement as HTMLElement;
+    define(area, "clientHeight", () => geo.area);
+    fire(measureConversation(pane).body);
+    // Room far below any strip, so the squeeze holds whatever the strip
+    // measures before the dock's own boxes are given heights.
+    geo.area = FLOOR - 100;
+    focusReqs.attached = false;
+
+    fireEvent.click(screen.getByTitle("Toggle the terminal"));
+    const l = layout();
+    expect(l.area).toBe(area);
+    expect(l.landing).toHaveFocus();
+    expect(requestTerminalFocus).not.toHaveBeenCalled();
+    expect(focusReqs.armed.size).toBe(0);
+    fire(l.area);
+    expect(shown(l)).toBe(`${STRIP}px`);
+
+    geo.area = 900;
+    fire(l.area);
+    expect(shown(l)).not.toBe(`${STRIP}px`);
+    expect(l.landing).toHaveFocus();
+    expect(focusReqs.armed.size).toBe(0);
+  });
+
+  it("drops an armed request when the dock squeezes, and gives a Restart's focus to the title row", () => {
+    const { l } = openCanvas();
+    prefer(l, 400);
+    focusReqs.attached = false;
+    const restart = () =>
+      fireEvent.click(
+        screen.getByRole("button", { name: "Restart the shell" }),
+      );
+
+    // With room, a Restart asks for the new view, which hasn't attached yet.
+    restart();
+    expect(focusReqs.armed.size).toBe(1);
+    act(() => (document.activeElement as HTMLElement).blur());
+    geo.area = FLOOR + STRIP - 5;
+    fire(l.area);
+    expect(shown(l)).toBe(`${STRIP}px`);
+    expect(focusReqs.armed.size).toBe(0);
+    expect(document.body).toHaveFocus();
+
+    vi.mocked(requestTerminalFocus).mockClear();
+    restart();
+    expect(l.landing).toHaveFocus();
+    expect(requestTerminalFocus).not.toHaveBeenCalled();
+    expect(focusReqs.armed.size).toBe(0);
+
+    geo.area = 900;
+    fire(l.area);
+    expect(shown(l)).toBe("400px");
+    expect(l.landing).toHaveFocus();
+    expect(focusReqs.armed.size).toBe(0);
+  });
+
+  it("re-reports the floor when Find toggles over a transcript at its minimum", () => {
+    const errors = vi.fn();
+    window.addEventListener("error", errors);
+    try {
+      const { l } = openCanvas();
+      prefer(l, 400);
+      geo.area = 700;
+      fire(l.area);
+      expect(shown(l)).toBe(`${700 - FLOOR}px`);
+
+      // The pane and the transcript box keep their size: only the bar's own
+      // box gives up the find bar's height.
+      geo.rest = 36;
+      geo.barBox -= 36;
+      fire(l.bar);
+      expect(shown(l)).toBe(`${700 - (FLOOR + 36)}px`);
+
+      geo.rest = 0;
+      geo.barBox += 36;
+      fire(l.bar);
+      expect(shown(l)).toBe(`${700 - FLOOR}px`);
+    } finally {
+      window.removeEventListener("error", errors);
+    }
+    expect(errors).not.toHaveBeenCalled();
   });
 });
 

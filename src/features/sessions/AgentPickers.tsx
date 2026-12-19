@@ -59,6 +59,10 @@ export type ComposerFold = "task" | "reply" | "research" | "researchReply";
  *  its width, never the viewport's. */
 export const COMPOSER_CONTAINER_CLASS = "@container/composer";
 
+/** The height a view's content keeps beside its docked composer bar: below it
+ *  the bar stops growing into the content and scrolls inside itself instead. */
+export const DOCKED_CONTENT_MIN_PX = 64;
+
 export const COMPOSER_TOOLBAR_CLASS =
   "flex flex-wrap items-center gap-x-2 gap-y-1.5 border-t pt-2";
 

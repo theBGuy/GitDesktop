@@ -15,6 +15,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useFindScope } from "@/features/find/use-find-scope";
+import { DOCKED_CONTENT_MIN_PX } from "@/features/sessions/AgentPickers";
 import { quickTransition } from "@/lib/motion";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useToastClearance } from "@/lib/use-toast-clearance";
@@ -29,9 +30,10 @@ import {
   useColumnLayoutAnchor,
 } from "./use-column-layout-anchor";
 
-/** The transcript's least height: room for the Latest button with its focus
- *  ring, the transcript's top padding and two lines of narration. */
-export const TRANSCRIPT_MIN_PX = 64;
+/** The transcript's least height, shared with the other docked views: room
+ *  for the Latest button with its focus ring, the transcript's top padding and
+ *  two lines of narration. */
+export const TRANSCRIPT_MIN_PX = DOCKED_CONTENT_MIN_PX;
 
 /**
  * The conversation column of the agent canvas: a document-style log of turns
@@ -93,15 +95,17 @@ export function SessionConversation({
   // observer's callback raises Chromium's ResizeObserver loop error. Until it
   // lands the bar shrinks and scrolls rather than reaching under the dock.
   // The pane is watched too, so a report skipped while it read 0 runs once it
-  // lays out, even when neither the bar body nor the transcript box resizes.
+  // lays out, even when nothing inside it resizes.
   useLayoutEffect(() => {
     reportFloor();
     const pane = paneEl.current;
+    const bar = bottomBarRef.current;
     const body = barBodyRef.current;
     const box = transcriptBoxRef.current;
-    if (!pane || !body || !box) return;
+    if (!pane || !bar || !body || !box) return;
     const observer = new ResizeObserver(() => reportFloor());
     observer.observe(pane);
+    observer.observe(bar);
     observer.observe(body);
     observer.observe(box);
     return () => observer.disconnect();
@@ -293,12 +297,15 @@ export function SessionConversation({
         </AnimatePresence>
       </div>
       {/* The dock keeps the bar's room, so the bar shrinks and scrolls only in
-          a column too short for it beside the transcript's minimum. Its body
-          is what the floor's observer watches: a capped bar's own box keeps
-          its size when the content grows. */}
+          a column too short for it beside the transcript's minimum. The
+          floor's observer watches its body, since a capped bar's own box
+          keeps its size when the content grows, and its own box, which alone
+          shrinks when a find bar opens over a transcript at its minimum.
+          Positioned, so the composer's sr-only reason line overflows the bar,
+          never the document. */}
       <div
         ref={bottomBarRef}
-        className="min-h-0 overflow-x-hidden overflow-y-auto border-t"
+        className="relative min-h-0 overflow-x-hidden overflow-y-auto border-t"
       >
         <div ref={barBodyRef} className="p-2">
           {session.kept ? (
