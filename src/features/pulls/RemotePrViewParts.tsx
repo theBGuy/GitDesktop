@@ -728,6 +728,9 @@ function PrFileDiffSlot({
   return (
     <div ref={setDiffRoot} className="contents">
       <DiffContent
+        // The view's detail column is the first scroller above this pane, so a
+        // find match below the column's fold reveals through it.
+        revealInScrollHost
         filePath={path}
         data={view.data}
         isPending={pending}

@@ -56,6 +56,7 @@ import {
 } from "@/lib/ai/types";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
+import { DETAIL_BODY_MIN_CLASS } from "@/lib/detail-column";
 import { useForgeStatus } from "@/lib/git/queries";
 import { quickTransition } from "@/lib/motion";
 import {
@@ -96,6 +97,7 @@ import {
 import { useUiStore } from "@/lib/stores/ui";
 import { formatDuration, validEpochMs } from "@/lib/time";
 import { useLatestRef } from "@/lib/use-latest-ref";
+import { cn } from "@/lib/utils";
 import { PR_SWITCH_LOADING_REASON } from "./PrMergeabilityBanner";
 import { ReviewHistory } from "./ReviewHistory";
 import { ThoughtsDisclosure } from "./ThoughtsDisclosure";
@@ -429,6 +431,9 @@ export function PrReviewPanel({
     available: !stale && (showsProse || savedProse),
     rowPad: "px-3",
     watchProse: true,
+    // The panel sits inside its PR view's scrolling column, so a match below the
+    // column's fold reveals through the column, not just within the panel.
+    revealInScrollHost: true,
   });
   const scopeKeyRef = useLatestRef(scopeKey);
   const holdRef = useLatestRef(conversationHoldReason);
@@ -555,7 +560,7 @@ export function PrReviewPanel({
       ref={find.paneRef}
       tabIndex={-1}
       onKeyDown={find.onPaneKeyDown}
-      className="flex min-h-0 flex-1 flex-col outline-none"
+      className={cn("flex flex-col outline-none", DETAIL_BODY_MIN_CLASS)}
     >
       {find.bar}
 

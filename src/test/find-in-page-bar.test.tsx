@@ -642,7 +642,7 @@ describe("find bar", () => {
     press(field(), "Escape");
   });
 
-  it("reveals the bar before the match in the nearest scrolling host", () => {
+  it("reveals the bar before the match through every scrolling host, up to the outermost", () => {
     const { container } = renderPane({ revealInScrollHost: true });
     const host = screen.getByTestId("pane").parentElement as HTMLElement;
     makeScrollable(container);
@@ -650,25 +650,83 @@ describe("find bar", () => {
     stubBarRow();
     press(document.body, "F3");
     expect(host.scrollTop).toBe(200);
-    expect(container.scrollTop).toBe(0);
+    expect(container.scrollTop).toBe(200);
     fireEvent.change(field(), { target: { value: "foo" } });
     press(field(), "Escape");
 
     host.scrollTop = 0;
+    container.scrollTop = 0;
     vi.mocked(revealRange).mockClear();
     vi.mocked(revealRange).mockImplementationOnce(() => {
       expect(host.scrollTop).toBe(200);
-      expect(container.scrollTop).toBe(0);
+      expect(container.scrollTop).toBe(200);
     });
     press(document.body, "F3");
-    expect(revealRange).toHaveBeenLastCalledWith(expect.any(Range), host);
-    Object.defineProperty(host, "scrollHeight", { value: host.clientHeight });
+    expect(revealRange).toHaveBeenLastCalledWith(expect.any(Range), container);
+    Object.defineProperty(container, "scrollHeight", {
+      value: container.clientHeight,
+    });
     vi.mocked(revealRange).mockClear();
     press(field(), "F3");
-    expect(revealRange).toHaveBeenLastCalledWith(expect.any(Range), host);
-    host.style.overflowY = "hidden";
-    press(field(), "F3");
     expect(revealRange).toHaveBeenLastCalledWith(expect.any(Range), container);
+    container.style.overflowY = "hidden";
+    press(field(), "F3");
+    expect(revealRange).toHaveBeenLastCalledWith(expect.any(Range), host);
+    press(field(), "Escape");
+  });
+
+  it("reveals a match below both folds through both scrolling hosts", async () => {
+    const actual = await vi.importActual<
+      typeof import("@/features/find/find-dom")
+    >("@/features/find/find-dom");
+    vi.mocked(revealRange).mockImplementation(actual.revealRange);
+    onTestFinished(() => {
+      vi.mocked(revealRange).mockReset();
+    });
+    const { container } = renderPane({ revealInScrollHost: true });
+    const host = screen.getByTestId("pane").parentElement as HTMLElement;
+    for (const el of [container, host]) {
+      el.style.overflowY = "auto";
+      let scrolled = 0;
+      Object.defineProperties(el, {
+        clientHeight: { value: 100 },
+        scrollHeight: { value: 1000 },
+        scrollTop: {
+          get: () => scrolled,
+          set: (v: number) => {
+            scrolled = Math.max(0, Math.min(900, v));
+          },
+        },
+      });
+    }
+    // Both client boxes are 100px; the host sits 300px down the container's
+    // content, the bar's row at the top of the host's, every match 500px down.
+    const hostTop = () => 300 - container.scrollTop;
+    const inHost = (offset: number) => hostTop() + offset - host.scrollTop;
+    const rect = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this === container) return new DOMRect(0, 0, 100, 100);
+        if (this === host) return new DOMRect(0, hostTop(), 100, 100);
+        return this.firstElementChild?.hasAttribute("data-find-bar")
+          ? new DOMRect(0, inHost(0), 100, 32)
+          : new DOMRect();
+      });
+    onTestFinished(() => rect.mockRestore());
+    const matchRect = () => new DOMRect(0, inHost(500), 30, 20);
+    // jsdom has no layout for ranges.
+    Range.prototype.getBoundingClientRect = matchRect;
+    onTestFinished(() => {
+      Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+    });
+    await openWith("foo");
+    expect(host.scrollTop).toBeGreaterThan(0);
+    expect(container.scrollTop).toBeGreaterThan(0);
+    const match = matchRect();
+    expect(match.top).toBeGreaterThanOrEqual(hostTop());
+    expect(match.bottom).toBeLessThanOrEqual(hostTop() + 100);
+    expect(match.top).toBeGreaterThanOrEqual(0);
+    expect(match.bottom).toBeLessThanOrEqual(100);
     press(field(), "Escape");
   });
 
@@ -1527,6 +1585,17 @@ describe("the close's focus return", () => {
     );
     await user.keyboard("{Escape}");
     expect(document.activeElement).toBe(pane);
+  });
+
+  it("with two scrolling hosts in view and focusable, the nearer one takes the landing", async () => {
+    const { user, host } = await openWithBothOut({ revealInScrollHost: true });
+    const outer = host.parentElement as HTMLElement;
+    outer.style.overflowY = "auto";
+    outer.tabIndex = -1;
+    Object.defineProperty(outer, "clientHeight", { value: 1000 });
+    outer.getBoundingClientRect = () => new DOMRect(0, 0, 100, 1000);
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(host);
   });
 
   it("control: an opener in view still gets focus back", async () => {

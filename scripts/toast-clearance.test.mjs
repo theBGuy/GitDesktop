@@ -1,6 +1,7 @@
 // Pins how far toasts lift above a docked action bar: the bar's distance from
-// the viewport bottom plus a gap, nothing for a bar off-screen or a measurement
-// that isn't a number, the move watch's root box around the bar, and the shared
+// the viewport bottom plus a gap, capped so the tallest toast stays inside the
+// window, nothing for a bar off-screen or a measurement that isn't a number,
+// the move watch's root box around the bar, and the shared
 // store's max-of-entries aggregate that notifies only when the lift actually
 // changes.
 //
@@ -18,6 +19,7 @@ import {
   publishToastClearance,
   subscribeToastClearance,
   TOAST_BAR_GAP,
+  TOAST_MAX_HEIGHT,
   toastClearance,
 } from "../src/lib/toast-clearance.ts";
 
@@ -127,6 +129,30 @@ test("a fractional measurement rounds before the gap is added", () => {
     barClearance({ viewportHeight: 800, barTop: 749.4, gap: 12 }),
     63,
   );
+});
+
+test("a bar near the window top lifts no further than keeps the tallest toast inside", () => {
+  const room = 500 - TOAST_MAX_HEIGHT - 12;
+  assert.equal(
+    barClearance({ viewportHeight: 500, barTop: 17, gap: 12 }),
+    room,
+  );
+  assert.equal(
+    barClearance({ viewportHeight: 500, barTop: -40, gap: 12 }),
+    room,
+  );
+  // The bound itself: the bar whose lift reaches it exactly is unchanged.
+  const edge = TOAST_MAX_HEIGHT + 2 * 12;
+  assert.equal(
+    barClearance({ viewportHeight: 500, barTop: edge, gap: 12 }),
+    room,
+  );
+  assert.equal(
+    barClearance({ viewportHeight: 500, barTop: edge + 1, gap: 12 }),
+    room - 1,
+  );
+  // A window shorter than the tallest toast keeps sonner's own offset.
+  assert.equal(barClearance({ viewportHeight: 150, barTop: 20, gap: 12 }), 0);
 });
 
 test("a bar at or below the viewport bottom lifts nothing", () => {

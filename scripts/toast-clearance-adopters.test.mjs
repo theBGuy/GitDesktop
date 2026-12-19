@@ -10,7 +10,8 @@
 //   (a docked strip can sit between it and the conversation);
 // - useToastClearance re-measures when a sibling after the bar resizes, the
 //   parent's children change, or the bar moves in the viewport (a re-armed
-//   IntersectionObserver), and drops a bar that has no box.
+//   IntersectionObserver, or a scroll of an ancestor heard on the document in
+//   the capture phase), and drops a bar that has no box.
 //
 // Not testable here: the live layout (where toasts land, whether the latest
 // comment stays in view). The shape pins cover the wiring's text only. The
@@ -212,7 +213,47 @@ function checkToastClearanceAdopters(sources) {
     if (!NO_BOX.test(hook))
       problems.push(`${HOOK}: does not drop a bar that has no box`);
     problems.push(...checkMoveWatch(hook));
+    problems.push(...checkScrollListener(hook, sources[HOOK]));
   }
+  return problems;
+}
+
+/** Problems with the hook's ancestor-scroll listener: added on the document
+ *  in the capture phase (scroll doesn't bubble) and removed in the cleanup
+ *  with the flag too, since a capture listener removed without it stays
+ *  attached. Strings are blanked in the masked text, so each call's event
+ *  name is read from the raw text at the same offset. */
+function checkScrollListener(hook, raw) {
+  const text = raw.replace(/\r\n/g, "\n");
+  const calls = (verb) =>
+    [
+      ...hook.matchAll(
+        new RegExp(
+          String.raw`document\.${verb}EventListener\(\s*"\s*",\s*(\w+)(?:,\s*\{([^}]*)\})?\s*\)`,
+          "g",
+        ),
+      ),
+    ].filter((m) =>
+      text.slice(m.index, m.index + m[0].length).includes('"scroll"'),
+    );
+  const capture = (m) => /\bcapture: true\b/.test(m[2] ?? "");
+  const [add] = calls("add");
+  if (!add) return [`${HOOK}: does not listen for scrolls on the document`];
+  const problems = [];
+  if (!capture(add))
+    problems.push(
+      `${HOOK}: the scroll listener is not added in the capture phase`,
+    );
+  const cleanup = hook.indexOf("return () => {");
+  const removes = calls("remove").filter(
+    (m) => m[1] === add[1] && cleanup >= 0 && m.index > cleanup,
+  );
+  if (removes.length === 0)
+    problems.push(`${HOOK}: the cleanup does not remove the scroll listener`);
+  else if (!removes.every(capture))
+    problems.push(
+      `${HOOK}: the scroll listener is removed without capture: true`,
+    );
   return problems;
 }
 
@@ -590,6 +631,42 @@ test("the first delivery must re-arm a partly visible bar at its ratio", () => {
       text.replace("measureAt(1e-7), 1000", "measureAt(1e-7), 0"),
     ),
     "retry a clipped bar",
+  );
+});
+
+test("the hook must hear ancestor scrolls in the capture phase and remove them alike", () => {
+  fails(
+    mutate(realSources(), HOOK, (text) =>
+      text.replace("capture: true,\n      passive: true,", "passive: true,"),
+    ),
+    "not added in the capture phase",
+  );
+  fails(
+    mutate(realSources(), HOOK, (text) =>
+      text.replace(
+        'removeEventListener("scroll", onScroll, { capture: true });',
+        'removeEventListener("scroll", onScroll);',
+      ),
+    ),
+    "removed without capture: true",
+  );
+  fails(
+    mutate(realSources(), HOOK, (text) =>
+      text.replace(
+        '      document.removeEventListener("scroll", onScroll, { capture: true });\n',
+        "",
+      ),
+    ),
+    "cleanup does not remove the scroll listener",
+  );
+  fails(
+    mutate(realSources(), HOOK, (text) =>
+      text.replace(
+        'document.addEventListener("scroll"',
+        'document.addEventListener("wheel"',
+      ),
+    ),
+    "does not listen for scrolls",
   );
 });
 

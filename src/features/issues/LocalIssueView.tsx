@@ -12,7 +12,7 @@ import {
   UploadSimpleIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { DetailTitleRow } from "@/components/detail-title-row";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
@@ -51,6 +51,12 @@ import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import { useFindScope } from "@/features/find/use-find-scope";
 import { copyText } from "@/lib/clipboard";
 import {
+  DETAIL_BODY_MIN_CLASS,
+  DETAIL_SCROLL_CLASS,
+  resetDetailColumn,
+} from "@/lib/detail-column";
+import { focusIsLost } from "@/lib/focus-lost";
+import {
   forgeFeatureReady,
   pendingWriteMatching,
   useForgeStatus,
@@ -69,6 +75,7 @@ import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { useToastClearance } from "@/lib/use-toast-clearance";
+import { cn } from "@/lib/utils";
 import { PlanIssueButton } from "../plan/PlanIssueButton";
 import { SolveIssueButton } from "../sessions/SolveIssueButton";
 import { PromoteLocalIssueDialog } from "./PromoteLocalIssueDialog";
@@ -162,6 +169,7 @@ export function LocalIssueView({
     scopeKey: `${visitKey}:local-issue:${id}`,
     available: threadActive,
     rowPad: "px-4",
+    revealInScrollHost: true,
   });
   // The palette's route to the comment box. Only the view that owns the
   // selection answers — the mounted one lags it through a switch.
@@ -173,6 +181,18 @@ export function LocalIssueView({
 
   const actionBarRef = useRef<HTMLDivElement>(null);
   useToastClearance(actionBarRef, issue !== undefined);
+  // A newly shown issue opens the detail column at its header, and focus the
+  // keyed thread's remount dropped lands on the view's root. Change-only, so a
+  // mount or an `<Activity>` show (which replays this setup) keeps its place.
+  const detailColumnRef = useRef<HTMLDivElement>(null);
+  const focusHost = useRef<HTMLDivElement | null>(null);
+  const lastColumnId = useRef(id);
+  useLayoutEffect(() => {
+    if (lastColumnId.current === id) return;
+    lastColumnId.current = id;
+    resetDetailColumn(detailColumnRef.current);
+    if (focusIsLost()) focusHost.current?.focus({ preventScroll: true });
+  }, [id]);
 
   if (!issue) {
     return <DiffPlaceholder message="This local issue no longer exists" />;
@@ -277,187 +297,205 @@ export function LocalIssueView({
 
   return (
     <div
-      ref={find.paneRef}
+      ref={(node) => {
+        focusHost.current = node;
+        find.paneRef(node);
+      }}
       tabIndex={-1}
       className="flex h-full flex-col outline-none"
       onKeyDown={find.onPaneKeyDown}
     >
-      <header className="space-y-2 border-b px-4 py-3">
-        <DetailTitleRow heading={issue.title}>
-          <PlanIssueButton title={issue.title} body={issue.body} />
-          {isOpen && (
-            <SolveIssueButton
-              repoPath={repoPath}
-              title={issue.title}
-              body={issue.body}
-            />
-          )}
-          {isOpen && (
-            <Button
-              variant="outline"
-              size="xs"
-              onClick={openEdit}
-              title="Edit the title and description"
-            >
-              <PencilSimpleIcon data-icon="inline-start" />
-              Edit
-            </Button>
-          )}
-          <Badge
-            variant={isOpen ? "default" : "secondary"}
-            className="capitalize"
-          >
-            {issue.status}
-          </Badge>
-          {issue.archived && <Badge variant="secondary">archived</Badge>}
-        </DetailTitleRow>
-        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span>
-            local · opened <RelativeTime date={issue.createdAt} />
-          </span>
-        </div>
-        {(issue.labels.length > 0 || isOpen) && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {/* Trigger first, so it never shifts as chips come and go. */}
+      <div ref={detailColumnRef} className={DETAIL_SCROLL_CLASS}>
+        <header className="space-y-2 border-b px-4 py-3">
+          <DetailTitleRow heading={issue.title}>
+            <PlanIssueButton title={issue.title} body={issue.body} />
             {isOpen && (
-              <Popover.Root>
-                <Popover.Trigger
-                  render={
-                    <Button variant="ghost" size="xs" aria-label="Add label" />
-                  }
-                >
-                  <TagIcon data-icon="inline-start" />
-                  Labels
-                </Popover.Trigger>
-                <Popover.Portal container={portalContainer}>
-                  <Popover.Positioner
-                    align="start"
-                    sideOffset={4}
-                    className="isolate z-50"
-                  >
-                    <Popover.Popup className="w-60 rounded-none bg-popover p-2 text-popover-foreground shadow-md ring-1 ring-foreground/10">
-                      <p className="px-1 pb-1.5 text-xs font-medium">
-                        Add label
-                      </p>
-                      <div className="flex gap-2 px-1">
-                        <Input
-                          value={labelInput}
-                          onChange={(e) => setLabelInput(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              addLabel();
-                            }
-                          }}
-                          placeholder="e.g. bug, idea"
-                          className="h-7 flex-1"
-                          autoComplete="off"
-                        />
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={!labelInput.trim()}
-                          onClick={addLabel}
-                        >
-                          Add
-                        </Button>
-                      </div>
-                    </Popover.Popup>
-                  </Popover.Positioner>
-                </Popover.Portal>
-              </Popover.Root>
+              <SolveIssueButton
+                repoPath={repoPath}
+                title={issue.title}
+                body={issue.body}
+              />
             )}
-            {issue.labels.map((label) => (
-              <span
-                key={label}
-                className="flex items-center gap-1 border px-1.5 py-0.5 text-[11px]"
+            {isOpen && (
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={openEdit}
+                title="Edit the title and description"
               >
-                {label}
-                {isOpen && (
-                  <button
-                    type="button"
-                    aria-label={`Remove label ${label}`}
-                    className="text-muted-foreground hover:text-foreground"
-                    onClick={() => removeLabel(label)}
-                  >
-                    <XIcon className="size-3" />
-                  </button>
-                )}
-              </span>
-            ))}
+                <PencilSimpleIcon data-icon="inline-start" />
+                Edit
+              </Button>
+            )}
+            <Badge
+              variant={isOpen ? "default" : "secondary"}
+              className="capitalize"
+            >
+              {issue.status}
+            </Badge>
+            {issue.archived && <Badge variant="secondary">archived</Badge>}
+          </DetailTitleRow>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <span>
+              local · opened <RelativeTime date={issue.createdAt} />
+            </span>
           </div>
-        )}
-      </header>
-      {find.bar}
+          {(issue.labels.length > 0 || isOpen) && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Trigger first, so it never shifts as chips come and go. */}
+              {isOpen && (
+                <Popover.Root>
+                  <Popover.Trigger
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        aria-label="Add label"
+                      />
+                    }
+                  >
+                    <TagIcon data-icon="inline-start" />
+                    Labels
+                  </Popover.Trigger>
+                  <Popover.Portal container={portalContainer}>
+                    <Popover.Positioner
+                      align="start"
+                      sideOffset={4}
+                      className="isolate z-50"
+                    >
+                      <Popover.Popup className="w-60 rounded-none bg-popover p-2 text-popover-foreground shadow-md ring-1 ring-foreground/10">
+                        <p className="px-1 pb-1.5 text-xs font-medium">
+                          Add label
+                        </p>
+                        <div className="flex gap-2 px-1">
+                          <Input
+                            value={labelInput}
+                            onChange={(e) => setLabelInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                addLabel();
+                              }
+                            }}
+                            placeholder="e.g. bug, idea"
+                            className="h-7 flex-1"
+                            autoComplete="off"
+                          />
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={!labelInput.trim()}
+                            onClick={addLabel}
+                          >
+                            Add
+                          </Button>
+                        </div>
+                      </Popover.Popup>
+                    </Popover.Positioner>
+                  </Popover.Portal>
+                </Popover.Root>
+              )}
+              {issue.labels.map((label) => (
+                <span
+                  key={label}
+                  className="flex items-center gap-1 border px-1.5 py-0.5 text-[11px]"
+                >
+                  {label}
+                  {isOpen && (
+                    <button
+                      type="button"
+                      aria-label={`Remove label ${label}`}
+                      className="text-muted-foreground hover:text-foreground"
+                      onClick={() => removeLabel(label)}
+                    >
+                      <XIcon className="size-3" />
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+        </header>
+        <div className={cn("flex flex-col", DETAIL_BODY_MIN_CLASS)}>
+          {find.bar}
 
-      <ConversationScrollArea ref={jumpRef} className="flex-1">
-        <div ref={find.rootRef} className="space-y-4 p-4">
-          <div className="group flex items-start justify-between gap-2 border-b pb-3">
-            <div className="min-w-0 flex-1">
-              {issue.body.trim() ? (
-                <Markdown refs={mentions.refs}>{issue.body}</Markdown>
-              ) : (
-                <p className="text-xs text-muted-foreground">No description.</p>
+          {/* Keyed so a newly shown issue opens at its top. */}
+          <ConversationScrollArea key={id} ref={jumpRef} className="flex-1">
+            <div ref={find.rootRef} className="space-y-4 p-4">
+              <div className="group flex items-start justify-between gap-2 border-b pb-3">
+                <div className="min-w-0 flex-1">
+                  {issue.body.trim() ? (
+                    <Markdown refs={mentions.refs}>{issue.body}</Markdown>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      No description.
+                    </p>
+                  )}
+                </div>
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label="Description actions"
+                        className="shrink-0 text-muted-foreground hover:text-foreground data-popup-open:text-foreground"
+                      />
+                    }
+                  >
+                    <DotsThreeIcon className="size-4" weight="bold" />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="min-w-44">
+                    <DropdownMenuItem onClick={() => quoteReply(issue.body)}>
+                      Quote reply
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onClick={() => copyText(issue.body, "Markdown copied")}
+                    >
+                      Copy markdown
+                    </DropdownMenuItem>
+                    {isOpen && (
+                      <DropdownMenuItem onClick={openEdit}>
+                        Edit
+                      </DropdownMenuItem>
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+              {issue.comments.map((c) => (
+                <LocalComment
+                  key={c.id}
+                  comment={c}
+                  onQuote={() => quoteReply(c.body)}
+                  onSaveEdit={(body) => editComment(c.id, body)}
+                  onDelete={() => setDeletingCommentId(c.id)}
+                  onHide={() => setCommentHidden(c.id, true)}
+                  onUnhide={() => setCommentHidden(c.id, false)}
+                  mentions={mentions}
+                />
+              ))}
+              {issue.comments.length === 0 && (
+                <p className="text-xs text-muted-foreground">
+                  No comments yet.
+                </p>
               )}
             </div>
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="Description actions"
-                    className="shrink-0 text-muted-foreground hover:text-foreground data-popup-open:text-foreground"
-                  />
-                }
-              >
-                <DotsThreeIcon className="size-4" weight="bold" />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-44">
-                <DropdownMenuItem onClick={() => quoteReply(issue.body)}>
-                  Quote reply
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  onClick={() => copyText(issue.body, "Markdown copied")}
-                >
-                  Copy markdown
-                </DropdownMenuItem>
-                {isOpen && (
-                  <DropdownMenuItem onClick={openEdit}>Edit</DropdownMenuItem>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-          {issue.comments.map((c) => (
-            <LocalComment
-              key={c.id}
-              comment={c}
-              onQuote={() => quoteReply(c.body)}
-              onSaveEdit={(body) => editComment(c.id, body)}
-              onDelete={() => setDeletingCommentId(c.id)}
-              onHide={() => setCommentHidden(c.id, true)}
-              onUnhide={() => setCommentHidden(c.id, false)}
-              mentions={mentions}
-            />
-          ))}
-          {issue.comments.length === 0 && (
-            <p className="text-xs text-muted-foreground">No comments yet.</p>
-          )}
+          </ConversationScrollArea>
         </div>
-      </ConversationScrollArea>
 
-      <CommentComposer
-        toastClearance
-        ref={composerRef}
-        ariaLabel="Leave a note"
-        placeholder="Leave a note…"
-        value={comment}
-        onChange={setComment}
-        onSubmit={addComment}
-        onClear={() => setComment("")}
-        submitLabel="Comment"
-        mentions={mentions}
-      />
+        <CommentComposer
+          toastClearance
+          ref={composerRef}
+          ariaLabel="Leave a note"
+          placeholder="Leave a note…"
+          value={comment}
+          onChange={setComment}
+          onSubmit={addComment}
+          onClear={() => setComment("")}
+          submitLabel="Comment"
+          mentions={mentions}
+        />
+      </div>
 
       <div
         ref={actionBarRef}

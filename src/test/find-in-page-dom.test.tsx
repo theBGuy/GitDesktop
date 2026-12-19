@@ -4,6 +4,8 @@ import {
   collectText,
   hasSearchableProse,
   inView,
+  outermostScrollHostOrPane,
+  scrollHostsOf,
   searchProse,
 } from "@/features/find/find-dom";
 import { findMatches } from "@/features/find/find-text";
@@ -524,5 +526,44 @@ describe("inView", () => {
     document.body.append(host);
     onTestFinished(() => host.remove());
     expect(inView(target)).toBe(true);
+  });
+});
+
+describe("the scroll hosts above a pane", () => {
+  /** Nested divs, outermost first, each with the given vertical overflow
+   *  (empty for none), and a pane inside the innermost. */
+  function nest(...overflows: string[]) {
+    const els = overflows.map((overflow) => {
+      const el = document.createElement("div");
+      if (overflow) el.style.overflowY = overflow;
+      return el;
+    });
+    els.reduce((outer, inner) => {
+      outer.append(inner);
+      return inner;
+    });
+    const pane = document.createElement("div");
+    els[els.length - 1].append(pane);
+    document.body.append(els[0]);
+    onTestFinished(() => els[0].remove());
+    return { els, pane };
+  }
+
+  it("resolves the outermost of two scrolling ancestors, listing them nearest first", () => {
+    const { els, pane } = nest("auto", "", "scroll");
+    expect(outermostScrollHostOrPane(pane)).toBe(els[0]);
+    expect(scrollHostsOf(pane)).toEqual([els[2], els[0]]);
+  });
+
+  it("falls back to the pane when nothing above it scrolls", () => {
+    const { pane } = nest("", "");
+    expect(outermostScrollHostOrPane(pane)).toBe(pane);
+    expect(scrollHostsOf(pane)).toEqual([]);
+  });
+
+  it("ignores a clipping ancestor that doesn't scroll, as the app root is", () => {
+    const { els, pane } = nest("clip", "hidden", "auto");
+    expect(outermostScrollHostOrPane(pane)).toBe(els[2]);
+    expect(scrollHostsOf(pane)).toEqual([els[2]]);
   });
 });

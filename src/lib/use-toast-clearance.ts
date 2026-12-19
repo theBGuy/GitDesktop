@@ -23,6 +23,8 @@ export function useToastClearance(
     if (!active || !bar) return;
     let moves: IntersectionObserver | null = null;
     let clippedRetry: ReturnType<typeof setTimeout> | undefined;
+    // The rect the latest boxed measure published, for the scroll check below.
+    let published: DOMRect | null = null;
     const stopWatchingMoves = () => {
       clearTimeout(clippedRetry);
       moves?.disconnect();
@@ -38,6 +40,7 @@ export function useToastClearance(
         return;
       }
       const rect = bar.getBoundingClientRect();
+      published = rect;
       publishToastClearance(
         id,
         barClearance({
@@ -117,11 +120,38 @@ export function useToastClearance(
     });
     if (parent) children.observe(parent, { childList: true });
     window.addEventListener("resize", measure);
+    // A scroll of an ancestor moves the bar while the move watch's box still
+    // hugs its old rect, and a clipped bar's ratio can cross no threshold.
+    // Scroll doesn't bubble, so the document hears it in the capture phase;
+    // one rect read per frame, and a measure only when the bar really moved.
+    let scrollFrame = 0;
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      if (scrollFrame || !(target instanceof Node) || !target.contains(bar))
+        return;
+      scrollFrame = requestAnimationFrame(() => {
+        scrollFrame = 0;
+        const now = bar.getBoundingClientRect();
+        if (
+          published &&
+          now.top === published.top &&
+          now.height === published.height
+        )
+          return;
+        measure();
+      });
+    };
+    document.addEventListener("scroll", onScroll, {
+      capture: true,
+      passive: true,
+    });
     return () => {
       stopWatchingMoves();
       resizes.disconnect();
       children.disconnect();
       window.removeEventListener("resize", measure);
+      cancelAnimationFrame(scrollFrame);
+      document.removeEventListener("scroll", onScroll, { capture: true });
       clearToastClearance(id);
     };
   }, [ref, active, id]);

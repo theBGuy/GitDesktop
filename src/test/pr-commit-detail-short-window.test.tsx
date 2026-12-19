@@ -4,6 +4,10 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PrCommitDetail } from "@/features/pulls/PrCommitDetail";
 import { TabPanel } from "@/features/repository/TabPanel";
 import {
+  DETAIL_BODY_MIN_CLASS,
+  DETAIL_SCROLL_CLASS,
+} from "@/lib/detail-column";
+import {
   forgeCommitComments,
   forgeCommitFirstParent,
   forgePrCommitDiff,
@@ -31,6 +35,19 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/lib/use-container-width", () => ({
   useContainerWidth: () => [() => undefined, null],
 }));
+// Records every edge reveal, the real one still running.
+const reveals = vi.hoisted((): unknown[][] => []);
+vi.mock("@/features/find/find-dom", async (importOriginal) => {
+  const real =
+    await importOriginal<typeof import("@/features/find/find-dom")>();
+  return {
+    ...real,
+    revealElementEdge: (...args: Parameters<typeof real.revealElementEdge>) => {
+      reveals.push(args);
+      real.revealElementEdge(...args);
+    },
+  };
+});
 
 Element.prototype.scrollIntoView = vi.fn();
 
@@ -55,8 +72,8 @@ const ALL_ON = new Proxy({}, { get: () => true });
 const classes = (el: Element | null | undefined) =>
   (el?.getAttribute("class") ?? "").split(/\s+/);
 
-// The comments pane's 16rem floor is this host's opt-in (its column scrolls);
-// History keeps the plain 45% cap (commit-comments-pane-cap.test.tsx).
+// The comments pane's 16rem floor is this host's opt-in (its column scrolls),
+// as it is History's (commit-comments-pane-cap.test.tsx).
 // jsdom lays nothing out, so this pins the class chain a real Chromium
 // measured: on a 600 px window the composer's Comment button sat under the PR
 // footer, and the comments list shrank below its own padding.
@@ -254,6 +271,152 @@ describe("the PR commit view on a short window", () => {
     const live = scrollers();
     for (const [i, el] of live.entries()) expect(el).toBe(shown[i]);
     expect(live.map((el) => el.scrollTop)).toEqual([30, 30]);
+    client.clear();
+  }, 30_000);
+
+  // A tall header (two-line subject, long message) shared one floored box with
+  // the rail and diff; scrolling header and arms as one column gives the rail
+  // and diff their own floor below it.
+  it("scrolls the header and the rail row as one column, the row on its own floor", async () => {
+    vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    vi.mocked(forgeStatus).mockResolvedValue({
+      provider: "github",
+      installed: true,
+      authenticated: true,
+      repo: "octo/repo",
+      host: "github.com",
+      login: "octo",
+      capabilities: ALL_ON,
+      implemented: ALL_ON,
+    } as unknown as ForgeStatus);
+    vi.mocked(gitObjectsPresent).mockResolvedValue(false);
+    vi.mocked(forgeCommitFirstParent).mockResolvedValue(null);
+    vi.mocked(forgePrCommitDiff).mockResolvedValue(
+      "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1,2 @@\n one\n+two\n",
+    );
+    vi.mocked(forgeCommitComments).mockResolvedValue([]);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    client.setQueryData(settingsKeys.settings, DEFAULT_SETTINGS);
+    const { container } = render(
+      <QueryClientProvider client={client}>
+        <PrCommitDetail
+          repoPath="/repo"
+          number={7}
+          commit={{
+            ...commit,
+            headline: LONG_SUBJECT,
+            messageBody: LONG_SUBJECT.replaceAll(" ", "\n"),
+          }}
+          onBack={() => undefined}
+          canCommentCommits={false}
+          remoteLabel="GitHub"
+          lens="origin"
+        />
+      </QueryClientProvider>,
+    );
+    const rail = await waitFor(
+      () => {
+        const el = document.querySelector('[aria-label="Changed files"]');
+        expect(el).not.toBeNull();
+        return el as HTMLElement;
+      },
+      { timeout: 10_000 },
+    );
+    const root = container.firstElementChild as HTMLElement;
+    // The rail's filter status stays first in the drill-in's own host.
+    expect(root.children).toHaveLength(2);
+    expect(root.children[0]).toHaveAttribute("data-file-filter-status");
+    const column = root.children[1] as HTMLElement;
+    expect(classes(column).sort()).toEqual(
+      DETAIL_SCROLL_CLASS.split(" ").sort(),
+    );
+    const heading = screen.getByRole("heading", { level: 2 });
+    const back = screen.getByRole("button", { name: "Back to commits" });
+    for (const el of [heading, back, rail]) expect(column).toContainElement(el);
+    // The rail's row sits in the column's floored body, the header above it.
+    let body: HTMLElement = rail;
+    while (body.parentElement && body.parentElement !== column)
+      body = body.parentElement;
+    expect(body.parentElement).toBe(column);
+    expect(classes(body)).toEqual(
+      expect.arrayContaining(DETAIL_BODY_MIN_CLASS.split(" ")),
+    );
+    expect(body).not.toContainElement(heading);
+    expect(body).not.toContainElement(back);
+    client.clear();
+  }, 30_000);
+  it("a comment's file link opens its file on the file's row and shows the diff", async () => {
+    vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    vi.mocked(forgeStatus).mockResolvedValue({
+      provider: "github",
+      installed: true,
+      authenticated: true,
+      repo: "octo/repo",
+      host: "github.com",
+      login: "octo",
+      capabilities: ALL_ON,
+      implemented: ALL_ON,
+    } as unknown as ForgeStatus);
+    vi.mocked(gitObjectsPresent).mockResolvedValue(false);
+    vi.mocked(forgeCommitFirstParent).mockResolvedValue(null);
+    vi.mocked(forgePrCommitDiff).mockResolvedValue(
+      [
+        "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1,2 @@\n one\n+two\n",
+        "diff --git a/g.txt b/g.txt\n--- a/g.txt\n+++ b/g.txt\n@@ -1 +1,2 @@\n one\n+two\n",
+      ].join(""),
+    );
+    vi.mocked(forgeCommitComments).mockResolvedValue([
+      {
+        id: "line",
+        author: "octo",
+        body: "a line note",
+        createdAt: "2026-01-01T00:00:00Z",
+        viewerDidAuthor: false,
+        path: "g.txt",
+        line: 2,
+        startLine: null,
+        position: null,
+      },
+    ]);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    client.setQueryData(settingsKeys.settings, DEFAULT_SETTINGS);
+    render(
+      <QueryClientProvider client={client}>
+        <PrCommitDetail
+          repoPath="/repo"
+          number={7}
+          commit={commit}
+          onBack={() => undefined}
+          canCommentCommits={false}
+          remoteLabel="GitHub"
+          lens="origin"
+        />
+      </QueryClientProvider>,
+    );
+    const link = await screen.findByTitle(
+      /^Open g[.]txt.* in the diff$/,
+      undefined,
+      { timeout: 10_000 },
+    );
+    reveals.length = 0;
+    act(() => link.focus());
+    act(() => link.click());
+    // Like a rail pick: the picked file's row holds focus.
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute("data-path")).toBe("g.txt"),
+    );
+    expect(document.activeElement?.getAttribute("aria-current")).toBe("true");
+    const diffBox = reveals.find(
+      ([el, , edge]) =>
+        edge === "start" &&
+        el instanceof HTMLElement &&
+        el.classList.contains("min-h-40"),
+    );
+    expect(diffBox).toBeDefined();
     client.clear();
   }, 30_000);
 });

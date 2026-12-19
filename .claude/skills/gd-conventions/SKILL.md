@@ -2684,11 +2684,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `filterChord` false, the innermost holding it, to its other owner
   (`chordLeftToPane`), so a diff nested in another reading pane keeps the
   chord from that pane too. A diff pane names a `landing`, since its root is
-  never focusable. Escape and the close button give focus, unscrolled, to the
-  first in view (`inView`, `find-dom.ts`) that takes it: the opener, the
-  landing (the pane by default), then under `revealInScrollHost` the scrolling
-  host the reveal uses (`tabIndex={-1}` on it), else the landing; a
-  forced close skips the opener, and moves focus at all only when
+  never focusable. Under `revealInScrollHost` the reveal walks every vertical
+  scroll host above the pane, up to the outermost (`outermostScrollHostOrPane`),
+  so a pane nested in two columns moves both. Escape and the close button give
+  focus, unscrolled, to the first in view (`inView`, `find-dom.ts`) that takes
+  it: the opener, the landing (the pane by default), then under
+  `revealInScrollHost` each scrolling host above the pane, nearest first
+  (`scrollHostsOf`; `tabIndex={-1}` on the one meant to take focus), else the
+  landing; a forced close skips the opener, and moves focus at all only when
   the bar held it or it was lost. Whether a list filter is live for a press is
   `hasShortcutHandler` (`src/lib/hotkeys/dispatch-shortcut.ts`), the
   modal-aware read beside `dispatchShortcut`: a filter registered below an
@@ -2713,6 +2716,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   conversation's own composer sits outside its root; a thread Reply's
   Preview and a pending review comment draw inside anchor rows and stay
   searched (find never reads a textarea).
+- **Detail column reset** — a detail view resets its `DETAIL_SCROLL_CLASS`
+  column per shown entity through `resetDetailColumn`
+  (`src/lib/detail-column.ts`), never a bare `scrollTop = 0`: a child's
+  landing runs before the parent's reset, and the helper keeps the focused
+  descendant it placed in view by moving the column alone.
 
 ## Rust / Tauri conventions
 

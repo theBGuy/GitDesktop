@@ -25,6 +25,10 @@ import { ProjectFieldValues } from "@/features/conversations/ProjectFieldValues"
 import { ProjectsPopover } from "@/features/conversations/ProjectsPopover";
 import { AuthorAvatar, LabelChip } from "@/features/conversations/Thread";
 import {
+  DETAIL_BODY_MIN_CLASS,
+  DETAIL_SCROLL_CLASS,
+} from "@/lib/detail-column";
+import {
   pendingIssueWrite,
   useAddIssueSpentTime,
   useGlIssueLinks,
@@ -113,11 +117,9 @@ export function IssueRail({
   held?: boolean;
 }) {
   return (
-    // Stacked below the body once RemoteIssueView's pane drops under 672px, where
-    // it keeps its own scroller (the body's ScrollArea is a sibling, so a single
-    // shared scroll would mean moving the rail inside it). The cap is what keeps
-    // that scroller reachable: uncapped, `shrink-0` takes the rail's full natural
-    // height and leaves the body none.
+    // Stacked below the thread once RemoteIssueView's pane drops under 672px,
+    // where it keeps its own scroller, capped at a share of the detail column,
+    // which scrolls as one; the thread's own floor is what keeps it readable.
     <aside className="w-64 shrink-0 space-y-4 overflow-y-auto border-l p-4 @max-2xl/issue-detail:max-h-[45%] @max-2xl/issue-detail:w-full @max-2xl/issue-detail:border-t @max-2xl/issue-detail:border-l-0">
       {rows.map((row) => {
         if (!row.when) return null;
@@ -1137,90 +1139,101 @@ export function IssueLoadingFrame({
   // The composer's collapse is one global preference, read as it reads it.
   const composerCollapsed =
     useSettings().data?.commentComposerCollapsed ?? false;
-  return (
-    <>
-      <span role="status" className="sr-only">
-        {ISSUE_SWITCH_LOADING_REASON}
-      </span>
-      {/* The loaded header's rows, class for class: the title row wraps
-          around the same actions, and the meta row is its avatar's 24px. */}
-      <header className="space-y-2 border-b px-4 py-3">
-        <DetailTitleRow
-          headingAs={title === undefined ? "div" : "h2"}
-          heading={
-            title === undefined ? (
-              <Skeleton
-                aria-hidden
-                className="inline-block h-4 w-80 max-w-full align-middle"
-              />
-            ) : (
-              <>
-                {title}{" "}
-                <span className="font-normal text-muted-foreground">
-                  #{number}
-                </span>
-              </>
-            )
-          }
-        >
-          {actions}
-        </DetailTitleRow>
-        <div aria-hidden className="flex flex-wrap items-center gap-2">
-          <Skeleton className="h-5 w-12" />
-          <Skeleton className="size-6 rounded-full" />
-          <Skeleton className="h-4 w-40" />
-        </div>
-      </header>
-      <div className="flex min-h-0 flex-1 @max-2xl/issue-detail:flex-col">
-        <div
-          aria-hidden
-          className="min-w-0 flex-1 space-y-2 overflow-hidden p-4 @max-2xl/issue-detail:min-h-0"
-        >
-          <Skeleton className="h-4 w-48" />
-          <Skeleton className="h-3 w-full" />
-          <Skeleton className="h-3 w-11/12" />
-          <Skeleton className="h-3 w-3/4" />
-        </div>
-        <aside
-          aria-hidden
-          className="w-64 shrink-0 space-y-4 overflow-hidden border-l p-4 @max-2xl/issue-detail:max-h-[45%] @max-2xl/issue-detail:w-full @max-2xl/issue-detail:border-t @max-2xl/issue-detail:border-l-0"
-        >
-          {LOADING_RAIL_BLOCKS.map((key) => (
-            <div key={key} className="space-y-1.5">
-              <Skeleton className="h-3 w-20" />
-              <Skeleton className="h-4 w-36" />
-            </div>
-          ))}
-        </aside>
-      </div>
-      {/* CommentComposer's boxes: border-t p-3, then (expanded) the editor
-          in an mb-2 wrapper (space-y-1.5: the Write/Preview row and the
-          toolbar row of xs buttons, 24 each, and the textarea's min-h-12),
-          then the h-7 actions row: 169px expanded, 53 collapsed. The state
-          bar alone is the same p-3 around one h-7 row. */}
-      {composer !== null && (
-        <div aria-hidden className="border-t p-3">
-          {composer === "comment" && !composerCollapsed && (
-            <div className="mb-2 space-y-1.5">
-              <div className="flex items-center gap-1">
-                <Skeleton className="h-6 w-12" />
-                <Skeleton className="h-6 w-14" />
-              </div>
-              <Skeleton className="h-6 w-56 max-w-full" />
-              <Skeleton className="h-12 w-full" />
-            </div>
-          )}
-          <div className="flex items-center gap-2">
-            <Skeleton className="h-7 w-24" />
-            {composer === "comment" && (
-              <>
-                <span className="flex-1" />
-                <Skeleton className="h-7 w-20" />
-              </>
-            )}
+  // CommentComposer's boxes: border-t p-3, then (expanded) the editor in an
+  // mb-2 wrapper (space-y-1.5: the Write/Preview row and the toolbar row of xs
+  // buttons, 24 each, and the textarea's min-h-12), then the h-7 actions row:
+  // 169px expanded, 53 collapsed. The state bar alone is the same p-3 around
+  // one h-7 row.
+  const stub = composer !== null && (
+    <div aria-hidden className="border-t p-3">
+      {composer === "comment" && !composerCollapsed && (
+        <div className="mb-2 space-y-1.5">
+          <div className="flex items-center gap-1">
+            <Skeleton className="h-6 w-12" />
+            <Skeleton className="h-6 w-14" />
           </div>
+          <Skeleton className="h-6 w-56 max-w-full" />
+          <Skeleton className="h-12 w-full" />
         </div>
       )}
+      <div className="flex items-center gap-2">
+        <Skeleton className="h-7 w-24" />
+        {composer === "comment" && (
+          <>
+            <span className="flex-1" />
+            <Skeleton className="h-7 w-20" />
+          </>
+        )}
+      </div>
+    </div>
+  );
+  // Mirrors the loaded arm: the composer scrolls in the column, the state bar
+  // stays pinned after it.
+  return (
+    <>
+      <div className={DETAIL_SCROLL_CLASS}>
+        <span role="status" className="sr-only">
+          {ISSUE_SWITCH_LOADING_REASON}
+        </span>
+        {/* The loaded header's rows, class for class: the title row wraps
+            around the same actions, and the meta row is its avatar's 24px. */}
+        <header className="space-y-2 border-b px-4 py-3">
+          <DetailTitleRow
+            headingAs={title === undefined ? "div" : "h2"}
+            heading={
+              title === undefined ? (
+                <Skeleton
+                  aria-hidden
+                  className="inline-block h-4 w-80 max-w-full align-middle"
+                />
+              ) : (
+                <>
+                  {title}{" "}
+                  <span className="font-normal text-muted-foreground">
+                    #{number}
+                  </span>
+                </>
+              )
+            }
+          >
+            {actions}
+          </DetailTitleRow>
+          <div aria-hidden className="flex flex-wrap items-center gap-2">
+            <Skeleton className="h-5 w-12" />
+            <Skeleton className="size-6 rounded-full" />
+            <Skeleton className="h-4 w-40" />
+          </div>
+        </header>
+        <div
+          className={cn(
+            "flex @max-2xl/issue-detail:flex-col @max-2xl/issue-detail:contents",
+            DETAIL_BODY_MIN_CLASS,
+          )}
+        >
+          <div
+            aria-hidden
+            className="min-w-0 flex-1 space-y-2 overflow-hidden p-4 @max-2xl/issue-detail:min-h-64"
+          >
+            <Skeleton className="h-4 w-48" />
+            <Skeleton className="h-3 w-full" />
+            <Skeleton className="h-3 w-11/12" />
+            <Skeleton className="h-3 w-3/4" />
+          </div>
+          <aside
+            aria-hidden
+            className="w-64 shrink-0 space-y-4 overflow-hidden border-l p-4 @max-2xl/issue-detail:max-h-[45%] @max-2xl/issue-detail:w-full @max-2xl/issue-detail:border-t @max-2xl/issue-detail:border-l-0"
+          >
+            {LOADING_RAIL_BLOCKS.map((key) => (
+              <div key={key} className="space-y-1.5">
+                <Skeleton className="h-3 w-20" />
+                <Skeleton className="h-4 w-36" />
+              </div>
+            ))}
+          </aside>
+        </div>
+        {composer === "comment" && stub}
+      </div>
+      {composer === "bar" && stub}
     </>
   );
 }

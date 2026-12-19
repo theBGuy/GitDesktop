@@ -7,9 +7,10 @@ import {
   FIND_PROSE_SELECTOR,
   hasSearchableProse,
   inView,
+  outermostScrollHostOrPane,
   revealElement,
   revealRange,
-  scrollingHostOrPane,
+  scrollHostsOf,
   searchProse,
 } from "./find-dom";
 import { carryIndex, type FindOptions, stepIndex } from "./find-text";
@@ -334,7 +335,7 @@ function reveal(id: string, current: number, focusing = false) {
   const scope = scopes.get(id);
   if (!scope?.pane) return;
   const { pane, revealInScrollHost } = scope;
-  const stop = revealInScrollHost ? scrollingHostOrPane(pane) : pane;
+  const stop = revealInScrollHost ? outermostScrollHostOrPane(pane) : pane;
   if (focusing && revealInScrollHost) {
     // The match takes precedence when the row and match cannot both fit.
     const row = pane.querySelector(`[${FIND_BAR_ATTR}]`)?.parentElement;
@@ -570,19 +571,19 @@ function focusTaken(el: HTMLElement): boolean {
   return document.activeElement === el;
 }
 
-/** The landing while in view, else a scrolling host the reveal may have moved
- *  (the same `scrollingHostOrPane` stop) while that is in view, else the
- *  landing anyway: closing never scrolls, so focus goes to what is on screen. */
+/** The landing while in view, else the first in view that takes focus among
+ *  the scrolling hosts the reveal may have moved, nearest first (so a nested
+ *  pane's own host wins over the column around it), else the landing anyway:
+ *  closing never scrolls, so focus goes to what is on screen. */
 function landInView(
   landing: HTMLElement,
   revealInScrollHost: boolean | undefined,
   pane: HTMLElement,
 ) {
   if (inView(landing) && focusTaken(landing)) return;
-  if (revealInScrollHost) {
-    const host = scrollingHostOrPane(pane);
-    if (host !== pane && inView(host) && focusTaken(host)) return;
-  }
+  if (revealInScrollHost)
+    for (const host of scrollHostsOf(pane))
+      if (inView(host) && focusTaken(host)) return;
   focusTaken(landing);
 }
 

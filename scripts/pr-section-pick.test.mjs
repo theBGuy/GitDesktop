@@ -116,10 +116,10 @@ test("mutation control: a helper that skips the note fails the pin", () => {
 // activation, so no automatic call can reach the helper through a prop.
 const FILE_PICKS = {
   "src/features/pulls/PrCommitDetail.tsx": {
-    // The file row's keyboard activation and click.
-    userCalls: 2,
-    // The commit comments' path chip.
-    userProps: 1,
+    // The file row's keyboard activation and click, and the commit comments'
+    // path chip through `pickFromComments`, which arms its landing first.
+    userCalls: 3,
+    userProps: 0,
     automatic: [],
   },
   "src/features/pulls/RemotePrView.tsx": {

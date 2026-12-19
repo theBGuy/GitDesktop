@@ -36,6 +36,10 @@ import {
   sectionReadNotice,
 } from "@/features/conversations/remote-section-state";
 import { APPROVE_RUN_CONFIRM } from "@/features/pulls/ChecksRollup";
+import {
+  DETAIL_BODY_MIN_CLASS,
+  DETAIL_SCROLL_CLASS,
+} from "@/lib/detail-column";
 import { presentError } from "@/lib/error-summary";
 import {
   forgeFeatureReady,
@@ -80,6 +84,7 @@ import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { formatDurationBetween, parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
+import { cn } from "@/lib/utils";
 import { DebugJobDialog } from "./DebugJobDialog";
 import { cachedRunRow, type RunRowSeed } from "./run-row-cache";
 import {
@@ -1168,34 +1173,38 @@ export function RunDetailView({
         tabIndex={-1}
         className="flex h-full min-h-0 flex-col outline-none"
       >
-        <DegradedListNotice noun={`this ${runNoun}`} degraded={false} />
-        <RunHeader
-          run={row}
-          shown={shown}
-          noun={runNoun}
-          actions={
-            row &&
-            frameRunActions({
-              provider,
-              shown,
-              row,
-              canCancel,
-              canRerun,
+        <div className={DETAIL_SCROLL_CLASS}>
+          <DegradedListNotice noun={`this ${runNoun}`} degraded={false} />
+          <RunHeader
+            run={row}
+            shown={shown}
+            noun={runNoun}
+            actions={
+              row &&
+              frameRunActions({
+                provider,
+                shown,
+                row,
+                canCancel,
+                canRerun,
+                reason: frame.reason,
+              })
+            }
+            viewOn={{
+              remoteLabel: hostName,
+              disabled: true,
               reason: frame.reason,
-            })
-          }
-          viewOn={{
-            remoteLabel: hostName,
-            disabled: true,
-            reason: frame.reason,
-          }}
-          viewOnRef={viewOnRemoteRef}
-        />
-        {row !== undefined &&
-          approvalPendingFor(provider, row.status, row.conclusion) && (
-            <RunApprovalStrip disabled reason={frame.reason} busy={false} />
-          )}
-        <RunLoadingFrame noun={runNoun} notice={frame.notice} />
+            }}
+            viewOnRef={viewOnRemoteRef}
+          />
+          {row !== undefined &&
+            approvalPendingFor(provider, row.status, row.conclusion) && (
+              <RunApprovalStrip disabled reason={frame.reason} busy={false} />
+            )}
+          <div className={cn("flex min-w-0 flex-col", DETAIL_BODY_MIN_CLASS)}>
+            <RunLoadingFrame noun={runNoun} notice={frame.notice} />
+          </div>
+        </div>
       </div>
     );
   }
@@ -1208,219 +1217,229 @@ export function RunDetailView({
       tabIndex={-1}
       className="flex h-full min-h-0 flex-col outline-none"
     >
-      <DegradedListNotice
-        noun={`this ${runNoun}`}
-        degraded={pane === "content-degraded"}
-        message={detailNoticeMessage({
-          noun: runNoun,
-          isError: detailFailed,
-          stale: false,
-        })}
-        onRetry={detailFailed ? () => void detail.refetch() : undefined}
-        className="shrink-0 border-b px-4 py-1.5"
-      />
-      <RunHeader
-        run={run}
-        shown={shown}
-        noun={runNoun}
-        actions={
-          showCancel
-            ? canCancel && (
-                <DisabledReasonButton
-                  variant="outline"
-                  size="sm"
-                  disabled={cancelPending !== undefined || writeBlocked}
-                  reason={
-                    writeReason ??
-                    (cancelPending
-                      ? pendingWriteReason(
-                          cancelPending.paused,
-                          ACT_PENDING_REASON,
-                        )
-                      : undefined)
-                  }
-                  onClick={doCancel}
-                >
-                  {cancelPending && !cancelPending.paused ? (
-                    <Spinner data-icon="inline-start" />
-                  ) : (
-                    <ProhibitIcon data-icon="inline-start" />
-                  )}
-                  {cancelLabel(shown)}
-                </DisabledReasonButton>
-              )
-            : canRerun &&
-              rerunChoices.map((offer) => {
-                // Which of the offers is the one in flight, by the mode its
-                // pending write carries.
-                const runRerun = runState?.rerun;
-                const thisRerunning =
-                  runRerun !== undefined &&
-                  (offer.kind === "failed" ? runRerun.failed : runRerun.whole);
-                return (
+      <div className={DETAIL_SCROLL_CLASS}>
+        <DegradedListNotice
+          noun={`this ${runNoun}`}
+          degraded={pane === "content-degraded"}
+          message={detailNoticeMessage({
+            noun: runNoun,
+            isError: detailFailed,
+            stale: false,
+          })}
+          onRetry={detailFailed ? () => void detail.refetch() : undefined}
+          className="shrink-0 border-b px-4 py-1.5"
+        />
+        <RunHeader
+          run={run}
+          shown={shown}
+          noun={runNoun}
+          actions={
+            showCancel
+              ? canCancel && (
                   <DisabledReasonButton
-                    key={offer.kind}
                     variant="outline"
                     size="sm"
-                    disabled={
-                      rerunFamilyBusy ||
-                      runLatched ||
-                      writeBlocked ||
-                      rerunAgedOut !== undefined
-                    }
+                    disabled={cancelPending !== undefined || writeBlocked}
                     reason={
-                      thisRerunning
-                        ? (writeReason ??
-                          pendingWriteReason(
-                            runRerun.paused,
-                            ACT_PENDING_REASON,
-                          ))
-                        : rerunHeldReason
-                    }
-                    title={RERUN_TITLES[offer.kind]}
-                    onClick={() => doRerun(offer.kind === "failed")}
-                  >
-                    {thisRerunning && !runRerun.paused ? (
-                      <Spinner data-icon="inline-start" />
-                    ) : (
-                      <ArrowClockwiseIcon data-icon="inline-start" />
-                    )}
-                    {offer.label}
-                  </DisabledReasonButton>
-                );
-              })
-        }
-        viewOn={{
-          remoteLabel: hostName,
-          disabled: !run.url,
-          reason: `No URL for this ${runNoun}`,
-          onClick: () => run.url && openExternalUrl(run.url),
-        }}
-        viewOnRef={viewOnRemoteRef}
-      />
-
-      {approvalPending && (
-        <RunApprovalStrip
-          disabled={
-            approvePending !== undefined || writeBlocked || !!offlineHold
-          }
-          reason={approveHeldReason}
-          busy={approvePending !== undefined && !approvePending.paused}
-          onApprove={() => void doApprove()}
-        />
-      )}
-
-      {/* overflow-hidden contains the content's natural height (vendored Root is
-          `relative`-only) so a long run can't leak a window scrollbar. */}
-      <ScrollArea className="min-h-0 flex-1 overflow-hidden">
-        <div className="p-4">
-          <h3 className="mb-2 text-xs font-medium text-muted-foreground">
-            Jobs ({run.jobs.length})
-          </h3>
-          {run.jobs.length === 0 ? (
-            <p className="text-xs text-muted-foreground">
-              {active
-                ? "Jobs haven't started yet."
-                : "No jobs were reported for this run."}
-            </p>
-          ) : (
-            <div className="border">
-              {run.jobs.map((job) => {
-                // The row's own re-run and play in flight, from any surface.
-                const jobWrites = pendingJobState(runWrites, job.id);
-                const jobRerun = jobWrites?.rerun;
-                const jobPlay = jobWrites?.play;
-                return (
-                  <JobRow
-                    key={job.id}
-                    repoPath={repoPath}
-                    job={job}
-                    stepsExpected={stepsExpected}
-                    remoteLabel={remoteLabel}
-                    onDebug={
-                      aiEnabled && isFailureConclusion(job.conclusion)
-                        ? () => {
-                            setDebugJob(job);
-                            setDebugOpen(true);
-                          }
-                        : undefined
-                    }
-                    onPlay={
-                      canPlay && isManualJob(job)
-                        ? (buttonEl) => void doPlay(job.id, buttonEl)
-                        : undefined
-                    }
-                    playing={jobPlay !== undefined && !jobPlay.paused}
-                    playDisabledReason={
                       writeReason ??
-                      (jobPlay
-                        ? pendingWriteReason(jobPlay.paused, ACT_PENDING_REASON)
+                      (cancelPending
+                        ? pendingWriteReason(
+                            cancelPending.paused,
+                            ACT_PENDING_REASON,
+                          )
                         : undefined)
                     }
-                    onRerun={
-                      // GitHub refuses a per-job re-run while the run is still in
-                      // flight; GitLab accepts one, so only GitHub gates on `active`.
-                      // The last two terms are the latches: while a stale
-                      // snapshot still reports the attempt that was re-run —
-                      // this job's own, or the run's — the offer stays retired.
-                      jobOffer &&
-                      canRerunJob &&
-                      isFailureConclusion(job.conclusion) &&
-                      (provider !== "github" || !active) &&
-                      !runLatched &&
-                      recentlyRerunJobs.get(job.id) !== job.completedAt
-                        ? (buttonEl) => void doRerunJob(job, jobOffer, buttonEl)
-                        : undefined
-                    }
-                    rerunOffer={jobOffer ?? undefined}
-                    rerunning={jobRerun !== undefined && !jobRerun.paused}
-                    rerunDisabledReason={
-                      jobRerun
-                        ? (writeReason ??
-                          pendingWriteReason(
-                            jobRerun.paused,
-                            ACT_PENDING_REASON,
-                          ))
-                        : rerunHeldReason
-                    }
-                  />
-                );
-              })}
-            </div>
-          )}
+                    onClick={doCancel}
+                  >
+                    {cancelPending && !cancelPending.paused ? (
+                      <Spinner data-icon="inline-start" />
+                    ) : (
+                      <ProhibitIcon data-icon="inline-start" />
+                    )}
+                    {cancelLabel(shown)}
+                  </DisabledReasonButton>
+                )
+              : canRerun &&
+                rerunChoices.map((offer) => {
+                  // Which of the offers is the one in flight, by the mode its
+                  // pending write carries.
+                  const runRerun = runState?.rerun;
+                  const thisRerunning =
+                    runRerun !== undefined &&
+                    (offer.kind === "failed"
+                      ? runRerun.failed
+                      : runRerun.whole);
+                  return (
+                    <DisabledReasonButton
+                      key={offer.kind}
+                      variant="outline"
+                      size="sm"
+                      disabled={
+                        rerunFamilyBusy ||
+                        runLatched ||
+                        writeBlocked ||
+                        rerunAgedOut !== undefined
+                      }
+                      reason={
+                        thisRerunning
+                          ? (writeReason ??
+                            pendingWriteReason(
+                              runRerun.paused,
+                              ACT_PENDING_REASON,
+                            ))
+                          : rerunHeldReason
+                      }
+                      title={RERUN_TITLES[offer.kind]}
+                      onClick={() => doRerun(offer.kind === "failed")}
+                    >
+                      {thisRerunning && !runRerun.paused ? (
+                        <Spinner data-icon="inline-start" />
+                      ) : (
+                        <ArrowClockwiseIcon data-icon="inline-start" />
+                      )}
+                      {offer.label}
+                    </DisabledReasonButton>
+                  );
+                })
+          }
+          viewOn={{
+            remoteLabel: hostName,
+            disabled: !run.url,
+            reason: `No URL for this ${runNoun}`,
+            onClick: () => run.url && openExternalUrl(run.url),
+          }}
+          viewOnRef={viewOnRemoteRef}
+        />
 
-          {failed && (
-            <div className="mt-4">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setShowLogs((v) => !v)}
-              >
-                {showLogs ? "Hide failed logs" : "Show failed logs"}
-              </Button>
-              {showLogs && (
-                <div className="mt-2">
-                  <LogsNotice logs={logs} />
-                  {logs.data === undefined ? (
-                    logs.isPending &&
-                    !logs.isPaused && (
-                      <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                        <Spinner /> Loading logs…
-                      </div>
-                    )
-                  ) : (
-                    <LogBlock
-                      text={logs.data}
-                      emptyLabel="No failed logs available."
-                      maxHeightClass="max-h-96"
-                    />
+        {approvalPending && (
+          <RunApprovalStrip
+            disabled={
+              approvePending !== undefined || writeBlocked || !!offlineHold
+            }
+            reason={approveHeldReason}
+            busy={approvePending !== undefined && !approvePending.paused}
+            onApprove={() => void doApprove()}
+          />
+        )}
+
+        <div className={cn("flex min-w-0 flex-col", DETAIL_BODY_MIN_CLASS)}>
+          {/* overflow-hidden contains the content's natural height (vendored Root is
+              `relative`-only) so a long run can't leak a window scrollbar. */}
+          <ScrollArea className="min-h-0 flex-1 overflow-hidden">
+            <div className="p-4">
+              <h3 className="mb-2 text-xs font-medium text-muted-foreground">
+                Jobs ({run.jobs.length})
+              </h3>
+              {run.jobs.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  {active
+                    ? "Jobs haven't started yet."
+                    : "No jobs were reported for this run."}
+                </p>
+              ) : (
+                <div className="border">
+                  {run.jobs.map((job) => {
+                    // The row's own re-run and play in flight, from any surface.
+                    const jobWrites = pendingJobState(runWrites, job.id);
+                    const jobRerun = jobWrites?.rerun;
+                    const jobPlay = jobWrites?.play;
+                    return (
+                      <JobRow
+                        key={job.id}
+                        repoPath={repoPath}
+                        job={job}
+                        stepsExpected={stepsExpected}
+                        remoteLabel={remoteLabel}
+                        onDebug={
+                          aiEnabled && isFailureConclusion(job.conclusion)
+                            ? () => {
+                                setDebugJob(job);
+                                setDebugOpen(true);
+                              }
+                            : undefined
+                        }
+                        onPlay={
+                          canPlay && isManualJob(job)
+                            ? (buttonEl) => void doPlay(job.id, buttonEl)
+                            : undefined
+                        }
+                        playing={jobPlay !== undefined && !jobPlay.paused}
+                        playDisabledReason={
+                          writeReason ??
+                          (jobPlay
+                            ? pendingWriteReason(
+                                jobPlay.paused,
+                                ACT_PENDING_REASON,
+                              )
+                            : undefined)
+                        }
+                        onRerun={
+                          // GitHub refuses a per-job re-run while the run is still in
+                          // flight; GitLab accepts one, so only GitHub gates on `active`.
+                          // The last two terms are the latches: while a stale
+                          // snapshot still reports the attempt that was re-run —
+                          // this job's own, or the run's — the offer stays retired.
+                          jobOffer &&
+                          canRerunJob &&
+                          isFailureConclusion(job.conclusion) &&
+                          (provider !== "github" || !active) &&
+                          !runLatched &&
+                          recentlyRerunJobs.get(job.id) !== job.completedAt
+                            ? (buttonEl) =>
+                                void doRerunJob(job, jobOffer, buttonEl)
+                            : undefined
+                        }
+                        rerunOffer={jobOffer ?? undefined}
+                        rerunning={jobRerun !== undefined && !jobRerun.paused}
+                        rerunDisabledReason={
+                          jobRerun
+                            ? (writeReason ??
+                              pendingWriteReason(
+                                jobRerun.paused,
+                                ACT_PENDING_REASON,
+                              ))
+                            : rerunHeldReason
+                        }
+                      />
+                    );
+                  })}
+                </div>
+              )}
+
+              {failed && (
+                <div className="mt-4">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setShowLogs((v) => !v)}
+                  >
+                    {showLogs ? "Hide failed logs" : "Show failed logs"}
+                  </Button>
+                  {showLogs && (
+                    <div className="mt-2">
+                      <LogsNotice logs={logs} />
+                      {logs.data === undefined ? (
+                        logs.isPending &&
+                        !logs.isPaused && (
+                          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                            <Spinner /> Loading logs…
+                          </div>
+                        )
+                      ) : (
+                        <LogBlock
+                          text={logs.data}
+                          emptyLabel="No failed logs available."
+                          maxHeightClass="max-h-96"
+                        />
+                      )}
+                    </div>
                   )}
                 </div>
               )}
             </div>
-          )}
+          </ScrollArea>
         </div>
-      </ScrollArea>
+      </div>
 
       <DebugJobDialog
         repoPath={repoPath}

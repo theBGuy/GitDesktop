@@ -71,6 +71,11 @@ import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import { useFindScope } from "@/features/find/use-find-scope";
 import { ScopeRefreshHint } from "@/features/repo-settings/ScopeRefreshHint";
 import { copyText } from "@/lib/clipboard";
+import {
+  DETAIL_BODY_MIN_CLASS,
+  DETAIL_SCROLL_CLASS,
+  resetDetailColumn,
+} from "@/lib/detail-column";
 import { presentError } from "@/lib/error-summary";
 import { focusIsLost } from "@/lib/focus-lost";
 import type {
@@ -341,6 +346,7 @@ export function DiscussionView({
     scopeKey: `${visitKey}:${number}`,
     available: threadActive,
     rowPad: "px-4",
+    revealInScrollHost: true,
   });
   // The palette's route to the comment box, so reaching it never depends on
   // tabbing the whole thread. Only the view that owns the selection answers —
@@ -431,6 +437,21 @@ export function DiscussionView({
   // Every arm without data returns early below, so data is its mount condition.
   const scopeHintRef = useRef<HTMLDivElement>(null);
   useToastClearance(scopeHintRef, d !== undefined);
+  // A newly shown discussion opens the detail column at its header, and focus
+  // the keyed thread's remount dropped lands on the host. Keyed on the
+  // discussion painted, which a placeholder holds at the previous one until the
+  // next one's details land, after the selection's frame landing already ran.
+  // Change-only, so a mount or an `<Activity>` show (which replays this setup)
+  // keeps its place.
+  const detailColumnRef = useRef<HTMLDivElement>(null);
+  const shownIdentity = `${repoPath}#${d?.number ?? number}`;
+  const lastColumnIdentity = useRef(shownIdentity);
+  useLayoutEffect(() => {
+    if (lastColumnIdentity.current === shownIdentity) return;
+    lastColumnIdentity.current = shownIdentity;
+    resetDetailColumn(detailColumnRef.current);
+    if (focusIsLost()) focusHost.current?.focus({ preventScroll: true });
+  }, [shownIdentity]);
   const shell = (content: ReactNode) => (
     <div
       ref={(node) => {
@@ -971,498 +992,525 @@ export function DiscussionView({
 
   return shell(
     <>
-      <DegradedListNotice
-        noun="this discussion"
-        degraded={detailPane === "content-degraded"}
-        message={detailNotice}
-        onRetry={detailFailed ? () => details.refetch() : undefined}
-        className="shrink-0 border-b px-4 py-1.5"
-      />
-      <header className="space-y-2 border-b px-4 py-3">
-        <div className="flex items-start gap-2">
-          <h2 className="text-sm font-medium">
-            {d.title}{" "}
-            <span className="font-normal text-muted-foreground">
-              #{d.number}
-            </span>
-          </h2>
-          <span className="flex-1" />
-          <Button
-            variant="outline"
-            size="xs"
-            onClick={() => openExternalUrl(d.url)}
-            title="Open this discussion on GitHub"
-            className="cursor-pointer"
-          >
-            <ArrowSquareOutIcon data-icon="inline-start" />
-            GitHub
-          </Button>
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <Button variant="outline" size="xs" aria-label="More actions" />
-              }
-            >
-              <DotsThreeIcon className="size-4" weight="bold" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-52">
-              <DropdownMenuItem onClick={() => copyText(d.url, "Link copied")}>
-                Copy link
-              </DropdownMenuItem>
-              {!detailsStale && (
-                <DropdownMenuItem onClick={referenceInNewIssue}>
-                  Create issue from discussion
-                </DropdownMenuItem>
-              )}
-              {/* Pin and transfer aren't in GitHub's public API (GraphQL or
-                  CLI) — open the discussion on GitHub where the web UI has them. */}
-              <DropdownMenuItem onClick={() => openExternalUrl(d.url)}>
-                <ArrowSquareOutIcon data-icon="inline-start" />
-                Pin on GitHub…
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => openExternalUrl(d.url)}>
-                <ArrowSquareOutIcon data-icon="inline-start" />
-                Transfer on GitHub…
-              </DropdownMenuItem>
-              {d.closed ? (
-                <DropdownMenuItem
-                  className={MENU_HELD_ROW_CLASS}
-                  disabled={reopening !== undefined || detailsStale}
-                  onClick={() => void doReopen()}
-                >
-                  Reopen discussion{reopenSuffix}
-                </DropdownMenuItem>
-              ) : (
-                <DropdownMenuSub>
-                  {/* The vendored sub-trigger carries no disabled styling of its
-                      own (unlike menu items), so the dim rides a call-site class. */}
-                  <DropdownMenuSubTrigger
-                    disabled={
-                      closing !== undefined || detailsStale || !!offlineHold
-                    }
-                    className={cn(
-                      MENU_HELD_ROW_CLASS,
-                      "data-disabled:opacity-50",
-                    )}
-                  >
-                    Close discussion…{closeSuffix}
-                  </DropdownMenuSubTrigger>
-                  <DropdownMenuSubContent>
-                    {CLOSE_REASONS.map(([label, reason]) => (
-                      <DropdownMenuItem
-                        key={reason}
-                        className={MENU_HELD_ROW_CLASS}
-                        disabled={
-                          closing !== undefined || detailsStale || !!offlineHold
-                        }
-                        onClick={() => void doClose(reason)}
-                      >
-                        {label}
-                      </DropdownMenuItem>
-                    ))}
-                  </DropdownMenuSubContent>
-                </DropdownMenuSub>
-              )}
-              {d.locked ? (
-                <DropdownMenuItem
-                  className={MENU_HELD_ROW_CLASS}
-                  disabled={lockBlocked}
-                  onClick={() => void doUnlock()}
-                >
-                  Unlock conversation{lockSuffix}
-                </DropdownMenuItem>
-              ) : (
-                <DropdownMenuSub>
-                  <DropdownMenuSubTrigger
-                    disabled={lockBlocked}
-                    className="data-disabled:opacity-50"
-                  >
-                    Lock conversation…{lockSuffix}
-                  </DropdownMenuSubTrigger>
-                  <DropdownMenuSubContent>
-                    {LOCK_REASONS.map(([label, reason]) => (
-                      <DropdownMenuItem
-                        key={reason ?? "none"}
-                        className={MENU_HELD_ROW_CLASS}
-                        disabled={lockBlocked}
-                        onClick={() => void doLock(reason)}
-                      >
-                        {label}
-                      </DropdownMenuItem>
-                    ))}
-                  </DropdownMenuSubContent>
-                </DropdownMenuSub>
-              )}
-              <DropdownMenuItem
-                variant="destructive"
-                disabled={detailsStale}
-                onClick={() => setDeletingDiscussion(true)}
-              >
-                Delete discussion{staleSuffix}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <Badge variant="secondary">
-            {d.categoryEmoji ? `${d.categoryEmoji} ` : ""}
-            {d.categoryName}
-          </Badge>
-          {d.isAnswered && <Badge variant="default">answered</Badge>}
-          {d.locked && (
-            <Badge variant="secondary">
-              locked
-              {d.activeLockReason
-                ? ` · ${d.activeLockReason.toLowerCase().replace(/_/g, "-")}`
-                : ""}
-            </Badge>
-          )}
-          {d.closed && (
-            <Badge variant="secondary">
-              closed{d.stateReason ? ` · ${d.stateReason.toLowerCase()}` : ""}
-            </Badge>
-          )}
-          <AuthorAvatar login={d.author} />
-          <span>{d.author || "unknown"}</span>
-          {parseableDate(d.createdAt) && (
-            <>
-              <span>•</span>
-              <span>
-                opened <RelativeTime date={d.createdAt} />
-              </span>
-            </>
-          )}
-        </div>
-        {/* Keyed on the discussion: the popover seeds a draft on open and commits
-            it on close against LIVE props, and this view is never remounted per
-            discussion — so without the key a keyboard switch with it open lands
-            the old discussion's draft on the new one. The prefix keeps the key
-            unique among siblings (duplicates leak the unmounted DOM).
-            Discussions are GitHub-only with no fork/upstream lens (repo labels
-            are identical either way); "origin" just satisfies the shared hooks. */}
-        <LabelsPopover
-          key={`labels-${discussionIdentity}`}
-          repoPath={repoPath}
-          enabled
-          number={number}
-          target="discussion"
-          labelableId={d.id}
-          labels={d.labels}
-          lens="origin"
-          // `labelableId` is the rendered discussion's while the popover is keyed
-          // to the selected one, so a toggle mid-switch would label the wrong one.
-          disabledReason={staleReason}
+      <div ref={detailColumnRef} className={DETAIL_SCROLL_CLASS}>
+        <DegradedListNotice
+          noun="this discussion"
+          degraded={detailPane === "content-degraded"}
+          message={detailNotice}
+          onRetry={detailFailed ? () => details.refetch() : undefined}
+          className="shrink-0 border-b px-4 py-1.5"
         />
-      </header>
-      {find.bar}
-      <ConversationScrollArea ref={jumpRef} className="flex-1">
-        <div ref={find.rootRef} className="space-y-4 p-4">
-          <div className="group space-y-1">
-            <p className="flex items-center gap-2 text-xs">
-              <AuthorAvatar login={d.author} />
-              <span className="font-medium">{d.author || "unknown"}</span>
-              {parseableDate(d.createdAt) && (
-                <span className="text-muted-foreground">
+        <header className="space-y-2 border-b px-4 py-3">
+          <div className="flex items-start gap-2">
+            <h2 className="text-sm font-medium">
+              {d.title}{" "}
+              <span className="font-normal text-muted-foreground">
+                #{d.number}
+              </span>
+            </h2>
+            <span className="flex-1" />
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => openExternalUrl(d.url)}
+              title="Open this discussion on GitHub"
+              className="cursor-pointer"
+            >
+              <ArrowSquareOutIcon data-icon="inline-start" />
+              GitHub
+            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    aria-label="More actions"
+                  />
+                }
+              >
+                <DotsThreeIcon className="size-4" weight="bold" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="min-w-52">
+                <DropdownMenuItem
+                  onClick={() => copyText(d.url, "Link copied")}
+                >
+                  Copy link
+                </DropdownMenuItem>
+                {!detailsStale && (
+                  <DropdownMenuItem onClick={referenceInNewIssue}>
+                    Create issue from discussion
+                  </DropdownMenuItem>
+                )}
+                {/* Pin and transfer aren't in GitHub's public API (GraphQL or
+                    CLI) — open the discussion on GitHub where the web UI has them. */}
+                <DropdownMenuItem onClick={() => openExternalUrl(d.url)}>
+                  <ArrowSquareOutIcon data-icon="inline-start" />
+                  Pin on GitHub…
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => openExternalUrl(d.url)}>
+                  <ArrowSquareOutIcon data-icon="inline-start" />
+                  Transfer on GitHub…
+                </DropdownMenuItem>
+                {d.closed ? (
+                  <DropdownMenuItem
+                    className={MENU_HELD_ROW_CLASS}
+                    disabled={reopening !== undefined || detailsStale}
+                    onClick={() => void doReopen()}
+                  >
+                    Reopen discussion{reopenSuffix}
+                  </DropdownMenuItem>
+                ) : (
+                  <DropdownMenuSub>
+                    {/* The vendored sub-trigger carries no disabled styling of its
+                        own (unlike menu items), so the dim rides a call-site class. */}
+                    <DropdownMenuSubTrigger
+                      disabled={
+                        closing !== undefined || detailsStale || !!offlineHold
+                      }
+                      className={cn(
+                        MENU_HELD_ROW_CLASS,
+                        "data-disabled:opacity-50",
+                      )}
+                    >
+                      Close discussion…{closeSuffix}
+                    </DropdownMenuSubTrigger>
+                    <DropdownMenuSubContent>
+                      {CLOSE_REASONS.map(([label, reason]) => (
+                        <DropdownMenuItem
+                          key={reason}
+                          className={MENU_HELD_ROW_CLASS}
+                          disabled={
+                            closing !== undefined ||
+                            detailsStale ||
+                            !!offlineHold
+                          }
+                          onClick={() => void doClose(reason)}
+                        >
+                          {label}
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuSubContent>
+                  </DropdownMenuSub>
+                )}
+                {d.locked ? (
+                  <DropdownMenuItem
+                    className={MENU_HELD_ROW_CLASS}
+                    disabled={lockBlocked}
+                    onClick={() => void doUnlock()}
+                  >
+                    Unlock conversation{lockSuffix}
+                  </DropdownMenuItem>
+                ) : (
+                  <DropdownMenuSub>
+                    <DropdownMenuSubTrigger
+                      disabled={lockBlocked}
+                      className="data-disabled:opacity-50"
+                    >
+                      Lock conversation…{lockSuffix}
+                    </DropdownMenuSubTrigger>
+                    <DropdownMenuSubContent>
+                      {LOCK_REASONS.map(([label, reason]) => (
+                        <DropdownMenuItem
+                          key={reason ?? "none"}
+                          className={MENU_HELD_ROW_CLASS}
+                          disabled={lockBlocked}
+                          onClick={() => void doLock(reason)}
+                        >
+                          {label}
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuSubContent>
+                  </DropdownMenuSub>
+                )}
+                <DropdownMenuItem
+                  variant="destructive"
+                  disabled={detailsStale}
+                  onClick={() => setDeletingDiscussion(true)}
+                >
+                  Delete discussion{staleSuffix}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <Badge variant="secondary">
+              {d.categoryEmoji ? `${d.categoryEmoji} ` : ""}
+              {d.categoryName}
+            </Badge>
+            {d.isAnswered && <Badge variant="default">answered</Badge>}
+            {d.locked && (
+              <Badge variant="secondary">
+                locked
+                {d.activeLockReason
+                  ? ` · ${d.activeLockReason.toLowerCase().replace(/_/g, "-")}`
+                  : ""}
+              </Badge>
+            )}
+            {d.closed && (
+              <Badge variant="secondary">
+                closed{d.stateReason ? ` · ${d.stateReason.toLowerCase()}` : ""}
+              </Badge>
+            )}
+            <AuthorAvatar login={d.author} />
+            <span>{d.author || "unknown"}</span>
+            {parseableDate(d.createdAt) && (
+              <>
+                <span>•</span>
+                <span>
                   opened <RelativeTime date={d.createdAt} />
                 </span>
-              )}
-              <span className="flex-1" />
-              <DropdownMenu>
-                <DropdownMenuTrigger
-                  render={
-                    <Button
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label="Description actions"
-                      className="text-muted-foreground hover:text-foreground data-popup-open:text-foreground"
-                    />
-                  }
-                >
-                  <DotsThreeIcon className="size-4" weight="bold" />
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="min-w-44">
-                  <DropdownMenuItem
-                    onClick={() => copyText(d.url, "Link copied")}
-                  >
-                    Copy link
-                  </DropdownMenuItem>
-                  {/* Absent, not disabled, while the body belongs to the previous
-                      discussion — the same shape the comment menus take when their
-                      `onQuote` is withheld. */}
-                  {hasVisibleBody(d.body) && !detailsStale && (
-                    <DropdownMenuItem onClick={() => quoteReply(d.body)}>
-                      Quote reply
-                    </DropdownMenuItem>
-                  )}
-                  <DropdownMenuItem
-                    onClick={() => copyText(d.body, "Markdown copied")}
-                  >
-                    Copy markdown
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </p>
-            {hasVisibleBody(d.body) ? (
-              <Markdown
-                refs={mentions.refs}
-                hostedImages={hostedImagesFor(
-                  mentions.refs?.repoPath,
-                  mentions.ghHost,
-                )}
-              >
-                {d.body}
-              </Markdown>
-            ) : (
-              <p className="text-xs text-muted-foreground italic">
-                No description provided.
-              </p>
+              </>
             )}
-            {/* The counts are a read and stay; the toggles hold through a
-                switch, each carrying its own reason. */}
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <UpvoteButton
-                count={d.upvoteCount}
-                active={d.viewerHasUpvoted}
-                disabled={upvoteHeld}
-                reason={upvoteReason}
-                onClick={() => toggleUpvote(d.id, d.viewerHasUpvoted)}
-              />
-              <ReactionBar
-                reactions={reactions.data?.body ?? []}
-                disabled={detailsStale}
-                reason={staleReason}
-                onToggle={(content, active) =>
-                  toggleReaction(d.id, content, active)
-                }
-              />
-            </div>
           </div>
-          {d.comments.map((c) => (
-            <div key={c.id} className="space-y-2">
-              <div className="space-y-1">
-                {c.isAnswer && (
-                  <p className="flex items-center gap-1 text-[11px] font-medium text-success">
-                    <CheckCircleIcon className="size-3.5" weight="fill" />
-                    Answer
+          {/* Keyed on the discussion: the popover seeds a draft on open and commits
+              it on close against LIVE props, and this view is never remounted per
+              discussion — so without the key a keyboard switch with it open lands
+              the old discussion's draft on the new one. The prefix keeps the key
+              unique among siblings (duplicates leak the unmounted DOM).
+              Discussions are GitHub-only with no fork/upstream lens (repo labels
+              are identical either way); "origin" just satisfies the shared hooks. */}
+          <LabelsPopover
+            key={`labels-${discussionIdentity}`}
+            repoPath={repoPath}
+            enabled
+            number={number}
+            target="discussion"
+            labelableId={d.id}
+            labels={d.labels}
+            lens="origin"
+            // `labelableId` is the rendered discussion's while the popover is keyed
+            // to the selected one, so a toggle mid-switch would label the wrong one.
+            disabledReason={staleReason}
+          />
+        </header>
+        <div className={cn("flex flex-col", DETAIL_BODY_MIN_CLASS)}>
+          {find.bar}
+          {/* Keyed so a newly shown discussion opens at its top. */}
+          <ConversationScrollArea
+            key={shownIdentity}
+            ref={jumpRef}
+            className="flex-1"
+          >
+            <div ref={find.rootRef} className="space-y-4 p-4">
+              <div className="group space-y-1">
+                <p className="flex items-center gap-2 text-xs">
+                  <AuthorAvatar login={d.author} />
+                  <span className="font-medium">{d.author || "unknown"}</span>
+                  {parseableDate(d.createdAt) && (
+                    <span className="text-muted-foreground">
+                      opened <RelativeTime date={d.createdAt} />
+                    </span>
+                  )}
+                  <span className="flex-1" />
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label="Description actions"
+                          className="text-muted-foreground hover:text-foreground data-popup-open:text-foreground"
+                        />
+                      }
+                    >
+                      <DotsThreeIcon className="size-4" weight="bold" />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="min-w-44">
+                      <DropdownMenuItem
+                        onClick={() => copyText(d.url, "Link copied")}
+                      >
+                        Copy link
+                      </DropdownMenuItem>
+                      {/* Absent, not disabled, while the body belongs to the previous
+                          discussion — the same shape the comment menus take when their
+                          `onQuote` is withheld. */}
+                      {hasVisibleBody(d.body) && !detailsStale && (
+                        <DropdownMenuItem onClick={() => quoteReply(d.body)}>
+                          Quote reply
+                        </DropdownMenuItem>
+                      )}
+                      <DropdownMenuItem
+                        onClick={() => copyText(d.body, "Markdown copied")}
+                      >
+                        Copy markdown
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </p>
+                {hasVisibleBody(d.body) ? (
+                  <Markdown
+                    refs={mentions.refs}
+                    hostedImages={hostedImagesFor(
+                      mentions.refs?.repoPath,
+                      mentions.ghHost,
+                    )}
+                  >
+                    {d.body}
+                  </Markdown>
+                ) : (
+                  <p className="text-xs text-muted-foreground italic">
+                    No description provided.
                   </p>
                 )}
-                <Thread
-                  thread={toThread(c)}
-                  onQuote={detailsStale ? undefined : () => quoteReply(c.body)}
-                  onSaveEdit={
-                    c.viewerDidAuthor && !detailsStale
-                      ? (body) => saveCommentEdit(c.id, body)
-                      : undefined
-                  }
-                  // The same stale arm that withholds the saver holds an editor
-                  // already open, so its Save holds silently.
-                  editHeld={detailsStale}
-                  onDelete={
-                    c.viewerDidAuthor && !detailsStale
-                      ? () => setDeletingCommentId(c.id)
-                      : undefined
-                  }
-                  onHide={
-                    c.isMinimized
-                      ? undefined
-                      : (classifier) => void hideComment(c.id, classifier)
-                  }
-                  onUnhide={
-                    c.isMinimized ? () => void unhideComment(c.id) : undefined
-                  }
-                  // Hide/Unhide stay visible but disabled — the items carry their
-                  // own reason, unlike the entries withheld above.
-                  disabledReason={staleReason}
-                  reactions={reactions.data?.comments[c.id]}
-                  onToggleReaction={(content, active) =>
-                    toggleReaction(c.id, content, active)
-                  }
-                  reactionsHeld={detailsStale}
-                  reactionsReason={staleReason}
-                  mentions={mentions}
-                />
-              </div>
-              {/* Every control in the row carries its own reason. */}
-              <div className="flex flex-wrap items-center gap-2">
-                <UpvoteButton
-                  count={c.upvoteCount}
-                  active={c.viewerHasUpvoted}
-                  disabled={upvoteHeld}
-                  reason={upvoteReason}
-                  onClick={() => toggleUpvote(c.id, c.viewerHasUpvoted)}
-                />
-                <DisabledReasonButton
-                  ref={(node: HTMLButtonElement | null) => {
-                    if (node === null) return;
-                    replyToggles.current.set(c.id, node);
-                    return () => {
-                      replyToggles.current.delete(c.id);
-                    };
-                  }}
-                  size="xs"
-                  variant="ghost"
-                  disabled={busy || replyOwnSend}
-                  reason={busyReason ?? replyPostReason}
-                  onKeyDown={ignoreHeldEnter}
-                  onClick={() => {
-                    if (!replyShown) {
-                      reply.set({ targetId: c.id, body: "" });
-                      return;
+                {/* The counts are a read and stay; the toggles hold through a
+                    switch, each carrying its own reason. */}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <UpvoteButton
+                    count={d.upvoteCount}
+                    active={d.viewerHasUpvoted}
+                    disabled={upvoteHeld}
+                    reason={upvoteReason}
+                    onClick={() => toggleUpvote(d.id, d.viewerHasUpvoted)}
+                  />
+                  <ReactionBar
+                    reactions={reactions.data?.body ?? []}
+                    disabled={detailsStale}
+                    reason={staleReason}
+                    onToggle={(content, active) =>
+                      toggleReaction(d.id, content, active)
                     }
-                    retargetRef.current =
-                      reply.value.targetId === c.id ? null : c.id;
-                    replyGuard.requestClose();
-                  }}
-                >
-                  Reply
-                </DisabledReasonButton>
-                {d.isAnswerable && (
-                  <DisabledReasonButton
-                    size="xs"
-                    variant={c.isAnswer ? "secondary" : "outline"}
-                    disabled={busy}
-                    reason={busyReason}
-                    onClick={() => void toggleAnswer(c.id, c.isAnswer)}
-                  >
-                    <CheckCircleIcon data-icon="inline-start" />
-                    {c.isAnswer ? "Unmark answer" : "Mark as answer"}
-                  </DisabledReasonButton>
-                )}
+                  />
+                </div>
               </div>
-              {(c.replies.length > 0 || reply.value.targetId === c.id) && (
-                <div className="space-y-3 border-l pl-4">
-                  {c.replies.map((r) => (
+              {d.comments.map((c) => (
+                <div key={c.id} className="space-y-2">
+                  <div className="space-y-1">
+                    {c.isAnswer && (
+                      <p className="flex items-center gap-1 text-[11px] font-medium text-success">
+                        <CheckCircleIcon className="size-3.5" weight="fill" />
+                        Answer
+                      </p>
+                    )}
                     <Thread
-                      key={r.id}
-                      thread={toThread(r)}
+                      thread={toThread(c)}
                       onQuote={
-                        detailsStale ? undefined : () => quoteReply(r.body)
+                        detailsStale ? undefined : () => quoteReply(c.body)
                       }
                       onSaveEdit={
-                        r.viewerDidAuthor && !detailsStale
-                          ? (body) => saveCommentEdit(r.id, body)
+                        c.viewerDidAuthor && !detailsStale
+                          ? (body) => saveCommentEdit(c.id, body)
                           : undefined
                       }
+                      // The same stale arm that withholds the saver holds an editor
+                      // already open, so its Save holds silently.
                       editHeld={detailsStale}
                       onDelete={
-                        r.viewerDidAuthor && !detailsStale
-                          ? () => setDeletingCommentId(r.id)
+                        c.viewerDidAuthor && !detailsStale
+                          ? () => setDeletingCommentId(c.id)
                           : undefined
                       }
                       onHide={
-                        r.isMinimized
+                        c.isMinimized
                           ? undefined
-                          : (classifier) => void hideComment(r.id, classifier)
+                          : (classifier) => void hideComment(c.id, classifier)
                       }
                       onUnhide={
-                        r.isMinimized
-                          ? () => void unhideComment(r.id)
+                        c.isMinimized
+                          ? () => void unhideComment(c.id)
                           : undefined
                       }
+                      // Hide/Unhide stay visible but disabled — the items carry their
+                      // own reason, unlike the entries withheld above.
                       disabledReason={staleReason}
-                      reactions={reactions.data?.comments[r.id]}
+                      reactions={reactions.data?.comments[c.id]}
                       onToggleReaction={(content, active) =>
-                        toggleReaction(r.id, content, active)
+                        toggleReaction(c.id, content, active)
                       }
                       reactionsHeld={detailsStale}
                       reactionsReason={staleReason}
                       mentions={mentions}
                     />
-                  ))}
-                  {reply.value.targetId === c.id && (
-                    <div ref={replyBoxRef} className="space-y-2">
-                      <MarkdownEditor
-                        autoFocus
-                        aria-label="Write a reply"
-                        placeholder="Write a reply…"
-                        value={reply.value.body}
-                        readOnly={replyOwnSend}
-                        onChange={(v) =>
-                          reply.set((prev) => ({ ...prev, body: v }))
+                  </div>
+                  {/* Every control in the row carries its own reason. */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <UpvoteButton
+                      count={c.upvoteCount}
+                      active={c.viewerHasUpvoted}
+                      disabled={upvoteHeld}
+                      reason={upvoteReason}
+                      onClick={() => toggleUpvote(c.id, c.viewerHasUpvoted)}
+                    />
+                    <DisabledReasonButton
+                      ref={(node: HTMLButtonElement | null) => {
+                        if (node === null) return;
+                        replyToggles.current.set(c.id, node);
+                        return () => {
+                          replyToggles.current.delete(c.id);
+                        };
+                      }}
+                      size="xs"
+                      variant="ghost"
+                      disabled={busy || replyOwnSend}
+                      reason={busyReason ?? replyPostReason}
+                      onKeyDown={ignoreHeldEnter}
+                      onClick={() => {
+                        if (!replyShown) {
+                          reply.set({ targetId: c.id, body: "" });
+                          return;
                         }
-                        onKeyDown={(e) => {
-                          if (eventToBinding(e) === "mod+enter") {
-                            // preventDefault unconditionally: `commit` is bound to
-                            // mod+enter and fires inside editable targets, so a chord
-                            // this handler declines to submit would otherwise reach
-                            // the global action.
-                            e.preventDefault();
-                            if (reply.value.body.trim() && !busy)
-                              void submitReply(c.id);
+                        retargetRef.current =
+                          reply.value.targetId === c.id ? null : c.id;
+                        replyGuard.requestClose();
+                      }}
+                    >
+                      Reply
+                    </DisabledReasonButton>
+                    {d.isAnswerable && (
+                      <DisabledReasonButton
+                        size="xs"
+                        variant={c.isAnswer ? "secondary" : "outline"}
+                        disabled={busy}
+                        reason={busyReason}
+                        onClick={() => void toggleAnswer(c.id, c.isAnswer)}
+                      >
+                        <CheckCircleIcon data-icon="inline-start" />
+                        {c.isAnswer ? "Unmark answer" : "Mark as answer"}
+                      </DisabledReasonButton>
+                    )}
+                  </div>
+                  {(c.replies.length > 0 || reply.value.targetId === c.id) && (
+                    <div className="space-y-3 border-l pl-4">
+                      {c.replies.map((r) => (
+                        <Thread
+                          key={r.id}
+                          thread={toThread(r)}
+                          onQuote={
+                            detailsStale ? undefined : () => quoteReply(r.body)
                           }
-                        }}
-                        rows={2}
-                        textareaClassName="max-h-32 min-h-12 resize-y"
-                        mentions={mentions}
-                        hostedImages={hostedImagesFor(
-                          mentions.refs?.repoPath,
-                          mentions.ghHost,
-                        )}
-                      />
-                      <div className="flex items-center gap-2">
-                        <DisabledReasonButton
-                          size="xs"
-                          variant="outline"
-                          disabled={!reply.value.body.trim() || busy}
-                          // An empty draft explains itself; only the `busy` hold
-                          // needs words.
-                          reason={busy ? busyReason : null}
-                          onClick={() => void submitReply(c.id)}
-                          title={SUBMIT_HINT}
-                        >
-                          Reply
-                        </DisabledReasonButton>
-                        <DisabledReasonButton
-                          size="xs"
-                          variant="ghost"
-                          disabled={replyOwnSend}
-                          reason={replyPostReason}
-                          onClick={() => {
-                            retargetRef.current = null;
-                            replyGuard.requestClose();
-                          }}
-                        >
-                          Cancel
-                        </DisabledReasonButton>
-                      </div>
+                          onSaveEdit={
+                            r.viewerDidAuthor && !detailsStale
+                              ? (body) => saveCommentEdit(r.id, body)
+                              : undefined
+                          }
+                          editHeld={detailsStale}
+                          onDelete={
+                            r.viewerDidAuthor && !detailsStale
+                              ? () => setDeletingCommentId(r.id)
+                              : undefined
+                          }
+                          onHide={
+                            r.isMinimized
+                              ? undefined
+                              : (classifier) =>
+                                  void hideComment(r.id, classifier)
+                          }
+                          onUnhide={
+                            r.isMinimized
+                              ? () => void unhideComment(r.id)
+                              : undefined
+                          }
+                          disabledReason={staleReason}
+                          reactions={reactions.data?.comments[r.id]}
+                          onToggleReaction={(content, active) =>
+                            toggleReaction(r.id, content, active)
+                          }
+                          reactionsHeld={detailsStale}
+                          reactionsReason={staleReason}
+                          mentions={mentions}
+                        />
+                      ))}
+                      {reply.value.targetId === c.id && (
+                        <div ref={replyBoxRef} className="space-y-2">
+                          <MarkdownEditor
+                            autoFocus
+                            aria-label="Write a reply"
+                            placeholder="Write a reply…"
+                            value={reply.value.body}
+                            readOnly={replyOwnSend}
+                            onChange={(v) =>
+                              reply.set((prev) => ({ ...prev, body: v }))
+                            }
+                            onKeyDown={(e) => {
+                              if (eventToBinding(e) === "mod+enter") {
+                                // preventDefault unconditionally: `commit` is bound to
+                                // mod+enter and fires inside editable targets, so a chord
+                                // this handler declines to submit would otherwise reach
+                                // the global action.
+                                e.preventDefault();
+                                if (reply.value.body.trim() && !busy)
+                                  void submitReply(c.id);
+                              }
+                            }}
+                            rows={2}
+                            textareaClassName="max-h-32 min-h-12 resize-y"
+                            mentions={mentions}
+                            hostedImages={hostedImagesFor(
+                              mentions.refs?.repoPath,
+                              mentions.ghHost,
+                            )}
+                          />
+                          <div className="flex items-center gap-2">
+                            <DisabledReasonButton
+                              size="xs"
+                              variant="outline"
+                              disabled={!reply.value.body.trim() || busy}
+                              // An empty draft explains itself; only the `busy` hold
+                              // needs words.
+                              reason={busy ? busyReason : null}
+                              onClick={() => void submitReply(c.id)}
+                              title={SUBMIT_HINT}
+                            >
+                              Reply
+                            </DisabledReasonButton>
+                            <DisabledReasonButton
+                              size="xs"
+                              variant="ghost"
+                              disabled={replyOwnSend}
+                              reason={replyPostReason}
+                              onClick={() => {
+                                retargetRef.current = null;
+                                replyGuard.requestClose();
+                              }}
+                            >
+                              Cancel
+                            </DisabledReasonButton>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
+              ))}
+              {d.comments.length === 0 && (
+                <p className="text-xs text-muted-foreground">
+                  No comments yet.
+                </p>
               )}
             </div>
-          ))}
-          {d.comments.length === 0 && (
-            <p className="text-xs text-muted-foreground">No comments yet.</p>
-          )}
+          </ConversationScrollArea>
         </div>
-      </ConversationScrollArea>
-      {/* empty:hidden: the hint self-gates to null (scopes covered, non-classic
-          token, or still loading), and the wrapper must then contribute no
-          border or padding of its own. */}
-      <div ref={scopeHintRef} className="empty:hidden shrink-0 border-t p-2">
-        {/* GitHub's scope error names write:discussion, but `repo` covers
-            repository-discussion writes — warn only when neither is present. */}
-        <ScopeRefreshHint
-          scope="write:discussion"
-          action="Writing in discussions"
-          coveredBy={["repo"]}
+        {/* empty:hidden: the hint self-gates to null (scopes covered, non-classic
+            token, or still loading), and the wrapper must then contribute no
+            border or padding of its own. */}
+        <div ref={scopeHintRef} className="empty:hidden shrink-0 border-t p-2">
+          {/* GitHub's scope error names write:discussion, but `repo` covers
+              repository-discussion writes — warn only when neither is present. */}
+          <ScopeRefreshHint
+            scope="write:discussion"
+            action="Writing in discussions"
+            coveredBy={["repo"]}
+          />
+        </div>
+        <CommentComposer
+          toastClearance
+          ref={composerRef}
+          value={compose.value}
+          onChange={compose.set}
+          onSubmit={() => void submitComment()}
+          onClear={() => compose.set("")}
+          submitLabel="Comment"
+          ariaLabel="Add to the discussion"
+          placeholder="Add to the discussion…"
+          mentions={mentions}
+          hostedImages={hostedImagesFor(
+            mentions.refs?.repoPath,
+            mentions.ghHost,
+          )}
+          busy={busy}
+          reason={busyReason}
         />
       </div>
-      <CommentComposer
-        toastClearance
-        ref={composerRef}
-        value={compose.value}
-        onChange={compose.set}
-        onSubmit={() => void submitComment()}
-        onClear={() => compose.set("")}
-        submitLabel="Comment"
-        ariaLabel="Add to the discussion"
-        placeholder="Add to the discussion…"
-        mentions={mentions}
-        hostedImages={hostedImagesFor(mentions.refs?.repoPath, mentions.ghHost)}
-        busy={busy}
-        reason={busyReason}
-      />
 
       <DeleteCommentDialog
         commentId={deletingCommentId}

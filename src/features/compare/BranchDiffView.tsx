@@ -70,12 +70,16 @@ export function BranchDiffView({
   base,
   compare,
   filterSurface,
+  revealInScrollHost = false,
 }: {
   repoPath: string;
   base: string;
   compare: string;
   /** The host pane whose file-filter text this view shares. */
   filterSurface: FileFilterSurface;
+  /** Find's reveal moves the scroll hosts above the diff: a host that puts
+   *  this view inside a scrolling detail column. */
+  revealInScrollHost?: boolean;
 }) {
   const files = useBranchDiffFiles(repoPath, base, compare);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -388,6 +392,7 @@ export function BranchDiffView({
                   enabled={diffEnabledFor(view.file)}
                   sides={sides}
                   reportRead={diffSlots.reportRead}
+                  revealInScrollHost={revealInScrollHost}
                 />
               ) : (
                 <DiffPlaceholder message="Select a file to see its changes" />
@@ -409,6 +414,7 @@ function BranchFileDiffSlot({
   enabled,
   sides,
   reportRead,
+  revealInScrollHost,
 }: {
   repoPath: string;
   base: string;
@@ -419,6 +425,7 @@ function BranchFileDiffSlot({
    *  this pair. */
   sides: { mergeBase: string; compareRev: string } | null;
   reportRead: (read: SlotRead) => void;
+  revealInScrollHost: boolean;
 }) {
   const diff = useBranchFileDiff(repoPath, base, compare, path, enabled);
   useSlotRead(reportRead, diff);
@@ -435,6 +442,7 @@ function BranchFileDiffSlot({
           ? { oldRev: sides.mergeBase, newRev: sides.compareRev }
           : undefined
       }
+      revealInScrollHost={revealInScrollHost}
     />
   );
 }

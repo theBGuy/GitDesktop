@@ -144,6 +144,11 @@ import {
   useEffectiveBranchRulesSettling,
 } from "@/lib/branch-rules/queries";
 import { copyText } from "@/lib/clipboard";
+import {
+  DETAIL_BODY_MIN_CLASS,
+  DETAIL_SCROLL_CLASS,
+  resetDetailColumn,
+} from "@/lib/detail-column";
 import { entityKeyNumber, entityKeyScope } from "@/lib/entity-hold";
 import {
   appErrorDetail,
@@ -628,11 +633,8 @@ function PrLoadingFrame({
   composer: ReactNode;
   footer: boolean;
 }) {
-  return (
+  const column = (
     <>
-      <span role="status" className="sr-only">
-        {`Loading this ${noun}…`}
-      </span>
       <header className="@container/pr-header space-y-2 border-b px-4 py-3">
         {/* A heading holding only the hidden skeleton is announced empty. */}
         <DetailTitleRow
@@ -689,7 +691,10 @@ function PrLoadingFrame({
           </div>
         </div>
       )}
-      <div aria-hidden className="min-h-0 flex-1 space-y-4 overflow-hidden p-4">
+      <div
+        aria-hidden
+        className={cn(DETAIL_BODY_MIN_CLASS, "space-y-4 overflow-hidden p-4")}
+      >
         <div className="space-y-2 border-b pb-3">
           <Skeleton className="h-4 w-full" />
           <Skeleton className="h-4 w-5/6" />
@@ -703,6 +708,15 @@ function PrLoadingFrame({
         />
       </div>
       {composer}
+    </>
+  );
+  return (
+    <>
+      <span role="status" className="sr-only">
+        {`Loading this ${noun}…`}
+      </span>
+      {/* The loaded view's column, so the answer fills the frame in place. */}
+      <div className={DETAIL_SCROLL_CLASS}>{column}</div>
       {footer && (
         <div
           aria-hidden
@@ -1134,6 +1148,22 @@ export function RemotePrView({
   // into the held one; writes keep addressing `number`, and hold through `detailsStale`.
   const shownNumber = entityKeyNumber(hold.shownKey);
   const details = usePrDetails(repoPath, shownNumber, lens);
+  // The PR whose details are painted. Offline, `hold.shownKey` moves to the
+  // selection while its placeholder still paints the previous PR, so the column
+  // reset and the thread key follow this instead (a placeholder never crosses
+  // the repo or lens, hence the shown key's scope).
+  const paintedKey = `${entityKeyScope(hold.shownKey)}${details.data?.number ?? shownNumber}`;
+  // The loaded arm's column opens a newly painted PR at its top, and never resets
+  // on a mount, a section switch or an `<Activity>` show (which replays effect
+  // setups), hence a ref compare. A child's landing ran first and the reset keeps
+  // it in view; this stays above every layout effect here that can scroll the column.
+  const columnRef = useRef<HTMLDivElement>(null);
+  const columnShownRef = useRef(paintedKey);
+  useLayoutEffect(() => {
+    if (columnShownRef.current === paintedKey) return;
+    columnShownRef.current = paintedKey;
+    resetDetailColumn(columnRef.current);
+  }, [paintedKey]);
   // The rendered details are another PR's placeholder: the loading and offline
   // arms, never a hold (the held PR's details are its own).
   const detailsPlaceholder = details.isPlaceholderData;
@@ -3669,6 +3699,7 @@ export function RemotePrView({
     scopeKey: `${visitKey}:${hold.shownKey}`,
     available: threadActive,
     rowPad: "px-4",
+    revealInScrollHost: true,
   });
   // Every term the composer itself is gated on rides here too.
   useFocusCommentAction(() => composerRef.current?.focus(), {
@@ -3790,7 +3821,8 @@ export function RemotePrView({
         return "content";
     }
   })();
-  const viewFrame = `${viewArm}:${hold.shownKey}`;
+  // The painted PR too: the thread remounts on it, after the shown key moved.
+  const viewFrame = `${viewArm}:${hold.shownKey}:${paintedKey}`;
   const lastViewFrame = useRef(viewFrame);
   useLayoutEffect(() => {
     if (lastViewFrame.current === viewFrame) return;
@@ -4832,7 +4864,10 @@ export function RemotePrView({
     );
   }
 
-  return framed(
+  // The header, its strips and the active section's body scroll as one column;
+  // only the footer rows below it stay pinned. Every section shares the column,
+  // so a section switch never remounts the header.
+  const columnContent = (
     <>
       <DegradedListNotice
         noun={`this ${prNoun}`}
@@ -5267,12 +5302,12 @@ export function RemotePrView({
 
       {section === "conversation" && (
         <>
-          {/* Keyed on the PR on screen: a new one opens at the top, never at the
+          {/* Keyed on the painted PR: a new one opens at the top, never at the
               scroll offset the last one was read to. */}
           <ConversationScrollArea
-            key={hold.shownKey}
+            key={paintedKey}
             ref={jumpRef}
-            className="flex-1"
+            className={DETAIL_BODY_MIN_CLASS}
           >
             <div ref={find.rootRef} className="space-y-4 p-4">
               <div className="group space-y-1 border-b pb-3">
@@ -5767,63 +5802,68 @@ export function RemotePrView({
         </>
       )}
 
-      {section === "commits" &&
-        (() => {
-          // Drill-in: render the selected commit's detail, or the list. A stale
-          // oid (e.g. after a refetch dropped the commit) falls back to the list.
-          const selectedCommit = selectedCommitOid
-            ? pr.commits.find((c) => c.oid === selectedCommitOid)
-            : undefined;
-          if (selectedCommit) {
+      {section === "commits" && (
+        // One box for both arms: the drill-in's root fills a flex parent, and
+        // the column gives it nothing to fill without this minimum.
+        <div className={cn("flex flex-col", DETAIL_BODY_MIN_CLASS)}>
+          {(() => {
+            // Drill-in: render the selected commit's detail, or the list. A stale
+            // oid (e.g. after a refetch dropped the commit) falls back to the list.
+            const selectedCommit = selectedCommitOid
+              ? pr.commits.find((c) => c.oid === selectedCommitOid)
+              : undefined;
+            if (selectedCommit) {
+              return (
+                <PrCommitDetail
+                  repoPath={repoPath}
+                  number={shownNumber}
+                  commit={selectedCommit}
+                  onBack={() => setSelectedCommitOid(null)}
+                  canCommentCommits={canCommentCommits}
+                  remoteLabel={remoteLabel}
+                  provider={providerKey}
+                  lens={lens}
+                />
+              );
+            }
+            // The commits ride a sub-fetch that can fail or come back capped; the
+            // notice stays mounted so a Retry that lands hands focus to its wrapper.
             return (
-              <PrCommitDetail
-                repoPath={repoPath}
-                number={shownNumber}
-                commit={selectedCommit}
-                onBack={() => setSelectedCommitOid(null)}
-                canCommentCommits={canCommentCommits}
-                remoteLabel={remoteLabel}
-                provider={providerKey}
-                lens={lens}
-              />
+              <>
+                <DegradedListNotice
+                  noun="commits"
+                  degraded={pr.commitsUnknown}
+                  {...unknownListNotice({
+                    prNoun,
+                    list: "commits",
+                    truncated: pr.commitsTruncated,
+                    paused: details.isPaused,
+                    onRetry: () => void details.refetch(),
+                  })}
+                  className="shrink-0 border-b px-4 py-1.5"
+                />
+                <CommitsList
+                  commits={pr.commits.map((c) => ({
+                    id: c.oid,
+                    subject: c.headline,
+                    shortSha: c.oid.slice(0, 7),
+                    author: c.author,
+                    date: c.date,
+                  }))}
+                  onSelect={setSelectedCommitOid}
+                  selectedId={selectedCommitOid}
+                />
+              </>
             );
-          }
-          // The commits ride a sub-fetch that can fail or come back capped; the
-          // notice stays mounted so a Retry that lands hands focus to its wrapper.
-          return (
-            <>
-              <DegradedListNotice
-                noun="commits"
-                degraded={pr.commitsUnknown}
-                {...unknownListNotice({
-                  prNoun,
-                  list: "commits",
-                  truncated: pr.commitsTruncated,
-                  paused: details.isPaused,
-                  onRetry: () => void details.refetch(),
-                })}
-                className="shrink-0 border-b px-4 py-1.5"
-              />
-              <CommitsList
-                commits={pr.commits.map((c) => ({
-                  id: c.oid,
-                  subject: c.headline,
-                  shortSha: c.oid.slice(0, 7),
-                  author: c.author,
-                  date: c.date,
-                }))}
-                onSelect={setSelectedCommitOid}
-                selectedId={selectedCommitOid}
-              />
-            </>
-          );
-        })()}
+          })()}
+        </div>
+      )}
 
       {section === "files" && (
         <div
           ref={diffRetry.hostRef}
           tabIndex={-1}
-          className="flex min-h-0 flex-1 flex-col"
+          className={cn("flex flex-col", DETAIL_BODY_MIN_CLASS)}
         >
           {/* Pending-review status bar — hidden until a draft exists. */}
           <PendingReviewBar
@@ -5957,6 +5997,17 @@ export function RemotePrView({
           )}
         </div>
       )}
+    </>
+  );
+  return framed(
+    <>
+      <div
+        ref={columnRef}
+        tabIndex={-1}
+        className={cn(DETAIL_SCROLL_CLASS, "outline-none")}
+      >
+        {columnContent}
+      </div>
 
       {/* The open-MR footer hosts Close + Merge alongside the shared Ready /
           Convert-to-draft pair — shown when any is available, each control gated

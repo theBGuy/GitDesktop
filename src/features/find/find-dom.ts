@@ -461,8 +461,36 @@ export function scrollingHostOrPane(pane: HTMLElement): HTMLElement {
   return pane;
 }
 
+/** Every vertical scroll host above `pane`, nearest first. */
+export function scrollHostsOf(pane: HTMLElement): HTMLElement[] {
+  const view = pane.ownerDocument.defaultView;
+  const hosts: HTMLElement[] = [];
+  if (!view) return hosts;
+  for (let el = pane.parentElement; el; el = el.parentElement)
+    if (SCROLLS.test(view.getComputedStyle(el).overflowY)) hosts.push(el);
+  return hosts;
+}
+
+/** The outermost vertical scroll host bounds a reveal, so a pane nested in
+ *  several scrolling columns is brought into view through all of them. */
+export function outermostScrollHostOrPane(pane: HTMLElement): HTMLElement {
+  const hosts = scrollHostsOf(pane);
+  return hosts[hosts.length - 1] ?? pane;
+}
+
 export function revealElement(element: Element, stop: Element, margin = 24) {
   revealWithin(element, element.parentElement, stop, margin);
+}
+
+/** Shows `element` through each scroll host above it up to `stop`, never
+ *  scrolling the element itself: whole with the least move where it fits a
+ *  host, else with its `edge` lined up on that host's matching edge. */
+export function revealElementEdge(
+  element: Element,
+  stop: Element,
+  edge: "start" | "end",
+) {
+  revealWithin(element, element.parentElement, stop, 0, edge);
 }
 
 /** Overflow values that clip a box's contents on that axis. */
@@ -530,6 +558,7 @@ function revealWithin(
   start: Element | null,
   stop: Element,
   margin: number,
+  edge?: "start" | "end",
 ) {
   const view = stop.ownerDocument.defaultView;
   if (!view || !start || !stop.contains(start)) return;
@@ -540,13 +569,12 @@ function revealWithin(
       if (el.scrollHeight > el.clientHeight && SCROLLS.test(style.overflowY)) {
         const rect = target.getBoundingClientRect();
         const top = box.top + el.clientTop;
-        el.scrollTop += revealDelta(
-          rect.top,
-          rect.bottom,
-          top,
-          top + el.clientHeight,
-          margin,
-        );
+        const bottom = top + el.clientHeight;
+        // revealDelta already lines a taller target's start up at margin 0.
+        el.scrollTop +=
+          edge === "end" && rect.bottom - rect.top > el.clientHeight
+            ? rect.bottom - bottom
+            : revealDelta(rect.top, rect.bottom, top, bottom, margin);
       }
       if (el.scrollWidth > el.clientWidth && SCROLLS.test(style.overflowX)) {
         const rect = target.getBoundingClientRect();

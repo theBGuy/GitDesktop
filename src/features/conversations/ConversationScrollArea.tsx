@@ -9,6 +9,10 @@ import {
   useState,
 } from "react";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  outermostScrollHostOrPane,
+  revealElementEdge,
+} from "@/features/find/find-dom";
 import { quickTransition } from "@/lib/motion";
 import { cn } from "@/lib/utils";
 
@@ -143,6 +147,16 @@ export function ConversationScrollArea({
     // scroller keeps it useful. Only while it overflows: Base UI makes it
     // tabbable then, and Tab-unreachable otherwise.
     if (el.scrollHeight > el.clientHeight) el.focus({ preventScroll: true });
+    // A column scrolling around the thread moves the least that shows the
+    // edge jumped to; the viewport's box stays put while it scrolls itself,
+    // so this needs no wait for the smooth scroll to land.
+    const area = areaRef.current;
+    if (area)
+      revealElementEdge(
+        el,
+        outermostScrollHostOrPane(area),
+        to === "top" ? "start" : "end",
+      );
   }
 
   useImperativeHandle(ref, () => ({

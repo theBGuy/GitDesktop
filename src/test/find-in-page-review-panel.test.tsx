@@ -759,3 +759,116 @@ describe("find over saved reviews in the review panel", () => {
     await waitFor(() => expect(screen.getByText("1 of 1")).toBeVisible());
   });
 });
+
+// The panel inside its PR view's scrolling detail column. jsdom resolves no
+// Tailwind class and lays nothing out: the stand-in column's inline overflow is
+// what find's scroll-host lookup reads, and its geometry is stubbed.
+describe("find in the review panel inside the detail column", () => {
+  const rangeRect = Range.prototype.getBoundingClientRect;
+  afterEach(() => {
+    Range.prototype.getBoundingClientRect = rangeRect;
+  });
+
+  async function mountInColumn(focusable = true) {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <Host>
+          <div data-testid="column" tabIndex={focusable ? -1 : undefined}>
+            <PrReviewPanel context={context} prKind="remote" prRef="7" />
+          </div>
+        </Host>
+      </QueryClientProvider>,
+    );
+    await screen.findByText("mod+f");
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    const column = screen.getByTestId("column");
+    column.style.overflowY = "auto";
+    let scrolled = 0;
+    Object.defineProperties(column, {
+      clientHeight: { value: 100, configurable: true },
+      scrollHeight: { value: 2_000, configurable: true },
+      scrollTop: {
+        get: () => scrolled,
+        set: (v: number) => {
+          scrolled = v;
+        },
+        configurable: true,
+      },
+    });
+    column.getBoundingClientRect = () => new DOMRect(0, 0, 800, 100);
+    return { column, scrolled: () => scrolled };
+  }
+
+  it("scrolls the column to a match below its fold", async () => {
+    const user = userEvent.setup();
+    const { column, scrolled } = await mountInColumn();
+    // The scroller inside the column that holds the match: 200 px tall, its
+    // top 50 px down the column's content. Each box's top is its base offset
+    // less the scroll of every stubbed scroller above it.
+    const inner = screen
+      .getAllByText(/zebra/)[0]
+      .closest<HTMLElement>(".overflow-y-auto");
+    if (!inner || inner === column) throw new Error("no inner scroller");
+    inner.style.overflowY = "auto";
+    let innerScrolled = 0;
+    Object.defineProperties(inner, {
+      clientHeight: { value: 200, configurable: true },
+      scrollHeight: { value: 2_000, configurable: true },
+      scrollTop: {
+        get: () => innerScrolled,
+        set: (v: number) => {
+          innerScrolled = v;
+        },
+        configurable: true,
+      },
+    });
+    inner.getBoundingClientRect = () =>
+      new DOMRect(0, 50 - scrolled(), 800, 200);
+    // Every match draws 500 px down the column's content, below both folds.
+    Range.prototype.getBoundingClientRect = function (this: Range) {
+      const inside = inner.contains(this.startContainer) ? innerScrolled : 0;
+      return new DOMRect(0, 500 - scrolled() - inside, 40, 16);
+    };
+    openByAction();
+    await waitFor(() => expect(bar()).not.toBeNull());
+    await user.type(bar()?.querySelector("input") as HTMLElement, "zebra");
+    await waitFor(() => expect(innerScrolled).toBeGreaterThan(0));
+    await waitFor(() => expect(scrolled()).toBeGreaterThan(0));
+    // The match ends inside both client boxes.
+    const at = 500 - scrolled() - innerScrolled;
+    expect(at).toBeGreaterThanOrEqual(50 - scrolled());
+    expect(at + 16).toBeLessThanOrEqual(250 - scrolled());
+    expect(at).toBeGreaterThanOrEqual(0);
+    expect(at + 16).toBeLessThanOrEqual(100);
+  });
+
+  /** Opens from Copy, both it and the panel root drawn below the column's
+   *  box, then closes with Escape; where focus lands. */
+  async function escapeLanding(focusable: boolean) {
+    const user = userEvent.setup();
+    const { column } = await mountInColumn(focusable);
+    const root = column.firstElementChild as HTMLElement;
+    root.getBoundingClientRect = () => new DOMRect(0, 300, 800, 400);
+    const opener = copy();
+    opener.getBoundingClientRect = () => new DOMRect(0, 320, 50, 20);
+    act(() => opener.focus());
+    openByAction();
+    await waitFor(() => expect(bar()).not.toBeNull());
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(bar()).toBeNull());
+    return { column, root };
+  }
+
+  it("lands Escape on the column when the opener and the panel are out of view", async () => {
+    const { column } = await escapeLanding(true);
+    expect(document.activeElement).toBe(column);
+  });
+
+  it("control: a column without a tabindex leaves focus on the panel root", async () => {
+    const { root } = await escapeLanding(false);
+    expect(document.activeElement).toBe(root);
+  });
+});

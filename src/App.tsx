@@ -375,8 +375,11 @@ function App() {
     <>
       {/* `overflow-clip`, not hidden: a leaking panel never grows a window
           scrollbar, and the root never becomes a scroll container that a focus
-          or scrollIntoView could shift with no scrollbar to undo it. */}
-      <div className="flex h-screen flex-col overflow-clip">
+          or scrollIntoView could shift with no scrollbar to undo it. The root
+          is the containing block of absolutely positioned descendants that
+          have no positioned ancestor (`sr-only` copies), so its clip
+          contains them. */}
+      <div className="relative flex h-screen flex-col overflow-clip">
         <RepoTabStrip />
         {view === "welcome" && <WelcomeScreen />}
         {view === "repo" && <RepositoryView />}

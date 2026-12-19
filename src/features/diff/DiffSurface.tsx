@@ -3033,6 +3033,7 @@ export function DiffSurface({
   stagingSide,
   forgePatch,
   paintsOtherCommit,
+  revealInScrollHost,
 }: {
   filePath: string;
   diff: UseQueryResult<FileDiff>;
@@ -3053,6 +3054,8 @@ export function DiffSurface({
   forgePatch?: ForgePatch;
   /** See {@link DiffContent}'s prop of the same name. */
   paintsOtherCommit?: boolean;
+  /** See {@link DiffContent}'s prop of the same name. */
+  revealInScrollHost?: boolean;
 }) {
   return (
     <DiffContent
@@ -3074,6 +3077,7 @@ export function DiffSurface({
       stagingSide={stagingSide}
       forgePatch={forgePatch}
       paintsOtherCommit={paintsOtherCommit}
+      revealInScrollHost={revealInScrollHost}
       whitespaceControl
     />
   );
@@ -3172,8 +3176,8 @@ export function DiffContent({
    *  (History while its header or its diff read lags the selection): the
    *  painted report says pending, so no comment is judged against it. */
   paintsOtherCommit?: boolean;
-  /** Find in page may scroll the nearest vertical host above the pane (a
-   *  column that scrolls when the window is short). */
+  /** Find in page may scroll every vertical host above the pane, up to the
+   *  outermost (nested columns that scroll when the window is short). */
   revealInScrollHost?: boolean;
 }) {
   // The pane measures itself: this surface mounts at widths from a full window

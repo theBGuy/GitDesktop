@@ -396,7 +396,8 @@ function appProblems(raw) {
       `${APP}: useRepoTabsLoaded is not imported from the tab hooks`,
     );
 
-  const ROOT = '<div className="flex h-screen flex-col overflow-clip">';
+  const ROOT =
+    '<div className="relative flex h-screen flex-col overflow-clip">';
   const root = codeAt(raw, masked, ROOT, "<div");
   if (root.length !== 1)
     problems.push(`${APP}: ${root.length} root columns, not one`);

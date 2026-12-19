@@ -43,6 +43,10 @@ import {
   WHITESPACE_COMPOSER_HELD,
   whitespaceComposerOpen,
 } from "@/features/diff/whitespace-mode";
+import {
+  outermostScrollHostOrPane,
+  revealElementEdge,
+} from "@/features/find/find-dom";
 import { useFindScope } from "@/features/find/use-find-scope";
 import { usePrCapabilities } from "@/features/pulls/usePrCapabilities";
 import { clipTitleFromText } from "@/lib/clip-title";
@@ -444,6 +448,30 @@ function toThread(c: CommitCommentOut): PrThreadOut {
     // Commit comments belong to no review.
     reviewId: "",
   };
+}
+
+/** Lands a comment's file jump (`onSelectFile`) like a rail pick, on the
+ *  file's `data-path` row under `root` when `claim` holds (on `root` itself
+ *  while a collapsed rail draws no rows), and shows the top of `diff` through
+ *  every column above it: the link sits below the diff, and its comment can
+ *  move inline (unmounting the link) once the diff loads. The row is revealed
+ *  last with the least move, so focus never lands out of sight and the diff's
+ *  top stays in view as far as the row leaves room. */
+export function landCommentFileJump(
+  root: HTMLElement | null,
+  diff: HTMLElement | null,
+  path: string,
+  claim: boolean,
+): void {
+  if (!diff) return;
+  const stop = outermostScrollHostOrPane(diff);
+  const row = root?.querySelector<HTMLElement>(
+    `[data-path="${CSS.escape(path)}"]`,
+  );
+  if (claim && row) row.focus({ preventScroll: true });
+  else if (claim) root?.focus({ preventScroll: true });
+  revealElementEdge(diff, stop, "start");
+  if (claim && row) revealElementEdge(row, stop, "start");
 }
 
 /**
