@@ -6,6 +6,7 @@ import {
 import { AnimatePresence, m } from "motion/react";
 import {
   type MouseEvent,
+  startTransition,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -47,12 +48,16 @@ export function SessionConversation({
   session,
   repoPath,
   terminalOpen,
+  dockCompact = false,
   onFloorChange,
 }: {
   session: AgentSession;
   repoPath: string;
   /** The terminal dock is open below this column. */
   terminalOpen: boolean;
+  /** The open dock is short enough to put the reply bar in the toasts' lane
+   *  (TerminalDock's `onCompactChange`). */
+  dockCompact?: boolean;
   /** The height this column needs to show its reply bar whole above a
    *  transcript of {@link TRANSCRIPT_MIN_PX}, reported on mount and on each
    *  change of its value. */
@@ -63,10 +68,11 @@ export function SessionConversation({
   const scrollRef = useRef<HTMLDivElement>(null);
   const paneEl = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<SessionComposerHandle>(null);
-  // With the terminal dock open below it, the bottom bar sits mid-window, clear
-  // of the toasts' corner, so lifting them would only strand them.
+  // Toasts clear the bottom bar while it sits in their corner's lane: with the
+  // dock closed, or open but shorter than that lane. Above a taller dock the bar
+  // sits clear of them, and lifting them would only strand them mid-window.
   const bottomBarRef = useRef<HTMLDivElement>(null);
-  useToastClearance(bottomBarRef, !terminalOpen);
+  useToastClearance(bottomBarRef, !terminalOpen || dockCompact);
   const barBodyRef = useRef<HTMLDivElement>(null);
   const transcriptBoxRef = useRef<HTMLDivElement>(null);
   // Each report re-renders the canvas, and the observers fire on every resize
@@ -90,12 +96,14 @@ export function SessionConversation({
     reportedFloor.current = floor;
     onFloorChange?.(floor);
   });
-  // A plain state update, never flushSync: the report resizes the dock and so
-  // the transcript box, an observed box, and a resize of one inside its own
-  // observer's callback raises Chromium's ResizeObserver loop error. Until it
-  // lands the bar shrinks and scrolls rather than reaching under the dock.
-  // The pane is watched too, so a report skipped while it read 0 runs once it
-  // lays out, even when nothing inside it resizes.
+  // The observer's report runs in a transition, never flushSync or a plain
+  // update: it resizes the dock and so the transcript box, an observed box,
+  // and a commit inside the delivery raises Chromium's ResizeObserver loop
+  // error. A sync external-store update in the same delivery (the toast
+  // clearance AppToaster reads) would pull a plain update into its commit.
+  // Until it lands the bar shrinks and scrolls rather than reaching under the
+  // dock. The pane is watched too, so a report skipped while it read 0 runs
+  // once it lays out, even when nothing inside it resizes.
   useLayoutEffect(() => {
     reportFloor();
     const pane = paneEl.current;
@@ -103,7 +111,9 @@ export function SessionConversation({
     const body = barBodyRef.current;
     const box = transcriptBoxRef.current;
     if (!pane || !bar || !body || !box) return;
-    const observer = new ResizeObserver(() => reportFloor());
+    const observer = new ResizeObserver(() =>
+      startTransition(() => reportFloor()),
+    );
     observer.observe(pane);
     observer.observe(bar);
     observer.observe(body);

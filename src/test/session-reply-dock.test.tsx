@@ -25,17 +25,19 @@ import { SessionView } from "@/features/sessions/SessionView";
 import { type AgentSession, useSessionsStore } from "@/features/sessions/store";
 import {
   endSessionShell,
+  launchSessionShell,
   useSessionShellsStore,
 } from "@/features/terminal/session-shells";
 import {
   closeLeftoverTerminals,
   requestTerminalFocus,
 } from "@/features/terminal/sessions";
-import { dockHeight } from "@/features/terminal/TerminalDock";
+import { dockHeight, TOAST_LANE_PX } from "@/features/terminal/TerminalDock";
 import { gitListTracked } from "@/lib/git/api";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { useToastClearance } from "@/lib/use-toast-clearance";
 import { RecordingResizeObserver } from "./narrow-layout";
 import { unmockedCommands } from "./setup";
 
@@ -43,7 +45,9 @@ import { unmockedCommands } from "./setup";
 // and deliver the observers' notifications by hand; the painted geometry is a
 // live check.
 
-const term = vi.hoisted(() => ({ mounts: 0 }));
+/** `cellPx`: the height xterm's DOM renderer gives each drawn row, or null
+ *  for a view that has drawn none. */
+const term = vi.hoisted(() => ({ mounts: 0, cellPx: 15 as number | null }));
 /** The registry's focus requests: one for an attached view focuses it, one
  *  for a view not attached yet stays armed until a cancel drops it. */
 const focusReqs = vi.hoisted(() => ({
@@ -63,6 +67,10 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/lib/ai/sandbox-queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/sandbox-queries")>()),
   useContainerStatus: () => ({ data: undefined, isError: false }),
+}));
+vi.mock("@/lib/ai/sandbox", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/sandbox")>()),
+  stopTestContainer: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
@@ -157,14 +165,29 @@ vi.mock("@/features/terminal/sessions", async (importOriginal) => ({
     focusReqs.armed.delete(id);
   }),
 }));
-// The terminal view, one counted instance per mount.
+// The terminal view, one counted instance per mount, tabbable as xterm's
+// input is, with the row markup xterm's DOM renderer draws.
 vi.mock("@/features/terminal/LazyTerminal", async () => {
   const { useState } = await import("react");
   function LazyTerminal() {
     const [n] = useState(() => ++term.mounts);
-    return <div data-terminal-stub={n} tabIndex={-1} />;
+    return (
+      <div data-terminal-stub={n} tabIndex={0}>
+        {term.cellPx !== null && (
+          <div className="xterm-rows">
+            <div style={{ height: `${term.cellPx}px` }} />
+          </div>
+        )}
+      </div>
+    );
   }
   return { LazyTerminal };
+});
+// Recorded, so a test can tell whether the reply bar lifts the toasts.
+vi.mock("@/lib/use-toast-clearance", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/lib/use-toast-clearance")>();
+  return { useToastClearance: vi.fn(actual.useToastClearance) };
 });
 
 Element.prototype.scrollIntoView ??= () => undefined;
@@ -254,6 +277,10 @@ const BORDER_PX = 1;
 const HANDLE_PX = 4;
 const TITLE_ROW_PX = 26;
 const STRIP = BORDER_PX + HANDLE_PX + TITLE_ROW_PX;
+/** The title row's measured height, read live. */
+let titleRowPx = TITLE_ROW_PX;
+/** One drawn terminal row plus the terminal area's bottom padding (`pb-1`). */
+const ROW_PX = 15 + 4;
 
 /** The canvas's boxes, located from the dock's Hide button and the reply box,
  *  with their heights installed. */
@@ -278,11 +305,12 @@ function layout() {
   define(dock, "offsetHeight", dockBox);
   define(dock, "clientHeight", () => dockBox() - BORDER_PX);
   define(handle, "offsetHeight", () => HANDLE_PX);
-  define(row, "offsetHeight", () => TITLE_ROW_PX);
+  define(row, "offsetHeight", () => titleRowPx);
   return {
     area,
     dock,
     handle,
+    row,
     landing: row.firstElementChild as HTMLElement,
     ...measureConversation(pane),
   };
@@ -337,7 +365,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   unmockedCommands.length = 0;
   geo = { ...LONG_REPLY };
+  titleRowPx = TITLE_ROW_PX;
   term.mounts = 0;
+  term.cellPx = 15;
   focusReqs.attached = true;
   focusReqs.armed.clear();
   RecordingResizeObserver.made = [];
@@ -805,6 +835,445 @@ describe("the terminal dock yields down to its header strip", () => {
       window.removeEventListener("error", errors);
     }
     expect(errors).not.toHaveBeenCalled();
+  });
+});
+
+describe("the hidden terminal stays out of reach", () => {
+  /** The long reply's floor: its bar above the transcript's minimum. */
+  const FLOOR = 282 + TRANSCRIPT_MIN_PX;
+  const terminalBox = () => terminalStub().parentElement as HTMLElement;
+  const isInert = (el: Element) => el.closest("[inert]") !== null;
+  const header = () => [
+    screen.getByRole("button", { name: "Hide terminal" }),
+    screen.getByRole("button", { name: "Restart the shell" }),
+  ];
+  /** Leaves `room` past the conversation's floor for the dock. */
+  const roomOf = (l: Canvas, room: number) => {
+    geo.area = FLOOR + room;
+    fire(l.area);
+  };
+  const toggle = () =>
+    fireEvent.click(screen.getByTitle("Toggle the terminal"));
+  const blur = () => act(() => (document.activeElement as HTMLElement).blur());
+
+  it.each([
+    ["at the strip", STRIP],
+    ["one pixel past the strip", STRIP + 1],
+    ["a pixel short of a row past the strip", STRIP + ROW_PX - 1],
+  ])(
+    "keeps the terminal inert and gives each gesture's focus to the title row %s",
+    (_case, room) => {
+      const { l } = openCanvas();
+      prefer(l, 400);
+      roomOf(l, room);
+      expect(shown(l)).toBe(`${room}px`);
+      expect(terminalBox()).toHaveAttribute("inert");
+      for (const button of header()) expect(isInert(button)).toBe(false);
+      expect(l.landing.closest("[inert]")).toBeNull();
+
+      // A reopen.
+      blur();
+      toggle();
+      toggle();
+      expect(shown(l)).toBe(`${room}px`);
+      expect(l.landing).toHaveFocus();
+
+      // A Restart, which mounts a new view.
+      blur();
+      vi.mocked(requestTerminalFocus).mockClear();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Restart the shell" }),
+      );
+      expect(term.mounts).toBe(2);
+      expect(l.landing).toHaveFocus();
+      expect(terminalBox()).toHaveAttribute("inert");
+      expect(requestTerminalFocus).not.toHaveBeenCalled();
+      expect(terminalStub()).not.toHaveFocus();
+    },
+  );
+
+  it.each([
+    ["one row past the strip", STRIP + ROW_PX],
+    ["the minimum", 120],
+    ["a tall dock", 400],
+  ])(
+    "leaves the terminal operable and focuses it on a reopen with %s",
+    (_case, room) => {
+      const { l } = openCanvas();
+      prefer(l, 400);
+      roomOf(l, room);
+      expect(shown(l)).toBe(`${room}px`);
+      expect(terminalBox()).not.toHaveAttribute("inert");
+      expect(isInert(terminalStub())).toBe(false);
+
+      toggle();
+      blur();
+      vi.mocked(requestTerminalFocus).mockClear();
+      toggle();
+      expect(requestTerminalFocus).toHaveBeenCalledTimes(1);
+      expect(terminalStub()).toHaveFocus();
+    },
+  );
+
+  it("falls back to the font's row height before the view draws a row", () => {
+    term.cellPx = null;
+    const { l } = openCanvas();
+    prefer(l, 400);
+    roomOf(l, STRIP + ROW_PX);
+    expect(terminalBox()).toHaveAttribute("inert");
+    roomOf(l, STRIP + 40);
+    expect(terminalBox()).not.toHaveAttribute("inert");
+  });
+
+  it("makes the whole dock inert while closed, and operable when reopened with room", () => {
+    const { l } = openCanvas();
+    prefer(l, 400);
+    expect(l.dock).not.toHaveAttribute("inert");
+    fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
+    expect(shown(l)).toBe("0px");
+    expect(l.dock).toHaveAttribute("inert");
+    for (const button of header()) expect(isInert(button)).toBe(true);
+    expect(isInert(terminalStub())).toBe(true);
+
+    toggle();
+    expect(shown(l)).toBe("400px");
+    expect(l.dock).not.toHaveAttribute("inert");
+    expect(isInert(terminalStub())).toBe(false);
+
+    // Reopened at the strip, only the terminal stays inert.
+    fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
+    roomOf(l, STRIP);
+    toggle();
+    expect(l.dock).not.toHaveAttribute("inert");
+    expect(terminalBox()).toHaveAttribute("inert");
+    for (const button of header()) expect(isInert(button)).toBe(false);
+  });
+
+  it.each([
+    ["landed from the terminal", "terminal"],
+    ["in the reply box", "reply"],
+    ["on the page", "page"],
+  ] as const)(
+    "growing back from the strip restores the terminal and moves no focus (%s)",
+    (_case, where) => {
+      const { l } = openCanvas();
+      prefer(l, 400);
+      blur();
+      if (where === "terminal") act(() => terminalStub().focus());
+      if (where === "reply") act(() => reply().focus());
+      roomOf(l, STRIP);
+      expect(terminalBox()).toHaveAttribute("inert");
+      const focused = document.activeElement;
+      const expected = {
+        terminal: l.landing,
+        reply: reply(),
+        page: document.body,
+      };
+      expect(focused).toBe(expected[where]);
+
+      vi.mocked(requestTerminalFocus).mockClear();
+      roomOf(l, 900);
+      expect(shown(l)).toBe("400px");
+      expect(terminalBox()).not.toHaveAttribute("inert");
+      expect(document.activeElement).toBe(focused);
+      expect(requestTerminalFocus).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["Hide, focused and pressed", "hide"],
+    ["the terminal", "terminal"],
+    ["the title row's landing spot", "landing"],
+  ] as const)(
+    "closing with focus on %s gives it to the Terminal toggle",
+    (_case, where) => {
+      const { l } = openCanvas();
+      prefer(l, 400);
+      const hide = screen.getByRole("button", { name: "Hide terminal" });
+      const target = { hide, terminal: terminalStub(), landing: l.landing };
+      act(() => target[where].focus());
+      expect(target[where]).toHaveFocus();
+      // The hotkey's route closes the dock without moving focus first.
+      if (where === "hide") fireEvent.click(hide);
+      else toggle();
+      expect(shown(l)).toBe("0px");
+      expect(screen.getByTitle("Toggle the terminal")).toHaveFocus();
+    },
+  );
+
+  it("closing leaves focus outside the dock where it is", () => {
+    const { l } = openCanvas();
+    prefer(l, 400);
+    act(() => reply().focus());
+    toggle();
+    expect(shown(l)).toBe("0px");
+    expect(reply()).toHaveFocus();
+
+    // Reopening moves nothing beyond the gesture's own focus.
+    act(() => reply().focus());
+    focusReqs.attached = false;
+    toggle();
+    expect(reply()).toHaveFocus();
+  });
+
+  /** Draws the view's first row after the dock's last measure. */
+  const drawRow = (cellPx: number) => {
+    const rows = document.createElement("div");
+    rows.className = "xterm-rows";
+    const row = document.createElement("div");
+    row.style.height = `${cellPx}px`;
+    rows.append(row);
+    terminalStub().append(rows);
+  };
+
+  it.each([
+    [
+      "a row taller than the fallback, with room for the fallback",
+      25,
+      22,
+      "landing",
+    ],
+    ["a row of 19 px, with 18 px of room", 15, ROW_PX - 1, "landing"],
+    [
+      "a row shorter than the fallback, with room for it",
+      15,
+      ROW_PX + 1,
+      "terminal",
+    ],
+  ] as const)(
+    "a reopen reads %s drawn since the last measure",
+    (_case, cellPx, past, lands) => {
+      term.cellPx = null;
+      const { l } = openCanvas();
+      prefer(l, 400);
+      fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
+      roomOf(l, STRIP + past);
+      drawRow(cellPx);
+      blur();
+      vi.mocked(requestTerminalFocus).mockClear();
+
+      toggle();
+      expect(shown(l)).toBe(`${STRIP + past}px`);
+      if (lands === "landing") {
+        expect(l.landing).toHaveFocus();
+        expect(requestTerminalFocus).not.toHaveBeenCalled();
+        expect(terminalBox()).toHaveAttribute("inert");
+      } else {
+        expect(terminalStub()).toHaveFocus();
+        expect(terminalBox()).not.toHaveAttribute("inert");
+      }
+    },
+  );
+
+  it("keeps focus in a terminal whose late row still fits when the dock shrinks", () => {
+    term.cellPx = null;
+    const { l } = openCanvas();
+    prefer(l, 400);
+    roomOf(l, 400);
+    drawRow(15);
+    act(() => terminalStub().focus());
+    // The reply bar grows: the dock shrinks with no measure of its own, to
+    // room for the drawn row though not for the fallback the last one held.
+    const room = STRIP + ROW_PX + 1;
+    geo.natural = 282 + 400 - room;
+    geo.barBox = geo.natural;
+    fire(l.body);
+    expect(shown(l)).toBe(`${room}px`);
+    expect(terminalStub()).toHaveFocus();
+    expect(terminalBox()).not.toHaveAttribute("inert");
+  });
+
+  it("re-measures the strip when the title row's height changes", () => {
+    const { l } = openCanvas();
+    prefer(l, 400);
+    roomOf(l, 10);
+    expect(shown(l)).toBe(`${STRIP}px`);
+
+    titleRowPx = 40;
+    fire(l.row);
+    expect(shown(l)).toBe(`${BORDER_PX + HANDLE_PX + 40}px`);
+
+    titleRowPx = TITLE_ROW_PX;
+    fire(l.row);
+    expect(shown(l)).toBe(`${STRIP}px`);
+  });
+});
+
+describe("a container's published ports", () => {
+  const CONTAINER = {
+    ...SESSION,
+    isolation: "container",
+  } as unknown as AgentSession;
+  const SEVEN = [
+    "3000:3000",
+    "5173:5173",
+    "8080:80",
+    "8443:443",
+    "5432:5432",
+    "6379:6379",
+    "9229:9229",
+  ];
+
+  /** SessionView over the container session with its shell launched. */
+  function openContainer(ports: string[]) {
+    useSessionsStore.setState({ sessions: [CONTAINER] });
+    mount(<SessionView repoPath={REPO} />);
+    act(() => launchSessionShell(CONTAINER, ports));
+    const l = layout();
+    settle(l);
+    return l;
+  }
+
+  /** The label as a browser exposes it: its name from its content, and its
+   *  title as the description (Chromium and WebKit, measured in Chromium). */
+  const labelPorts = (l: Canvas) => ({
+    name: l.landing.textContent,
+    description: l.landing.getAttribute("title"),
+  });
+
+  it.each([
+    ["a host session", () => openCanvas().l, "Terminal· worktree"],
+    [
+      "a container with no ports",
+      () => openContainer([]),
+      "Terminal· container",
+    ],
+  ])("names no ports for %s", (_case, open, name) => {
+    const l = open();
+    expect(labelPorts(l)).toEqual({ name, description: null });
+    expect(l.row.querySelector("[title^='Published ports']")).toBeNull();
+    expect(l.row).not.toHaveTextContent("Published ports");
+  });
+
+  it("names one port on the label and in the inline list", () => {
+    const l = openContainer(["3000:3000"]);
+    expect(labelPorts(l)).toEqual({
+      name: "Terminal· container",
+      description: "Published ports: 3000:3000",
+    });
+    const span = screen.getByText("3000:3000");
+    expect(l.row).toContainElement(span);
+    expect(span).toHaveAttribute("title", "Published ports: 3000:3000");
+  });
+
+  it("folds seven ports into the label below the list's width, and keeps the reply bar's room with Find open", () => {
+    const l = openContainer(SEVEN);
+    const list = SEVEN.join(" ");
+    // At every width the label carries the list once, in its title (its
+    // description), never in its name; the inline list shows only once the row
+    // has room for it.
+    expect(labelPorts(l)).toEqual({
+      name: "Terminal· container",
+      description: `Published ports: ${list}`,
+    });
+    expect(l.row).toHaveClass("@container/dock-title");
+    const span = screen.getByText(list);
+    expect(span).toHaveTextContent(list);
+    expect(span).toHaveAttribute("title", `Published ports: ${list}`);
+    expect(span).toHaveAttribute("aria-hidden", "true");
+    expect(span).toHaveClass(
+      "hidden",
+      "@min-[22rem]/dock-title:block",
+      "min-w-0",
+      "truncate",
+    );
+    // The label beside it never wraps, and the controls never shrink.
+    expect(l.landing).toHaveClass("shrink-0", "whitespace-nowrap");
+    for (const name of [
+      "Restart or reconnect the shell",
+      "Stop",
+      "Hide terminal",
+    ])
+      expect(screen.getByRole("button", { name })).toHaveClass("shrink-0");
+
+    // jsdom wraps nothing: the row's one-line height is modeled, and the strip
+    // measured from it is the one-line strip.
+    prefer(l, 400);
+    geo.rest = 36;
+    geo.area = 120 + geo.rest + TRANSCRIPT_MIN_PX;
+    settle(l);
+    expect(shown(l)).toBe(`${STRIP}px`);
+    const barRoom =
+      geo.area - Number.parseFloat(shown(l)) - geo.rest - TRANSCRIPT_MIN_PX;
+    expect(barRoom).toBeGreaterThanOrEqual(LAST_ROW_PX);
+    expect(l.bar).toContainElement(
+      screen.getByRole("button", { name: "Send" }),
+    );
+  });
+
+  it.each([
+    ["Stop itself", "stop"],
+    ["the terminal", "terminal"],
+  ] as const)(
+    "a Stop with focus on %s gives it to the header's Terminal trigger",
+    (_case, where) => {
+      openContainer(SEVEN);
+      const stop = screen.getByRole("button", { name: "Stop" });
+      act(() => (where === "stop" ? stop : terminalStub()).focus());
+      fireEvent.click(stop);
+      expect(
+        screen.queryByRole("button", { name: "Hide terminal" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByTitle("Open a terminal in the session's container"),
+      ).toHaveFocus();
+    },
+  );
+
+  it("a Stop leaves focus outside the dock where it is", () => {
+    openContainer(SEVEN);
+    act(() => reply().focus());
+    // The press runs with focus elsewhere, as a click that doesn't take it.
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    expect(
+      screen.queryByRole("button", { name: "Hide terminal" }),
+    ).not.toBeInTheDocument();
+    expect(reply()).toHaveFocus();
+  });
+});
+
+describe("toasts over the reply bar", () => {
+  const FLOOR = 282 + TRANSCRIPT_MIN_PX;
+  /** Whether the bar's latest render asks toasts to clear it. */
+  const lifted = (l: Canvas) =>
+    vi
+      .mocked(useToastClearance)
+      .mock.calls.filter(([ref]) => ref.current === l.bar)
+      .at(-1)?.[1];
+
+  it("clear the bar while the dock is closed or shorter than the toasts' lane", () => {
+    const { l } = openCanvas();
+    prefer(l, 400);
+    expect(lifted(l)).toBe(false);
+
+    geo.area = FLOOR + TOAST_LANE_PX;
+    fire(l.area);
+    expect(shown(l)).toBe(`${TOAST_LANE_PX}px`);
+    expect(lifted(l)).toBe(false);
+
+    geo.area = FLOOR + TOAST_LANE_PX - 1;
+    fire(l.area);
+    expect(lifted(l)).toBe(true);
+
+    geo.area = 900;
+    fire(l.area);
+    expect(shown(l)).toBe("400px");
+    expect(lifted(l)).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
+    expect(lifted(l)).toBe(true);
+    fireEvent.click(screen.getByTitle("Toggle the terminal"));
+    expect(lifted(l)).toBe(false);
+
+    // Closed while compact: the bar keeps its clearance, and a reopen at the
+    // same height takes it up again.
+    geo.area = FLOOR + STRIP;
+    fire(l.area);
+    expect(lifted(l)).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
+    expect(lifted(l)).toBe(true);
+    fireEvent.click(screen.getByTitle("Toggle the terminal"));
+    expect(lifted(l)).toBe(true);
   });
 });
 

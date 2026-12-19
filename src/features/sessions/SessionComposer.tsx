@@ -32,6 +32,7 @@ import {
   type SlashCommand,
 } from "@/lib/ai/slash";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { fitTextareaHeight } from "@/lib/fit-textarea-height";
 import { useAgentCommands, useTrackedFiles } from "@/lib/git/queries";
 import { quickTransition } from "@/lib/motion";
 import { asMcpServerArray } from "@/lib/settings/api";
@@ -532,23 +533,10 @@ export function SessionComposer({
     }
   };
 
-  // Auto-grow the textarea with its content up to ~10 lines, then scroll. Done
-  // in JS (not CSS `field-sizing`) so growth is reliable across every webview we
-  // ship on — WebView2, WKWebView, WebKitGTK — not only the ones with the new
-  // CSS property.
+  // Auto-grow the textarea with its content up to ~10 lines, then scroll.
   // biome-ignore lint/correctness/useExhaustiveDependencies: resize on draft change
   useLayoutEffect(() => {
-    const ta = ref.current;
-    if (!ta) return;
-    // Collapsing the field to measure it shrinks every scrolling ancestor's
-    // content, and the browser clamps their scroll (a short window scrolls the
-    // Agent view): put each back before anything paints.
-    const kept: [Element, number][] = [];
-    for (let p = ta.parentElement; p; p = p.parentElement)
-      if (p.scrollTop > 0) kept.push([p, p.scrollTop]);
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`;
-    for (const [p, top] of kept) p.scrollTop = top;
+    if (ref.current) fitTextareaHeight(ref.current, 160);
   }, [draft]);
 
   // `@file` mentions: list the worktree's tracked files (or the repo's, before a

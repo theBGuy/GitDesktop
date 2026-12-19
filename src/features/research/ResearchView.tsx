@@ -43,6 +43,7 @@ import {
 import { type AgentKind, defaultAgentKind } from "@/lib/ai/agent";
 import { formatUsd } from "@/lib/ai/cost";
 import { copyText } from "@/lib/clipboard";
+import { fitTextareaHeight } from "@/lib/fit-textarea-height";
 import { eventToBinding, formatBinding } from "@/lib/hotkeys/binding";
 import { useSettings } from "@/lib/settings/queries";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
@@ -781,14 +782,10 @@ function ResearchFollowUp({ run }: { run: ResearchRun }) {
     clearResearchFollowUpDraft(run.id);
   };
 
-  // Auto-grow the textarea with its content (JS, not CSS field-sizing, for webview
-  // portability — see SessionComposer).
+  // Auto-grow the textarea with its content, then scroll.
   // biome-ignore lint/correctness/useExhaustiveDependencies: resize on text change
   useLayoutEffect(() => {
-    const ta = ref.current;
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(ta.scrollHeight, 120)}px`;
+    if (ref.current) fitTextareaHeight(ref.current, 120);
   }, [text]);
 
   return (

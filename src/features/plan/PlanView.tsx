@@ -26,6 +26,7 @@ import { useSessionsStore } from "@/features/sessions/store";
 import { type AgentKind, defaultAgentKind } from "@/lib/ai/agent";
 import { formatUsd } from "@/lib/ai/cost";
 import { extractPlanQuestions } from "@/lib/ai/prompt";
+import { fitTextareaHeight } from "@/lib/fit-textarea-height";
 import { forgeFeatureReady, useForgeStatus } from "@/lib/git/queries";
 import { eventToBinding, formatBinding } from "@/lib/hotkeys/binding";
 import { useSettings } from "@/lib/settings/queries";
@@ -543,14 +544,10 @@ function PlanFollowUp({ run }: { run: PlanRun }) {
     setText("");
   };
 
-  // Auto-grow the textarea with its content (JS, not CSS field-sizing, for webview
-  // portability — see SessionComposer).
+  // Auto-grow the textarea with its content, then scroll.
   // biome-ignore lint/correctness/useExhaustiveDependencies: resize on text change
   useLayoutEffect(() => {
-    const ta = ref.current;
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(ta.scrollHeight, 120)}px`;
+    if (ref.current) fitTextareaHeight(ref.current, 120);
   }, [text]);
 
   return (

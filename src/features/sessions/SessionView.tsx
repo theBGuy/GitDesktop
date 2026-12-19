@@ -6,7 +6,7 @@ import {
   TreeStructureIcon,
   UsersThreeIcon,
 } from "@phosphor-icons/react";
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { usePanelPortalContainer } from "@/components/panel-portal";
 import { Button } from "@/components/ui/button";
@@ -98,6 +98,16 @@ function SessionCanvas({
   const [conversationFloor, setConversationFloor] = useState<number | null>(
     null,
   );
+  // The open dock is short enough that the reply bar sits in the toasts' lane.
+  const [dockCompact, setDockCompact] = useState(false);
+  // The header's Terminal control (the toggle, or the container's launch
+  // trigger once its shell is gone), which takes focus the dock held when it
+  // closed or went away.
+  const terminalToggleRef = useRef<HTMLButtonElement>(null);
+  const dockAreaRef = useRef<HTMLDivElement>(null);
+  // Set by a Stop pressed with focus in the dock, consumed once the dock has
+  // unmounted: its root leaving the DOM drops that focus to the page.
+  const stopFocusPending = useRef(false);
   const openLocalPrCreate = useUiStore((s) => s.openLocalPrCreate);
   const portalContainer = usePanelPortalContainer();
   // Integrated terminal state + actions (dock visibility, launch, the container
@@ -114,6 +124,20 @@ function SessionCanvas({
     stopTerminal,
     toggleTerminal,
   } = useSessionTerminal(session);
+  const focusTerminalControl = () =>
+    terminalToggleRef.current?.focus({ preventScroll: true });
+  // Read before the stop: once the shell's record drops, the dock unmounts.
+  const stopFromDock = () => {
+    const dock = dockAreaRef.current?.querySelector("[data-terminal-dock]");
+    stopFocusPending.current =
+      launch !== null && dock?.contains(document.activeElement) === true;
+    stopTerminal();
+  };
+  useLayoutEffect(() => {
+    if (launch !== null || !stopFocusPending.current) return;
+    stopFocusPending.current = false;
+    focusTerminalControl();
+  });
 
   const kept = session.kept;
   const hasCommits = kept || session.headHash !== session.base;
@@ -329,6 +353,7 @@ function SessionCanvas({
               onOpenChange={setLaunchPopoverOpen}
             >
               <Popover.Trigger
+                ref={terminalToggleRef}
                 render={
                   <Button
                     size="xs"
@@ -378,6 +403,7 @@ function SessionCanvas({
             </Popover.Root>
           ) : (
             <Button
+              ref={terminalToggleRef}
               size="xs"
               variant={terminalOpen ? "secondary" : "ghost"}
               onClick={toggleTerminal}
@@ -391,13 +417,14 @@ function SessionCanvas({
       </div>
 
       {/* The box the column and the dock share: the dock measures it. */}
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div ref={dockAreaRef} className="flex min-h-0 flex-1 flex-col">
         <div className="flex min-h-0 flex-1 flex-col">
           {segment === "conversation" ? (
             <SessionConversation
               session={session}
               repoPath={repoPath}
               terminalOpen={terminalOpen}
+              dockCompact={dockCompact}
               onFloorChange={setConversationFloor}
             />
           ) : (
@@ -413,8 +440,10 @@ function SessionCanvas({
           onOpenChange={setTerminalOpen}
           launch={launch}
           onRestart={restartTerminal}
-          onStop={stopTerminal}
+          onStop={stopFromDock}
           reserve={conversationFloor ?? TRANSCRIPT_MIN_PX}
+          onCompactChange={setDockCompact}
+          onCloseFocus={focusTerminalControl}
         />
       </div>
 

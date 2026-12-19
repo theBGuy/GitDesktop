@@ -419,7 +419,7 @@ function listAnchor(field: HTMLElement) {
   return { anchor, place };
 }
 
-/** Gives `span` a 80 px box holding `scrollWidth` px of content. */
+/** Gives `span` an 80 px box holding `scrollWidth` px of content. */
 function clipTo(span: Element, scrollWidth: number) {
   Object.defineProperty(span, "scrollWidth", {
     configurable: true,
@@ -458,6 +458,49 @@ function expectPathClipTitle(path: HTMLElement, full: string) {
     if (titled) expect(path).toHaveAttribute("title", full);
     else expect(path).not.toHaveAttribute("title");
   }
+}
+
+/** A browser's view of a scroller around an auto-growing field: while the
+ *  field is collapsed to `height: auto` to measure it, the content shortens to
+ *  `collapsedHeight`, and the next layout clamps the scroll for good (jsdom
+ *  lays nothing out). Reading the field's scrollHeight lays out, as a
+ *  browser's does, and answers `fieldHeight`. */
+function clampOnCollapse(
+  box: HTMLElement,
+  field: HTMLElement,
+  geometry: {
+    clientHeight: number;
+    scrollHeight: number;
+    collapsedHeight: number;
+    fieldHeight: number;
+  },
+) {
+  const { clientHeight, fieldHeight } = geometry;
+  const scrollHeight = () =>
+    field.style.height === "auto"
+      ? geometry.collapsedHeight
+      : geometry.scrollHeight;
+  let top = 0;
+  const layout = () => {
+    top = Math.min(top, scrollHeight() - clientHeight);
+  };
+  Object.defineProperty(box, "scrollTop", {
+    configurable: true,
+    get: () => {
+      layout();
+      return top;
+    },
+    set: (v: number) => {
+      top = Math.min(v, scrollHeight() - clientHeight);
+    },
+  });
+  Object.defineProperty(field, "scrollHeight", {
+    configurable: true,
+    get: () => {
+      layout();
+      return fieldHeight;
+    },
+  });
 }
 
 /** An open list's painted box, read from its inline style: an above list is
@@ -715,30 +758,11 @@ describe("composer lists beside a tall composer", () => {
     );
     const box = view.el as HTMLElement;
     const field = textbox("Describe a task for the agent");
-    // A browser's view: the collapsed field shortens the content, and the next
-    // layout clamps the scroll for good (jsdom lays nothing out).
-    const clientHeight = 294;
-    const scrollHeight = () => (field.style.height === "auto" ? 294 : 316);
-    let top = 0;
-    const layout = () => {
-      top = Math.min(top, scrollHeight() - clientHeight);
-    };
-    Object.defineProperty(box, "scrollTop", {
-      configurable: true,
-      get: () => {
-        layout();
-        return top;
-      },
-      set: (v: number) => {
-        top = Math.min(v, scrollHeight() - clientHeight);
-      },
-    });
-    Object.defineProperty(field, "scrollHeight", {
-      configurable: true,
-      get: () => {
-        layout();
-        return 36;
-      },
+    clampOnCollapse(box, field, {
+      clientHeight: 294,
+      scrollHeight: 316,
+      collapsedHeight: 294,
+      fieldHeight: 36,
     });
     box.scrollTop = 22;
     await user.click(field);
@@ -962,22 +986,7 @@ describe("composer lists beside a tall composer", () => {
       expect(badge).toHaveClass("shrink-0");
     }
     // The full name rides a hover title only while it is clipped.
-    const clip = (scrollWidth: number) => {
-      Object.defineProperty(name, "scrollWidth", {
-        configurable: true,
-        value: scrollWidth,
-      });
-      Object.defineProperty(name, "clientWidth", {
-        configurable: true,
-        value: 80,
-      });
-    };
-    clip(80);
-    fireEvent.mouseEnter(name);
-    expect(name).not.toHaveAttribute("title");
-    clip(200);
-    fireEvent.mouseEnter(name);
-    expect(name).toHaveAttribute("title", name.textContent);
+    expectClipTitle(name);
     await user.clear(field);
     await user.type(field, "@");
     const files = await screen.findByRole("listbox", {
@@ -1585,6 +1594,51 @@ describe("docked follow-up stacks", () => {
       );
     },
   );
+
+  /** The stack scrolled down to Send, and a draft taller than the cap: the
+   *  collapse to measure the field would clamp the stack's scroll. */
+  const STACK_GEOMETRY = {
+    clientHeight: 200,
+    scrollHeight: 401,
+    collapsedHeight: 317,
+    fieldHeight: 300,
+  };
+
+  it("typing in the research follow-up keeps a scrolled stack where it is", async () => {
+    const user = userEvent.setup();
+    setResearchFollowUpDraft(RUN.id, { text: LONG_DRAFT });
+    useResearchStore.setState({ runs: [RUN], activeResearchId: "a" });
+    mount(<ResearchView />);
+    const field = textbox("Continue the research");
+    const { stack } = expectDockedStack(field);
+    clampOnCollapse(stack, field, STACK_GEOMETRY);
+    stack.scrollTop = 201;
+    await user.click(field);
+    await user.keyboard("a");
+    expect((field as HTMLTextAreaElement).value).toHaveLength(
+      LONG_DRAFT.length + 1,
+    );
+    expect(field.style.height).toBe("120px");
+    expect(stack.scrollTop).toBe(201);
+  });
+
+  it("typing in the plan follow-up keeps a scrolled stack where it is", async () => {
+    const user = userEvent.setup();
+    usePlanStore.setState({ runs: [PLAN], activePlanId: PLAN.id });
+    mount(<PlanView repoPath={REPO} />);
+    const field = textbox("Refine the plan");
+    fireEvent.change(field, { target: { value: LONG_DRAFT } });
+    const { stack } = expectDockedStack(field);
+    clampOnCollapse(stack, field, STACK_GEOMETRY);
+    stack.scrollTop = 201;
+    await user.click(field);
+    await user.keyboard("a");
+    expect((field as HTMLTextAreaElement).value).toHaveLength(
+      LONG_DRAFT.length + 1,
+    );
+    expect(field.style.height).toBe("120px");
+    expect(stack.scrollTop).toBe(201);
+  });
 
   it("the read-only plan's View session row wraps its buttons", async () => {
     useSessionsStore.setState({ sessions: [SESSION] });
