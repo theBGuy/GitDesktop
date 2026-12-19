@@ -11,12 +11,29 @@ export const GUTTER_DIGITS_VAR = "--gd-diff-digits";
  *  it on the `@@` row so the header text never runs under the buttons. */
 export const HUNK_RESERVE_VAR = "--gd-hunk-reserve";
 
-/** Digits of the largest line number, from the inputs the library measures
- *  its own gutter with; never below one. */
+/** Digits of the largest line number the view can render, never below one: the
+ *  largest old or new number held in the built unified rows. The rows hold every
+ *  line the view can number in any expansion state (expanding only unhides
+ *  them), so they bound it exactly, past the file's own length too (a
+ *  zero-context replacement numbers its old side beyond it); a row count would
+ *  overstate it. Before the rows are built, the file's line count stands in.
+ *  One pass over the rows, per build. */
 export function gutterDigits(
-  file: Pick<DiffFile, "unifiedLineLength" | "fileLineLength">,
+  file: Pick<
+    DiffFile,
+    "unifiedLineLength" | "fileLineLength" | "getUnifiedLine"
+  >,
 ): number {
-  const largest = Math.max(file.unifiedLineLength, file.fileLineLength);
+  let largest = 0;
+  for (let i = 0; i < file.unifiedLineLength; i++) {
+    const row = file.getUnifiedLine(i);
+    largest = Math.max(
+      largest,
+      row?.oldLineNumber ?? 0,
+      row?.newLineNumber ?? 0,
+    );
+  }
+  if (file.unifiedLineLength === 0) largest = file.fileLineLength;
   return Math.max(1, String(Math.max(0, largest)).length);
 }
 

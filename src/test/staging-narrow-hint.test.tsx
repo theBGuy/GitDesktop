@@ -71,10 +71,13 @@ function renderViewer({
     isBinary: false,
     isTruncated: false,
   });
+  // Staged diffs read HEAD against the index (`:0`); unstaged ones read the
+  // index against the worktree (`null`).
+  const oldRev = staged ? "HEAD" : ":0";
   vi.mocked(gitFileBase64).mockImplementation(
     async (_repo, rev) =>
       ({
-        base64: btoa(rev === "HEAD" ? OLD : NEW),
+        base64: btoa(rev === oldRev ? OLD : NEW),
         mime: null,
         tooLarge: false,
       }) as FileBytes,
@@ -118,6 +121,14 @@ const isSink = (el: Element | null) =>
   el?.matches('span.sr-only[tabindex="-1"]') === true;
 const nextFrame = () =>
   act(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
+/** Waits for More's popup and for Base UI's initial focus to land inside it,
+ *  so an Escape after it exercises a real focus return. */
+async function focusInDialog() {
+  const dialog = await screen.findByRole("dialog");
+  await waitFor(() =>
+    expect(dialog.contains(document.activeElement)).toBe(true),
+  );
+}
 
 describe("line-staging hint in a narrow pane", () => {
   it("shows the full text once, the short sentence and a More button", async () => {
@@ -126,6 +137,16 @@ describe("line-staging hint in a narrow pane", () => {
     expect(screen.getAllByText(FULL)).toHaveLength(1);
     const wide = screen.getByText(FULL);
     expect(wide.classList.contains("@max-[28rem]/staging-pane:hidden")).toBe(
+      true,
+    );
+    // The condensed line shows exactly where the full text hides, under a
+    // container the pane really declares.
+    const condensed = trigger.parentElement as HTMLElement;
+    expect(
+      condensed.closest('[class~="@container/staging-pane"]'),
+    ).not.toBeNull();
+    expect(condensed.classList.contains("hidden")).toBe(true);
+    expect(condensed.classList.contains("@max-[28rem]/staging-pane:flex")).toBe(
       true,
     );
     expect(
@@ -144,6 +165,8 @@ describe("line-staging hint in a narrow pane", () => {
     await waitFor(() =>
       expect(dialog.contains(document.activeElement)).toBe(true),
     );
+    // The focus rescue finds the closing popup through this id.
+    expect((await more()).getAttribute("aria-controls")).toBe(dialog.id);
   });
 
   it("returns focus to a laid-out More on Escape", async () => {
@@ -155,7 +178,7 @@ describe("line-staging hint in a narrow pane", () => {
       get: () => document.body,
     });
     await user.click(trigger);
-    await screen.findByRole("dialog");
+    await focusInDialog();
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await nextFrame();
@@ -168,7 +191,7 @@ describe("line-staging hint in a narrow pane", () => {
     const trigger = await more();
     const landing = trigger.parentElement?.parentElement;
     await user.click(trigger);
-    await screen.findByRole("dialog");
+    await focusInDialog();
     await user.keyboard("{Escape}");
     await waitFor(() => expect(document.activeElement).toBe(landing));
     expect(landing?.getAttribute("tabindex")).toBe("-1");
@@ -179,7 +202,11 @@ describe("line-staging hint in a narrow pane", () => {
     await more();
     const button = dismiss();
     expect(button.getAttribute("title")).toBe("Don't show again");
-    expect(button.querySelector("svg")).not.toBeNull();
+    // The icon shows exactly where the text goes sr-only.
+    expect(button.querySelector("svg")).toHaveClass(
+      "hidden",
+      "@max-[28rem]/staging-pane:block",
+    );
     const text = Array.from(button.querySelectorAll("span")).find(
       (s) => s.textContent === "Don't show again",
     );
@@ -337,7 +364,11 @@ describe("line-selection row in a narrow pane", () => {
     const clear = screen.getByRole("button", { name: "Clear" });
     expect(clear.getAttribute("title")).toBe("Clear selection");
     expect(clear.hasAttribute("aria-keyshortcuts")).toBe(false);
-    expect(clear.querySelector("svg")).not.toBeNull();
+    // The icon shows exactly where the text goes sr-only.
+    expect(clear.querySelector("svg")).toHaveClass(
+      "hidden",
+      "@max-[28rem]/staging-pane:block",
+    );
     expect(clear.classList.contains("@max-[28rem]/staging-pane:w-6")).toBe(
       true,
     );

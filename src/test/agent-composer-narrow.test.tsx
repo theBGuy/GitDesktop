@@ -8,7 +8,12 @@ import {
   ResearchComposer,
   ResearchView,
 } from "@/features/research/ResearchView";
-import { type ResearchRun, useResearchStore } from "@/features/research/store";
+import {
+  clearResearchFollowUpDraft,
+  type ResearchRun,
+  setResearchFollowUpDraft,
+  useResearchStore,
+} from "@/features/research/store";
 import { SessionActivation } from "@/features/sessions/SessionActivation";
 import { SessionComposer } from "@/features/sessions/SessionComposer";
 import { type AgentSession, useSessionsStore } from "@/features/sessions/store";
@@ -220,6 +225,7 @@ beforeEach(() => {
   useSessionsStore.setState(useSessionsStore.getInitialState(), true);
   useSessionsStore.setState({ start, startEnsemble });
   useResearchStore.setState({ runs: [], activeResearchId: null });
+  clearResearchFollowUpDraft(RUN.id);
 });
 
 afterAll(() => {
@@ -251,6 +257,7 @@ describe("session composer fold", () => {
     expectSessionFold("task", "Send");
     await user.clear(field);
     await user.type(field, "/");
+    await screen.findByRole("listbox", { name: "Slash commands" });
     expectSessionFold("task", "Send");
   });
 
@@ -334,6 +341,18 @@ describe("session composer fold", () => {
   });
 });
 
+/** The intro's scroll region centers safely: a taller folded toolbar can't
+ *  push its heading above the scroll origin. */
+function expectSafeIntro() {
+  const regions = screen
+    .getAllByRole("heading", { level: 2 })
+    .map((h) => h.closest(".overflow-y-auto"))
+    .filter((r) => r !== null);
+  expect(regions).toHaveLength(1);
+  expect(regions[0]).toHaveClass("justify-center-safe");
+  expect(regions[0]).not.toHaveClass("justify-center");
+}
+
 describe("plan and research composer folds", () => {
   it("the plan toolbar groups Agent then Agent model under the 35rem fold, its hint on the composer's width", async () => {
     mount(
@@ -342,6 +361,7 @@ describe("plan and research composer folds", () => {
         seed={{ repoPath: REPO, issueTitle: "Rate limit the client" }}
       />,
     );
+    expectSafeIntro();
     const field = textbox("Describe a task to plan");
     const toolbar = expectBoxAndToolbar(field);
     const group = toolbar.firstElementChild as HTMLElement;
@@ -375,6 +395,7 @@ describe("plan and research composer folds", () => {
           seed={{ repoPath: REPO, topic: "Caching", depth }}
         />,
       );
+      expectSafeIntro();
       const field = textbox("Describe a topic to research");
       const toolbar = expectBoxAndToolbar(field);
       const group = toolbar.firstElementChild as HTMLElement;
@@ -417,12 +438,16 @@ describe("plan and research composer folds", () => {
   ] as const)(
     "the research follow-up groups intent and the agent label, the model box outside (%s)",
     async (_state, generating) => {
+      // While generating, the draft has text, so only the generation can
+      // hold Send.
+      if (generating) setResearchFollowUpDraft(RUN.id, { text: "Dig deeper" });
       useResearchStore.setState({
         runs: [{ ...RUN, generating }],
         activeResearchId: "a",
       });
       mount(<ResearchView />);
       const field = textbox("Continue the research");
+      expect(field).toHaveValue(generating ? "Dig deeper" : "");
       const toolbar = expectBoxAndToolbar(field);
       const group = toolbar.firstElementChild as HTMLElement;
       expect(group).toHaveClass("@max-[30rem]/composer:basis-full");
@@ -455,6 +480,7 @@ describe("plan and research composer folds", () => {
 describe("mode strip", () => {
   it("shortens two tab labels under its own container query while every name stays the full label", async () => {
     mount(<SessionActivation repoPath={REPO} />);
+    expectSafeIntro();
     const list = screen.getByRole("tablist");
     expect(list.closest(".\\@container\\/agent-modes")).not.toBeNull();
     expect(list.getAttribute("class") ?? "").not.toContain("agent-modes");

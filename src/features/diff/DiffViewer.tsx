@@ -2087,11 +2087,14 @@ function HunkActionButtons({
         onClick={fire(staged ? "unstage" : "stage")}
       >
         {/* One button at every width: the full label stays in the tree whole,
-            and a narrow pane shows the short one as an aria-hidden copy. */}
+            and a narrow pane shows the short one as an aria-hidden copy. The
+            copy hides from 28rem up and takes no base display class: in the
+            extend row the library's unlayered `.diff-tailwindcss-wrapper
+            .hidden` would beat any layered variant that shows it. */}
         <span className="@max-[28rem]/staging-pane:sr-only">
           {staged ? "Unstage hunk" : "Stage hunk"}
         </span>
-        <span aria-hidden className="hidden @max-[28rem]/staging-pane:inline">
+        <span aria-hidden className="@min-[28rem]/staging-pane:hidden">
           {staged ? "Unstage" : "Stage"}
         </span>
       </DisabledReasonButton>

@@ -13,6 +13,7 @@ import {
   type PublishProvider,
   PublishRepoControl,
 } from "@/features/repository/PublishRepoControl";
+import { RepoHeader } from "@/features/repository/RepoHeader";
 import { SyncControls } from "@/features/repository/SyncControls";
 import {
   forgeDetectForkPrForBranch,
@@ -75,6 +76,51 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   peekRepoIdentity: (path: string) => `${path}/.git`,
   repoIdentityStrict: (path: string) => Promise.resolve(`${path}/.git`),
+}));
+
+// The header's other children read stores and commands this file doesn't
+// serve; stubbed, the header around SyncControls is the real one.
+vi.mock("@/features/repository/RepoSwitcher", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/repository/RepoSwitcher")
+  >()),
+  RepoSwitcher: () => null,
+}));
+vi.mock("@/features/repository/RepositoryMenu", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/repository/RepositoryMenu")
+  >()),
+  RepositoryMenu: () => null,
+}));
+vi.mock("@/features/repository/BranchSwitcher", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/repository/BranchSwitcher")
+  >()),
+  BranchSwitcher: () => null,
+}));
+vi.mock("@/features/actions/BranchCiBadge", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/actions/BranchCiBadge")
+  >()),
+  BranchCiBadge: () => null,
+}));
+vi.mock("@/features/actions/BranchJiraBadge", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/actions/BranchJiraBadge")
+  >()),
+  BranchJiraBadge: () => null,
+}));
+vi.mock("@/features/activity/ActivityDock", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/activity/ActivityDock")
+  >()),
+  ActivityDock: () => null,
+}));
+vi.mock("@/features/updates/useUpdateCheck", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/updates/useUpdateCheck")
+  >()),
+  useUpdateCheck: () => ({ data: undefined }),
 }));
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
@@ -216,6 +262,24 @@ describe("the header's Publish control folds to its icon", () => {
     expect(caret).toHaveClass(FOLD);
   });
 
+  it("folds under the container the repository header declares", async () => {
+    setProviders(ONE);
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <RepoHeader repoPath={REPO} />
+      </QueryClientProvider>,
+    );
+    const button = await settledTrigger();
+    expect(labelSpan(button)).toHaveClass(FOLD);
+    expect(button.closest('[class~="@container/repo-header"]')?.tagName).toBe(
+      "HEADER",
+    );
+  });
+
   it("two or more providers: a named, titled menu trigger whose menu keeps its width", async () => {
     setProviders(THREE);
     const { user } = renderHeader();
@@ -228,9 +292,11 @@ describe("the header's Publish control folds to its icon", () => {
     expect(trigger).toHaveAttribute("aria-label", "Publish repository…");
     expect(trigger).toHaveAttribute("title", "Publish repository…");
     expect(labelSpan(trigger)).toHaveClass(FOLD);
-    const caret = [...trigger.querySelectorAll("svg")].at(-1) as SVGElement;
-    expect(caret.getAttribute("class") ?? "").not.toContain(FOLD);
-    expect(caret.getAttribute("class") ?? "").not.toContain("invisible");
+    // The real caret is the trailing icon; it never folds away.
+    const caret = trigger.querySelector('svg[data-icon="inline-end"]');
+    expect(caret).not.toBeNull();
+    expect(caret?.getAttribute("class") ?? "").not.toContain(FOLD);
+    expect(caret?.getAttribute("class") ?? "").not.toContain("invisible");
 
     for (const key of ["{Enter}", " ", "{ArrowDown}"]) {
       trigger.blur();
@@ -306,6 +372,10 @@ describe("the header's Publish control folds to its icon", () => {
       expect(button).not.toHaveAttribute("title");
       expect(labelSpan(button)).toHaveTextContent("Publishing…");
       expect(labelSpan(button)).toHaveClass(FOLD);
+      // Folded, the spinner stands in for the hidden label.
+      const spinner = button.querySelector('svg[data-icon="inline-start"]');
+      expect(spinner).toHaveClass("animate-spin");
+      expect(spinner?.getAttribute("class") ?? "").not.toContain(FOLD);
       // Held, it stays a tab stop, so keyboard users reach the reason.
       (document.activeElement as HTMLElement | null)?.blur();
       await user.tab();

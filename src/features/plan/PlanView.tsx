@@ -157,7 +157,7 @@ export function PlanComposer({
     // Docked like the Delegate panel: intro floats above, the composer is pinned
     // to the bottom edge so its toolbar holds steady as the textarea grows.
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto p-6 text-center">
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-y-auto p-6 text-center">
         <div className="flex max-w-md flex-col gap-2">
           <h2 className="text-base font-medium text-balance">
             Plan a task, grounded in your code

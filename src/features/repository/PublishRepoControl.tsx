@@ -95,8 +95,9 @@ export function usePublishProviders(
  * disabled → single settle; the dropdown arm is its own trigger and remounts.
  * While the repo has a publish in flight, from any host, whichever arm shows
  * holds as a spinning "Publishing…" carrying the publish as its reason.
- * `reserveCaret` gives every arm the dropdown's width (an invisible caret where
- * no real one shows), for a host whose neighbours must not move.
+ * `reserveCaret` gives every arm the dropdown's width while unfolded (an
+ * invisible caret where no real one shows), for a host whose neighbours must
+ * not move; folded, the invisible caret goes and the dropdown keeps its own.
  * `foldClassName`, the header host's alone, hides the label and the invisible
  * caret under that host's container breakpoint, leaving an icon button on the
  * same element; the label names the button through `aria-label`, since

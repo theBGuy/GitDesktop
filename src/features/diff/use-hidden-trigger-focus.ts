@@ -10,9 +10,13 @@ import { type RefObject, useLayoutEffect, useRef } from "react";
  * `returnFocusIfTriggerHidden` from the close arm of `onOpenChange`: it catches
  * exactly that case — `offsetParent === null` means the wrapper really went
  * away — and leaves the normal return-to-trigger alone at wider widths.
- * It moves only focus that was lost with the popup (on `<body>`, detached,
- * where it sat at the close, or inside the wrapper or landing spot), never
- * focus the user moved elsewhere after the close (an outside press).
+ * At the frame it moves focus only when focus is lost: on nothing or `<body>`,
+ * detached, inside the hidden wrapper, on the landing spot itself, or inside
+ * the closing popup (still mounted while it animates out). Focus on any other
+ * connected element stays put, a sibling control inside the landing spot too.
+ * The popup is the element the wrapper's trigger names in `aria-controls`
+ * (Base UI's PopoverTrigger), read at the close while the trigger still
+ * carries it.
  */
 export function useHiddenTriggerFocus(): {
   wrapRef: RefObject<HTMLSpanElement | null>;
@@ -22,18 +26,24 @@ export function useHiddenTriggerFocus(): {
   const wrapRef = useRef<HTMLSpanElement>(null);
   const controlsRef = useRef<HTMLSpanElement>(null);
   const returnFocusIfTriggerHidden = () => {
-    const atClose = document.activeElement;
+    const popupId =
+      wrapRef.current
+        ?.querySelector("[aria-controls]")
+        ?.getAttribute("aria-controls") ?? null;
     requestAnimationFrame(() => {
-      if (wrapRef.current?.offsetParent !== null) return;
+      const wrap = wrapRef.current;
+      if (wrap?.offsetParent !== null) return;
+      const landing = controlsRef.current;
       const active = document.activeElement;
+      const popup = popupId ? document.getElementById(popupId) : null;
       const lost =
         active === null ||
         active === document.body ||
-        active === atClose ||
         !active.isConnected ||
-        wrapRef.current.contains(active) ||
-        controlsRef.current?.contains(active) === true;
-      if (lost) controlsRef.current?.focus();
+        wrap.contains(active) ||
+        active === landing ||
+        popup?.contains(active) === true;
+      if (lost) landing?.focus();
     });
   };
   return { wrapRef, controlsRef, returnFocusIfTriggerHidden };

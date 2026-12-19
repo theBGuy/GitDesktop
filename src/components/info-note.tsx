@@ -33,7 +33,10 @@ export function InfoNote({
         className={cn("size-3.5 shrink-0", reserve && "invisible")}
       />
       <span
-        className={cn("min-w-0 flex-1 leading-snug", reserve && "invisible")}
+        className={cn(
+          "min-w-0 flex-1 leading-snug wrap-break-word",
+          reserve && "invisible",
+        )}
       >
         {children}
       </span>

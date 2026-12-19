@@ -9,10 +9,9 @@ import {
 
 const CSS = readFileSync(join(process.cwd(), "src", "App.css"), "utf8");
 
-/** The container name App.css queries: the rows root class's `/name`. */
-const CONTAINER = DIFF_ROWS_ROOT_CLASS.slice(
-  DIFF_ROWS_ROOT_CLASS.indexOf("/") + 1,
-);
+/** The container name App.css queries, spelled out: a broken rows root class
+ *  can't pass by deriving it. */
+const CONTAINER = "diff-rows";
 const RESERVE_ROW = /tr\.diff-line-hunk td:last-child/;
 const STAGING_SCOPE = "[data-staging-diff]";
 const ONE_LINE =
@@ -64,6 +63,24 @@ function parseRules(css: string): Rule[] {
   return rules;
 }
 
+/** A selector list's members, split on the commas outside parentheses. */
+function selectorList(selector: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < selector.length; i++) {
+    const c = selector[i];
+    if (c === "(") depth++;
+    else if (c === ")") depth--;
+    else if (c === "," && depth === 0) {
+      out.push(selector.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  out.push(selector.slice(start).trim());
+  return out;
+}
+
 /** Named violations of the narrow-diff rules in a stylesheet's text. */
 function narrowCssViolations(css: string): string[] {
   const out: string[] = [];
@@ -71,7 +88,11 @@ function narrowCssViolations(css: string): string[] {
   const reserves = rules.filter(
     (r) => RESERVE_ROW.test(r.selector) && r.decls.has("padding-right"),
   );
-  if (reserves.some((r) => !r.selector.includes(STAGING_SCOPE)))
+  if (
+    reserves.some((r) =>
+      selectorList(r.selector).some((s) => !s.includes(STAGING_SCOPE)),
+    )
+  )
     out.push("hunk reserve without the staging scope");
   const scoped = reserves.filter(
     (r) =>
@@ -107,17 +128,37 @@ function narrowCssViolations(css: string): string[] {
       out.push("gutter rule is not !important");
     if (!value.includes(`var(${GUTTER_DIGITS_VAR},`))
       out.push(`gutter rule does not read ${GUTTER_DIGITS_VAR}`);
+    // The whole width: one `ch` per digit plus the cell's 10px of padding. The
+    // spaces around `+` are calc syntax, so whitespace runs collapse, never vanish.
+    const calc = value
+      .replace(/\s*!important$/, "")
+      .replace(/\s+/g, " ")
+      .replace(/\(\s|\s\)/g, (m) => m.trim());
+    if (calc !== `calc(var(${GUTTER_DIGITS_VAR}, 4) * 1ch + 10px)`)
+      out.push("gutter width is not digits x 1ch + 10px");
   }
   return out;
 }
 
 describe("App.css narrow diff rules", () => {
+  it("queries the container the rows root class declares", () => {
+    expect(DIFF_ROWS_ROOT_CLASS).toBe(`@container/${CONTAINER}`);
+  });
+
   it("holds on the shipped stylesheet", () => {
     expect(narrowCssViolations(CSS)).toEqual([]);
   });
 
   it("fails an unscoped reserve on the hunk row", () => {
     const css = `${CSS}\n.diff-tailwindcss-wrapper tr.diff-line-hunk td:last-child {\n  padding-right: 9rem;\n}\n`;
+    expect(narrowCssViolations(css)).toEqual([
+      "hunk reserve without the staging scope",
+    ]);
+  });
+
+  it("fails a reserve listed beside an unscoped selector", () => {
+    const row = ".diff-tailwindcss-wrapper tr.diff-line-hunk td:last-child";
+    const css = `${CSS}\n${STAGING_SCOPE} ${row},\n${row} {\n  padding-right: 9rem;\n}\n`;
     expect(narrowCssViolations(css)).toEqual([
       "hunk reserve without the staging scope",
     ]);
@@ -138,6 +179,14 @@ describe("App.css narrow diff rules", () => {
       CSS.slice(end);
     expect(css).not.toBe(CSS);
     expect(narrowCssViolations(css)).toEqual(["gutter rule is not !important"]);
+  });
+
+  it("fails a gutter width without its padding allowance", () => {
+    const css = CSS.replace(/1ch\s*\+\s*10px/, "1ch");
+    expect(css).not.toBe(CSS);
+    expect(narrowCssViolations(css)).toEqual([
+      "gutter width is not digits x 1ch + 10px",
+    ]);
   });
 
   it("fails a gutter rule outside the diff-rows query", () => {

@@ -62,9 +62,9 @@ export const COMPOSER_CONTAINER_CLASS = "@container/composer";
 export const COMPOSER_TOOLBAR_CLASS =
   "flex flex-wrap items-center gap-x-2 gap-y-1.5 border-t pt-2";
 
-// Fixed thresholds (the widest line each row can show) rather than intrinsic
-// wrapping, so the line count depends on width alone: a longer agent label or
-// the Options badge never adds a line under the pointer.
+// Fixed thresholds (the widest line each row can show) decide when a row folds,
+// so a longer agent label or the Options badge never folds it. Inside a folded
+// row the items still wrap by their own widths, so a label change can add a line.
 export const COMPOSER_PICKERS_CLASS: Record<ComposerFold, string> = {
   task: "flex min-w-0 items-center gap-2 @max-[35rem]/composer:basis-full @max-[35rem]/composer:flex-wrap @max-[35rem]/composer:gap-y-1.5",
   reply:

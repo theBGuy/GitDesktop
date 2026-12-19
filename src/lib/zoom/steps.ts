@@ -8,10 +8,11 @@ export const ZOOM_STEPS: readonly number[] = [
 export const ZOOM_DEFAULT = 1;
 export const ZOOM_MIN = 0.8;
 export const ZOOM_HARD_MAX = 2;
-/** The smallest viewport (CSS px at 100%) every surface still lays out in,
- *  measured; the window floor scales with the zoom from this. The repo header
- *  sets the width: a CI or a Jira badge plus counts needs 592, and each badge
- *  adds 34, so both need 626 (CDP width search, DPR 1, 2026-12-18). */
+/** The smallest viewport (CSS px at 100%) every surface still lays out in;
+ *  the window floor scales with the zoom from this. The repo header sets the
+ *  width: 592 for a CI or a Jira badge plus counts, and 34 per badge, were
+ *  measured (CDP width search, DPR 1, 2026-12-18); 626, both badges, is
+ *  derived from them. */
 const ZOOM_LAYOUT_FLOOR = { width: 626, height: 500 } as const;
 
 /** tauri.conf.json's minWidth/minHeight, which no zoom level goes below. */

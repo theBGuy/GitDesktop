@@ -1,17 +1,11 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
-import {
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DiffViewer } from "@/features/diff/DiffViewer";
 import {
-  DIFF_ROWS_ROOT_CLASS,
   GUTTER_DIGITS_VAR,
   HUNK_RESERVE_VAR,
 } from "@/features/diff/narrow-rows";
@@ -42,8 +36,6 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   loadSettings: vi.fn(),
 }));
 
-beforeAll(stubCanvas);
-
 const HEAD =
   "diff --git a/x b/x\nindex 1111aaa..2222bbb 100644\n--- a/x\n+++ b/x\n";
 /** Two hunks past line one: each `@@` row hosts its buttons in an overlay. */
@@ -52,6 +44,9 @@ const TWO_HUNKS =
   "@@ -20,3 +20,3 @@ fn two\n l20\n-l21\n+L21\n l22\n";
 /** One hunk on line one: the pane-top bar holds its buttons, no overlay. */
 const FIRST_LINE = `${HEAD}@@ -1 +1 @@\n-target\n+other\n`;
+/** One hunk past line one: an overlay until the gap above it is expanded,
+ *  which moves its buttons into the inline extend row. */
+const ONE_HUNK = `${HEAD}@@ -5,3 +5,3 @@ fn one\n l5\n-l6\n+L6\n l7\n`;
 
 const fileOf = (n: number, at: (i: number) => string) =>
   `${Array.from({ length: n }, (_, i) => at(i + 1)).join("\n")}\n`;
@@ -62,14 +57,68 @@ const SIDES = {
     new: fileOf(25, (i) => (i === 6 || i === 21 ? `L${i}` : `l${i}`)),
   },
   [FIRST_LINE]: { old: "target\n", new: "other\n" },
+  [ONE_HUNK]: {
+    old: fileOf(10, (i) => `l${i}`),
+    new: fileOf(10, (i) => (i === 6 ? `L${i}` : `l${i}`)),
+  },
 };
+
+/** The classes @git-diff-view's unlayered stylesheet gives a display under
+ *  `.diff-tailwindcss-wrapper`: inside the library's rows they beat any layered
+ *  utility, so a label shown by a variant must carry none of them. */
+const LIBRARY_DISPLAY = (() => {
+  const css = readFileSync(
+    join(
+      process.cwd(),
+      "node_modules/@git-diff-view/react/styles/diff-view.css",
+    ),
+    "utf8",
+  );
+  const names = new Set<string>();
+  for (const [, selectors, body] of css.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
+    if (!/(^|;)\s*display\s*:/.test(body)) continue;
+    for (const one of selectors.split(",")) {
+      const m = /^\.diff-tailwindcss-wrapper\s+\.([\w-]+)$/.exec(one.trim());
+      if (m) names.add(m[1]);
+    }
+  }
+  return names;
+})();
+
+/** The short label's class names that the library also gives a display. */
+const libraryDisplayClasses = (span: Element) =>
+  Array.from(span.classList).filter((c) => LIBRARY_DISPLAY.has(c));
+
+const expands = () =>
+  document.querySelectorAll<HTMLElement>('[title^="Expand"]');
+
+/** Reports the staging container 300px wide and the overlay 130.4px in. */
+function measureOverlay() {
+  const real = Element.prototype.getBoundingClientRect;
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      const rect = real.call(this);
+      const { x, y, top, bottom, left, right, width, height } = rect;
+      const box = { x, y, top, bottom, left, right, width, height };
+      const toJSON = () => box;
+      if (this.hasAttribute("data-staging-diff"))
+        return { ...box, right: 300, toJSON } as DOMRect;
+      if (this.hasAttribute("data-hunk-overlay"))
+        return { ...box, left: 130.4, toJSON } as DOMRect;
+      return rect;
+    },
+  );
+}
 
 function renderViewer(text: string, staged = false) {
   const sides = SIDES[text];
+  // Staged diffs read HEAD against the index (`:0`); unstaged ones read the
+  // index against the worktree (`null`).
+  const oldRev = staged ? "HEAD" : ":0";
   vi.mocked(gitFileBase64).mockImplementation(
     async (_repo, rev) =>
       ({
-        base64: btoa(rev === "HEAD" ? sides.old : sides.new),
+        base64: btoa(rev === oldRev ? sides.old : sides.new),
         mime: null,
         tooLarge: false,
       }) as FileBytes,
@@ -104,6 +153,7 @@ function renderViewer(text: string, staged = false) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  stubCanvas();
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(gitBlobSizes).mockResolvedValue({ oldSize: 7, newSize: 7 });
 });
@@ -125,7 +175,7 @@ describe("staging view in a narrow pane", () => {
     const root = view?.closest<HTMLElement>("[data-diff-rows]");
     expect(root).toBeTruthy();
     expect(root?.parentElement).toBe(staging);
-    expect(root?.classList.contains(DIFF_ROWS_ROOT_CLASS)).toBe(true);
+    expect(root?.classList.contains("@container/diff-rows")).toBe(true);
     expect(root?.style.getPropertyValue(GUTTER_DIGITS_VAR)).toBe("2");
   });
 
@@ -153,6 +203,10 @@ describe("staging view in a narrow pane", () => {
     expect(stage.length).toBe(discard.length);
     expect(screen.queryByRole("button", { name: /Unstage/ })).toBeNull();
     for (const button of stage) {
+      // The width queries below name a container the pane really declares.
+      expect(
+        button.closest('[class~="@container/staging-pane"]'),
+      ).not.toBeNull();
       const [full, short] = Array.from(button.querySelectorAll("span"));
       expect(full.textContent).toBe("Stage hunk");
       expect(full.classList.contains("@max-[28rem]/staging-pane:sr-only")).toBe(
@@ -160,8 +214,7 @@ describe("staging view in a narrow pane", () => {
       );
       expect(short.textContent).toBe("Stage");
       expect(short.getAttribute("aria-hidden")).toBe("true");
-      expect(short.classList.contains("hidden")).toBe(true);
-      expect(short.classList.contains("@max-[28rem]/staging-pane:inline")).toBe(
+      expect(short.classList.contains("@min-[28rem]/staging-pane:hidden")).toBe(
         true,
       );
     }
@@ -177,21 +230,32 @@ describe("staging view in a narrow pane", () => {
     expect(screen.queryByRole("button", { name: "Discard…" })).toBeNull();
   });
 
+  for (const staged of [false, true]) {
+    const label = staged ? "Unstage hunk" : "Stage hunk";
+    it(`shows the short label of an inline ${label} button inside the library's rows`, async () => {
+      expect(LIBRARY_DISPLAY.has("hidden")).toBe(true);
+      renderViewer(ONE_HUNK, staged);
+      await waitFor(() => expect(expands().length).toBeGreaterThan(0), {
+        timeout: 10_000,
+      });
+      const user = userEvent.setup();
+      for (let i = 0; i < 20 && expands().length > 0; i++)
+        await user.click(expands()[0]);
+      const inline = await waitFor(() => {
+        const found = screen
+          .getAllByRole("button", { name: label })
+          .find((b) => b.closest(".diff-tailwindcss-wrapper") !== null);
+        expect(found).toBeTruthy();
+        return found as HTMLElement;
+      });
+      const short = inline.querySelector("span[aria-hidden]");
+      expect(short?.textContent).toBe(staged ? "Unstage" : "Stage");
+      expect(libraryDisplayClasses(short as Element)).toEqual([]);
+    });
+  }
+
   it("reserves the measured room of the row-hosted overlay", async () => {
-    const real = Element.prototype.getBoundingClientRect;
-    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
-      function (this: Element) {
-        const rect = real.call(this);
-        const { x, y, top, bottom, left, right, width, height } = rect;
-        const box = { x, y, top, bottom, left, right, width, height };
-        const toJSON = () => box;
-        if (this.hasAttribute("data-staging-diff"))
-          return { ...box, right: 300, toJSON } as DOMRect;
-        if (this.hasAttribute("data-hunk-overlay"))
-          return { ...box, left: 130.4, toJSON } as DOMRect;
-        return rect;
-      },
-    );
+    measureOverlay();
     renderViewer(TWO_HUNKS);
     await screen.findAllByRole("button", { name: "Stage hunk" });
     expect(document.querySelector("[data-hunk-overlay]")).not.toBeNull();
@@ -208,6 +272,27 @@ describe("staging view in a narrow pane", () => {
     expect(document.querySelector("[data-hunk-overlay]")).toBeNull();
     expect(stagingContainer()?.style.getPropertyValue(HUNK_RESERVE_VAR)).toBe(
       "",
+    );
+  });
+
+  it("drops the reserve once the overlay's buttons move inline", async () => {
+    measureOverlay();
+    renderViewer(ONE_HUNK);
+    await waitFor(() =>
+      expect(stagingContainer()?.style.getPropertyValue(HUNK_RESERVE_VAR)).toBe(
+        "178px",
+      ),
+    );
+    const staging = stagingContainer();
+    const user = userEvent.setup();
+    for (let i = 0; i < 20 && expands().length > 0; i++)
+      await user.click(expands()[0]);
+    await waitFor(() =>
+      expect(document.querySelector("[data-hunk-overlay]")).toBeNull(),
+    );
+    expect(stagingContainer()).toBe(staging);
+    await waitFor(() =>
+      expect(staging?.style.getPropertyValue(HUNK_RESERVE_VAR)).toBe(""),
     );
   });
 });
