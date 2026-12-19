@@ -3,42 +3,7 @@
 // Node's type stripping: every import here must stay type-only and every path
 // relative (stripping erases types but resolves no bundler aliases), or the
 // tests stop resolving.
-import type { Branch } from "../git/types";
 import type { AutomationRunResult } from "./results";
-
-/**
- * Whether the local `base`/`head` refs can stand in for the provider's PR diff.
- * A stale-but-present local ref returns a clean but WRONG diff, so the answer is
- * false for everything unverifiable: no head sha, no local head branch, a head
- * that moved, or a base whose own upstream tracking can't vouch for it.
- * `sameSha` is injected because its home (`./sync`) reaches Tauri — tolerating
- * short-vs-full shas is the caller's contract, not this predicate's.
- *
- * `headSha`, `base` and `head` are three adjacent strings — a swapped call site
- * compiles, so keep the argument order matched against the runner's call.
- */
-export function localRefsFresh(
-  tips: Record<string, string>,
-  branches: Branch[],
-  headSha: string,
-  base: string,
-  head: string,
-  sameSha: (a: string, b: string) => boolean,
-): boolean {
-  if (!headSha) return false;
-  // Own keys only: a head named like an `Object.prototype` key must not read an
-  // inherited member as its tip.
-  const tip: unknown = Object.hasOwn(tips, head) ? tips[head] : undefined;
-  if (typeof tip !== "string" || !tip || !sameSha(tip, headSha)) return false;
-  const baseBranch = branches.find((b) => b.name === base);
-  return (
-    baseBranch !== undefined &&
-    baseBranch.upstream !== null &&
-    !baseBranch.upstreamGone &&
-    baseBranch.upstreamAhead === 0 &&
-    baseBranch.upstreamBehind === 0
-  );
-}
 
 /** Shape-guard one record out of untrusted store JSON: a hand-edited (or older)
  *  `automation-results.json` reaches the dialog verbatim, so a malformed record is

@@ -1,3 +1,4 @@
+import { renderHook } from "@testing-library/react";
 import { toast } from "sonner";
 import {
   afterAll,
@@ -16,6 +17,7 @@ import {
   runCliStream,
 } from "@/lib/ai/stream";
 import type { AiSettings } from "@/lib/ai/types";
+import { updateAutomationActivity } from "@/lib/automations/history";
 import {
   type AutomationRunResult,
   useAutomationResults,
@@ -33,6 +35,8 @@ import {
   forgePrHeadProof,
   forgePrView,
   gitBranchDiff,
+  gitBranches,
+  gitBranchTips,
   gitReviewWorktree,
 } from "@/lib/git/api";
 import type { ForgeStatus, PrDetails } from "@/lib/git/types";
@@ -42,6 +46,11 @@ import type { PersistedReview } from "@/lib/pulls/reviews-history";
 import { listReviews, saveReview } from "@/lib/pulls/reviews-history";
 import { queryClient } from "@/lib/query-client";
 import { useConfirm } from "@/lib/stores/confirm";
+import {
+  cancelReview,
+  REVIEW_DIFF_UNPROVEN,
+  useReviewTasks,
+} from "@/lib/stores/reviews";
 import { unmockedCommands } from "./setup";
 
 // An automated CLI review whose run sent warnings: every delivery arm discloses
@@ -104,9 +113,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgePrComment: vi.fn(async () => ({ failedAttachments: [] })),
   forgePrExternalReviews: async () => [],
   readRepoInstructions: async () => null,
-  gitBranchTips: async (_repo: string, heads: string[]) =>
-    heads.includes("lp-head") ? { "lp-head": LOCAL_HEAD } : {},
-  gitBranches: async () => [],
+  gitBranchTips: vi.fn(),
+  gitBranches: vi.fn(),
   gitBranchDiff: vi.fn(async () => ({
     text: "diff --git a/f b/f\n+x\n",
     truncated: false,
@@ -174,8 +182,8 @@ vi.mock("@/lib/automations/store", async (importOriginal) => {
   };
 });
 vi.mock("@/lib/automations/history", () => ({
-  recordAutomationActivity: async () => "entry",
-  updateAutomationActivity: async () => undefined,
+  recordAutomationActivity: vi.fn(async () => "entry"),
+  updateAutomationActivity: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/stores/reviews", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/stores/reviews")>()),
@@ -261,6 +269,22 @@ const PR_VIEW = {
   commitsUnknown: false,
 } as unknown as PrDetails;
 
+/** The tail of the toast a review skipped for a replaced head shows. */
+const HEAD_MOVED_TOAST =
+  "skipped — the pull request's head commit changed before it ran.";
+
+/** Waits until the history row's latest update records `code` for the general
+ *  review. */
+const historyRecords = (code: string) =>
+  vi.waitFor(() =>
+    expect(
+      vi
+        .mocked(updateAutomationActivity)
+        .mock.calls.at(-1)?.[2]
+        .find((o) => o.action === "general")?.code,
+    ).toBe(code),
+  );
+
 const addResult = vi.fn(async (_r: AutomationRunResult) => undefined);
 const WARNING_LINE = `_${REVIEWER_WARNINGS_LEAD}\`${FIRST} ${SECOND_SHOWN}\`_`;
 
@@ -342,6 +366,14 @@ beforeEach(() => {
   });
   vi.mocked(forgePrHeadProof).mockReset();
   vi.mocked(forgePrHeadProof).mockResolvedValue("proven");
+  vi.mocked(gitBranchTips).mockReset();
+  vi.mocked(gitBranchTips).mockImplementation(
+    async (_repo, heads): Promise<Record<string, string>> =>
+      heads.includes("lp-head") ? { "lp-head": LOCAL_HEAD } : {},
+  );
+  vi.mocked(gitBranches).mockReset();
+  vi.mocked(gitBranches).mockImplementation(async () => []);
+  vi.mocked(updateAutomationActivity).mockClear();
   for (const fn of [toast.success, toast.error, toast.info, toast.warning])
     vi.mocked(fn).mockClear();
   vi.mocked(forgePrComment).mockClear();
@@ -708,9 +740,7 @@ describe("an automated review that reads the repository", () => {
       });
     });
     for (const [message] of vi.mocked(toast.info).mock.calls)
-      expect(String(message)).toContain(
-        "skipped — its head commit changed while it loaded.",
-      );
+      expect(String(message)).toContain(HEAD_MOVED_TOAST);
     expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
     expect(toast.error).not.toHaveBeenCalled();
     expect(forgePrComment).not.toHaveBeenCalled();
@@ -719,6 +749,74 @@ describe("an automated review that reads the repository", () => {
     expect(
       h.commands.filter((c) => c === "release_automation_claim"),
     ).toHaveLength(2);
+  });
+
+  it("a remote pr-open whose fresh-looking local branch names a head the forge has replaced is skipped, reading no local diff", async () => {
+    vi.mocked(gitBranchDiff).mockClear();
+    vi.mocked(forgePrDiff).mockClear();
+    vi.mocked(gitBranchTips).mockResolvedValue({ feat: PR_HEAD });
+    vi.mocked(gitBranches).mockResolvedValue([
+      {
+        name: "main",
+        isCurrent: false,
+        upstream: "origin/main",
+        lastCommitDate: "2026-09-01T00:00:00Z",
+        archived: false,
+        upstreamAhead: 0,
+        upstreamBehind: 0,
+        upstreamGone: false,
+        upstreamRemote: "origin",
+      },
+    ] as unknown as Awaited<ReturnType<typeof gitBranches>>);
+    vi.mocked(forgePrView).mockResolvedValue({
+      ...PR_VIEW,
+      headSha: HEAD_TWO,
+    });
+    triggerAutomations({
+      ...openEvent("/r-open-stale-local", { type: "remote", number: 12 }),
+      headSha: PR_HEAD,
+    } as AutomationEvent);
+    await vi.waitFor(() => expect(toast.info).toHaveBeenCalled(), {
+      timeout: 4000,
+    });
+    expect(String(vi.mocked(toast.info).mock.calls[0]?.[0])).toContain(
+      HEAD_MOVED_TOAST,
+    );
+    await historyRecords("head-moved");
+    expect(gitBranchDiff).not.toHaveBeenCalled();
+    expect(forgePrView).toHaveBeenCalledTimes(2);
+    expect(forgePrDiffAt).not.toHaveBeenCalled();
+    expect(forgePrDiff).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(runAgentReview).not.toHaveBeenCalled();
+    expect(forgePrComment).not.toHaveBeenCalled();
+    expect(saveReview).not.toHaveBeenCalled();
+    expect(h.commands).toContain("release_automation_claim");
+  });
+
+  it("a remote pull request event naming no head keeps its full head when the moved re-read names only an abbreviated one", async () => {
+    vi.mocked(forgePrView)
+      .mockResolvedValueOnce(PR_VIEW)
+      .mockResolvedValue({
+        ...PR_VIEW,
+        headSha: HEAD_TWO.slice(0, 12),
+        commits: [],
+      });
+    vi.mocked(forgePrDiffAt)
+      .mockResolvedValueOnce({ diff: "", headProof: "moved" })
+      .mockResolvedValue({
+        diff: "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n",
+        headProof: "proven",
+      });
+    triggerAutomations(
+      openEvent("/r-open-moved-short", { type: "remote", number: 12 }),
+    );
+    await settled();
+    expect(
+      vi.mocked(forgePrDiffAt).mock.calls.map(([, , , pin]) => pin.head),
+    ).toEqual([PR_HEAD, PR_HEAD]);
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    expect(savedRecord().headSha).toBe(PR_HEAD);
   });
 
   describe("on a pr-sync event", () => {
@@ -790,7 +888,7 @@ describe("an automated review that reads the repository", () => {
         timeout: 4000,
       });
       expect(String(vi.mocked(toast.info).mock.calls[0]?.[0])).toContain(
-        "skipped — its head commit changed while it loaded.",
+        HEAD_MOVED_TOAST,
       );
       expect(forgePrView).toHaveBeenCalledTimes(2);
       expect(forgePrDiffAt).not.toHaveBeenCalled();
@@ -798,20 +896,170 @@ describe("an automated review that reads the repository", () => {
       expect(saveReview).not.toHaveBeenCalled();
     });
 
-    it("a pr-sync naming a full head whose pull request read fails pins that head against the event's base branch", async () => {
+    it("a pr-sync naming a full head whose pull request reads both fail stops with the read's error", async () => {
       vi.mocked(forgePrDiff).mockClear();
       vi.mocked(forgePrView).mockRejectedValue(new Error("offline"));
       triggerAutomations(syncEvent("/r-sync-unread", PR_HEAD));
+      expect(await failure()).toContain("offline");
+      expect(forgePrView).toHaveBeenCalledTimes(2);
+      expect(forgePrDiffAt).not.toHaveBeenCalled();
+      expect(forgePrDiff).not.toHaveBeenCalled();
+      expect(saveReview).not.toHaveBeenCalled();
+    });
+
+    /** Expects the run skipped for a replaced head, before reading any diff. */
+    async function skippedAsMoved() {
+      await vi.waitFor(() => expect(toast.info).toHaveBeenCalled(), {
+        timeout: 4000,
+      });
+      expect(String(vi.mocked(toast.info).mock.calls[0]?.[0])).toContain(
+        HEAD_MOVED_TOAST,
+      );
+      await historyRecords("head-moved");
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(runAgentReview).not.toHaveBeenCalled();
+      expect(forgePrDiffAt).not.toHaveBeenCalled();
+      expect(forgePrDiff).not.toHaveBeenCalled();
+      expect(forgePrComment).not.toHaveBeenCalled();
+      expect(saveReview).not.toHaveBeenCalled();
+      expect(h.commands).toContain("release_automation_claim");
+    }
+
+    it("a pr-sync naming a full head the forge has replaced on both reads is skipped", async () => {
+      vi.mocked(forgePrDiff).mockClear();
+      vi.mocked(forgePrView).mockResolvedValue({
+        ...PR_VIEW,
+        headSha: HEAD_TWO,
+      });
+      triggerAutomations(syncEvent("/r-sync-full-moved", PR_HEAD));
+      await skippedAsMoved();
+      expect(forgePrView).toHaveBeenCalledTimes(2);
+    });
+
+    it("a pr-sync naming a full head runs at it once a lagging read agrees", async () => {
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce({ ...PR_VIEW, headSha: HEAD_TWO })
+        .mockImplementation(async () => PR_VIEW);
+      triggerAutomations(syncEvent("/r-sync-full-lagging", PR_HEAD));
       await settled();
+      expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
       expect(forgePrDiffAt).toHaveBeenCalledWith(
-        "/r-sync-unread",
+        "/r-sync-full-lagging",
         12,
         "origin",
-        { head: PR_HEAD, baseRef: "main", baseSha: null },
+        expect.objectContaining({ head: PR_HEAD }),
       );
-      expect(forgePrDiff).not.toHaveBeenCalled();
       await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
       expect(savedRecord().headSha).toBe(PR_HEAD);
+    });
+
+    it("a pr-sync whose head check re-read fails stops with that read's error, never as a replaced head", async () => {
+      vi.mocked(forgePrDiff).mockClear();
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce({ ...PR_VIEW, headSha: HEAD_TWO })
+        .mockRejectedValue(new Error("forge offline"));
+      triggerAutomations(syncEvent("/r-sync-recheck-fails", PR_HEAD));
+      expect(await failure()).toContain("forge offline");
+      await historyRecords("failed");
+      expect(toast.info).not.toHaveBeenCalled();
+      expect(forgePrDiffAt).not.toHaveBeenCalled();
+      expect(forgePrDiff).not.toHaveBeenCalled();
+      expect(forgePrComment).not.toHaveBeenCalled();
+      expect(saveReview).not.toHaveBeenCalled();
+      expect(h.commands).toContain("release_automation_claim");
+    });
+
+    it("a pr-sync whose head check re-read names no head stops without a head to review", async () => {
+      vi.mocked(forgePrDiff).mockClear();
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce({ ...PR_VIEW, headSha: HEAD_TWO })
+        .mockResolvedValue({ ...PR_VIEW, headSha: null, commits: [] });
+      triggerAutomations(syncEvent("/r-sync-recheck-headless", PR_HEAD));
+      expect(await failure()).toContain(REVIEW_HEAD_UNKNOWN);
+      expect(toast.info).not.toHaveBeenCalled();
+      expect(forgePrDiffAt).not.toHaveBeenCalled();
+      expect(forgePrDiff).not.toHaveBeenCalled();
+    });
+
+    it("a pr-sync whose pinned diff no read proves twice fails and posts nothing", async () => {
+      vi.mocked(forgePrDiffAt).mockResolvedValue({
+        diff: "diff --git a/f b/f\n+x\n",
+        headProof: "unproven",
+      });
+      vi.mocked(forgePrHeadProof).mockRejectedValue(new Error("offline"));
+      triggerAutomations(syncEvent("/r-sync-unproven", PR_HEAD));
+      expect(await failure()).toContain(REVIEW_DIFF_UNPROVEN);
+      await historyRecords("failed");
+      expect(forgePrDiffAt).toHaveBeenCalledTimes(2);
+      expect(runAgentReview).not.toHaveBeenCalled();
+      expect(forgePrComment).not.toHaveBeenCalled();
+      expect(saveReview).not.toHaveBeenCalled();
+      expect(h.commands).toContain("release_automation_claim");
+    });
+
+    it("a pr-sync whose pull request moves is skipped when the re-read names another abbreviated head", async () => {
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce(PR_VIEW)
+        .mockResolvedValue({
+          ...PR_VIEW,
+          headSha: HEAD_TWO.slice(0, 12),
+          commits: [],
+        });
+      vi.mocked(forgePrDiffAt).mockResolvedValue({
+        diff: "",
+        headProof: "moved",
+      });
+      triggerAutomations(syncEvent("/r-sync-moved-short", PR_HEAD));
+      await vi.waitFor(() => expect(toast.info).toHaveBeenCalled(), {
+        timeout: 4000,
+      });
+      expect(String(vi.mocked(toast.info).mock.calls[0]?.[0])).toContain(
+        HEAD_MOVED_TOAST,
+      );
+      expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+      expect(runAgentReview).not.toHaveBeenCalled();
+      expect(forgePrComment).not.toHaveBeenCalled();
+      expect(saveReview).not.toHaveBeenCalled();
+      expect(h.commands).toContain("release_automation_claim");
+    });
+
+    it("a pr-sync naming its full head in capitals pins and checks out the lowercase head", async () => {
+      triggerAutomations(syncEvent("/r-sync-upper", PR_HEAD.toUpperCase()));
+      await settled();
+      expect(forgePrDiffAt).toHaveBeenCalledWith(
+        "/r-sync-upper",
+        12,
+        "origin",
+        expect.objectContaining({ head: PR_HEAD }),
+      );
+      expect(gitReviewWorktree).toHaveBeenCalledWith("/r-sync-upper", PR_HEAD);
+    });
+
+    it("a pr-sync cancelled during its head check's wait reads nothing more", async () => {
+      vi.mocked(forgePrView).mockResolvedValue({
+        ...PR_VIEW,
+        headSha: HEAD_TWO,
+      });
+      triggerAutomations(syncEvent("/r-sync-cancel", PR_HEAD));
+      await vi.waitFor(() => expect(forgePrView).toHaveBeenCalledTimes(1));
+      const tasks = renderHook(() => useReviewTasks()).result.current;
+      const key = tasks.find((t) => t.key.startsWith("auto:"))?.key;
+      if (!key) throw new Error("the automated run has no task row");
+      cancelReview(key);
+      await vi.waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(
+          "AI review cancelled.",
+          expect.anything(),
+        ),
+      );
+      await historyRecords("cancelled");
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      expect(forgePrView).toHaveBeenCalledTimes(1);
+      expect(forgePrDiffAt).not.toHaveBeenCalled();
+      expect(runAgentReview).not.toHaveBeenCalled();
+      expect(String(vi.mocked(toast.info).mock.calls)).not.toContain(
+        HEAD_MOVED_TOAST,
+      );
     });
 
     it.each([

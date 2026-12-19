@@ -2426,14 +2426,43 @@ one grep away on the named symbol. Grows via Conventions-sync.
   with no head stops with `REVIEW_HEAD_UNKNOWN` before anything is spawned
   (`streamAi` stops an HTTP review's tool loop the same way, and `startReview`
   stops an agentic or repository-reading run before its diff read).
-- **One review, one commit** — a review reads its head before its diff and
-  takes its diff, fork point, workspace, tools and saved record from that
+- **One review, one commit** — a review reads its head before its diff
+  and takes its diff, fork point, workspace and saved record from that
   commit: `startReview` reads it with `readReviewAt` and pins the view's
-  `loadDiff(at)`; a remote pinned read goes through `readPinnedForgeDiff`
-  (`src/lib/stores/reviews.ts`), never the shared `prDiffOptions` query, whose
-  settle gate answers moved for a second after a move; an automated pass shares
-  one `resolveSnapshot` read across its actions; a second move stops the run
-  with `REVIEW_HEAD_MOVING`.
+  `loadDiff(at)`; a remote PINNED read goes through `readPinnedForgeDiff`
+  (`src/lib/stores/reviews.ts`), never the shared `prDiffOptions`
+  query, whose settle gate answers moved for a second after a move;
+  an unproven pinned answer re-runs the diff read (and its proof read)
+  once after `waitPrDiffRecheck`, and a second unproven answer throws
+  `REVIEW_DIFF_UNPROVEN`, panel and automations alike. An automated pass shares
+  one `resolveSnapshot` read across its actions; `forgeSnapshot` compares every
+  event-named head, full or abbreviated, with a forge read (remote pr-open
+  included), rechecks once after `waitPrDiffRecheck` when that read disagrees,
+  fails or names no head, then skips a readable mismatch as head-moved, fails
+  the action with a failed recheck's error, or with `REVIEW_HEAD_UNKNOWN`
+  when the recheck names no head; in its moved retry a failed re-read keeps
+  the pin and the pinned read decides. A second move stops the run with
+  `REVIEW_HEAD_MOVING`. Not pinned: the forge PR tools (`pull_request_diff`,
+  `get_pull_request`, `list_pull_request_comments`) read the pull request by
+  number while the review runs; a run that reads the repository uses the live
+  checkout, uncommitted edits included, when `gitReviewWorktree` answers null
+  because it is already at the commit (`runCliStream`, `src/lib/ai/stream.ts`);
+  `startReview`'s diff-only run with no `readReviewAt` answer (its read
+  failed or named no full head) calls `loadDiff()` with no `at`, and
+  `remoteReviewDiff` then reads the shared `prDiffOptions` query unchecked
+  (`prDiffText` refuses only a moved entry); and the runner's two by-number
+  `forgePrDiff` arms (an event naming no head whose read fails or names no full
+  head, and an abbreviated event head the forge names only abbreviated) read
+  the diff unchecked.
+- **PR diff by file** — both `pull_request_diff` tools (the HTTP one in
+  `src/lib/ai/review-tools.ts`, the MCP one in
+  `src-tauri/src/mcp_server/read_forge.rs`) take an optional `path` and return
+  the sections it matches: its decoded new path (`sectionFilePath`), its
+  decoded old path (`sectionOldPath`, `src/lib/git/diff-split.ts`), or the
+  b-side name the prompt's truncation markers print (`headerNewPath`). The
+  Rust side ports those decoders, and both suites read one case file
+  (`src-tauri/src/mcp_server/pr_diff_path_cases.json`), so a change to a
+  decoder moves its twin and that file in the same change.
 - **Per-agent capabilities** — a new difference between agents is gated on a
   capability `Record` in `src/lib/ai/agent-capabilities.ts`, total over
   `AgentKind`, in place of a list of agent names or a `!== "codex"` test (the

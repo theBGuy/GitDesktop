@@ -982,7 +982,7 @@ export const capabilities: Capability[] = [
     group: "AI · generate & review",
     ai: true,
     label:
-      "Agentic review — reads past the prompt's diff cut, plus files, search & history, read-only (Codex and Antigravity reviews reach less)",
+      "Agentic review — pulls the diff file by file past the prompt's cut, plus files, search & history, read-only (Codex and Antigravity reviews reach less)",
   },
   {
     group: "AI · generate & review",

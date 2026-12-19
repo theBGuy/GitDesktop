@@ -28,6 +28,7 @@ import type { PrDetails } from "@/lib/git/types";
 import { saveReview } from "@/lib/pulls/reviews-history";
 import {
   cancelReview,
+  REVIEW_DIFF_UNPROVEN,
   REVIEW_HEAD_MOVING,
   type ReviewContext,
   type ReviewTarget,
@@ -701,15 +702,32 @@ describe("a review's commit snapshot", () => {
     expect((await saved())?.headSha).toBe(NEXT);
   });
 
-  it("a failed head proof keeps the first head", async () => {
+  it("a diff no read proves twice stops the review with a message", async () => {
     vi.mocked(forgePrView).mockResolvedValue(prAt(NEXT));
     vi.mocked(forgePrDiffAt).mockResolvedValue({
       diff: DIFF,
       headProof: "unproven",
     });
     vi.mocked(forgePrHeadProof).mockRejectedValue(new Error("offline"));
+    const run = await review(remoteTarget, claudeOff, remoteContext);
+    expect(run.phase).toBe("error");
+    expect(run.error).toBe(REVIEW_DIFF_UNPROVEN);
+    expect(diffHeads()).toEqual([NEXT, NEXT]);
+    expect(forgePrHeadProof).toHaveBeenCalledTimes(2);
+    expect(runAgentReview).not.toHaveBeenCalled();
+    expect(saveReview).not.toHaveBeenCalled();
+  });
+
+  it("a diff the second read proves runs at the read head", async () => {
+    vi.mocked(forgePrView).mockResolvedValue(prAt(NEXT));
+    vi.mocked(forgePrDiffAt)
+      .mockResolvedValueOnce({ diff: "", headProof: "unproven" })
+      .mockResolvedValue({ diff: DIFF, headProof: "proven" });
+    vi.mocked(forgePrHeadProof).mockResolvedValue("unproven");
     const run = await review(remoteTarget, codexOff, remoteContext);
     expect(run.phase).toBe("done");
+    expect(diffHeads()).toEqual([NEXT, NEXT]);
+    expect(forgePrHeadProof).toHaveBeenCalledTimes(1);
     expect((await saved())?.headSha).toBe(NEXT);
   });
 

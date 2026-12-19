@@ -29,7 +29,7 @@ import { buildReviewPrompt } from "@/lib/ai/prompt";
 import { isCliProvider, isLocalProvider } from "@/lib/ai/providers";
 import { reviewEffortLevel } from "@/lib/ai/review-effort";
 import { reviewTimeoutSecs } from "@/lib/ai/review-timeout";
-import { runCliStream } from "@/lib/ai/stream";
+import { REVIEW_HEAD_UNKNOWN, runCliStream } from "@/lib/ai/stream";
 import { safeSlice } from "@/lib/ai/truncate";
 import type { AiSettings, PromptProvider, ReviewMode } from "@/lib/ai/types";
 import { presentError } from "@/lib/error-summary";
@@ -41,7 +41,6 @@ import {
   forgePrView,
   forgeStatus,
   gitBranchDiff,
-  gitBranches,
   gitBranchTips,
   gitCommitDiff,
   readRepoInstructions,
@@ -49,12 +48,14 @@ import {
 } from "@/lib/git/api";
 import { diffSectionStats } from "@/lib/git/diff-split";
 import { FULL_OID_RE } from "@/lib/git/oid";
-import { PR_DIFF_MOVED_RECHECK_MS, repoKeys } from "@/lib/git/queries";
+import { repoKeys } from "@/lib/git/queries";
 import { repoIdentity } from "@/lib/git/repo-identity";
 import {
   type DiffStatEntry,
   type ForgeProvider,
   type ForgeStatus,
+  type PrDetails,
+  prDiffTarget,
   prHeadSha,
 } from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
@@ -87,6 +88,7 @@ import {
   registerAutomationRun,
   resetReview,
   reviewPin,
+  waitPrDiffRecheck,
 } from "@/lib/stores/reviews";
 import { errorMessage, invoke } from "@/lib/tauri/invoke";
 import { COLD_START_AUTOMATIONS_OFF } from "@/lib/test-mode";
@@ -102,7 +104,6 @@ import {
   recordAutomationActivity,
   updateAutomationActivity,
 } from "./history";
-import { localRefsFresh as refsFresh } from "./pure";
 import { type AutomationRunResult, useAutomationResults } from "./results";
 import {
   bodyFetchFrom,
@@ -909,7 +910,7 @@ async function runOneAction({
       settled.push({ action, code: "head-moved" });
       await recordProgress();
       toast.info(
-        `AI ${label} skipped — its head commit changed while it loaded.`,
+        `AI ${label} skipped — the pull request's head commit changed before it ran.`,
       );
       handle.settle();
       return;
@@ -1644,70 +1645,83 @@ const forgeDiff = (text: string): EventDiff => ({
   files: diffSectionStats(text),
 });
 
-/** A remote pull request's diff pinned to one head: the event's when it names
- *  one in full, the full form a read gives an abbreviated one, else the head a
- *  fresh read names. A move waits out a replica flipping back, reads the pull
- *  request again and reads once more; a second move stops the review. An event
- *  whose head the forge has since replaced answers "head-moved": that head's
- *  work is gone, the newer head is new work. A failed read pins a full event
- *  head against the event's base branch, and fails the review for any other
- *  named head; a read naming no full head reads the diff by number, unchecked. */
+/** The head a pull request read names, full or abbreviated: 7 to 64 hex
+ *  characters, lowercased. Anything else names no head. */
+function forgeHead(pr: PrDetails): string | undefined {
+  const head = prDiffTarget(pr).head?.toLowerCase();
+  return head && /^[0-9a-f]{7,64}$/.test(head) ? head : undefined;
+}
+
+/** A remote pull request's diff pinned to one head. Every head an event names
+ *  is checked against a forge read, read once more after the recheck wait when
+ *  it disagrees, fails or names no head; then a readable other head answers
+ *  "head-moved", a failed read fails the review and no head fails it with
+ *  `REVIEW_HEAD_UNKNOWN`. Read by number, unchecked: an event naming no head
+ *  whose read fails or names no full head, and an abbreviated event head the
+ *  forge names only abbreviated. A second move stops the review. */
 async function forgeSnapshot(
   repoPath: string,
   prNumber: number,
   named: string | undefined,
-  base: string,
+  signal: AbortSignal,
 ): Promise<ReviewSnapshot | "head-moved"> {
   // Origin-pinned — the poller is origin-scoped, so this tracks the fork's own PRs.
   const view = () => forgePrView(repoPath, prNumber, "origin");
-  const recheck = () =>
-    new Promise((resolve) => setTimeout(resolve, PR_DIFF_MOVED_RECHECK_MS));
   const want = named?.toLowerCase();
-  const fullNamed = want && FULL_OID_RE.test(want) ? named : undefined;
-  const first = await view().then(
-    (pr) => ({ pr, error: undefined }),
-    (error: unknown) => ({ pr: undefined, error }),
-  );
-  let head: string | undefined;
+  const fullNamed = want && FULL_OID_RE.test(want) ? want : undefined;
+  let head: string;
   let pin: ReturnType<typeof reviewPin>;
-  if (!first.pr) {
-    // A failed read pins a full event head against the event's base branch:
-    // the forge names no base commit then, so the proof rests on the branch.
-    // No unpinned diff is reviewed under any other head the event names.
-    if (!fullNamed || !base) {
-      if (want) throw first.error;
+  if (!want) {
+    const pr = await view().catch(() => undefined);
+    const full = pr && pinnableHead(pr);
+    if (!pr || !full) {
       const text = await forgePrDiff(repoPath, prNumber, "origin");
       return { diff: forgeDiff(text), head: undefined };
     }
-    head = fullNamed;
-    pin = { head, baseRef: base, baseSha: null };
+    head = full;
+    pin = reviewPin(pr, head);
   } else {
-    head = fullNamed ?? pinnableHead(first.pr);
-    if (!head) {
+    const agrees = (read: PrDetails | undefined): read is PrDetails => {
+      const evidence = read && forgeHead(read);
+      return !!evidence && sameSha(evidence, want);
+    };
+    let pr = await view().catch(() => undefined);
+    if (!agrees(pr)) {
+      // A lagging replica or a push: only a second read's answer decides, and
+      // a failed one fails the review with its own error.
+      await waitPrDiffRecheck(signal);
+      pr = await view();
+      if (!forgeHead(pr)) throw new Error(REVIEW_HEAD_UNKNOWN);
+      if (!agrees(pr)) return "head-moved";
+    }
+    const full = fullNamed ?? pinnableHead(pr);
+    if (!full) {
       const text = await forgePrDiff(repoPath, prNumber, "origin");
       return { diff: forgeDiff(text), head: named };
     }
-    pin = reviewPin(first.pr, head);
-    if (!fullNamed && want && !sameSha(head, want)) {
-      // The only full head read is another commit: a lagging replica or a
-      // push. A read that still names no full form of the event's head stops.
-      await recheck();
-      const fresh = await view().catch(() => undefined);
-      head = fresh && pinnableHead(fresh);
-      if (!fresh || !head || !sameSha(head, want)) return "head-moved";
-      pin = reviewPin(fresh, head);
-    }
+    head = full;
+    pin = reviewPin(pr, head);
   }
-  let read = await readPinnedForgeDiff(repoPath, prNumber, "origin", pin);
+  let read = await readPinnedForgeDiff(
+    repoPath,
+    prNumber,
+    "origin",
+    pin,
+    signal,
+  );
   if (read === "moved") {
-    await recheck();
-    // A failed read, or one naming no full head, contradicts nothing.
+    await waitPrDiffRecheck(signal);
+    // A failed re-read contradicts nothing: the pinned read that follows
+    // decides. Any readable head that differs from the event's is evidence of
+    // a move; only a full one is adopted, since the by-target read refuses a
+    // short head.
     const fresh = await view().catch(() => undefined);
-    const freshHead = fresh && pinnableHead(fresh);
-    if (want && freshHead && !sameSha(freshHead, want)) return "head-moved";
-    if (!want && freshHead) head = freshHead;
+    const evidence = fresh && forgeHead(fresh);
+    if (want && evidence && !sameSha(evidence, want)) return "head-moved";
+    const freshFull = fresh && pinnableHead(fresh);
+    if (!want && freshFull) head = freshFull;
     if (fresh) pin = reviewPin(fresh, head);
-    read = await readPinnedForgeDiff(repoPath, prNumber, "origin", pin);
+    read = await readPinnedForgeDiff(repoPath, prNumber, "origin", pin, signal);
     if (read === "moved") throw new Error(REVIEW_HEAD_MOVING);
   }
   return { diff: forgeDiff(read.text), head };
@@ -1715,10 +1729,12 @@ async function forgeSnapshot(
 
 /** The whole unified diff a review event covers, read at one commit, from
  *  whichever source can serve it — every branch here lands unfiltered text that
- *  the caller then filters. The event's head wins (a pr-sync's full oid when the
- *  poll abbreviated it); an event naming none pins the head it reads first. */
+ *  the caller then filters. The event's head is reviewed when a forge read
+ *  agrees with it (a pr-sync's full oid when the poll abbreviated it); an event
+ *  naming none pins the head it reads first. */
 async function resolveSnapshot(
   event: AutomationEvent,
+  signal: AbortSignal,
 ): Promise<ReviewSnapshot | "head-moved"> {
   if (event.kind === "commit") {
     return {
@@ -1743,54 +1759,9 @@ async function resolveSnapshot(
       head: tip,
     };
   }
-  if (event.kind === "pr-sync") {
-    // Remote pr-sync comes from the provider-neutral head-OID poll: no local base/head
-    // branch, and the head may not be local (fork / pushed elsewhere).
-    return forgeSnapshot(
-      event.repoPath,
-      event.target.number,
-      named,
-      event.base,
-    );
-  }
-  // Remote pr-open: the local branches are only a shortcut (they carry numstat) and
-  // are trusted ONLY when provably fresh — a stale-but-present local ref returns a
-  // clean but WRONG diff, which is worse than the unfetched-head case that merely
-  // throws. Head freshness is the event's headSha against the local tip; the poll
-  // payload carries no base OID, so the base's own upstream tracking is the
-  // strongest local signal there is. Everything unverifiable — no headSha, an
-  // unfetched or moved head, a base that is untracked/gone/diverged, a probe that
-  // throws, or an empty local diff (inconclusive for a remote target) — reads the
-  // provider's PR diff, the source of truth this review needs for delivery anyway.
-  // Deliberately no fetch: a review must not mutate refs, and it would still race.
-  // Hoisted: the narrowing to the remote target doesn't flow into the closures.
-  const prNumber = event.target.number;
-  const { repoPath, base, head } = event;
-  const providerDiff = () => forgeSnapshot(repoPath, prNumber, named, base);
-  const localRefsFresh = async (): Promise<boolean> => {
-    // Short-circuit before the probes: with no head sha the answer is false
-    // and the two IPC round-trips would be wasted.
-    if (!named) return false;
-    try {
-      const [tips, branches] = await Promise.all([
-        gitBranchTips(repoPath, [head]),
-        gitBranches(repoPath),
-      ]);
-      return refsFresh(tips, branches, named, base, head, sameSha);
-    } catch {
-      return false;
-    }
-  };
-  if (!named || !(await localRefsFresh())) return providerDiff();
-  // Pinned to the event's head, which the freshness check found at the tip.
-  const local = await gitBranchDiff(
-    repoPath,
-    base,
-    named,
-    DIFF_MAX_BYTES,
-  ).catch(() => null);
-  if (!local || !local.text.trim()) return providerDiff();
-  return { diff: local, head: named };
+  // Remote pr-sync and pr-open both read the forge: a local ref can trail the
+  // head the forge names, and the forge's diff is what the review delivers to.
+  return forgeSnapshot(event.repoPath, event.target.number, named, signal);
 }
 
 /**
@@ -1818,7 +1789,7 @@ async function generateReviewText(
   // at are shared across the pass, so every action reviews and records the same
   // commit; each action filters the diff with its own patterns below.
   const [snapshot, appSettings] = await Promise.all([
-    reads.share(SNAPSHOT_READ, () => resolveSnapshot(event)),
+    reads.share(SNAPSHOT_READ, () => resolveSnapshot(event, signal)),
     loadSettings(),
   ]);
   if (snapshot === "head-moved") return snapshot;

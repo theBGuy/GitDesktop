@@ -142,22 +142,64 @@ export function reviewPin(pr: PrDetails, head: string) {
   return { head, baseRef, baseSha };
 }
 
-/** A pull request's diff at `pin`, or "moved" when the forge, or the head read
- *  started after an unproven answer, names another head or base. A failed or
- *  silent proof read contradicts nothing. */
+/** A review whose pinned diff no forge read tied to the commit it reads. */
+export const REVIEW_DIFF_UNPROVEN =
+  "Couldn't confirm that this pull request's diff belongs to the commit the review reads, so it didn't run.";
+
+/** The wait before a pinned diff is read again: a forge's reads can flip back
+ *  to an older head for most of a second after a push. Rejects with the
+ *  signal's reason once it aborts. */
+export function waitPrDiffRecheck(signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, PR_DIFF_MOVED_RECHECK_MS);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** A pull request's diff at `pin`, or "moved" when the forge, or the head
+ *  read started after an unproven answer, names another head or base on either
+ *  attempt. A failed or silent proof read proves nothing: an unproven attempt
+ *  waits {@link waitPrDiffRecheck} and reads the diff again, and a second
+ *  unproven attempt throws `REVIEW_DIFF_UNPROVEN`. A failed diff read rejects
+ *  with its error, and an abort during the wait with the signal's reason. The
+ *  text returned is the proving attempt's. */
 export async function readPinnedForgeDiff(
   repoPath: string,
   number: number,
   lens: RemoteLens,
   pin: ReturnType<typeof reviewPin>,
+  signal?: AbortSignal,
 ): Promise<{ text: string } | "moved"> {
-  const answer = await forgePrDiffAt(repoPath, number, lens, pin);
-  let proof = answer.headProof;
-  if (proof !== "proven" && proof !== "moved")
-    proof = await forgePrHeadProof(repoPath, number, lens, pin).catch(
-      () => "unproven" as const,
-    );
-  return proof === "moved" ? "moved" : { text: answer.diff };
+  const attempt = async () => {
+    const answer = await forgePrDiffAt(repoPath, number, lens, pin);
+    let proof = answer.headProof;
+    if (proof !== "proven" && proof !== "moved")
+      proof = await forgePrHeadProof(repoPath, number, lens, pin).catch(
+        () => "unproven" as const,
+      );
+    return { proof, text: answer.diff };
+  };
+  // Any answer but "proven" or "moved" (a value off the wire included) proves
+  // nothing.
+  const settled = (p: string) => p === "proven" || p === "moved";
+  let read = await attempt();
+  if (!settled(read.proof)) {
+    await waitPrDiffRecheck(signal);
+    read = await attempt();
+    if (!settled(read.proof)) throw new Error(REVIEW_DIFF_UNPROVEN);
+  }
+  return read.proof === "moved" ? "moved" : { text: read.text };
 }
 
 /** Identifies the PR a review belongs to — also where its notification row navigates. */

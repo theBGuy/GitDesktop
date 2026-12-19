@@ -105,11 +105,11 @@ describe("automation history names a remote request by its forge's sigil", () =>
 });
 
 describe("automation history outcome rows", () => {
-  it("names a review skipped because its head commit changed", async () => {
+  it("names a review skipped because the pull request's head commit changed before it ran", async () => {
     renderOpen("github");
     expect(
       await screen.findByText(
-        "Skipped — the head commit changed while the review loaded",
+        "Skipped — the pull request's head commit changed before the review ran",
       ),
     ).toBeTruthy();
   });

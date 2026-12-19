@@ -163,6 +163,7 @@ function headerFilePath(rest: string): string | undefined {
  * Logical lines use only `\n`; JS `.` and /m treat `\r`, U+2028 and U+2029
  * as line breaks and can miskey names or content. Strip one trailing CR as
  * CRLF transport; embedded CRs belong to the name and must survive.
+ * KEEP IN SYNC: read_forge.rs ports this as `section_file_path`.
  */
 export function sectionFilePath(section: string): string | undefined {
   const plus = section
@@ -726,7 +727,8 @@ export function splitUnifiedDiff(
 /** A section's decoded `rename from` / `copy from` path, read from its own
  *  header; without one, its `--- a/<old>` name when that differs from the new
  *  path (GitLab drops the rename lines when it withholds a body). Undefined for
- *  any other section. */
+ *  any other section. KEEP IN SYNC: read_forge.rs ports this as
+ *  `section_old_path`. */
 export function sectionOldPath(section: string): string | undefined {
   const lines = section.split("\n");
   const first = (lines[0] ?? "").replace(/\r$/, "");

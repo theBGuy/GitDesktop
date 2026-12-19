@@ -10,9 +10,14 @@ import {
   gitGrepAtRef,
   gitLog,
 } from "@/lib/git/api";
+import {
+  DIFF_SECTION_BOUNDARY,
+  sectionFilePath,
+  sectionOldPath,
+} from "@/lib/git/diff-split";
 import type { CommitSummary } from "@/lib/git/types";
 import { errorMessage } from "@/lib/tauri/invoke";
-import { safeSlice } from "./truncate";
+import { headerNewPath, safeSlice } from "./truncate";
 import type { PromptProvider } from "./types";
 
 /** Context a review tool loop needs to read the PR at its head ref. */
@@ -116,6 +121,75 @@ const FORGE_DIFF_CAP = 100_000;
 // applies, so cap the raw base64 first (git_file_base64 allows up to 20 MB).
 // Base64 ≈ 4/3 × bytes ⇒ ~1.4M chars ≈ a 1 MB file.
 const READ_FILE_BASE64_MAX = 1_400_000;
+
+/** The byte count every forge backend cuts a pull request diff at, on a char
+ *  boundary and without a marker: `gh_pr_diff` (github/pr.rs), `diff_pr`
+ *  (forge/gitlab.rs) and `diff_pr` (forge/bitbucket.rs). A cut leaves between
+ *  this minus 3 and this many bytes. KEEP IN SYNC with read_forge.rs. */
+const FORGE_DIFF_READ_LIMIT_BYTES = 2_000_000;
+
+// The `pull_request_diff` path texts, byte-identical to read_forge.rs's
+// consts; both suites assert them against the shared case file beside it.
+const PR_DIFF_PATH_REFUSAL =
+  "path must name a file in this pull request's diff";
+const PR_DIFF_PATH_MISSING =
+  "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path exactly as the diff names it (either side of a rename); get_pull_request lists the changed files.";
+const PR_DIFF_PATH_MISSING_CUT =
+  "No section of the diff GitDesktop read for this pull request names {path}, but that diff reached GitDesktop's 2,000,000-byte read limit, so the file's changes may lie past where it was cut. get_pull_request lists the changed files.";
+const PR_DIFF_PATH_CUT_TAIL =
+  "\n\nThis file's part ends the diff GitDesktop read, which reached its 2,000,000-byte read limit, so it may be cut short.";
+
+/** An empty `path`, or one of only space, TAB, LF, CR, VT and FF. Spelled out,
+ *  never `trim()`: each language's trim strips a different set, and
+ *  `is_refused_pr_diff_path` (read_forge.rs) refuses exactly this one. */
+export function isRefusedPrDiffPath(path: string): boolean {
+  return /^[ \t\n\r\v\f]*$/.test(path);
+}
+
+/** Whether a diff part names `path`: its decoded new path, its decoded old path,
+ *  or the b-side name the prompt's truncation markers print (escapes left
+ *  encoded). KEEP IN SYNC with `part_names_path` in read_forge.rs. */
+function partNamesPath(part: string, path: string): boolean {
+  // The first line as split on `\n`, the whole part when it has none.
+  const firstLine = part.split("\n", 1)[0] ?? "";
+  return (
+    sectionFilePath(part) === path ||
+    sectionOldPath(part) === path ||
+    headerNewPath(firstLine) === path
+  );
+}
+
+/** The parts of `diff` that name `path`, in diff order, each exactly as split
+ *  (text before the first header is a part too). */
+export function prDiffFileSections(diff: string, path: string): string[] {
+  if (path === "") return [];
+  return diff
+    .split(DIFF_SECTION_BOUNDARY)
+    .filter((part) => partNamesPath(part, path));
+}
+
+/** `pull_request_diff`'s answer for a non-refused `path`. A diff that reached
+ *  the read limit hedges: a miss may lie past the cut, and a matched final part
+ *  may be cut short (the backends drop their cut flag). */
+export function prDiffForPath(diff: string, path: string): string {
+  // Bytes, not UTF-16 units: the backends cut at a byte count.
+  const reachedLimit =
+    new TextEncoder().encode(diff).length >= FORGE_DIFF_READ_LIMIT_BYTES - 3;
+  const sections = prDiffFileSections(diff, path);
+  if (sections.length === 0) {
+    const template = reachedLimit
+      ? PR_DIFF_PATH_MISSING_CUT
+      : PR_DIFF_PATH_MISSING;
+    // A replacer function, so a `$` in the model's path stays literal.
+    return template.replace("{path}", () => path);
+  }
+  // The last matched part ends the diff exactly when the final part matches.
+  const finalPart = diff.split(DIFF_SECTION_BOUNDARY).at(-1) ?? "";
+  const text = UNTRUSTED_PREFIX + capHead(sections.join(""), FORGE_DIFF_CAP);
+  return reachedLimit && partNamesPath(finalPart, path)
+    ? text + PR_DIFF_PATH_CUT_TAIL
+    : text;
+}
 
 /**
  * Builds the read-only tool registry for an HTTP-provider agentic review. Every
@@ -289,13 +363,28 @@ export function buildReviewTools(ctx: ReviewToolContext): ToolSet {
     const prNumber = ctx.prNumber;
     tools.pull_request_diff = tool({
       description:
-        "The unified diff of this pull request from the forge, past the review " +
-        "prompt's truncation, up to this tool's size cap.",
-      inputSchema: z.object({}),
-      execute: async (_input, { abortSignal }) => {
+        "The unified diff of this pull request from the forge, from its start " +
+        "up to this tool's size cap. Pass `path` (a changed file's " +
+        "repo-relative path as the diff names it, either side of a rename) to " +
+        "get only that file's part, up to the same cap: use it for a file the " +
+        "review prompt cut or left out.",
+      inputSchema: z.object({
+        path: z
+          .string()
+          .optional()
+          .describe(
+            "A changed file's repo-relative path, as the diff names it " +
+              "(either side of a rename). Omit it for the whole diff from its start.",
+          ),
+      }),
+      execute: async ({ path }, { abortSignal }) => {
         try {
           if (abortSignal?.aborted) return "Error: cancelled";
+          // An empty path would match nothing, so it never costs a forge read.
+          if (path !== undefined && isRefusedPrDiffPath(path))
+            return `Error: ${PR_DIFF_PATH_REFUSAL}.`;
           const diff = await forgePrDiff(ctx.repoPath, prNumber, "origin");
+          if (path !== undefined) return prDiffForPath(diff, path);
           return UNTRUSTED_PREFIX + capHead(diff, FORGE_DIFF_CAP);
         } catch (e) {
           return `Error: ${errorMessage(e)}`;
@@ -444,7 +533,7 @@ export function httpToolStatusLine(toolName: string, input: unknown): string {
   const to = typeof arg.to === "string" ? arg.to : null;
   switch (toolName) {
     case "pull_request_diff":
-      return "Pulling the diff…";
+      return path ? `Pulling the diff of ${path}…` : "Pulling the diff…";
     case "read_file":
       return path ? `Reading ${path}…` : "Reading a file…";
     case "grep":

@@ -46,9 +46,11 @@ function withFiles(text: string, pr: PrDetails): ReviewDiff {
 
 /** A remote pull request's review diff. Pinned to the run's read (`at`): a
  *  cached entry the forge proved for that exact target is reused, else the
- *  forge is read at that head and base, and a move throws `PrDiffMovedError`.
- *  Never through the shared diff query, whose settle gate answers moved for any
- *  run started inside a second of a move. Without `at`, the view's own diff. */
+ *  forge is read at that head and base: a move throws `PrDiffMovedError`, and
+ *  a read no forge answer ties to that head throws `REVIEW_DIFF_UNPROVEN`'s
+ *  error. Never through the shared diff query, whose settle gate answers
+ *  moved for any run started inside a second of a move. Without `at`, the
+ *  view's own diff. */
 export async function remoteReviewDiff(
   repoPath: string,
   number: number,

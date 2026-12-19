@@ -193,7 +193,7 @@ const OUTCOME_REASON: Record<
     tone: "muted",
   }),
   "head-moved": () => ({
-    text: "Skipped — the head commit changed while the review loaded",
+    text: "Skipped — the pull request's head commit changed before the review ran",
     tone: "muted",
   }),
   cancelled: () => ({ text: "Cancelled", tone: "muted" }),

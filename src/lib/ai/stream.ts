@@ -46,7 +46,7 @@ export interface CliStreamOpts {
    *  leave it unset. (Plan/sessions route effort via `agent_session`.) */
   effort?: string;
   /** Attach GitDesktop's own read-only MCP server to the run (reviews only), so an agentic
-   *  reviewer can pull the PR diff past the prompt's truncation and read files at any
+   *  reviewer can pull the PR diff, whole or one file at a time, and read files at any
    *  ref. Default off. */
   mcpSelf?: boolean;
   /** Kill-timeout override for the run, in seconds. Review flows resolve it from
@@ -80,8 +80,9 @@ export interface CliStreamOpts {
 export const REVIEW_HEAD_UNAVAILABLE =
   "Couldn't prepare the commit this review reads, so it didn't run.";
 
-/** Why a review that reads the repository stopped before it ran: no commit was
- *  supplied and none could be read for it, so nothing was prepared. */
+/** Why a review stopped before it ran because no commit could be named for it:
+ *  a run that reads the repository or uses review tools got none, or an
+ *  automated review's recheck of its pull request named no head commit. */
 export const REVIEW_HEAD_UNKNOWN =
   "Couldn't tell which commit this review reads, so it didn't run.";
 

@@ -7,7 +7,7 @@ const FILE_ONLY_COVERAGE =
 const CLOSE_GAP =
   "Coverage is your responsibility — recover what is missing with these tools first, then report partial coverage for whatever stays unread (their output is capped too), naming it.";
 const PR_DIFF_GLOSS =
-  "`pull_request_diff` (the diff past the prompt's truncation, up to the tool's own size cap)";
+  "`pull_request_diff` (the diff from its start up to the tool's size cap; pass `path` for one changed file's part of it, up to the same cap)";
 
 const FORK = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
 const HEAD = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
@@ -215,7 +215,7 @@ describe("a truncated review's coverage sentence", () => {
       }),
     );
     expect(note).toContain(
-      "Pull the diff past this truncation, up to the tool's own size cap, with the `pull_request_diff` tool to review the rest of the changes.",
+      "Pull each file the prompt cut or left out with the `pull_request_diff` tool, passing its path (`get_pull_request` lists the changed files), to review the rest of the changes.",
     );
     expect(note).toContain(CLOSE_GAP);
     expect(note).not.toContain("diff_refs");

@@ -257,9 +257,10 @@ fn is_low_value_path(path: &str) -> bool {
 /// git quotes each side independently when one needs escaping
 /// (`diff --git a/x "b/caf\303\251.txt"`), so both spellings must be accepted or a
 /// quoted header yields the whole header line as the "path". Inner escapes stay
-/// encoded on purpose: this value is only matched against low-value paths and
-/// listed in the file summary, never used as a lookup key.
-fn header_new_path(header: &str) -> Option<String> {
+/// encoded on purpose: this value is matched against low-value paths and listed
+/// in the file summary, and read_forge.rs's `pull_request_diff` matches a `path`
+/// against it, so the spelling the truncation markers print finds its file.
+pub(super) fn header_new_path(header: &str) -> Option<String> {
     let at = header
         .rfind(" \"b/")
         .into_iter()

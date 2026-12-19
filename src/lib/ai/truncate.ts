@@ -180,12 +180,15 @@ export interface BudgetedDiff {
  * spellings have to be accepted or a quoted header yields the whole header line
  * as the "path".
  *
- * Inner escapes are deliberately left encoded: this value is only regex-matched
- * against low-value paths and shown in the omitted-files list, never used as a
- * lookup key — unlike `splitUnifiedDiff`, which must decode because its keys are
+ * Inner escapes are deliberately left encoded: this value is regex-matched
+ * against low-value paths and printed in the truncation markers, and
+ * `pull_request_diff` matches a `path` against it so a marker's spelling finds
+ * its file — unlike `splitUnifiedDiff`, which must decode because its keys are
  * matched against a forge's file list.
+ * KEEP IN SYNC: review-tools.ts and read_forge.rs (via generate.rs's twin)
+ * match `pull_request_diff` paths against this spelling.
  */
-function headerNewPath(header: string): string | undefined {
+export function headerNewPath(header: string): string | undefined {
   const at = Math.max(header.lastIndexOf(' "b/'), header.lastIndexOf(" b/"));
   if (at < 0) return undefined;
   let token = header.slice(at + 1);

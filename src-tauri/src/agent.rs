@@ -6044,6 +6044,24 @@ async fn wait_exit_unreaped(pid: u32, grace: Duration) {
     }
 }
 
+/// Runs `wait` unless the run's Stop fires first: then `None`, with `cancelled` set as
+/// the read loop's cancel arm sets it. Biased toward the Stop, so a permit stored
+/// before the wait is spent here.
+async fn unless_stopped<T>(
+    cancel: &Notify,
+    cancelled: &mut bool,
+    wait: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = cancel.notified() => {
+            *cancelled = true;
+            None
+        }
+        out = wait => Some(out),
+    }
+}
+
 /// A deadline kill is the run's outcome unless its result line was already read, since
 /// that turn finished.
 fn deadline_stands(timed_out: bool, result_read: bool) -> bool {
@@ -6339,7 +6357,12 @@ async fn stream_agent(
     #[cfg(unix)]
     let group_killed = match child.id() {
         Some(pid) if kill_tree_on_exit => {
-            wait_exit_unreaped(pid, CHILD_EXIT_GRACE).await;
+            unless_stopped(
+                &cancel,
+                &mut cancelled,
+                wait_exit_unreaped(pid, CHILD_EXIT_GRACE),
+            )
+            .await;
             kill_process_tree(&mut child, &tree);
             let _ = tokio::time::timeout(CHILD_REAP_GRACE, child.wait()).await;
             true
@@ -6351,11 +6374,17 @@ async fn stream_agent(
     // Every other run waits here, bounded. A leader still alive when the grace ends is
     // killed with its tree by `kill_process_tree`, before the reap: on unix it signals
     // the group, on Windows it terminates the job (an unarmed guard walks the tree with
-    // `taskkill /T` instead).
+    // `taskkill /T` instead). A Stop during either wait ends it at once and sets
+    // `cancelled`; here it also counts as an expired grace, since the wait never saw the
+    // leader exit, so the leader is killed before its reap.
     let grace_expired = !group_killed
-        && tokio::time::timeout(CHILD_EXIT_GRACE, child.wait())
-            .await
-            .is_err();
+        && unless_stopped(
+            &cancel,
+            &mut cancelled,
+            tokio::time::timeout(CHILD_EXIT_GRACE, child.wait()),
+        )
+        .await
+        .is_none_or(|waited| waited.is_err());
     if grace_expired {
         kill_process_tree(&mut child, &tree);
         let _ = tokio::time::timeout(CHILD_REAP_GRACE, child.wait()).await;
@@ -18157,6 +18186,139 @@ opencode/x-preview-f-free
         clean_end(false).await;
     }
 
+    /// `fake_agent` (holder keeping neither pipe, `out.jsonl` printed) whose CLI stays
+    /// alive after printing until `leave` exists or its leak cap runs out, so the run's
+    /// post-loop exit wait has a live leader. `close_stdout` (unix only) closes the CLI's
+    /// stdout first, so the read ends at EOF.
+    fn lingering_agent(dir: &Path, holder: &Holder, close_stdout: bool) -> (PathBuf, Vec<String>) {
+        let (bin, args) = fake_agent(dir, holder, Keeps::Neither, true);
+        #[cfg(windows)]
+        {
+            assert!(!close_stdout, "a batch CLI cannot close its own stdout");
+            let tail = [
+                "set m=0",
+                ":linger",
+                "if exist leave goto end",
+                "set /a m+=1 >nul",
+                "if %m% geq 900 goto end",
+                r#""%SystemRoot%\System32\ping.exe" -n 2 127.0.0.1 >nul"#,
+                "goto linger",
+                ":end",
+            ];
+            let path = dir.join("agent.cmd");
+            let script = std::fs::read_to_string(&path).expect("read agent.cmd");
+            std::fs::write(&path, script + &tail.join("\r\n") + "\r\n").expect("write agent.cmd");
+        }
+        #[cfg(unix)]
+        {
+            let path = dir.join("agent.sh");
+            let script = std::fs::read_to_string(&path).expect("read agent.sh");
+            let linger = format!(
+                "{}i=0; while [ ! -e leave ] && [ \"$i\" -lt 18000 ]; do sleep 0.05; i=$((i+1)); done\nexit 0\n",
+                if close_stdout { "exec >&-\n" } else { "" }
+            );
+            let lingered = script.replacen("exit 0\n", &linger, 1);
+            assert_ne!(lingered, script, "the fake CLI's exit line moved");
+            std::fs::write(&path, lingered).expect("write agent.sh");
+        }
+        (bin, args)
+    }
+
+    /// Polls `run` until `sink` holds an event (the fake CLI prints only its result line,
+    /// whose events arrive as it is read), then for `after` more, so a Stop sent next
+    /// lands once the read has ended and inside the 10 s exit wait. The run must not end
+    /// meanwhile.
+    async fn drive_past_result_line<F>(
+        run: &mut std::pin::Pin<Box<F>>,
+        sink: &CollectorSink,
+        after: Duration,
+    ) where
+        F: std::future::Future<Output = AppResult<Option<ReviewEvent>>>,
+    {
+        let has_read = || !sink.events.lock().unwrap().is_empty();
+        let past_read = async {
+            while !has_read() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(after).await;
+        };
+        tokio::select! {
+            r = run.as_mut() => panic!("the run ended before its Stop: {r:?}"),
+            waited = tokio::time::timeout(HANG_GUARD, past_read) => {
+                waited.expect("the run never streamed its result line");
+            }
+        }
+    }
+
+    /// A Stop sent while the run waits for a still-running leader after its read ended
+    /// ends the run as a Stop inside the read does: no terminal, and the tree killed,
+    /// which a session's clean end would have kept.
+    async fn stop_in_exit_wait(
+        kind: AgentKind,
+        close_stdout: bool,
+        after: Duration,
+        kill_tree_on_exit: bool,
+    ) {
+        let label = if kill_tree_on_exit {
+            "review"
+        } else {
+            "session"
+        };
+        let dir = tree_dir();
+        let holder = Holder::new(dir.path());
+        let (bin, args) = lingering_agent(dir.path(), &holder, close_stdout);
+        if kind == AgentKind::Antigravity {
+            std::fs::write(dir.path().join("out.jsonl"), AGY_PLAIN_SUCCESS)
+                .expect("write out.jsonl");
+        }
+        let sink = collector();
+        let cancel = Arc::new(Notify::new());
+        let mut run = Box::pin(fake_run_as(
+            kind,
+            HANG_GUARD,
+            cancel.clone(),
+            &bin,
+            args,
+            dir.path(),
+            kill_tree_on_exit,
+            &sink,
+        ));
+        start_run(&mut run, dir.path(), &holder).await;
+        let_go(dir.path());
+        drive_past_result_line(&mut run, &sink, after).await;
+        cancel.notify_one();
+        let result = run.await;
+        assert!(
+            matches!(result, Ok(None)),
+            "{label}: a Stop in the exit wait returns no terminal, got {result:?}"
+        );
+        assert!(
+            wait_until(|| !holder.alive(), HANG_GUARD),
+            "{label}: the holder outlived the Stop"
+        );
+        remove_when_free(dir);
+    }
+
+    /// The read ends through the post-result grace while the CLI still holds stdout;
+    /// the Stop follows the grace by 2 s, 8 s inside the exit wait. The no-Stop twin is
+    /// `antigravity_result_ends_the_read_when_stdout_stays_open`.
+    #[tokio::test]
+    async fn run_tree_stop_after_the_post_result_grace_kills_the_tree() {
+        let after = crate::agy::AGY_POST_RESULT_GRACE + Duration::from_secs(2);
+        stop_in_exit_wait(AgentKind::Antigravity, false, after, false).await;
+        stop_in_exit_wait(AgentKind::Antigravity, false, after, true).await;
+    }
+
+    /// The read ends at EOF, the CLI having closed its stdout but still running. Unix
+    /// only: a batch CLI cannot close its own stdout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_tree_stop_after_end_of_stream_kills_the_tree() {
+        let after = Duration::from_secs(1);
+        stop_in_exit_wait(AgentKind::Claude, true, after, false).await;
+        stop_in_exit_wait(AgentKind::Claude, true, after, true).await;
+    }
+
     #[tokio::test]
     async fn run_tree_cancelled_session_kills_its_holder() {
         let dir = tree_dir();
@@ -18427,6 +18589,10 @@ opencode/x-preview-f-free
     const DECISION: &str = "iftree_guard_disarms(cfg!(unix),reaped,kill_tree_on_exit,forced){tree.disarm();}else{tree.kill();}";
     const GRACE_KILL: &str = "ifgrace_expired{kill_process_tree(&mutchild,&tree);let_=tokio::time::timeout(CHILD_REAP_GRACE,child.wait()).await;}";
     const CONTAINER_RM: &str = "ifforced{ifletSome((runtime,name))=&container_kill{let_=run_capture(runtime,&[\"rm\",\"-f\",name],DETECT_TIMEOUT).await;}}";
+    /// A post-loop wait raced against the run's Stop, which sets `cancelled`.
+    const STOP_RACE: &str = "unless_stopped(&cancel,&mutcancelled,";
+    const UNIX_STOP_WAIT: &str =
+        "unless_stopped(&cancel,&mutcancelled,wait_exit_unreaped(pid,CHILD_EXIT_GRACE)).await;kill_process_tree(&mutchild,&tree);";
 
     /// Breaches of the guard decision's wiring in stream_agent's stripped body, one
     /// message per broken rule, each led by its number. No process test reaches them:
@@ -18435,9 +18601,15 @@ opencode/x-preview-f-free
         let mut bad = Vec::new();
         match sole_statement(body, "letgrace_expired=") {
             Ok(s)
-                if ["CHILD_EXIT_GRACE", "child.wait()", ".is_err()"]
-                    .iter()
-                    .all(|n| s.contains(n)) => {}
+                if [
+                    STOP_RACE,
+                    "CHILD_EXIT_GRACE",
+                    "child.wait()",
+                    ".is_none_or(",
+                    ".is_err()",
+                ]
+                .iter()
+                .all(|n| s.contains(n)) => {}
             Ok(s) => bad.push(format!(
                 "1: grace_expired is not the bounded wait's result: {s}"
             )),
@@ -18541,6 +18713,9 @@ opencode/x-preview-f-free
         if body.matches(CONTAINER_RM).count() != 1 {
             bad.push("10: a forced end does not remove the session container".into());
         }
+        if body.matches(UNIX_STOP_WAIT).count() != 1 || body.matches(STOP_RACE).count() != 2 {
+            bad.push("11: a post-loop wait does not end on a Stop".into());
+        }
         bad
     }
 
@@ -18566,11 +18741,33 @@ opencode/x-preview-f-free
         let grace = sole_statement(&body, "letgrace_expired=").expect("the grace statement");
         let is_ok = concat!(
             "1: grace_expired is not the bounded wait's result: letgrace_expired=",
-            "!group_killed&&tokio::time::timeout(CHILD_EXIT_GRACE,child.wait()).await.is_ok();",
+            "!group_killed&&unless_stopped(&cancel,&mutcancelled,",
+            "tokio::time::timeout(CHILD_EXIT_GRACE,child.wait())).await.is_none_or(|waited|waited.is_ok());",
         );
         breaks(
             &mutate(grace, &grace.replace(".is_err()", ".is_ok()")),
             is_ok,
+        );
+        // A Stop that ends the grace wait must still take the grace's kill.
+        let stop_spared = grace.replace(".is_none_or(", ".is_some_and(");
+        breaks(
+            &mutate(grace, &stop_spared),
+            &format!("1: grace_expired is not the bounded wait's result: {stop_spared}"),
+        );
+        // Either wait no longer raced against the Stop: the unix review wait, the grace's.
+        let unraced =
+            "wait_exit_unreaped(pid,CHILD_EXIT_GRACE).await;kill_process_tree(&mutchild,&tree);";
+        breaks(
+            &mutate(UNIX_STOP_WAIT, unraced),
+            "11: a post-loop wait does not end on a Stop",
+        );
+        let grace_unraced = grace.replace(STOP_RACE, "Some(");
+        assert_eq!(
+            run_tree_wiring_violations(&mutate(grace, &grace_unraced)),
+            [
+                format!("1: grace_expired is not the bounded wait's result: {grace_unraced}"),
+                "11: a post-loop wait does not end on a Stop".to_string(),
+            ]
         );
         // Dropping the bounded wait altogether also drops one of rule 7's awaits.
         assert_eq!(
@@ -18578,6 +18775,7 @@ opencode/x-preview-f-free
             [
                 "1: grace_expired is not the bounded wait's result: letgrace_expired=false;",
                 "7: 3 awaits from group_killed to the last reap, expected 4",
+                "11: a post-loop wait does not end on a Stop",
             ]
         );
         breaks(
@@ -18663,6 +18861,7 @@ opencode/x-preview-f-free
             [
                 "1: 2 statements start `letgrace_expired=`",
                 "7: 5 awaits from group_killed to the last reap, expected 4",
+                "11: a post-loop wait does not end on a Stop",
             ],
         );
         assert_eq!(
@@ -18670,6 +18869,7 @@ opencode/x-preview-f-free
             [
                 "1: `letgrace_expired=` has no `;`",
                 "7: 3 awaits from group_killed to the last reap, expected 4",
+                "11: a post-loop wait does not end on a Stop",
             ],
         );
         breaks(

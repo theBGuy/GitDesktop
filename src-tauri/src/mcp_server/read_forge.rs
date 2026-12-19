@@ -80,6 +80,16 @@ struct PrCommentsArgs {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct PrDiffArgs {
+    /// The pull request number.
+    number: u64,
+    // One doc line: schemars keeps a doc comment's line breaks in the description.
+    /// A changed file's repo-relative path, as the diff names it (either side of a rename). Omit it for the whole diff from its start.
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct TagArg {
     /// The release's git tag (e.g. "v1.2.0"), as returned by list_releases.
     tag: String,
@@ -146,6 +156,296 @@ pub(super) async fn ensure_github_for(repo: &str, feature: &str) -> Result<(), M
         }
     }
     Ok(())
+}
+
+/// The byte count every forge backend cuts a pull request diff at, on a char boundary
+/// and without a marker: `gh_pr_diff` (github/pr.rs), `diff_pr` (forge/gitlab.rs) and
+/// `diff_pr` (forge/bitbucket.rs). A cut leaves between this minus 3 and this many bytes.
+const FORGE_DIFF_READ_LIMIT_BYTES: usize = 2_000_000;
+
+/// `pull_request_diff`'s answer to an empty `path` or one of only the six whitespace
+/// characters `is_refused_pr_diff_path` lists.
+const PR_DIFF_PATH_REFUSAL: &str = "path must name a file in this pull request's diff";
+
+/// No section names `path` (`{path}` is replaced).
+const PR_DIFF_PATH_MISSING: &str = "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path exactly as the diff names it (either side of a rename); get_pull_request lists the changed files.";
+
+/// No section names `path`, in a diff long enough that the read limit may have cut it.
+const PR_DIFF_PATH_MISSING_CUT: &str = "No section of the diff GitDesktop read for this pull request names {path}, but that diff reached GitDesktop's 2,000,000-byte read limit, so the file's changes may lie past where it was cut. get_pull_request lists the changed files.";
+
+/// Appended after the cap when the matched part ends a diff that may have been cut.
+const PR_DIFF_PATH_CUT_TAIL: &str = "\n\nThis file's part ends the diff GitDesktop read, which reached its 2,000,000-byte read limit, so it may be cut short.";
+
+/// `pull_request_diff`'s answer for a non-refused `path`.
+#[derive(Debug, PartialEq, Eq)]
+enum PrDiffPart {
+    /// The matched sections, capped, forge text.
+    Sections(String),
+    /// No section matched: a plain sentence carrying no forge text.
+    Missing(String),
+}
+
+/// An empty `path`, or one of only space, TAB, LF, CR, VT and FF. Spelled out, never a
+/// library trim: each language's trim strips a different set, and the HTTP tool's
+/// `isRefusedPrDiffPath` (src/lib/ai/review-tools.ts) refuses exactly this one.
+fn is_refused_pr_diff_path(path: &str) -> bool {
+    path.bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+}
+
+/// The diff's parts: split before every `diff --git ` that starts the
+/// text or follows a `\n`, text before the first header being a part
+/// too. Mirrors `DIFF_SECTION_BOUNDARY` in src/lib/git/diff-split.ts.
+fn diff_parts(diff: &str) -> Vec<&str> {
+    let bytes = diff.as_bytes();
+    let mut starts = Vec::new();
+    let mut i = 0usize;
+    while i < diff.len() {
+        // `i` is 0 or just past an ASCII '\n', so it is a char boundary.
+        if (i == 0 || bytes[i - 1] == b'\n') && diff[i..].starts_with("diff --git ") {
+            if i > 0 {
+                starts.push(i);
+            }
+            i += "diff --git ".len();
+        } else {
+            i += 1;
+        }
+    }
+    let mut parts = Vec::with_capacity(starts.len() + 1);
+    let mut from = 0usize;
+    for at in starts {
+        parts.push(&diff[from..at]);
+        from = at;
+    }
+    parts.push(&diff[from..]);
+    parts
+}
+
+/// One trailing CR dropped, as CRLF transport; embedded CRs belong to the name.
+fn strip_one_cr(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// The rest of the FIRST line that starts with one of `prefixes` and has a non-empty
+/// rest, one trailing CR dropped. Lines split on `\n` only.
+fn first_line_rest<'a>(part: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    part.split('\n').find_map(|line| {
+        prefixes
+            .iter()
+            .find_map(|p| line.strip_prefix(p))
+            .filter(|rest| !rest.is_empty())
+            .map(strip_one_cr)
+    })
+}
+
+/// Port of `unescapeCQuoted` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// Decodes a git C-quoted body to BYTES, then UTF-8, so `\303\251` reads as one char.
+fn unescape_c_quoted(body: &str) -> String {
+    let b = body.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] != b'\\' {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&next) = b.get(i) else { break };
+        let mapped = match next {
+            b'a' => Some(7),
+            b'b' => Some(8),
+            b'f' => Some(12),
+            b'n' => Some(10),
+            b'r' => Some(13),
+            b't' => Some(9),
+            b'v' => Some(11),
+            b'"' => Some(b'"'),
+            b'\\' => Some(b'\\'),
+            _ => None,
+        };
+        if let Some(byte) = mapped {
+            out.push(byte);
+            i += 1;
+            continue;
+        }
+        if (b'0'..=b'7').contains(&next) {
+            // Wrapping u8 arithmetic is the value masked to a byte.
+            let mut value = 0u8;
+            let mut digits = 0;
+            while digits < 3 && i < b.len() && (b'0'..=b'7').contains(&b[i]) {
+                value = value.wrapping_mul(8).wrapping_add(b[i] - b'0');
+                i += 1;
+                digits += 1;
+            }
+            out.push(value);
+        }
+        // An unknown escape keeps its character: the loop copies its bytes next.
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Port of `sideFilePath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// A header token's path under `prefix`, bare (cut at its first TAB) or C-quoted.
+fn side_file_path(token: &str, prefix: &str) -> Option<String> {
+    if token.is_empty() {
+        return None;
+    }
+    let path = if token.starts_with('"') {
+        let close = token.rfind('"').filter(|&c| c > 0)?;
+        unescape_c_quoted(&token[1..close])
+    } else {
+        token.split('\t').next().unwrap_or_default().to_string()
+    };
+    path.strip_prefix(prefix).map(str::to_string)
+}
+
+/// A non-empty decoded name, as the TS `||` chains treat an empty one as none.
+fn non_empty(name: Option<String>) -> Option<String> {
+    name.filter(|n| !n.is_empty())
+}
+
+/// Port of `movedFilePath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// A rename/copy destination, decoded only when the header's b-side repeats it quoted.
+fn moved_file_path(value: &str, header_rest: Option<&str>) -> Option<String> {
+    let quoted = value.len() >= 2
+        && value.starts_with('"')
+        && value.ends_with('"')
+        && header_rest.is_some_and(|h| h.ends_with(&format!("\"b/{}", &value[1..])));
+    if !quoted {
+        return non_empty(Some(value.to_string()));
+    }
+    non_empty(Some(unescape_c_quoted(&value[1..value.len() - 1])))
+}
+
+/// Port of `movedSourcePath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// A rename/copy source, decoded only when the header's a-side opens with it quoted.
+fn moved_source_path(value: &str, header_rest: Option<&str>) -> Option<String> {
+    let quoted = value.len() >= 2
+        && value.starts_with('"')
+        && value.ends_with('"')
+        && header_rest.is_some_and(|h| h.starts_with(&format!("\"a/{}", &value[1..])));
+    if !quoted {
+        return non_empty(Some(value.to_string()));
+    }
+    non_empty(Some(unescape_c_quoted(&value[1..value.len() - 1])))
+}
+
+/// Port of `headerFilePath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// The new path from a `diff --git` header's names. The equal-name midpoint test
+/// compares bytes: a passing split sits on the ASCII ` b/`, so it agrees with the
+/// UTF-16 one, and no `&str` is sliced off a char boundary.
+fn header_file_path(rest: &str) -> Option<String> {
+    if let Some(names) = rest.strip_prefix("a/") {
+        let n = names.as_bytes();
+        if n.len() >= 5 && (n.len() - 3) % 2 == 0 {
+            let half = (n.len() - 3) / 2;
+            if &n[half..half + 3] == b" b/" && n[..half] == n[half + 3..] {
+                return Some(names[..half].to_string());
+            }
+        }
+    }
+    if let Some(q) = rest.rfind(" \"b/") {
+        return side_file_path(&rest[q + 1..], "b/");
+    }
+    if rest.starts_with('"') {
+        let b = rest.as_bytes();
+        let mut i = 1usize;
+        // Skip both bytes of an escape such as \"; the bound covers a trailing backslash.
+        while i < b.len() && b[i] != b'"' {
+            i += if b[i] == b'\\' { 2 } else { 1 };
+        }
+        if i < b.len() && b.get(i + 1) == Some(&b' ') {
+            return side_file_path(&rest[i + 2..], "b/");
+        }
+    }
+    let at = rest.rfind(" b/")?;
+    side_file_path(&rest[at + 1..], "b/")
+}
+
+/// Port of `sectionFilePath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// A usable `+++` name wins, then a rename/copy destination, then the header.
+fn section_file_path(part: &str) -> Option<String> {
+    let plus = first_line_rest(part, &["+++ "]);
+    let moved = first_line_rest(part, &["rename to ", "copy to "]);
+    let header = first_line_rest(part, &["diff --git "]);
+    non_empty(plus.and_then(|p| side_file_path(p, "b/")))
+        .or_else(|| moved.and_then(|m| moved_file_path(m, header)))
+        .or_else(|| non_empty(header.and_then(header_file_path)))
+}
+
+/// Port of `sectionOldPath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// A `rename from` / `copy from` name from the section's own header, else a `--- a/`
+/// name that differs from the new path.
+fn section_old_path(part: &str) -> Option<String> {
+    let mut lines = part.split('\n');
+    let first = strip_one_cr(lines.next().unwrap_or_default());
+    let header = first.strip_prefix("diff --git ")?;
+    for raw in lines {
+        let line = strip_one_cr(raw);
+        if let Some(rest) = line.strip_prefix("--- ") {
+            let old = side_file_path(rest, "a/")?;
+            return (Some(old.as_str()) != section_file_path(part).as_deref()).then_some(old);
+        }
+        if line.starts_with("diff --git ") || line.starts_with("---") || line.starts_with("@@") {
+            return None;
+        }
+        let source = ["rename from ", "copy from "]
+            .iter()
+            .find_map(|p| line.strip_prefix(p))
+            .filter(|v| !v.is_empty());
+        if let Some(value) = source {
+            return moved_source_path(value, Some(header));
+        }
+    }
+    None
+}
+
+/// Whether a diff part names `path`: its decoded new path, its decoded old path, or the
+/// b-side name the review prompt's truncation markers print (escapes left encoded).
+fn part_names_path(part: &str, path: &str) -> bool {
+    let first_line = part.split('\n').next().unwrap_or_default();
+    [
+        section_file_path(part),
+        non_empty(section_old_path(part)),
+        non_empty(super::generate::header_new_path(first_line)),
+    ]
+    .iter()
+    .any(|name| name.as_deref() == Some(path))
+}
+
+/// The parts of `diff` that name `path`, in diff order, each exactly as split.
+fn pr_diff_file_sections<'a>(diff: &'a str, path: &str) -> Vec<&'a str> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    diff_parts(diff)
+        .into_iter()
+        .filter(|part| part_names_path(part, path))
+        .collect()
+}
+
+/// `pull_request_diff`'s answer for a non-refused `path`. A diff that reached the read
+/// limit hedges: a miss may lie past the cut, and a matched final part may be cut short.
+fn pr_diff_for_path(diff: &str, path: &str) -> PrDiffPart {
+    let reached_limit = diff.len() >= FORGE_DIFF_READ_LIMIT_BYTES - 3;
+    let sections = pr_diff_file_sections(diff, path);
+    let Some(last) = sections.last() else {
+        let template = if reached_limit {
+            PR_DIFF_PATH_MISSING_CUT
+        } else {
+            PR_DIFF_PATH_MISSING
+        };
+        return PrDiffPart::Missing(template.replace("{path}", path));
+    };
+    let ends_diff = diff_parts(diff)
+        .last()
+        .is_some_and(|final_part| std::ptr::eq(*final_part, *last));
+    let mut text = cap_head(sections.concat(), GH_TEXT_MAX_BYTES);
+    if reached_limit && ends_diff {
+        text.push_str(PR_DIFF_PATH_CUT_TAIL);
+    }
+    PrDiffPart::Sections(text)
 }
 
 #[tool_router(router = read_forge_router, vis = "pub(crate)")]
@@ -236,16 +536,31 @@ impl GitDesktopMcp {
 
     #[tool(
         description = "Get the unified diff of a pull request by number from the repository's forge \
-                       (GitHub, GitLab, or Bitbucket, per its remote). Large diffs are truncated."
+                       (GitHub, GitLab, or Bitbucket, per its remote). Without `path` it returns \
+                       the diff from its start, truncated at a size cap. With `path` (a changed \
+                       file's repo-relative path as the diff names it, either side of a rename) \
+                       it returns only that file's part of the diff, truncated at the same cap."
     )]
     async fn pull_request_diff(
         &self,
-        Parameters(args): Parameters<NumberArg>,
+        Parameters(args): Parameters<PrDiffArgs>,
     ) -> Result<CallToolResult, McpError> {
+        // Refused before the forge read: an empty path matches nothing.
+        if args.path.as_deref().is_some_and(is_refused_pr_diff_path) {
+            return Err(McpError::invalid_params(PR_DIFF_PATH_REFUSAL, None));
+        }
         let diff = crate::forge::forge_pr_diff(self.repo.clone(), args.number, None)
             .await
             .map_err(app_err)?;
-        text_result_untrusted(cap_head(diff, GH_TEXT_MAX_BYTES))
+        let Some(path) = args.path else {
+            return text_result_untrusted(cap_head(diff, GH_TEXT_MAX_BYTES));
+        };
+        match pr_diff_for_path(&diff, &path) {
+            PrDiffPart::Sections(text) => text_result_untrusted(text),
+            PrDiffPart::Missing(message) => {
+                Ok(CallToolResult::success(vec![ContentBlock::text(message)]))
+            }
+        }
     }
 
     #[tool(
@@ -901,5 +1216,278 @@ mod tests {
                 assert!(v.get("reviewers_unknown").is_none());
             }
         }
+    }
+
+    /// The case file the HTTP tool's suite (src/test/review-tools-pr-diff-path.test.ts)
+    /// reads too, so the two languages' matching can't drift apart.
+    fn pr_diff_cases() -> serde_json::Value {
+        serde_json::from_str(include_str!("pr_diff_path_cases.json")).expect("case file parses")
+    }
+
+    fn case_str<'a>(cases: &'a serde_json::Value, key: &str) -> &'a str {
+        cases[key].as_str().expect(key)
+    }
+
+    fn case_diff(cases: &serde_json::Value) -> String {
+        let lines: Vec<&str> = cases["diff"]
+            .as_array()
+            .expect("diff")
+            .iter()
+            .map(|l| l.as_str().expect("diff line"))
+            .collect();
+        lines.join("\n") + "\n"
+    }
+
+    fn cut_at_bytes(cases: &serde_json::Value) -> usize {
+        usize::try_from(cases["cutAtBytes"].as_u64().expect("cutAtBytes")).expect("fits")
+    }
+
+    fn first_line(section: &str) -> &str {
+        section.split('\n').next().unwrap_or_default()
+    }
+
+    fn missing(cases: &serde_json::Value, key: &str, path: &str) -> PrDiffPart {
+        PrDiffPart::Missing(case_str(cases, key).replace("{path}", path))
+    }
+
+    #[test]
+    fn pr_diff_path_texts_match_the_case_file() {
+        let cases = pr_diff_cases();
+        assert_eq!(PR_DIFF_PATH_REFUSAL, case_str(&cases, "refusal"));
+        assert_eq!(PR_DIFF_PATH_MISSING, case_str(&cases, "missing"));
+        assert_eq!(PR_DIFF_PATH_MISSING_CUT, case_str(&cases, "missingCut"));
+        assert_eq!(PR_DIFF_PATH_CUT_TAIL, case_str(&cases, "cutTail"));
+        assert_eq!(FORGE_DIFF_READ_LIMIT_BYTES - 3, cut_at_bytes(&cases));
+    }
+
+    #[test]
+    fn pr_diff_path_cases_match_their_sections() {
+        let cases = pr_diff_cases();
+        let diff = case_diff(&cases);
+        let all = cases["cases"].as_array().expect("cases");
+        assert_eq!(all.len(), 32);
+        for case in all {
+            let path = case["path"].as_str().expect("path");
+            let expected: Vec<&str> = case["sections"]
+                .as_array()
+                .expect("sections")
+                .iter()
+                .map(|s| s.as_str().expect("section"))
+                .collect();
+            let sections = pr_diff_file_sections(&diff, path);
+            let firsts: Vec<&str> = sections.iter().map(|s| first_line(s)).collect();
+            assert_eq!(firsts, expected, "case {path:?}");
+            let answer = pr_diff_for_path(&diff, path);
+            if expected.is_empty() {
+                assert_eq!(answer, missing(&cases, "missing", path), "case {path:?}");
+            } else {
+                assert_eq!(
+                    answer,
+                    PrDiffPart::Sections(sections.concat()),
+                    "case {path:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pr_diff_path_refuses_only_the_six_whitespace_characters() {
+        let cases = pr_diff_cases();
+        for refused in cases["refusals"].as_array().expect("refusals") {
+            let path = refused.as_str().expect("refusal entry");
+            assert!(is_refused_pr_diff_path(path), "{path:?}");
+        }
+        assert!(is_refused_pr_diff_path("\x0b"));
+        assert!(is_refused_pr_diff_path("\x0b\x0c"));
+        let diff = case_diff(&cases);
+        for code in [0xfeff, 0xa0] {
+            let path = char::from_u32(code).expect("char").to_string();
+            assert!(!is_refused_pr_diff_path(&path), "U+{code:04X}");
+            assert_eq!(
+                pr_diff_for_path(&diff, &path),
+                missing(&cases, "missing", &path),
+                "U+{code:04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr_diff_path_matches_a_bom_led_name_with_its_bom() {
+        let cases = pr_diff_cases();
+        let diff = case_diff(&cases);
+        let path = format!("{}lead.txt", char::from_u32(0xfeff).expect("char"));
+        let sections = pr_diff_file_sections(&diff, &path);
+        let firsts: Vec<&str> = sections.iter().map(|s| first_line(s)).collect();
+        assert_eq!(
+            firsts,
+            ["diff --git a/plain.txt \"b/\\357\\273\\277lead.txt\""]
+        );
+    }
+
+    #[test]
+    fn pr_diff_path_compares_hostile_paths_as_text() {
+        let cases = pr_diff_cases();
+        let diff = case_diff(&cases);
+        for path in ["../../etc/passwd", "src\\app.ts", "src/app.ts\n"] {
+            assert_eq!(
+                pr_diff_for_path(&diff, path),
+                missing(&cases, "missing", path),
+                "{path:?}"
+            );
+        }
+    }
+
+    /// A diff of exactly `len` bytes whose final part is `big.txt`.
+    fn diff_ending_in_big(len: usize) -> (String, usize) {
+        let head = "diff --git a/small.txt b/small.txt\n+++ b/small.txt\n+x\n";
+        let big = "diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -0,0 +1 @@\n+";
+        let mut diff = format!("{head}{big}");
+        diff.push_str(&"y".repeat(len - diff.len()));
+        (diff, head.len())
+    }
+
+    #[test]
+    fn pr_diff_path_flags_a_final_part_at_the_read_limit() {
+        let cases = pr_diff_cases();
+        let cut_at = cut_at_bytes(&cases);
+        let tail = case_str(&cases, "cutTail");
+
+        let (diff, big_at) = diff_ending_in_big(cut_at);
+        assert_eq!(diff.len(), cut_at);
+        let capped = cap_head(diff[big_at..].to_string(), GH_TEXT_MAX_BYTES);
+        assert_eq!(
+            pr_diff_for_path(&diff, "big.txt"),
+            PrDiffPart::Sections(format!("{capped}{tail}"))
+        );
+        // The small part isn't the final one, so it reads as whole.
+        assert_eq!(
+            pr_diff_for_path(&diff, "small.txt"),
+            PrDiffPart::Sections(diff[..big_at].to_string())
+        );
+
+        let followed = format!("{diff}\ndiff --git a/after.txt b/after.txt\n");
+        let big_part = &followed[big_at..=cut_at];
+        assert_eq!(
+            pr_diff_for_path(&followed, "big.txt"),
+            PrDiffPart::Sections(cap_head(big_part.to_string(), GH_TEXT_MAX_BYTES))
+        );
+
+        let (shorter, _) = diff_ending_in_big(cut_at - 1);
+        assert_eq!(
+            pr_diff_for_path(&shorter, "big.txt"),
+            PrDiffPart::Sections(cap_head(shorter[big_at..].to_string(), GH_TEXT_MAX_BYTES))
+        );
+    }
+
+    #[test]
+    fn pr_diff_path_miss_hedges_at_the_read_limit() {
+        let cases = pr_diff_cases();
+        let cut_at = cut_at_bytes(&cases);
+        let at_limit = "x".repeat(cut_at);
+        assert_eq!(
+            pr_diff_for_path(&at_limit, "a.txt"),
+            missing(&cases, "missingCut", "a.txt")
+        );
+        let under = "x".repeat(cut_at - 1);
+        assert_eq!(
+            pr_diff_for_path(&under, "a.txt"),
+            missing(&cases, "missing", "a.txt")
+        );
+        // Bytes decide: two-byte characters reach the limit at half the char count.
+        let wide = "\u{e9}".repeat(cut_at.div_ceil(2));
+        assert_eq!(
+            pr_diff_for_path(&wide, "a.txt"),
+            missing(&cases, "missingCut", "a.txt")
+        );
+    }
+
+    #[test]
+    fn pr_diff_path_caps_a_long_section_with_the_head_marker() {
+        let mut diff = String::from("diff --git a/cap.txt b/cap.txt\n+++ b/cap.txt\n");
+        diff.push_str(&"+line\n".repeat(150_000));
+        let PrDiffPart::Sections(text) = pr_diff_for_path(&diff, "cap.txt") else {
+            panic!("cap.txt matches");
+        };
+        let head = text
+            .strip_suffix("\n\n…[truncated]")
+            .expect("head-capped marker");
+        assert!(head.len() <= GH_TEXT_MAX_BYTES, "{}", head.len());
+        assert!(diff.starts_with(head));
+    }
+
+    #[test]
+    fn pull_request_diff_schema_takes_an_optional_path() {
+        let tool = GitDesktopMcp::read_forge_router()
+            .list_all()
+            .into_iter()
+            .find(|t| t.name == "pull_request_diff")
+            .expect("pull_request_diff is listed");
+        let schema = serde_json::Value::Object((*tool.input_schema).clone());
+        let props = schema["properties"].as_object().expect("properties");
+        let mut names: Vec<&str> = props.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["number", "path"], "{schema}");
+        assert_eq!(
+            schema["required"],
+            serde_json::json!(["number"]),
+            "{schema}"
+        );
+        assert_eq!(
+            props["path"]["description"],
+            "A changed file's repo-relative path, as the diff names it (either side of a \
+             rename). Omit it for the whole diff from its start.",
+            "{schema}"
+        );
+    }
+
+    /// The refusal answers before the forge read: the repository folder doesn't exist,
+    /// so a path that passes the check fails at the read's first git step instead.
+    #[tokio::test]
+    async fn pull_request_diff_refuses_an_empty_path_before_the_forge_read() {
+        use rmcp::model::ErrorCode;
+        let cases = pr_diff_cases();
+        let missing_repo = std::env::temp_dir().join(format!(
+            "gd-pr-diff-path-absent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        assert!(!missing_repo.exists());
+        let h = GitDesktopMcp::with_options(
+            missing_repo.to_string_lossy().into_owned(),
+            false,
+            false,
+            false,
+            false,
+        );
+        let mut refused: Vec<String> = cases["refusals"]
+            .as_array()
+            .expect("refusals")
+            .iter()
+            .map(|r| r.as_str().expect("refusal entry").to_string())
+            .collect();
+        refused.push("\x0b".to_string());
+        for path in refused {
+            let err = h
+                .pull_request_diff(Parameters(PrDiffArgs {
+                    number: 1,
+                    path: Some(path.clone()),
+                }))
+                .await
+                .expect_err("refused");
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{path:?}");
+            assert_eq!(err.message, case_str(&cases, "refusal"), "{path:?}");
+        }
+        let err = h
+            .pull_request_diff(Parameters(PrDiffArgs {
+                number: 1,
+                path: Some("a.txt".to_string()),
+            }))
+            .await
+            .expect_err("the forge read fails");
+        assert_eq!(err.code, ErrorCode::INTERNAL_ERROR, "{}", err.message);
+        assert!(!missing_repo.exists());
     }
 }

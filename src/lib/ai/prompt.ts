@@ -854,13 +854,13 @@ function agenticReviewClause(agentic: {
       ? `This pull request is #${agentic.prNumber} — pass that number to the PR tools (\`pull_request_diff\`, \`get_pull_request\`, \`list_pull_request_comments\`).`
       : `This is a local PR, so the PR-number tools (\`pull_request_diff\`, \`get_pull_request\`, \`list_pull_request_comments\`) don't apply — rely on \`read_file\`, \`blame\`, \`log\`, and \`diff_refs\` instead${localRangeTail("mcp", agentic.diffRange)}.`;
     parts.push(
-      `You also have GitDesktop's read-only \`gitdesktop\` MCP tools: \`pull_request_diff\` (the diff past the prompt's truncation, up to the tool's own size cap), \`get_pull_request\` and \`list_pull_request_comments\` (the PR's metadata and the human/bot discussion), \`read_file\` (any path at any ref), \`blame\`, \`log\`, \`file_history\`, and \`diff_refs\`. ${prLine}`,
+      `You also have GitDesktop's read-only \`gitdesktop\` MCP tools: \`pull_request_diff\` (the diff from its start up to the tool's size cap; pass \`path\` for one changed file's part of it, up to the same cap), \`get_pull_request\` and \`list_pull_request_comments\` (the PR's metadata and the human/bot discussion), \`read_file\` (any path at any ref), \`blame\`, \`log\`, \`file_history\`, and \`diff_refs\`. ${prLine}`,
     );
   }
   if (agentic.httpTools) {
     if (agentic.prNumber) {
       parts.push(
-        `You have GitDesktop's read-only review tools: \`read_file\` (read any repo file — it defaults to the PR head commit; pass \`ref\` to read elsewhere), \`grep\` (fixed-string search at the PR head), \`log\`, \`file_history\`, and \`diff_refs\`; plus, for this pull request (#${agentic.prNumber}), \`pull_request_diff\` (the diff past the prompt's truncation, up to the tool's own size cap), \`get_pull_request\` (its metadata and changed files), and \`list_pull_request_comments\` (the human/bot discussion).`,
+        `You have GitDesktop's read-only review tools: \`read_file\` (read any repo file — it defaults to the PR head commit; pass \`ref\` to read elsewhere), \`grep\` (fixed-string search at the PR head), \`log\`, \`file_history\`, and \`diff_refs\`; plus, for this pull request (#${agentic.prNumber}), \`pull_request_diff\` (the diff from its start up to the tool's size cap; pass \`path\` for one changed file's part of it, up to the same cap), \`get_pull_request\` (its metadata and changed files), and \`list_pull_request_comments\` (the human/bot discussion).`,
       );
     } else {
       parts.push(
@@ -1185,7 +1185,7 @@ export function buildReviewPrompt(
       const diffSuffix = (() => {
         switch (diffTool) {
           case "pull_request_diff":
-            return " and/or pull the diff past this truncation, up to the tool's own size cap, with the `pull_request_diff` tool";
+            return " and/or pull each file the prompt cut or left out with the `pull_request_diff` tool, passing its path (`get_pull_request` lists the changed files)";
           case "diff_refs":
             return ` and/or pull the missing ranges with the \`diff_refs\` tool (${refsArgs})`;
           default:
@@ -1204,7 +1204,7 @@ export function buildReviewPrompt(
           case canReadByPath:
             return `Read the full contents of the changed files by absolute path from the repository named at the top of this prompt${diffSuffix} ${goal}.`;
           case diffTool === "pull_request_diff":
-            return "Pull the diff past this truncation, up to the tool's own size cap, with the `pull_request_diff` tool to review the rest of the changes.";
+            return "Pull each file the prompt cut or left out with the `pull_request_diff` tool, passing its path (`get_pull_request` lists the changed files), to review the rest of the changes.";
           case diffTool === "diff_refs":
             return `Pull the missing ranges with the \`diff_refs\` tool (${refsArgs}) to review the changes in full.`;
           // The HTTP `read_file` refuses a call with no `ref` when the run knows no
