@@ -987,6 +987,7 @@ async function runOneAction({
         runStartedMs,
         delivered,
         notices,
+        progress.headSha,
       ).catch(() => undefined);
     }
     // The local PR was deleted mid-run (deliver toasted it), so nothing was
@@ -1037,6 +1038,7 @@ async function runOneAction({
         message,
         runStartedMs,
         progress.notices,
+        progress.headSha,
       )
         .then(() => true)
         .catch(() => false);
@@ -1620,6 +1622,9 @@ interface RunProgress {
   /** The run's distinct warning sentences so far, in arrival order, so a kept
    *  partial record discloses them too. */
   notices: string[];
+  /** The commit the run read when the event carried none; set only after a
+   *  successful read, so the saved record names the head the review covered. */
+  headSha?: string;
 }
 
 /** {@link RunReads} keys. The diff names no identity because one instance serves one
@@ -1899,6 +1904,7 @@ async function generateReviewText(
         : event.headSha;
   if (!cliHeadSha && event.kind !== "commit" && cliReadsRepo(ai)) {
     cliHeadSha = await resolveEventHead(event, remoteNumber, prView);
+    if (cliHeadSha) progress.headSha = cliHeadSha;
     if (signal.aborted) return null;
   }
   // What the agentic run can do, from the same capability tables the interactive
@@ -2203,6 +2209,8 @@ async function persistReviewHistory(
   delivered: boolean,
   /** The run's distinct warning sentences; omitted from the record when none. */
   notices: readonly string[],
+  /** The head the run read when the event carried none; an event head wins. */
+  readHead: string | undefined,
 ): Promise<void> {
   if (!text.trim()) return;
   const kind = event.target.type;
@@ -2220,7 +2228,7 @@ async function persistReviewHistory(
     title: event.title,
     text,
     ...(thoughts.trim() ? { thoughts } : {}),
-    headSha: event.headSha ?? "",
+    headSha: event.headSha || readHead || "",
     startedAt: startedAtMs,
     finishedAt: now,
     ...(delivered ? { postedAt: now } : {}),
@@ -2250,6 +2258,8 @@ async function persistPartialReviewHistory(
   startedAtMs: number,
   /** The run's distinct warning sentences; omitted from the record when none. */
   notices: readonly string[],
+  /** The head the run read when the event carried none; an event head wins. */
+  readHead: string | undefined,
 ): Promise<void> {
   if (!text.trim()) return;
   const kind = event.target.type;
@@ -2268,7 +2278,7 @@ async function persistPartialReviewHistory(
     phase: "error",
     error,
     timedOut: true,
-    headSha: event.headSha ?? "",
+    headSha: event.headSha || readHead || "",
     startedAt: startedAtMs,
     finishedAt: Date.now(),
     ...(notices.length > 0 ? { notices: [...notices] } : {}),

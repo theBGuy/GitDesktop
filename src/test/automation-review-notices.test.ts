@@ -554,7 +554,37 @@ describe("an automated review that reads the repository", () => {
     expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-forge", PR_HEAD);
     remoteBody();
     await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
-    expect(savedRecord().headSha).toBe("");
+    expect(savedRecord().headSha).toBe(PR_HEAD);
+  });
+
+  it("an automated review of a remote pull request whose event names its head records that head", async () => {
+    const eventHead = "def4567890";
+    triggerAutomations({
+      ...openEvent("/r-open-event-head", { type: "remote", number: 12 }),
+      headSha: eventHead,
+    } as AutomationEvent);
+    await settled();
+    expect(gitReviewWorktree).toHaveBeenCalledWith(
+      "/r-open-event-head",
+      eventHead,
+    );
+    remoteBody();
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    expect(savedRecord().headSha).toBe(eventHead);
+  });
+
+  it("a timed-out review of a remote pull request with no head keeps the head it read on its partial record", async () => {
+    vi.mocked(runCliStream).mockImplementation(async (args) => {
+      args.setText("Partial findings.");
+      args.onTimedOut?.();
+      throw new Error("The review timed out.");
+    });
+    triggerAutomations(
+      openEvent("/r-open-partial", { type: "remote", number: 12 }),
+    );
+    await failure();
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    expect(savedRecord()).toMatchObject({ phase: "error", headSha: PR_HEAD });
   });
 
   it("a re-run of a stored event with no head resolves it again", async () => {

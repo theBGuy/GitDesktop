@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { buildReviewTools } from "@/lib/ai/review-tools";
 import { streamAi } from "@/lib/ai/stream";
 import type { AiProviderId, AiSettings } from "@/lib/ai/types";
-import { gitMergeBase } from "@/lib/git/api";
+import { gitBranchTips, gitMergeBase } from "@/lib/git/api";
 import {
   type ReviewContext,
   type ReviewTarget,
@@ -15,13 +16,19 @@ vi.mock("@/lib/ai/stream", async (importOriginal) => ({
   streamAi: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/ai/model-factory", () => ({ createModel: () => ({}) }));
-vi.mock("@/lib/git/api", () => ({
+vi.mock("@/lib/ai/review-tools", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/review-tools")>()),
+  buildReviewTools: vi.fn(() => ({})),
+}));
+vi.mock("@/lib/git/api", async (importOriginal) => ({
   getSecret: async () => "test-key",
   gitFetchObjects: async () => undefined,
   gitRemoveWorktree: async () => undefined,
   gitReviewWorktree: async () => undefined,
   forgePrExternalReviews: async () => [],
   gitMergeBase: vi.fn(),
+  gitBranchTips: vi.fn(),
+  tipOf: (await importOriginal<typeof import("@/lib/git/api")>()).tipOf,
   readRepoInstructions: async () => null,
 }));
 vi.mock("@/lib/settings/api", () => ({
@@ -257,5 +264,46 @@ describe("a local pull request's truncated diff", () => {
       compareRev: "",
     });
     expect(await localTruncationNote()).toBe(FALLBACK_NOTE);
+  });
+});
+
+const TIP = "89abcdef0123456789abcdef0123456789abcdef";
+const headlessLocalContext: ReviewContext = {
+  ...localContext,
+  headSha: undefined,
+};
+
+/** One review of the local pull request by an HTTP provider, with no head from the view. */
+async function httpLocalReview(cliRepoAware: boolean) {
+  vi.mocked(streamAi).mockClear();
+  resetReview(reviewKey(localTarget));
+  const ai = { provider: "anthropic", model: "", cliRepoAware } as AiSettings;
+  await startReview(localTarget, "t", ai, "general", headlessLocalContext);
+  expect(streamAi).toHaveBeenCalledTimes(1);
+}
+
+describe("an HTTP review of a local pull request whose view supplied no head", () => {
+  beforeEach(() => {
+    vi.mocked(gitMergeBase).mockReset();
+    vi.mocked(gitMergeBase).mockResolvedValue({
+      mergeBase: FORK,
+      compareRev: "refs/heads/feature",
+    });
+    vi.mocked(gitBranchTips).mockReset();
+    vi.mocked(gitBranchTips).mockResolvedValue({ feature: TIP });
+    vi.mocked(buildReviewTools).mockClear();
+  });
+
+  it("hands its tools the branch tip when it reads the repository", async () => {
+    await httpLocalReview(true);
+    expect(gitBranchTips).toHaveBeenCalledWith("/r", ["feature"]);
+    expect(buildReviewTools).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(buildReviewTools).mock.calls[0]?.[0].headSha).toBe(TIP);
+  });
+
+  it("reads no head when repository access is off", async () => {
+    await httpLocalReview(false);
+    expect(gitBranchTips).not.toHaveBeenCalled();
+    expect(buildReviewTools).not.toHaveBeenCalled();
   });
 });

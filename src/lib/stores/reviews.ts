@@ -672,9 +672,10 @@ export async function startReview(
       useReviewStore.getState().remove(key);
       return;
     }
-    // A run that reads the repository reads a commit; when the view supplied none it
-    // is read here, and a run still without one stops in the stream.
-    if (!runHead && cliReadsRepo(ai)) {
+    // A run that reads the repository, or an agentic run whose tools read it, reads a
+    // commit; when the view supplied none it is read here. A CLI run still without one
+    // stops in the stream; an HTTP run carries on, its tools without a default ref.
+    if (!runHead && (cliReadsRepo(ai) || agenticRun)) {
       runHead = await resolveMissingHead(context, target);
       if (control.cancelled) return;
     }
