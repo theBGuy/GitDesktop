@@ -30,7 +30,7 @@ const providers = [
 ];
 
 const agentAbilities = [
-  "Delegate a task to a Claude, Codex, Copilot, opencode, or Antigravity agent — it starts in a separate worktree on its own branch",
+  "Delegate a task to a Claude, Codex, Copilot, opencode, or Antigravity agent (Antigravity on Windows) — it starts in a separate worktree on its own branch",
   "Follow every file it reads and edits; expand any edit to its diff inline",
   "Keep the result as a branch, open a local PR from it, or discard it",
   "Best-of-N — fan one task across 2–5 arms, each with its own agent, model & effort, and keep the winner (with an upfront cost estimate)",
@@ -116,9 +116,10 @@ const agentAbilities = [
           <h3 class="text-ink">Agentic, and read-only.</h3>
           <p class="mt-2 max-w-[48ch] text-sm leading-relaxed text-muted">
             Pull the full diff past the prompt budget, read any file at any ref, search
-            the repo, and run history — end to end read-only. Works with CLI agent
-            models (over a read-only MCP server) and with API models through a native
-            tool loop that needs no workspace, so it starts instantly.
+            the repo, and run history — end to end read-only. Works with Claude, Copilot
+            and opencode CLI models (over a read-only MCP server) and with API models
+            through a native tool loop that needs no workspace, so it starts instantly.
+            Codex and Antigravity reviews reach less.
           </p>
         </div>
         <div class="min-w-0">

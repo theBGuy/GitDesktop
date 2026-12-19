@@ -1,5 +1,6 @@
 import type { ToolSet } from "ai";
 import { useCallback, useRef, useState } from "react";
+import { presentError } from "@/lib/error-summary";
 import {
   gitFetchObjects,
   gitRemoveWorktree,
@@ -65,6 +66,12 @@ export interface CliStreamOpts {
   onNotice?: (text: string) => void;
 }
 
+/** Why a repo-aware review stopped before it ran: the commit it reads couldn't
+ *  be checked out for the agent. Advice-free; the backend's reason follows when
+ *  it has one. */
+export const REVIEW_HEAD_UNAVAILABLE =
+  "Couldn't prepare the commit this review reads, so it didn't run.";
+
 /**
  * Drives one streaming agent-CLI run, accumulating deltas into `setText`.
  * Shared by the PR review, automated reviews, and (through useAiTextStream) the
@@ -101,16 +108,26 @@ export async function runCliStream({
   // the active checkout, run the agent in a detached review worktree pinned at that
   // commit so it reads the PR's files, not the user's current branch. The backend
   // hands out one reused per-repo worktree, and a throwaway mint when another
-  // review already holds it.
+  // review already holds it; null means the checkout is already at that commit.
   let cwd = repoPath;
   let worktree: string | null = null;
   if (ai.cliRepoAware && headSha) {
     setStatus("Preparing review workspace…");
     // A remote PR head (fork / pushed elsewhere) may not be a local object, so
-    // best-effort fetch it first — otherwise the worktree can't pin it and the
-    // agent silently falls back to the user's checked-out branch.
+    // best-effort fetch it first; the worktree below is what must succeed.
     await gitFetchObjects(repoPath, [headSha]).catch(() => undefined);
-    worktree = await gitReviewWorktree(repoPath, headSha).catch(() => null);
+    try {
+      worktree = await gitReviewWorktree(repoPath, headSha);
+    } catch (e) {
+      // The prompt already told the agent the files are at the PR head, so a run
+      // in the live checkout would review the wrong files: stop before any spawn.
+      const reason = presentError(e).summary.trim();
+      throw new Error(
+        reason
+          ? `${REVIEW_HEAD_UNAVAILABLE} ${reason}`
+          : REVIEW_HEAD_UNAVAILABLE,
+      );
+    }
     if (worktree) cwd = worktree;
   }
 

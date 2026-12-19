@@ -977,7 +977,7 @@ export const capabilities: Capability[] = [
     group: "AI · generate & review",
     ai: true,
     label:
-      "Agentic review — reads the full diff, files, search & history, read-only",
+      "Agentic review — reads the full diff, files, search & history, read-only (Codex and Antigravity reviews reach less)",
   },
   {
     group: "AI · generate & review",
@@ -1083,7 +1083,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Delegate a task to a Claude, Codex, Copilot, opencode or Antigravity agent — searchable model picker (live opencode, Codex, Copilot and Antigravity catalogs), any typed id accepted (on Antigravity, one without spaces or a leading dash)",
+      "Delegate a task to a Claude, Codex, Copilot, opencode or Antigravity agent (Antigravity on Windows) — searchable model picker (live opencode, Codex, Copilot and Antigravity catalogs), any typed id accepted (on Antigravity, one without spaces or a leading dash)",
     highlight: true,
   },
   {
@@ -1163,7 +1163,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Slash commands & Agent Skills in the agent composer — project and global, the shared .agents/skills folder included",
+      "Slash commands & Agent Skills in the agent composer — project and global, the shared .agents/skills folder included (Antigravity reads the project's .agents/skills only)",
   },
 
   // — AI · MCP & providers —

@@ -34,6 +34,9 @@ export interface AutomationRunResult {
   phase?: "error";
   error?: string;
   timedOut?: boolean;
+  /** The run's distinct warning sentences, in arrival order; absent when none.
+   *  Read through `reviewNotices`, which drops a malformed entry. */
+  notices?: string[];
 }
 
 /** Records kept per repo, pruned on every write so the file stays bounded.

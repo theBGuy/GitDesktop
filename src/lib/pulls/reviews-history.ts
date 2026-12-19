@@ -42,9 +42,10 @@ export interface PersistedReview {
    *  non-agentic / codex runs. Additive optional field; schemaVersion stays 1. */
   thoughts?: string;
   /** Warning sentences the run sent about steps it skipped or was refused, in
-   *  arrival order, shown above the review text. DISPLAY-ONLY — never fed into the
-   *  next run and never posted. Absent when the run sent none. Additive optional
-   *  field; schemaVersion stays 1. Read it through {@link reviewNotices}. */
+   *  arrival order, shown above the review text. Never fed into the next run; a
+   *  panel-posted review never carries them, an automated review's comment discloses
+   *  them on one line. Absent when the run sent none. Additive optional field;
+   *  schemaVersion stays 1. Read it through {@link reviewNotices}. */
   notices?: string[];
   /** PR head at the time this review ran — the delta anchor for the next run. */
   headSha: string;

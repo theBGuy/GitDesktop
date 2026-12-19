@@ -551,6 +551,51 @@ describe("sessions store: a run that rejects", () => {
     });
   }
 
+  const lateTerminals: [string, ReviewEvent][] = [
+    [
+      "error event",
+      {
+        kind: "error",
+        message: "the agent was killed",
+        partialText: null,
+        timedOut: false,
+      },
+    ],
+    [
+      "errored done",
+      { kind: "done", text: "the agent was killed", isError: true, costUsd: 0 },
+    ],
+  ];
+  for (const [name, event] of lateTerminals) {
+    it(`a turn stopped before a late ${name} arrives stays Cancelled., with no failure notice`, async () => {
+      await useSessionsStore
+        .getState()
+        .start(
+          REPO,
+          "Do it",
+          "",
+          "opencode",
+          "",
+          undefined,
+          undefined,
+          "worktree",
+        );
+      await vi.waitFor(() => expect(runs).toHaveLength(1));
+      const run = runs[0];
+      if (!run) throw new Error("runAgentSession was not called");
+      await useSessionsStore.getState().cancel("wt-1");
+      run.args.onEvent(event);
+      run.finish();
+      await vi.waitFor(() => expect(appendResult).toHaveBeenCalled());
+      expect(find("wt-1")?.turns[0]).toMatchObject({
+        status: "error",
+        error: "Cancelled.",
+      });
+      expect(find("wt-1")?.running).toBe(false);
+      expect(emitNotification).not.toHaveBeenCalled();
+    });
+  }
+
   it("a running turn whose run rejects shows the error and notifies", async () => {
     const reject = await startRejectable("opencode");
     reject(new Error("the agent could not start"));

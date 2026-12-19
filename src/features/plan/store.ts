@@ -97,8 +97,9 @@ export interface PlanRun {
   /** The conversation's stable uuid: `--session-id` on turn 1, `--resume` after.
    *  Every turn cancels by its own run id (its `TurnToken`), never this. */
   sessionId: string;
-  /** The CLI's native resume id captured on turn 1 (Codex thread / opencode
-   *  session), so a host conversation resumes the right thread. Unset until then. */
+  /** The CLI's native resume id captured on turn 1 (Codex thread, opencode
+   *  session, Antigravity conversation), so a host conversation resumes the right
+   *  thread. Unset until then. */
   nativeSessionId: string | null;
   /** The original prompt, for the sidebar row + the result header. */
   origin: { goal: string; issueTitle: string | null } | null;

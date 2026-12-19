@@ -821,7 +821,7 @@ async function runOneAction({
       ? cachedPrRef(event.repoPath, event.target.number)
       : undefined;
   // Per-action, so a second mode's run never inherits the first's text or verdict.
-  const progress: RunProgress = { text: "", timedOut: false };
+  const progress: RunProgress = { text: "", timedOut: false, notices: [] };
   // Let-box so the rerun closure carries THIS run's own key (assigned right
   // after registration): a re-run of the fresh row must replace the fresh row,
   // not the stale one it grew from.
@@ -910,7 +910,7 @@ async function runOneAction({
       handle.settle(); // no-op run: remove the row as before
       return;
     }
-    const { text, thoughts } = result;
+    const { text, thoughts, notices } = result;
     // Both gates throw BEFORE deliver and persistReviewHistory, so a bad run
     // neither posts a comment nor marks this head covered for pr-sync — it lands
     // in the catch below (failure toast + inbox row with Re-run + released claim).
@@ -943,6 +943,8 @@ async function runOneAction({
       // naming each (owner ruling); the manual panel confirms with the user.
       neutralizeRefs: true,
       text,
+      // A denied or blocked step is disclosed on the posted comment (owner ruling).
+      notices,
     });
     const { resultId, delivered } = await deliver(
       event,
@@ -950,6 +952,7 @@ async function runOneAction({
       body,
       text,
       remoteRef,
+      notices,
     );
     // Seed the review-history store so the next run (manual or auto) builds on these
     // findings and this headSha joins the heads pr-sync treats as covered. Best-effort.
@@ -962,6 +965,7 @@ async function runOneAction({
         thoughts,
         runStartedMs,
         delivered,
+        notices,
       ).catch(() => undefined);
     }
     // The local PR was deleted mid-run (deliver toasted it), so nothing was
@@ -1011,6 +1015,7 @@ async function runOneAction({
         reviewCfg.model,
         message,
         runStartedMs,
+        progress.notices,
       )
         .then(() => true)
         .catch(() => false);
@@ -1032,6 +1037,9 @@ async function runOneAction({
         phase: "error",
         error: message,
         timedOut: true,
+        ...(progress.notices.length > 0
+          ? { notices: [...progress.notices] }
+          : {}),
       };
       partialResultId = partial.id;
       keptPartial = await useAutomationResults
@@ -1545,6 +1553,8 @@ export function runAutomationNow(
 interface ReviewResult {
   text: string;
   thoughts: string;
+  /** The run's distinct warning sentences, in arrival order (CLI runs only). */
+  notices: string[];
 }
 
 /** The empty-diff outcome's toast tail and history detail, per cause. `empty` is
@@ -1586,6 +1596,9 @@ interface RunProgress {
   text: string;
   /** The backend killed the run at its deadline, rather than the run failing outright. */
   timedOut: boolean;
+  /** The run's distinct warning sentences so far, in arrival order, so a kept
+   *  partial record discloses them too. */
+  notices: string[];
 }
 
 /** {@link RunReads} keys. The diff names no identity because one instance serves one
@@ -1913,6 +1926,7 @@ async function generateReviewText(
   // route them the same way the interactive review does.
   if (isCliProvider(ai.provider)) {
     let thoughts = "";
+    const { notices } = progress;
     await runCliStream({
       ai,
       system,
@@ -1943,8 +1957,12 @@ async function generateReviewText(
         progress.timedOut = true;
       },
       isCancelled: () => signal.aborted,
+      // Distinct sentences, as the review panel keeps them.
+      onNotice: (n) => {
+        if (!notices.includes(n)) notices.push(n);
+      },
     });
-    return { text: progress.text, thoughts };
+    return { text: progress.text, thoughts, notices };
   }
 
   const client = await createAiClient(ai);
@@ -1960,8 +1978,8 @@ async function generateReviewText(
   })) {
     buffer += chunk;
   }
-  // The plain HTTP text path has no tool narration.
-  return { text: buffer, thoughts: "" };
+  // The plain HTTP text path has no tool narration and no notices.
+  return { text: buffer, thoughts: "", notices: [] };
 }
 
 /** Delivers one finished review to wherever its event's output belongs. `resultId` is
@@ -1975,8 +1993,16 @@ async function deliver(
   body: string,
   rawText: string,
   remoteRef: string | undefined,
+  /** The run's distinct warning sentences: any turns every arm's toast, inbox row
+   *  and OS notification to a warning saying it was posted with warnings. */
+  notices: readonly string[],
 ): Promise<{ resultId?: string; delivered: boolean }> {
   const label = modeLabel(mode);
+  const warned = notices.length > 0;
+  const withWarnings = warned ? " with warnings" : "";
+  const tone = warned ? "warning" : "success";
+  const announce = (...args: Parameters<typeof toast.success>) =>
+    warned ? toast.warning(...args) : toast.success(...args);
 
   if (event.kind === "commit") {
     // Commits have no comment surface — the results store is this review's only
@@ -1991,6 +2017,7 @@ async function deliver(
       text: rawText,
       createdAt: new Date().toISOString(),
       hash: event.hash,
+      ...(warned ? { notices: [...notices] } : {}),
     };
     // The session insert is synchronous; only the durable write is awaited, and a
     // store failure must never break delivery (the toast still opens the result).
@@ -1998,7 +2025,7 @@ async function deliver(
       .getState()
       .add(result)
       .catch(() => undefined);
-    toast.success(`AI ${label} of ${event.hash.slice(0, 7)} ready`, {
+    announce(`AI ${label} of ${event.hash.slice(0, 7)} ready${withWarnings}`, {
       duration: 15_000,
       action: {
         label: "View",
@@ -2014,8 +2041,8 @@ async function deliver(
       source: "automations",
       row: {
         kind: "review-ready",
-        tone: "success",
-        title: `AI ${label} of ${event.hash.slice(0, 7)} ready`,
+        tone,
+        title: `AI ${label} of ${event.hash.slice(0, 7)} ready${withWarnings}`,
         subtitle: event.title,
         repoPath: event.repoPath,
         repoName: repoNameFromPath(event.repoPath),
@@ -2023,7 +2050,7 @@ async function deliver(
         dedupeKey: `automation-review:${event.repoPath}:commit:${event.hash}:${mode}`,
       },
       os: {
-        title: `AI ${label} ready`,
+        title: `AI ${label} ready${withWarnings}`,
         body: `${event.hash.slice(0, 7)} — ${event.title}`,
         focus: "unfocused",
       },
@@ -2056,13 +2083,13 @@ async function deliver(
     });
     const prNumber = event.target.number;
     const ref = remoteRef ?? cachedPrRef(event.repoPath, prNumber);
-    toast.success(`AI ${label} posted on ${ref}`);
+    announce(`AI ${label} posted on ${ref}${withWarnings}`);
     emitNotification({
       source: "automations",
       row: {
         kind: "review-posted",
-        tone: "success",
-        title: `AI ${label} posted on ${ref}`,
+        tone,
+        title: `AI ${label} posted on ${ref}${withWarnings}`,
         subtitle: `"${event.title}"`,
         repoPath: event.repoPath,
         repoName: repoNameFromPath(event.repoPath),
@@ -2077,7 +2104,7 @@ async function deliver(
         dedupeKey: `automation-review:${event.repoPath}:remote:origin:${prNumber}:${mode}`,
       },
       os: {
-        title: `AI ${label} posted on ${ref}`,
+        title: `AI ${label} posted on ${ref}${withWarnings}`,
         body: event.title,
         focus: "unfocused",
       },
@@ -2108,20 +2135,20 @@ async function deliver(
   await queryClient.invalidateQueries({
     queryKey: ["local-prs", event.repoPath],
   });
-  toast.success(`AI ${label} added to "${pr.title}"`);
+  announce(`AI ${label} added to "${pr.title}"${withWarnings}`);
   emitNotification({
     source: "automations",
     row: {
       kind: "review-posted",
-      tone: "success",
-      title: `AI ${label} added to "${pr.title}"`,
+      tone,
+      title: `AI ${label} added to "${pr.title}"${withWarnings}`,
       repoPath: event.repoPath,
       repoName: repoNameFromPath(event.repoPath),
       target: { type: "pr", kind: "local", ref: targetId, lens: "origin" },
       dedupeKey: `automation-review:${event.repoPath}:local:origin:${targetId}:${mode}`,
     },
     os: {
-      title: `AI ${label} finished`,
+      title: `AI ${label} finished${withWarnings}`,
       body: `Local PR "${pr.title}"`,
       focus: "unfocused",
     },
@@ -2146,6 +2173,8 @@ async function persistReviewHistory(
   /** deliver() actually posted the comment — only then is the record stamped
    *  posted, so its history row never claims a comment that didn't land. */
   delivered: boolean,
+  /** The run's distinct warning sentences; omitted from the record when none. */
+  notices: readonly string[],
 ): Promise<void> {
   if (!text.trim()) return;
   const kind = event.target.type;
@@ -2167,6 +2196,7 @@ async function persistReviewHistory(
     startedAt: startedAtMs,
     finishedAt: now,
     ...(delivered ? { postedAt: now } : {}),
+    ...(notices.length > 0 ? { notices: [...notices] } : {}),
   });
   await queryClient.invalidateQueries({
     queryKey: reviewHistoryKey(event.repoPath, "origin", kind, ref),
@@ -2190,6 +2220,8 @@ async function persistPartialReviewHistory(
   /** The failure reason shown with the kept output. */
   error: string,
   startedAtMs: number,
+  /** The run's distinct warning sentences; omitted from the record when none. */
+  notices: readonly string[],
 ): Promise<void> {
   if (!text.trim()) return;
   const kind = event.target.type;
@@ -2211,6 +2243,7 @@ async function persistPartialReviewHistory(
     headSha: event.headSha ?? "",
     startedAt: startedAtMs,
     finishedAt: Date.now(),
+    ...(notices.length > 0 ? { notices: [...notices] } : {}),
   });
   await Promise.all([
     queryClient.invalidateQueries({

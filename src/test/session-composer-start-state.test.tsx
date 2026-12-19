@@ -611,7 +611,12 @@ describe("SessionComposer with an agent that can't run in a container", () => {
     mount();
     await waitFor(() => expect(pending()).toBeNull());
     const send = screen.getByRole("button", { name: "Send" });
-    await waitFor(() => expect(send).toBeDisabled());
+    // Send is also held while settings load, so the Options popover opens only
+    // once the hold names its reason: the settled composer.
+    await waitFor(() => {
+      expect(send).toBeDisabled();
+      expect(send).toHaveAccessibleDescription(REASON);
+    });
     const isolation = await openOptions(user);
     await user.click(
       within(isolation).getByRole("radio", { name: /Worktree/ }),
@@ -646,6 +651,10 @@ describe("SessionComposer with an agent that can't run in a container", () => {
     setPending({ ...AGY, isolation: "worktree" });
     mount();
     await waitFor(() => expect(pending()).toBeNull());
+    // Send leaves its settings-load hold once settings land.
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Send" })).toBeEnabled(),
+    );
     await openOptions(user);
     expect(
       screen.getByText(
@@ -664,6 +673,9 @@ describe("SessionComposer with an agent that can't run in a container", () => {
     setPending({ ...AGY, agent: "codex", isolation: "worktree" });
     mount();
     await waitFor(() => expect(pending()).toBeNull());
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Send" })).toBeEnabled(),
+    );
     await openOptions(user);
     expect(
       screen.getByText(

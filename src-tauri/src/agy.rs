@@ -508,11 +508,13 @@ fn unicode_text(path: &Path) -> AppResult<&str> {
 /// Prepares one run in `base`: checks the mode against `worktree` before touching the disk,
 /// gives a read-only mode a fresh empty `work-<hex>` folder (refused inside a Git
 /// repository, before anything is written), then writes the settings file. A `Write` run
-/// starts in its worktree, which is used as given.
+/// starts in its worktree, which is used as given. `probe` answers for each `.git` entry
+/// the repository check looks at (`git_entry_on_disk` outside tests).
 pub(crate) fn agy_prepare_run(
     base: &Path,
     access: AgyAccess,
     worktree: Option<&Path>,
+    probe: GitEntryProbe,
 ) -> AppResult<AgyRun> {
     match (access, worktree) {
         (AgyAccess::Isolated | AgyAccess::RepoRead, Some(_)) => {
@@ -532,7 +534,7 @@ pub(crate) fn agy_prepare_run(
         None => {
             let work = base.join(format!("work-{:032x}", uuid::Uuid::new_v4().as_u128()));
             unicode_text(&work)?;
-            prepare_empty_work_dir(base, &work)?
+            prepare_empty_work_dir_with(base, &work, &|dir| std::fs::remove_dir_all(dir), &probe)?
         }
     };
     write_settings_file(base, access)?;
@@ -543,17 +545,32 @@ pub(crate) fn agy_prepare_run(
     })
 }
 
-/// Writes `<base>/settings.json` for the mode, replacing an earlier one.
+/// Writes `<base>/settings.json` for the mode, replacing an earlier one only when it
+/// differs: an overlapping same-mode turn's agy may be reading it.
 fn write_settings_file(base: &Path, access: AgyAccess) -> AppResult<()> {
     std::fs::create_dir_all(base)?;
-    std::fs::write(base.join(AGY_SETTINGS_FILE), agy_settings_json(access))?;
+    write_if_changed(
+        &base.join(AGY_SETTINGS_FILE),
+        &agy_settings_json(access),
+        |path, text| std::fs::write(path, text),
+    )?;
     Ok(())
 }
 
-fn prepare_empty_work_dir(base: &Path, work: &Path) -> AppResult<PathBuf> {
-    prepare_empty_work_dir_with(base, work, &|dir| std::fs::remove_dir_all(dir), &|git| {
-        git.symlink_metadata().map(|_| ())
-    })
+/// Answers `Ok` when a `.git` entry exists at the path and `NotFound` when none does; any
+/// other error refuses the run.
+pub(crate) type GitEntryProbe = fn(&Path) -> std::io::Result<()>;
+
+/// The real `GitEntryProbe`: an entry of any type counts, a link included.
+pub(crate) fn git_entry_on_disk(git: &Path) -> std::io::Result<()> {
+    git.symlink_metadata().map(|_| ())
+}
+
+/// A `GitEntryProbe` that finds no `.git` anywhere, so a test's read-only run prepares
+/// wherever the temp folder sits.
+#[cfg(test)]
+pub(crate) fn no_git_entry(_: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::NotFound.into())
 }
 
 /// Creates `work` empty. agy loads workspace config from its cwd and from the cwd's git
@@ -743,23 +760,23 @@ pub(crate) fn agy_git_global(base: &Path, files: Vec<PathBuf>) -> AppResult<Opti
     }
     std::fs::create_dir_all(base)?;
     let include = base.join(AGY_GIT_INCLUDE_FILE);
-    write_include_if_changed(&include, &git_include_text(&files), |path, text| {
+    write_if_changed(&include, &git_include_text(&files), |path, text| {
         std::fs::write(path, text)
     })?;
     Ok(Some(include))
 }
 
-/// Writes `text` to `include` only when the file holds something else: a write truncates
-/// the file first, and a stopped turn's git may still be reading it.
-fn write_include_if_changed(
-    include: &Path,
+/// Writes `text` to `path` only when the file holds something else: a write truncates the
+/// file first, and another turn's agy or git may still be reading it.
+fn write_if_changed(
+    path: &Path,
     text: &str,
     write: impl FnOnce(&Path, &str) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    if std::fs::read(include).is_ok_and(|held| held == text.as_bytes()) {
+    if std::fs::read(path).is_ok_and(|held| held == text.as_bytes()) {
         return Ok(());
     }
-    write(include, text)
+    write(path, text)
 }
 
 const PREAMBLE_PATH_CAP: usize = 2_000;
@@ -843,6 +860,9 @@ pub(crate) const AGY_POST_RESULT_GRACE: Duration = if cfg!(test) {
 const AGY_OUTPUT_LOST: &str = "GitDesktop lost Antigravity's output before the run finished.";
 
 const AGY_NO_ANSWER: &str = "Antigravity returned no answer.";
+
+const AGY_BLOCKED_NO_ANSWER: &str =
+    "Antigravity stopped without an answer: a permission rule blocked one of its steps.";
 
 const AGY_REPORTED_ERROR: &str = "Antigravity reported an error.";
 
@@ -972,15 +992,20 @@ fn agy_tool_kind(name: Option<&str>) -> &'static str {
     }
 }
 
-/// The step a blocked-step sentence names; never the raw tool id of a known tool.
+/// The step a blocked-step sentence names, from `agy_tool_kind`'s category, so no tool id
+/// that function knows is printed raw; an unknown tool keeps its id.
 fn blocked_step_name(name: Option<&str>) -> &str {
-    match name {
-        Some("read_file") => "file read",
-        Some("write_file") => "file write",
-        Some("edit_file") => "file edit",
-        Some("run_command") => "command",
-        Some(other) => other,
-        None => "tool",
+    match agy_tool_kind(name) {
+        "read" => "file read",
+        "write" => "file write",
+        "edit" => "file edit",
+        "run" => "command",
+        "task" => "subagent",
+        "list" => "file listing",
+        "search" => "file search",
+        "web-search" => "web search",
+        "web-fetch" => "web page fetch",
+        _ => name.unwrap_or("tool"),
     }
 }
 
@@ -1009,24 +1034,44 @@ fn agy_subagent_target(step: &Value) -> Option<String> {
     crate::agent::tool_target(&json!({ "prompt": label }))
 }
 
-/// The names of the denied actions: each one's display name, else its action, trimmed and
-/// deduplicated; `a tool` when the list is non-empty but names nothing.
+/// `blocked_step_name`'s phrase for a denied action's permission action or display name,
+/// None when neither `agy_tool_kind` nor the captured spellings (`command` / `Bash` for a
+/// command, `ReadFile` for a file read) recognise it.
+fn denied_step_phrase(name: &str) -> Option<String> {
+    let tool = match name {
+        "command" | "Bash" => "run_command",
+        "ReadFile" => "read_file",
+        other => other,
+    };
+    (agy_tool_kind(Some(tool)) != "other").then(|| blocked_step_name(Some(tool)).to_string())
+}
+
+/// The names of the denied actions, trimmed and deduplicated: the phrase for a recognised
+/// action or display name, else the display name, else the action, as given (a name
+/// it doesn't recognise stays raw); `a tool` when the list is non-empty but names nothing.
 fn denied_names(result: &Value) -> Vec<String> {
     let Some(actions) = result.get("denied_actions").and_then(Value::as_array) else {
         return Vec::new();
     };
     let mut names: Vec<String> = Vec::new();
     for action in actions {
-        let name = ["display_name", "action"].into_iter().find_map(|key| {
-            action
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+        let fields: Vec<&str> = ["action", "display_name"]
+            .into_iter()
+            .filter_map(|key| {
+                action
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .collect();
+        let name = fields
+            .iter()
+            .find_map(|field| denied_step_phrase(field))
+            .or_else(|| fields.last().map(|field| field.to_string()));
         if let Some(name) = name {
-            if !names.iter().any(|n| n == name) {
-                names.push(name.to_string());
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
     }
@@ -1215,13 +1260,32 @@ pub(crate) fn agy_conclusion(
     let answered_after_denial =
         st.text_after_tools() || (!st.streamed && !result.response.trim().is_empty());
     match result.status.as_deref() {
-        Some("SUCCESS") if result.denied.is_empty() && answered => answer(),
+        Some("SUCCESS")
+            if result.denied.is_empty()
+                && answered
+                && (st.blocked.is_empty() || answered_after_denial) =>
+        {
+            answer()
+        }
+        // Narration before a rule-blocked step is no answer; the block notice already went
+        // out mid-stream, so the terminal carries no second one.
+        Some("SUCCESS") if result.denied.is_empty() && answered => vec![ReviewEvent::Error {
+            message: AGY_BLOCKED_NO_ANSWER.to_string(),
+            partial_text: st.last_text.clone(),
+            timed_out: false,
+        }],
+        // No text at all: a rule-blocked step still names why.
         Some("SUCCESS") if result.denied.is_empty() => {
+            let lead = if st.blocked.is_empty() {
+                AGY_NO_ANSWER
+            } else {
+                AGY_BLOCKED_NO_ANSWER
+            };
             let detail = agy_stderr_detail(stderr);
             let message = if detail.is_empty() {
-                AGY_NO_ANSWER.to_string()
+                lead.to_string()
             } else {
-                format!("{AGY_NO_ANSWER}\n\n{detail}")
+                format!("{lead}\n\n{detail}")
             };
             vec![ReviewEvent::error(message)]
         }
@@ -2161,8 +2225,36 @@ mod tests {
             assert_eq!(got, vec![notice("agyToolBlocked", text)]);
             texts.extend(got);
         }
+        let known = [
+            "run_command",
+            "edit_file",
+            "write_file",
+            "read_file",
+            "view_file",
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "sed_file",
+            "read_url_content",
+            "search_web",
+            "list_dir",
+            "find_by_name",
+            "grep_search",
+            "invoke_subagent",
+        ];
+        for id in known {
+            assert_ne!(agy_tool_kind(Some(id)), "other", "{id}");
+            let line = cmd[4].replacen(
+                "\"tool_name\":\"run_command\"",
+                &format!("\"tool_name\":\"{id}\""),
+                1,
+            );
+            let mut st = AgyStream::new(AgySurface::Session);
+            texts.extend(of_kind(&wire(&parse_agy_line(&line, &mut st)), "notice"));
+        }
+        assert_eq!(texts.len(), 3 + known.len());
         for text in &texts {
-            for id in ["run_command", "edit_file", "write_file", "read_file"] {
+            for id in known {
                 assert!(!text["text"].as_str().expect("text").contains(id), "{text}");
             }
         }
@@ -2209,7 +2301,7 @@ mod tests {
         let message = error_message(&events);
         assert_eq!(
             message,
-            "Antigravity stopped without an answer: it needed a permission this run does not have (Bash)."
+            "Antigravity stopped without an answer: it needed a permission this run does not have (command)."
         );
         assert!(of_kind(&events, "done").is_empty());
         assert!(!message.contains("dangerously"));
@@ -2220,7 +2312,7 @@ mod tests {
         let events = run_path(&lines_of(P4_READ_OUT), AgySurface::Session, false, "");
         assert_eq!(
             error_message(&events),
-            "Antigravity stopped without an answer: it needed a permission this run does not have (ReadFile)."
+            "Antigravity stopped without an answer: it needed a permission this run does not have (file read)."
         );
     }
 
@@ -2237,7 +2329,7 @@ mod tests {
         lines.push(answered);
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         let text =
-            "Antigravity skipped a step that needed a permission this run does not have (Bash).";
+            "Antigravity skipped a step that needed a permission this run does not have (command).";
 
         let events = run_path(&lines, AgySurface::Session, false, P7_STDERR);
         assert_eq!(
@@ -2382,7 +2474,7 @@ mod tests {
         let terminal = first_terminal(&events);
         assert_eq!(
             terminal["message"],
-            "Antigravity stopped without an answer: it needed a permission this run does not have (Bash)."
+            "Antigravity stopped without an answer: it needed a permission this run does not have (command)."
         );
         assert_eq!(terminal["partialText"], "Checking the log first.");
         assert_eq!(terminal["timedOut"], false);
@@ -2435,7 +2527,7 @@ mod tests {
         let terminal = first_terminal(events);
         assert_eq!(
             terminal["message"],
-            "Antigravity stopped without an answer: it needed a permission this run does not have (Bash)."
+            "Antigravity stopped without an answer: it needed a permission this run does not have (command)."
         );
         assert_eq!(terminal["partialText"], "Checking the log first.");
         assert_eq!(events.last(), Some(terminal));
@@ -2459,7 +2551,7 @@ mod tests {
             denied_with_response(&[AFTER_TOOL], "Checking the log first.\\nPartial answer.");
         let events = run_with_narration(&lines);
         let text =
-            "Antigravity skipped a step that needed a permission this run does not have (Bash).";
+            "Antigravity skipped a step that needed a permission this run does not have (command).";
         assert_eq!(
             events[events.len() - 2..],
             [notice("agyAutoDenied", text), done("Partial answer.")]
@@ -2472,7 +2564,7 @@ mod tests {
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         let events = run_path(&lines, AgySurface::Session, false, P7_STDERR);
         let text =
-            "Antigravity skipped a step that needed a permission this run does not have (Bash).";
+            "Antigravity skipped a step that needed a permission this run does not have (command).";
         assert_eq!(
             events[events.len() - 3..],
             [
@@ -2545,7 +2637,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_blocked_commands_with_an_answer_end_done() {
+    fn text_after_rule_blocked_steps_ends_done_and_keeps_the_block_notices() {
         let events = run_path(&lines_of(C5_SKILLS), AgySurface::Session, false, "");
         let notices = of_kind(&events, "notice");
         assert_eq!(notices.len(), 3);
@@ -2554,6 +2646,98 @@ mod tests {
         assert_eq!(terminal["kind"], "done");
         assert_eq!(terminal["isError"], false);
         assert!(of_kind(&events, "error").is_empty());
+    }
+
+    #[test]
+    fn narration_before_a_rule_blocked_step_is_no_answer() {
+        let cmd = lines_of(T2_CMD);
+        let narration = "I'll check the working tree.";
+        let said = format!(
+            r#"{{"event":"step_update","step_update":{{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"{narration}"}}}}"#
+        );
+        let result = result_line(&format!(r#""status":"SUCCESS","response":"{narration}""#));
+        let blocked = "A permission rule blocked Antigravity's command step.";
+        for (surface, block_notes) in [
+            (AgySurface::Session, vec![notice("agyToolBlocked", blocked)]),
+            (
+                AgySurface::Review,
+                vec![status(blocked), notice("agyToolBlocked", blocked)],
+            ),
+        ] {
+            let events = run_path(
+                &[said.as_str(), cmd[3], cmd[4], result.as_str()],
+                surface,
+                false,
+                "",
+            );
+            assert_eq!(
+                events,
+                [
+                    vec![delta(narration), tool("run", Some("git status"))],
+                    block_notes,
+                    vec![json!({
+                        "kind": "error",
+                        "message": AGY_BLOCKED_NO_ANSWER,
+                        "partialText": narration,
+                        "timedOut": false
+                    })],
+                ]
+                .concat()
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_blocked_step_with_no_text_at_all_ends_in_the_blocked_sentence() {
+        let cmd = lines_of(T2_CMD);
+        let result = result_line(r#""status":"SUCCESS","response":"""#);
+        let events = run_path(
+            &[cmd[3], cmd[4], result.as_str()],
+            AgySurface::Session,
+            false,
+            "",
+        );
+        assert_eq!(error_message(&events), AGY_BLOCKED_NO_ANSWER);
+        assert!(of_kind(&events, "done").is_empty());
+        // agy's own stderr still follows the lead, as on a run with no block.
+        let events = run_path(
+            &[cmd[3], cmd[4], result.as_str()],
+            AgySurface::Review,
+            false,
+            "boom\n",
+        );
+        assert_eq!(
+            error_message(&events),
+            format!("{AGY_BLOCKED_NO_ANSWER}\n\nboom")
+        );
+    }
+
+    #[test]
+    fn denied_steps_are_named_in_the_blocked_steps_phrases_and_unknown_names_stay() {
+        let names = |actions: &str| {
+            denied_names(
+                &serde_json::from_str(&format!(r#"{{"denied_actions":{actions}}}"#)).unwrap(),
+            )
+        };
+        assert_eq!(
+            names(
+                r#"[{"action":"command","display_name":"Bash"},{"action":"read_file","display_name":"ReadFile"}]"#
+            ),
+            ["command", "file read"]
+        );
+        // A display name alone, or an action alone, maps the same way.
+        assert_eq!(
+            names(r#"[{"display_name":"Bash"},{"action":"read_file"},{"action":"run_command"}]"#),
+            ["command", "file read"]
+        );
+        // An action neither spelling recognises keeps its display name, else itself.
+        assert_eq!(
+            names(
+                r#"[{"action":"mcp","display_name":"gitdesktop/read_file"},{"action":"mcp_tool"},{}]"#
+            ),
+            ["gitdesktop/read_file", "mcp_tool"]
+        );
+        assert_eq!(names(r#"[{},{"action":" "}]"#), ["a tool"]);
     }
 
     #[test]
@@ -2755,9 +2939,13 @@ mod tests {
     #[test]
     fn args_refuse_a_value_agy_would_misread() {
         let t = temp();
-        assert!(outside_any_repository(t.path()));
+        assert!(
+            outside_any_repository(t.path()),
+            "the premise: no ancestor of the temp folder holds .git"
+        );
         let base = t.path().join("base");
-        let run = agy_prepare_run(&base, AgyAccess::RepoRead, None).expect("a read-only run");
+        let run = agy_prepare_run(&base, AgyAccess::RepoRead, None, git_entry_on_disk)
+            .expect("a read-only run");
         assert_eq!(values_check(&run), Ok(()));
         assert!(
             AGY_BAD_MODEL.contains("model") && AGY_BAD_CONVERSATION.contains("conversation"),
@@ -2769,12 +2957,11 @@ mod tests {
     fn args_follow_the_mode() {
         let t = temp();
         let w = temp();
-        assert!(outside_any_repository(t.path()));
         let base = t.path().join("base");
         let words = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let mut all = Vec::new();
         for access in [AgyAccess::Isolated, AgyAccess::RepoRead] {
-            let run = agy_prepare_run(&base, access, None).expect("a read-only run");
+            let run = agy_prepare_run(&base, access, None, no_git_entry).expect("a read-only run");
             let p = run.settings.clone();
             let args = argv(&run, "gemini-4-hydrogen-high", None);
             assert_eq!(
@@ -2799,7 +2986,8 @@ mod tests {
                 all.push(resumed);
             }
         }
-        let run = agy_prepare_run(&base, AgyAccess::Write, Some(w.path())).expect("a write run");
+        let run = agy_prepare_run(&base, AgyAccess::Write, Some(w.path()), no_git_entry)
+            .expect("a write run");
         let p = run.settings.clone();
         let first = argv(&run, "m", None);
         assert_eq!(
@@ -2845,7 +3033,6 @@ mod tests {
     fn prepared_run_binds_mode_settings_and_cwd() {
         let t = temp();
         let w = temp();
-        assert!(outside_any_repository(t.path()));
         let base = t.path().join("base");
         let settings_file = base.join("settings.json");
         for (access, bytes) in [
@@ -2854,7 +3041,8 @@ mod tests {
             (AgyAccess::RepoRead, REPO_READ_BYTES),
         ] {
             let worktree = (access == AgyAccess::Write).then(|| w.path());
-            let run = agy_prepare_run(&base, access, worktree).expect("a prepared run");
+            let run =
+                agy_prepare_run(&base, access, worktree, no_git_entry).expect("a prepared run");
             assert_eq!(run.access(), access);
             assert_eq!(
                 std::fs::read_to_string(&settings_file).expect("the settings file"),
@@ -2870,8 +3058,9 @@ mod tests {
                 assert!(is_empty_dir(run.cwd()));
             }
         }
-        agy_prepare_run(&base, AgyAccess::RepoRead, None).expect("a repo-read run");
-        agy_prepare_run(&base, AgyAccess::Write, Some(w.path())).expect("a write run");
+        agy_prepare_run(&base, AgyAccess::RepoRead, None, no_git_entry).expect("a repo-read run");
+        agy_prepare_run(&base, AgyAccess::Write, Some(w.path()), no_git_entry)
+            .expect("a write run");
         assert_eq!(
             std::fs::read_to_string(&settings_file).expect("the settings file"),
             WRITE_BYTES
@@ -2882,22 +3071,24 @@ mod tests {
     fn prepared_run_refuses_a_mismatched_worktree() {
         let t = temp();
         let w = temp();
-        assert!(outside_any_repository(t.path()));
         let base = t.path().join("base");
         assert!(is_invalid_argument(agy_prepare_run(
             &base,
             AgyAccess::Isolated,
-            Some(w.path())
+            Some(w.path()),
+            no_git_entry
         )));
         assert!(is_invalid_argument(agy_prepare_run(
             &base,
             AgyAccess::RepoRead,
-            Some(w.path())
+            Some(w.path()),
+            no_git_entry
         )));
         assert!(is_invalid_argument(agy_prepare_run(
             &base,
             AgyAccess::Write,
-            None
+            None,
+            no_git_entry
         )));
         assert!(!base.exists());
     }
@@ -2922,7 +3113,6 @@ mod tests {
     #[test]
     fn prepared_work_folder_is_empty_and_outside_any_repository() {
         let t = temp();
-        assert!(outside_any_repository(t.path()));
         let base = t.path().join("base");
         put_file(&base.join("work-0").join(".agents").join("x"));
         put_file(&base.join("work-0").join("old.txt"));
@@ -2930,7 +3120,7 @@ mod tests {
         put_file(&base.join("home").join("keep"));
         std::fs::write(base.join("settings.json"), "old").expect("old settings");
 
-        let one = agy_prepare_run(&base, AgyAccess::RepoRead, None).expect("run one");
+        let one = agy_prepare_run(&base, AgyAccess::RepoRead, None, no_git_entry).expect("run one");
         assert_eq!(one.cwd().parent(), Some(base.as_path()));
         assert!(is_work_name(one.cwd()), "{}", one.cwd().display());
         assert!(is_empty_dir(one.cwd()));
@@ -2941,7 +3131,7 @@ mod tests {
             std::fs::read_to_string(base.join("settings.json")).expect("settings"),
             REPO_READ_BYTES
         );
-        let two = agy_prepare_run(&base, AgyAccess::RepoRead, None).expect("run two");
+        let two = agy_prepare_run(&base, AgyAccess::RepoRead, None, no_git_entry).expect("run two");
         assert_ne!(two.cwd(), one.cwd());
         assert!(is_empty_dir(two.cwd()));
         assert!(!one.cwd().exists());
@@ -2960,7 +3150,7 @@ mod tests {
         ] {
             put_file(&base.join("work-0").join("old.txt"));
             std::fs::write(base.join("settings.json"), "old").expect("old settings");
-            let message = command_message(agy_prepare_run(base, access, None));
+            let message = command_message(agy_prepare_run(base, access, None, git_entry_on_disk));
             assert!(
                 message.contains(&format!("({})", holder.display())),
                 "{message}"
@@ -2977,21 +3167,19 @@ mod tests {
     #[test]
     fn work_folder_removal_failure_does_not_fail_the_run() {
         let t = temp();
-        assert!(outside_any_repository(t.path()));
         let base = t.path().join("base");
         put_file(&base.join("work-0").join("held.txt"));
         let new = base.join(format!("work-{:032x}", uuid::Uuid::new_v4().as_u128()));
         let held = |_: &Path| -> std::io::Result<()> { Err(std::io::Error::other("held open")) };
-        let probe = |git: &Path| git.symlink_metadata().map(|_| ());
         assert_eq!(
-            prepare_empty_work_dir_with(&base, &new, &held, &probe)
+            prepare_empty_work_dir_with(&base, &new, &held, &no_git_entry)
                 .ok()
                 .as_deref(),
             Some(new.as_path())
         );
         assert!(is_empty_dir(&new));
         assert!(base.join("work-0").join("held.txt").exists());
-        agy_prepare_run(&base, AgyAccess::Isolated, None).expect("a run");
+        agy_prepare_run(&base, AgyAccess::Isolated, None, no_git_entry).expect("a run");
         assert!(!base.join("work-0").exists());
         assert!(!new.exists());
     }
@@ -3038,7 +3226,6 @@ mod tests {
     #[test]
     fn a_link_named_like_a_work_folder_is_not_followed() {
         let t = temp();
-        assert!(outside_any_repository(t.path()));
         let base = t.path().join("base");
         let target = t.path().join("outside");
         put_file(&target.join("keep.txt"));
@@ -3046,7 +3233,7 @@ mod tests {
         let link = base.join("work-x");
         std::os::unix::fs::symlink(&target, &link).expect("a link");
 
-        let run = agy_prepare_run(&base, AgyAccess::Isolated, None).expect("a run");
+        let run = agy_prepare_run(&base, AgyAccess::Isolated, None, no_git_entry).expect("a run");
         assert!(is_empty_dir(run.cwd()));
         assert!(
             link.symlink_metadata().is_ok(),
@@ -3227,14 +3414,50 @@ mod tests {
             writes.set(writes.get() + 1);
             std::fs::write(path, text)
         };
-        write_include_if_changed(&include, "text", counted).expect("the first write");
+        write_if_changed(&include, "text", counted).expect("the first write");
         assert_eq!(writes.get(), 1, "a missing include was not written");
-        write_include_if_changed(&include, "text", counted).expect("the same text");
+        write_if_changed(&include, "text", counted).expect("the same text");
         assert_eq!(writes.get(), 1, "the same text was written again");
         std::fs::write(&include, "stale").expect("a stale include");
-        write_include_if_changed(&include, "text", counted).expect("a stale include");
+        write_if_changed(&include, "text", counted).expect("a stale include");
         assert_eq!(writes.get(), 2, "a stale include was not rewritten");
         assert_eq!(std::fs::read_to_string(&include).expect("include"), "text");
+    }
+
+    #[test]
+    fn the_settings_file_is_rewritten_only_when_the_mode_changes() {
+        let root = tempfile::tempdir().expect("root");
+        let base = root.path().join("base");
+        let settings = base.join(AGY_SETTINGS_FILE);
+        let marked = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let mark = || {
+            std::fs::File::options()
+                .write(true)
+                .open(&settings)
+                .expect("the settings file")
+                .set_modified(marked)
+                .expect("an old modified time");
+        };
+        let modified = || {
+            std::fs::metadata(&settings)
+                .expect("the settings file")
+                .modified()
+                .expect("a modified time")
+        };
+        write_settings_file(&base, AgyAccess::RepoRead).expect("the first write");
+        mark();
+        write_settings_file(&base, AgyAccess::RepoRead).expect("the same mode");
+        assert_eq!(modified(), marked, "the same settings were written again");
+        write_settings_file(&base, AgyAccess::Write).expect("another mode");
+        assert_ne!(
+            modified(),
+            marked,
+            "another mode's settings were not written"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&settings).expect("settings"),
+            agy_settings_json(AgyAccess::Write)
+        );
     }
 
     #[test]

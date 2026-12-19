@@ -78,9 +78,11 @@ import { ThoughtsDisclosure } from "./ThoughtsDisclosure";
 
 /**
  * A review's warning sentences (steps the run skipped or was refused), one row per
- * distinct sentence, rendered as received. Shared by the live panel and the history
- * rows, and never part of a posted review. In a history row it sits outside the
- * row's scrolling box, so it stays in view while that text scrolls.
+ * distinct sentence, rendered as received. Shared by the live panel, the history
+ * rows and the automated commit-review viewer. A review posted from the panel never
+ * carries them; an automated review's comment discloses them on one line. In a
+ * history row it sits outside the row's scrolling box, so it stays in view while
+ * that text scrolls.
  */
 export function ReviewNotices({
   notices,

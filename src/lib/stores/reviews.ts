@@ -938,6 +938,7 @@ export async function startReview(
       const partial = useReviewStore.getState().texts[key] ?? "";
       if (partial.trim() && startedAtMs !== undefined) {
         const recordId = crypto.randomUUID();
+        const notices = useReviewStore.getState().entries[key]?.notices ?? [];
         patch({ recordId, timedOut });
         void saveReview(target.repoPath, {
           schemaVersion: 1,
@@ -952,6 +953,7 @@ export async function startReview(
           phase: "error",
           error: message,
           ...(timedOut ? { timedOut: true } : {}),
+          ...(notices.length > 0 ? { notices } : {}),
           headSha: context.headSha ?? "",
           startedAt: startedAtMs,
           finishedAt: Date.now(),

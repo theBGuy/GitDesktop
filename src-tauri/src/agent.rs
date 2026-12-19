@@ -224,11 +224,12 @@ pub enum ReviewEvent {
         partial_text: Option<String>,
         timed_out: bool,
     },
-    /// The CLI's own generated resume id, captured on turn 1 — Codex's thread id
-    /// (`thread.started`) or opencode's `sessionID`. The frontend persists it so a
-    /// **host** session resumes the *right* conversation (Codex `exec resume <id>`,
-    /// opencode `--session <id>`) instead of "continue last", which could grab a
-    /// concurrent session sharing the CLI's home. Ignored for reviews / Claude / container.
+    /// The CLI's own generated resume id, captured on turn 1: Codex's thread id
+    /// (`thread.started`), opencode's `sessionID` or Antigravity's conversation id. The
+    /// frontend persists it so a **host** session resumes the *right* conversation (Codex
+    /// `exec resume <id>`, opencode `--session <id>`, Antigravity `--conversation <id>`),
+    /// never "continue last", which could grab another session's conversation. Ignored for
+    /// reviews / Claude / container.
     /// For opencode the id is an opaque token: it is passed back verbatim, and nothing but
     /// `parse_native_ref` and `opencode1_must_restart` may parse, trim, compare, display or
     /// put it in a command.
@@ -3279,7 +3280,7 @@ async fn agy_models(
         .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
     let stdout = listing_stdout(
         AgentKind::Antigravity,
-        agy_models_listing(&root, binary, args).await,
+        agy_models_listing(&root, binary, args, crate::agy::git_entry_on_disk).await,
     )?;
     Ok(crate::agy::parse_agy_models(&stdout))
 }
@@ -3300,11 +3301,12 @@ fn agy_listing_folder<'a>(path: &'a Path, role: &str) -> AppResult<&'a str> {
 
 /// One `agy models` run under a fresh base folder (`home/` and the empty work folder
 /// `agy_prepare_run` makes), which is removed whatever the run's outcome before the
-/// result is read.
+/// result is read. `probe` is the repository check's (see `agy_prepare_run`).
 async fn agy_models_listing(
     root: &Path,
     binary: &Path,
     args: &[&str],
+    probe: crate::agy::GitEntryProbe,
 ) -> AppResult<(i32, String, String)> {
     let base = crate::agy::agy_run_dir(root, &agy_models_run_id())?;
     let home = crate::agy::agy_home_dir(&base);
@@ -3317,7 +3319,9 @@ async fn agy_models_listing(
     std::fs::create_dir(&base)?;
     let prepared = std::fs::create_dir(&home)
         .map_err(AppError::from)
-        .and_then(|()| crate::agy::agy_prepare_run(&base, crate::agy::AgyAccess::Isolated, None));
+        .and_then(|()| {
+            crate::agy::agy_prepare_run(&base, crate::agy::AgyAccess::Isolated, None, probe)
+        });
     let captured = match prepared {
         Ok(run) => match agy_listing_folder(run.cwd(), "work") {
             Ok(work) => Box::pin(capture_tree(agy_models_request(binary, args, &home, work))).await,
@@ -3555,7 +3559,8 @@ const EFFORT_CONTAINER_NEEDS_HOST: &str = "Effort isn't available for this conta
 /// Per model so the frontend closes the control; a level open there would send nothing.
 const EFFORT_IN_MODEL_SLUG: &str = "Antigravity sets effort through the model: pick a model whose name ends in low, medium, high or xhigh.";
 
-/// The control every CLI but opencode 2 has: one set of levels for all models.
+/// One set of levels for all models: every CLI but opencode 2, which reads levels per
+/// model, and Antigravity, which withholds effort per model (`EFFORT_IN_MODEL_SLUG`).
 fn effort_not_per_model() -> EffortSupport {
     EffortSupport {
         per_model: false,
@@ -7853,7 +7858,16 @@ async fn agy_review(
             None
         };
         let prompt = agy_review_prompt(preamble.as_deref(), &system_prompt, &user_prompt);
-        let spawn = agy_spawn_setup(&base, access, None, &model, None, &prompt, None)?;
+        let spawn = agy_spawn_setup(
+            &base,
+            access,
+            None,
+            &model,
+            None,
+            &prompt,
+            None,
+            crate::agy::git_entry_on_disk,
+        )?;
         if turn_cancel_fired(&cancel) {
             return Ok(None);
         }
@@ -7914,6 +7928,7 @@ struct AgySpawn {
 /// line. A base that is not valid Unicode is refused before anything is written, since the
 /// child would get a lossy spelling; a refused model or resume id comes once the folders
 /// exist, and each caller's own cleanup of its base covers them.
+#[allow(clippy::too_many_arguments)]
 fn agy_spawn_setup(
     base: &Path,
     access: crate::agy::AgyAccess,
@@ -7922,6 +7937,7 @@ fn agy_spawn_setup(
     resume_id: Option<&str>,
     prompt: &str,
     git_global: Option<PathBuf>,
+    probe: crate::agy::GitEntryProbe,
 ) -> AppResult<AgySpawn> {
     let not_unicode = || {
         AppError::Io(std::io::Error::other(format!(
@@ -7934,7 +7950,7 @@ fn agy_spawn_setup(
     }
     let home = crate::agy::agy_home_dir(base);
     std::fs::create_dir_all(&home)?;
-    let run = crate::agy::agy_prepare_run(base, access, worktree)?;
+    let run = crate::agy::agy_prepare_run(base, access, worktree, probe)?;
     let cwd = run.cwd().to_str().ok_or_else(not_unicode)?.to_string();
     let env = crate::agy::agy_env(&home, git_global);
     let args = crate::agy::agy_args(&run, model, resume_id)?;
@@ -8086,6 +8102,7 @@ async fn agy_host_session(
         resume_id,
         &prompt,
         crate::agy::real_git_global(),
+        crate::agy::git_entry_on_disk,
     )?;
     if fresh_start {
         if turn_cancel_fired(&cancel) {
@@ -8136,6 +8153,7 @@ fn agy_turn_setup(
     resume_id: Option<&str>,
     prompt: &str,
     git_global: Vec<PathBuf>,
+    probe: crate::agy::GitEntryProbe,
 ) -> AppResult<AgySpawn> {
     let base = crate::agy::agy_session_dir(root, session_id)?;
     let (access, worktree, git_global) = if read_only {
@@ -8148,7 +8166,7 @@ fn agy_turn_setup(
         )
     };
     agy_spawn_setup(
-        &base, access, worktree, model, resume_id, prompt, git_global,
+        &base, access, worktree, model, resume_id, prompt, git_global, probe,
     )
 }
 
@@ -9700,7 +9718,7 @@ pub(crate) mod tests {
         let runs = root.join("agy-run");
         let (program, args) = agy_where_am_i();
 
-        let (code, stdout, _) = agy_models_listing(&root, program, &args)
+        let (code, stdout, _) = agy_models_listing(&root, program, &args, crate::agy::no_git_entry)
             .await
             .expect("the stand-in ran");
         assert_eq!(code, 0, "{stdout}");
@@ -9722,27 +9740,25 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_dir(&runs).expect("agy-run").count(), 0);
 
         let missing = root.join("no-such-agy");
-        assert!(agy_models_listing(&root, &missing, &["models"])
-            .await
-            .is_err());
+        assert!(
+            agy_models_listing(&root, &missing, &["models"], crate::agy::no_git_entry)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read_dir(&runs).expect("agy-run").count(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
     async fn antigravity_models_listing_refuses_inside_a_git_repository() {
-        let temp = std::env::temp_dir();
-        assert!(
-            temp.ancestors()
-                .all(|a| std::fs::symlink_metadata(a.join(".git")).is_err()),
-            "the premise: no ancestor of the temp folder holds .git"
-        );
-        let root = temp.join(format!("gd-agy-models-git-{}", std::process::id()));
+        // The planted `.git` is the nearest one, so the refusal holds wherever temp sits.
+        let root = std::env::temp_dir().join(format!("gd-agy-models-git-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".git")).expect("test root");
         let (program, args) = agy_where_am_i();
 
-        let refused = agy_models_listing(&root, program, &args).await;
+        let refused =
+            agy_models_listing(&root, program, &args, crate::agy::git_entry_on_disk).await;
         let runs = std::fs::read_dir(root.join("agy-run")).map(|d| d.count());
         let _ = std::fs::remove_dir_all(&root);
         match refused {
@@ -9812,7 +9828,7 @@ pub(crate) mod tests {
             Err(AppError::Io(e)) => e.to_string(),
             other => panic!("an Io error, got {other:?}"),
         };
-        let refused = agy_models_listing(&root, program, &args).await;
+        let refused = agy_models_listing(&root, program, &args, crate::agy::no_git_entry).await;
         let home_text = match refused {
             Err(AppError::Io(e)) => e.to_string(),
             other => panic!("an Io error, got {other:?}"),
@@ -10133,8 +10149,17 @@ pub(crate) mod tests {
                 .expect("an earlier agent config");
             std::fs::write(earlier.join("leftover.txt"), "left").expect("an earlier file");
 
-            let spawn = agy_spawn_setup(&base, access, None, "gemini-test", None, "S\n\nU", None)
-                .unwrap_or_else(|e| panic!("{access:?}: {e}"));
+            let spawn = agy_spawn_setup(
+                &base,
+                access,
+                None,
+                "gemini-test",
+                None,
+                "S\n\nU",
+                None,
+                crate::agy::no_git_entry,
+            )
+            .unwrap_or_else(|e| panic!("{access:?}: {e}"));
 
             let work = Path::new(&spawn.cwd);
             assert_eq!(work.parent(), Some(base.as_path()), "{access:?}");
@@ -10186,7 +10211,16 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().expect("temp dir");
         let base = tmp.path().join(std::ffi::OsStr::from_bytes(b"run-\xff"));
         let access = crate::agy::AgyAccess::Isolated;
-        match agy_spawn_setup(&base, access, None, "m", None, "p", None) {
+        match agy_spawn_setup(
+            &base,
+            access,
+            None,
+            "m",
+            None,
+            "p",
+            None,
+            crate::agy::no_git_entry,
+        ) {
             Err(AppError::Io(_)) => {}
             Err(other) => panic!("not an Io refusal: {other}"),
             Ok(_) => panic!("a non-Unicode base was accepted"),
@@ -10251,16 +10285,10 @@ pub(crate) mod tests {
             )
         );
 
+        // A `.git` file git can't read ends discovery there, so the listing fails wherever
+        // the temp folder sits.
         let plain = tempfile::tempdir().expect("temp dir");
-        let held = plain
-            .path()
-            .ancestors()
-            .find(|d| d.join(".git").symlink_metadata().is_ok());
-        assert!(
-            held.is_none(),
-            "a .git entry sits above the temp folder, in {}",
-            held.map(|d| d.display().to_string()).unwrap_or_default()
-        );
+        std::fs::write(plain.path().join(".git"), "not a gitdir\n").expect("a broken .git");
         let plain_dir = plain.path().to_str().expect("a Unicode temp path");
         assert_eq!(
             agy_repo_read_preamble(plain_dir).await,
@@ -10776,6 +10804,7 @@ pub(crate) mod tests {
             None,
             "hello",
             vec![git_config],
+            crate::agy::no_git_entry,
         );
         let turn = match turn {
             Ok(turn) => turn,
@@ -10830,6 +10859,7 @@ pub(crate) mod tests {
             Some("conv-1"),
             "hello",
             vec![g.clone()],
+            crate::agy::no_git_entry,
         );
         let turn = match turn {
             Ok(turn) => turn,
@@ -10888,6 +10918,7 @@ pub(crate) mod tests {
             None,
             "p",
             files.clone(),
+            crate::agy::no_git_entry,
         )
         .unwrap_or_else(|e| panic!("the read-only setup failed: {e}"));
         assert_eq!(read.env, agy_env(&agy_home_dir(&base), None));
@@ -10902,6 +10933,7 @@ pub(crate) mod tests {
             None,
             "p",
             files.clone(),
+            crate::agy::no_git_entry,
         )
         .unwrap_or_else(|e| panic!("the write setup failed: {e}"));
         assert_eq!(
@@ -10923,6 +10955,7 @@ pub(crate) mod tests {
             None,
             "p",
             files.clone(),
+            crate::agy::no_git_entry,
         )
         .unwrap_or_else(|e| panic!("the second write setup failed: {e}"));
         assert_eq!(
@@ -10941,7 +10974,17 @@ pub(crate) mod tests {
         let git = tempfile::tempdir().expect("git config folder");
         let files = vec![git.path().join("config"), git.path().join(".gitconfig")];
         let base = crate::agy::agy_session_dir(&root, "sess-1").expect("base");
-        match agy_turn_setup(&root, "sess-1", w, false, "m", None, "p", files) {
+        match agy_turn_setup(
+            &root,
+            "sess-1",
+            w,
+            false,
+            "m",
+            None,
+            "p",
+            files,
+            crate::agy::no_git_entry,
+        ) {
             Err(AppError::Io(_)) => {}
             Err(other) => panic!("not an Io refusal: {other}"),
             Ok(_) => panic!("a non-Unicode base was accepted"),
@@ -10970,6 +11013,7 @@ pub(crate) mod tests {
                 None,
                 "p",
                 Vec::new(),
+                crate::agy::no_git_entry,
             )
             .unwrap_or_else(|e| panic!("read_only={read_only}: {e}"))
         };
@@ -11007,7 +11051,17 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().expect("root");
         let worktree = tempfile::tempdir().expect("worktree");
         let w = worktree.path().to_str().expect("a Unicode worktree");
-        let got = agy_turn_setup(root.path(), "../x", w, true, "m", None, "p", Vec::new());
+        let got = agy_turn_setup(
+            root.path(),
+            "../x",
+            w,
+            true,
+            "m",
+            None,
+            "p",
+            Vec::new(),
+            crate::agy::no_git_entry,
+        );
         assert!(
             matches!(got, Err(AppError::InvalidArgument(_))),
             "{:?}",
@@ -11025,7 +11079,17 @@ pub(crate) mod tests {
         let worktree = tempfile::tempdir().expect("worktree");
         let w = worktree.path().to_str().expect("a Unicode worktree");
         let base = agy_session_dir(root.path(), "sess-1").expect("base");
-        match agy_turn_setup(root.path(), "sess-1", w, true, "m", None, "p", Vec::new()) {
+        match agy_turn_setup(
+            root.path(),
+            "sess-1",
+            w,
+            true,
+            "m",
+            None,
+            "p",
+            Vec::new(),
+            crate::agy::git_entry_on_disk,
+        ) {
             Err(AppError::Command(m)) => assert!(m.contains("inside a Git repository"), "{m}"),
             other => panic!(
                 "expected the repository refusal, got {:?}",
@@ -11041,8 +11105,18 @@ pub(crate) mod tests {
             Vec::<String>::new(),
             "the refused turn made a work folder"
         );
-        let turn = agy_turn_setup(root.path(), "sess-1", w, false, "m", None, "p", Vec::new())
-            .unwrap_or_else(|e| panic!("the write setup failed: {e}"));
+        let turn = agy_turn_setup(
+            root.path(),
+            "sess-1",
+            w,
+            false,
+            "m",
+            None,
+            "p",
+            Vec::new(),
+            crate::agy::git_entry_on_disk,
+        )
+        .unwrap_or_else(|e| panic!("the write setup failed: {e}"));
         assert_eq!(turn.cwd, w);
     }
 
@@ -11053,7 +11127,7 @@ pub(crate) mod tests {
     const AGY_RESUME_ID: &str =
         "let resume_id = if resume { native_session_id.as_deref() } else { None };";
     const AGY_NOTICE: &str = "if fresh_start { if turn_cancel_fired(&cancel) { return Ok(None); } EventSink::send(&on_event, ReviewEvent::Notice { code: NOTICE_SESSION_RESET, text: fresh_start_note(AgentKind::Antigravity), },); }";
-    const AGY_SETUP_ARGS: [&str; 8] = [
+    const AGY_SETUP_ARGS: [&str; 9] = [
         "&root",
         "&session_id",
         "&worktree_path",
@@ -11062,6 +11136,7 @@ pub(crate) mod tests {
         "resume_id",
         "&prompt",
         "crate::agy::real_git_global()",
+        "crate::agy::git_entry_on_disk",
     ];
     const AGY_SESSION_SPAWN_ARGS: [&str; 14] = [
         "cancel",
@@ -17340,7 +17415,7 @@ opencode/x-preview-f-free
         match result {
             Ok(Some(ReviewEvent::Error { message, .. })) => assert_eq!(
                 message,
-                "Antigravity stopped without an answer: it needed a permission this run does not have (Bash)."
+                "Antigravity stopped without an answer: it needed a permission this run does not have (command)."
             ),
             other => panic!("an Error, got {other:?}"),
         }

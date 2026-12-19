@@ -146,9 +146,9 @@ export interface AgentSession {
   /** Ids of the MCP servers this session opted into (resolved to their registry
    *  definitions at each turn). Changeable mid-session; absent/empty = no MCP. */
   mcpServers?: string[];
-  /** The CLI's native resume id, captured from turn 1 (Codex thread / opencode
-   *  session) — lets a host session resume the right conversation (each shares its
-   *  CLI home). Unset for Claude / Copilot / container / pre-turn-1. */
+  /** The CLI's native resume id, captured from turn 1 (Codex thread, opencode
+   *  session, Antigravity conversation in the session's own folder), so a host
+   *  session resumes the right conversation. Unset for Claude / Copilot / container / pre-turn-1. */
   nativeSessionId?: string;
   /** If this session is one arm of a best-of-N ensemble, the shared id of that ensemble —
    *  set at creation, identical across members. In-memory only: siblings group within a run,
@@ -540,8 +540,10 @@ async function runTurn(
           });
         else if (ev.kind === "error")
           patchTurn({
-            status: "error",
-            error: ev.message,
+            // A terminal arriving after Stop keeps the turn's "Cancelled.".
+            ...(own.status === "running"
+              ? { status: "error" as const, error: ev.message }
+              : {}),
             statusText: "",
             // Keep what a killed turn wrote — a whole-message agent (codex) delivers it
             // only here, so adopt it when nothing streamed, mirroring the done branch.
@@ -572,7 +574,8 @@ async function runTurn(
                   segments: appendTranscriptText(own.segments ?? [], ev.text),
                 }
               : {}),
-            ...(ev.isError
+            // Only while the turn runs, as the error arm: Stop's "Cancelled." stays.
+            ...(ev.isError && own.status === "running"
               ? {
                   status: "error",
                   error: terminalErrorMessage(

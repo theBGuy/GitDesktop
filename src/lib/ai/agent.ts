@@ -209,9 +209,9 @@ export type ReviewEvent =
       partialText: string | null;
       timedOut: boolean;
     }
-  /** The CLI's own resume id captured on turn 1 (Codex thread / opencode session)
-   *  — persisted so a host session resumes the right conversation. Only sessions
-   *  care; reviews ignore it. */
+  /** The CLI's own resume id captured on turn 1 (Codex thread, opencode session,
+   *  Antigravity conversation), persisted so a host session resumes the right
+   *  conversation. Only sessions care; reviews ignore it. */
   | { kind: "nativeSession"; id: string }
   /** A one-line note for the turn's timeline that is not the agent's output; `code`
    *  says what a store does with it (`noticeEffect`), `text` is the finished sentence
@@ -278,7 +278,8 @@ interface EffortLevelState {
 }
 
 /** Which effort levels a model offers. `perModel: false` = the agent takes any
- *  level (not opencode, or opencode 1.x on the host). */
+ *  level (neither opencode nor Antigravity, or opencode 1.x on the host);
+ *  Antigravity answers `perModel: true` with every level withheld and its reason. */
 export interface EffortSupport {
   perModel: boolean;
   levels: EffortLevelState[];
@@ -446,7 +447,7 @@ export interface AgentSessionArgs {
   isolation: string;
   /** The CLI's native resume id from turn 1 (the `nativeSession` event), passed
    *  back on resume so a host session continues the right conversation (Codex
-   *  thread / opencode session); null otherwise. */
+   *  thread, opencode session, Antigravity conversation); null otherwise. */
   nativeSessionId: string | null;
   /** The session's opted-in MCP servers (resolved registry definitions, secrets
    *  excluded — the backend pulls those from the keychain). Omitted = no MCP.

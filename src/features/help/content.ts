@@ -64,8 +64,8 @@ A few things to know up front:
 {{ai}}- **AI is optional.** Commit messages, PR descriptions, reviews, CI debugging, and
   agent sessions can use Anthropic, OpenAI, Google AI Studio, OpenRouter, Ollama
   (local or cloud), an OpenAI-compatible endpoint, or the Claude Code / Codex /
-  GitHub Copilot / opencode / Google Antigravity CLIs. You can hide every AI
-  feature in **Settings → General**.
+  GitHub Copilot / opencode / Google Antigravity CLIs (Antigravity on Windows).
+  You can hide every AI feature in **Settings → General**.
 {{/ai}}
 ## Open your first repository
 
@@ -3187,7 +3187,9 @@ once per repository: a single review workspace is shared by all of that reposito
 worktrees and re-pointed at each new commit, so "Preparing review workspace…" is
 near-instant after the first review (a second review running at the same time in
 the same repository prepares its own temporary workspace). A workspace left untouched for about a
-week is reclaimed on startup, and the next review builds a fresh one.
+week is reclaimed on startup, and the next review builds a fresh one. If the pull
+request's head commit can't be prepared, the review stops with a message instead of
+reviewing another checkout.
 Either way it's **read-only end to end** — only read tools exist in the loop, so the
 reviewer can explore but never modify — and the status line shows what it's reading as it
 goes. An agentic review reads your repository directly, so your **AI ignore patterns**
@@ -3200,15 +3202,17 @@ support tool calling — the review fails with a clear message suggesting you tu
 off or pick another model. (Codex reviews already explore the repo on their own but can't
 attach the GitDesktop tools, so they get the file-exploration framing without the PR
 tools.) An agentic **Antigravity** review gets no GitDesktop tools either: it runs from
-an empty folder outside your repository and reads the repository's files by path,
-without editing files, running commands or opening web pages; web search stays available
-to it. When an agentic run finishes, the panel shows only its final review; the
-exploration narration it streamed along the way is tucked under a collapsible
-**Thought process** disclosure below the review (and saved with it in *Previous reviews*).
+an empty folder outside your repository and reads the repository's files by path, and
+can read any other file your user account can read the same way, without editing files,
+running commands or opening web pages; web search stays available to it. When an
+agentic run finishes, the panel shows only its final review; the exploration narration
+it streamed along the way is tucked under a collapsible **Thought process** disclosure
+below the review (and saved with it in *Previous reviews*).
 
-When an **Antigravity** review you ran from the panel skipped a step or had one denied,
-the finished review keeps the warning that says so above its text, in the panel and in
-*Previous reviews*; the posted comment never includes it.
+When an **Antigravity** review skipped a step or had one denied, the finished review
+keeps the warning that says so above its text, in the panel and in *Previous reviews*.
+A review an automation posts carries it as one line starting **Reviewer warnings:**;
+posting a review from the panel leaves it out.
 
 Every AI-posted review is **clearly machine-authored**: a branded GitDesktop header and
 footer on the comment, and on a **local PR** a "GitDesktop" bot author with a robot avatar.
@@ -4582,7 +4586,8 @@ and fetch, except Antigravity, which searches the web but can't open pages.
 On opencode, the session also loads the repository's own opencode config and plugins, which
 can widen what it does, so use another agent for a repository you don't trust. Antigravity
 research runs from an empty folder outside your repository and reads the repository's
-files by path, without editing files or running commands.
+files by path, and can read any other file your user account can read the same way,
+without editing files or running commands.
 
 ## Plan a task (read-only)
 
@@ -4598,7 +4603,8 @@ opens filled in with the plan), or **hand it straight to an implementing session
 opencode, the planner also loads the repository's own opencode config and plugins, which
 can take it past read-only, so use another agent for a repository you don't trust. An
 Antigravity planner runs from an empty folder outside your repository and reads the
-repository's files by path, without editing files or running commands.
+repository's files by path, and can read any other file your user account can read the
+same way, without editing files or running commands.
 
 ## Delegate a task
 
@@ -4636,8 +4642,9 @@ In the composer you can:
   \`/plan\` with Copilot or Codex), your custom commands, and the agent's **Agent
   Skills**. Skills are read from the project and from your home folder, the shared
   \`.agents/skills\` folder included, so a skill kept there shows up in the list
-  whichever agent you pick. Command files are read from the same two places (Codex reads
-  its commands from your home folder only).
+  whichever agent you pick (with Antigravity, only the project's \`.agents/skills\`
+  folder is read). Command files are read from the project and your home folder (Codex
+  reads its commands from your home folder only).
 - Opt into **MCP servers** for the session from the **MCP** picker (appears once you've
   registered some — see below).
 - Choose this session's **isolation** — worktree or container — under **Options**
@@ -4838,6 +4845,13 @@ aren't confined to the worktree. Each session turn also loads the repository's o
 configuration (its \`.agents/\` folder), which can start programs that configuration
 names, such as hooks and MCP servers, so use another agent for a repository you don't
 trust. Web search stays available to Antigravity in every mode and can't be turned off.
+Session turns that make changes run with a home folder of their own: GitDesktop passes
+your global Git config through, but settings in it that start from your home folder
+don't apply to Git commands the agent runs itself (\`~/\` include paths, \`includeIf\`
+rules written with \`~\`, and the default global ignore file in your home folder). A
+commit the agent makes itself uses your default identity where such a rule would pick a
+work one; GitDesktop's own turn commits are unaffected. Use absolute paths in your global
+Git config for Antigravity sessions.
 
 **The session terminal.** The session's terminal ({{kbd:agent-toggle-terminal}}) is a real
 shell in its worktree, or inside its container. It keeps running, with its output, while you

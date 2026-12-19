@@ -76,9 +76,9 @@ export const appendEffort = (id: string, effort: string) =>
 export const appendMcp = (id: string, mcpServers: string[]) =>
   invoke<void>("transcript_append_meta", { id, mcpServers });
 
-/** Record the CLI's native resume id (captured from turn 1 — Codex thread / opencode
- *  session), so a host session resumes the right conversation after a reload. Folded
- *  last-wins, same `meta` event as the model. */
+/** Record the CLI's native resume id (captured from turn 1: Codex thread, opencode
+ *  session, Antigravity conversation), so a host session resumes the right
+ *  conversation after a reload. Folded last-wins, same `meta` event as the model. */
 export const appendNativeSession = (id: string, nativeSessionId: string) =>
   invoke<void>("transcript_append_meta", { id, nativeSessionId });
 

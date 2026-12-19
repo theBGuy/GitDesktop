@@ -135,8 +135,8 @@ struct MetaEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     /// The CLI's native resume id, captured from turn 1 (Codex thread / opencode
-    /// sessionID) — lets a host session resume the right conversation (the CLI
-    /// shares its home across sessions). Absent for Claude / container / a model-only
+    /// sessionID / Antigravity conversation id): lets a host session resume the right
+    /// conversation, never another session's. Absent for Claude / container / a model-only
     /// meta event. The `codexThreadId` alias reads sessions persisted before the rename.
     #[serde(
         default,
@@ -669,7 +669,8 @@ pub async fn transcript_append_result(
 }
 
 /// Records a mid-session `meta` change (folded last-wins): a model switch and/or
-/// the CLI's captured native resume id (Codex thread / opencode session). Pass only
+/// the CLI's captured native resume id (Codex thread / opencode session / Antigravity
+/// conversation). Pass only
 /// the field that changed.
 #[tauri::command]
 pub async fn transcript_append_meta(
