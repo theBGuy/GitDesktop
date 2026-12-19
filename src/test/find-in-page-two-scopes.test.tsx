@@ -305,11 +305,16 @@ describe("focus in neither pane, a bar open on the listed pane", () => {
     expect(document.activeElement).toBe(fieldIn("listed"));
     expect(barIn("diff")).toBeNull();
 
+    // A key ends the bar's opening-focus hold, which would otherwise take
+    // focus back to the field before the press lands.
+    await userEvent.setup().keyboard("{Shift}");
     await keys(filterInput(), MOD_F);
     expect(document.activeElement).toBe(fieldIn("listed"));
     expect(barIn("diff")).toBeNull();
 
+    await userEvent.setup().keyboard("{Shift}");
     await keys(outside(), "{F3}");
+    expect(document.activeElement).toBe(outside());
     expect(statusIn("listed")).toHaveTextContent("2 of 2");
     await keys(outside(), "{Shift>}{F3}{/Shift}");
     expect(statusIn("listed")).toHaveTextContent("1 of 2");
