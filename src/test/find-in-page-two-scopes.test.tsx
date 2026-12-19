@@ -70,6 +70,7 @@ interface PaneProps {
   filterChord?: boolean;
   withLanding?: boolean;
   withOpener?: boolean;
+  revealInScrollHost?: boolean;
   children?: ReactNode;
 }
 
@@ -83,6 +84,7 @@ function Pane({
   filterChord,
   withLanding,
   withOpener = true,
+  revealInScrollHost,
   children,
 }: PaneProps) {
   const landingRef = useRef<HTMLSpanElement>(null);
@@ -92,6 +94,7 @@ function Pane({
     rowPad: "px-3",
     diffPane,
     filterChord,
+    revealInScrollHost,
     landing: withLanding ? () => landingRef.current : undefined,
   });
   return (
@@ -442,6 +445,94 @@ describe("landing", () => {
       expect(document.activeElement).toBe(screen.getByTestId(testId));
     },
   );
+
+  it("a close that lands on the column both panes scroll in leaves find-in-page to the diff pane", async () => {
+    await renderScreen({
+      body: (
+        <div data-testid="column" tabIndex={-1}>
+          <Pane name="diff" words="foo diff" diffPane revealInScrollHost />
+          <Pane name="listed" words="foo listed foo" revealInScrollHost />
+        </div>
+      ),
+    });
+    await openListedOnFoo();
+    // A 100px scroller with the listed pane and its opener drawn below it.
+    const column = screen.getByTestId("column");
+    column.style.overflowY = "auto";
+    Object.defineProperty(column, "clientHeight", { value: 100 });
+    column.getBoundingClientRect = () => new DOMRect(0, 0, 100, 100);
+    inPane("listed").getBoundingClientRect = () => new DOMRect(0, 300, 50, 20);
+    pane("listed").getBoundingClientRect = () => new DOMRect(0, 250, 100, 200);
+    await keys(fieldIn("listed"), "{Escape}");
+    expect(document.activeElement).toBe(column);
+    findInPage();
+    expect(barIn("diff")).not.toBeNull();
+    expect(barIn("listed")).toBeNull();
+  });
+
+  /** Opens the diff bar from its pane inside a 100px scrolling column, then
+   *  draws the pane across the column's top edge with the opener above it. */
+  async function openDiffInColumn() {
+    await renderScreen({
+      body: (
+        <div data-testid="column" tabIndex={-1}>
+          <Pane
+            name="diff"
+            words="foo diff"
+            diffPane
+            withLanding
+            revealInScrollHost
+          />
+        </div>
+      ),
+    });
+    focusOn(inPane("diff"));
+    findInPage();
+    const column = screen.getByTestId("column");
+    column.style.overflowY = "auto";
+    Object.defineProperty(column, "clientHeight", { value: 100 });
+    column.getBoundingClientRect = () => new DOMRect(0, 0, 100, 100);
+    pane("diff").getBoundingClientRect = () => new DOMRect(0, -200, 100, 300);
+    inPane("diff").getBoundingClientRect = () => new DOMRect(0, -150, 50, 20);
+    return { column, landing: screen.getByTestId("diff landing") };
+  }
+
+  it("a landing scrolled above the column hands focus to the column though the pane still shows", async () => {
+    const { column, landing } = await openDiffInColumn();
+    landing.getBoundingClientRect = () => new DOMRect(0, -200, 50, 20);
+    await keys(fieldIn("diff"), "{Escape}");
+    expect(document.activeElement).toBe(column);
+  });
+
+  it("a landing in view that refuses focus hands it to the column", async () => {
+    const { column, landing } = await openDiffInColumn();
+    landing.getBoundingClientRect = () => new DOMRect(0, 10, 50, 20);
+    landing.removeAttribute("tabindex");
+    await keys(fieldIn("diff"), "{Escape}");
+    expect(document.activeElement).toBe(column);
+  });
+
+  it("with no scrolling ancestor the pane is never the host: an out-of-view landing still takes focus", async () => {
+    await renderScreen({
+      body: (
+        <Pane
+          name="diff"
+          words="foo diff"
+          diffPane
+          withLanding
+          revealInScrollHost
+        />
+      ),
+    });
+    focusOn(inPane("diff"));
+    findInPage();
+    const landing = screen.getByTestId("diff landing");
+    // The pane keeps its in-view empty box and stays focusable.
+    landing.getBoundingClientRect = () => new DOMRect(0, 2000, 50, 20);
+    inPane("diff").getBoundingClientRect = () => new DOMRect(0, 2000, 50, 20);
+    await keys(fieldIn("diff"), "{Escape}");
+    expect(document.activeElement).toBe(landing);
+  });
 });
 
 describe("modal, page half", () => {

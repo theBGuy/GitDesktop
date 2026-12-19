@@ -544,29 +544,55 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
   if (reason === "forced") {
     // The row unmounts in the commit this close schedules, so focus held in
     // the bar is about to be lost; focus anywhere else stays where it is.
-    if (heldFocus) landing.focus({ preventScroll: true });
+    if (heldFocus) landInView(landing, scope?.revealInScrollHost, pane);
     return;
   }
   // An opener the reveal scrolled out of view would hold focus off screen, and
   // scrolling it back would move the reader off the match: the landing takes
-  // focus instead.
+  // focus instead. An opener that stopped being focusable (a temporary
+  // tabindex removed on blur) refuses silently and falls through the same way.
   if (
     back instanceof HTMLElement &&
     back.isConnected &&
     isRendered(back) &&
-    inView(back)
-  ) {
-    back.focus({ preventScroll: true });
-    // An opener that stopped being focusable (a temporary tabindex removed on
-    // blur) refuses silently: the landing takes focus instead.
-    if (document.activeElement === back) return;
+    inView(back) &&
+    focusTaken(back)
+  )
+    return;
+  landInView(landing, scope?.revealInScrollHost, pane);
+}
+
+/** Focuses `el` without scrolling; whether it now holds focus. */
+function focusTaken(el: HTMLElement): boolean {
+  el.focus({ preventScroll: true });
+  return document.activeElement === el;
+}
+
+/** The landing while in view, else a scrolling host the reveal may have moved
+ *  (the same `scrollingHostOrPane` stop) while that is in view, else the
+ *  landing anyway: closing never scrolls, so focus goes to what is on screen. */
+function landInView(
+  landing: HTMLElement,
+  revealInScrollHost: boolean | undefined,
+  pane: HTMLElement,
+) {
+  if (inView(landing) && focusTaken(landing)) return;
+  if (revealInScrollHost) {
+    const host = scrollingHostOrPane(pane);
+    if (
+      host !== pane &&
+      !host.closest("[inert]") &&
+      inView(host) &&
+      focusTaken(host)
+    )
+      return;
   }
   landing.focus({ preventScroll: true });
 }
 
 /** Closes the bar wherever it is open. Escape and the close button return
- *  focus to the opener while it is in view, else to the pane's landing; a
- *  forced close only takes focus the bar lost. */
+ *  focus to the opener while it is in view, else to what `landInView` picks;
+ *  a forced close only takes focus the bar lost. */
 export function close(reason: CloseReason) {
   closeBar(true, reason);
 }

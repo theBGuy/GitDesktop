@@ -2607,9 +2607,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `filterChord` false, the innermost holding it, to its other owner
   (`chordLeftToPane`), so a diff nested in another reading pane keeps the
   chord from that pane too. A diff pane names a `landing`, since its root is
-  never focusable. Escape and the close button hand focus back to the
-  opener only while it is in view (`inView`, `find-dom.ts`), else to the
-  landing (the pane itself by default); a forced close moves focus only when
+  never focusable. Escape and the close button give focus, unscrolled, to the
+  first in view (`inView`, `find-dom.ts`) that takes it: the opener, the
+  landing (the pane by default), then under `revealInScrollHost` the scrolling
+  host the reveal uses (`tabIndex={-1}` on it), else the landing; a
+  forced close skips the opener, and moves focus at all only when
   the bar held it or it was lost. Whether a list filter is live for a press is
   `hasShortcutHandler` (`src/lib/hotkeys/dispatch-shortcut.ts`), the
   modal-aware read beside `dispatchShortcut`: a filter registered below an

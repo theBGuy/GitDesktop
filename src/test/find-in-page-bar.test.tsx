@@ -1475,4 +1475,129 @@ describe("the close's focus return", () => {
     rerenderPane({ scopeKey: "b" });
     expect(document.activeElement).toBe(screen.getByTestId("pane"));
   });
+
+  /** Opens find from an opener drawn below the 100px scrolling host, with the
+   *  host focusable as its component declares it, then draws the pane below
+   *  the host's box too when `paneOut`. */
+  async function openWithBothOut(
+    props: Parameters<typeof Pane>[0],
+    { paneOut = true, focusable = true } = {},
+  ) {
+    const view = renderPane(props);
+    const opener = screen.getByRole("button", { name: "outside" });
+    const host = clipOpener(opener, 300);
+    if (focusable) host.tabIndex = -1;
+    act(() => opener.focus());
+    const user = await openWith("foo");
+    const pane = screen.getByTestId("pane");
+    if (paneOut)
+      pane.getBoundingClientRect = () => new DOMRect(0, 300, 100, 200);
+    return { ...view, user, host, pane, opener };
+  }
+
+  it.each([
+    ["Escape", false],
+    ["the close button", true],
+  ])(
+    "with the opener and the pane scrolled out of the host, %s lands on the host, nothing scrolled",
+    async (_, button) => {
+      const { user, host } = await openWithBothOut({
+        revealInScrollHost: true,
+      });
+      const scrolled = host.scrollTop;
+      // jsdom's focus ignores its options, so the call itself is the evidence.
+      const focus = vi.spyOn(host, "focus");
+      if (button)
+        await user.click(screen.getByRole("button", { name: "Close find" }));
+      else await user.keyboard("{Escape}");
+      expect(screen.queryByRole("search")).toBeNull();
+      expect(document.activeElement).toBe(host);
+      expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+      expect(focus.mock.calls.every(([o]) => o?.preventScroll === true)).toBe(
+        true,
+      );
+      expect(host.scrollTop).toBe(scrolled);
+    },
+  );
+
+  it("control: a pane in view still takes focus over the host", async () => {
+    const { user, pane } = await openWithBothOut(
+      { revealInScrollHost: true },
+      { paneOut: false },
+    );
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(pane);
+  });
+
+  it("control: an opener in view still gets focus back", async () => {
+    renderPane({ revealInScrollHost: true });
+    const opener = screen.getByRole("button", { name: "outside" });
+    clipOpener(opener, 10).tabIndex = -1;
+    act(() => opener.focus());
+    const user = await openWith("foo");
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it("a scope that reveals inside its pane lands on the pane, out of view or not", async () => {
+    const { user, pane } = await openWithBothOut({});
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(pane);
+  });
+
+  it("a forced close with focus in the bar lands on the host; with focus elsewhere it moves nothing", async () => {
+    const first = await openWithBothOut({ revealInScrollHost: true });
+    expect(document.activeElement).toBe(field());
+    first.rerenderPane({ scopeKey: "b", revealInScrollHost: true });
+    expect(document.activeElement).toBe(first.host);
+    first.unmount();
+    resetFindStoreForTests();
+
+    const second = await openWithBothOut({ revealInScrollHost: true });
+    const elsewhere = screen.getByRole("textbox", { name: "outside field" });
+    act(() => elsewhere.focus());
+    second.rerenderPane({ scopeKey: "b", revealInScrollHost: true });
+    expect(screen.queryByRole("search")).toBeNull();
+    expect(document.activeElement).toBe(elsewhere);
+  });
+
+  it.each([
+    ["the host refuses focus", false, false],
+    ["the host is out of view", true, true],
+  ])("falls back to the pane when %s", async (_, focusable, hostOut) => {
+    const { user, host, pane } = await openWithBothOut(
+      { revealInScrollHost: true },
+      { focusable },
+    );
+    if (hostOut)
+      host.getBoundingClientRect = () => new DOMRect(0, 2000, 100, 100);
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(pane);
+  });
+
+  it("never lands on a host inside an inert subtree", async () => {
+    const { rerenderPane, host, pane } = await openWithBothOut({
+      revealInScrollHost: true,
+    });
+    // jsdom still focuses an inert element, so only the guard keeps it off.
+    act(() => host.setAttribute("inert", ""));
+    rerenderPane({ scopeKey: "b", revealInScrollHost: true });
+    expect(document.activeElement).toBe(pane);
+  });
+
+  it("from the host, find opens again and Tab moves into its content in order", async () => {
+    const { user, host } = await openWithBothOut({ revealInScrollHost: true });
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(host);
+    act(() => {
+      dispatchAction("find-in-page");
+    });
+    expect(screen.getByRole("search")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(host);
+    await user.tab();
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "outside" }),
+    );
+  });
 });

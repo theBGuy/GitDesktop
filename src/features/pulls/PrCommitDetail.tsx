@@ -518,8 +518,13 @@ export function PrCommitDetail({
                   {/* Scrolls only when the window is too short for the diff's
                       floor plus the comments: the comments' composer never
                       shrinks, so without it the composer spills under the
-                      PR footer and the diff collapses to a sliver. */}
-                  <main className="flex min-w-0 flex-1 flex-col overflow-y-auto">
+                      PR footer and the diff collapses to a sliver. Find's
+                      close lands here when its reveal scrolled both the
+                      opener and the pane's landing out of this column. */}
+                  <main
+                    tabIndex={-1}
+                    className="flex min-w-0 flex-1 flex-col overflow-y-auto outline-none"
+                  >
                     <div className="min-h-40 flex-1">
                       <FileSlots
                         slots={diffSlots}
