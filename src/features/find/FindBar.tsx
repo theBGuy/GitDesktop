@@ -20,6 +20,7 @@ import {
   FIND_BAR_ATTR,
   floatingLayerOpen,
   getSnapshot,
+  scopeAnswers,
   setOption,
   setQuery,
   step,
@@ -38,8 +39,13 @@ const TOGGLES: readonly {
 
 /** After an open, takes the field's focus back each time something other than
  *  the user takes it (a closing popup's focus return), until the user's next
- *  pointer press or key, the session's end, or one second. */
-function holdOpeningFocus(field: HTMLInputElement, session: object) {
+ *  pointer press or key, the session's end, or one second. It stands down once
+ *  its scope stops answering: a modal opened above it owns focus. */
+function holdOpeningFocus(
+  field: HTMLInputElement,
+  session: object,
+  scopeId: string,
+) {
   let done = false;
   const stop = () => {
     done = true;
@@ -52,6 +58,10 @@ function holdOpeningFocus(field: HTMLInputElement, session: object) {
     setTimeout(() => {
       if (done || getSnapshot().session !== session || !field.isConnected)
         return;
+      if (!scopeAnswers(scopeId)) {
+        stop();
+        return;
+      }
       if (document.activeElement !== field) {
         field.focus({ preventScroll: true });
         field.select();
@@ -76,8 +86,8 @@ export function FindBar({ scopeId }: { scopeId: string }) {
     if (!field || focusSeq === 0) return;
     field.focus({ preventScroll: true });
     field.select();
-    return holdOpeningFocus(field, session);
-  }, [focusSeq, session]);
+    return holdOpeningFocus(field, session, scopeId);
+  }, [focusSeq, session, scopeId]);
 
   const empty = snap.query.trim() === "";
   const none = !empty && snap.count === 0;
@@ -101,8 +111,10 @@ export function FindBar({ scopeId }: { scopeId: string }) {
       return;
     }
     if (eventToBinding(e) === "escape") {
-      // An open floating layer's own dismissal takes it first, as in the pane.
-      if (floatingLayerOpen(e.currentTarget.ownerDocument)) return;
+      // At page level an open floating layer's own dismissal takes it first,
+      // as in the pane; inside a dialog the bar closes first. A bar a newer
+      // modal silenced leaves the key to that modal.
+      if (floatingLayerOpen(e.currentTarget) || !scopeAnswers(scopeId)) return;
       // The guide closes itself on an unprevented Escape.
       e.preventDefault();
       e.stopPropagation();

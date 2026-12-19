@@ -587,6 +587,7 @@ pub fn run() {
             forge::forge_pr_merge,
             forge::forge_pr_merge_message_defaults,
             forge::forge_repo_labels,
+            forge::forge_create_label,
             forge::forge_assignable_users,
             forge::forge_edit_labels,
             forge::forge_issue_set_assignees,

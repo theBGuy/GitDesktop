@@ -4,11 +4,20 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useCallback } from "react";
+import {
+  LABEL_CREATE_REMOTE_CHANGED,
+  LABELS_EDIT_REMOTE_CHANGED,
+} from "@/features/conversations/label-picker-model";
 import { createdNumberOf } from "@/lib/attachments/references";
 import { useMutation } from "@/lib/started-mutation";
 import { toastError } from "@/lib/toast";
 import * as api from "../api";
-import type { AttachmentRefs, PrDetails, RemoteLens } from "../types";
+import type {
+  AttachmentRefs,
+  PrDetails,
+  RemoteLens,
+  RepoLabel,
+} from "../types";
 import { invalidateRepoAfterWrite, repoKeys } from "./core";
 import {
   type EditSaveArgs,
@@ -23,8 +32,9 @@ import {
   pendingMutationEntries,
   prWriteKey,
 } from "./pr-writes";
-import { prDetailsOptions } from "./prs";
+import { markLabelCreated, prDetailsOptions, repoLabelsOptions } from "./prs";
 import { recheckRunsAfterPush } from "./push-writes";
+import { remoteUnchangedSince } from "./remote-epoch";
 
 type EditPrArgs = EditSaveArgs & {
   /** Retarget the PR onto this base branch. Omit to leave the base alone —
@@ -92,6 +102,84 @@ export function useStackDissolve(repo: string, lens: RemoteLens) {
   );
 }
 
+export type CreateLabelVars = {
+  name: string;
+  color: string;
+  description: string | null;
+  /** The checkout's remote epoch the create was drafted under. */
+  epoch: number;
+};
+
+/** Create a repository label. The labels entry is keyed at mutate time and read
+ *  back from the context. Success records the label for the read overlay and
+ *  writes it into the cached list without refetching: a read right after the
+ *  write could predate it. Failure re-reads the list, which a taken name or a
+ *  create that may have landed puts behind; a refusal sent nothing and re-reads
+ *  nothing. No toast: the caller owns failure. The create is refused unsent
+ *  unless its epoch still holds and no remote write runs
+ *  (`remoteUnchangedSince`), and a success settling after an in-app remote
+ *  write started, or while one runs, writes nothing into the cached list and
+ *  only re-reads it, since the label belongs to a remote the key may no longer
+ *  name.
+ *  Moved before the record, nothing is recorded; moved during the cancel, the
+ *  record already minted carries the old epoch, so the overlay reads it as
+ *  absent. */
+export function useCreateLabel(repo: string, lens: RemoteLens) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationKey: ["create-label", repo, lens],
+    mutationFn: async (vars: CreateLabelVars) => {
+      // The backend resolves the remote when the command runs, so a remote
+      // write starting after this check is not caught here.
+      if (!remoteUnchangedSince(queryClient, repo, vars.epoch))
+        throw new Error(LABEL_CREATE_REMOTE_CHANGED);
+      return api.forgeCreateLabel(
+        repo,
+        vars.name,
+        vars.color,
+        vars.description,
+        lens,
+      );
+    },
+    onMutate: () => ({
+      key: repoLabelsOptions(repo, lens).queryKey,
+      repo,
+    }),
+    onSuccess: async (label, vars, ctx) => {
+      const moved = () =>
+        !remoteUnchangedSince(queryClient, ctx.repo, vars.epoch);
+      const reread = () =>
+        void queryClient.invalidateQueries({ queryKey: ctx.key, exact: true });
+      if (moved()) return reread();
+      markLabelCreated(queryClient, ctx.key, label);
+      // A read in flight would land a list without the label over the write.
+      await queryClient.cancelQueries({ queryKey: ctx.key, exact: true });
+      // The cancel still pairs with a re-read.
+      if (moved()) return reread();
+      const current = queryClient.getQueryData(ctx.key);
+      if (Array.isArray(current)) {
+        queryClient.setQueryData(ctx.key, withCreatedLabel(current, label));
+      } else {
+        // The cancel always pairs with a write or a re-read.
+        void queryClient.invalidateQueries({ queryKey: ctx.key, exact: true });
+      }
+    },
+    onError: (e, _vars, ctx) => {
+      const refused =
+        e instanceof Error && e.message === LABEL_CREATE_REMOTE_CHANGED;
+      if (ctx && !refused)
+        void queryClient.invalidateQueries({ queryKey: ctx.key, exact: true });
+    },
+  });
+}
+
+/** The list with `label` appended, or replacing the entry of its exact name. */
+function withCreatedLabel(list: RepoLabel[], label: RepoLabel): RepoLabel[] {
+  const at = list.findIndex((l) => l.name === label.name);
+  if (at === -1) return [...list, label];
+  return list.map((l, i) => (i === at ? label : l));
+}
+
 /** Add/remove labels on an issue, MR, or GitHub Discussion. GitHub uses the node-id path
  *  (`labelableId` + `addIds`/`removeIds`); GitLab uses names (`target` + `number` +
  *  `addNames`/`removeNames`). `kind` is the reconcile discriminator and picks the wire
@@ -103,8 +191,13 @@ export function useEditPrLabels(repo: string, lens: RemoteLens) {
     // The entity rides the variables, so a picker remounted on it still finds the
     // write ({@link usePendingLabelEdit}) and a switch never detaches it.
     mutationKey: prWriteKey("labels", repo),
-    mutationFn: (args: EditLabelsVars) =>
-      api.forgeEditLabels(
+    // A write parked offline runs here on reconnect, so the check covers it.
+    // The backend resolves the remote when the command runs, so a remote write
+    // starting after this check is not caught here.
+    mutationFn: async (args: EditLabelsVars) => {
+      if (!remoteUnchangedSince(queryClient, repo, args.epoch))
+        throw new Error(LABELS_EDIT_REMOTE_CHANGED);
+      return api.forgeEditLabels(
         repo,
         args.kind === "mr" ? "mr" : "issue",
         // GitHub Discussions use the node-id path; the wire number is unused and
@@ -115,7 +208,8 @@ export function useEditPrLabels(repo: string, lens: RemoteLens) {
         args.removeIds,
         args.addNames ?? [],
         args.removeNames ?? [],
-      ),
+      );
+    },
     // Mutation-level: see useTimeTrackingMutation. The label pickers are keyed per
     // entity, so a switch mid-flight used to drop the failure silently.
     onError: (e) => toastError(e),

@@ -429,7 +429,8 @@ impl GitDesktopMcp {
     #[tool(
         description = "List the repository's labels (name, color, description) from its forge \
                        (GitHub or GitLab, per its remote; Bitbucket labels aren't supported). Use \
-                       these names when applying labels via edit_labels. Returns JSON."
+                       these names when applying labels via edit_labels; create a missing label \
+                       with create_label. At most 1,000 labels are returned. Returns JSON."
     )]
     async fn list_labels(&self) -> Result<CallToolResult, McpError> {
         let labels = crate::forge::forge_repo_labels(self.repo.clone(), None)

@@ -568,6 +568,42 @@ describe("composeKeyDown", () => {
       ["Enter", false, false],
     ]);
   });
+
+  it("a skipped key reaches neither the dialog's handler nor the expand chord", async () => {
+    const seen: string[] = [];
+    let skipping = false;
+    function Host() {
+      const x = useExpandableEditor(true);
+      return (
+        <div
+          data-testid="content"
+          data-expanded={x.expanded}
+          onKeyDown={x.composeKeyDown(
+            (e) => seen.push(e.key),
+            () => skipping,
+          )}
+        />
+      );
+    }
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Host />
+      </QueryClientProvider>,
+    );
+    const content = screen.getByTestId("content");
+    // Live first, unskipped: the chord toggles once the bindings have loaded.
+    await waitFor(() => {
+      chord(content);
+      expect(content).toHaveAttribute("data-expanded", "true");
+    });
+    const handled = seen.length;
+    expect(handled).toBeGreaterThan(0);
+    skipping = true;
+    expect(chord(content), "a skipped chord is not prevented").toBe(true);
+    fireEvent.keyDown(content, { key: "Escape" });
+    expect(content).toHaveAttribute("data-expanded", "true");
+    expect(seen).toHaveLength(handled);
+  });
 });
 
 describe("the reopen reset", () => {

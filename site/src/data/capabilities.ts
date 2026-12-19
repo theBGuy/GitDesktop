@@ -320,6 +320,11 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label:
+      "Searchable label picker — create a new label, color included, while opening or editing a PR or issue (GitHub & GitLab) or on a GitHub discussion",
+  },
+  {
+    group: "Pull requests & review",
+    label:
       "A PR you're opening holds its place in its list — title, branches & draft state, then its number",
   },
   {
@@ -852,7 +857,7 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "Find in page — release notes, conversations, commit comment lists, project status updates, READMEs, Dependabot alerts, security advisories, GitLab findings and the guide, with Match case and Match whole word",
+      "Find in page — release notes, conversations, commit comment lists, project status updates, READMEs, Dependabot alerts, security advisories, GitLab findings, Markdown previews and the comments drawn in diffs, and the guide, with Match case and Match whole word",
   },
   { group: "Keyboard & Markdown", label: "Generated shortcut cheat sheet" },
   { group: "Keyboard & Markdown", label: "GitHub-Desktop-compatible defaults" },
@@ -1152,7 +1157,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Find in page through the AI review you run on a pull request and an agent's replies in a session, plan or research run",
+      "Find in page through the AI review you run on a pull request, the saved reviews you expand under Previous reviews, and an agent's replies in a session, plan or research run",
   },
   {
     group: "AI · agents & sessions",

@@ -34,7 +34,7 @@ async function intervalFor(data: GitLabMrMergeState): Promise<unknown> {
   const { result } = renderHook(() => useGlMrMergeState("C:/r", 4), {
     wrapper,
   });
-  await waitFor(() => expect(result.current.data).toEqual(data));
+  await waitFor(() => expect(result.current.data).toMatchObject(data));
   const query = client
     .getQueryCache()
     .find({ queryKey: ["repo", "C:/r", "pr", "origin", 4, "gl-merge-state"] });

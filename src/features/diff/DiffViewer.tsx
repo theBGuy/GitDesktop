@@ -33,6 +33,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useFindScope } from "@/features/find/use-find-scope";
 import {
   isConflictedEntry,
   rowEntry,
@@ -83,6 +84,7 @@ import {
 } from "@/lib/settings/hide-whitespace";
 import { useSaveSettings, useSettings } from "@/lib/settings/queries";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import type { SelectedFile } from "@/lib/stores/ui";
 import { useUiStore } from "@/lib/stores/ui";
 import { useEffectiveSyntax } from "@/lib/syntax/queries";
@@ -1134,6 +1136,28 @@ function WorkingTreeDiff({
     shownView !== null && canPreviewMarkdown(file.path, repoPath, workingRevs);
   const previewOn = canPreview && mdView === "preview";
   useFocusOnControlsSwap(previewOn, controlsRef);
+  // Find in page searches the Preview's rendered body only, while it holds
+  // text; the staging rows carry no prose. The root is never focusable, so a
+  // close lands on the toolbar's controls.
+  const [previewBody, setPreviewBody] = useState(false);
+  const visitKey = useRepoVisitKey(repoPath);
+  const find = useFindScope({
+    scopeKey: JSON.stringify([visitKey, file.path, file.staged]),
+    available: interactive && previewOn && previewBody,
+    rowPad: "px-3",
+    diffPane: true,
+    filterChord: previewOn,
+    landing: () => controlsRef.current,
+    watchProse: true,
+  });
+  const findPaneRef = find.paneRef;
+  const shellRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      paneRef(node);
+      findPaneRef(node);
+    },
+    [paneRef, findPaneRef],
+  );
   // Swapping between the staging view and the whole-file fallback (the file
   // turned empty, header-only or binary, or back) unmounts the toolbar control
   // that held focus: land on the sink. A cold load's first hunk view swaps in
@@ -1326,7 +1350,11 @@ function WorkingTreeDiff({
   }
 
   return (
-    <div ref={paneRef} className="@container/staging-pane flex h-full flex-col">
+    <div
+      ref={shellRef}
+      className="@container/staging-pane flex h-full flex-col"
+      onKeyDown={find.onPaneKeyDown}
+    >
       {/* The selection actions take over this row rather than opening one of
           their own: a row that mounts below the toolbar pushes the whole diff
           down on mouseup, moving the lines the user just dragged across. */}
@@ -1533,6 +1561,7 @@ function WorkingTreeDiff({
           {WHITESPACE_STRIP_COPY[stagingSide]}
         </InfoNote>
       )}
+      {find.bar}
       <div
         ref={scrollPaneRef}
         className="ph-no-capture min-h-0 flex-1 overflow-auto"
@@ -1552,12 +1581,15 @@ function WorkingTreeDiff({
           </div>
         )}
         {previewOn ? (
-          <MarkdownDocPreview
-            repoPath={repoPath}
-            filePath={file.path}
-            oldPath={shownView.oldPath}
-            revs={workingRevs}
-          />
+          <div ref={find.rootRef} className="contents">
+            <MarkdownDocPreview
+              repoPath={repoPath}
+              filePath={file.path}
+              oldPath={shownView.oldPath}
+              revs={workingRevs}
+              onBody={setPreviewBody}
+            />
+          </div>
         ) : (
           <>
             {/* The drag-the-line-numbers hint is about the staging gutter, so

@@ -23,7 +23,9 @@ import {
   publishHoldsBranch,
   publishRepoKey,
 } from "./pr-writes";
+import { repoLabelsKeyPrefix } from "./prs";
 import { recheckRunsAfterPush } from "./push-writes";
+import { trackRemoteWrite } from "./remote-epoch";
 
 export function remotesOptions(repo: string) {
   return {
@@ -256,11 +258,43 @@ export function useRemoteUrl(repo: string, name: string, enabled: boolean) {
   });
 }
 
+/** Runs an in-app remote write (set-url, add, remove, fork) inside its
+ *  mutationFn under {@link trackRemoteWrite}, then, once it settles on any
+ *  outcome, drops every lens's labels list of the checkout. A cached list may
+ *  be the old remote's: an inactive entry is only marked invalidated, a
+ *  cancelled or failed replacement read keeps it, and a label create's write
+ *  would mark it fresh. An entry nothing observes is removed, which cancels its
+ *  read in flight, since a reset would clear an idle one's gc timer and leave
+ *  it empty for good. An observed entry is reset instead, which cancels its
+ *  read and refetches it while enabled, where a removal would leave its
+ *  observer on the old list. This runs ahead of the mutation's settle
+ *  invalidation, whose refetch then joins the reset's read, since a refetch
+ *  cancels only an entry holding data. */
+export async function runRemoteWrite<T>(
+  queryClient: QueryClient,
+  repo: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await trackRemoteWrite(queryClient, repo, write);
+  } finally {
+    const queryKey = repoLabelsKeyPrefix(repo);
+    queryClient.removeQueries({
+      queryKey,
+      predicate: (q) => q.getObserversCount() === 0,
+    });
+    void queryClient.resetQueries({ queryKey });
+  }
+}
+
 export function useSetRemoteUrl(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
     (args: { name: string; url: string }) =>
-      api.gitRemoteSetUrl(repo, args.name, args.url),
+      runRemoteWrite(queryClient, repo, () =>
+        api.gitRemoteSetUrl(repo, args.name, args.url),
+      ),
     {
       // Local git-config write — never park it offline. Its whole-repo settle
       // refreshes the forge status, which moves star history to a new origin's
@@ -274,10 +308,13 @@ export function useSetRemoteUrl(repo: string) {
  *  invalidation prefix-covers `remotes`/`remote-url`, so `useLensGate` re-reads and the
  *  fork/upstream UI lights up live. */
 export function useAddRemote(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
     (args: { name: string; url: string }) =>
-      api.gitRemoteAdd(repo, args.name, args.url),
+      runRemoteWrite(queryClient, repo, () =>
+        api.gitRemoteAdd(repo, args.name, args.url),
+      ),
     {
       // Local git-config write — never park it offline.
       networkMode: "always",
@@ -289,9 +326,13 @@ export function useAddRemote(repo: string) {
  *  `remotes`/`remote-url`, so `useLensGate` re-reads and every fork-identity surface
  *  collapses live. */
 export function useRemoveRemote(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (args: { name: string }) => api.gitRemoteRemove(repo, args.name),
+    (args: { name: string }) =>
+      runRemoteWrite(queryClient, repo, () =>
+        api.gitRemoteRemove(repo, args.name),
+      ),
     {
       // Local git-config write — never park it offline.
       networkMode: "always",

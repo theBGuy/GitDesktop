@@ -30,6 +30,7 @@ import {
   InputGroupText,
 } from "@/components/ui/input-group";
 import type { DetailRailFilter } from "@/components/use-file-list-filter";
+import { useFindFromFilter } from "@/features/find/use-find-scope";
 import {
   CLAIM_HOLD_SELECTOR,
   DIALOG_CLAIM_MS,
@@ -222,6 +223,7 @@ export function DetailRail({
   const queryClient = useQueryClient();
   const panelActive = usePanelActive();
   const [transientExpand, setTransientExpand] = useState(false);
+  const findFromFilter = useFindFromFilter();
   const railRef = useRef<HTMLElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const fieldRef = useRef<HTMLInputElement>(null);
@@ -754,7 +756,9 @@ export function DetailRail({
             FILTER_BOX_Y,
           )}
         >
-          <InputGroup className="h-7 flex-1">
+          {/* The field's own handler leaves chorded presses alone, so the
+              filter chord pressed again here reaches find. */}
+          <InputGroup className="h-7 flex-1" onKeyDown={findFromFilter}>
             <InputGroupInput
               ref={fieldRef}
               value={filter.text}

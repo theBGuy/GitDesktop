@@ -965,15 +965,17 @@ the last list up, with a line above it saying it couldn't refresh.
   narrows to the paths that contain what you typed, and the count in the field shows
   how many match ("2 of 13"). The open file's diff stays where it is while you type.
   Press {{key:enter}} to open the first match, or {{key:down}} to move into the list.
-  When a commit's comments have focus and text to search, {{kbd:focus-filter}} opens
-  find. Otherwise it focuses the field from the file list or diff, or anywhere on the
-  **Compare** tab while it lists files, expanding a collapsed file
-  list first. {{key:escape}} or the field's clear button empties it. Your text stays as
-  you move from one commit, comparison or pull request to the next (from stash to
-  stash while the stashes dialog is open), and a collapsed list shows a funnel while a
-  filter is applied. The filter is on a commit's files, in **Compare**, on local pull
-  requests, on a pull request's **Files** and **Commits** tabs, in **View stashes**
-  and in **Recover lost work**{{ai}}, plus an agent session's changes{{/ai}}.
+  When a Markdown **Preview** in the diff, or the comments listed under a commit, has
+  focus and text to search, {{kbd:focus-filter}} opens find. Otherwise it focuses the
+  field from the file list or diff, or anywhere on the **Compare** tab while it lists
+  files, expanding a collapsed file list first; pressed again in the field, it opens
+  find when the diff or the commit's comments have text to search. {{key:escape}} or
+  the field's clear button empties it. Your text stays as you move from one commit,
+  comparison or pull request to the next (from stash to stash while the stashes dialog
+  is open), and a collapsed list shows a funnel while a filter is applied. The filter
+  is on a commit's files, in **Compare**, on local pull requests, on a pull request's
+  **Files** and **Commits** tabs, in **View stashes** and in **Recover lost work**{{ai}},
+  plus an agent session's changes{{/ai}}.
 - **Group the file list beside a diff by directory** with the **Directory tree view**
   button beside its filter field. It works wherever that list has a filter (see
   the list above). Fold a folder you're done with by clicking it or pressing
@@ -1061,24 +1063,26 @@ If the history can't be read, the tab says why and offers **Retry**. A failed re
 ## Searching history
 
 The box above the list filters the commits already loaded by subject, author or SHA.
-{{kbd:focus-filter}} focuses the box, or the file filter from a commit's file list
-or diff. When the comments listed under a commit's diff have text to search, press
-{{kbd:focus-filter}} in those comments or a second time in the box to open find.
-In either place, the shortcut works in a text box only if it uses {{key:mod}} or
-{{key:alt}} and isn't reserved for editing text. To look past those commits, choose
-**Search all history for "…"** below the list: it searches the message of every
-commit on the branch, and a query of 4 to 64 hex characters also finds the commit
-with that SHA, so a hash pasted from a terminal, a CI log or a review comment lands
-on its commit even when it isn't loaded yet. A short hash that fits several commits
-lists them, up to the 20 newest; a longer hash narrows the list. A match that isn't
-on this branch shows as a line with its short SHA and an **Open commit** button; past
-three such matches, a last line counts the rest. When nothing matches, the list says
-what it checked. If the message search fails and the SHA lookup has nothing to show,
-the list says the search couldn't run, with a **Retry**. Otherwise, when either one
-fails before it finds anything, a line names the part that failed, with a **Retry**,
-and whatever the other one found stays on screen. A refresh that fails over results
-already on screen keeps them under a line saying so, or under the failed part's line
-when one shows. **Back to recent history** returns to the loaded list.
+{{kbd:focus-filter}} focuses the box, or the file filter from a commit's file list or
+**Raw** diff. When the commit's diff (a Markdown **Preview**, or comments drawn on its
+lines) or the comments listed under it have text to search, press {{kbd:focus-filter}}
+in that **Preview** or in the listed comments, or a second time in the box or the file
+filter, to open find. In either place, the shortcut works in a text box only if it
+uses {{key:mod}} or {{key:alt}} and isn't reserved for editing text. To look past
+those commits, choose **Search all history for "…"** below the list: it searches the
+message of every commit on the branch, and a query of 4 to 64 hex characters also
+finds the commit with that SHA, so a hash pasted from a terminal, a CI log or a review
+comment lands on its commit even when it isn't loaded yet. A short hash that fits
+several commits lists them, up to the 20 newest; a longer hash narrows the list. A
+match that isn't on this branch shows as a line with its short SHA and an **Open
+commit** button; past three such matches, a last line counts the rest. When nothing
+matches, the list says what it checked. If the message search fails and the SHA lookup
+has nothing to show, the list says the search couldn't run, with a **Retry**.
+Otherwise, when either one fails before it finds anything, a line names the part that
+failed, with a **Retry**, and whatever the other one found stays on screen. A refresh
+that fails over results already on screen keeps them under a line saying so, or under
+the failed part's line when one shows. **Back to recent history** returns to the
+loaded list.
 
 ## Commit actions
 
@@ -2071,7 +2075,13 @@ What you can *do* here follows your access on the repository: when you lack the 
 action needs — push access to **merge** or to flip a pull request between **draft** and
 **ready for review**, a lighter tier (GitHub's triage, GitLab's Reporter) for **labels**,
 **assignees**, **reviewers**, and **closing or reopening** — the control stays where it
-is, disabled, and says what it requires instead of failing when you press it.
+is, disabled, and says what it requires instead of failing when you press it. Creating a
+label needs write access on GitHub, so once the app has confirmed you lack it, the
+**Create label** row in a pull request's, issue's or discussion's **Labels** picker
+stays listed, disabled, and says why. In **Create pull request** (**Create merge
+request** on GitLab) and **Create issue** the row stays available, and if the forge
+refuses the new label, the form says why and stays open. **Create pull request** shows no
+**Labels** picker while **Create in** is **Parent**.
 
 ## Fork · Upstream lens
 
@@ -2105,6 +2115,17 @@ excludes the PR author, whom GitHub won't let you request), flip a PR between
 **Convert to draft** pair, also reachable from the command palette),
 **merge** (merge commit, squash, or rebase, with optional branch deletion and a commit
 message you can edit first; see *Merge commit message* below), and **close**.
+The **Labels** picker lists the labels already applied first and narrows as you type,
+highlighting the first label that matches (or the **Create label** row when none does);
+{{key:up}} and {{key:down}} move through it, {{key:enter}} checks or unchecks the
+highlighted label, and your changes apply when the picker closes. If this repository's
+remotes were changed in GitDesktop after you opened the picker, your changes aren't
+applied and GitDesktop says so, so you can pick again.
+Type a name no label has and pick the **Create label** row to make it: choose one of
+eight colors or enter a hex, add an optional description, and the new label arrives
+checked (GitHub and GitLab). If this repository's remotes were changed in GitDesktop
+after you opened the form, the label isn't created; if they change while it is being
+created and the create succeeds, the label arrives unchecked. A note says which.
 A pull request opened from outside the list (from a notification, **My work**, a board
 card or a link) switches the list to the **Open**, **Merged** or **Closed** tab that
 lists it and scrolls to its row when the list shows it. A local pull request that opens
@@ -2791,7 +2812,11 @@ Create a PR with **Create pull request** ({{kbd:create-pr}}) or from the Compare
 a **draft** if you like (**Create pull requests as drafts** in **Settings → General**
 starts the box checked), and set its **labels** and **assignees** right in the dialog
 (GitHub and GitLab; Bitbucket PRs have neither, so it shows only its reviewers picker
-instead); the label picker says when labels couldn't be loaded.
+instead); the label picker searches as you type, can create a label the repository
+doesn't have yet, and says when labels couldn't be loaded. On a GitHub fork with an
+\`upstream\` remote, when the dialog's **Create in** choice is **Parent**, neither picker
+shows, and the dialog notes that labels and assignees can be added on the parent
+repository after the pull request opens.
 
 The dialog's pickers read **Merge** into **Base**. It opens with your current branch as Merge
 and the repository's default branch as Base. On your own repository's default branch, or on a
@@ -2902,16 +2927,15 @@ that opens it in your browser) — and the GitLab MR writes:
 **approve / unapprove** it (a reviewer action,
 with the approval count shown inline), **request changes** (the blocking reviewer state —
 it adds you as a reviewer if needed, posts your drafted comment alongside, and clears when
-you approve), **react** with emoji on the description and comments,
-edit its **labels**, **assignees**, and **reviewers** (request a review from a project
-member; on GitLab's free tier only one reviewer sticks, and the app tells you if others
-were dropped; both pickers filter as you type and list the people already selected
-first, and a list that stops at its first 1,000 people says so), track **time** on it
-(a clock summary in the
-header opens a popover to set an estimate and log spent time), and **merge**
-it — merge or squash, with a commit message you can edit first (see
-*Merge commit message* above), optionally deleting
-the source branch, guarded so it never merges a head you didn't see (GitLab applies the project's
+you approve), **react** with emoji on the description and comments, edit its **labels**
+(the same picker as GitHub's, label creation included), **assignees**, and **reviewers**
+(request a review from a project member; on GitLab's free tier only one reviewer sticks,
+and the app tells you if others were dropped; both pickers filter as you type and list
+the people already selected first, and a list that stops at its first 1,000 people says
+so), track **time** on it (a clock summary in the header opens a popover to set an
+estimate and log spent time), and **merge** it — merge or squash, with a commit message
+you can edit first (see *Merge commit message* above), optionally deleting the source
+branch, guarded so it never merges a head you didn't see (GitLab applies the project's
 configured merge method, so there's no separate "rebase" option). You can also flip the MR
 between **draft** and **ready for review** in either direction — a footer **Ready for review** /
 **Convert to draft** pair, also in the command palette. While a pipeline is running the
@@ -3254,7 +3278,8 @@ to its row when the list shows it. An issue that opens after you create it, or a
 promote a local issue, does the same.
 {{kbd:go-back}}, {{kbd:go-forward}} and coming back to a repository tab leave the list on
 the tab it had. **Create** an issue, comment with the Markdown editor, edit,
-add labels, **close / reopen** (closing asks first; either way your drafted comment posts
+add labels (the same **Labels** picker as pull requests, which can also create a label),
+**close / reopen** (closing asks first; either way your drafted comment posts
 alongside), and from the issue's **More actions** menu **lock** it, **pin** it (GitHub
 only, up to three per repository; a pinned issue carries a **pinned** badge,
 and **Unpin issue** takes it off), **duplicate** it (the **Create issue** dialog opens
@@ -3327,7 +3352,8 @@ duplicates, and same-project mentions.
 As on the Pull Requests tab, these follow your access on the repository: an action you
 don't have the access for — a lighter tier for labels, assignees, milestones, and
 closing or reopening, push access for pinning, transferring or creating a branch —
-stays visible but disabled and says what it needs.
+stays visible but disabled and says what it needs. Creating a label follows the same rule
+as on the Pull Requests tab.
 
 ## Fork · Upstream lens
 
@@ -3354,10 +3380,10 @@ read the description and comments — and the GitLab issue **writes**: **comment
 **close / reopen** it (closing asks first; either way your drafted comment posts
 alongside), **edit** its title and
 description, **react** with emoji on the description and comments (GitLab's award emoji),
-and set its **assignees**, **labels**, and **milestone** right in the side
-rail. The rail also carries GitLab-unique fields: a **due date** (type a date and
-press Enter, or pick from the calendar; **Clear** removes it, and an open issue past
-its date reads "Past due"), a **confidential** toggle (hides the issue from
+and set its **assignees**, **labels** (label creation included), and **milestone** right
+in the side rail. The rail also carries GitLab-unique fields: a **due date** (type a
+date and press Enter, or pick from the calendar; **Clear** removes it, and an open issue
+past its date reads "Past due"), a **confidential** toggle (hides the issue from
 non-members), **time tracking** (type an **estimate** like \`3h\`, log **spent** time
 like \`45m\` or subtract with \`-15m\`, with a progress bar and an "over" note when
 spent exceeds the estimate), and **related issues** (link other issues in this project,
@@ -3366,12 +3392,12 @@ locks without a reason, so there's no reason submenu), **duplicate** the issue, 
 it to another project you have access to (the original closes with a "moved" marker),
 and **delete** it (Owner-only). **Creating issues** works too — the New menu (or
 {{kbd:create-issue}} from the
-palette) opens the same dialog GitHub uses, with labels, assignees, and a milestone (the
-org issue type is the one GitHub-only picker). The repository menu works too: **View on
-GitLab**, **star / unstar**, and a **Fork on GitLab** link, **Repository settings**
-(see that section — the dialog manages GitLab projects too), and you can **publish** a
-local repository straight to GitLab (it creates the project, adds it as
-\`origin\`, and pushes).
+palette) opens the same dialog GitHub uses, with labels (the picker can create one),
+assignees, and a milestone (the org issue type is the one GitHub-only picker). The
+repository menu works too: **View on GitLab**, **star / unstar**, and a **Fork on
+GitLab** link, **Repository settings** (see that section — the dialog manages GitLab
+projects too), and you can **publish** a local repository straight to GitLab (it creates
+the project, adds it as \`origin\`, and pushes).
 
 ## Jira issues
 
@@ -4733,31 +4759,32 @@ Beyond \`--allow-write\` (local PRs and issues, above), **Allow remote write**
 (\`--allow-remote-write\`) lets an agent make **real forge writes** in this repo under your
 authenticated identity (GitHub \`gh\`, GitLab \`glab\`, or a stored Bitbucket token):
 **create, merge, update**, and **close/reopen** pull requests, **create, extend, or
-dissolve** a GitHub PR stack, toggle **draft** state, **request reviewers**, **edit labels**,
-set **assignees** (on issues and PRs), **approve**, **request changes**, or **withdraw**
-either, **start**, **reply to**, and **resolve** review threads, add or remove
-**reactions**, **rerun/cancel/dispatch** CI, **create/update releases**,
-**create, comment on, close/reopen**, and set the **milestone** of issues, and, on GitHub,
-edit **project boards** (**add** this repo's issues and PRs or new drafts as cards,
-**move**, **archive** or **restore** cards, set their **fields**, **edit drafts**, and post
-**status updates**) and **create, comment on, answer, and close/reopen discussions**. An agent
-can set text, number, date, single-select and iteration fields, and setting **Status**
-moves a card between columns on a board grouped by Status. One caveat: **creating** a
-pull request pushes its head branch first, so it additionally needs
-\`--allow-git-write\` (below). A **merge** can carry its own commit message, a title and an
-optional description. On GitHub and GitLab it is sent with the head commit it was written
-for, and the merge is refused if the pull request has moved on. A GitLab squash that also
-writes a merge commit takes a second pair for that commit. The same flag also unlocks the
-linked Jira project's write \`jira_*\` tools — **comment**, **close/reopen**, **create**,
-**assign**, **log work** (a Jira duration such as \`2d 4h\`, with an optional note), and
-**update** (due date, priority, labels, and the original and remaining estimates) its
-issues. Issue writes cover GitHub and GitLab (not Bitbucket); discussions and project
-boards are GitHub-only; PR comments cover all three. PR comments an agent posts carry a
-small **Posted by GitDesktop** footer so they're identifiable as automated, and on the
-read side an agent can pull a pull request's full comment set — the conversation, review
-summaries, and the file:line review threads. A board open in the app picks up an agent's
-project change on its next refresh: when you switch back to the app or reopen the board,
-once its data is over a minute old.
+dissolve** a GitHub PR stack, toggle **draft** state, **request reviewers**, **edit**
+and **create labels**, set **assignees** (on issues and PRs), **approve**, **request
+changes**, or **withdraw** either, **start**, **reply to**, and **resolve** review
+threads, add or remove **reactions**, **rerun/cancel/dispatch** CI, **create/update
+releases**, **create, comment on, close/reopen**, and set the **milestone** of issues,
+and, on GitHub, edit **project boards** (**add** this repo's issues and PRs or new
+drafts as cards, **move**, **archive** or **restore** cards, set their **fields**,
+**edit drafts**, and post **status updates**) and **create, comment on, answer, and
+close/reopen discussions**. An agent can set text, number, date, single-select and
+iteration fields, and setting **Status** moves a card between columns on a board grouped
+by Status. One caveat: **creating** a pull request pushes its head branch first, so it
+additionally needs \`--allow-git-write\` (below). A **merge** can carry its own commit
+message, a title and an optional description. On GitHub and GitLab it is sent with the
+head commit it was written for, and the merge is refused if the pull request has moved
+on. A GitLab squash that also writes a merge commit takes a second pair for that commit.
+The same flag also unlocks the linked Jira project's write \`jira_*\` tools —
+**comment**, **close/reopen**, **create**, **assign**, **log work** (a Jira duration
+such as \`2d 4h\`, with an optional note), and **update** (due date, priority, labels,
+and the original and remaining estimates) its issues. Issue writes cover GitHub and
+GitLab (not Bitbucket); discussions and project boards are GitHub-only; PR comments
+cover all three. PR comments an agent posts carry a small **Posted by GitDesktop**
+footer so they're identifiable as automated, and on the read side an agent can pull a
+pull request's full comment set — the conversation, review summaries, and the file:line
+review threads. A board open in the app picks up an agent's project change on its next
+refresh: when you switch back to the app or reopen the board, once its data is over a
+minute old.
 
 **Allow git write** (\`--allow-git-write\`) is a further, independent tier for **recoverable
 local-git mutations** of the bound repo — stage/unstage, commit (and undo the last commit),
@@ -5264,39 +5291,63 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   {{kbd:back-to-repositories}} back to repositories · {{kbd:focus-filter}} focus the
   filter, or find in the page while you're reading (see *Find in page* below).
 - **Find in page — {{kbd:find-in-page}}.** Search the text of the release notes, the pull
-  request, issue or discussion conversation (local and Jira ones included), the comments
-  listed under a commit, a project's status update history, a README in **Explore**,
-  the description of a Dependabot alert, a security advisory or a GitLab finding{{ai}},
-  the AI review you run on a pull request, an agent's replies in a session, plan
-  or research run{{/ai}} or the guide section you're reading.{{ai}} In an agent
-  conversation find searches the agent's replies; your prompts and the tool steps are
-  not searched. In an AI review it searches the review you ran; saved earlier reviews are
-  not searched.{{/ai}} Every match is highlighted and the bar counts them ("2 of 13");
-  {{key:enter}} / {{key:shift+enter}} in the field, or {{key:f3}} / {{key:shift+f3}}
-  outside a text box, move to the next or previous match, and {{key:escape}} in the
-  bar or the pane you're reading closes the bar unless a menu, popup or preview card is
-  open. Wherever {{kbd:focus-filter}} opens find, the shortcut works in a text box only
-  if it uses {{key:mod}} or {{key:alt}} and isn't reserved for editing text. To open
-  find, press the shortcut in the pane you're reading, including its comment box, or a
-  second time in the list filter. In this guide and **Explore**, {{kbd:focus-filter}}
+  request, issue or discussion conversation (local and Jira ones included), the
+  comments listed under a commit, a project's status update history, a README in
+  **Explore**, the description of a Dependabot alert, a security advisory or a GitLab
+  finding{{ai}}, the AI review you run on a pull request, an agent's replies in a
+  session, plan or research run{{/ai}} or the guide section you're reading. In a diff,
+  find searches a Markdown file's **Preview**, the review threads drawn on a pull
+  request's lines and the commit comments drawn on a commit's lines: on **Changes**, a
+  commit in **History**, **Compare**, local pull requests, a pull request's **Files**
+  and **Commits** tabs, and the diffs in **View stashes**, **Recover lost work** and
+  **File history**{{ai}}, plus an agent session's changes{{/ai}}. Only what the diff
+  draws is searched: the code lines are not, and neither is a folded thread (resolved
+  threads start folded), the box where you start a new comment on a line, or the lines
+  past **Show full diff**; a reply's **Preview** and a pending review comment are
+  searched. The comments drawn on a commit's lines and the comments listed under it are
+  two separate searches.{{ai}} In an agent conversation find searches the agent's
+  replies; your prompts and the tool steps are not searched. In an AI review it
+  searches the review you ran and, while you have one expanded under **Previous
+  reviews**, that saved review, whose matches come first; a folded saved review is not
+  searched, and a **Thought process** is searched only while it's open.{{/ai}} Every
+  match is highlighted and the bar counts them ("2 of 13"); {{key:enter}} /
+  {{key:shift+enter}} in the field, or {{key:f3}} / {{key:shift+f3}} outside a text
+  box, move to the next or previous match, and {{key:escape}} in the bar or the pane
+  you're reading (outside the text box of a new line comment you're writing, which
+  takes it first) closes the bar unless a menu, popup or preview card is open anywhere
+  on the page, which closes first; in a dialog it closes the bar first, then the menu,
+  then the dialog. Wherever {{kbd:focus-filter}} opens find, the shortcut works in a
+  text box only if it uses {{key:mod}} or {{key:alt}} and isn't reserved for editing
+  text. To open find, press the shortcut in the pane you're reading, including its
+  comment box (a diff counts only while it shows a Markdown **Preview**), or a second
+  time in the list or file filter. In this guide and **Explore**, {{kbd:focus-filter}}
   opens find from anywhere. On **Projects**, it does so only while the status history
   is expanded and has text to search. When the history is folded, the shortcut does
   nothing. With the sidebar collapsed on any tab but **Compare**, {{kbd:focus-filter}}
-  opens find outside file lists and diffs if there's text to search. When a file filter
-  is on screen, pressing {{kbd:focus-filter}} in the file list or its diff focuses that
-  filter. On **Compare**, this applies across the tab while it lists files, except in a
-  commit's comments with text to search, where it opens find. To search a reading pane
-  from a file list or its diff, use {{kbd:find-in-page}} or press {{key:f3}} outside a
-  text box. On a pane with no text to search (a code scanning alert{{ai}}, or a run the
+  opens find outside file lists and **Raw** diffs if there's text to search. A dialog
+  with no filter of its own (**File history**) does the same from anywhere in it but a
+  **Raw** diff. When a file filter is on screen, pressing {{kbd:focus-filter}} in the
+  file list or a **Raw** diff focuses that filter. On **Compare**, this applies across
+  the tab while it lists files, except in a Markdown **Preview** or a commit's comments
+  with text to search, where it opens find. To search a reading pane from a file list
+  or a **Raw** diff, use {{kbd:find-in-page}}, press {{kbd:focus-filter}} again in the
+  file filter, or press {{key:f3}} outside a text box. When the diff and another pane
+  on the screen (the comments listed under a commit) both have text to search, find
+  opens on the pane you're in; from anywhere else, on the pane whose bar is already
+  open, and otherwise on the diff. While a bar is open, {{key:f3}} outside a text box
+  steps through its matches from any pane. Moving to another file, or between **Raw**
+  and **Preview**, closes the diff's bar. On a pane with no text to search (a code
+  scanning alert, a diff that shows only code and folded threads{{ai}}, or a run the
   agent hasn't answered yet{{/ai}}), find stays out of the way and {{kbd:focus-filter}}
-  does its usual job, focusing the list or file filter where the screen has one. With the
-  bar closed, {{key:f3}} / {{key:shift+f3}} open it on your last search, at its first or
-  last match when there is one; neither key does anything while you're typing in a text
-  box. **Match case** finds only text with the same capitals. **Match whole word** skips
-  a match where a letter, digit or underscore at its start or end runs on into another
-  one, so \`foo\` finds \`foo-bar\` but not \`food\` or \`foo_bar\`. Your search and both
-  toggles are remembered until the app closes. On an older system web view find can't
-  show matches, and it shows a notice naming what to update instead.
+  does its usual job, focusing the list or file filter where the screen has one. With
+  the bar closed, {{key:f3}} / {{key:shift+f3}} open it on your last search, at its
+  first or last match when there is one; neither key does anything while you're typing
+  in a text box. **Match case** finds only text with the same capitals.
+  **Match whole word** skips a match where a letter, digit or underscore at its start
+  or end runs on into another one, so \`foo\` finds \`foo-bar\` but not \`food\` or
+  \`foo_bar\`. Your search and both toggles are remembered until the app closes. On an
+  older system web view find can't show matches, and it shows a notice naming what to
+  update instead.
 - {{kbd:next-repo-tab}} next · {{kbd:previous-repo-tab}} previous repository tab (see
   *Repository tabs*); *Go to repository tab 1* to *9*, *Add repository to tabs*, *Close
   repository tab*, *Open repository in new tab…*, *Close other repository tabs*, *Move

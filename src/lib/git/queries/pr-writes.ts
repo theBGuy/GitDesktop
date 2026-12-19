@@ -326,6 +326,8 @@ export type EditLabelsVars = {
   removeIds: string[];
   addNames?: string[];
   removeNames?: string[];
+  /** The checkout's remote epoch the edit was drafted under. */
+  epoch: number;
 };
 
 /** Whether a label edit on the `kind` entity `number` in `repo` is among `entries`

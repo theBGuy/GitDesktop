@@ -109,6 +109,7 @@ export function MarkdownDocPreview({
   filePath,
   oldPath,
   revs,
+  onBody,
 }: {
   repoPath: string;
   filePath: string;
@@ -118,6 +119,9 @@ export function MarkdownDocPreview({
   /** The versions the diff itself shows. Omit a side rather than passing `null`
    *  unless the working tree really is that side — `null` reads the checkout. */
   revs: DiffContentRevs;
+  /** True while the rendered Markdown body is mounted, false once it leaves;
+   *  every placeholder and the blank loading arm draw none. */
+  onBody?: (drawn: boolean) => void;
 }) {
   const hasNew = revs.newRev !== undefined;
   const hasOld = revs.oldRev !== undefined;
@@ -320,7 +324,18 @@ export function MarkdownDocPreview({
         >
           {cleaned}
         </Markdown>
+        {onBody && <BodyReport onBody={onBody} />}
       </div>
     </>,
   );
+}
+
+/** Mounted only beside the rendered body, so the report follows the return
+ *  that draws it. */
+function BodyReport({ onBody }: { onBody: (drawn: boolean) => void }) {
+  useLayoutEffect(() => {
+    onBody(true);
+    return () => onBody(false);
+  }, [onBody]);
+  return null;
 }

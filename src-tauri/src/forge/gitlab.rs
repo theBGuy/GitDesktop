@@ -3022,24 +3022,117 @@ struct GlabLabel {
     description: Option<String>,
 }
 
-/// A name→hex-color map of the project's labels (color without the leading `#`,
-/// as the frontend's `RepoLabel` expects). Best-effort: empty on any failure.
-async fn project_label_colors(repo_path: &str, enc: &str) -> HashMap<String, String> {
-    run_glab(
-        Some(repo_path),
-        &["api", &format!("projects/{enc}/labels?per_page=100")],
-        GLAB_NETWORK_TIMEOUT,
+/// The list an item's label colors are read from: `issues` or `merge_requests`.
+#[derive(Clone, Copy)]
+enum LabelledItem {
+    Issue,
+    MergeRequest,
+}
+
+/// A name→hex-color map of one item's labels (color without the leading `#`, as the
+/// frontend's `RepoLabel` expects), read in one request and not at all when `names` is
+/// empty. Best-effort, never an error: a failed or unreadable answer gives an empty map,
+/// so the labels render uncolored.
+async fn item_label_colors(
+    repo_path: &str,
+    enc: &str,
+    item: LabelledItem,
+    iid: u64,
+    names: &[String],
+) -> HashMap<String, String> {
+    item_label_colors_from(names, || {
+        let endpoint = item_label_colors_endpoint(enc, item, iid);
+        async move {
+            let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
+            Ok(out.stdout_lossy())
+        }
+    })
+    .await
+}
+
+/// [`item_label_colors`] over an injected read.
+async fn item_label_colors_from<F, Fut>(
+    names: &[String],
+    fetch_stdout: F,
+) -> HashMap<String, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = AppResult<String>>,
+{
+    if names.is_empty() {
+        return HashMap::new();
+    }
+    fetch_stdout()
+        .await
+        .map(|stdout| parse_item_label_colors(&stdout))
+        .unwrap_or_default()
+}
+
+/// The item's list read filtered to its iid: only the list endpoints honour
+/// `with_labels_details` (measured on gitlab.com: `issues/{iid}` ignores it and
+/// answers names only), which turns `labels` into objects that carry their color.
+fn item_label_colors_endpoint(enc: &str, item: LabelledItem, iid: u64) -> String {
+    let list = match item {
+        LabelledItem::Issue => "issues",
+        LabelledItem::MergeRequest => "merge_requests",
+    };
+    format!("projects/{enc}/{list}?iids[]={iid}&with_labels_details=true")
+}
+
+/// The colors in a list answer's `labels` objects. A label without a readable name and
+/// color (a names-only string included) adds nothing, and a repeated name keeps its first
+/// color, as the picker list does.
+fn parse_item_label_colors(stdout: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str(stdout) else {
+        return map;
+    };
+    let labels = items
+        .iter()
+        .filter_map(|item| item.get("labels")?.as_array())
+        .flatten();
+    for label in labels {
+        let name = label.get("name").and_then(serde_json::Value::as_str);
+        let color = label.get("color").and_then(serde_json::Value::as_str);
+        if let (Some(name), Some(color)) = (name, color) {
+            map.entry(name.to_string())
+                .or_insert_with(|| color.trim_start_matches('#').to_string());
+        }
+    }
+    map
+}
+
+/// The project label walk over `fetch_stdout` (one page's body per call), bounded like
+/// the members walk, with `budget` for the whole walk. Fullness counts raw rows, so a
+/// page's repeated name still reads as a full page.
+async fn walk_labels<F, Fut>(
+    budget: std::time::Duration,
+    mut fetch_stdout: F,
+) -> AppResult<(Vec<GlabLabel>, bool)>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = AppResult<String>>,
+{
+    crate::forge::walk_numbered_pages(
+        crate::forge::USER_LIST_PAGE_SIZE,
+        crate::forge::USER_LIST_MAX_PAGES,
+        budget,
+        |page| {
+            let stdout = fetch_stdout(page);
+            async move { parse_label_page(&stdout.await?) }
+        },
     )
     .await
-    .ok()
-    .and_then(|o| serde_json::from_str::<Vec<GlabLabel>>(&o.stdout_lossy()).ok())
-    .map(|labels| {
-        labels
-            .into_iter()
-            .map(|l| (l.name, l.color.trim_start_matches('#').to_string()))
-            .collect()
-    })
-    .unwrap_or_default()
+}
+
+fn label_page_endpoint(enc: &str, page: usize) -> String {
+    let per_page = crate::forge::USER_LIST_PAGE_SIZE;
+    format!("projects/{enc}/labels?per_page={per_page}&page={page}")
+}
+
+fn parse_label_page(stdout: &str) -> AppResult<Vec<GlabLabel>> {
+    serde_json::from_str(stdout)
+        .map_err(|e| gl_unreadable("labels", format!("could not parse GitLab labels: {e}")))
 }
 
 /// The merge request view's payload, refused when it names no target branch: the
@@ -3160,7 +3253,14 @@ pub async fn view_pr(repo_path: &str, number: u64) -> AppResult<PrDetails> {
         None => (Vec::new(), false, false),
     };
 
-    let colors = project_label_colors(repo_path, &enc).await;
+    let colors = item_label_colors(
+        repo_path,
+        &enc,
+        LabelledItem::MergeRequest,
+        number,
+        &mr.labels,
+    )
+    .await;
     let labels: Vec<RepoLabel> = mr
         .labels
         .into_iter()
@@ -3170,8 +3270,8 @@ pub async fn view_pr(repo_path: &str, number: u64) -> AppResult<PrDetails> {
                 id: String::new(),
                 name,
                 color,
-                // Detail-view labels come from the MR/issue payload (name + color
-                // only), with no description in hand.
+                // The payload names the labels and only their colors are taken from the
+                // label-details read, so a detail-view label carries no description.
                 description: None,
             }
         })
@@ -7493,6 +7593,7 @@ mod attach_tests {
             "edit_mr_in",
             "edit_issue_in",
             "create_issue_in",
+            "create_label",
             "create_mr",
             "comment_issue",
             "comment_mr",
@@ -8925,6 +9026,7 @@ mod attach_tests {
         let release_created: Landed = ("Created", Some("release"));
         let release_saved: Landed = ("Saved", Some("release"));
         let settings_saved: Landed = ("Saved", Some("project settings"));
+        let label_created: Landed = ("Created", Some("label"));
         let kinds = [
             posted,
             mr_saved,
@@ -8935,6 +9037,7 @@ mod attach_tests {
             release_created,
             release_saved,
             settings_saved,
+            label_created,
         ];
         // `commit_comment_create`'s positioned arm maps its own run, so it passes twice.
         let roster = [
@@ -8944,6 +9047,7 @@ mod attach_tests {
             ("edit_mr_in", mr_saved, 1),
             ("edit_issue_in", issue_saved, 1),
             ("create_issue_in", issue_created, 1),
+            ("create_label", label_created, 1),
             ("create_mr", mr_created, 1),
             ("commit_comment_create", posted, 2),
             ("commit_comment_edit", comment_saved, 1),
@@ -9441,6 +9545,7 @@ mod attach_tests {
             "edit_mr_in",
             "edit_issue_in",
             "create_issue_in",
+            "create_label",
             "create_mr",
             "commit_comment_create",
             "commit_comment_edit",
@@ -9460,7 +9565,7 @@ mod attach_tests {
             .map(str::to_string)
             .collect();
         expected.sort();
-        assert_eq!(expected.len(), 71);
+        assert_eq!(expected.len(), 72);
         let runners = [
             "run_glab(",
             "run_glab_ex(",
@@ -9499,6 +9604,7 @@ mod attach_tests {
             "commit_comment_edit",
             "create_hook",
             "create_issue_in",
+            "create_label",
             "create_mr",
             "create_release",
             "delete_release_asset",
@@ -12089,7 +12195,8 @@ pub async fn view_issue(repo_path: &str, number: u64) -> AppResult<IssueDetails>
     })
     .collect();
 
-    let colors = project_label_colors(repo_path, &enc).await;
+    let colors =
+        item_label_colors(repo_path, &enc, LabelledItem::Issue, number, &issue.labels).await;
     let labels: Vec<RepoLabel> = issue
         .labels
         .into_iter()
@@ -12099,8 +12206,8 @@ pub async fn view_issue(repo_path: &str, number: u64) -> AppResult<IssueDetails>
                 id: String::new(),
                 name,
                 color,
-                // Detail-view labels come from the MR/issue payload (name + color
-                // only), with no description in hand.
+                // The payload names the labels and only their colors are taken from the
+                // label-details read, so a detail-view label carries no description.
                 description: None,
             }
         })
@@ -13714,26 +13821,118 @@ pub async fn remove_reaction(
 
 /// The project's labels for the label picker, as neutral `RepoLabel`s. GitLab has no
 /// node id for a label (it addresses them by name), so `id` is left empty — the
-/// frontend's GitLab path keys the write on the name instead.
+/// frontend's GitLab path keys the write on the name instead. Walked to the members
+/// walk's bound; a list cut there comes back unflagged.
 pub async fn repo_labels(repo_path: &str) -> AppResult<Vec<RepoLabel>> {
     let enc = encode_project(&project_path(repo_path).await?);
-    let out = run_glab(
-        Some(repo_path),
-        &["api", &format!("projects/{enc}/labels?per_page=100")],
-        GLAB_NETWORK_TIMEOUT,
-    )
+    let (labels, _cut) = walk_labels(GLAB_NETWORK_TIMEOUT, |page| {
+        let endpoint = label_page_endpoint(&enc, page);
+        async move {
+            let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
+            Ok(out.stdout_lossy())
+        }
+    })
     .await?;
-    let labels: Vec<GlabLabel> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| gl_unreadable("labels", format!("could not parse GitLab labels: {e}")))?;
-    Ok(labels
+    Ok(repo_labels_from(labels))
+}
+
+/// Walked rows as neutral labels. A page-numbered walk can repeat a row when the list
+/// moves between reads, and GitLab addresses labels by name, so the first occurrence of
+/// a name is kept.
+fn repo_labels_from(labels: Vec<GlabLabel>) -> Vec<RepoLabel> {
+    let mut seen = std::collections::HashSet::new();
+    labels
         .into_iter()
+        .filter(|l| seen.insert(l.name.clone()))
         .map(|l| RepoLabel {
             id: String::new(),
             name: l.name,
             color: l.color.trim_start_matches('#').to_string(),
             description: l.description,
         })
-        .collect())
+        .collect()
+}
+
+/// Creates a project label from inputs `forge::label_create_input` already checked.
+/// The fields ride a JSON body on stdin; GitLab wants the color with its `#`.
+pub async fn create_label(
+    repo_path: &str,
+    name: &str,
+    color: &str,
+    description: Option<&str>,
+) -> AppResult<RepoLabel> {
+    let project = project_path(repo_path).await?;
+    let endpoint = format!("projects/{}/labels", encode_project(&project));
+    let fields = label_create_fields(name, color, description);
+    let result = glab_write_fields(
+        repo_path,
+        "POST",
+        &endpoint,
+        &fields,
+        &[],
+        LandedWrite::Created("label"),
+    )
+    .await;
+    let out = result.map_err(|e| label_create_refusal(e, &project))?;
+    created_label(&out.stdout_lossy(), color)
+}
+
+fn label_create_fields(
+    name: &str,
+    color: &str,
+    description: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut fields = vec![("name", name.to_string()), ("color", format!("#{color}"))];
+    if let Some(description) = description {
+        fields.push(("description", description.to_string()));
+    }
+    fields
+}
+
+/// A refused label create in the app's words, by HTTP status only: 409 is GitLab's
+/// duplicate answer, 403 and 404 an access refusal with glab's text kept on line 2.
+/// Anything else, the hedged timeout included, passes through unchanged.
+fn label_create_refusal(e: AppError, project: &str) -> AppError {
+    let AppError::Glab(message) = e else {
+        return e;
+    };
+    match glab_http_status(&message) {
+        Some(409) => AppError::Glab(crate::forge::LABEL_EXISTS.into()),
+        Some(403 | 404) => AppError::Glab(format!(
+            "GitLab didn't create the label. You may not have permission to manage labels in {project}.\n{message}"
+        )),
+        _ => AppError::Glab(message),
+    }
+}
+
+/// An accepted label create's reply as a neutral label; a reply naming no label is
+/// unreadable, never a label built from the request. Only a missing color falls back
+/// to the one sent.
+fn created_label(stdout: &str, color: &str) -> AppResult<RepoLabel> {
+    let reply = crate::forge::created_reply(stdout, Provider::GitLab, "label", false)?;
+    let field = |key: &str| {
+        reply
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let Some(name) = field("name") else {
+        return Err(crate::forge::created_reply_unreadable(
+            Provider::GitLab,
+            "label",
+            false,
+        ));
+    };
+    Ok(RepoLabel {
+        id: String::new(),
+        name,
+        color: field("color").map_or_else(
+            || color.to_string(),
+            |c| c.trim_start_matches('#').to_string(),
+        ),
+        description: field("description"),
+    })
 }
 
 /// A GitLab project member (assignee candidate). `id` is required to SET assignees —
@@ -28699,6 +28898,312 @@ mod checkout_source_tests {
             let err = source_project_owner(1, "", stderr).expect_err(stderr);
             assert!(matches!(err, AppError::Glab(_)), "{stderr}");
             assert!(err.to_string().contains(stderr), "{err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+    use crate::forge::{USER_LIST_MAX_PAGES, USER_LIST_PAGE_SIZE};
+
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+    fn rows(ids: std::ops::Range<usize>) -> String {
+        let rows: Vec<serde_json::Value> = ids
+            .map(|i| serde_json::json!({ "name": format!("l{i}"), "color": format!("#{i:06}"), "description": null }))
+            .collect();
+        serde_json::Value::Array(rows).to_string()
+    }
+
+    fn full_pages(count: usize) -> Vec<AppResult<String>> {
+        (0..count)
+            .map(|p| Ok(rows(p * USER_LIST_PAGE_SIZE..(p + 1) * USER_LIST_PAGE_SIZE)))
+            .collect()
+    }
+
+    /// Feeds canned page bodies to `run`, recording each requested page number.
+    async fn fed<R, Run, Fut>(pages: Vec<AppResult<String>>, run: Run) -> (R, Vec<usize>)
+    where
+        Run: FnOnce(Box<dyn FnMut(usize) -> std::future::Ready<AppResult<String>> + Send>) -> Fut,
+        Fut: std::future::Future<Output = R>,
+    {
+        let pages = std::sync::Arc::new(std::sync::Mutex::new(pages.into_iter()));
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (p, c) = (pages.clone(), calls.clone());
+        let result = run(Box::new(move |page| {
+            c.lock().unwrap().push(page);
+            let next = p.lock().unwrap().next().expect("an unplanned page request");
+            std::future::ready(next)
+        }))
+        .await;
+        let calls = calls.lock().unwrap().clone();
+        (result, calls)
+    }
+
+    async fn walk(pages: Vec<AppResult<String>>) -> (AppResult<Vec<RepoLabel>>, Vec<usize>) {
+        fed(pages, |fetch| async move {
+            walk_labels(BUDGET, fetch)
+                .await
+                .map(|(labels, _cut)| repo_labels_from(labels))
+        })
+        .await
+    }
+
+    /// The colors for `names` from one canned answer, with the number of reads made.
+    async fn item_colors(
+        names: &[&str],
+        answer: AppResult<String>,
+    ) -> (HashMap<String, String>, usize) {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let reads = std::cell::Cell::new(0);
+        let map = item_label_colors_from(&names, || {
+            reads.set(reads.get() + 1);
+            std::future::ready(answer)
+        })
+        .await;
+        (map, reads.get())
+    }
+
+    #[test]
+    fn label_page_endpoint_names_the_page() {
+        for page in [1, 7] {
+            assert_eq!(
+                label_page_endpoint("g%2Fp", page),
+                format!("projects/g%2Fp/labels?per_page={USER_LIST_PAGE_SIZE}&page={page}")
+            );
+        }
+        assert_eq!(USER_LIST_PAGE_SIZE, 100);
+    }
+
+    #[tokio::test]
+    async fn label_walk_sizes() {
+        // (rows, pages served, labels expected, pages requested)
+        let cases = [
+            (0, vec![Ok(rows(0..0))], 0, 1),
+            (99, vec![Ok(rows(0..99))], 99, 1),
+            (100, vec![Ok(rows(0..100)), Ok(rows(0..0))], 100, 2),
+            (101, vec![Ok(rows(0..100)), Ok(rows(100..101))], 101, 2),
+            (
+                250,
+                vec![Ok(rows(0..100)), Ok(rows(100..200)), Ok(rows(200..250))],
+                250,
+                3,
+            ),
+        ];
+        for (size, pages, want, requested) in cases {
+            let (labels, calls) = walk(pages).await;
+            let labels = labels.unwrap();
+            assert_eq!(labels.len(), want, "{size} labels");
+            assert_eq!(calls, (1..=requested).collect::<Vec<_>>(), "{size} labels");
+        }
+        let (walked, calls) = fed(full_pages(USER_LIST_MAX_PAGES), |fetch| {
+            walk_labels(BUDGET, fetch)
+        })
+        .await;
+        let (labels, cut) = walked.unwrap();
+        assert_eq!(labels.len(), 1000);
+        assert!(cut);
+        assert_eq!(calls.len(), USER_LIST_MAX_PAGES);
+    }
+
+    #[tokio::test]
+    async fn label_walk_maps_rows_and_keeps_the_first_of_a_repeated_name() {
+        let first = r##"[{"name":"bug","color":"#d73a4a","description":null},{"name":"docs","color":"0075ca","description":"Docs"}]"##;
+        let (labels, _) = walk(vec![Ok(first.into())]).await;
+        let labels = labels.unwrap();
+        assert_eq!(labels[0].id, "");
+        assert_eq!(labels[0].color, "d73a4a");
+        assert_eq!(labels[0].description, None);
+        assert_eq!(labels[1].color, "0075ca");
+        assert_eq!(labels[1].description.as_deref(), Some("Docs"));
+
+        // One name on two pages, then a full page holding a repeat: the full page still
+        // counts as full, so the walk reads on.
+        let mut page_one: Vec<serde_json::Value> = serde_json::from_str(&rows(0..100)).unwrap();
+        page_one[99] = serde_json::json!({ "name": "l0", "color": "#ffffff" });
+        let page_two = r##"[{"name":"l1","color":"#000000"},{"name":"tail","color":"#111111"}]"##;
+        let (labels, calls) = walk(vec![
+            Ok(serde_json::Value::Array(page_one).to_string()),
+            Ok(page_two.into()),
+        ])
+        .await;
+        let labels = labels.unwrap();
+        assert_eq!(calls, [1, 2]);
+        assert_eq!(labels.len(), 100);
+        assert_eq!(labels.iter().filter(|l| l.name == "l0").count(), 1);
+        assert_eq!(labels[0].color, "000000");
+        assert_eq!(labels[1].color, "000001", "the first `l1` is kept");
+        assert_eq!(labels.last().unwrap().name, "tail");
+    }
+
+    #[tokio::test]
+    async fn label_walk_fails_whole() {
+        let (labels, _) = walk(vec![Ok("{\"message\":\"x\"}".into())]).await;
+        let err = labels.err().expect("not a JSON array");
+        assert!(
+            err.to_string()
+                .contains("Couldn't read labels from GitLab."),
+            "{err}"
+        );
+
+        let mut pages = full_pages(2);
+        pages.push(Err(AppError::Glab("glab: HTTP 500".into())));
+        let (labels, calls) = walk(pages).await;
+        assert_eq!(
+            labels.err().unwrap().to_string(),
+            AppError::Glab("glab: HTTP 500".into()).to_string()
+        );
+        assert_eq!(calls, [1, 2, 3]);
+    }
+
+    #[test]
+    fn item_label_colors_endpoint_reads_one_item_from_its_list() {
+        assert_eq!(
+            item_label_colors_endpoint("g%2Fp", LabelledItem::Issue, 4),
+            "projects/g%2Fp/issues?iids[]=4&with_labels_details=true"
+        );
+        assert_eq!(
+            item_label_colors_endpoint("g%2Fp", LabelledItem::MergeRequest, 67),
+            "projects/g%2Fp/merge_requests?iids[]=67&with_labels_details=true"
+        );
+    }
+
+    #[test]
+    fn item_label_colors_parse_the_detailed_labels() {
+        // The shape gitlab.com answered for `issues?iids[]=4&with_labels_details=true`.
+        let answer = r##"[{"iid":4,"labels":[
+            {"id":1,"name":"bug","description":null,"text_color":"#FFFFFF","color":"#d9534f"},
+            {"id":2,"name":"docs","description":"Docs","text_color":"#333333","color":"0075ca"},
+            {"id":3,"name":"bug","color":"#ffffff"}
+        ]}]"##;
+        let map = parse_item_label_colors(answer);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map["bug"], "d9534f", "the first row of a repeated name");
+        assert_eq!(map["docs"], "0075ca");
+
+        // Names-only strings (what the single-item endpoint answers), a label missing its
+        // color or name, an item with no labels, an empty list and a non-list answer.
+        for unread in [
+            r#"[{"iid":4,"labels":["bug","docs"]}]"#,
+            r##"[{"iid":4,"labels":[{"name":"bug"},{"color":"#d9534f"},{"name":1,"color":"#d9534f"}]}]"##,
+            r#"[{"iid":4,"labels":[]}]"#,
+            r#"[{"iid":4}]"#,
+            "[]",
+            r#"{"message":"404 Not found"}"#,
+            "<html>",
+            "",
+        ] {
+            assert!(parse_item_label_colors(unread).is_empty(), "{unread}");
+        }
+        let mixed = r##"[{"labels":["bug",{"name":"docs","color":"#0075ca"}]}]"##;
+        assert_eq!(
+            parse_item_label_colors(mixed),
+            HashMap::from([("docs".to_string(), "0075ca".to_string())])
+        );
+    }
+
+    #[tokio::test]
+    async fn item_label_colors_read_once_and_only_for_a_labelled_item() {
+        let answer = r##"[{"labels":[{"name":"bug","color":"#d9534f"}]}]"##;
+        let (map, reads) = item_colors(&[], Ok(answer.into())).await;
+        assert!(map.is_empty());
+        assert_eq!(reads, 0, "an unlabelled item makes no request");
+
+        let (map, reads) = item_colors(&["bug", "absent"], Ok(answer.into())).await;
+        assert_eq!(reads, 1);
+        assert_eq!(map.get("bug").map(String::as_str), Some("d9534f"));
+        assert_eq!(map.get("absent"), None);
+
+        let (map, reads) =
+            item_colors(&["bug"], Err(AppError::Glab("glab: HTTP 500".into()))).await;
+        assert!(map.is_empty(), "a failed read colors nothing");
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn label_create_fields_send_the_color_with_its_hash() {
+        let text = "@team \"q\" \\ line\nbreak \u{1F41B}";
+        assert_eq!(
+            label_create_fields(text, "d73a4a", Some(text)),
+            [
+                ("name", text.to_string()),
+                ("color", "#d73a4a".to_string()),
+                ("description", text.to_string()),
+            ]
+        );
+        assert_eq!(
+            label_create_fields("bug", "D73A4A", None),
+            [
+                ("name", "bug".to_string()),
+                ("color", "#D73A4A".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn label_create_refusals_are_classified_by_status() {
+        let refused =
+            |msg: &str| label_create_refusal(AppError::Glab(msg.into()), "g/p").to_string();
+        assert_eq!(
+            refused("glab: Label already exists (HTTP 409)"),
+            AppError::Glab(crate::forge::LABEL_EXISTS.into()).to_string()
+        );
+        match label_create_refusal(
+            AppError::Glab("glab: Label already exists (HTTP 409)".into()),
+            "g/p",
+        ) {
+            AppError::Glab(message) => {
+                assert_eq!(message, "A label with that name already exists.")
+            }
+            other => panic!("{other}"),
+        }
+        for msg in [
+            "glab: 403 Forbidden (HTTP 403)",
+            "glab: 404 Project Not Found (HTTP 404)",
+        ] {
+            assert_eq!(
+                refused(msg),
+                AppError::Glab(format!(
+                    "GitLab didn't create the label. You may not have permission to manage labels in g/p.\n{msg}"
+                ))
+                .to_string()
+            );
+        }
+        assert_eq!(
+            refused("glab: HTTP 500"),
+            AppError::Glab("glab: HTTP 500".into()).to_string()
+        );
+        let timed_out = crate::forge::write_timed_out("GitLab", LandedWrite::Created("label"), 120);
+        let text = timed_out.to_string();
+        let kept = label_create_refusal(timed_out, "g/p");
+        assert!(matches!(kept, AppError::WriteTimedOut(_)));
+        assert_eq!(kept.to_string(), text);
+        assert!(
+            text.contains("so the label may still have been created"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn created_label_reads_an_accepted_reply() {
+        let label = created_label(
+            r##"{"id":7,"name":"bug","color":"#d73a4a","description":"Broken"}"##,
+            "000000",
+        )
+        .unwrap();
+        assert_eq!(label.id, "");
+        assert_eq!(label.name, "bug");
+        assert_eq!(label.color, "d73a4a");
+        assert_eq!(label.description.as_deref(), Some("Broken"));
+
+        let unreadable =
+            crate::forge::created_reply_unreadable(Provider::GitLab, "label", false).to_string();
+        for reply in [r##"{"color":"#d73a4a"}"##, "", "<html>"] {
+            let err = created_label(reply, "d73a4a")
+                .err()
+                .expect("no label to return");
+            assert_eq!(err.to_string(), unreadable, "{reply:?}");
         }
     }
 }

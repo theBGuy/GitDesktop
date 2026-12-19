@@ -1,34 +1,36 @@
-import { Popover } from "@base-ui/react/popover";
 import { TagIcon } from "@phosphor-icons/react";
-import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useRef, useState } from "react";
+import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { MetaValueCell } from "@/components/meta-field-cells";
-import { usePanelPortalContainer } from "@/components/panel-portal";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Spinner } from "@/components/ui/spinner";
+import { PICKER_APPLY_NOTE } from "@/components/user-picker-model";
 import {
+  remoteEpochOf,
+  remoteUnchangedSince,
   useEditPrLabels,
+  useForgeStatus,
   usePendingLabelEdit,
   useRepoLabels,
+  useRepoWriteAccess,
 } from "@/lib/git/queries";
 import type { RemoteLens, RepoLabel } from "@/lib/git/types";
-import { useRovingRows } from "@/lib/list-keyboard-nav";
 import {
   pendingWriteReason,
   SAVING_LAST_CHANGE_REASON,
 } from "@/lib/offline-writes";
-import { cn } from "@/lib/utils";
-import { emptyPickerCopy } from "./remote-section-state";
+import { LabelPicker } from "./LabelPicker";
+import {
+  LABEL_CREATE_NEEDS_WRITE,
+  LABELS_REMOTE_CHANGED_NOTE,
+  labelEditDelta,
+  labelForgeRule,
+  labelsNotAddedLine,
+  labelsNotRemovedLine,
+  planLabelEdit,
+} from "./label-picker-model";
 import { LabelChip } from "./Thread";
-
-/** The repo-labels picker's empty-list words, shared with the create dialogs'
- *  own label pickers so the three can't drift. */
-export const LABELS_PICKER_COPY = {
-  noun: "labels",
-  loadFailed: "Couldn't load labels.",
-  empty: "This repository has no labels.",
-  loading: "Loading labels…",
-};
 
 /**
  * Labels editor + chips, shared by the issue, PR and discussion views (labels
@@ -73,7 +75,29 @@ export function LabelsPopover({
   const labelEdit = usePendingLabelEdit(repoPath, target, number);
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<Set<string>>(new Set());
-  const portalContainer = usePanelPortalContainer();
+  // Read only at close: the rows the picker handed over this open session
+  // (their ids address a label the live list lost), the remote epoch at open,
+  // and the applied names and ids the draft was seeded from (null once a close
+  // has consumed them). The hosts key this popover per item, so a seed never
+  // outlives the item it was taken from.
+  const handed = useRef(new Map<string, RepoLabel>());
+  const openEpoch = useRef(0);
+  const seeded = useRef<ReadonlyMap<string, string> | null>(null);
+  const queryClient = useQueryClient();
+  // Creating a label on GitHub needs write access, held only on the probe's
+  // explicit denial. The probe runs while the picker is open under GitHub's
+  // rule, sharing the detail views' cache entry; pending or failed, the row
+  // stays enabled.
+  const rule = labelForgeRule(useForgeStatus(repoPath).data);
+  const writeAccess = useRepoWriteAccess(
+    repoPath,
+    lens,
+    open && rule === "github",
+  );
+  const createDisabledReason =
+    rule === "github" && writeAccess.data?.canPush === false
+      ? LABEL_CREATE_NEEDS_WRITE
+      : undefined;
   // Ranked: the caller's reason outranks a write the viewer started.
   const heldReason = (() => {
     switch (true) {
@@ -90,16 +114,8 @@ export function LabelsPopover({
     }
   })();
 
-  const rows = repoLabels.data ?? [];
-  // Tab cycles the rows: nothing else in this popup is focusable, so one-handed
-  // Tab+Space multi-select is worth its native Tab exit (Esc still closes).
-  const nav = useRovingRows({
-    items: rows,
-    rowKey: (label) => label.name,
-    tabAdvances: true,
-  });
-
-  function toggleDraft(name: string, on: boolean) {
+  function toggleDraft(name: string, on: boolean, label: RepoLabel) {
+    handed.current.set(name, label);
     setDraft((prev) => {
       const next = new Set(prev);
       if (on) next.add(name);
@@ -110,121 +126,106 @@ export function LabelsPopover({
 
   function handleOpenChange(o: boolean) {
     if (o) {
-      setDraft(new Set(labels.map((l) => l.name)));
+      const applied = new Map(labels.map((l) => [l.name, l.id]));
+      seeded.current = applied;
+      setDraft(new Set(applied.keys()));
+      handed.current = new Map();
+      openEpoch.current = remoteEpochOf(queryClient, repoPath);
       setOpen(true);
       return;
     }
     setOpen(false);
-    const applied = new Set(labels.map((l) => l.name));
-    const idByName = new Map(
-      (repoLabels.data ?? []).map((l) => [l.name, l.id]),
-    );
-    const ids = (names: string[]) =>
-      names.map((n) => idByName.get(n)).filter((id): id is string => !!id);
-    const addNames = [...draft].filter((n) => !applied.has(n));
-    const removeNames = [...applied].filter((n) => !draft.has(n));
+    const seed = seeded.current;
+    seeded.current = null;
+    if (seed === null) return;
+    // Only what the user toggled since the open goes out, so a label someone
+    // else added or removed meanwhile is left alone.
+    const { addNames, removeNames } = labelEditDelta({
+      seed,
+      draft,
+      live: labels,
+      rule,
+    });
+    if (addNames.length === 0 && removeNames.length === 0) return;
+    // The draft, its ids and the item number belong to the remote the picker
+    // opened on, which a remote write still running at the close may be
+    // changing.
+    if (!remoteUnchangedSince(queryClient, repoPath, openEpoch.current)) {
+      toast.info(LABELS_REMOTE_CHANGED_NOTE);
+      return;
+    }
+    const handedIdOf = (n: string) => handed.current.get(n)?.id ?? "";
+    // A remove names the label as it was at open, never as `labels` now does.
+    const plan = planLabelEdit({
+      addNames,
+      removeNames,
+      list: repoLabels.data,
+      handedIdOf,
+      removeIdOf: (n) => seed.get(n) || handedIdOf(n),
+      rule,
+    });
+    if (plan.notAdded.length > 0) toast.info(labelsNotAddedLine(plan.notAdded));
+    if (plan.notRemoved.length > 0)
+      toast.info(labelsNotRemovedLine(plan.notRemoved));
     // Guard on NAMES, not ids: GitLab labels carry no node id, so an id-based guard
     // would skip every GitLab edit. GitHub keys on the ids derived here; GitLab on
     // the names — the forge command takes whichever pair its provider addresses by.
-    if (addNames.length > 0 || removeNames.length > 0) {
+    if (plan.addNames.length > 0 || plan.removeNames.length > 0) {
       editLabels.mutate({
         // `target` is this popover's surface; it doubles as the reconcile `kind`,
         // which is what picks the wire shape and the caches to invalidate.
         kind: target,
         number,
         labelableId,
-        addIds: ids(addNames),
-        removeIds: ids(removeNames),
-        addNames,
-        removeNames,
+        addIds: plan.addIds,
+        removeIds: plan.removeIds,
+        addNames: plan.addNames,
+        removeNames: plan.removeNames,
+        epoch: openEpoch.current,
       });
     }
   }
 
-  // Trigger first, so it never shifts as chips come and go.
+  // Trigger first, so it never shifts as chips come and go. While open the
+  // picker shows the draft; its open-time snapshot reads the applied names,
+  // which the draft is seeded from in the same batch.
   const trigger = (
-    <Popover.Root open={open} onOpenChange={handleOpenChange}>
-      <Popover.Trigger
-        render={
-          <DisabledReasonButton
-            variant="ghost"
-            size="xs"
-            aria-label="Edit labels"
-            disabled={!!heldReason}
-            reason={heldReason}
-          />
-        }
-      >
-        {/* size-3 explicitly: the Button's own icon rule skips a sized
-            element, and a 16px swap would widen the label column mid-write. */}
-        {labelEdit.pending && !labelEdit.paused ? (
-          <Spinner className="size-3" data-icon="inline-start" />
-        ) : (
-          <TagIcon data-icon="inline-start" />
-        )}
-        Labels
-      </Popover.Trigger>
-      <Popover.Portal container={portalContainer}>
-        <Popover.Positioner
-          align="start"
-          sideOffset={4}
-          className="isolate z-50"
-        >
-          <Popover.Popup className="w-60 rounded-none bg-popover p-2 text-popover-foreground shadow-md ring-1 ring-foreground/10">
-            {/* Title names the popup via aria-labelledby — a bare caption leaves the
-                dialog unnamed; render keeps the <p> off Title's default <h2>. */}
-            <Popover.Title
-              render={<p />}
-              className="px-1 pb-1.5 text-xs font-medium"
-            >
-              Labels
-            </Popover.Title>
-            {rows.length === 0 && (
-              <p className="px-1 py-1 text-xs text-muted-foreground">
-                {emptyPickerCopy(repoLabels, LABELS_PICKER_COPY)}
-              </p>
-            )}
-            {/* Unstyled but NOT removable — see `useRovingRows`. */}
-            <div onKeyDown={nav.onRowKeyDown}>
-              {rows.map((label) => (
-                <label
-                  key={label.name}
-                  className={cn(
-                    "flex cursor-pointer items-center gap-2 px-1 py-1.5 text-xs hover:bg-muted/60",
-                    nav.isActive(label) && "bg-muted/60",
-                  )}
-                >
-                  <Checkbox
-                    {...nav.rowProps(label)}
-                    checked={draft.has(label.name)}
-                    onCheckedChange={(v) => toggleDraft(label.name, v === true)}
-                  />
-                  <span
-                    aria-hidden
-                    className="size-2 shrink-0 rounded-full"
-                    style={{ backgroundColor: `#${label.color}` }}
-                  />
-                  <span className="flex-1 truncate" title={label.name}>
-                    {label.name}
-                  </span>
-                </label>
-              ))}
-            </div>
-            {/* Tab is trapped in both directions while rows exist, so the
-                remaining keyboard exit has to be on screen AND announced —
-                Description wires it as the popup's aria-describedby. */}
-            {rows.length > 0 && (
-              <Popover.Description
-                render={<p />}
-                className="mt-1 border-t px-1 pt-1.5 text-[11px] text-muted-foreground"
-              >
-                Changes apply when this closes. Tab cycles the rows; Esc closes.
-              </Popover.Description>
-            )}
-          </Popover.Popup>
-        </Popover.Positioner>
-      </Popover.Portal>
-    </Popover.Root>
+    <LabelPicker
+      repoPath={repoPath}
+      lens={lens}
+      enabled={enabled}
+      selected={open ? draft : new Set(labels.map((l) => l.name))}
+      onToggle={toggleDraft}
+      onOpenChange={handleOpenChange}
+      note={PICKER_APPLY_NOTE}
+      createDisabledReason={createDisabledReason}
+      // A key typed into the closing popup opens it without the trigger, and
+      // the draft would seed from the labels the pending edit is changing. The
+      // edit is pending in the cache from `mutate` on, and the close's own
+      // render reads it, so the hold is set before any later key.
+      openHeld={heldReason !== undefined}
+      trigger={
+        <DisabledReasonButton
+          variant="ghost"
+          size="xs"
+          aria-label="Edit labels"
+          disabled={!!heldReason}
+          reason={heldReason}
+        />
+      }
+      triggerChildren={
+        <>
+          {/* size-3 explicitly: the Button's own icon rule skips a sized
+              element, and a 16px swap would widen the label column mid-write. */}
+          {labelEdit.pending && !labelEdit.paused ? (
+            <Spinner className="size-3" data-icon="inline-start" />
+          ) : (
+            <TagIcon data-icon="inline-start" />
+          )}
+          Labels
+        </>
+      }
+    />
   );
   const chips = labels.map((label) => (
     <LabelChip key={label.name} label={label} />

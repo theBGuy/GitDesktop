@@ -193,7 +193,9 @@ describe("a slot's painted report names the anchor rows mounted, never lines rea
     );
     expect(h.last()?.cut).toBeNull();
     expect(domKeys()).toEqual(["new:250", "new:5"]);
-  });
+    // Mounts the whole diff past the cap: about 4.9 s inside a full-suite
+    // run (measured, 2026-12-18), so the default 5 s leaves no margin.
+  }, 30_000);
 
   it("adds a gap line's anchor when its gap is expanded", async () => {
     vi.mocked(gitFileBase64).mockImplementation(async (_r, rev) =>

@@ -336,7 +336,8 @@ describe("a file only the new head carries, before its diff lands", () => {
     // The shown slot is the new file's, its body the blank busy landing of a
     // read in flight, and nothing of the old file's rows is left on screen.
     const pane = await shownPane("src/b.ts");
-    const body = pane.lastElementChild;
+    // The arm body sits inside the find root, a display: contents wrapper.
+    const body = pane.lastElementChild?.lastElementChild;
     expect(body).toHaveAttribute("aria-busy", "true");
     expect(body?.childElementCount).toBe(0);
     expect(document.body.textContent).not.toContain("new src/a.ts");

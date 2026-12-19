@@ -186,6 +186,8 @@ import {
   prDiffText,
   prUpdateBranchKeys,
   recheckRunsAfterPush,
+  remoteEpochOf,
+  remoteUnchangedSince,
   repoKeys,
   TRIAGE_ACCESS_ITEM_REASON,
   triageAccessReason,
@@ -3146,6 +3148,8 @@ export function RemotePrView({
         return;
       }
       try {
+        // The queue records below name the request under the remote read here.
+        const remoteEpoch = remoteEpochOf(queryClient, repoPath);
         const outcome = await mergePr.mutateAsync({
           number,
           lens,
@@ -3165,14 +3169,22 @@ export function RemotePrView({
           );
           // The toast is gone in seconds and nothing fetchable carries queue
           // state, so record it: the chip below is the only lasting sign the
-          // merge is waiting rather than done.
-          markMergeQueued(queuedKey);
-          // The warning slot is shared by every PR: a new warning overwrites it (last
-          // one wins), while a clear only drops this PR's own, never another's.
-          if (outcome.cleanupWarning)
-            setQueuedWarning({ key: queuedKey, text: outcome.cleanupWarning });
-          else
-            setQueuedWarning((prev) => (prev?.key === queuedKey ? null : prev));
+          // merge is waiting rather than done. After an in-app remote change the
+          // key may name another remote's request, so nothing is recorded.
+          if (remoteUnchangedSince(queryClient, repoPath, remoteEpoch)) {
+            markMergeQueued(queuedKey);
+            // The warning slot is shared by every PR: a new warning overwrites it
+            // (last one wins), while a clear only drops this PR's own, never another's.
+            if (outcome.cleanupWarning)
+              setQueuedWarning({
+                key: queuedKey,
+                text: outcome.cleanupWarning,
+              });
+            else
+              setQueuedWarning((prev) =>
+                prev?.key === queuedKey ? null : prev,
+              );
+          }
         } else {
           toast.success(`Merged #${number}`);
           // Merged for real; a cleanupWarning here means only the post-merge

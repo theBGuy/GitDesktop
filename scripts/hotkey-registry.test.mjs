@@ -394,7 +394,7 @@ const RAW_DISPATCHES = {
   "src/features/repository/SubmoduleChangesPane.tsx": 1,
   "src/features/settings/KeyboardSection.tsx": 1,
   "src/features/welcome/WelcomeScreen.tsx": 3,
-  "src/lib/hotkeys/dispatch-shortcut.ts": 2,
+  "src/lib/hotkeys/dispatch-shortcut.ts": 1,
 };
 
 function dispatchRouteProblems(corpus) {

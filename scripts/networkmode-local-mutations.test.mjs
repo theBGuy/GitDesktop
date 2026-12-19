@@ -267,6 +267,12 @@ const NEUTRAL_CALLEES = [
   "reorderCardKey",
   "routeRepositionPress",
   "nextChaseTarget",
+  // The checkout's remote epoch: a query-cache read, and a remote write's
+  // cache-only bookkeeping (epoch bumps, its running count, the labels removal
+  // and reset) around the command it is handed; no I/O of their own.
+  "remoteEpochOf",
+  "remoteUnchangedSince",
+  "runRemoteWrite",
 ];
 
 /** JS globals whose names fit a local family (`setTimeout` is not a `setX` write):

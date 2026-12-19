@@ -904,7 +904,10 @@ chords).
   `expand={…}`, the argument `open`; it targets accidental omissions, not
   where `contentClass` lands). `composeKeyDown` runs the dialog's handler first,
   and a key that handler prevents is never the chord's, so the dialog's own
-  keys (mod+enter submit) win over a rebinding. Both dialog-local chords
+  keys (mod+enter submit) win over a rebinding. Its optional second argument
+  `skip` hands keys to a popup that owns them: a key it accepts reaches
+  neither the dialog's handler nor the chord, and the event is left
+  untouched (the label picker's `fromLabelPicker`). Both dialog-local chords
   (Expand and `useGenerateChord`) decline any key a control inside the dialog
   already prevented (a chip's arrows, an option's Enter, a formatting chord,
   a Base UI checkbox's Space held with any modifier, a disabled Base
@@ -1858,6 +1861,38 @@ one grep away on the named symbol. Grows via Conventions-sync.
   chip then writes a second one) but must never count one a forge renders as
   code or hides. Its doc comment lists what is out of its sight, where that
   direction isn't guaranteed; a new skip or stop rule keeps the direction.
+- **Label picker** — the detail views' `LabelsPopover` and both create
+  dialogs mount the one `LabelPicker`
+  (`src/features/conversations/LabelPicker.tsx`; pure logic and copy in
+  `label-picker-model.ts`). The host owns the selected set and applies it;
+  `onToggle(name, on, label)` always hands over the listed row's `RepoLabel`
+  (or the create's result), so a host can address a name the live list no
+  longer holds by the id it showed. An add the loaded labels lack by name is
+  reported, never sent by name: the create dialogs take chips and payload
+  from `splitSelectedLabels(...).listed` and name the rest in a `role="status"`
+  line, and `LabelsPopover` sends such an add only with the handed row's id,
+  reporting the rest in a toast. A GitLab remove goes out by name, and a
+  GitHub remove of a label that a loaded list below the walk's bound holds by
+  neither name nor id is left out without a note. With no labels answer,
+  Create issue sends its whole selection and Create pull request none.
+  `openHeld` refuses every request to open, a key typed into the closing
+  popup included. The Create row is held with `createDisabledReason` as its
+  second line, never hidden. A dialog host passes `fromLabelPicker` as
+  `composeKeyDown`'s `skip`, so the popup's keys reach neither the dialog's
+  handler nor its chords.
+- **Held combobox rows** — a Base UI Combobox holds its highlight by row
+  index, so a popup whose rows a refetch or a pick could move records its
+  rows while open and re-takes them only when the trimmed query changes
+  (`LabelPicker` also on the labels' first arrival and when its own create
+  lands); the record lasts until the popup unmounts, and only checked state
+  (and the filter popover's free-entry slot) is live. Adopters:
+  `ConversationFilterPopover`, which records only for a nonempty trimmed
+  query (an empty one renders the live default groups), and `LabelPicker`,
+  which records for an empty query too and drops its record while the list
+  has no data. In `LabelPicker` a row the live list no longer holds keeps
+  its place with `LABEL_NOT_LOADED_REASON` as its description: unchecked it
+  is held (`aria-disabled`, still in arrow order, picks nothing), checked it
+  can be unchecked and is held after.
 - **Settings dirty compare** — a settings form holding a list the forge
   normalises (topics) compares its draft through `settingsDirty`
   (`src/features/repo-settings/settings-dirty.ts`), never through a raw
@@ -2077,6 +2112,39 @@ one grep away on the named symbol. Grows via Conventions-sync.
   MERGED, CLOSED and MERGING (GitLab's `locked`); MERGING behaves as CLOSED in
   every list and align predicate, and its words come from `prStateWord` /
   `prPill` (`src/lib/pulls/pr-state.ts`).
+- **Remote epoch** — the mutationFn of `useSetRemoteUrl`, `useAddRemote`,
+  `useRemoveRemote` (`queries/remotes.ts`) and `useForkRepo`
+  (`queries/repo-access.ts`) runs its command through `runRemoteWrite`
+  (remotes.ts) over `trackRemoteWrite` (`src/lib/git/queries/remote-epoch.ts`):
+  a per-QueryClient epoch for the raw checkout path bumps when the write starts
+  (the command changes the remote before its call returns) and again when it
+  settles, a failed one included, and the write counts as running in between
+  (`beginRemoteWrite` returns the only settle, which counts once). At the
+  settle `runRemoteWrite` drops every lens's labels list of the checkout
+  (`repoLabelsKeyPrefix` in prs.ts, the prefix `repoLabelsOptions` keys under)
+  ahead of the settle invalidation, since a cached list may be the old remote's:
+  it removes an entry nothing observes (a reset would leave an idle one empty
+  with no gc timer) and resets an observed one. The labels queryFn itself fails
+  an answer whose read a write crossed (`remoteUnchangedSince` over the epoch
+  read before its call), so no old-remote answer lands during or after a write.
+  Created-label records and landed-merge marks (`queries/prs.ts`) keep the epoch
+  of their mint and read as absent under any other; those stay value compares,
+  since nothing mints them while a write runs. Every continuation that captured
+  the epoch asks `remoteUnchangedSince` (an equal epoch AND no write running),
+  never its own compare: `useCreateLabel` at success and after its cancel
+  (moved: one exact re-read and no list write), `useMergePr` before its landed
+  side effects, `useGlMergingWatch` before it marks, `RemotePrView`'s queued
+  record, the picker's create before it lists or picks the label, and
+  `LabelsPopover`'s close, which sends nothing once the remote may have moved
+  since the open. The label writes carry the epoch they were drafted under in
+  their variables (`CreateLabelVars` from the create form's open,
+  `EditLabelsVars` from the detail picker's open), and each mutationFn throws
+  unsent when `remoteUnchangedSince` is false immediately before the forge call,
+  which also covers a write parked offline and resumed after a change; the
+  backend resolves the remote when the command runs, so a remote write that
+  starts after that check is not covered. Uncovered: the unwired remote
+  writers (publish, repository delete, rename, transfer), a sibling worktree
+  of the same repository, and a remote changed outside the app.
 - **Run-scoped forge reads** — an automation pass shares its diff and each
   action's review-activity read, and an interactive review run shares its one
   review-activity read, through `createRunReads`
@@ -2623,6 +2691,55 @@ one grep away on the named symbol. Grows via Conventions-sync.
   DiffContent: while its rows haven't reported, a read failed with nothing to
   show, or the host says the paint is another commit's (`paintsOtherCommit`;
   History derives it from the same expression that gates its anchors).
+- **Find in page** — a reading pane adopts find through `useFindScope` and a
+  list filter's second press through `useFindFromFilter`
+  (`src/features/find/use-find-scope.tsx`); any file importing either, under
+  any name, joins the rosters in `scripts/find-in-page.test.mjs`. Every route
+  that opens find asks the store's one resolver (`answeringScope`,
+  `find-store.ts`): with several usable scopes the pane holding focus answers,
+  else the scope whose bar is open, else the scope marked `diffPane`, else the
+  newest registered. F3 uses its own order (`steppingScope`): an open bar
+  first, wherever focus is, then the resolver's; a text field that is not the
+  bar's own keeps the key. A host's `available` follows what it draws, since
+  the palette lists the action from it. A host whose drawn arms can hold no
+  prose (a folded thread, an image-only preview) also passes `watchProse`: the
+  hook then requires `hasSearchableProse` over the root, re-read only on a DOM
+  change that can move prose (`proseMayMove` over `CONTENT_WATCH`), never on a
+  render, and an open bar keeps it. A diff pane takes the filter chord only
+  while it shows a Markdown preview (`filterChord`); the document listener
+  and every pane's own key handler leave a press inside a pane with
+  `filterChord` false, the innermost holding it, to its other owner
+  (`chordLeftToPane`), so a diff nested in another reading pane keeps the
+  chord from that pane too. A diff pane names a `landing`, since its root is
+  never focusable. Escape and the close button give focus, unscrolled, to the
+  first in view (`inView`, `find-dom.ts`) that takes it: the opener, the
+  landing (the pane by default), then under `revealInScrollHost` the scrolling
+  host the reveal uses (`tabIndex={-1}` on it), else the landing; a
+  forced close skips the opener, and moves focus at all only when
+  the bar held it or it was lost. Whether a list filter is live for a press is
+  `hasShortcutHandler` (`src/lib/hotkeys/dispatch-shortcut.ts`), the
+  modal-aware read beside `dispatchShortcut`: a filter registered below an
+  open dialog doesn't count, so a dialog with no filter of its own opens find
+  on the filter chord from anywhere in it but a Raw diff, while
+  `hasLiveHandler` keeps counting every level. A scope answers only at the
+  modal level it registered in: page level while no modal is open, or inside
+  the topmost modal (the rule `dispatchShortcut` applies: an open drawer, or a
+  modal that mints no scope while none other does, leaves no scope
+  answering), so a diff pane in the Stashes or File history dialog answers
+  while the page under it stays silent, and a bar whose scope stopped
+  answering leaves Escape to the newer modal. Escape in its bar or pane
+  (outside the textarea of a new line comment's composer, whose own handler
+  prevents it; a thread Reply's textarea has none, and from the composer's
+  Preview or Cancel it still closes the bar) closes the
+  bar, not the dialog: `floatingLayerOpen` never defers a press from inside
+  a portal, since the dialog's own Escape handler sits between the pane and
+  any layer's document listener, so a menu left open over the bar closes
+  after it. At page level an open, rendered layer still takes the press
+  first. The line widget that starts a new line comment is marked
+  `FIND_SKIP_ATTR` (`find-dom.ts`), so its draft is never searched, as a
+  conversation's own composer sits outside its root; a thread Reply's
+  Preview and a pending review comment draw inside anchor rows and stay
+  searched (find never reads a textarea).
 
 ## Rust / Tauri conventions
 

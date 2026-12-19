@@ -29,7 +29,8 @@ struct CreateIssueArgs {
     /// Optional issue body (markdown). Defaults to empty.
     #[serde(default)]
     body: String,
-    /// Optional labels to apply by name (must already exist in the repo).
+    /// Optional labels to apply by name. On GitHub an unknown name (letter case counts)
+    /// is refused and the issue isn't created; create a missing one with create_label.
     #[serde(default)]
     labels: Vec<String>,
     /// Optional assignees to apply by login (must have repo access).
@@ -83,7 +84,8 @@ struct CreatePullRequestArgs {
     /// Open as a draft. Defaults to false.
     #[serde(default)]
     draft: bool,
-    /// Optional labels by name (GitHub/GitLab only; Bitbucket PRs have none).
+    /// Optional labels by name (GitHub/GitLab only; Bitbucket PRs have none). On GitHub an
+    /// unknown label name is refused, not created (see the tool description).
     #[serde(default)]
     labels: Option<Vec<String>>,
     /// Optional assignees by login (GitHub/GitLab only; Bitbucket PRs have none).
@@ -299,12 +301,24 @@ struct EditLabelsArgs {
     kind: String,
     /// The pull request or issue number.
     number: u64,
-    /// Labels to add, by name (must already exist in the repo — see list_labels).
+    /// Labels to add, by name, matched exactly (letter case included); an unknown name is
+    /// refused (see list_labels; create a missing one with create_label).
     #[serde(default)]
     add: Vec<String>,
-    /// Labels to remove, by name.
+    /// Labels to remove, by name, matched exactly; an unknown name is refused.
     #[serde(default)]
     remove: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct CreateLabelArgs {
+    /// The label name; surrounding whitespace is trimmed.
+    name: String,
+    /// The label color: exactly six hex digits without a leading '#', e.g. "d73a4a".
+    color: String,
+    /// Optional description of what the label is for; a blank one is dropped.
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -636,6 +650,30 @@ async fn on_github(repo: &str) -> bool {
     crate::forge::detect_non_github(repo).await.is_none()
 }
 
+/// Each name's label id, from the list first (exact match, letter case included), then from
+/// the by-name lookup; Err is the first name neither holds. A listed name with an empty id
+/// (GitLab, which edits by name) adds no id and no error.
+fn label_ids_for(
+    names: &[String],
+    listed: &[crate::github::pr::RepoLabel],
+    looked_up: &[(&str, Option<String>)],
+) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for name in names {
+        if let Some(label) = listed.iter().find(|l| &l.name == name) {
+            if !label.id.is_empty() {
+                ids.push(label.id.clone());
+            }
+            continue;
+        }
+        match looked_up.iter().find(|(n, _)| *n == name.as_str()) {
+            Some((_, Some(id))) => ids.push(id.clone()),
+            _ => return Err(name.clone()),
+        }
+    }
+    Ok(ids)
+}
+
 /// On GitHub, refuses a pull request's number ahead of an issue write that addresses
 /// the issue by number: GitHub's issue endpoints and `gh issue` act on a pull request
 /// too. Close and reopen refuse inside their own state read.
@@ -743,8 +781,11 @@ impl GitDesktopMcp {
                        its remote; Bitbucket issues aren't supported — its native tracker is \
                        deprecated; for a repo with a linked Jira project, use create_jira_issue \
                        instead), under the authenticated forge user. NOT reversible without \
-                       deleting it. Optional labels/assignees are applied by name/login (must \
-                       already exist). Returns the created issue ref (number + URL) as JSON, \
+                       deleting it. Optional labels/assignees are applied by name/login; create \
+                       a missing label with create_label first. On GitHub every label name must \
+                       match an existing label exactly, letter case included: an unknown name is \
+                       refused and nothing is created. Returns the \
+                       created issue ref (number + URL) as JSON, \
                        plus `created_warning` when the issue was created but its number couldn't \
                        be read. Requires --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = false)
@@ -872,7 +913,12 @@ impl GitDesktopMcp {
         description = "Open a pull request in the bound repository's forge (GitHub, GitLab, or \
                        Bitbucket, per its remote), under the authenticated forge user. Pushes \
                        `head` to origin first, then opens `head` → `base`. Labels/assignees are \
-                       GitHub/GitLab-only; create-time reviewers are Bitbucket-only (elsewhere use \
+                       GitHub/GitLab-only; on GitHub an unknown label name is refused, not \
+                       created: when any label name holds a comma, a quote or a line break, every \
+                       name is checked before `head` is pushed and an unknown one (matched \
+                       exactly, letter case included) refuses the call with nothing pushed or \
+                       created; otherwise an unknown name leaves the PR created and is reported \
+                       in `followup_warning`; create-time reviewers are Bitbucket-only (elsewhere use \
                        request_reviewers after creation) — the forge layer rejects an unsupported \
                        combination. Refuses a GitDesktop agent-session `head` (gd/session/*, in any \
                        letter case) or a `head` marked Keep local in GitDesktop, and refuses when \
@@ -1222,12 +1268,45 @@ impl GitDesktopMcp {
     }
 
     #[tool(
+        description = "Create a label in the bound repository's forge (GitHub or GitLab, per its \
+                       remote; Bitbucket labels aren't supported), under the authenticated forge \
+                       user. `name` can't contain a comma, a line break or any other control \
+                       character; `color` is exactly six hex digits without a leading '#' (e.g. \
+                       \"d73a4a\"); `description` is optional. A name that already exists is \
+                       refused (on GitHub regardless of letter case). Returns the created label \
+                       (id, name, color, description) as JSON, id empty on GitLab, which \
+                       addresses labels by name; apply it with edit_labels. \
+                       Requires --allow-remote-write.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn create_label(
+        &self,
+        Parameters(args): Parameters<CreateLabelArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.ensure_remote_write()?;
+        let label = crate::forge::forge_create_label(
+            self.repo.clone(),
+            args.name,
+            args.color,
+            args.description,
+            None,
+        )
+        .await
+        .map_err(app_err)?;
+        json_result(&label)
+    }
+
+    #[tool(
         description = "Add and/or remove labels on a pull request or issue (by number) in the \
                        bound repository's forge (GitHub or GitLab, per its remote; Bitbucket labels \
-                       aren't supported). `kind` is \"pr\" or \"issue\". Labels are given by name \
-                       and must already exist (see list_labels) — an unknown name is an error on \
-                       GitHub. With `kind` \"issue\", a pull request's number is refused on \
-                       GitHub. Requires --allow-remote-write.",
+                       aren't supported). `kind` is \"pr\" or \"issue\". Labels are given by name, \
+                       matched exactly (letter case included), and must already exist (see \
+                       list_labels; create a missing one with create_label): an unknown name is \
+                       refused and nothing changes. On GitHub a name the listed labels miss \
+                       (such as one past list_labels' 1,000-label bound) is looked up \
+                       directly; on GitLab such a name is refused. With `kind` \
+                       \"issue\", a pull request's number is refused on GitHub. Requires \
+                       --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn edit_labels(
@@ -1258,40 +1337,31 @@ impl GitDesktopMcp {
         let repo_labels = crate::forge::forge_repo_labels(self.repo.clone(), None)
             .await
             .map_err(app_err)?;
-        let id_for = |name: &str| -> Option<String> {
-            repo_labels
-                .iter()
-                .find(|l| l.name == name)
-                .map(|l| l.id.clone())
+        // The list stops at 1,000 labels (a walk past its time budget, or one cut short
+        // of 1,000 rows by null labels, fails instead), so on GitHub every name it misses
+        // is looked up by name before it is refused; the lookup resolves the repository's
+        // slug again, for the same default lens.
+        let mut misses: Vec<String> = Vec::new();
+        for name in args.add.iter().chain(&args.remove) {
+            if !repo_labels.iter().any(|l| &l.name == name) && !misses.contains(name) {
+                misses.push(name.clone());
+            }
+        }
+        let mut looked_up: Vec<(&str, Option<String>)> = Vec::new();
+        if !misses.is_empty() && on_github(&self.repo).await {
+            let slug = crate::github::gh_lens_slug(&self.repo, None)
+                .await
+                .map_err(app_err)?;
+            let found = crate::github::pr::gh_labels_by_name(&self.repo, &slug, &misses)
+                .await
+                .map_err(app_err)?;
+            looked_up = misses.iter().map(String::as_str).zip(found).collect();
+        }
+        let unknown = |name: String| {
+            McpError::invalid_params(format!("no such label in this repo: {name}"), None)
         };
-        // GitLab labels carry no id, so treat only a missing NAME as an error — a known
-        // name with an empty id still proceeds by name.
-        let mut add_ids = Vec::new();
-        let mut remove_ids = Vec::new();
-        for name in &args.add {
-            match id_for(name) {
-                Some(id) if !id.is_empty() => add_ids.push(id),
-                Some(_) => {} // known label, no id (GitLab) — name side carries it
-                None => {
-                    return Err(McpError::invalid_params(
-                        format!("no such label in this repo: {name}"),
-                        None,
-                    ));
-                }
-            }
-        }
-        for name in &args.remove {
-            match id_for(name) {
-                Some(id) if !id.is_empty() => remove_ids.push(id),
-                Some(_) => {}
-                None => {
-                    return Err(McpError::invalid_params(
-                        format!("no such label in this repo: {name}"),
-                        None,
-                    ));
-                }
-            }
-        }
+        let add_ids = label_ids_for(&args.add, &repo_labels, &looked_up).map_err(unknown)?;
+        let remove_ids = label_ids_for(&args.remove, &repo_labels, &looked_up).map_err(unknown)?;
         crate::forge::forge_edit_labels(
             self.repo.clone(),
             target.to_string(),
@@ -2026,6 +2096,109 @@ mod tests {
         first_failing, flips, holds, lex_rust, open_text, prepended, spliced, tokens, Kind, Scan,
     };
     use rmcp::handler::server::wrapper::Parameters;
+
+    #[test]
+    fn label_ids_for_reads_the_list_then_the_lookup() {
+        let row = |name: &str, id: &str| crate::github::pr::RepoLabel {
+            id: id.into(),
+            name: name.into(),
+            color: "ededed".into(),
+            description: None,
+        };
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let listed = vec![row("bug", "LA_bug"), row("gitlab-only", "")];
+        let looked_up = [("far", Some("LA_far".to_string())), ("gone", None)];
+        let ids = |n: &[&str]| label_ids_for(&names(n), &listed, &looked_up);
+        assert_eq!(ids(&["bug"]), Ok(vec!["LA_bug".to_string()]));
+        assert_eq!(ids(&["gitlab-only"]), Ok(vec![]));
+        assert_eq!(
+            ids(&["far", "bug"]),
+            Ok(vec!["LA_far".to_string(), "LA_bug".to_string()])
+        );
+        assert_eq!(ids(&["gone"]), Err("gone".to_string()));
+        assert_eq!(ids(&["absent"]), Err("absent".to_string()));
+        assert_eq!(ids(&["Bug"]), Err("Bug".to_string()), "a case variant");
+        assert_eq!(
+            ids(&["bug", "x", "gone"]),
+            Err("x".to_string()),
+            "the first"
+        );
+        // Past the list's 1,000-label bound only the lookup knows the name.
+        let full: Vec<_> = (0..1000).map(|i| row(&format!("l{i}"), "LA")).collect();
+        assert_eq!(
+            label_ids_for(&names(&["far"]), &full, &looked_up),
+            Ok(vec!["LA_far".to_string()])
+        );
+        assert_eq!(
+            label_ids_for(&names(&["far"]), &full, &[]),
+            Err("far".to_string())
+        );
+    }
+
+    /// The compiled tool copy states that an unknown label is refused, not created.
+    #[test]
+    fn label_tool_copy_states_the_refusal() {
+        let tools = GitDesktopMcp::write_forge_router().list_all();
+        let tool = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("no tool {name}"))
+        };
+        let description = |name: &str| tool(name).description.as_deref().unwrap_or("").to_string();
+        let property = |name: &str, prop: &str| {
+            tool(name)
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.get(prop))
+                .and_then(|p| p.get("description"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| panic!("{name}: no `{prop}` description"))
+                // A doc comment keeps its line breaks in the schema; read it as one line.
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let issue = description("create_issue");
+        assert!(
+            issue.contains("an unknown name is refused and nothing is created"),
+            "{issue}"
+        );
+        assert!(
+            !issue.contains("(must already exist; create a missing label with create_label)"),
+            "{issue}"
+        );
+        let labels = property("create_issue", "labels");
+        assert!(
+            labels.contains("is refused and the issue isn't created"),
+            "{labels}"
+        );
+        let pr = description("create_pull_request");
+        assert!(
+            pr.contains("on GitHub an unknown label name is refused, not created"),
+            "{pr}"
+        );
+        let labels = property("create_pull_request", "labels");
+        assert!(
+            labels.contains("On GitHub an unknown label name is refused, not created"),
+            "{labels}"
+        );
+        let edit = description("edit_labels");
+        assert!(
+            edit.contains("an unknown name is refused and nothing changes"),
+            "{edit}"
+        );
+        assert!(edit.contains("is looked up directly"), "{edit}");
+        assert!(edit.contains("on GitLab such a name is refused"), "{edit}");
+        assert!(
+            !edit.contains("an unknown name is an error on GitHub"),
+            "{edit}"
+        );
+        for prop in ["add", "remove"] {
+            let text = property("edit_labels", prop);
+            assert!(text.contains("matched exactly"), "{prop}: {text}");
+        }
+    }
 
     /// A string pin's control: `got` fails, on `clause`.
     #[track_caller]
@@ -3731,6 +3904,13 @@ mod tests {
             number: 1,
             add: vec!["bug".into()],
             remove: Vec::new(),
+        })));
+        // An invalid color: without the gate, validation refuses before any spawn, so the
+        // assertion fails on the missing gate sentence rather than reaching a forge.
+        assert_gated!(h.create_label(Parameters(CreateLabelArgs {
+            name: "bug".into(),
+            color: "#zzz".into(),
+            description: None,
         })));
         assert_gated!(h.set_issue_assignees(Parameters(SetAssigneesArgs {
             number: 1,

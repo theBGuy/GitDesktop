@@ -213,6 +213,20 @@ describe("notifyPrCreateFailed", () => {
   );
 
   it.each(NOUNS)(
+    "says the %s wasn't created, claiming no push, for a label refusal made before the push",
+    (noun) => {
+      const error = {
+        kind: "invalidArgument",
+        message:
+          'The label "Bug" doesn\'t exist in this repository, so nothing was pushed or created. Label names must match exactly, letter case included; check the spelling or create the label first.',
+      };
+      expect(prCreateFailedSentence(noun, "my-branch", error)).toBe(
+        `The ${noun} for my-branch wasn't created`,
+      );
+    },
+  );
+
+  it.each(NOUNS)(
     "keeps wasn't created for a %s failing after its push, a bare timeout, a missing CLI and each push refusal",
     (noun) => {
       for (const error of NOT_AT_PUSH(noun)) {

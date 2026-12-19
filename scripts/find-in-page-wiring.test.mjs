@@ -11,9 +11,15 @@
 // - some element's `ref` is `.rootRef`, and `.bar` is rendered as a JSX
 //   child.
 // Each list filter input file binds `useFindFromFilter()` to a const and
-// passes it as an `onKeyDown` attribute. The two rosters are read from
+// passes it as an `onKeyDown` attribute. Which element takes it is a blind
+// spot (a type name can't tell a field from its group): the handler's own
+// return on a press outside a text field is exercised instead by
+// src/test/find-in-page-diff-rows.test.tsx. The two rosters are read from
 // scripts/find-in-page.test.mjs, whose installless test checks that they list
-// every caller of either hook.
+// every importer of either hook.
+// SCOPE_OPTIONS pins the options a host passes that keep find off a pane with
+// no prose to search (`watchProse`) and off a Raw diff's filter chord
+// (`filterChord`).
 //
 // The guards job runs this file with no node_modules: there every test skips,
 // and frontend.yml's installed step, which sets GD_EXPECT_DEPS, is its
@@ -334,7 +340,7 @@ function pinFilterInput(text, file) {
   });
   assert.ok(
     inputs.length > 0,
-    `${file}: no onKeyDown attribute passes ${decl.name.text}`,
+    `${file}: no onKeyDown attribute passes ${decl.name.text} (blind spot: which element takes it is not read; the handler acts only on a press in a text field inside that element)`,
   );
   assertKept(sf, file, inputs);
   return inputs.length;
@@ -405,12 +411,12 @@ test("each reading-pane host wires its pane, search root and bar in JSX", {
   skip,
 }, () => {
   const hosts = roster("PANE_HOSTS");
-  assert.equal(hosts.length, 16);
+  assert.equal(hosts.length, 18);
   const counts = hosts.map((file) => [
     file,
     pinPaneHost(readSource(file), file),
   ]);
-  assert.equal(counts.length, 16, "hosts visited");
+  assert.equal(counts.length, 18, "hosts visited");
   for (const [file, n] of counts) assert.ok(n > 0, `${file}: no pane element`);
   assert.equal(Object.fromEntries(counts)[FINDING], 5);
 });
@@ -419,10 +425,40 @@ test("each list filter input passes the find handler as its onKeyDown", {
   skip,
 }, () => {
   const files = roster("FILTER_INPUTS");
-  assert.equal(files.length, 6);
+  assert.equal(files.length, 8);
   const counts = files.map((file) => pinFilterInput(readSource(file), file));
-  assert.equal(counts.length, 6, "filter files visited");
+  assert.equal(counts.length, 8, "filter files visited");
   for (const n of counts) assert.ok(n > 0);
+});
+
+test("control: the rail's field group without the find handler fails", {
+  skip,
+}, () => {
+  const file = "src/components/detail-rail.tsx";
+  const text = replaceCount(
+    readSource(file),
+    " onKeyDown={findFromFilter}>",
+    ">",
+  );
+  assert.throws(
+    () => pinFilterInput(text, file),
+    /no onKeyDown attribute passes findFromFilter/,
+  );
+});
+
+test("control: the Changes filter input without the find handler fails", {
+  skip,
+}, () => {
+  const file = "src/features/repository/ChangesPanel.tsx";
+  const text = replaceCount(
+    readSource(file),
+    "                onKeyDown={findFromFilter}\n",
+    "",
+  );
+  assert.throws(
+    () => pinFilterInput(text, file),
+    /no onKeyDown attribute passes findFromFilter/,
+  );
 });
 
 test("control: a look-alike attribute, a comment or a standalone call does not wire", {
@@ -780,4 +816,122 @@ test("an unparsable source, or a roster that isn't a string array, fails", {
   assert.throws(() => roster("X", "const X = 1;"), /X: not an array/);
   assert.throws(() => roster("X", "const X = [1];"), /X: a non-string entry/);
   assert.deepEqual(roster("X", 'const X = ["a", "b"];'), ["a", "b"]);
+});
+
+/** The options a host's useFindScope call must pass, by their source text. */
+const SCOPE_OPTIONS = {
+  "src/features/diff/DiffSurface.tsx": {
+    watchProse: "true",
+    filterChord: "previewShown",
+  },
+  "src/features/diff/DiffViewer.tsx": {
+    watchProse: "true",
+    filterChord: "previewOn",
+  },
+  "src/features/pulls/PrReviewPanel.tsx": { watchProse: "true" },
+};
+
+/** A property's key as the object gets it: an identifier, string or numeric
+ *  literal key decoded, so `"watchProse"` names `watchProse`; undefined for a
+ *  computed key or a spread. */
+const propName = (p) =>
+  p.name &&
+  (ts.isIdentifier(p.name) ||
+    ts.isStringLiteral(p.name) ||
+    ts.isNumericLiteral(p.name))
+    ? p.name.text
+    : undefined;
+
+/** Fails unless the file's one useFindScope call passes an object literal
+ *  holding each of `expected` exactly once, by its value's source text, with
+ *  no spread after it that could override it. */
+function pinScopeOptions(text, file, expected) {
+  const all = nodes(parse(lf(text), file));
+  const calls = all.filter((n) => isCallOf(n, "useFindScope"));
+  assert.equal(calls.length, 1, `${file}: calls useFindScope exactly once`);
+  const options = bare(calls[0].arguments[0]);
+  assert.ok(
+    options && ts.isObjectLiteralExpression(options),
+    `${file}: useFindScope's options are not an object literal`,
+  );
+  const props = options.properties;
+  for (const [key, value] of Object.entries(expected)) {
+    const named = props.filter((p) => propName(p) === key);
+    const at = named.length === 1 ? props.indexOf(named[0]) : -1;
+    const p = named[0];
+    const shown = p
+      ? ts.isShorthandPropertyAssignment(p)
+        ? p.name.text
+        : ts.isPropertyAssignment(p)
+          ? p.initializer.getText()
+          : null
+      : null;
+    // A later spread or computed key may name the option at run time.
+    const overridable = props
+      .slice(at + 1)
+      .some(
+        (q) =>
+          ts.isSpreadAssignment(q) ||
+          (q.name !== undefined && ts.isComputedPropertyName(q.name)),
+      );
+    assert.ok(
+      at >= 0 && shown === value && !overridable,
+      `${file}: useFindScope's options do not pass ${key}: ${value}`,
+    );
+  }
+}
+
+test("the diff and review hosts pass their prose watch and filter chord", {
+  skip,
+}, () => {
+  for (const [file, expected] of Object.entries(SCOPE_OPTIONS))
+    pinScopeOptions(readSource(file), file, expected);
+});
+
+test("control: a host without its prose watch or filter chord fails", {
+  skip,
+}, () => {
+  for (const [file, expected] of Object.entries(SCOPE_OPTIONS)) {
+    const text = readSource(file);
+    for (const [key, value] of Object.entries(expected)) {
+      const line = new RegExp(`\\n\\s*${key}: ${RegExp.escape(value)},\\n`);
+      const found = text.match(line);
+      assert.ok(found, `${file}: one ${key} line to drop`);
+      const without = replaceCount(text, found[0], "\n");
+      const message = new RegExp(`do not pass ${key}: ${RegExp.escape(value)}`);
+      assert.throws(
+        () => pinScopeOptions(without, file, expected),
+        message,
+        `${file} without ${key}`,
+      );
+      // A changed value, or a later spread, computed key or quoted duplicate,
+      // fails the same way.
+      assert.throws(
+        () =>
+          pinScopeOptions(
+            replaceCount(text, found[0], `\n${key}: !${value},\n`),
+            file,
+            expected,
+          ),
+        message,
+      );
+      for (const later of [
+        "...extra,",
+        `[name]: false,`,
+        `["${key}"]: false,`,
+        `"${key}": false,`,
+        `'${key}': false,`,
+      ])
+        assert.throws(
+          () =>
+            pinScopeOptions(
+              replaceCount(text, found[0], `${found[0]}${later}\n`),
+              file,
+              expected,
+            ),
+          message,
+          `${file}: ${later} after ${key}`,
+        );
+    }
+  }
 });

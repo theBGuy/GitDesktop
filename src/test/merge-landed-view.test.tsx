@@ -31,6 +31,7 @@ import {
   forgeStatus,
   readRepoBranchRules,
 } from "@/lib/git/api";
+import { beginRemoteWrite } from "@/lib/git/queries";
 import type {
   ForgeStatus,
   GitLabMrMergeState,
@@ -41,7 +42,7 @@ import { getAvailableSnapshot } from "@/lib/hotkeys/handler-registry";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
-import { useUiStore } from "@/lib/stores/ui";
+import { queuedMergeKey, useUiStore } from "@/lib/stores/ui";
 import { invoke } from "@/lib/tauri/invoke";
 import { unmockedCommands } from "./setup";
 
@@ -405,6 +406,77 @@ describe("RemotePrView after a landed merge", () => {
     expect(focused).toHaveAttribute("tabindex", "-1");
     expect(focused?.parentElement?.closest('[tabindex="-1"]')).toBeNull();
     expect(focused).toHaveTextContent("Merge request 7");
+  });
+});
+
+describe("RemotePrView after a queued merge", () => {
+  const WARNING =
+    "Merging !7 was queued and will land when the train completes.";
+  const QUEUED = { queued: true, cleanupWarning: WARNING, stacked: false };
+  const queuedHere = () =>
+    Boolean(
+      useUiStore.getState().queuedMerges[queuedMergeKey(REPO, 7, "origin")],
+    );
+
+  /** Merges into a queue; `remote` says whether an in-app remote write ran
+   *  during the merge ("changed": started and settled inside it; "still
+   *  changing": still running when it settles). Returns whether the queue was
+   *  recorded right after the merge's toast, before a still-running write
+   *  settles. */
+  async function mergeQueued(
+    remote: "unchanged" | "changed" | "still changing",
+  ) {
+    act(() => useUiStore.setState({ queuedMerges: {} }));
+    const user = userEvent.setup();
+    const { client } = mount();
+    const dialog = await openMerge(user, "Squash and merge");
+    await within(dialog).findByText("Squash 7");
+    const run = deferred<unknown>();
+    vi.mocked(invoke).mockImplementationOnce(() => run.promise);
+    // Begun before the confirm reads its epoch, so the epoch stays equal and
+    // only the write still running can stop the record.
+    let settleWrite: () => void = () => undefined;
+    if (remote === "still changing")
+      act(() => {
+        settleWrite = beginRemoteWrite(client, REPO);
+      });
+    await user.click(confirmIn(dialog));
+    await waitFor(() => expect(invoke).toHaveBeenCalled());
+    if (remote === "changed") act(() => beginRemoteWrite(client, REPO)());
+    await act(async () => run.resolve(QUEUED));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(WARNING));
+    const recordedBeforeSettle = queuedHere();
+    act(() => settleWrite());
+    await settle();
+    return recordedBeforeSettle;
+  }
+
+  it("records the queue and shows its chip", async () => {
+    await mergeQueued("unchanged");
+    expect(queuedHere()).toBe(true);
+    expect(screen.getByText("Queued to merge")).toHaveAttribute(
+      "title",
+      WARNING,
+    );
+  });
+
+  it("records nothing when an in-app remote write still runs as the merge settles", async () => {
+    expect(await mergeQueued("still changing")).toBe(false);
+    expect(queuedHere()).toBe(false);
+    expect(screen.queryByText("Queued to merge")).toBeNull();
+  });
+
+  it("records nothing when an in-app remote change settled during the merge", async () => {
+    await mergeQueued("changed");
+    expect(queuedHere()).toBe(false);
+    expect(screen.queryByText("Queued to merge")).toBeNull();
+    // The warning is view state the chip reads only once a queue is recorded, so a
+    // later record for the key shows whether the moved merge left its warning.
+    act(() =>
+      useUiStore.getState().markMergeQueued(queuedMergeKey(REPO, 7, "origin")),
+    );
+    const chip = await screen.findByText("Queued to merge");
+    expect(chip.getAttribute("title"), "no warning was kept").not.toBe(WARNING);
   });
 });
 

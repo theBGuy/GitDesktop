@@ -45,6 +45,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { restingDiffMessage } from "@/features/diff/diff-resting-message";
 import { SnapshotMark } from "@/features/diff/snapshot-mark";
+import { useFindFromFilter } from "@/features/find/use-find-scope";
 import { BlameDialog } from "@/features/history/BlameDialog";
 import { FileHistoryDialog } from "@/features/history/FileHistoryDialog";
 import { CLAIM_HOLD_SELECTOR, DIALOG_CLAIM_MS } from "@/lib/focus-lost";
@@ -714,6 +715,7 @@ export function ChangesPanel({
   const [checking, setChecking] = useState(false);
   const checkingRef = useRef(false);
   const filterRef = useRef<HTMLInputElement>(null);
+  const findFromFilter = useFindFromFilter();
   const listRef = useRef<HTMLElement | null>(null);
   const viewToggleRef = useRef<HTMLButtonElement>(null);
   // A silent focus landing above the list: a clean tree's, where no toolbar
@@ -3265,6 +3267,7 @@ export function ChangesPanel({
                 ref={filterRef}
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
+                onKeyDown={findFromFilter}
                 placeholder="Filter"
                 className="h-7 flex-1"
                 autoComplete="off"
