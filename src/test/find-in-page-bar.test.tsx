@@ -1575,14 +1575,14 @@ describe("the close's focus return", () => {
     expect(document.activeElement).toBe(pane);
   });
 
-  it("never lands on a host inside an inert subtree", async () => {
-    const { rerenderPane, host, pane } = await openWithBothOut({
+  it("never lands inside an inert subtree", async () => {
+    const { rerenderPane, host } = await openWithBothOut({
       revealInScrollHost: true,
     });
     // jsdom still focuses an inert element, so only the guard keeps it off.
     act(() => host.setAttribute("inert", ""));
     rerenderPane({ scopeKey: "b", revealInScrollHost: true });
-    expect(document.activeElement).toBe(pane);
+    expect(host.contains(document.activeElement)).toBe(false);
   });
 
   it("from the host, find opens again and Tab moves into its content in order", async () => {

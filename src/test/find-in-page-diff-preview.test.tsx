@@ -659,8 +659,13 @@ describe("find in the Changes pane's Markdown preview", () => {
     expect(available()).toBe(false);
     findInPage();
     expect(bar()).toBeNull();
-    await press(body, MOD_F);
+    const host = body?.closest<HTMLElement>("[tabindex='-1']") ?? null;
+    act(() => host?.focus());
+    expect(host).not.toBeNull();
+    expect(document.activeElement).toBe(host);
+    await press(host, MOD_F);
     expect(bar()).toBeNull();
+    expect(document.activeElement).toBe(changesFilter());
   });
 
   it("closes on a file switch", async () => {

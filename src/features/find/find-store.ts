@@ -562,8 +562,10 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
   landInView(landing, scope?.revealInScrollHost, pane);
 }
 
-/** Focuses `el` without scrolling; whether it now holds focus. */
+/** Focuses `el` without scrolling; whether it now holds focus. An element in
+ *  an inert subtree is refused here, as a browser refuses it. */
 function focusTaken(el: HTMLElement): boolean {
+  if (el.closest("[inert]")) return false;
   el.focus({ preventScroll: true });
   return document.activeElement === el;
 }
@@ -579,15 +581,9 @@ function landInView(
   if (inView(landing) && focusTaken(landing)) return;
   if (revealInScrollHost) {
     const host = scrollingHostOrPane(pane);
-    if (
-      host !== pane &&
-      !host.closest("[inert]") &&
-      inView(host) &&
-      focusTaken(host)
-    )
-      return;
+    if (host !== pane && inView(host) && focusTaken(host)) return;
   }
-  landing.focus({ preventScroll: true });
+  focusTaken(landing);
 }
 
 /** Closes the bar wherever it is open. Escape and the close button return
