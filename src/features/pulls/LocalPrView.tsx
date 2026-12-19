@@ -68,7 +68,7 @@ import {
 } from "@/lib/branch-rules/queries";
 import { copyText } from "@/lib/clipboard";
 import { presentError } from "@/lib/error-summary";
-import { gitBranchDiff, type MergeStrategy } from "@/lib/git/api";
+import type { MergeStrategy } from "@/lib/git/api";
 import {
   AUTOSTASH_WRITES_FAMILY,
   alreadyMergedUnrecordedNote,
@@ -161,6 +161,7 @@ import {
   updateConflictsToast,
   updatedToast,
 } from "./ResolveConflictsView";
+import { localReviewDiff } from "./review-diff";
 import { useGeneratePrDescription } from "./useGeneratePrDescription";
 import {
   composeBodyWithRefs,
@@ -1705,15 +1706,9 @@ export function LocalPrView({
             // A local PR has no forge lens; "origin" keeps its per-PR review stores
             // on the keys they used before the lens dimension existed.
             lens: "origin",
-            // `ahead` (git log) is newest-first, so the head is the first entry.
-            headSha: ahead[0]?.hash,
             localRefs: { base: pr.base, head: pr.head },
-            loadDiff: () =>
-              gitBranchDiff(repoPath, pr.base, pr.head, 200000).then((d) => ({
-                text: d.text,
-                truncated: d.truncated,
-                files: d.files,
-              })),
+            loadDiff: (at) =>
+              localReviewDiff(repoPath, { base: pr.base, head: pr.head }, at),
           }}
           posting={reviewPosting}
           // The body arrives pre-branded from the panel; stamp the synthetic

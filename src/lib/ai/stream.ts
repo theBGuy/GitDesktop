@@ -32,7 +32,8 @@ export interface CliStreamOpts {
   headSha?: string;
   /** Review callers set this: a run that reads the repository with no `headSha`
    *  stops before anything is prepared or spawned, instead of reading the live
-   *  checkout. Non-review callers omit it and run in `repoPath`. */
+   *  checkout (`streamAi` stops an HTTP review's tool loop the same way).
+   *  Non-review callers omit it and run in `repoPath`. */
   requireHead?: boolean;
   setText: (text: string) => void;
   setStatus: (status: string) => void;
@@ -45,7 +46,8 @@ export interface CliStreamOpts {
    *  leave it unset. (Plan/sessions route effort via `agent_session`.) */
   effort?: string;
   /** Attach GitDesktop's own read-only MCP server to the run (reviews only), so an agentic
-   *  reviewer can pull the full PR diff and read files at any ref. Default off. */
+   *  reviewer can pull the PR diff past the prompt's truncation and read files at any
+   *  ref. Default off. */
   mcpSelf?: boolean;
   /** Kill-timeout override for the run, in seconds. Review flows resolve it from
    *  the user's Review-timeout setting; generation / Debug-with-AI callers omit
@@ -133,6 +135,9 @@ export async function runCliStream({
 
   const reviewId = crypto.randomUUID();
   registerId(reviewId);
+  // A cancel that landed while the caller was still getting ready never reached
+  // a run: stop before anything is prepared or spawned.
+  if (isCancelled?.()) return;
 
   // A run that reads the repository, by the user's setting or because its agent
   // always does, runs in a detached review worktree pinned at the reviewed commit,
@@ -146,6 +151,7 @@ export async function runCliStream({
     // A remote PR head (fork / pushed elsewhere) may not be a local object, so
     // best-effort fetch it first; the worktree below is what must succeed.
     await gitFetchObjects(repoPath, [headSha]).catch(() => undefined);
+    if (isCancelled?.()) return;
     try {
       worktree = await gitReviewWorktree(repoPath, headSha);
     } catch (e) {
@@ -162,6 +168,8 @@ export async function runCliStream({
   }
 
   try {
+    // Inside the try, so a cancel during preparation still releases the worktree.
+    if (isCancelled?.()) return;
     await new Promise<void>((resolve, reject) => {
       const run = createCliSettle({
         setText,
@@ -233,7 +241,8 @@ export interface StreamAiOpts {
   repoPath: string;
   /** Commit under review, for a CLI review worktree; omit for non-review flows. */
   headSha?: string;
-  /** Review callers set this; see `CliStreamOpts.requireHead`. CLI path only. */
+  /** Review callers set this; see `CliStreamOpts.requireHead`. On the HTTP path it
+   *  stops a run with review tools and no `headSha` before the tool loop starts. */
   requireHead?: boolean;
   /** Attach GitDesktop's own read-only MCP server to the run (reviews only); omitted by
    *  non-review callers (Debug with AI, generation). */
@@ -336,9 +345,12 @@ export async function streamAi({
   // fetch that commit first — a fork PR's head may not be a local object yet
   // (the Rust command short-circuits when it already is, so this is cheap).
   if (reviewTools) {
+    // The tools read at the reviewed commit; a review that can't name one stops.
+    if (requireHead && !headSha) throw new Error(REVIEW_HEAD_UNKNOWN);
     if (headSha) {
       await gitFetchObjects(repoPath, [headSha]).catch(() => undefined);
     }
+    if (abort.signal.aborted) return;
     await runAgenticStream({
       settings: ai,
       system,

@@ -3198,24 +3198,30 @@ becomes **Post again**, which asks before adding a second comment.
 
 **Agentic review.** The panel's **Agentic review** toggle lets the reviewer look
 past the prompt's truncated summary, so big PRs stop hedging about the part they
-couldn't see. Most reviewers get read-only tools that pull the **full PR diff**,
-read any file at any ref, search the repo, run history and read the PR's existing
-comments and threads; Codex and Antigravity reviews reach less, as described
-below. It works two ways depending on your review model. **CLI agent models** (Claude,
-Copilot, opencode) get the tools through GitDesktop attaching to the run as a **read-only
-MCP server**. **HTTP/API models** (Anthropic, OpenAI, Google AI Studio,
-OpenAI-compatible, OpenRouter, Ollama) get a **native, read-only tool loop**
-instead — with **no review workspace to prepare**, so those reviews start instantly
-(no "Preparing review workspace…" wait). A CLI agent review does prepare one, but only
-once per repository: a single review workspace is shared by all of that repository's
-worktrees and re-pointed at each new commit, so "Preparing review workspace…" is
-near-instant after the first review (a second review running at the same time in
-the same repository prepares its own temporary workspace). A workspace left untouched for about a
-week is reclaimed on startup, and the next review builds a fresh one. If GitDesktop
-can't tell which commit a review reads, or can't prepare it, the review stops with a
-message before the agent starts instead of reviewing another checkout; an automated
-review then posts nothing and is recorded as failed. For a local pull request whose
-head commit isn't known yet, the workspace is prepared at its head branch's current tip.
+couldn't see. Most reviewers get read-only tools that pull the **PR diff past the
+prompt's truncation** (up to a size cap), read any file at any ref, search the repo,
+run history and read the PR's existing comments and threads; Codex and Antigravity
+reviews reach less, as described below. When even the tools' output is capped, the
+reviewer is asked to name what it couldn't read. It works two ways depending on your
+review model. **CLI agent models** (Claude, Copilot, opencode) get the tools through
+GitDesktop attaching to the run as a **read-only MCP server**. **HTTP/API models**
+(Anthropic, OpenAI, Google AI Studio, OpenAI-compatible, OpenRouter, Ollama) get a
+**native, read-only tool loop** instead — with **no review workspace to prepare**, so
+those reviews skip the "Preparing review workspace…" wait. A CLI agent review does
+prepare one, but only once per repository: a single review workspace is shared by all
+of that repository's worktrees and re-pointed at each new commit, so "Preparing review
+workspace…" is near-instant after the first review (a second review running at the
+same time in the same repository prepares its own temporary workspace). A workspace
+left untouched for about a week is reclaimed on startup, and the next review builds a
+fresh one. Every review reads its pull request's head commit first and takes its diff,
+workspace and saved record from that commit whenever it can be read. A remote pull
+request that moves while the review reads it is read once more, and the review stops
+with a message if it keeps moving. If GitDesktop can't tell which commit to show a
+review that reads your repository, or can't prepare that commit, the review stops with
+a message before the model runs instead of reviewing another checkout. An automated
+review stopped for any of these reasons posts nothing and is recorded as failed. An
+automated review of a remote pull request, started for one head commit, is skipped
+when the pull request's head changes while it loads, and Automation history says so.
 Either way it's **read-only end to end** — only read tools exist in the loop, so the
 reviewer can explore but never modify — and the status line shows what it's reading as it
 goes. An agentic review reads your repository directly, so your **AI ignore patterns**
@@ -5113,10 +5119,11 @@ configuration, one line per moment, then lists every recorded decision, newest f
 
 - **Skips are recorded too.** Each line names the action it belongs to and what came of it:
   posted as a comment, review saved, skipped because branch conditions didn't match, already
-  reviewed, a draft while draft reviews are off, handed off to another review run, failed
-  (with the error), timed out, cancelled, or didn't settle (the app closed mid-run, or
-  another instance owns the run and will still post). When a moment is switched off entirely, nothing is
-  recorded for it, and the configuration lines at the top say so.
+  reviewed, a draft while draft reviews are off, skipped because the head commit changed
+  while it loaded, handed off to another review run, failed (with the error), timed out,
+  cancelled, or didn't settle (the app closed mid-run, or another instance owns the run
+  and will still post). When a moment is switched off entirely, nothing is recorded for
+  it, and the configuration lines at the top say so.
 - **Repeats read as summaries.** A decision that recurred coalesces into one row with its
   count — "Skipped 23 commits — branch conditions didn't match" for a run of commits, or
   "(seen 4×)" for a pull request checked again.

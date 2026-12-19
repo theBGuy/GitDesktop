@@ -99,12 +99,13 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
 
 const { runCliStream } = await import("@/lib/ai/stream");
 
-const BY_PATH =
+const FILE_ONLY_COVERAGE =
   "report partial coverage for files you could not read (for example deleted ones)";
 const ON_DISK =
   "Read the omitted or clipped files directly in your working directory";
-const CLOSE_GAP =
-  "do not report partial coverage without first closing this gap";
+const CLOSE_GAP = "recover what is missing with these tools first";
+const ABSOLUTE_PATH =
+  "Read the full contents of the changed files by absolute path from the repository named at the top of this prompt";
 const PLAIN = "Review what is shown and note that coverage is partial.";
 // The runner's review never gets the app's own MCP tools, so neither text may name one.
 const SELF_MCP_TOOL = "pull_request_diff";
@@ -149,7 +150,8 @@ describe("an automated agentic review's truncation note", () => {
       provider: "antigravity-cli",
       cliRepoAware: true,
     });
-    expect(prompt).toContain(BY_PATH);
+    expect(prompt).toContain(FILE_ONLY_COVERAGE);
+    expect(prompt).toContain(ABSOLUTE_PATH);
     expect(prompt).not.toContain(ON_DISK);
     expect(prompt).not.toContain(PLAIN);
     expectNoSelfMcpTool();
@@ -161,7 +163,8 @@ describe("an automated agentic review's truncation note", () => {
       cliRepoAware: true,
     });
     expect(prompt).toContain(ON_DISK);
-    expect(prompt).toContain(BY_PATH);
+    expect(prompt).toContain(FILE_ONLY_COVERAGE);
+    expect(prompt).not.toContain(ABSOLUTE_PATH);
     expect(prompt).not.toContain(CLOSE_GAP);
     expect(prompt).not.toContain(PLAIN);
     expectNoSelfMcpTool();
@@ -173,7 +176,7 @@ describe("an automated agentic review's truncation note", () => {
       cliRepoAware: false,
     });
     expect(prompt).toContain(PLAIN);
-    expect(prompt).not.toContain(BY_PATH);
+    expect(prompt).not.toContain(FILE_ONLY_COVERAGE);
     expect(prompt).not.toContain(ON_DISK);
   });
 });

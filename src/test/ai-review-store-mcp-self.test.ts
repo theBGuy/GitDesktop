@@ -1,14 +1,17 @@
+import { renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildReviewTools } from "@/lib/ai/review-tools";
-import { streamAi } from "@/lib/ai/stream";
+import { REVIEW_HEAD_UNKNOWN, streamAi } from "@/lib/ai/stream";
 import type { AiProviderId, AiSettings } from "@/lib/ai/types";
-import { gitBranchTips, gitMergeBase } from "@/lib/git/api";
+import { forgePrView, gitBranchTips, gitMergeBase } from "@/lib/git/api";
+import type { PrDetails } from "@/lib/git/types";
 import {
   type ReviewContext,
   type ReviewTarget,
   resetReview,
   reviewKey,
   startReview,
+  useReviewRun,
 } from "@/lib/stores/reviews";
 
 vi.mock("@/lib/ai/stream", async (importOriginal) => ({
@@ -28,6 +31,9 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgePrExternalReviews: async () => [],
   gitMergeBase: vi.fn(),
   gitBranchTips: vi.fn(),
+  forgePrView: vi.fn(),
+  forgePrDiffAt: vi.fn(),
+  forgePrHeadProof: vi.fn(),
   tipOf: (await importOriginal<typeof import("@/lib/git/api")>()).tipOf,
   readRepoInstructions: async () => null,
 }));
@@ -71,9 +77,26 @@ vi.mock("@/lib/pulls/reviews-history", async (importOriginal) => ({
 }));
 vi.mock("@/lib/notifications/emit", () => ({ emitNotification: vi.fn() }));
 vi.mock("@/lib/analytics", () => ({ track: vi.fn() }));
-vi.mock("@/lib/git/repo-identity", () => ({
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: async (p: string) => p,
 }));
+
+const HEAD = "0123456789abcdef0123456789abcdef01234567";
+const BASE_TIP = "fedcba9876543210fedcba9876543210fedcba98";
+const TIP = "89abcdef0123456789abcdef0123456789abcdef";
+
+// Every review reads its commit first: the remote target's from the forge, a
+// local one's from its branch tips.
+beforeEach(() => {
+  vi.mocked(forgePrView).mockReset();
+  vi.mocked(forgePrView).mockResolvedValue({
+    headSha: HEAD,
+    commits: [],
+  } as unknown as PrDetails);
+  vi.mocked(gitBranchTips).mockReset();
+  vi.mocked(gitBranchTips).mockResolvedValue({ main: BASE_TIP, feature: TIP });
+});
 
 const target: ReviewTarget = {
   kind: "remote",
@@ -88,7 +111,6 @@ const context: ReviewContext = {
   commitSubjects: [],
   repoPath: "/r",
   lens: "origin",
-  headSha: "0123456789abcdef0123456789abcdef01234567",
   loadDiff: async () => ({
     text: "diff --git a/f b/f\n+x\n",
     truncated: false,
@@ -160,7 +182,7 @@ const PARTIAL_LINE =
 const BY_PATH_LINE =
   "[diff truncated — Read the full contents of the changed files by absolute path from the repository named at the top of this prompt to review the changes in full. Coverage is your responsibility — read every changed file you can first, and report partial coverage for files you could not read (for example deleted ones) and for changes you cannot reconstruct from the files at the reviewed commit (removed lines, the original text of replaced lines), naming them.]";
 const ON_DISK_LINE =
-  "[diff truncated — Read the omitted or clipped files directly in your working directory and/or pull the complete diff with the `pull_request_diff` tool to review the changes in full. Coverage is your responsibility — do not report partial coverage without first closing this gap.]";
+  "[diff truncated — Read the omitted or clipped files directly in your working directory and/or pull the diff past this truncation, up to the tool's own size cap, with the `pull_request_diff` tool to review the rest of the changes. Coverage is your responsibility — recover what is missing with these tools first, then report partial coverage for whatever stays unread (their output is capped too), naming it.]";
 
 describe("a truncated diff's coverage line", () => {
   it("tells an agentic Antigravity review to read the changed files by path", async () => {
@@ -246,9 +268,9 @@ describe("a local pull request's truncated diff", () => {
       compareRev: "refs/heads/feature",
     });
     const note = await localTruncationNote();
-    expect(gitMergeBase).toHaveBeenCalledWith("/r", "main", "feature");
+    expect(gitMergeBase).toHaveBeenCalledWith("/r", BASE_TIP, TIP);
     expect(note).toContain(
-      `pull the missing ranges with the \`diff_refs\` tool (base \`${FORK}\`, head \`${context.headSha}\`)`,
+      `pull the missing ranges with the \`diff_refs\` tool (base \`${FORK}\`, head \`${TIP}\`)`,
     );
     expect(note).not.toContain("pull_request_diff");
   });
@@ -267,22 +289,16 @@ describe("a local pull request's truncated diff", () => {
   });
 });
 
-const TIP = "89abcdef0123456789abcdef0123456789abcdef";
-const headlessLocalContext: ReviewContext = {
-  ...localContext,
-  headSha: undefined,
-};
-
-/** One review of the local pull request by an HTTP provider, with no head from the view. */
+/** One review of the local pull request by an HTTP provider; its live entry. */
 async function httpLocalReview(cliRepoAware: boolean) {
   vi.mocked(streamAi).mockClear();
   resetReview(reviewKey(localTarget));
   const ai = { provider: "anthropic", model: "", cliRepoAware } as AiSettings;
-  await startReview(localTarget, "t", ai, "general", headlessLocalContext);
-  expect(streamAi).toHaveBeenCalledTimes(1);
+  await startReview(localTarget, "t", ai, "general", localContext);
+  return renderHook(() => useReviewRun(localTarget)).result.current;
 }
 
-describe("an HTTP review of a local pull request whose view supplied no head", () => {
+describe("an HTTP review of a local pull request", () => {
   beforeEach(() => {
     vi.mocked(gitMergeBase).mockReset();
     vi.mocked(gitMergeBase).mockResolvedValue({
@@ -296,14 +312,31 @@ describe("an HTTP review of a local pull request whose view supplied no head", (
 
   it("hands its tools the branch tip when it reads the repository", async () => {
     await httpLocalReview(true);
-    expect(gitBranchTips).toHaveBeenCalledWith("/r", ["feature"]);
+    expect(streamAi).toHaveBeenCalledTimes(1);
+    expect(gitBranchTips).toHaveBeenCalledWith("/r", ["main", "feature"]);
     expect(buildReviewTools).toHaveBeenCalledTimes(1);
     expect(vi.mocked(buildReviewTools).mock.calls[0]?.[0].headSha).toBe(TIP);
   });
 
-  it("reads no head when repository access is off", async () => {
+  it("still reads its head with repository access off, and builds no tools", async () => {
     await httpLocalReview(false);
-    expect(gitBranchTips).not.toHaveBeenCalled();
+    expect(streamAi).toHaveBeenCalledTimes(1);
+    expect(gitBranchTips).toHaveBeenCalledWith("/r", ["main", "feature"]);
     expect(buildReviewTools).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["fails", () => Promise.reject(new Error("git failed"))],
+    ["names no head", () => Promise.resolve({})],
+  ])(
+    "an agentic review whose head read %s stops with a message, builds no tools and runs no model",
+    async (_, answer) => {
+      vi.mocked(gitBranchTips).mockImplementation(answer);
+      const run = await httpLocalReview(true);
+      expect(run.phase).toBe("error");
+      expect(run.error).toBe(REVIEW_HEAD_UNKNOWN);
+      expect(buildReviewTools).not.toHaveBeenCalled();
+      expect(streamAi).not.toHaveBeenCalled();
+    },
+  );
 });

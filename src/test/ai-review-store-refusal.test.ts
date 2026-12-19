@@ -25,6 +25,10 @@ vi.mock("@/lib/git/api", () => ({
   gitRemoveWorktree: async () => undefined,
   gitReviewWorktree: async () => undefined,
   forgePrExternalReviews: async () => [],
+  forgePrView: async () => ({
+    headSha: "0123456789abcdef0123456789abcdef01234567",
+    commits: [],
+  }),
   readRepoInstructions: async () => null,
 }));
 vi.mock("@/lib/settings/api", () => ({
@@ -67,7 +71,8 @@ vi.mock("@/lib/pulls/reviews-history", async (importOriginal) => ({
 }));
 vi.mock("@/lib/notifications/emit", () => ({ emitNotification: vi.fn() }));
 vi.mock("@/lib/analytics", () => ({ track: vi.fn() }));
-vi.mock("@/lib/git/repo-identity", () => ({
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: async (p: string) => p,
 }));
 

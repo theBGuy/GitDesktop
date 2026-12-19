@@ -854,13 +854,13 @@ function agenticReviewClause(agentic: {
       ? `This pull request is #${agentic.prNumber} — pass that number to the PR tools (\`pull_request_diff\`, \`get_pull_request\`, \`list_pull_request_comments\`).`
       : `This is a local PR, so the PR-number tools (\`pull_request_diff\`, \`get_pull_request\`, \`list_pull_request_comments\`) don't apply — rely on \`read_file\`, \`blame\`, \`log\`, and \`diff_refs\` instead${localRangeTail("mcp", agentic.diffRange)}.`;
     parts.push(
-      `You also have GitDesktop's read-only \`gitdesktop\` MCP tools: \`pull_request_diff\` (the FULL diff, beyond any truncation in the prompt), \`get_pull_request\` and \`list_pull_request_comments\` (the PR's metadata and the human/bot discussion), \`read_file\` (any path at any ref), \`blame\`, \`log\`, \`file_history\`, and \`diff_refs\`. ${prLine}`,
+      `You also have GitDesktop's read-only \`gitdesktop\` MCP tools: \`pull_request_diff\` (the diff past the prompt's truncation, up to the tool's own size cap), \`get_pull_request\` and \`list_pull_request_comments\` (the PR's metadata and the human/bot discussion), \`read_file\` (any path at any ref), \`blame\`, \`log\`, \`file_history\`, and \`diff_refs\`. ${prLine}`,
     );
   }
   if (agentic.httpTools) {
     if (agentic.prNumber) {
       parts.push(
-        `You have GitDesktop's read-only review tools: \`read_file\` (read any repo file — it defaults to the PR head commit; pass \`ref\` to read elsewhere), \`grep\` (fixed-string search at the PR head), \`log\`, \`file_history\`, and \`diff_refs\`; plus, for this pull request (#${agentic.prNumber}), \`pull_request_diff\` (the FULL diff, beyond any truncation in the prompt), \`get_pull_request\` (its metadata and changed files), and \`list_pull_request_comments\` (the human/bot discussion).`,
+        `You have GitDesktop's read-only review tools: \`read_file\` (read any repo file — it defaults to the PR head commit; pass \`ref\` to read elsewhere), \`grep\` (fixed-string search at the PR head), \`log\`, \`file_history\`, and \`diff_refs\`; plus, for this pull request (#${agentic.prNumber}), \`pull_request_diff\` (the diff past the prompt's truncation, up to the tool's own size cap), \`get_pull_request\` (its metadata and changed files), and \`list_pull_request_comments\` (the human/bot discussion).`,
       );
     } else {
       parts.push(
@@ -1185,21 +1185,26 @@ export function buildReviewPrompt(
       const diffSuffix = (() => {
         switch (diffTool) {
           case "pull_request_diff":
-            return " and/or pull the complete diff with the `pull_request_diff` tool";
+            return " and/or pull the diff past this truncation, up to the tool's own size cap, with the `pull_request_diff` tool";
           case "diff_refs":
             return ` and/or pull the missing ranges with the \`diff_refs\` tool (${refsArgs})`;
           default:
             return "";
         }
       })();
+      // `pull_request_diff` stops at its own cap, so it promises no full read.
+      const goal =
+        diffTool === "pull_request_diff"
+          ? "to review the rest of the changes"
+          : "to review the changes in full";
       const instruction = (() => {
         switch (true) {
           case canReadFiles:
-            return `Read the omitted or clipped files directly in your working directory${diffSuffix} to review the changes in full.`;
+            return `Read the omitted or clipped files directly in your working directory${diffSuffix} ${goal}.`;
           case canReadByPath:
-            return `Read the full contents of the changed files by absolute path from the repository named at the top of this prompt${diffSuffix} to review the changes in full.`;
+            return `Read the full contents of the changed files by absolute path from the repository named at the top of this prompt${diffSuffix} ${goal}.`;
           case diffTool === "pull_request_diff":
-            return "Pull the complete diff with the `pull_request_diff` tool to review the changes in full.";
+            return "Pull the diff past this truncation, up to the tool's own size cap, with the `pull_request_diff` tool to review the rest of the changes.";
           case diffTool === "diff_refs":
             return `Pull the missing ranges with the \`diff_refs\` tool (${refsArgs}) to review the changes in full.`;
           // The HTTP `read_file` refuses a call with no `ref` when the run knows no
@@ -1211,7 +1216,7 @@ export function buildReviewPrompt(
         }
       })();
       const coverage = diffTool
-        ? "Coverage is your responsibility — do not report partial coverage without first closing this gap."
+        ? "Coverage is your responsibility — recover what is missing with these tools first, then report partial coverage for whatever stays unread (their output is capped too), naming it."
         : "Coverage is your responsibility — read every changed file you can first, and report partial coverage for files you could not read (for example deleted ones) and for changes you cannot reconstruct from the files at the reviewed commit (removed lines, the original text of replaced lines), naming them.";
       diffSection += `\n[diff truncated —${omitted} ${instruction} ${coverage}]`;
     } else {

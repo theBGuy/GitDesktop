@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import { buildReviewPrompt } from "@/lib/ai/prompt";
 import type { ReviewPromptInput } from "@/lib/ai/types";
 
-const BY_PATH_COVERAGE =
+const FILE_ONLY_COVERAGE =
   "Coverage is your responsibility — read every changed file you can first, and report partial coverage for files you could not read (for example deleted ones) and for changes you cannot reconstruct from the files at the reviewed commit (removed lines, the original text of replaced lines), naming them.";
-const CLOSE_GAP_COVERAGE =
-  "Coverage is your responsibility — do not report partial coverage without first closing this gap.";
+const CLOSE_GAP =
+  "Coverage is your responsibility — recover what is missing with these tools first, then report partial coverage for whatever stays unread (their output is capped too), naming it.";
+const PR_DIFF_GLOSS =
+  "`pull_request_diff` (the diff past the prompt's truncation, up to the tool's own size cap)";
 
 const FORK = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
 const HEAD = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
@@ -45,25 +47,25 @@ describe("a truncated review's coverage sentence", () => {
       readsRepoByPath: true,
       mcpTools: false,
     });
-    expect(prompt).toContain(BY_PATH_COVERAGE);
-    expect(prompt).not.toContain(CLOSE_GAP_COVERAGE);
+    expect(prompt).toContain(FILE_ONLY_COVERAGE);
+    expect(prompt).not.toContain(CLOSE_GAP);
   });
 
-  it("keeps the close-the-gap sentence for a by-path reader that can pull the diff", () => {
+  it("gives a by-path reader that can pull the diff the tools-first sentence", () => {
     const prompt = truncatedPrompt({
       filesOnDisk: false,
       readsRepoByPath: true,
       mcpTools: true,
       prNumber: "7",
     });
-    expect(prompt).toContain(CLOSE_GAP_COVERAGE);
-    expect(prompt).not.toContain(BY_PATH_COVERAGE);
+    expect(prompt).toContain(CLOSE_GAP);
+    expect(prompt).not.toContain(FILE_ONLY_COVERAGE);
   });
 
   it("tells a working-directory reader with no diff tool to report what it could not read", () => {
     const prompt = truncatedPrompt({ filesOnDisk: true, mcpTools: false });
-    expect(prompt).toContain(BY_PATH_COVERAGE);
-    expect(prompt).not.toContain(CLOSE_GAP_COVERAGE);
+    expect(prompt).toContain(FILE_ONLY_COVERAGE);
+    expect(prompt).not.toContain(CLOSE_GAP);
   });
 
   it("tells a reader with the files on disk and by path but no diff tool to report what it could not read", () => {
@@ -72,8 +74,8 @@ describe("a truncated review's coverage sentence", () => {
       readsRepoByPath: true,
       mcpTools: false,
     });
-    expect(prompt).toContain(BY_PATH_COVERAGE);
-    expect(prompt).not.toContain(CLOSE_GAP_COVERAGE);
+    expect(prompt).toContain(FILE_ONLY_COVERAGE);
+    expect(prompt).not.toContain(CLOSE_GAP);
   });
 
   it("points a local MCP reader with a range at diff_refs with base and head", () => {
@@ -87,7 +89,7 @@ describe("a truncated review's coverage sentence", () => {
     expect(note).toContain(
       `Pull the missing ranges with the \`diff_refs\` tool (base \`${FORK}\`, head \`${HEAD}\`) to review the changes in full.`,
     );
-    expect(note).toContain(CLOSE_GAP_COVERAGE);
+    expect(note).toContain(CLOSE_GAP);
     expect(note).not.toContain("pull_request_diff");
   });
 
@@ -103,7 +105,7 @@ describe("a truncated review's coverage sentence", () => {
     expect(note).toContain(
       `Pull the missing ranges with the \`diff_refs\` tool (from \`${FORK}\`, to \`${HEAD}\`) to review the changes in full.`,
     );
-    expect(note).toContain(CLOSE_GAP_COVERAGE);
+    expect(note).toContain(CLOSE_GAP);
     expect(note).not.toContain("pull_request_diff");
   });
 
@@ -118,7 +120,7 @@ describe("a truncated review's coverage sentence", () => {
     expect(note).toContain(
       `Read the omitted or clipped files directly in your working directory and/or pull the missing ranges with the \`diff_refs\` tool (base \`${FORK}\`, head \`${HEAD}\`) to review the changes in full.`,
     );
-    expect(note).toContain(CLOSE_GAP_COVERAGE);
+    expect(note).toContain(CLOSE_GAP);
   });
 
   it.each([
@@ -137,7 +139,7 @@ describe("a truncated review's coverage sentence", () => {
       expect(note).toContain(
         `Read the omitted or clipped files with the \`read_file\` tool, passing \`ref\` \`${HEAD}\`, to review the changes in full.`,
       );
-      expect(note).toContain(BY_PATH_COVERAGE);
+      expect(note).toContain(FILE_ONLY_COVERAGE);
       expect(note).not.toContain("diff_refs");
       expect(note).not.toContain("pull_request_diff");
     },
@@ -150,7 +152,7 @@ describe("a truncated review's coverage sentence", () => {
     expect(note).toContain(
       "Read the omitted or clipped files with the `read_file` tool, passing the `ref` under review, to review the changes in full.",
     );
-    expect(note).toContain(BY_PATH_COVERAGE);
+    expect(note).toContain(FILE_ONLY_COVERAGE);
     expect(note).not.toContain("diff_refs");
     expect(note).not.toContain("pull_request_diff");
   });
@@ -213,9 +215,23 @@ describe("a truncated review's coverage sentence", () => {
       }),
     );
     expect(note).toContain(
-      "Pull the complete diff with the `pull_request_diff` tool to review the changes in full.",
+      "Pull the diff past this truncation, up to the tool's own size cap, with the `pull_request_diff` tool to review the rest of the changes.",
     );
-    expect(note).toContain(CLOSE_GAP_COVERAGE);
+    expect(note).toContain(CLOSE_GAP);
     expect(note).not.toContain("diff_refs");
+  });
+});
+
+describe("a review's pull_request_diff tool line", () => {
+  it.each([
+    ["MCP", { filesOnDisk: true, mcpTools: true, prNumber: "7" }],
+    [
+      "HTTP",
+      { filesOnDisk: false, mcpTools: false, httpTools: true, prNumber: "7" },
+    ],
+  ] as const)("says the %s tool's diff is capped too", (_, agentic) => {
+    const { system } = truncatedRun(agentic);
+    expect(system).toContain(PR_DIFF_GLOSS);
+    expect(system).not.toContain("FULL diff");
   });
 });

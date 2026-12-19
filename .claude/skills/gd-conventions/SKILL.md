@@ -2423,7 +2423,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `ALWAYS_READS_REPO`), never `cliRepoAware` alone (the prompt and the
   AI-ignore filter still follow the setting alone); a review caller opts into
   the head requirement with `requireHead`, and a run that reads the repository
-  with no head stops with `REVIEW_HEAD_UNKNOWN` before anything is spawned.
+  with no head stops with `REVIEW_HEAD_UNKNOWN` before anything is spawned
+  (`streamAi` stops an HTTP review's tool loop the same way, and `startReview`
+  stops an agentic or repository-reading run before its diff read).
+- **One review, one commit** — a review reads its head before its diff and
+  takes its diff, fork point, workspace, tools and saved record from that
+  commit: `startReview` reads it with `readReviewAt` and pins the view's
+  `loadDiff(at)`; a remote pinned read goes through `readPinnedForgeDiff`
+  (`src/lib/stores/reviews.ts`), never the shared `prDiffOptions` query, whose
+  settle gate answers moved for a second after a move; an automated pass shares
+  one `resolveSnapshot` read across its actions; a second move stops the run
+  with `REVIEW_HEAD_MOVING`.
 - **Per-agent capabilities** — a new difference between agents is gated on a
   capability `Record` in `src/lib/ai/agent-capabilities.ts`, total over
   `AgentKind`, in place of a list of agent names or a `!== "codex"` test (the

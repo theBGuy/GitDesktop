@@ -27,6 +27,7 @@ export const AUTOMATION_OUTCOME_CODES = [
   "timed-out",
   "cancelled",
   "empty-diff",
+  "head-moved",
   "claim-held",
   "eligibility-error",
   "branch-skip",

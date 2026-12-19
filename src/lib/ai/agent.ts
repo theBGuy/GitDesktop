@@ -323,8 +323,8 @@ export interface AgentReviewArgs {
   /** Tier 2: allow the agent read-only access to the repo for context. */
   repoAware: boolean;
   /** Attach GitDesktop's own read-only MCP server (`gitdesktop` tools) to the run so an
-   *  agentic reviewer can pull the full PR diff, read files at any ref, blame, and list PR
-   *  comments. Reviews only; default off. */
+   *  agentic reviewer can pull the PR diff past the prompt's truncation, read files at any
+   *  ref, blame, and list PR comments. Reviews only; default off. */
   mcpSelf?: boolean;
   /** Kill-timeout override for the run, in seconds (clamped backend-side to
    *  60–7200); null/absent = the backend's tier defaults (300s, 1200s agentic). */

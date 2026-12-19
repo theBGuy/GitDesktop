@@ -1,5 +1,13 @@
 import { toast } from "sonner";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { CHANNEL_TERMINAL_WAIT_MS, runAgentReview } from "@/lib/ai/agent";
 import { REVIEWER_WARNINGS_LEAD } from "@/lib/ai/comment-branding";
 import {
@@ -17,12 +25,21 @@ import {
   runAutomationNow,
   triggerAutomations,
 } from "@/lib/automations/runner";
-import { forgePrComment, forgePrView, gitReviewWorktree } from "@/lib/git/api";
+import { loadAutomations } from "@/lib/automations/store";
+import {
+  forgePrComment,
+  forgePrDiff,
+  forgePrDiffAt,
+  forgePrHeadProof,
+  forgePrView,
+  gitBranchDiff,
+  gitReviewWorktree,
+} from "@/lib/git/api";
 import type { ForgeStatus, PrDetails } from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
 import type { LocalPr } from "@/lib/pulls/local";
 import type { PersistedReview } from "@/lib/pulls/reviews-history";
-import { saveReview } from "@/lib/pulls/reviews-history";
+import { listReviews, saveReview } from "@/lib/pulls/reviews-history";
 import { queryClient } from "@/lib/query-client";
 import { useConfirm } from "@/lib/stores/confirm";
 import { unmockedCommands } from "./setup";
@@ -79,19 +96,24 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   },
   forgePrView: vi.fn(),
   forgePrPoll: async () => [],
-  forgePrDiff: async () =>
-    "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n",
+  forgePrDiff: vi.fn(
+    async () => "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n",
+  ),
+  forgePrDiffAt: vi.fn(),
+  forgePrHeadProof: vi.fn(),
   forgePrComment: vi.fn(async () => ({ failedAttachments: [] })),
   forgePrExternalReviews: async () => [],
   readRepoInstructions: async () => null,
   gitBranchTips: async (_repo: string, heads: string[]) =>
     heads.includes("lp-head") ? { "lp-head": LOCAL_HEAD } : {},
   gitBranches: async () => [],
-  gitBranchDiff: async () => ({
+  gitBranchDiff: vi.fn(async () => ({
     text: "diff --git a/f b/f\n+x\n",
     truncated: false,
     files: [{ path: "f", added: 1, deleted: 0, isBinary: false }],
-  }),
+    excludedFiles: 0,
+    unreadableFiles: 0,
+  })),
   gitCommitDiff: async () => ({
     text: "diff --git a/f b/f\n+x\n",
     truncated: false,
@@ -211,7 +233,7 @@ vi.mock("@/lib/ai/context-budget", async (importOriginal) => {
 });
 vi.mock("@/lib/pulls/reviews-history", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/reviews-history")>()),
-  listReviews: async () => [],
+  listReviews: vi.fn(async () => []),
   saveReview: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/automations/dismissals", async (importOriginal) => ({
@@ -227,7 +249,7 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
 }));
 
 /** The forge PR read every remote run makes, naming the PR head. */
-const PR_HEAD = "abc1234567";
+const PR_HEAD = "abc1234567abc1234567abc1234567abc1234567";
 const PR_VIEW = {
   state: "OPEN",
   title: "Fix",
@@ -313,6 +335,13 @@ beforeEach(() => {
   vi.mocked(gitReviewWorktree).mockReset();
   vi.mocked(forgePrView).mockReset();
   vi.mocked(forgePrView).mockImplementation(async () => PR_VIEW);
+  vi.mocked(forgePrDiffAt).mockReset();
+  vi.mocked(forgePrDiffAt).mockResolvedValue({
+    diff: "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n",
+    headProof: "proven",
+  });
+  vi.mocked(forgePrHeadProof).mockReset();
+  vi.mocked(forgePrHeadProof).mockResolvedValue("proven");
   for (const fn of [toast.success, toast.error, toast.info, toast.warning])
     vi.mocked(fn).mockClear();
   vi.mocked(forgePrComment).mockClear();
@@ -558,7 +587,7 @@ describe("an automated review that reads the repository", () => {
   });
 
   it("an automated review of a remote pull request whose event names its head records that head", async () => {
-    const eventHead = "def4567890";
+    const eventHead = PR_HEAD;
     triggerAutomations({
       ...openEvent("/r-open-event-head", { type: "remote", number: 12 }),
       headSha: eventHead,
@@ -625,6 +654,202 @@ describe("an automated review that reads the repository", () => {
       expect(posted("review-posted")).toBeUndefined();
     },
   );
+
+  /** Runs `fn` with the security audit enabled beside the general review. */
+  async function withSecurity(fn: () => Promise<void>) {
+    const config = (await loadAutomations()) as unknown as {
+      lifecycles: Record<string, { actions: Record<string, unknown> }>;
+    };
+    const actions = config.lifecycles["pr-open"].actions;
+    actions.security = { enabled: true };
+    try {
+      await fn();
+    } finally {
+      delete actions.security;
+    }
+  }
+
+  const HEAD_ONE = "1111111111111111111111111111111111111111";
+  const HEAD_TWO = "2222222222222222222222222222222222222222";
+
+  it("a two-action pass over a remote pull request event naming no head reads one snapshot, and both records name its head", async () => {
+    await withSecurity(async () => {
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce({ ...PR_VIEW, headSha: HEAD_ONE })
+        .mockResolvedValue({ ...PR_VIEW, headSha: HEAD_TWO });
+      triggerAutomations(
+        openEvent("/r-open-two-actions", { type: "remote", number: 12 }),
+      );
+      await vi.waitFor(() => expect(saveReview).toHaveBeenCalledTimes(2), {
+        timeout: 4000,
+      });
+    });
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(saveReview).mock.calls.map(([, record]) => record.headSha),
+    ).toEqual([HEAD_ONE, HEAD_ONE]);
+  });
+
+  it("a two-action pass over an event whose head the forge has since replaced skips both actions and posts nothing", async () => {
+    await withSecurity(async () => {
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce({ ...PR_VIEW, headSha: HEAD_ONE })
+        .mockResolvedValue({ ...PR_VIEW, headSha: HEAD_TWO });
+      vi.mocked(forgePrDiffAt).mockResolvedValue({
+        diff: "",
+        headProof: "moved",
+      });
+      triggerAutomations({
+        ...openEvent("/r-open-moved", { type: "remote", number: 12 }),
+        headSha: HEAD_ONE,
+      } as AutomationEvent);
+      await vi.waitFor(() => expect(toast.info).toHaveBeenCalledTimes(2), {
+        timeout: 4000,
+      });
+    });
+    for (const [message] of vi.mocked(toast.info).mock.calls)
+      expect(String(message)).toContain(
+        "skipped — its head commit changed while it loaded.",
+      );
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(forgePrComment).not.toHaveBeenCalled();
+    expect(saveReview).not.toHaveBeenCalled();
+    expect(posted("review-failed")).toBeUndefined();
+    expect(
+      h.commands.filter((c) => c === "release_automation_claim"),
+    ).toHaveLength(2);
+  });
+
+  describe("on a pr-sync event", () => {
+    /** A pr-sync event as a Bitbucket poll fires it: the head as the forge
+     *  abbreviates it, and no full head to fetch. */
+    function syncEvent(repoPath: string, headSha: string, base = "main") {
+      return {
+        ...openEvent(repoPath, { type: "remote", number: 12 }),
+        kind: "pr-sync",
+        base,
+        headSha,
+      } as AutomationEvent;
+    }
+    const SHORT_HEAD = PR_HEAD.slice(0, 12);
+
+    // pr-sync re-reviews only a pull request this mode already reviewed.
+    beforeEach(() => {
+      vi.mocked(listReviews).mockImplementation(async () => [
+        { mode: "general", headSha: HEAD_ONE } as PersistedReview,
+      ]);
+    });
+    afterEach(() => {
+      vi.mocked(listReviews).mockImplementation(async () => []);
+    });
+
+    it("a pr-sync naming an abbreviated head pins the full head the forge names, and records the event's head", async () => {
+      vi.mocked(forgePrDiff).mockClear();
+      triggerAutomations(syncEvent("/r-sync-short", SHORT_HEAD));
+      await settled();
+      expect(forgePrDiffAt).toHaveBeenCalledWith(
+        "/r-sync-short",
+        12,
+        "origin",
+        expect.objectContaining({ head: PR_HEAD, baseRef: "main" }),
+      );
+      expect(forgePrDiff).not.toHaveBeenCalled();
+      expect(gitReviewWorktree).toHaveBeenCalledWith("/r-sync-short", PR_HEAD);
+      remoteBody();
+      await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+      expect(savedRecord().headSha).toBe(SHORT_HEAD);
+    });
+
+    it("a pr-sync naming an abbreviated head pins the full head once a lagging read agrees", async () => {
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce({ ...PR_VIEW, headSha: HEAD_TWO })
+        .mockImplementation(async () => PR_VIEW);
+      triggerAutomations(syncEvent("/r-sync-lagging", SHORT_HEAD));
+      await settled();
+      expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+      expect(forgePrDiffAt).toHaveBeenCalledWith(
+        "/r-sync-lagging",
+        12,
+        "origin",
+        expect.objectContaining({ head: PR_HEAD }),
+      );
+      expect(gitReviewWorktree).toHaveBeenCalledWith(
+        "/r-sync-lagging",
+        PR_HEAD,
+      );
+    });
+
+    it("a pr-sync naming an abbreviated head is skipped when the forge still names another head after the wait", async () => {
+      vi.mocked(forgePrView).mockResolvedValue({
+        ...PR_VIEW,
+        headSha: HEAD_TWO,
+      });
+      triggerAutomations(syncEvent("/r-sync-moved", SHORT_HEAD));
+      await vi.waitFor(() => expect(toast.info).toHaveBeenCalled(), {
+        timeout: 4000,
+      });
+      expect(String(vi.mocked(toast.info).mock.calls[0]?.[0])).toContain(
+        "skipped — its head commit changed while it loaded.",
+      );
+      expect(forgePrView).toHaveBeenCalledTimes(2);
+      expect(forgePrDiffAt).not.toHaveBeenCalled();
+      expect(forgePrComment).not.toHaveBeenCalled();
+      expect(saveReview).not.toHaveBeenCalled();
+    });
+
+    it("a pr-sync naming a full head whose pull request read fails pins that head against the event's base branch", async () => {
+      vi.mocked(forgePrDiff).mockClear();
+      vi.mocked(forgePrView).mockRejectedValue(new Error("offline"));
+      triggerAutomations(syncEvent("/r-sync-unread", PR_HEAD));
+      await settled();
+      expect(forgePrDiffAt).toHaveBeenCalledWith(
+        "/r-sync-unread",
+        12,
+        "origin",
+        { head: PR_HEAD, baseRef: "main", baseSha: null },
+      );
+      expect(forgePrDiff).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+      expect(savedRecord().headSha).toBe(PR_HEAD);
+    });
+
+    it.each([
+      ["a full head and no base branch", PR_HEAD, ""],
+      ["an abbreviated head", SHORT_HEAD, "main"],
+    ])(
+      "a pr-sync naming %s whose pull request read fails stops with the read's error and reads no diff",
+      async (_, head, base) => {
+        vi.mocked(forgePrDiff).mockClear();
+        vi.mocked(forgePrView).mockRejectedValue(new Error("forge offline"));
+        triggerAutomations(syncEvent("/r-sync-fails", head, base));
+        expect(await failure()).toContain("forge offline");
+        expect(forgePrDiff).not.toHaveBeenCalled();
+        expect(forgePrDiffAt).not.toHaveBeenCalled();
+        expect(forgePrComment).not.toHaveBeenCalled();
+        expect(saveReview).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it("an automated review of a local pull request whose event names its head diffs that commit", async () => {
+    vi.mocked(gitBranchDiff).mockClear();
+    triggerAutomations({
+      ...openEvent("/r-open-local-head", { type: "local", id: "lp-1" }),
+      headSha: LOCAL_HEAD,
+    } as AutomationEvent);
+    await settled();
+    expect(gitBranchDiff).toHaveBeenCalledWith(
+      "/r-open-local-head",
+      "main",
+      LOCAL_HEAD,
+      200_000,
+    );
+    expect(gitReviewWorktree).toHaveBeenCalledWith(
+      "/r-open-local-head",
+      LOCAL_HEAD,
+    );
+  });
 
   it("an automated review of a local pull request with no head reads it from the branch tip", async () => {
     triggerAutomations(

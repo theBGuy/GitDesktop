@@ -37,7 +37,7 @@ import { isLocalProvider } from "@/lib/ai/providers";
 import { reviewEffortLevel } from "@/lib/ai/review-effort";
 import { reviewTimeoutSecs } from "@/lib/ai/review-timeout";
 import { buildReviewTools } from "@/lib/ai/review-tools";
-import { cliReadsRepo, streamAi } from "@/lib/ai/stream";
+import { cliReadsRepo, REVIEW_HEAD_UNKNOWN, streamAi } from "@/lib/ai/stream";
 import type {
   AiSettings,
   PromptProvider,
@@ -48,17 +48,22 @@ import { track } from "@/lib/analytics";
 import { createRunReads } from "@/lib/automations/run-reads";
 import { presentError } from "@/lib/error-summary";
 import {
+  forgePrDiffAt,
   forgePrExternalReviews,
+  forgePrHeadProof,
   forgePrView,
   gitBranchTips,
   gitMergeBase,
   readRepoInstructions,
   tipOf,
 } from "@/lib/git/api";
+import { FULL_OID_RE } from "@/lib/git/oid";
+import { PR_DIFF_MOVED_RECHECK_MS, PrDiffMovedError } from "@/lib/git/queries";
 import { repoIdentity } from "@/lib/git/repo-identity";
 import {
   type DiffStatEntry,
-  prHeadSha,
+  type PrDetails,
+  prDiffTarget,
   type RemoteLens,
 } from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
@@ -94,18 +99,65 @@ export interface ReviewContext {
    *  system prompt. Absent (local PRs / commit reviews) keeps the base GitHub
    *  wording. */
   provider?: PromptProvider;
-  /** Current PR head SHA. Persisted with the review so the NEXT run can compute
-   *  a "changes since" delta against it; absent for views that don't supply it. */
-  headSha?: string;
-  /** A local PR's branch names; absent for remote PRs. A run that reads the
-   *  repository with no `headSha` reads the head branch's tip. */
+  /** A local PR's branch names; absent for remote PRs. The run reads both tips
+   *  before its diff. */
   localRefs?: { base: string; head: string };
-  /** Lazily fetch the combined diff (only when a review is actually run). */
-  loadDiff: () => Promise<{
-    text: string;
-    truncated: boolean;
-    files: DiffStatEntry[];
-  }>;
+  /** Lazily fetch the combined diff (only when a review is actually run), at the
+   *  commit the run read (`at`), or unpinned when no head could be read. A
+   *  remote read whose forge names another head or base throws
+   *  `PrDiffMovedError`. */
+  loadDiff: (at?: ReviewAt) => Promise<ReviewDiff>;
+}
+
+/** A review's diff and its file rows. `filesUnknown`, from a pinned remote
+ *  read, says the forge's files list that read returned may be partial. */
+export interface ReviewDiff {
+  text: string;
+  truncated: boolean;
+  files: DiffStatEntry[];
+  filesUnknown?: boolean;
+}
+
+/** The commit a review reads and the comparison its diff is read at. */
+export type ReviewAt =
+  | { kind: "local"; head: string; base: string } // base: tip sha, or the base name when unread
+  | { kind: "remote"; head: string; pr: PrDetails };
+
+/** A review whose pull request kept moving while its diff loaded. */
+export const REVIEW_HEAD_MOVING =
+  "The commits this review compares changed while its diff loaded, so it didn't run.";
+
+/** The head a review can pin from a pull request read: the diff target's head,
+ *  only as a full id (the by-target diff read refuses a short one). A capped
+ *  commit list's tail is an older commit, so it never stands in for the head. */
+export function pinnableHead(pr: PrDetails): string | undefined {
+  const { head } = prDiffTarget(pr);
+  return head && FULL_OID_RE.test(head) ? head.toLowerCase() : undefined;
+}
+
+/** The comparison a pinned diff read names: `head` against the base branch and
+ *  base commit the pull request read names. */
+export function reviewPin(pr: PrDetails, head: string) {
+  const { baseRef, baseSha } = prDiffTarget(pr);
+  return { head, baseRef, baseSha };
+}
+
+/** A pull request's diff at `pin`, or "moved" when the forge, or the head read
+ *  started after an unproven answer, names another head or base. A failed or
+ *  silent proof read contradicts nothing. */
+export async function readPinnedForgeDiff(
+  repoPath: string,
+  number: number,
+  lens: RemoteLens,
+  pin: ReturnType<typeof reviewPin>,
+): Promise<{ text: string } | "moved"> {
+  const answer = await forgePrDiffAt(repoPath, number, lens, pin);
+  let proof = answer.headProof;
+  if (proof !== "proven" && proof !== "moved")
+    proof = await forgePrHeadProof(repoPath, number, lens, pin).catch(
+      () => "unproven" as const,
+    );
+  return proof === "moved" ? "moved" : { text: answer.diff };
 }
 
 /** Identifies the PR a review belongs to — also where its notification row navigates. */
@@ -466,25 +518,66 @@ function notifyReviewDone(
   }
 }
 
-/** The head of a PR whose view supplied none: a local PR's head branch tip, or a
- *  numbered remote PR's head as the forge reports it under the view's lens. A
- *  failed read, or one that names no head, answers undefined. */
-async function resolveMissingHead(
+/** The commit a review reads, read fresh rather than taken from the view: a
+ *  local PR's head and base tips in one read (a base the read omits keeps its
+ *  name), or a numbered remote PR as the forge reports it under the view's lens.
+ *  A failed read, or one that names no full head, answers undefined; the whole
+ *  body is caught, so a synchronous throw is "no head" too. */
+async function readReviewAt(
   context: ReviewContext,
   target: ReviewTarget,
-): Promise<string | undefined> {
-  const refs = context.localRefs;
-  if (refs) {
-    return gitBranchTips(context.repoPath, [refs.head])
-      .then((tips) => tipOf(tips, refs.head))
-      .catch(() => undefined);
+): Promise<ReviewAt | undefined> {
+  try {
+    const refs = context.localRefs;
+    if (refs) {
+      const tips = await gitBranchTips(context.repoPath, [
+        refs.base,
+        refs.head,
+      ]);
+      const head = tipOf(tips, refs.head);
+      if (!head) return undefined;
+      return { kind: "local", head, base: tipOf(tips, refs.base) ?? refs.base };
+    }
+    if (target.kind === "remote" && /^\d+$/.test(target.ref)) {
+      const pr = await forgePrView(
+        target.repoPath,
+        Number(target.ref),
+        context.lens,
+      );
+      const head = pinnableHead(pr);
+      return head ? { kind: "remote", head, pr } : undefined;
+    }
+    return undefined;
+  } catch {
+    return undefined;
   }
-  if (target.kind === "remote" && /^\d+$/.test(target.ref)) {
-    return forgePrView(target.repoPath, Number(target.ref), context.lens)
-      .then((pr) => prHeadSha(pr) || undefined)
-      .catch(() => undefined);
-  }
-  return undefined;
+}
+
+/** The diff at `first`. A remote read the forge says moved waits out a replica
+ *  flipping back, reads the head again (a failed or head-less read keeps the
+ *  current one) and reads once more; a second move stops the run. Null when
+ *  the run was cancelled meanwhile. */
+async function loadPinnedDiff(
+  context: ReviewContext,
+  target: ReviewTarget,
+  first: ReviewAt,
+  control: RunControl,
+): Promise<{ at: ReviewAt; loaded: ReviewDiff } | null> {
+  const attempt = (at: ReviewAt) =>
+    context.loadDiff(at).catch((e: unknown) => {
+      if (e instanceof PrDiffMovedError) return "moved" as const;
+      throw e;
+    });
+  let at = first;
+  const loaded = await attempt(at);
+  if (loaded !== "moved") return { at, loaded };
+  await new Promise((resolve) => setTimeout(resolve, PR_DIFF_MOVED_RECHECK_MS));
+  if (control.cancelled) return null;
+  at = (await readReviewAt(context, target)) ?? at;
+  if (control.cancelled) return null;
+  const again = await attempt(at);
+  if (again === "moved") throw new Error(REVIEW_HEAD_MOVING);
+  return { at, loaded: again };
 }
 
 /**
@@ -598,9 +691,10 @@ export async function startReview(
   // never reached the stream (there's no run to have timed the span of).
   let startedAtMs: number | undefined;
   let timedOut = false;
-  // The commit this run reads and records: the view's head, or the one resolved
-  // below for a run that reads the repository.
-  let runHead = context.headSha;
+  // The commit this run read before its diff, which its diff, fork point,
+  // workspace, tools and saved record all name; absent for a headless run whose
+  // read failed.
+  let snapshotHead: string | undefined;
   try {
     if (control.cancelled) return;
     // Wall-clock start, stamped once the run leaves the queue — the queue wait is
@@ -632,13 +726,24 @@ export async function startReview(
     // Agentic run: in repo-aware mode the reviewer explores (what it can
     // actually reach is worked out with the prompt below).
     const agenticRun = Boolean(ai.cliRepoAware);
+    // The commit comes first, so the diff is read at it. A run that reads the
+    // repository (its CLI workspace, or an HTTP run's tools) stops without one;
+    // a diff-only run reads the diff unpinned and records no head.
+    const firstAt = await readReviewAt(context, target);
+    if (control.cancelled) return;
+    if (!firstAt && (cliReadsRepo(ai) || agenticRun))
+      throw new Error(REVIEW_HEAD_UNKNOWN);
     // Independent of each other, and the settings are only needed by the filter
     // below — so they ride alongside the diff rather than in front of it.
-    const [loaded, appSettings] = await Promise.all([
-      context.loadDiff(),
+    const [snapshot, appSettings] = await Promise.all([
+      firstAt
+        ? loadPinnedDiff(context, target, firstAt, control)
+        : context.loadDiff().then((loaded) => ({ at: undefined, loaded })),
       loadSettings(),
     ]);
-    if (control.cancelled) return;
+    if (control.cancelled || !snapshot) return;
+    const { at, loaded } = snapshot;
+    snapshotHead = at?.head;
     // Applied to a NON-agentic review's diff, so a file withheld from generation
     // is withheld from review too. An agentic run is deliberately unfiltered —
     // its agent reads the checked-out worktree (CLI) or holds
@@ -672,13 +777,6 @@ export async function startReview(
       useReviewStore.getState().remove(key);
       return;
     }
-    // A run that reads the repository, or an agentic run whose tools read it, reads a
-    // commit; when the view supplied none it is read here. A CLI run still without one
-    // stops in the stream; an HTTP run carries on, its tools without a default ref.
-    if (!runHead && (cliReadsRepo(ai) || agenticRun)) {
-      runHead = await resolveMissingHead(context, target);
-      if (control.cancelled) return;
-    }
     // Soft prior-review context (skipped when the user asked to ignore it). Runs
     // on a held slot after the diff loads — never during the queued wait.
     const prior: PriorContext = ignorePrior
@@ -689,7 +787,7 @@ export async function startReview(
           target.kind,
           target.ref,
           mode,
-          runHead,
+          snapshotHead,
           excludePatterns,
         );
     if (control.cancelled) return;
@@ -743,7 +841,7 @@ export async function startReview(
         target.repoPath,
         target.kind,
         target.ref,
-        runHead,
+        snapshotHead,
         ignoreExternal,
         context.provider,
         { budgetChars: budgetProfile.externalCharBudget, reviews },
@@ -804,28 +902,30 @@ export async function startReview(
     const kind = providerKind(ai.provider);
     const mcpTools = agenticRun && kind !== null && SELF_MCP_CAPABLE[kind];
     const httpTools = agenticRun && kind === null;
-    // A local review with tools is told its own revs: the head side needs no read,
-    // and the fork point is best-effort, left out when unread rather than guessed.
-    const localRefs = target.kind === "local" ? context.localRefs : undefined;
+    // A local review with tools is told the revs its diff was read at; the fork
+    // point is best-effort, left out when unread rather than guessed.
+    const localAt = at?.kind === "local" ? at : undefined;
     let diffRange: { from?: string; to: string } | undefined;
-    if (localRefs && (mcpTools || httpTools)) {
+    if (localAt && (mcpTools || httpTools)) {
       const mergeBase = await gitMergeBase(
         context.repoPath,
-        localRefs.base,
-        localRefs.head,
+        localAt.base,
+        localAt.head,
       )
         .then((sides) => sides.mergeBase || undefined)
         .catch(() => undefined);
       if (control.cancelled) return;
       diffRange = {
-        to: runHead || `refs/heads/${localRefs.head}`,
+        to: localAt.head,
         ...(mergeBase ? { from: mergeBase } : {}),
       };
     }
     const agentic = agenticRun
       ? {
-          filesOnDisk: Boolean(kind && runHead && FILES_ON_DISK[kind]),
-          readsRepoByPath: Boolean(kind && runHead && READS_REPO_BY_PATH[kind]),
+          filesOnDisk: Boolean(kind && snapshotHead && FILES_ON_DISK[kind]),
+          readsRepoByPath: Boolean(
+            kind && snapshotHead && READS_REPO_BY_PATH[kind],
+          ),
           mcpTools,
           httpTools,
           prNumber: target.kind === "remote" ? target.ref : undefined,
@@ -836,7 +936,7 @@ export async function startReview(
     const reviewTools = httpTools
       ? buildReviewTools({
           repoPath: context.repoPath,
-          headSha: runHead,
+          headSha: snapshotHead,
           prNumber:
             target.kind === "remote" && Number.isFinite(Number(target.ref))
               ? Number(target.ref)
@@ -858,7 +958,8 @@ export async function startReview(
           deleted: f.deleted,
           isBinary: f.isBinary,
         })),
-        filesUnknown: context.filesUnknown,
+        // A pinned read returns the files list it read the diff beside.
+        filesUnknown: at ? loaded.filesUnknown : context.filesUnknown,
         excludedFiles: filtered.excludedFiles,
         unreadableFiles: unreadableNameCount(filtered),
         provider: context.provider,
@@ -881,7 +982,7 @@ export async function startReview(
       system,
       prompt,
       repoPath: context.repoPath,
-      headSha: runHead,
+      headSha: snapshotHead,
       requireHead: true,
       mcpSelf: mcpTools,
       timeoutSecs,
@@ -951,10 +1052,10 @@ export async function startReview(
         text: finalText,
         ...(thoughts?.trim() ? { thoughts } : {}),
         ...(notices.length > 0 ? { notices } : {}),
-        // Empty when the view supplied no head (degenerate no-commits state);
-        // the next run then routes to the safe "indeterminate" delta path and
-        // self-heals once a later review records a real SHA.
-        headSha: runHead ?? "",
+        // Empty when a diff-only run could not read its head; the next run then
+        // routes to the safe "indeterminate" delta path and self-heals once a
+        // later review records a real SHA.
+        headSha: snapshotHead ?? "",
         startedAt: startedAtMs,
         finishedAt: Date.now(),
       })
@@ -1017,7 +1118,7 @@ export async function startReview(
           error: message,
           ...(timedOut ? { timedOut: true } : {}),
           ...(notices.length > 0 ? { notices } : {}),
-          headSha: runHead ?? "",
+          headSha: snapshotHead ?? "",
           startedAt: startedAtMs,
           finishedAt: Date.now(),
         })
