@@ -1,3 +1,4 @@
-- A CLI agent review that reads your repository now stops with a message when
-  it can't prepare the commit it reviews, so it never reviews a different
-  checkout by mistake.
+- A CLI agent review that reads your repository, Codex reviews included, works
+  from the commit it reviews, checked out for the agent when your checkout is
+  at another commit, and stops with a message when GitDesktop can't tell which
+  commit that is or can't prepare it.

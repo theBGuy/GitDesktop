@@ -281,6 +281,55 @@ impl EventSink for WholeAnswerSink<'_> {
     }
 }
 
+/// What `agent_review` returns: its terminal event (null when cancelled) and the text of
+/// every `notice` the run sent, so the frontend recovers a notice whose channel event was
+/// lost, as it recovers a lost terminal. No `skip_serializing_if`: both keys always travel.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewOutcome {
+    pub terminal: Option<ReviewEvent>,
+    pub notices: Vec<String>,
+}
+
+/// Forwards every event to `inner` unchanged and keeps each `Notice`'s text in send
+/// order. One per run, built in `agent_review` only, so a notice is recorded once.
+struct NoticeRecorder<'a> {
+    inner: &'a dyn EventSink,
+    notices: Mutex<Vec<String>>,
+}
+
+impl<'a> NoticeRecorder<'a> {
+    fn new(inner: &'a dyn EventSink) -> Self {
+        Self {
+            inner,
+            notices: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Drains the recorded texts into the run's outcome.
+    fn outcome(&self, terminal: Option<ReviewEvent>) -> ReviewOutcome {
+        let notices = std::mem::take(
+            &mut *self
+                .notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        ReviewOutcome { terminal, notices }
+    }
+}
+
+impl EventSink for NoticeRecorder<'_> {
+    fn send(&self, ev: ReviewEvent) {
+        if let ReviewEvent::Notice { text, .. } = &ev {
+            self.notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(text.clone());
+        }
+        self.inner.send(ev);
+    }
+}
+
 // --- child environment -----------------------------------------------------
 //
 // Inside the Linux AppImage, AppRun and its GTK hook point loader/toolkit vars
@@ -6442,7 +6491,7 @@ pub async fn agent_review(
     whole_answer: Option<bool>,
     review_id: String,
     on_event: Channel<ReviewEvent>,
-) -> AppResult<Option<ReviewEvent>> {
+) -> AppResult<ReviewOutcome> {
     if !valid_cancel_id(&review_id) {
         return Err(AppError::InvalidArgument("invalid review id".into()));
     }
@@ -6463,6 +6512,8 @@ pub async fn agent_review(
             kind.label()
         ))
     })?;
+    let recorder = NoticeRecorder::new(&on_event);
+    let on_event: &dyn EventSink = &recorder;
     if kind == AgentKind::Opencode {
         if let (crate::opencode2::Cli::V2(version), identity) = opencode_cli(&binary).await? {
             return Box::pin(opencode2_review(
@@ -6483,7 +6534,8 @@ pub async fn agent_review(
                 review_id,
                 on_event,
             ))
-            .await;
+            .await
+            .map(|terminal| recorder.outcome(terminal));
         }
     }
     // agy runs read-only from an empty folder of its own; nothing below runs for it.
@@ -6503,7 +6555,8 @@ pub async fn agent_review(
             on_event,
             whole_answer.unwrap_or(false),
         ))
-        .await;
+        .await
+        .map(|terminal| recorder.outcome(terminal));
     }
 
     // Per-review MCP config exposing EXACTLY one server — GitDesktop itself,
@@ -6623,7 +6676,7 @@ pub async fn agent_review(
         None,
         true,
         &extra_env,
-        &on_event,
+        on_event,
         None,
     )
     .await;
@@ -6631,7 +6684,7 @@ pub async fn agent_review(
     if mcp_config_path.is_some() {
         crate::mcp::cleanup_host_config(&app, &review_id);
     }
-    result
+    result.map(|terminal| recorder.outcome(terminal))
 }
 
 #[tauri::command]
@@ -7293,7 +7346,7 @@ async fn opencode2_review(
     timeout_secs: Option<u64>,
     timeout_configurable: Option<bool>,
     review_id: String,
-    on_event: Channel<ReviewEvent>,
+    on_event: &dyn EventSink,
 ) -> AppResult<Option<ReviewEvent>> {
     let self_specs = if mcp_self {
         vec![crate::mcp::self_server_spec(&repo_path)?]
@@ -7385,7 +7438,7 @@ async fn opencode2_review(
             None,
             true,
             &run.env,
-            &on_event,
+            on_event,
             Some(Opencode2Stream {
                 parser: crate::opencode2::StreamParser::new(lock.as_ref()),
                 native: None,
@@ -7831,7 +7884,7 @@ async fn agy_review(
     timeout_secs: Option<u64>,
     timeout_configurable: Option<bool>,
     review_id: String,
-    on_event: Channel<ReviewEvent>,
+    on_event: &dyn EventSink,
     whole_answer: bool,
 ) -> AppResult<Option<ReviewEvent>> {
     use tauri::Manager;
@@ -7885,7 +7938,7 @@ async fn agy_review(
             true,
             &spawn.env,
             &WholeAnswerSink {
-                inner: &on_event,
+                inner: on_event,
                 whole_answer,
             },
             None,
@@ -10610,7 +10663,7 @@ pub(crate) mod tests {
             (
                 spawn.as_ref().is_some_and(|s| {
                     s.arg(12).is_some_and(|a| {
-                        a.is("&WholeAnswerSink { inner: &on_event, whole_answer, }")
+                        a.is("&WholeAnswerSink { inner: on_event, whole_answer, }")
                     })
                 }),
                 "the spawn's sink drops deltas on the run's own flag",
@@ -10644,7 +10697,7 @@ pub(crate) mod tests {
         let unflagged = spliced(
             &open,
             arg_of("stream_agent", 12),
-            "&WholeAnswerSink { inner: &on_event, whole_answer: false }",
+            "&WholeAnswerSink { inner: on_event, whole_answer: false }",
         );
         flips(
             &check,
@@ -14921,8 +14974,9 @@ opencode/x-preview-f-free
 
     #[test]
     fn agent_command_return_is_the_event_or_null() {
-        // `agent_review` / `agent_session` return `Option<ReviewEvent>`, which the TS
-        // mirror reads as `ReviewEvent | null`: Some is the event's own object, None null.
+        // `agent_session` returns `Option<ReviewEvent>` (`agent_review` carries it as
+        // `terminal`), which the TS mirror reads as `ReviewEvent | null`: Some is the
+        // event's own object, None null.
         let done = ReviewEvent::Done {
             text: "body".to_string(),
             is_error: false,
@@ -17296,6 +17350,89 @@ opencode/x-preview-f-free
     }
 
     #[test]
+    fn the_notice_recorder_keeps_notice_texts_in_order_and_forwards_every_event() {
+        let notice = |text: &str| ReviewEvent::Notice {
+            code: NOTICE_AGY_TOOL_BLOCKED,
+            text: text.into(),
+        };
+        let inner = collector();
+        let recorder = NoticeRecorder::new(&inner);
+        for ev in [
+            ReviewEvent::Status { text: "s".into() },
+            notice("first"),
+            ReviewEvent::Delta { text: "d".into() },
+            ReviewEvent::Tool {
+                tool: "read".into(),
+                target: None,
+            },
+            notice("second"),
+            ReviewEvent::Done {
+                text: "t".into(),
+                is_error: false,
+                cost_usd: None,
+            },
+            ReviewEvent::error("e"),
+        ] {
+            EventSink::send(&recorder, ev);
+        }
+        let outcome = recorder.outcome(None);
+        assert!(outcome.terminal.is_none());
+        assert_eq!(outcome.notices, ["first", "second"]);
+        assert!(recorder.outcome(None).notices.is_empty(), "outcome drains");
+        let sent: Vec<serde_json::Value> = inner
+            .events
+            .into_inner()
+            .unwrap()
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            sent,
+            vec![
+                serde_json::json!({"kind":"status","text":"s"}),
+                serde_json::json!({"kind":"notice","code":NOTICE_AGY_TOOL_BLOCKED,"text":"first"}),
+                serde_json::json!({"kind":"delta","text":"d"}),
+                serde_json::to_value(ReviewEvent::Tool {
+                    tool: "read".into(),
+                    target: None,
+                })
+                .unwrap(),
+                serde_json::json!({"kind":"notice","code":NOTICE_AGY_TOOL_BLOCKED,"text":"second"}),
+                serde_json::json!({"kind":"done","text":"t","isError":false,"costUsd":null}),
+                serde_json::to_value(ReviewEvent::error("e")).unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn review_outcome_wire_shape_keeps_both_keys() {
+        let full = ReviewOutcome {
+            terminal: Some(ReviewEvent::Done {
+                text: "t".into(),
+                is_error: false,
+                cost_usd: None,
+            }),
+            notices: vec!["a".into()],
+        };
+        assert_eq!(
+            serde_json::to_value(&full).unwrap(),
+            serde_json::json!({
+                "terminal": {"kind":"done","text":"t","isError":false,"costUsd":null},
+                "notices": ["a"],
+            })
+        );
+        let empty = ReviewOutcome {
+            terminal: None,
+            notices: vec![],
+        };
+        assert_eq!(
+            serde_json::to_value(&empty).unwrap(),
+            serde_json::json!({"terminal": null, "notices": []})
+        );
+    }
+
+    #[test]
     fn a_discard_mark_outlives_every_session_turn() {
         const { assert!(crate::agy::AGY_DISCARD_TTL.as_secs() >= SESSION_TIMEOUT.as_secs() * 2) };
     }
@@ -17342,6 +17479,21 @@ opencode/x-preview-f-free
         stderr: &str,
         kill_tree_on_exit: bool,
     ) -> (AppResult<Option<ReviewEvent>>, Vec<ReviewEvent>) {
+        let sink = collector();
+        let result =
+            agy_printed_run_into(case, kind, stdout, stderr, kill_tree_on_exit, &sink).await;
+        (result, sink.events.into_inner().unwrap())
+    }
+
+    /// `agy_printed_run` sending through the caller's sink.
+    async fn agy_printed_run_into(
+        case: &str,
+        kind: AgentKind,
+        stdout: &str,
+        stderr: &str,
+        kill_tree_on_exit: bool,
+        sink: &dyn EventSink,
+    ) -> AppResult<Option<ReviewEvent>> {
         let dir = std::env::temp_dir().join(format!("gd-agy-stream-{case}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("fixture dir");
         std::fs::write(dir.join("out.jsonl"), stdout).expect("fixture stdout");
@@ -17359,7 +17511,6 @@ opencode/x-preview-f-free
                 vec!["-c".into(), "cat out.jsonl; cat err.txt >&2".into()],
             )
         };
-        let sink = collector();
         let result = stream_agent(
             Arc::new(Notify::new()),
             kind,
@@ -17377,12 +17528,54 @@ opencode/x-preview-f-free
             None,
             kill_tree_on_exit,
             &[],
-            &sink,
+            sink,
             None,
         )
         .await;
         let _ = std::fs::remove_dir_all(&dir);
-        (result, sink.events.into_inner().unwrap())
+        result
+    }
+
+    #[tokio::test]
+    async fn a_review_run_returns_its_notice_once_under_the_whole_answer_sink() {
+        let blocked = "A permission rule blocked Antigravity's command step.";
+        for whole_answer in [true, false] {
+            let channel = collector();
+            let recorder = NoticeRecorder::new(&channel);
+            let sink = WholeAnswerSink {
+                inner: &recorder,
+                whole_answer,
+            };
+            let result = agy_printed_run_into(
+                "recorded",
+                AgentKind::Antigravity,
+                AGY_BLOCKED_COMMAND,
+                "",
+                true,
+                &sink,
+            )
+            .await;
+            let terminal = result.expect("the run returns Ok");
+            let expected_terminal = serde_json::to_value(&terminal).unwrap();
+            let outcome = recorder.outcome(terminal);
+            assert_eq!(outcome.notices, vec![blocked.to_string()], "{whole_answer}");
+            assert_eq!(
+                serde_json::to_value(&outcome.terminal).unwrap(),
+                expected_terminal,
+                "{whole_answer}"
+            );
+            let delivered: Vec<String> = channel
+                .events
+                .into_inner()
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e {
+                    ReviewEvent::Notice { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(delivered, vec![blocked.to_string()], "{whole_answer}");
+        }
     }
 
     #[tokio::test]

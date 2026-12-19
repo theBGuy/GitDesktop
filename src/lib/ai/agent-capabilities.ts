@@ -50,6 +50,18 @@ export const READS_REPO_BY_PATH: Record<AgentKind, boolean> = {
   antigravity: true,
 };
 
+/** Whether a review of this kind reads the repository whatever the user's
+ *  repository-access setting says, since its CLI has no diff-only mode. Gates review
+ *  preparation and the head requirement only, never the prompt or the AI-ignore
+ *  filter. */
+export const ALWAYS_READS_REPO: Record<AgentKind, boolean> = {
+  claude: false,
+  codex: true,
+  copilot: false,
+  opencode: false,
+  antigravity: false,
+};
+
 /** Whether the CLI refuses a run whose version probe failed, so a found CLI with
  *  no readable version cannot run at all. Mirrors the backend's version gates. */
 export const VERSION_GATED: Record<AgentKind, boolean> = {

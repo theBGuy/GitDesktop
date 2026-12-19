@@ -26,12 +26,18 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   loadSettings: vi.fn(),
 }));
 // The container probe, so a test can show the isolation note's Settings jump.
+// `enabled` is the gate the composer last passed it; for a new Container session
+// on the Agent tab it is true only in a render that has settings.
 const probe = vi.hoisted(() => ({
   data: undefined as ContainerStatus | undefined,
+  enabled: false,
 }));
 vi.mock("@/lib/ai/sandbox-queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/sandbox-queries")>()),
-  useContainerStatus: () => ({ data: probe.data, isError: false }),
+  useContainerStatus: (opts: { enabled?: boolean }) => {
+    probe.enabled = opts.enabled ?? false;
+    return { data: probe.data, isError: false };
+  },
 }));
 
 // jsdom implements no scrollIntoView; the composer's `/` menu calls it on its marked row.
@@ -131,6 +137,9 @@ async function runBestOfN(
   text: string,
 ) {
   await user.type(textarea(), text);
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled(),
+  );
   await user.click(screen.getByRole("button", { name: "Run options" }));
   await user.click(await screen.findByRole("radio", { name: "Best-of-N" }));
   await user.keyboard("{Escape}");
@@ -141,6 +150,22 @@ async function runBestOfN(
   const run = within(dialog).getByRole("button", { name: /^Run \d+ agents$/ });
   await waitFor(() => expect(run).toBeEnabled());
   await user.click(run);
+}
+
+/** Waits until a render that had settings reached the container probe. */
+const settingsReached = () => waitFor(() => expect(probe.enabled).toBe(true));
+
+/** Makes every settings read wait; the returned function lands them. */
+function holdSettings() {
+  let resolve: () => void = () => undefined;
+  const held = new Promise<typeof DEFAULT_SETTINGS>((r) => {
+    resolve = () => r(structuredClone(DEFAULT_SETTINGS));
+  });
+  vi.mocked(loadSettings).mockImplementation(() => held);
+  return () =>
+    act(async () => {
+      resolve();
+    });
 }
 
 /** Makes the next `start` wait; the returned function settles it. */
@@ -171,6 +196,7 @@ beforeEach(() => {
   start.mockClear();
   vi.mocked(toastError).mockClear();
   probe.data = undefined;
+  probe.enabled = false;
   startEnsemble.mockClear();
   useUiStore.setState(useUiStore.getInitialState(), true);
   useUiStore.setState({ view: "repo", repoPath: REPO, repoTab: "agent" });
@@ -507,6 +533,9 @@ describe("Best-of-N round trip (live-drive observation)", () => {
     await user.keyboard("{Escape}");
     expect(model).toHaveValue("gpt-5.5");
     await user.type(textarea(), "Try it several ways");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Send" })).toBeEnabled(),
+    );
 
     await user.click(screen.getByRole("button", { name: "Run options" }));
     await user.click(await screen.findByRole("radio", { name: "Best-of-N" }));
@@ -518,6 +547,9 @@ describe("Best-of-N round trip (live-drive observation)", () => {
       expect(
         screen.queryByRole("dialog", { name: "Run this task several ways" }),
       ).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Best-of-N…" })).toBeEnabled(),
     );
 
     await user.click(screen.getByRole("button", { name: "Run options" }));
@@ -586,6 +618,7 @@ describe("SessionComposer with an agent that can't run in a container", () => {
     const line = screen.getByText(REASON);
     expect(line.closest('[role="status"]')).not.toHaveClass("sr-only");
 
+    await settingsReached();
     const isolation = await openOptions(user);
     expect(isolation).toHaveAccessibleDescription(REASON);
     expect(screen.queryByText(/wasn't built with/)).toBeNull();
@@ -611,12 +644,13 @@ describe("SessionComposer with an agent that can't run in a container", () => {
     mount();
     await waitFor(() => expect(pending()).toBeNull());
     const send = screen.getByRole("button", { name: "Send" });
-    // Send is also held while settings load, so the Options popover opens only
-    // once the hold names its reason: the settled composer.
     await waitFor(() => {
       expect(send).toBeDisabled();
       expect(send).toHaveAccessibleDescription(REASON);
     });
+    // The reason line appears before settings load, so Options opens only once
+    // settings reached the composer.
+    await settingsReached();
     const isolation = await openOptions(user);
     await user.click(
       within(isolation).getByRole("radio", { name: /Worktree/ }),
@@ -626,6 +660,60 @@ describe("SessionComposer with an agent that can't run in a container", () => {
     expect(screen.queryByText(REASON)).toBeNull();
     expect(send).not.toHaveAccessibleDescription();
     expect(send.parentElement).not.toHaveAttribute("title");
+  });
+
+  it("Worktree releases Send once late settings land", async () => {
+    const landSettings = holdSettings();
+    const user = userEvent.setup();
+    setPending(AGY);
+    mount();
+    await waitFor(() => expect(pending()).toBeNull());
+    const send = screen.getByRole("button", { name: "Send" });
+    await waitFor(() => {
+      expect(send).toBeDisabled();
+      expect(send).toHaveAccessibleDescription(REASON);
+    });
+    expect(probe.enabled).toBe(false);
+
+    await landSettings();
+    await settingsReached();
+    const isolation = await openOptions(user);
+    await user.click(
+      within(isolation).getByRole("radio", { name: /Worktree/ }),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(send).toBeEnabled());
+    expect(screen.queryByText(REASON)).toBeNull();
+    expect(send).not.toHaveAccessibleDescription();
+    expect(send.parentElement).not.toHaveAttribute("title");
+  });
+
+  it("Options opened while settings load stays open when they land", async () => {
+    const landSettings = holdSettings();
+    const user = userEvent.setup();
+    setPending(AGY);
+    mount();
+    await waitFor(() => expect(pending()).toBeNull());
+    const send = screen.getByRole("button", { name: "Send" });
+    await waitFor(() => {
+      expect(send).toBeDisabled();
+      expect(send).toHaveAccessibleDescription(REASON);
+    });
+    expect(probe.enabled).toBe(false);
+    await openOptions(user);
+
+    await landSettings();
+    await settingsReached();
+    const isolation = screen.getByRole("radiogroup", { name: "Isolation" });
+    expect(isolation).toBeInTheDocument();
+    // user-event refuses a `pointer-events: none` target, so the click is
+    // itself the check that the open popover still takes input.
+    const worktree = within(isolation).getByRole("radio", { name: /Worktree/ });
+    await user.click(worktree);
+    expect(worktree).toBeChecked();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(send).toBeEnabled());
+    expect(send).not.toHaveAccessibleDescription();
   });
 
   it("best-of-N mode opens the dialog with an Antigravity seed", async () => {

@@ -170,7 +170,9 @@ const NOTICE_REPLACES_NATIVE_SESSION: ReadonlySet<string> = new Set([
   NOTICE_SESSION_RESET,
   "nativeSessionRekey",
 ]);
-/** Notices that show nothing: a successful sign-in copy is the expected case. */
+/** Notices that show nothing: a successful sign-in copy is the expected case. Sessions
+ *  only: a review notice lost in a channel gap comes back under a code this set
+ *  doesn't hold, so a silent code sent by a review would then show. */
 const NOTICE_SILENT: ReadonlySet<string> = new Set(["signInsCopied"]);
 
 /** What a store does with one notice. `note` is the text to show, or null.
@@ -342,7 +344,7 @@ export interface AgentReviewArgs {
 
 /** How long a terminal the command returned waits for the channel's own copy
  *  (and any deltas still in flight ahead of it) before it is replayed. */
-const CHANNEL_TERMINAL_WAIT_MS = 5000;
+export const CHANNEL_TERMINAL_WAIT_MS = 5000;
 
 /** Hands one event to a consumer; a throwing consumer is logged and skipped. */
 function safeDeliver(
@@ -372,6 +374,32 @@ function gatedChannel(onEvent: (event: ReviewEvent) => void): {
   return { channel, gate };
 }
 
+/** `agent_review`'s return: its terminal (null when cancelled) and the text of
+ *  every notice the run sent, in send order, the channel's copies included. */
+interface AgentReviewReply {
+  terminal: ReviewEvent | null;
+  notices: string[];
+}
+
+/** Reads `agent_review`'s reply without trusting its shape: a reply that is not an
+ *  object, or carries no object `terminal`, reads as a null terminal, which the
+ *  settle machine reports as incomplete unless a cancel was asked for. */
+function readReviewReply(reply: unknown): AgentReviewReply {
+  if (typeof reply !== "object" || reply === null) {
+    return { terminal: null, notices: [] };
+  }
+  const { terminal, notices } = reply as Record<string, unknown>;
+  return {
+    terminal:
+      typeof terminal === "object" && terminal !== null
+        ? (terminal as ReviewEvent)
+        : null,
+    notices: Array.isArray(notices)
+      ? notices.filter((n): n is string => typeof n === "string")
+      : [],
+  };
+}
+
 /**
  * Runs a streaming review through the agent CLI. Resolves with the run's
  * terminal event once `onEvent` has received a terminal (after every delta the
@@ -381,7 +409,7 @@ export async function runAgentReview(
   args: AgentReviewArgs,
 ): Promise<ReviewEvent | null> {
   const { channel, gate } = gatedChannel(args.onEvent);
-  const returned = await invoke<ReviewEvent | null>("agent_review", {
+  const reply = await invoke<AgentReviewReply>("agent_review", {
     kind: args.kind,
     binPath: args.binPath,
     model: args.model,
@@ -397,8 +425,9 @@ export async function runAgentReview(
     reviewId: args.reviewId,
     onEvent: channel,
   });
-  await gate.finish(returned);
-  return returned;
+  const { terminal, notices } = readReviewReply(reply);
+  await gate.finish(terminal, notices);
+  return terminal;
 }
 
 /** Signals an in-flight review to stop (kills the subprocess). */

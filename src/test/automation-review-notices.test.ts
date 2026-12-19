@@ -1,16 +1,24 @@
 import { toast } from "sonner";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { runAgentReview } from "@/lib/ai/agent";
+import { CHANNEL_TERMINAL_WAIT_MS, runAgentReview } from "@/lib/ai/agent";
 import { REVIEWER_WARNINGS_LEAD } from "@/lib/ai/comment-branding";
-import { REVIEW_HEAD_UNAVAILABLE, runCliStream } from "@/lib/ai/stream";
+import {
+  REVIEW_HEAD_UNAVAILABLE,
+  REVIEW_HEAD_UNKNOWN,
+  runCliStream,
+} from "@/lib/ai/stream";
 import type { AiSettings } from "@/lib/ai/types";
 import {
   type AutomationRunResult,
   useAutomationResults,
 } from "@/lib/automations/results";
-import { runAutomationNow, triggerAutomations } from "@/lib/automations/runner";
-import { forgePrComment, gitReviewWorktree } from "@/lib/git/api";
-import type { ForgeStatus } from "@/lib/git/types";
+import {
+  type AutomationEvent,
+  runAutomationNow,
+  triggerAutomations,
+} from "@/lib/automations/runner";
+import { forgePrComment, forgePrView, gitReviewWorktree } from "@/lib/git/api";
+import type { ForgeStatus, PrDetails } from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
 import type { LocalPr } from "@/lib/pulls/local";
 import type { PersistedReview } from "@/lib/pulls/reviews-history";
@@ -39,6 +47,9 @@ const h = vi.hoisted(() => ({
   strays: [] as string[],
   localBodies: [] as string[],
   realRunCliStream: null as null | ((...a: never[]) => Promise<void>),
+  realRunAgentReview: null as null | ((...a: never[]) => Promise<unknown>),
+  /** What the mocked `agent_review` command answers. */
+  agentReviewReply: null as unknown,
 }));
 
 vi.mock("@/lib/ai/stream", async (importOriginal) => {
@@ -46,9 +57,16 @@ vi.mock("@/lib/ai/stream", async (importOriginal) => {
   h.realRunCliStream = real.runCliStream as never;
   return { ...real, runCliStream: vi.fn() };
 });
-vi.mock("@/lib/ai/agent", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
-  runAgentReview: vi.fn(),
+vi.mock("@/lib/ai/agent", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/ai/agent")>();
+  h.realRunAgentReview = real.runAgentReview as never;
+  return { ...real, runAgentReview: vi.fn() };
+});
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  Channel: class {
+    onmessage: (message: unknown) => void = () => undefined;
+  },
 }));
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
@@ -59,16 +77,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeStatus: async () => {
     throw new Error("no forge");
   },
-  forgePrView: async () => ({
-    state: "OPEN",
-    title: "Fix",
-    baseRefName: "main",
-    headRefName: "feat",
-    body: "",
-    headSha: "abc1234567",
-    commits: [],
-    commitsUnknown: false,
-  }),
+  forgePrView: vi.fn(),
   forgePrPoll: async () => [],
   forgePrDiff: async () =>
     "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n",
@@ -129,6 +138,7 @@ vi.mock("@/lib/automations/store", async (importOriginal) => {
   const config = {
     schemaVersion: 2,
     lifecycles: {
+      "pr-open": { actions: { general: { enabled: true } } },
       "pr-sync": { actions: { general: { enabled: true } } },
       commit: { actions: { general: { enabled: true } } },
     },
@@ -160,6 +170,8 @@ vi.mock("@/lib/tauri/invoke", async (importOriginal) => ({
       case "release_automation_claim":
       case "touch_automation_claim":
         return undefined;
+      case "agent_review":
+        return h.agentReviewReply;
       default:
         h.strays.push(cmd);
         throw new Error(`unexpected command ${cmd}`);
@@ -213,6 +225,19 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: async (p: string) => p,
 }));
+
+/** The forge PR read every remote run makes, naming the PR head. */
+const PR_HEAD = "abc1234567";
+const PR_VIEW = {
+  state: "OPEN",
+  title: "Fix",
+  baseRefName: "main",
+  headRefName: "feat",
+  body: "",
+  headSha: PR_HEAD,
+  commits: [],
+  commitsUnknown: false,
+} as unknown as PrDetails;
 
 const addResult = vi.fn(async (_r: AutomationRunResult) => undefined);
 const WARNING_LINE = `_${REVIEWER_WARNINGS_LEAD}\`${FIRST} ${SECOND_SHOWN}\`_`;
@@ -286,6 +311,8 @@ beforeEach(() => {
   });
   vi.mocked(runAgentReview).mockReset();
   vi.mocked(gitReviewWorktree).mockReset();
+  vi.mocked(forgePrView).mockReset();
+  vi.mocked(forgePrView).mockImplementation(async () => PR_VIEW);
   for (const fn of [toast.success, toast.error, toast.info, toast.warning])
     vi.mocked(fn).mockClear();
   vi.mocked(forgePrComment).mockClear();
@@ -452,6 +479,174 @@ describe("an automated agentic review whose head worktree can't be prepared", ()
     expect(forgePrComment).not.toHaveBeenCalled();
     expect(saveReview).not.toHaveBeenCalled();
     expect(h.commands).toContain("release_automation_claim");
+  });
+});
+
+describe("an automated review that reads the repository", () => {
+  const done = {
+    kind: "done",
+    text: "Looks good.",
+    isError: false,
+    costUsd: null,
+  } as const;
+
+  beforeEach(() => {
+    h.ai = {
+      provider: "codex-cli",
+      model: "m",
+      cliRepoAware: false,
+    } as AiSettings;
+    h.notices = [];
+    const real = h.realRunCliStream;
+    if (!real) throw new Error("the real runCliStream was not captured");
+    vi.mocked(runCliStream).mockImplementation(real as typeof runCliStream);
+    vi.mocked(runAgentReview).mockImplementation(async (args) => {
+      args.onEvent(done);
+      return done;
+    });
+    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+  });
+
+  /** A pr-open event that carries no head, as a create dialog sends one whose
+   *  comparison was unavailable. */
+  function openEvent(
+    repoPath: string,
+    target: Extract<AutomationEvent, { kind: "pr-open" }>["target"],
+  ): AutomationEvent {
+    queryClient.setQueryData(["repo", repoPath, "forge-status"], {
+      provider: "github",
+    } as ForgeStatus);
+    return {
+      kind: "pr-open",
+      repoPath,
+      base: "main",
+      head: target.type === "local" ? "lp-head" : "feat",
+      title: "Fix",
+      body: "",
+      commitSubjects: [],
+      target,
+    };
+  }
+
+  /** Waits until the run toasted its failure, and returns the toast's text. */
+  async function failure() {
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalled(), {
+      timeout: 4000,
+    });
+    return String(vi.mocked(toast.error).mock.calls[0]?.[0]);
+  }
+
+  it("an automated Codex review with repository access off fails when the worktree can't be prepared, posts nothing and saves nothing", async () => {
+    vi.mocked(gitReviewWorktree).mockRejectedValue(new Error("no such commit"));
+    runRemote("/r-codex-no-worktree");
+    expect(await failure()).toContain(REVIEW_HEAD_UNAVAILABLE);
+    expect(runAgentReview).not.toHaveBeenCalled();
+    expect(forgePrComment).not.toHaveBeenCalled();
+    expect(saveReview).not.toHaveBeenCalled();
+    expect(h.commands).toContain("release_automation_claim");
+  });
+
+  it("an automated review of a remote pull request with no head reads it from the forge", async () => {
+    triggerAutomations(
+      openEvent("/r-open-forge", { type: "remote", number: 12 }),
+    );
+    await settled();
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-forge", PR_HEAD);
+    remoteBody();
+    await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    expect(savedRecord().headSha).toBe("");
+  });
+
+  it("a re-run of a stored event with no head resolves it again", async () => {
+    const event = openEvent("/r-open-rerun", { type: "remote", number: 12 });
+    const before = structuredClone(event);
+    vi.mocked(forgePrView).mockRejectedValue(new Error("offline"));
+    triggerAutomations(event);
+    expect(await failure()).toContain(REVIEW_HEAD_UNKNOWN);
+    expect(event).toEqual(before);
+
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(forgePrView).mockImplementation(async () => PR_VIEW);
+    triggerAutomations(event);
+    await settled();
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-rerun", PR_HEAD);
+    remoteBody();
+    expect(event).toEqual(before);
+  });
+
+  it.each([
+    ["fails", () => Promise.reject(new Error("offline"))],
+    [
+      "names no head",
+      () => Promise.resolve({ ...PR_VIEW, headSha: null, commits: [] }),
+    ],
+  ])(
+    "an automated review of a remote pull request whose head the forge can't name fails, posts nothing and saves no completed record (the read %s)",
+    async (_, answer) => {
+      vi.mocked(forgePrView).mockImplementation(answer as typeof forgePrView);
+      triggerAutomations(
+        openEvent("/r-open-no-head", { type: "remote", number: 12 }),
+      );
+      expect(await failure()).toContain(REVIEW_HEAD_UNKNOWN);
+      expect(runAgentReview).not.toHaveBeenCalled();
+      expect(forgePrComment).not.toHaveBeenCalled();
+      expect(saveReview).not.toHaveBeenCalled();
+      expect(emitNotification).toHaveBeenCalled();
+      expect(posted("review-posted")).toBeUndefined();
+    },
+  );
+
+  it("an automated review of a local pull request with no head reads it from the branch tip", async () => {
+    triggerAutomations(
+      openEvent("/r-open-local", { type: "local", id: "lp-1" }),
+    );
+    await settled();
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-local", LOCAL_HEAD);
+    expect(h.localBodies).toHaveLength(1);
+  });
+});
+
+describe("an automated review whose channel lost a warning", () => {
+  it("a warning the channel lost still reaches the posted comment", async () => {
+    const runCli = h.realRunCliStream;
+    const runAgent = h.realRunAgentReview;
+    if (!runCli || !runAgent)
+      throw new Error("the real runs were not captured");
+    vi.mocked(runCliStream).mockImplementation(runCli as typeof runCliStream);
+    vi.mocked(runAgentReview).mockImplementation(
+      runAgent as typeof runAgentReview,
+    );
+    // The channel delivers nothing; the command returns the terminal and the
+    // notice it sent.
+    h.agentReviewReply = {
+      terminal: {
+        kind: "done",
+        text: "Looks good.",
+        isError: false,
+        costUsd: null,
+      },
+      notices: [FIRST],
+    };
+    vi.useFakeTimers();
+    try {
+      runRemote("/r-lost-warning");
+      await vi.waitFor(() => expect(h.commands).toContain("agent_review"));
+      await vi.advanceTimersByTimeAsync(CHANNEL_TERMINAL_WAIT_MS);
+      await settled();
+      await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
+    } finally {
+      vi.useRealTimers();
+      h.agentReviewReply = null;
+    }
+    const lines = remoteBody()
+      .split("\n")
+      .filter((l) => l.includes(REVIEWER_WARNINGS_LEAD));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(FIRST);
+    expect(toast.warning).toHaveBeenCalledWith(
+      "AI review posted on #12 with warnings",
+    );
+    expect(savedRecord().notices).toEqual([FIRST]);
   });
 });
 

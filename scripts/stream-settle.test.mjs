@@ -323,3 +323,108 @@ test("gate: the latch is set before a throwing consumer runs", async () => {
   await gate.finish(done(FINAL));
   assert.equal(delivered.length, 1);
 });
+
+const notice = (text, code = "agyToolBlocked") => ({
+  kind: "notice",
+  code,
+  text,
+});
+const recovered = (text) =>
+  notice(text, settleModule.RETURNED_NOTICE_CODE ?? "missing-export");
+
+/** A gate with a short bound, recording every delivered event. */
+function recordingGate(boundMs = 20) {
+  const delivered = [];
+  const gate = settleModule.createChannelGate({
+    boundMs,
+    deliver: (event) => delivered.push(event),
+  });
+  return { gate, delivered };
+}
+
+test("gate: a replayed terminal is preceded by the returned notices the channel never delivered", async () => {
+  const { gate, delivered } = recordingGate();
+  gate.onMessage(delta("partial"));
+  const returned = done(FINAL);
+  await gate.finish(returned, ["First warning.", "Second warning."]);
+  assert.deepEqual(delivered, [
+    delta("partial"),
+    recovered("First warning."),
+    recovered("Second warning."),
+    returned,
+  ]);
+});
+
+test("gate: a notice the channel delivered is not delivered twice", async () => {
+  const { gate, delivered } = recordingGate();
+  gate.onMessage(notice("First warning."));
+  const returned = done(FINAL);
+  await gate.finish(returned, ["First warning.", "Second warning."]);
+  assert.deepEqual(delivered, [
+    notice("First warning."),
+    recovered("Second warning."),
+    returned,
+  ]);
+});
+
+test("gate: a repeated sentence is recovered once per missing copy", async () => {
+  const { gate, delivered } = recordingGate();
+  gate.onMessage(notice("Blocked a step."));
+  const returned = done(FINAL);
+  await gate.finish(returned, [
+    "Blocked a step.",
+    "Blocked a step.",
+    "Blocked a step.",
+  ]);
+  assert.deepEqual(delivered, [
+    notice("Blocked a step."),
+    recovered("Blocked a step."),
+    recovered("Blocked a step."),
+    returned,
+  ]);
+});
+
+test("gate: a channel terminal inside the bound recovers nothing", async () => {
+  const { gate, delivered } = recordingGate(10_000);
+  const finished = gate.finish(done(FINAL), ["First warning."]);
+  await tick();
+  const channelDone = done(FINAL);
+  gate.onMessage(channelDone);
+  await finished;
+  assert.deepEqual(delivered, [channelDone]);
+});
+
+test("gate: a channel terminal delivered before the return recovers nothing", async () => {
+  const { gate, delivered } = recordingGate(10_000);
+  const channelDone = done(FINAL);
+  gate.onMessage(channelDone);
+  await gate.finish(done(FINAL), ["First warning."]);
+  assert.deepEqual(delivered, [channelDone]);
+});
+
+test("gate: a null return recovers nothing", async () => {
+  const { gate, delivered } = recordingGate();
+  gate.onMessage(delta("partial"));
+  await gate.finish(null, ["First warning."]);
+  // Past the bound: no late replay delivers the notice either.
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(delivered, [delta("partial")]);
+});
+
+test("gate: a consumer that throws on a recovered notice still gets the terminal", async () => {
+  const delivered = [];
+  const gate = settleModule.createChannelGate({
+    boundMs: 20,
+    deliver: (event) => {
+      delivered.push(event);
+      if (event.kind === "notice") throw new Error("consumer bug");
+    },
+  });
+  const returned = done(FINAL);
+  await gate.finish(returned, ["First warning.", "Second warning."]);
+  assert.deepEqual(delivered, [
+    recovered("First warning."),
+    recovered("Second warning."),
+    returned,
+  ]);
+});

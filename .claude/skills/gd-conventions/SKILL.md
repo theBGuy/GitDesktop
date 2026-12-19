@@ -2334,14 +2334,28 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `replaceNativeSession` a run-local flag that lets the next `nativeSession`
   of that run replace the stored id under the store's ownership gate, while
   the notice alone never drops the id. The conversation-id token is opaque and
-  never parsed. A review run takes notices through `streamAi`'s `onNotice`,
-  which forwards only a notice whose `noticeEffect` note is non-null; the
+  never parsed. A review run takes notices through `onNotice`, the panel's
+  through `streamAi` and an automated review's through `runCliStream`
+  (`src/lib/automations/runner.ts`); either forwards only a notice whose
+  `noticeEffect` note is non-null. The `agent_review` command also returns the
+  run's notices beside its terminal, and `runAgentReview` passes them to the
+  channel gate's `finish`, which first delivers any the channel did not when
+  it replays a returned terminal (`src/lib/ai/stream-settle.ts`). The
   review store keeps the distinct sentences as `ReviewEntry.notices`
   (`src/lib/stores/reviews.ts`), saves them with a completed review
   (`PersistedReview.notices`, read through `reviewNotices`), and the panel and
   Previous reviews render them through `ReviewNotices`
   (`src/features/pulls/ReviewHistory.tsx`) as warning paragraphs above the
-  review text, never in the posted body.
+  review text; a manual post (the panel or Previous reviews) leaves them out of
+  the body, and an automated post carries them on one `Reviewer warnings:`
+  line, written by `buildAiCommentBody` (`src/lib/ai/comment-branding.ts`).
+- **Review reads the repository** — review preparation and the head
+  requirement read the effective repository access, `cliReadsRepo`
+  (`src/lib/ai/stream.ts`: the user's `cliRepoAware` or the agent's
+  `ALWAYS_READS_REPO`), never `cliRepoAware` alone (the prompt and the
+  AI-ignore filter still follow the setting alone); a review caller opts into
+  the head requirement with `requireHead`, and a run that reads the repository
+  with no head stops with `REVIEW_HEAD_UNKNOWN` before anything is spawned.
 - **Per-agent capabilities** — a new difference between agents is gated on a
   capability `Record` in `src/lib/ai/agent-capabilities.ts`, total over
   `AgentKind`, in place of a list of agent names or a `!== "codex"` test (the

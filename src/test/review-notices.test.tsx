@@ -1,6 +1,10 @@
 import { renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { type ReviewEvent, runAgentReview } from "@/lib/ai/agent";
+import {
+  CHANNEL_TERMINAL_WAIT_MS,
+  type ReviewEvent,
+  runAgentReview,
+} from "@/lib/ai/agent";
 import type { AiSettings } from "@/lib/ai/types";
 import { saveReview } from "@/lib/pulls/reviews-history";
 import {
@@ -11,7 +15,30 @@ import {
   startReview,
   useReviewRun,
 } from "@/lib/stores/reviews";
+import { invoke } from "@/lib/tauri/invoke";
 
+/** What the mocked `agent_review` command answers, when a case sets it. */
+const h = vi.hoisted(() => ({
+  agentReviewReply: null as unknown,
+}));
+
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  Channel: class {
+    onmessage: (message: unknown) => void = () => undefined;
+  },
+}));
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/tauri/invoke")>();
+  return {
+    ...real,
+    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "agent_review"
+        ? Promise.resolve(h.agentReviewReply)
+        : real.invoke(cmd, args),
+    ),
+  };
+});
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
   runAgentReview: vi.fn(),
@@ -149,5 +176,33 @@ describe("a review's notices", () => {
     const saved = await reviewWith([{ kind: "delta", text: TEXT }, done]);
     expect(entry().notices).toEqual([]);
     expect(saved).not.toHaveProperty("notices");
+  });
+
+  it("a warning the channel lost still reaches the panel and the saved review", async () => {
+    const real =
+      await vi.importActual<typeof import("@/lib/ai/agent")>("@/lib/ai/agent");
+    vi.mocked(runAgentReview).mockImplementationOnce(real.runAgentReview);
+    // The channel delivers nothing; the command returns the terminal and the
+    // notice it sent.
+    h.agentReviewReply = { terminal: done, notices: [BLOCKED] };
+    vi.mocked(saveReview).mockClear();
+    vi.useFakeTimers();
+    try {
+      const run = startReview(target, "t", ai, "general", context);
+      await vi.waitFor(() =>
+        expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
+          "agent_review",
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(CHANNEL_TERMINAL_WAIT_MS);
+      await run;
+    } finally {
+      vi.useRealTimers();
+      h.agentReviewReply = null;
+    }
+    expect(entry().phase).toBe("done");
+    expect(entry().notices).toEqual([BLOCKED]);
+    expect(saveReview).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(saveReview).mock.calls[0][1].notices).toEqual([BLOCKED]);
   });
 });

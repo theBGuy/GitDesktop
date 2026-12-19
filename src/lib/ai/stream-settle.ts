@@ -21,9 +21,34 @@ export interface ChannelGateOptions {
 export interface ChannelGate {
   /** The channel's `onmessage`. */
   onMessage: (event: ReviewEvent) => void;
-  /** Feeds the command's return value. Settles once a terminal has reached
+  /** Feeds the command's return value: its terminal and the text of every
+   *  notice the run sent, in send order. Settles once a terminal has reached
    *  `deliver`, or at once for a `null` (cancelled) return. */
-  finish: (returned: ReviewEvent | null) => Promise<void>;
+  finish: (
+    returned: ReviewEvent | null,
+    notices?: readonly string[],
+  ) => Promise<void>;
+}
+
+/** The code a notice recovered from the command's return carries: the return
+ *  holds text only, and `noticeEffect` shows an unknown code's text and changes
+ *  nothing else. */
+export const RETURNED_NOTICE_CODE = "returned";
+
+/** The returned texts left after removing, one for one, those the channel
+ *  delivered; a sentence can legitimately repeat, so this is a multiset match. */
+function undelivered(
+  returned: readonly string[],
+  delivered: readonly string[],
+): string[] {
+  const owed = new Map<string, number>();
+  for (const text of delivered) owed.set(text, (owed.get(text) ?? 0) + 1);
+  return returned.filter((text) => {
+    const left = owed.get(text) ?? 0;
+    if (left === 0) return true;
+    owed.set(text, left - 1);
+    return false;
+  });
 }
 
 /**
@@ -33,12 +58,18 @@ export interface ChannelGate {
  * channel's copy (a lost large-payload fetch leaves an index gap that never
  * fills), then is replayed. The latch is set before `deliver` runs, so a
  * throwing consumer can't earn a second terminal.
+ *
+ * The channel delivers by index and holds everything behind a gap, so a
+ * delivered channel terminal means every earlier event was delivered: a notice
+ * can be missing only at a replay, which therefore first delivers each returned
+ * notice the channel did not.
  */
 export function createChannelGate({
   deliver,
   boundMs,
 }: ChannelGateOptions): ChannelGate {
   let sawTerminal = false;
+  const channelNotices: string[] = [];
   let waiting: {
     timer: ReturnType<typeof setTimeout>;
     release: () => void;
@@ -54,17 +85,32 @@ export function createChannelGate({
       pending?.release();
     }
   };
+  const replay = (returned: ReviewEvent, notices: readonly string[]) => {
+    for (const text of undelivered(notices, channelNotices)) {
+      try {
+        deliver({ kind: "notice", code: RETURNED_NOTICE_CODE, text });
+      } catch {
+        // A consumer that throws on a recovered notice must not cost the run
+        // its terminal, so the throw is dropped here.
+      }
+    }
+    deliverTerminal(returned);
+  };
   return {
     onMessage: (event) => {
       if (sawTerminal) return;
-      if (isTerminal(event)) deliverTerminal(event);
-      else deliver(event);
+      if (isTerminal(event)) {
+        deliverTerminal(event);
+        return;
+      }
+      if (event.kind === "notice") channelNotices.push(event.text);
+      deliver(event);
     },
-    finish: (returned) => {
+    finish: (returned, notices = []) => {
       if (returned === null || sawTerminal) return Promise.resolve();
       return new Promise<void>((release) => {
         waiting = {
-          timer: setTimeout(() => deliverTerminal(returned), boundMs),
+          timer: setTimeout(() => replay(returned, notices), boundMs),
           release,
         };
       });

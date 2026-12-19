@@ -601,7 +601,7 @@ const DISPATCHES = [
     fn: "agent_review",
     call: "opencode2_review",
     head: "if kind == AgentKind::Opencode { if let (crate::opencode2::Cli::V2(version), identity) = opencode_cli(&binary).await? { return Box::pin(opencode2_review(",
-    tail: ")) .await; } }",
+    tail: ")) .await .map(|terminal| recorder.outcome(terminal)); } }",
     after: [["let binary = resolve(", /\blet\s+binary\s*=\s*resolve\s*\(/]],
     before: ["let self_mcp_wanted", /\blet\s+self_mcp_wanted\b/],
   },
@@ -2151,8 +2151,8 @@ test("P15: pinned parameters, env vectors and self_names admit no ordinary edit"
     [
       "review spawn env &[]",
       swap(
-        "        &extra_env,\n        &on_event,",
-        "        &[],\n        &on_event,",
+        "        &extra_env,\n        on_event,",
+        "        &[],\n        on_event,",
       ),
       [
         "agent_review must spawn stream_agent with &extra_env, got &[]",
@@ -3114,8 +3114,8 @@ test("N5: each pin comes from its own entry function's parameters", () => {
     [
       "a mut parameter",
       uniqueSwap(
-        "    repo_aware: bool,\n    mcp_self: bool,\n    timeout_secs: Option<u64>,\n    timeout_configurable: Option<bool>,\n    review_id: String,\n    on_event: Channel<ReviewEvent>,\n) -> AppResult<Option<ReviewEvent>> {\n    let self_specs",
-        "    mut repo_aware: bool,\n    mcp_self: bool,\n    timeout_secs: Option<u64>,\n    timeout_configurable: Option<bool>,\n    review_id: String,\n    on_event: Channel<ReviewEvent>,\n) -> AppResult<Option<ReviewEvent>> {\n    let self_specs",
+        "    repo_aware: bool,\n    mcp_self: bool,\n    timeout_secs: Option<u64>,\n    timeout_configurable: Option<bool>,\n    review_id: String,\n    on_event: &dyn EventSink,\n) -> AppResult<Option<ReviewEvent>> {\n    let self_specs",
+        "    mut repo_aware: bool,\n    mcp_self: bool,\n    timeout_secs: Option<u64>,\n    timeout_configurable: Option<bool>,\n    review_id: String,\n    on_event: &dyn EventSink,\n) -> AppResult<Option<ReviewEvent>> {\n    let self_specs",
       ),
       ["opencode2_review must declare repo_aware without mut"],
     ],

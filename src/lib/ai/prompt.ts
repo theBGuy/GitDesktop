@@ -774,16 +774,57 @@ ${capBody(global, 4_000)}`);
   return parts.join("\n\n");
 }
 
+type ReviewToolKind = "mcp" | "http";
+
+/** `diff_refs`'s two parameter names per tool surface: they differ between the MCP
+ *  tool and the HTTP tool, and a reader passing the wrong name gets no diff. */
+const DIFF_REFS_PARAMS: Record<ReviewToolKind, readonly [string, string]> = {
+  mcp: ["base", "head"],
+  http: ["from", "to"],
+};
+
+/** `diff_refs`'s arguments for a local review's own diff, spelled for `kind`. */
+function diffRefsArgs(
+  kind: ReviewToolKind,
+  range: { from: string; to: string },
+): string {
+  const [first, second] = DIFF_REFS_PARAMS[kind];
+  return `${first} \`${range.from}\`, ${second} \`${range.to}\``;
+}
+
+/** Which tool surface a review reads through, if any; MCP wins when both are set. */
+function reviewToolKind(agentic: {
+  mcpTools: boolean;
+  httpTools?: boolean;
+}): ReviewToolKind | null {
+  if (agentic.mcpTools) return "mcp";
+  if (agentic.httpTools) return "http";
+  return null;
+}
+
+/** The local-PR clause's closing words: the `diff_refs` call that returns this
+ *  review's diff when the fork point was read, else nothing. Both tools cut a large
+ *  diff, so the clause never promises the whole one. */
+function localRangeTail(
+  kind: ReviewToolKind,
+  range: { from?: string; to: string } | undefined,
+): string {
+  if (!range?.from) return "";
+  return `; \`diff_refs\` with ${diffRefsArgs(kind, { from: range.from, to: range.to })} returns this review's diff, which the tool cuts when it is large`;
+}
+
 /** Appended to the review system prompt for a CLI repo-aware (agentic) run, where
  *  the reviewer isn't limited to the prompt's diff: the PR's files are on disk and
  *  (usually) GitDesktop's read-only MCP tools are attached. Tells the agent to USE
- *  them to verify findings and close any truncation gap, while the diff stays the
- *  review scope and tool output stays DATA. Content flexes on what the run has. */
+ *  them to verify findings and to cover a truncation gap as far as they reach, while
+ *  the diff stays the review scope and tool output stays DATA. Content flexes on what
+ *  the run has. */
 function agenticReviewClause(agentic: {
   filesOnDisk: boolean;
   mcpTools: boolean;
   httpTools?: boolean;
   prNumber?: string;
+  diffRange?: { from?: string; to: string };
 }): string {
   const parts: string[] = [
     "\n\nThis review runs as an AGENT with tools, so you are NOT limited to the diff shown above — use your tools to VERIFY and gather context before you report or drop a finding.",
@@ -796,7 +837,7 @@ function agenticReviewClause(agentic: {
   if (agentic.mcpTools) {
     const prLine = agentic.prNumber
       ? `This pull request is #${agentic.prNumber} — pass that number to the PR tools (\`pull_request_diff\`, \`get_pull_request\`, \`list_pull_request_comments\`).`
-      : "This is a local PR, so the PR-number tools (`pull_request_diff`, `get_pull_request`, `list_pull_request_comments`) don't apply — rely on `read_file`, `blame`, `log`, and `diff_refs` instead.";
+      : `This is a local PR, so the PR-number tools (\`pull_request_diff\`, \`get_pull_request\`, \`list_pull_request_comments\`) don't apply — rely on \`read_file\`, \`blame\`, \`log\`, and \`diff_refs\` instead${localRangeTail("mcp", agentic.diffRange)}.`;
     parts.push(
       `You also have GitDesktop's read-only \`gitdesktop\` MCP tools: \`pull_request_diff\` (the FULL diff, beyond any truncation in the prompt), \`get_pull_request\` and \`list_pull_request_comments\` (the PR's metadata and the human/bot discussion), \`read_file\` (any path at any ref), \`blame\`, \`log\`, \`file_history\`, and \`diff_refs\`. ${prLine}`,
     );
@@ -808,7 +849,7 @@ function agenticReviewClause(agentic: {
       );
     } else {
       parts.push(
-        "You have GitDesktop's read-only review tools: `read_file` (read any repo file — it defaults to the PR head commit; pass `ref` to read elsewhere), `grep` (fixed-string search at the PR head), `log`, `file_history`, and `diff_refs`. This is a local PR, so there are no forge-PR tools — use these to read the head commit's files and history directly.",
+        `You have GitDesktop's read-only review tools: \`read_file\` (read any repo file — it defaults to the PR head commit; pass \`ref\` to read elsewhere), \`grep\` (fixed-string search at the PR head), \`log\`, \`file_history\`, and \`diff_refs\`. This is a local PR, so there are no forge-PR tools — use these to read the head commit's files and history directly${localRangeTail("http", agentic.diffRange)}.`,
       );
     }
   }
@@ -1098,42 +1139,65 @@ export function buildReviewPrompt(
       budgeted.omittedFiles.length > 0
         ? ` ${budgeted.omittedFiles.length} file(s) omitted: ${budgeted.omittedFiles.join(", ")}.`
         : "";
-    // An agentic reviewer that can close the gap (files it can read and/or a diff tool)
-    // is told to CLOSE it, not merely flag partial coverage — but only about the
-    // capabilities it actually has; with neither, fall back to the plain wording.
-    const canReadFiles = Boolean(input.agentic?.filesOnDisk);
+    // A reviewer is told to CLOSE the gap only when it has a tool that returns this
+    // review's diff; a reader of files alone cannot reconstruct a deleted file or
+    // removed lines, so it is told to report what it could not read instead.
+    const agentic = input.agentic;
+    const canReadFiles = Boolean(agentic?.filesOnDisk);
     // The backend names the repository by absolute path at the top of the prompt.
-    const canReadByPath = Boolean(input.agentic?.readsRepoByPath);
-    // An HTTP agentic run pulls the full diff via `pull_request_diff` (remote PR)
-    // or `diff_refs` (local PR); the MCP `pull_request_diff` covers the CLI case.
-    const httpTools = Boolean(input.agentic?.httpTools);
-    const hasPrNumber = Boolean(input.agentic?.prNumber);
-    const canPullDiff =
-      Boolean(input.agentic?.mcpTools) || (httpTools && hasPrNumber);
-    // An HTTP local PR has no `pull_request_diff` tool — `diff_refs` closes the gap.
-    const canDiffRefs = httpTools && !hasPrNumber;
-    if (canReadFiles || canReadByPath || canPullDiff || canDiffRefs) {
-      const pullSuffix = canPullDiff
-        ? " and/or pull the complete diff with the `pull_request_diff` tool"
+    const canReadByPath = Boolean(agentic?.readsRepoByPath);
+    const toolKind = agentic ? reviewToolKind(agentic) : null;
+    const range = agentic?.diffRange;
+    // `pull_request_diff` exists only for a numbered PR; a local review's own diff is
+    // `diff_refs` over the fork point and the head, so it needs the fork point read.
+    const diffTool = (() => {
+      switch (true) {
+        case toolKind === null:
+          return null;
+        case Boolean(agentic?.prNumber):
+          return "pull_request_diff";
+        case Boolean(range?.from):
+          return "diff_refs";
+        default:
+          return null;
+      }
+    })();
+    const refsArgs =
+      toolKind && range?.from
+        ? diffRefsArgs(toolKind, { from: range.from, to: range.to })
         : "";
+    if (canReadFiles || canReadByPath || toolKind !== null) {
+      const diffSuffix = (() => {
+        switch (diffTool) {
+          case "pull_request_diff":
+            return " and/or pull the complete diff with the `pull_request_diff` tool";
+          case "diff_refs":
+            return ` and/or pull the missing ranges with the \`diff_refs\` tool (${refsArgs})`;
+          default:
+            return "";
+        }
+      })();
       const instruction = (() => {
         switch (true) {
           case canReadFiles:
-            return `Read the omitted or clipped files directly in your working directory${pullSuffix} to review the changes in full.`;
+            return `Read the omitted or clipped files directly in your working directory${diffSuffix} to review the changes in full.`;
           case canReadByPath:
-            return `Read the full contents of the changed files by absolute path from the repository named at the top of this prompt${pullSuffix} to review the changes in full.`;
-          case canPullDiff:
+            return `Read the full contents of the changed files by absolute path from the repository named at the top of this prompt${diffSuffix} to review the changes in full.`;
+          case diffTool === "pull_request_diff":
             return "Pull the complete diff with the `pull_request_diff` tool to review the changes in full.";
+          case diffTool === "diff_refs":
+            return `Pull the missing ranges with the \`diff_refs\` tool (${refsArgs}) to review the changes in full.`;
+          // The HTTP `read_file` refuses a call with no `ref` when the run knows no
+          // head, so the rev is named whenever the run knows it.
+          case Boolean(range?.to):
+            return `Read the omitted or clipped files with the \`read_file\` tool, passing \`ref\` \`${range?.to}\`, to review the changes in full.`;
           default:
-            return "Pull the missing ranges with the `diff_refs` tool to review the changes in full.";
+            return "Read the omitted or clipped files with the `read_file` tool, passing the `ref` under review, to review the changes in full.";
         }
       })();
-      // Reading by path with no diff tool cannot reach a file the PR deleted (it
-      // is absent from the PR head), so only that case may report partial coverage.
-      const byPathOnly = canReadByPath && !canReadFiles && !canPullDiff;
-      const coverage = byPathOnly
-        ? "Coverage is your responsibility — read every changed file you can first, and report partial coverage for files you could not read (for example deleted ones) and for changes you cannot reconstruct from the PR-head files (removed lines, the original text of replaced lines), naming them."
-        : "Coverage is your responsibility — do not report partial coverage without first closing this gap.";
+      const coverage = diffTool
+        ? "Coverage is your responsibility — do not report partial coverage without first closing this gap."
+        : "Coverage is your responsibility — read every changed file you can first, and report partial coverage for files you could not read (for example deleted ones) and for changes you cannot reconstruct from the files at the reviewed commit (removed lines, the original text of replaced lines), naming them.";
       diffSection += `\n[diff truncated —${omitted} ${instruction} ${coverage}]`;
     } else {
       diffSection += `\n[diff truncated —${omitted} Review what is shown and note that coverage is partial.]`;

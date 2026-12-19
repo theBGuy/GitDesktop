@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentKind } from "@/lib/ai/agent";
 import {
+  ALWAYS_READS_REPO,
   CONTAINER_BLOCKED_FALLBACK,
   CONTAINER_BLOCKED_FALLBACK_IN_SETTINGS,
   CONTAINER_BLOCKED_REASON,
@@ -62,6 +63,13 @@ describe("agent capabilities", () => {
       copilot: false,
       opencode: false,
       antigravity: true,
+    });
+    expect(ALWAYS_READS_REPO).toEqual({
+      claude: false,
+      codex: true,
+      copilot: false,
+      opencode: false,
+      antigravity: false,
     });
     expect(VERSION_GATED).toEqual({
       claude: false,

@@ -155,14 +155,14 @@ describe("an automated agentic review's truncation note", () => {
     expectNoSelfMcpTool();
   });
 
-  it("a Claude review reads the files in its working directory", async () => {
+  it("a Claude review reads the files in its working directory and reports what it could not read", async () => {
     const prompt = await reviewPrompt({
       provider: "claude-cli",
       cliRepoAware: true,
     });
     expect(prompt).toContain(ON_DISK);
-    expect(prompt).toContain(CLOSE_GAP);
-    expect(prompt).not.toContain(BY_PATH);
+    expect(prompt).toContain(BY_PATH);
+    expect(prompt).not.toContain(CLOSE_GAP);
     expect(prompt).not.toContain(PLAIN);
     expectNoSelfMcpTool();
   });

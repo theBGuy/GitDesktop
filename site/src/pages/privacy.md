@@ -93,8 +93,9 @@ their own privacy policies, not ours:
   include paths, `includeIf` rules written with `~`, and the default global
   ignore file in your home folder). A commit the agent makes itself uses your
   default identity where such a rule would pick a work one; GitDesktop's own
-  turn commits are unaffected. Use absolute paths in your global Git config
-  for Antigravity sessions.
+  turn commits are unaffected. For Antigravity sessions, use absolute paths in
+  your global Git config, and set `core.excludesFile` to your ignore file's
+  absolute path if you rely on the default one.
 
 ## The gitdesktop.app website
 

@@ -1707,6 +1707,7 @@ export function LocalPrView({
             lens: "origin",
             // `ahead` (git log) is newest-first, so the head is the first entry.
             headSha: ahead[0]?.hash,
+            localRefs: { base: pr.base, head: pr.head },
             loadDiff: () =>
               gitBranchDiff(repoPath, pr.base, pr.head, 200000).then((d) => ({
                 text: d.text,

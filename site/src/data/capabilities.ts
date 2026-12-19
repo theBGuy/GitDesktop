@@ -1012,7 +1012,7 @@ export const capabilities: Capability[] = [
     group: "AI · generate & review",
     ai: true,
     label:
-      "AI ignore patterns — .gitignore syntax, keeping chosen files out of generation and non-agentic reviews",
+      "AI ignore patterns — .gitignore syntax, keeping chosen files out of generation and non-agentic reviews (Codex reviews read the repository either way)",
   },
   {
     group: "AI · generate & review",

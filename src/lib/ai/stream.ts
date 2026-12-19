@@ -13,6 +13,7 @@ import {
   providerKind,
   runAgentReview,
 } from "./agent";
+import { ALWAYS_READS_REPO } from "./agent-capabilities";
 import { createAiClient, ModelRefusalError, runAgenticStream } from "./client";
 import { isCliProvider } from "./providers";
 import { type CliSettleOutcome, createCliSettle } from "./stream-settle";
@@ -24,10 +25,15 @@ export interface CliStreamOpts {
   prompt: string;
   /** Working directory the CLI agent runs in (also its repo-aware root). */
   repoPath: string;
-  /** PR head SHA. When repo-aware and this isn't the active checkout, the agent
-   *  runs in a detached review worktree pinned at this commit, so it reads the PR's
-   *  files instead of the user's current branch. Released when the run settles. */
+  /** Commit under review. When the run reads the repository (`cliReadsRepo`) and
+   *  this isn't the active checkout, the agent runs in a detached review worktree
+   *  pinned at this commit, so it reads the reviewed files instead of the user's
+   *  current branch. Released when the run settles. */
   headSha?: string;
+  /** Review callers set this: a run that reads the repository with no `headSha`
+   *  stops before anything is prepared or spawned, instead of reading the live
+   *  checkout. Non-review callers omit it and run in `repoPath`. */
+  requireHead?: boolean;
   setText: (text: string) => void;
   setStatus: (status: string) => void;
   registerId: (id: string) => void;
@@ -72,6 +78,23 @@ export interface CliStreamOpts {
 export const REVIEW_HEAD_UNAVAILABLE =
   "Couldn't prepare the commit this review reads, so it didn't run.";
 
+/** Why a review that reads the repository stopped before it ran: no commit was
+ *  supplied and none could be read for it, so nothing was prepared. */
+export const REVIEW_HEAD_UNKNOWN =
+  "Couldn't tell which commit this review reads, so it didn't run.";
+
+/** Whether a CLI run reads the repository: the user's repository-access setting, or
+ *  an agent that always does. False for a provider with no agent kind. Decides review
+ *  preparation and the head requirement; what the backend is told stays the
+ *  setting alone. */
+export function cliReadsRepo(
+  ai: Pick<AiSettings, "provider" | "cliRepoAware">,
+): boolean {
+  const kind = providerKind(ai.provider);
+  if (!kind) return false;
+  return Boolean(ai.cliRepoAware) || ALWAYS_READS_REPO[kind];
+}
+
 /**
  * Drives one streaming agent-CLI run, accumulating deltas into `setText`.
  * Shared by the PR review, automated reviews, and (through useAiTextStream) the
@@ -85,6 +108,7 @@ export async function runCliStream({
   prompt,
   repoPath,
   headSha,
+  requireHead,
   setText,
   setStatus,
   registerId,
@@ -100,18 +124,24 @@ export async function runCliStream({
 }: CliStreamOpts): Promise<void> {
   const kind = providerKind(ai.provider);
   if (!kind) throw new Error(`Unsupported CLI provider: ${ai.provider}`);
+  const readsRepo = cliReadsRepo(ai);
+  // With no commit a reading run would take the live checkout's files as the
+  // reviewed ones, so a review stops before anything is prepared or spawned.
+  if (requireHead && readsRepo && !headSha) {
+    throw new Error(REVIEW_HEAD_UNKNOWN);
+  }
 
   const reviewId = crypto.randomUUID();
   registerId(reviewId);
 
-  // Repo-aware reviews read files from the working tree. When the PR head isn't
-  // the active checkout, run the agent in a detached review worktree pinned at that
-  // commit so it reads the PR's files, not the user's current branch. The backend
+  // A run that reads the repository, by the user's setting or because its agent
+  // always does, runs in a detached review worktree pinned at the reviewed commit,
+  // so it reads that commit's files, never the user's current branch. The backend
   // hands out one reused per-repo worktree, and a throwaway mint when another
   // review already holds it; null means the checkout is already at that commit.
   let cwd = repoPath;
   let worktree: string | null = null;
-  if (ai.cliRepoAware && headSha) {
+  if (readsRepo && headSha) {
     setStatus("Preparing review workspace…");
     // A remote PR head (fork / pushed elsewhere) may not be a local object, so
     // best-effort fetch it first; the worktree below is what must succeed.
@@ -119,8 +149,8 @@ export async function runCliStream({
     try {
       worktree = await gitReviewWorktree(repoPath, headSha);
     } catch (e) {
-      // The prompt already told the agent the files are at the PR head, so a run
-      // in the live checkout would review the wrong files: stop before any spawn.
+      // A run in the live checkout would read its files as the reviewed commit's,
+      // so stop before any spawn.
       const reason = presentError(e).summary.trim();
       throw new Error(
         reason
@@ -201,8 +231,10 @@ export interface StreamAiOpts {
   prompt: string;
   /** Working directory / repo root (CLI providers only). */
   repoPath: string;
-  /** PR head SHA for a CLI repo-aware worktree; omit for non-PR flows. */
+  /** Commit under review, for a CLI review worktree; omit for non-review flows. */
   headSha?: string;
+  /** Review callers set this; see `CliStreamOpts.requireHead`. CLI path only. */
+  requireHead?: boolean;
   /** Attach GitDesktop's own read-only MCP server to the run (reviews only); omitted by
    *  non-review callers (Debug with AI, generation). */
   mcpSelf?: boolean;
@@ -259,6 +291,7 @@ export async function streamAi({
   prompt,
   repoPath,
   headSha,
+  requireHead,
   mcpSelf,
   timeoutSecs,
   timeoutConfigurable,
@@ -282,6 +315,7 @@ export async function streamAi({
       prompt,
       repoPath,
       headSha,
+      requireHead,
       mcpSelf,
       timeoutSecs,
       timeoutConfigurable,

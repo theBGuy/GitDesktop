@@ -29,7 +29,7 @@ import { buildReviewPrompt } from "@/lib/ai/prompt";
 import { isCliProvider, isLocalProvider } from "@/lib/ai/providers";
 import { reviewEffortLevel } from "@/lib/ai/review-effort";
 import { reviewTimeoutSecs } from "@/lib/ai/review-timeout";
-import { runCliStream } from "@/lib/ai/stream";
+import { cliReadsRepo, runCliStream } from "@/lib/ai/stream";
 import { safeSlice } from "@/lib/ai/truncate";
 import type { AiSettings, PromptProvider, ReviewMode } from "@/lib/ai/types";
 import { presentError } from "@/lib/error-summary";
@@ -206,6 +206,27 @@ const CLAIM_HEARTBEAT_MS = 5 * 60 * 1000;
  *  stalled fetch never settles and its `finally` never runs. Stopping the heartbeat lets
  *  the claim age out so a second instance can recover the head. */
 const CLAIM_HEARTBEAT_MAX_BEATS = 30;
+
+/** The head of a PR event that carries none: a local PR's head branch tip, or a
+ *  remote PR's head from the action's origin-pinned PR read (the shared one when the
+ *  body plan started it). A failed read, or one that names no head, answers
+ *  undefined. */
+async function resolveEventHead(
+  event: PrAutomationEvent,
+  remoteNumber: number | undefined,
+  prView: ReturnType<typeof forgePrView> | undefined,
+): Promise<string | undefined> {
+  if (event.target.type === "local") {
+    const head = event.head;
+    return gitBranchTips(event.repoPath, [head])
+      .then((tips) => tipOf(tips, head))
+      .catch(() => undefined);
+  }
+  if (remoteNumber === undefined) return undefined;
+  return (prView ?? forgePrView(event.repoPath, remoteNumber, "origin"))
+    .then((pr) => prHeadSha(pr) || undefined)
+    .catch(() => undefined);
+}
 
 /** The store key for a PR target, used to look up its review-history records. */
 function targetRef(event: PrAutomationEvent): string {
@@ -1705,7 +1726,7 @@ async function generateReviewText(
   // Cancelled while the diff loaded — don't start the model.
   if (signal.aborted) return null;
   // An automated review is agentic only when the toggle is on AND the provider is
-  // a CLI one: `runCliStream` honors `cliRepoAware` with a detached worktree, but
+  // a CLI one: `runCliStream` gives a reading run a detached worktree, but
   // an automated HTTP review gets no MCP tools and no tool loop, so it can only
   // ever see the diff we hand it.
   const agenticRun = Boolean(ai.cliRepoAware) && isCliProvider(ai.provider);
@@ -1866,14 +1887,20 @@ async function generateReviewText(
       ? { body: "", bodyState: undefined }
       : reviewBody(event.body, fetchedBody);
 
-  // The commit an agentic CLI run reads its files at: the reviewed commit, or the
-  // PR head (a pr-sync's full oid when the poll abbreviated it).
-  const cliHeadSha =
+  // The commit a CLI run that reads the repository reads its files at: the
+  // reviewed commit, or the PR head (a pr-sync's full oid when the poll abbreviated
+  // it). Read here when the event carries none, and never written back to it, so a
+  // replayed event resolves again; a run still without one stops in the stream.
+  let cliHeadSha =
     event.kind === "commit"
       ? event.hash
       : event.kind === "pr-sync"
         ? (event.fetchHeadSha ?? event.headSha)
         : event.headSha;
+  if (!cliHeadSha && event.kind !== "commit" && cliReadsRepo(ai)) {
+    cliHeadSha = await resolveEventHead(event, remoteNumber, prView);
+    if (signal.aborted) return null;
+  }
   // What the agentic run can do, from the same capability tables the interactive
   // review reads. An automated run attaches no MCP tools and no HTTP tool loop.
   const kind = providerKind(ai.provider);
@@ -1935,6 +1962,7 @@ async function generateReviewText(
       // Read the reviewed commit / PR-head's files in a worktree, not whatever
       // branch happens to be checked out.
       headSha: cliHeadSha,
+      requireHead: true,
       // The user's Review-timeout override (null = the backend's tier defaults).
       timeoutSecs: reviewTimeoutSecs(appSettings.reviewTimeout),
       timeoutConfigurable: true,

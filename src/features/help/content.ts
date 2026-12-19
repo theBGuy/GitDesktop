@@ -3187,21 +3187,26 @@ once per repository: a single review workspace is shared by all of that reposito
 worktrees and re-pointed at each new commit, so "Preparing review workspace…" is
 near-instant after the first review (a second review running at the same time in
 the same repository prepares its own temporary workspace). A workspace left untouched for about a
-week is reclaimed on startup, and the next review builds a fresh one. If the pull
-request's head commit can't be prepared, the review stops with a message instead of
-reviewing another checkout.
+week is reclaimed on startup, and the next review builds a fresh one. If GitDesktop
+can't tell which commit a review reads, or can't prepare it, the review stops with a
+message before the agent starts instead of reviewing another checkout; an automated
+review then posts nothing and is recorded as failed. For a local pull request whose
+head commit isn't known yet, the workspace is prepared at its head branch's current tip.
 Either way it's **read-only end to end** — only read tools exist in the loop, so the
 reviewer can explore but never modify — and the status line shows what it's reading as it
 goes. An agentic review reads your repository directly, so your **AI ignore patterns**
-don't limit what it sees — turning it on widens what the reviewer can reach, not just how
-deeply it looks. When a review's diff outgrows the prompt budget, the panel offers one
-click to turn on agentic review, which lets the reviewer read the changed files directly.
+don't limit what it sees. Turning agentic review on widens what a reviewer can reach, not
+just how deeply it looks (Codex reads the repository either way). When a review's diff
+outgrows the prompt budget, the panel offers one click to turn on agentic review, which
+lets the reviewer read the changed files directly.
 A couple of caveats: each tool step is an extra model call, so agentic runs are slower
 and pricier than a one-shot review; and small local models (some Ollama models) may not
 support tool calling — the review fails with a clear message suggesting you turn agentic
-off or pick another model. (Codex reviews already explore the repo on their own but can't
-attach the GitDesktop tools, so they get the file-exploration framing without the PR
-tools.) An agentic **Antigravity** review gets no GitDesktop tools either: it runs from
+off or pick another model. (Codex reviews read the repository whether or not agentic
+review is on: the reviewed commit, checked out for them when your checkout is at
+another commit. They can't attach the GitDesktop tools, so with agentic review on they
+get the file-exploration framing without the PR tools.)
+An agentic **Antigravity** review gets no GitDesktop tools either: it runs from
 an empty folder outside your repository and reads the repository's files by path, and
 can read any other file your user account can read the same way, without editing files,
 running commands or opening web pages; web search stays available to it. When an
@@ -4850,8 +4855,9 @@ your global Git config through, but settings in it that start from your home fol
 don't apply to Git commands the agent runs itself (\`~/\` include paths, \`includeIf\`
 rules written with \`~\`, and the default global ignore file in your home folder). A
 commit the agent makes itself uses your default identity where such a rule would pick a
-work one; GitDesktop's own turn commits are unaffected. Use absolute paths in your global
-Git config for Antigravity sessions.
+work one; GitDesktop's own turn commits are unaffected. For Antigravity sessions, use
+absolute paths in your global Git config, and set \`core.excludesFile\` to your ignore
+file's absolute path if you rely on the default one.
 
 **The session terminal.** The session's terminal ({{kbd:agent-toggle-terminal}}) is a real
 shell in its worktree, or inside its container. It keeps running, with its output, while you
@@ -4997,7 +5003,7 @@ runs and a toast tells you when the description is ready; **View** reopens it on
 - **AI-ignore patterns** keep sensitive or noisy files (lockfiles, vendored folders) out
   of the AI's context while still committing them normally — global in Settings, or
   per-repo via \`.gitdesktop/aiignore\`. A model that reads your repository itself isn't
-  limited by them — that's what **Agentic review** on a pull request turns on (see
+  limited by them — like every Codex review, or one with **Agentic review** on (see
   *Pull requests*). They're \`.gitignore\` patterns: \`secrets.env\` hides that file at
   any depth, \`/secrets.env\` only the copy at the repo root, \`node_modules\` or
   \`vendor/\` a folder wherever it sits, and \`docs/*.log\` just that folder's logs. A

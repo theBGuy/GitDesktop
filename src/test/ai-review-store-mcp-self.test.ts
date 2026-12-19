@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { streamAi } from "@/lib/ai/stream";
 import type { AiProviderId, AiSettings } from "@/lib/ai/types";
+import { gitMergeBase } from "@/lib/git/api";
 import {
   type ReviewContext,
   type ReviewTarget,
@@ -20,6 +21,7 @@ vi.mock("@/lib/git/api", () => ({
   gitRemoveWorktree: async () => undefined,
   gitReviewWorktree: async () => undefined,
   forgePrExternalReviews: async () => [],
+  gitMergeBase: vi.fn(),
   readRepoInstructions: async () => null,
 }));
 vi.mock("@/lib/settings/api", () => ({
@@ -149,7 +151,7 @@ const truncatedContext: ReviewContext = {
 const PARTIAL_LINE =
   "[diff truncated — Review what is shown and note that coverage is partial.]";
 const BY_PATH_LINE =
-  "[diff truncated — Read the full contents of the changed files by absolute path from the repository named at the top of this prompt to review the changes in full. Coverage is your responsibility — read every changed file you can first, and report partial coverage for files you could not read (for example deleted ones) and for changes you cannot reconstruct from the PR-head files (removed lines, the original text of replaced lines), naming them.]";
+  "[diff truncated — Read the full contents of the changed files by absolute path from the repository named at the top of this prompt to review the changes in full. Coverage is your responsibility — read every changed file you can first, and report partial coverage for files you could not read (for example deleted ones) and for changes you cannot reconstruct from the files at the reviewed commit (removed lines, the original text of replaced lines), naming them.]";
 const ON_DISK_LINE =
   "[diff truncated — Read the omitted or clipped files directly in your working directory and/or pull the complete diff with the `pull_request_diff` tool to review the changes in full. Coverage is your responsibility — do not report partial coverage without first closing this gap.]";
 
@@ -174,9 +176,86 @@ describe("a truncated diff's coverage line", () => {
     expect(prompt).not.toContain(BY_PATH_LINE);
   });
 
+  it("a Codex review with repository access off keeps the non-agentic prompt", async () => {
+    const { system, prompt } = await reviewRun(
+      "codex-cli",
+      false,
+      truncatedContext,
+    );
+    expect(system).not.toContain(FILES_LINE);
+    expect(prompt).toContain(PARTIAL_LINE);
+  });
+
   it("keeps the working-directory line for an agentic Claude review", async () => {
     const { prompt } = await reviewRun("claude-cli", true, truncatedContext);
     expect(prompt).toContain(ON_DISK_LINE);
     expect(prompt).not.toContain(BY_PATH_LINE);
+  });
+});
+
+const localTarget: ReviewTarget = {
+  kind: "local",
+  repoPath: "/r",
+  repoName: "r",
+  lens: "origin",
+  ref: "local-pr-1",
+};
+const localContext: ReviewContext = {
+  ...truncatedContext,
+  localRefs: { base: "main", head: "feature" },
+};
+const FORK = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
+const REPORT_COVERAGE =
+  "Coverage is your responsibility — read every changed file you can first, and report partial coverage for files you could not read (for example deleted ones) and for changes you cannot reconstruct from the files at the reviewed commit (removed lines, the original text of replaced lines), naming them.";
+
+const FALLBACK_NOTE = `[diff truncated — Read the omitted or clipped files directly in your working directory to review the changes in full. ${REPORT_COVERAGE}]`;
+
+/** The truncation note of one agentic Claude review of a local pull request. */
+async function localTruncationNote(): Promise<string> {
+  vi.mocked(streamAi).mockClear();
+  resetReview(reviewKey(localTarget));
+  const ai = {
+    provider: "claude-cli",
+    model: "",
+    cliRepoAware: true,
+  } as AiSettings;
+  await startReview(localTarget, "t", ai, "general", localContext);
+  expect(streamAi).toHaveBeenCalledTimes(1);
+  const { prompt } = vi.mocked(streamAi).mock.calls[0][0];
+  const start = prompt.indexOf("[diff truncated —");
+  expect(start).toBeGreaterThanOrEqual(0);
+  return prompt.slice(start, prompt.indexOf("]", start) + 1);
+}
+
+describe("a local pull request's truncated diff", () => {
+  // A hook that returns a function has it called as cleanup, so the reset returns nothing.
+  beforeEach(() => {
+    vi.mocked(gitMergeBase).mockReset();
+  });
+
+  it("names diff_refs over the fork point and the head", async () => {
+    vi.mocked(gitMergeBase).mockResolvedValue({
+      mergeBase: FORK,
+      compareRev: "refs/heads/feature",
+    });
+    const note = await localTruncationNote();
+    expect(gitMergeBase).toHaveBeenCalledWith("/r", "main", "feature");
+    expect(note).toContain(
+      `pull the missing ranges with the \`diff_refs\` tool (base \`${FORK}\`, head \`${context.headSha}\`)`,
+    );
+    expect(note).not.toContain("pull_request_diff");
+  });
+
+  it("has the reader report what it could not read when the fork-point read fails", async () => {
+    vi.mocked(gitMergeBase).mockRejectedValue(new Error("no base"));
+    expect(await localTruncationNote()).toBe(FALLBACK_NOTE);
+  });
+
+  it("has the reader report what it could not read when the fork point is empty", async () => {
+    vi.mocked(gitMergeBase).mockResolvedValue({
+      mergeBase: "",
+      compareRev: "",
+    });
+    expect(await localTruncationNote()).toBe(FALLBACK_NOTE);
   });
 });

@@ -285,5 +285,10 @@ export interface ReviewPromptInput {
     httpTools?: boolean;
     /** Forge PR number for the MCP PR tools — remote PRs only. */
     prNumber?: string;
+    /** A local review's revs: `to` is the rev its head is read at, `from` the fork
+     *  point when it was read. Together they are the pair `diff_refs` takes for this
+     *  review's own diff; `to` alone is the `ref` a tool-only reader passes to
+     *  `read_file`. */
+    diffRange?: { from?: string; to: string };
   };
 }

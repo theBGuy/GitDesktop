@@ -32,8 +32,20 @@ function sentArgs(): Record<string, unknown> {
 
 beforeEach(() => {
   vi.mocked(invoke).mockReset();
-  // A cancelled run's null return settles the adapter at once.
-  vi.mocked(invoke).mockResolvedValue(null);
+  // A cancelled run's null terminal settles the adapter at once.
+  vi.mocked(invoke).mockResolvedValue({ terminal: null, notices: [] });
+});
+
+describe("runAgentReview reads the command's reply", () => {
+  it("a reply with no terminal reads as a run that returned none", async () => {
+    for (const reply of [undefined, "done", { notices: [] }]) {
+      vi.mocked(invoke).mockReset();
+      vi.mocked(invoke).mockResolvedValue(reply);
+      const onEvent = vi.fn();
+      await expect(runAgentReview({ ...ARGS, onEvent })).resolves.toBeNull();
+      expect(onEvent).not.toHaveBeenCalled();
+    }
+  });
 });
 
 describe("runAgentReview forwards whole-answer mode to the backend", () => {

@@ -37,7 +37,7 @@ import { isLocalProvider } from "@/lib/ai/providers";
 import { reviewEffortLevel } from "@/lib/ai/review-effort";
 import { reviewTimeoutSecs } from "@/lib/ai/review-timeout";
 import { buildReviewTools } from "@/lib/ai/review-tools";
-import { streamAi } from "@/lib/ai/stream";
+import { cliReadsRepo, streamAi } from "@/lib/ai/stream";
 import type {
   AiSettings,
   PromptProvider,
@@ -47,9 +47,20 @@ import type {
 import { track } from "@/lib/analytics";
 import { createRunReads } from "@/lib/automations/run-reads";
 import { presentError } from "@/lib/error-summary";
-import { forgePrExternalReviews, readRepoInstructions } from "@/lib/git/api";
+import {
+  forgePrExternalReviews,
+  forgePrView,
+  gitBranchTips,
+  gitMergeBase,
+  readRepoInstructions,
+  tipOf,
+} from "@/lib/git/api";
 import { repoIdentity } from "@/lib/git/repo-identity";
-import type { DiffStatEntry, RemoteLens } from "@/lib/git/types";
+import {
+  type DiffStatEntry,
+  prHeadSha,
+  type RemoteLens,
+} from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
 import {
   reviewHistoryKey,
@@ -86,6 +97,9 @@ export interface ReviewContext {
   /** Current PR head SHA. Persisted with the review so the NEXT run can compute
    *  a "changes since" delta against it; absent for views that don't supply it. */
   headSha?: string;
+  /** A local PR's branch names; absent for remote PRs. A run that reads the
+   *  repository with no `headSha` reads the head branch's tip. */
+  localRefs?: { base: string; head: string };
   /** Lazily fetch the combined diff (only when a review is actually run). */
   loadDiff: () => Promise<{
     text: string;
@@ -452,6 +466,27 @@ function notifyReviewDone(
   }
 }
 
+/** The head of a PR whose view supplied none: a local PR's head branch tip, or a
+ *  numbered remote PR's head as the forge reports it under the view's lens. A
+ *  failed read, or one that names no head, answers undefined. */
+async function resolveMissingHead(
+  context: ReviewContext,
+  target: ReviewTarget,
+): Promise<string | undefined> {
+  const refs = context.localRefs;
+  if (refs) {
+    return gitBranchTips(context.repoPath, [refs.head])
+      .then((tips) => tipOf(tips, refs.head))
+      .catch(() => undefined);
+  }
+  if (target.kind === "remote" && /^\d+$/.test(target.ref)) {
+    return forgePrView(target.repoPath, Number(target.ref), context.lens)
+      .then((pr) => prHeadSha(pr) || undefined)
+      .catch(() => undefined);
+  }
+  return undefined;
+}
+
 /**
  * Starts an AI review (general or security) for a PR, keyed so the run is decoupled
  * from the view that triggered it: the run, its result, and its Cancel all survive
@@ -563,6 +598,9 @@ export async function startReview(
   // never reached the stream (there's no run to have timed the span of).
   let startedAtMs: number | undefined;
   let timedOut = false;
+  // The commit this run reads and records: the view's head, or the one resolved
+  // below for a run that reads the repository.
+  let runHead = context.headSha;
   try {
     if (control.cancelled) return;
     // Wall-clock start, stamped once the run leaves the queue — the queue wait is
@@ -634,6 +672,12 @@ export async function startReview(
       useReviewStore.getState().remove(key);
       return;
     }
+    // A run that reads the repository reads a commit; when the view supplied none it
+    // is read here, and a run still without one stops in the stream.
+    if (!runHead && cliReadsRepo(ai)) {
+      runHead = await resolveMissingHead(context, target);
+      if (control.cancelled) return;
+    }
     // Soft prior-review context (skipped when the user asked to ignore it). Runs
     // on a held slot after the diff loads — never during the queued wait.
     const prior: PriorContext = ignorePrior
@@ -644,7 +688,7 @@ export async function startReview(
           target.kind,
           target.ref,
           mode,
-          context.headSha,
+          runHead,
           excludePatterns,
         );
     if (control.cancelled) return;
@@ -698,7 +742,7 @@ export async function startReview(
         target.repoPath,
         target.kind,
         target.ref,
-        context.headSha,
+        runHead,
         ignoreExternal,
         context.provider,
         { budgetChars: budgetProfile.externalCharBudget, reviews },
@@ -759,22 +803,39 @@ export async function startReview(
     const kind = providerKind(ai.provider);
     const mcpTools = agenticRun && kind !== null && SELF_MCP_CAPABLE[kind];
     const httpTools = agenticRun && kind === null;
+    // A local review with tools is told its own revs: the head side needs no read,
+    // and the fork point is best-effort, left out when unread rather than guessed.
+    const localRefs = target.kind === "local" ? context.localRefs : undefined;
+    let diffRange: { from?: string; to: string } | undefined;
+    if (localRefs && (mcpTools || httpTools)) {
+      const mergeBase = await gitMergeBase(
+        context.repoPath,
+        localRefs.base,
+        localRefs.head,
+      )
+        .then((sides) => sides.mergeBase || undefined)
+        .catch(() => undefined);
+      if (control.cancelled) return;
+      diffRange = {
+        to: runHead || `refs/heads/${localRefs.head}`,
+        ...(mergeBase ? { from: mergeBase } : {}),
+      };
+    }
     const agentic = agenticRun
       ? {
-          filesOnDisk: Boolean(kind && context.headSha && FILES_ON_DISK[kind]),
-          readsRepoByPath: Boolean(
-            kind && context.headSha && READS_REPO_BY_PATH[kind],
-          ),
+          filesOnDisk: Boolean(kind && runHead && FILES_ON_DISK[kind]),
+          readsRepoByPath: Boolean(kind && runHead && READS_REPO_BY_PATH[kind]),
           mcpTools,
           httpTools,
           prNumber: target.kind === "remote" ? target.ref : undefined,
+          diffRange,
         }
       : undefined;
     // The native tool registry for an HTTP agentic run (empty otherwise).
     const reviewTools = httpTools
       ? buildReviewTools({
           repoPath: context.repoPath,
-          headSha: context.headSha,
+          headSha: runHead,
           prNumber:
             target.kind === "remote" && Number.isFinite(Number(target.ref))
               ? Number(target.ref)
@@ -819,7 +880,8 @@ export async function startReview(
       system,
       prompt,
       repoPath: context.repoPath,
-      headSha: context.headSha,
+      headSha: runHead,
+      requireHead: true,
       mcpSelf: mcpTools,
       timeoutSecs,
       timeoutConfigurable: true,
@@ -891,7 +953,7 @@ export async function startReview(
         // Empty when the view supplied no head (degenerate no-commits state);
         // the next run then routes to the safe "indeterminate" delta path and
         // self-heals once a later review records a real SHA.
-        headSha: context.headSha ?? "",
+        headSha: runHead ?? "",
         startedAt: startedAtMs,
         finishedAt: Date.now(),
       })
@@ -954,7 +1016,7 @@ export async function startReview(
           error: message,
           ...(timedOut ? { timedOut: true } : {}),
           ...(notices.length > 0 ? { notices } : {}),
-          headSha: context.headSha ?? "",
+          headSha: runHead ?? "",
           startedAt: startedAtMs,
           finishedAt: Date.now(),
         })
