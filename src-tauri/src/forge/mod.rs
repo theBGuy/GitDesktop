@@ -4513,7 +4513,8 @@ pub async fn forge_issue_set_milestone(
 
 /// The repo's labels for the label picker, behind the abstraction. GitHub lists them
 /// via GraphQL (each with a node id); GitLab lists project labels via `glab` (by name,
-/// no id). Used by both the issue and MR label pickers.
+/// no id). Both walk every page to the `USER_LIST_*` bound; a list cut there comes
+/// back unflagged. Used by both the issue and MR label pickers.
 #[tauri::command]
 pub async fn forge_repo_labels(
     repo_path: String,
@@ -4528,8 +4529,70 @@ pub async fn forge_repo_labels(
     }
 }
 
-/// Page size and page bound of the assignable-user and reviewer-candidate walks on
-/// GitHub and GitLab. Bitbucket's walk keeps `bitbucket::BB_MAX_PAGES`.
+/// A refused duplicate label create on either forge. It holds no user text: the
+/// frontend scans gh and glab messages for transport and rate-limit phrases, which a
+/// label name could hold.
+pub(crate) const LABEL_EXISTS: &str = "A label with that name already exists.";
+
+/// A label create's inputs, checked before any spawn: the name trimmed, required and
+/// free of commas, control characters and the Unicode line and paragraph separators
+/// (GitHub refuses a comma with no message, GitLab accepts a line break, and either
+/// would break a `Labels: a, b` line), the color exactly six ASCII hex digits without
+/// `#`, and a blank description dropped.
+pub(crate) fn label_create_input(
+    name: &str,
+    color: &str,
+    description: Option<&str>,
+) -> AppResult<(String, String, Option<String>)> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AppError::InvalidArgument("a label name is required".into()));
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, ',' | '\u{2028}' | '\u{2029}') || c.is_control())
+    {
+        return Err(AppError::InvalidArgument(
+            "a label name can't contain a comma, a line break or other control characters".into(),
+        ));
+    }
+    if color.len() != 6 || !color.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::InvalidArgument(
+            "a label color must be six hex digits, like d73a4a, without a leading #".into(),
+        ));
+    }
+    let description = description
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string);
+    Ok((name.to_string(), color.to_string(), description))
+}
+
+/// Create a label, behind the abstraction, and return it in `forge_repo_labels`' shape
+/// so the caller can add it to its list. GitHub creates on the repo the lens resolves
+/// to; GitLab has no lens.
+#[tauri::command]
+pub async fn forge_create_label(
+    repo_path: String,
+    name: String,
+    color: String,
+    description: Option<String>,
+    lens: Option<String>,
+) -> AppResult<crate::github::pr::RepoLabel> {
+    let (name, color, description) = label_create_input(&name, &color, description.as_deref())?;
+    match detect_non_github(&repo_path).await {
+        Some((Provider::GitLab, _)) => {
+            gitlab::create_label(&repo_path, &name, &color, description.as_deref()).await
+        }
+        Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
+            "Bitbucket labels aren't supported yet.".into(),
+        )),
+        _ => github::create_label(&repo_path, name, color, description, lens).await,
+    }
+}
+
+/// Page size and page bound of the assignable-user, reviewer-candidate and label walks
+/// on GitHub and GitLab. Bitbucket's walk keeps `bitbucket::BB_MAX_PAGES`.
 pub(crate) const USER_LIST_PAGE_SIZE: usize = 100;
 pub(crate) const USER_LIST_MAX_PAGES: usize = 10;
 pub(crate) const USER_LIST_CEILING: usize = USER_LIST_PAGE_SIZE * USER_LIST_MAX_PAGES;
@@ -4634,8 +4697,31 @@ pub async fn forge_edit_labels(
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
             "Bitbucket labels aren't supported yet.".into(),
         )),
-        _ => github::edit_labels(&repo_path, &labelable_id, add_ids, remove_ids).await,
+        _ => {
+            refuse_dropped_label_ids(&add_ids, &add_names, &remove_ids, &remove_names)?;
+            github::edit_labels(&repo_path, &labelable_id, add_ids, remove_ids).await
+        }
     }
+}
+
+pub(crate) const LABEL_ADD_IDS_MISSING: &str = "Some labels to add couldn't be matched to this repository's labels, so no labels were changed. Reload the labels and try again.";
+pub(crate) const LABEL_REMOVE_IDS_MISSING: &str = "Some labels to remove couldn't be matched to this repository's labels, so no labels were changed. Reload the labels and try again.";
+
+/// GitHub edits by node id, so a name the caller could not pair with an id would silently
+/// drop out of the edit: fewer ids than names on either side refuses the whole edit unsent.
+fn refuse_dropped_label_ids(
+    add_ids: &[String],
+    add_names: &[String],
+    remove_ids: &[String],
+    remove_names: &[String],
+) -> AppResult<()> {
+    if add_ids.len() < add_names.len() {
+        return Err(AppError::InvalidArgument(LABEL_ADD_IDS_MISSING.into()));
+    }
+    if remove_ids.len() < remove_names.len() {
+        return Err(AppError::InvalidArgument(LABEL_REMOVE_IDS_MISSING.into()));
+    }
+    Ok(())
 }
 
 /// Set an issue's assignees (the full desired set, by login), behind the abstraction.
@@ -6280,6 +6366,132 @@ pub(crate) async fn forge_pr_create_with_attachments(
 mod tests {
     use super::*;
     use crate::source_scan::{appended, flips, holds, open_text, spliced, Kind, Node, Scan};
+
+    #[test]
+    fn a_github_label_edit_refuses_names_without_ids() {
+        let v = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let (one, none) = (v(&["LA_1"]), v(&[]));
+        let names = v(&["bug"]);
+        let refusal =
+            |add_ids: &[String], add: &[String], remove_ids: &[String], remove: &[String]| {
+                match refuse_dropped_label_ids(add_ids, add, remove_ids, remove) {
+                    Ok(()) => None,
+                    Err(AppError::InvalidArgument(m)) => Some(m),
+                    Err(other) => panic!("{other:?}"),
+                }
+            };
+        assert_eq!(refusal(&one, &names, &one, &names), None, "all equal");
+        assert_eq!(refusal(&none, &none, &none, &none), None, "empty");
+        assert_eq!(
+            refusal(&v(&["a", "b"]), &names, &v(&["c", "d"]), &names),
+            None,
+            "more ids than names"
+        );
+        let add = Some(LABEL_ADD_IDS_MISSING.to_string());
+        let remove = Some(LABEL_REMOVE_IDS_MISSING.to_string());
+        assert_eq!(refusal(&none, &names, &one, &names), add, "add short");
+        assert_eq!(refusal(&one, &names, &none, &names), remove, "remove short");
+        assert_eq!(refusal(&none, &names, &none, &names), add, "both short");
+    }
+
+    /// One `refuse_dropped_label_ids(..)?` statement inside the arm that holds the
+    /// `github::edit_labels` call and ahead of it: GitLab edits by name and sends no ids, so
+    /// the check anywhere else would refuse its every edit.
+    fn backstop_guards_only_the_github_edit(scan: &Scan) -> Result<(), String> {
+        let checks = scan.calls("refuse_dropped_label_ids");
+        let Some(check) = checks.first() else {
+            return Err("no `refuse_dropped_label_ids` call".into());
+        };
+        if checks.len() != 1 {
+            return Err(format!(
+                "{} `refuse_dropped_label_ids` calls, want 1",
+                checks.len()
+            ));
+        }
+        let edits = scan
+            .calls("edit_labels")
+            .filter(|c| c.path() == "github::edit_labels");
+        let Some(edit) = edits.first().filter(|_| edits.len() == 1) else {
+            return Err(format!(
+                "{} `github::edit_labels` calls, want 1",
+                edits.len()
+            ));
+        };
+        let holds = |outer: std::ops::Range<usize>, inner: std::ops::Range<usize>| {
+            outer.start <= inner.start && inner.end <= outer.end
+        };
+        let arms = scan.nodes().kind(Kind::Arm);
+        let arm = arms.iter().filter(|a| holds(a.at(), edit.at())).last();
+        if !arm.is_some_and(|a| holds(a.at(), check.at())) {
+            return Err("the check is outside the GitHub arm".into());
+        }
+        if check.at().end > edit.at().start {
+            return Err("the check is not ahead of `github::edit_labels`".into());
+        }
+        let chain = check.chain();
+        let whole = check.chain_names() == ["?"]
+            && chain.first().is_some_and(|tried| {
+                tried.stmt().is_some_and(|s| {
+                    s.kind() == Kind::Stmt
+                        && s.has_semi()
+                        && s.expr().is_some_and(|e| e.at() == tried.at())
+                })
+            });
+        if !whole {
+            return Err("the check is not a whole `?` statement".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_label_id_backstop_guards_only_the_github_edit() {
+        let name = "forge_edit_labels";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("mod.rs"), name);
+        let scan = Scan::body(name, &body);
+        assert_eq!(
+            backstop_guards_only_the_github_edit(&scan),
+            Ok(()),
+            "{name}"
+        );
+        let open = open_text(&scan);
+        let call = scan.calls("refuse_dropped_label_ids").expect_one();
+        let stmt = call.stmt().expect("the check's statement");
+        let hoisted = crate::source_scan::prepended(
+            name,
+            &spliced(&open, stmt.at(), ""),
+            stmt.src().trim_end(),
+        );
+        let deleted = crate::source_scan::respell_first_callee(
+            name,
+            &body,
+            "refuse_dropped_label_ids",
+            "other",
+        );
+        let s = stmt.at();
+        let q = s.start + open[s].rfind('?').expect("the check's `?`");
+        let unchecked = spliced(&open, q..q + 1, "");
+        for (what, mutant, clause) in [
+            (
+                "hoisted above the match",
+                &hoisted,
+                "the check is outside the GitHub arm",
+            ),
+            ("deleted", &deleted, "no `refuse_dropped_label_ids` call"),
+            (
+                "its `?` dropped",
+                &unchecked,
+                "the check is not a whole `?` statement",
+            ),
+        ] {
+            flips(
+                &backstop_guards_only_the_github_edit,
+                &scan,
+                mutant,
+                what,
+                clause,
+            );
+        }
+    }
 
     /// The command's own host gate refuses an unsafe authority for every provider
     /// before dispatch, Bitbucket's (which ignores the host) included. GitLab leads:
@@ -10917,5 +11129,134 @@ mod tests {
         assert_eq!(merge, r#""merge""#);
         let parsed: MergeMessage = serde_json::from_str(r#"{"title":"t","body":""}"#).unwrap();
         assert_eq!(parsed, mm("t", ""));
+    }
+
+    fn refused_input(name: &str, color: &str) -> String {
+        match label_create_input(name, color, None) {
+            Err(AppError::InvalidArgument(message)) => message,
+            Err(e) => panic!("another kind: {e}"),
+            Ok(input) => panic!("accepted {input:?}"),
+        }
+    }
+
+    #[test]
+    fn label_create_input_trims_and_checks_before_any_spawn() {
+        assert_eq!(
+            label_create_input("  bug  ", "D73a4A", Some("  ")).unwrap(),
+            ("bug".to_string(), "D73a4A".to_string(), None)
+        );
+        let name = "@team \"q\" \\ no-break \u{1F41B}";
+        let text = "@team \"q\" \\ line\nbreak \u{1F41B}";
+        assert_eq!(
+            label_create_input(name, "d73a4a", Some(&format!(" {text} "))).unwrap(),
+            (
+                name.to_string(),
+                "d73a4a".to_string(),
+                Some(text.to_string())
+            ),
+            "a description may hold a line break"
+        );
+        let unsplittable =
+            "a label name can't contain a comma, a line break or other control characters";
+        for name in [
+            "a,b",
+            "bug,",
+            "line\nbreak",
+            "line\r\nbreak",
+            "cr\ronly",
+            "tab\there",
+            "nul\0x",
+            "del\u{7f}x",
+            "c1\u{85}x",
+            "ls\u{2028}x",
+            "ps\u{2029}x",
+        ] {
+            assert_eq!(refused_input(name, "d73a4a"), unsplittable, "{name:?}");
+        }
+        for description in [None, Some(""), Some(" \t ")] {
+            assert_eq!(
+                label_create_input("bug", "D73A4A", description).unwrap().2,
+                None
+            );
+        }
+        for name in ["", "   ", "\n\t"] {
+            assert_eq!(refused_input(name, "d73a4a"), "a label name is required");
+        }
+        let bad_color = "a label color must be six hex digits, like d73a4a, without a leading #";
+        // The last has six characters, one of them a non-ASCII digit.
+        for color in ["#d73a4a", "d73a4", "d73a4a0", "gggggg", "", "d73a4\u{0663}"] {
+            assert_eq!(refused_input("bug", color), bad_color, "{color:?}");
+        }
+    }
+
+    /// The command checks its inputs before any other call, the provider detection
+    /// included: `detect_non_github` reads a failed repository read as GitHub, so only the
+    /// source order shows a detection moved above the check.
+    #[test]
+    fn forge_create_label_checks_its_inputs_before_any_other_call() {
+        fn checks_first(scan: &Scan) -> Result<(), String> {
+            let checks = scan.calls("label_create_input");
+            let Some(check) = checks.first().filter(|_| checks.len() == 1) else {
+                return Err("not one `label_create_input` call".into());
+            };
+            let start = check.at().start;
+            match scan.reach("").iter().find(|c| c.at().start < start) {
+                Some(early) => Err(format!("`{}` precedes the input check", early.name())),
+                None => Ok(()),
+            }
+        }
+        let scan = Scan::of_fn("forge/mod.rs", include_str!("mod.rs"), "forge_create_label");
+        assert_eq!(checks_first(&scan), Ok(()));
+        let body = open_text(&scan);
+        let check = "    let (name, color, description) = label_create_input(&name, &color, description.as_deref())?;\n";
+        let detected = body.replacen(
+            &format!("{check}    match detect_non_github(&repo_path).await {{"),
+            &format!(
+                "    let detected = detect_non_github(&repo_path).await;\n{check}    match detected {{"
+            ),
+            1,
+        );
+        flips(
+            &checks_first,
+            &scan,
+            &detected,
+            "detection moved above the check",
+            "`detect_non_github` precedes the input check",
+        );
+        let unchecked = body.replacen(check, "", 1);
+        flips(
+            &checks_first,
+            &scan,
+            &unchecked,
+            "no input check",
+            "not one `label_create_input` call",
+        );
+    }
+
+    #[tokio::test]
+    async fn forge_create_label_refuses_a_bad_name_without_reading_the_repository() {
+        // A folder that doesn't exist, so a create that got past the check would fail with
+        // another error; the order itself is pinned by the source scan above.
+        let missing = std::env::temp_dir().join(format!(
+            "gd-label-create-order-{}-missing",
+            std::process::id()
+        ));
+        assert!(!missing.exists());
+        let result = forge_create_label(
+            missing.to_string_lossy().into_owned(),
+            "a,b".to_string(),
+            "d73a4a".to_string(),
+            None,
+            None,
+        )
+        .await;
+        match result {
+            Err(AppError::InvalidArgument(message)) => assert_eq!(
+                message,
+                "a label name can't contain a comma, a line break or other control characters"
+            ),
+            Err(e) => panic!("not the name refusal: {e}"),
+            Ok(label) => panic!("created {:?}", label.name),
+        }
     }
 }

@@ -1,4 +1,3 @@
-import { Popover } from "@base-ui/react/popover";
 import {
   ArrowSquareOutIcon,
   SparkleIcon,
@@ -21,7 +20,6 @@ import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -36,11 +34,14 @@ import {
   useTextBaseline,
 } from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
-import { LABELS_PICKER_COPY } from "@/features/conversations/LabelsPopover";
+import { LabelPicker } from "@/features/conversations/LabelPicker";
 import {
-  emptyPickerCopy,
-  failedSinceLastSuccess,
-} from "@/features/conversations/remote-section-state";
+  fromLabelPicker,
+  splitSelectedLabels,
+  unlistedLabelsLine,
+  unloadedLabelsLine,
+} from "@/features/conversations/label-picker-model";
+import { failedSinceLastSuccess } from "@/features/conversations/remote-section-state";
 import { LabelChip } from "@/features/conversations/Thread";
 import {
   CREATE_PENDING_GENERATE_REASON,
@@ -50,6 +51,7 @@ import { AssigneesPopover } from "@/features/issues/IssueMetaPickers";
 import { keptLocalPrReason } from "@/features/repository/keep-local-copy";
 import { refuseWhilePublishing } from "@/features/repository/PublishPendingBanner";
 import { REVIEWER_NOTES_MARKER } from "@/lib/ai/notes-context";
+import { droppedLabelResolves } from "@/lib/ai/prompt";
 import { track } from "@/lib/analytics";
 import {
   createdWarning,
@@ -81,6 +83,7 @@ import * as api from "@/lib/git/api";
 import { useForgeGhHost } from "@/lib/git/host";
 import {
   forgeFeatureReady,
+  repoLabelsOptions,
   useBranchAhead,
   useBranches,
   useCreatePr,
@@ -678,6 +681,16 @@ export function CreatePrDialog({
             canJiraMention && jiraChips.length > 0
               ? composeBodyWithJiraRefs(value.body, jiraChips)
               : composeBodyWithRefs(value.body, linkedIssues);
+          // The submit's own picks (this closure's), filtered by the list as it
+          // reads after the last await: a labels refetch during the duplicate
+          // re-check can drop a name the dialog then shows as left off, while a
+          // pick made after the submit started belongs to a later draft.
+          const sentLabels = splitSelectedLabels(
+            queryClient.getQueryData(
+              repoLabelsOptions(repoPath, createLens).queryKey,
+            ),
+            selectedLabels,
+          ).listed;
           // Begun after every early return, so a refusal leaves the chips as they were.
           const ticket = beginAttachmentPost(attachDraftKey, finalBody, false);
           let createdRef: Awaited<ReturnType<typeof createPr.mutateAsync>>;
@@ -707,8 +720,8 @@ export function CreatePrDialog({
               // backend leaves create behavior untouched. The displayed chips, not
               // the raw selection: a name the target doesn't carry fails the
               // forge's whole post-create label edit.
-              ...(canPickLabels && selectedChips.length > 0
-                ? { labels: selectedChips.map((l) => l.name) }
+              ...(canPickLabels && sentLabels.length > 0
+                ? { labels: sentLabels.map((l) => l.name) }
                 : {}),
               ...(canPickAssignees && assignees.length > 0
                 ? { assignees: assignees.map((a) => a.id) }
@@ -1601,11 +1614,23 @@ export function CreatePrDialog({
     current: labelTarget,
   });
   // What renders is exactly what submits: names the current target doesn't
-  // carry (another target's proposal, a pick made there) stay out of both.
-  const selectedChips = (repoLabels.data ?? []).filter((l) =>
-    selectedLabels.has(l.name),
+  // carry (another target's proposal, a pick made there, a label its loaded
+  // list no longer holds) stay out of both, and with no list data nothing is
+  // sent. A held name the loaded list lacks, or every held name while no list
+  // is loaded, is named under the row.
+  const labelSplit = splitSelectedLabels(repoLabels.data, selectedLabels);
+  const selectedChips = labelSplit.listed;
+  const unloadedPicks = labelSplit.loaded ? [] : [...selectedLabels];
+  // A suggested name the loaded list now holds (created in the picker, or
+  // brought by a refetch) is no longer reported, judged as the parse judges it.
+  // With no list, a name held as a pick is left to the unloaded line.
+  const labelNames = repoLabels.data?.map((l) => l.name);
+  const shownDroppedLabels = namesForTarget(droppedLabels, labelTarget).filter(
+    (name) =>
+      labelNames === undefined
+        ? !selectedLabels.has(name)
+        : !droppedLabelResolves(labelNames, name),
   );
-  const shownDroppedLabels = namesForTarget(droppedLabels, labelTarget);
 
   // AI title+description generation — shared by the Generate button and the
   // dialog-local generate chord.
@@ -1807,7 +1832,7 @@ export function CreatePrDialog({
           // listener, where the page-level generate-commit-message can't
           // answer under an open dialog.
           generateChord.onKeyDown(e);
-        })}
+        }, fromLabelPicker)}
       >
         <form
           className="flex min-h-0 min-w-0 flex-col gap-4"
@@ -2090,68 +2115,26 @@ export function CreatePrDialog({
             {canPickLabels && (
               <div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <Popover.Root>
-                    <Popover.Trigger
-                      render={
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          aria-label="Add labels"
-                        />
-                      }
-                    >
-                      <TagIcon data-icon="inline-start" />
-                      Labels
-                    </Popover.Trigger>
-                    {/* Bare on purpose: this component's body renders above
-                        DialogContent's PanelPortalReset, so a
-                        usePanelPortalContainer() call here returns the panel
-                        container and the popup would land behind the dialog
-                        backdrop. (Pickers rendered as children inside the
-                        dialog read undefined.) */}
-                    <Popover.Portal>
-                      <Popover.Positioner
-                        align="start"
-                        sideOffset={4}
-                        className="isolate z-50"
-                      >
-                        <Popover.Popup className="w-60 rounded-none bg-popover p-2 text-popover-foreground shadow-md ring-1 ring-foreground/10">
-                          <p className="px-1 pb-1.5 text-xs font-medium">
-                            Labels
-                          </p>
-                          {(repoLabels.data ?? []).length === 0 && (
-                            <p className="px-1 py-1 text-xs text-muted-foreground">
-                              {emptyPickerCopy(repoLabels, LABELS_PICKER_COPY)}
-                            </p>
-                          )}
-                          {(repoLabels.data ?? []).map((label) => (
-                            <label
-                              key={label.name}
-                              className="flex cursor-pointer items-center gap-2 px-1 py-1.5 text-xs hover:bg-muted/60"
-                            >
-                              <Checkbox
-                                checked={selectedLabels.has(label.name)}
-                                onCheckedChange={(v) =>
-                                  toggleLabel(label.name, v === true)
-                                }
-                              />
-                              <span
-                                aria-hidden
-                                className="size-2 shrink-0 rounded-full"
-                                style={{ backgroundColor: `#${label.color}` }}
-                              />
-                              <span
-                                className="flex-1 truncate"
-                                title={label.name}
-                              >
-                                {label.name}
-                              </span>
-                            </label>
-                          ))}
-                        </Popover.Popup>
-                      </Popover.Positioner>
-                    </Popover.Portal>
-                  </Popover.Root>
+                  <LabelPicker
+                    repoPath={repoPath}
+                    lens={createLens}
+                    enabled={open}
+                    selected={selectedLabels}
+                    onToggle={toggleLabel}
+                    trigger={
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        aria-label="Add labels"
+                      />
+                    }
+                    triggerChildren={
+                      <>
+                        <TagIcon data-icon="inline-start" />
+                        Labels
+                      </>
+                    }
+                  />
                   {selectedChips.map((label) => (
                     <LabelChip key={label.name} label={label} />
                   ))}
@@ -2170,10 +2153,20 @@ export function CreatePrDialog({
                       // label pick runs, so say what the wait is for.
                       case pickingLabels:
                         return "Choosing labels…";
-                      case shownDroppedLabels.length > 0:
-                        return droppedLabelsHint(shownDroppedLabels);
                       default:
-                        return "";
+                        return [
+                          unloadedPicks.length > 0
+                            ? unloadedLabelsLine(unloadedPicks)
+                            : "",
+                          labelSplit.unlisted.length > 0
+                            ? unlistedLabelsLine(labelSplit.unlisted)
+                            : "",
+                          shownDroppedLabels.length > 0
+                            ? droppedLabelsHint(shownDroppedLabels)
+                            : "",
+                        ]
+                          .filter((line) => line !== "")
+                          .join(" ");
                     }
                   })()}
                 </p>

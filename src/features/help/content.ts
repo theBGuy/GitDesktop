@@ -2071,7 +2071,13 @@ What you can *do* here follows your access on the repository: when you lack the 
 action needs — push access to **merge** or to flip a pull request between **draft** and
 **ready for review**, a lighter tier (GitHub's triage, GitLab's Reporter) for **labels**,
 **assignees**, **reviewers**, and **closing or reopening** — the control stays where it
-is, disabled, and says what it requires instead of failing when you press it.
+is, disabled, and says what it requires instead of failing when you press it. Creating a
+label needs write access on GitHub, so once the app has confirmed you lack it, the
+**Create label** row in a pull request's, issue's or discussion's **Labels** picker
+stays listed, disabled, and says why. In **Create pull request** (**Create merge
+request** on GitLab) and **Create issue** the row stays available, and if the forge
+refuses the new label, the form says why and stays open. **Create pull request** shows no
+**Labels** picker while **Create in** is **Parent**.
 
 ## Fork · Upstream lens
 
@@ -2105,6 +2111,17 @@ excludes the PR author, whom GitHub won't let you request), flip a PR between
 **Convert to draft** pair, also reachable from the command palette),
 **merge** (merge commit, squash, or rebase, with optional branch deletion and a commit
 message you can edit first; see *Merge commit message* below), and **close**.
+The **Labels** picker lists the labels already applied first and narrows as you type,
+highlighting the first label that matches (or the **Create label** row when none does);
+{{key:up}} and {{key:down}} move through it, {{key:enter}} checks or unchecks the
+highlighted label, and your changes apply when the picker closes. If this repository's
+remotes were changed in GitDesktop after you opened the picker, your changes aren't
+applied and GitDesktop says so, so you can pick again.
+Type a name no label has and pick the **Create label** row to make it: choose one of
+eight colors or enter a hex, add an optional description, and the new label arrives
+checked (GitHub and GitLab). If this repository's remotes were changed in GitDesktop
+after you opened the form, the label isn't created; if they change while it is being
+created and the create succeeds, the label arrives unchecked. A note says which.
 A pull request opened from outside the list (from a notification, **My work**, a board
 card or a link) switches the list to the **Open**, **Merged** or **Closed** tab that
 lists it and scrolls to its row when the list shows it. A local pull request that opens
@@ -2791,7 +2808,11 @@ Create a PR with **Create pull request** ({{kbd:create-pr}}) or from the Compare
 a **draft** if you like (**Create pull requests as drafts** in **Settings → General**
 starts the box checked), and set its **labels** and **assignees** right in the dialog
 (GitHub and GitLab; Bitbucket PRs have neither, so it shows only its reviewers picker
-instead); the label picker says when labels couldn't be loaded.
+instead); the label picker searches as you type, can create a label the repository
+doesn't have yet, and says when labels couldn't be loaded. On a GitHub fork with an
+\`upstream\` remote, when the dialog's **Create in** choice is **Parent**, neither picker
+shows, and the dialog notes that labels and assignees can be added on the parent
+repository after the pull request opens.
 
 The dialog's pickers read **Merge** into **Base**. It opens with your current branch as Merge
 and the repository's default branch as Base. On your own repository's default branch, or on a
@@ -2902,16 +2923,15 @@ that opens it in your browser) — and the GitLab MR writes:
 **approve / unapprove** it (a reviewer action,
 with the approval count shown inline), **request changes** (the blocking reviewer state —
 it adds you as a reviewer if needed, posts your drafted comment alongside, and clears when
-you approve), **react** with emoji on the description and comments,
-edit its **labels**, **assignees**, and **reviewers** (request a review from a project
-member; on GitLab's free tier only one reviewer sticks, and the app tells you if others
-were dropped; both pickers filter as you type and list the people already selected
-first, and a list that stops at its first 1,000 people says so), track **time** on it
-(a clock summary in the
-header opens a popover to set an estimate and log spent time), and **merge**
-it — merge or squash, with a commit message you can edit first (see
-*Merge commit message* above), optionally deleting
-the source branch, guarded so it never merges a head you didn't see (GitLab applies the project's
+you approve), **react** with emoji on the description and comments, edit its **labels**
+(the same picker as GitHub's, label creation included), **assignees**, and **reviewers**
+(request a review from a project member; on GitLab's free tier only one reviewer sticks,
+and the app tells you if others were dropped; both pickers filter as you type and list
+the people already selected first, and a list that stops at its first 1,000 people says
+so), track **time** on it (a clock summary in the header opens a popover to set an
+estimate and log spent time), and **merge** it — merge or squash, with a commit message
+you can edit first (see *Merge commit message* above), optionally deleting the source
+branch, guarded so it never merges a head you didn't see (GitLab applies the project's
 configured merge method, so there's no separate "rebase" option). You can also flip the MR
 between **draft** and **ready for review** in either direction — a footer **Ready for review** /
 **Convert to draft** pair, also in the command palette. While a pipeline is running the
@@ -3235,7 +3255,8 @@ to its row when the list shows it. An issue that opens after you create it, or a
 promote a local issue, does the same.
 {{kbd:go-back}}, {{kbd:go-forward}} and coming back to a repository tab leave the list on
 the tab it had. **Create** an issue, comment with the Markdown editor, edit,
-add labels, **close / reopen** (closing asks first; either way your drafted comment posts
+add labels (the same **Labels** picker as pull requests, which can also create a label),
+**close / reopen** (closing asks first; either way your drafted comment posts
 alongside), and from the issue's **More actions** menu **lock** it, **pin** it (GitHub
 only, up to three per repository; a pinned issue carries a **pinned** badge,
 and **Unpin issue** takes it off), **duplicate** it (the **Create issue** dialog opens
@@ -3308,7 +3329,8 @@ duplicates, and same-project mentions.
 As on the Pull Requests tab, these follow your access on the repository: an action you
 don't have the access for — a lighter tier for labels, assignees, milestones, and
 closing or reopening, push access for pinning, transferring or creating a branch —
-stays visible but disabled and says what it needs.
+stays visible but disabled and says what it needs. Creating a label follows the same rule
+as on the Pull Requests tab.
 
 ## Fork · Upstream lens
 
@@ -3335,10 +3357,10 @@ read the description and comments — and the GitLab issue **writes**: **comment
 **close / reopen** it (closing asks first; either way your drafted comment posts
 alongside), **edit** its title and
 description, **react** with emoji on the description and comments (GitLab's award emoji),
-and set its **assignees**, **labels**, and **milestone** right in the side
-rail. The rail also carries GitLab-unique fields: a **due date** (type a date and
-press Enter, or pick from the calendar; **Clear** removes it, and an open issue past
-its date reads "Past due"), a **confidential** toggle (hides the issue from
+and set its **assignees**, **labels** (label creation included), and **milestone** right
+in the side rail. The rail also carries GitLab-unique fields: a **due date** (type a
+date and press Enter, or pick from the calendar; **Clear** removes it, and an open issue
+past its date reads "Past due"), a **confidential** toggle (hides the issue from
 non-members), **time tracking** (type an **estimate** like \`3h\`, log **spent** time
 like \`45m\` or subtract with \`-15m\`, with a progress bar and an "over" note when
 spent exceeds the estimate), and **related issues** (link other issues in this project,
@@ -3347,12 +3369,12 @@ locks without a reason, so there's no reason submenu), **duplicate** the issue, 
 it to another project you have access to (the original closes with a "moved" marker),
 and **delete** it (Owner-only). **Creating issues** works too — the New menu (or
 {{kbd:create-issue}} from the
-palette) opens the same dialog GitHub uses, with labels, assignees, and a milestone (the
-org issue type is the one GitHub-only picker). The repository menu works too: **View on
-GitLab**, **star / unstar**, and a **Fork on GitLab** link, **Repository settings**
-(see that section — the dialog manages GitLab projects too), and you can **publish** a
-local repository straight to GitLab (it creates the project, adds it as
-\`origin\`, and pushes).
+palette) opens the same dialog GitHub uses, with labels (the picker can create one),
+assignees, and a milestone (the org issue type is the one GitHub-only picker). The
+repository menu works too: **View on GitLab**, **star / unstar**, and a **Fork on
+GitLab** link, **Repository settings** (see that section — the dialog manages GitLab
+projects too), and you can **publish** a local repository straight to GitLab (it creates
+the project, adds it as \`origin\`, and pushes).
 
 ## Jira issues
 
@@ -4702,31 +4724,32 @@ Beyond \`--allow-write\` (local PRs and issues, above), **Allow remote write**
 (\`--allow-remote-write\`) lets an agent make **real forge writes** in this repo under your
 authenticated identity (GitHub \`gh\`, GitLab \`glab\`, or a stored Bitbucket token):
 **create, merge, update**, and **close/reopen** pull requests, **create, extend, or
-dissolve** a GitHub PR stack, toggle **draft** state, **request reviewers**, **edit labels**,
-set **assignees** (on issues and PRs), **approve**, **request changes**, or **withdraw**
-either, **start**, **reply to**, and **resolve** review threads, add or remove
-**reactions**, **rerun/cancel/dispatch** CI, **create/update releases**,
-**create, comment on, close/reopen**, and set the **milestone** of issues, and, on GitHub,
-edit **project boards** (**add** this repo's issues and PRs or new drafts as cards,
-**move**, **archive** or **restore** cards, set their **fields**, **edit drafts**, and post
-**status updates**) and **create, comment on, answer, and close/reopen discussions**. An agent
-can set text, number, date, single-select and iteration fields, and setting **Status**
-moves a card between columns on a board grouped by Status. One caveat: **creating** a
-pull request pushes its head branch first, so it additionally needs
-\`--allow-git-write\` (below). A **merge** can carry its own commit message, a title and an
-optional description. On GitHub and GitLab it is sent with the head commit it was written
-for, and the merge is refused if the pull request has moved on. A GitLab squash that also
-writes a merge commit takes a second pair for that commit. The same flag also unlocks the
-linked Jira project's write \`jira_*\` tools — **comment**, **close/reopen**, **create**,
-**assign**, **log work** (a Jira duration such as \`2d 4h\`, with an optional note), and
-**update** (due date, priority, labels, and the original and remaining estimates) its
-issues. Issue writes cover GitHub and GitLab (not Bitbucket); discussions and project
-boards are GitHub-only; PR comments cover all three. PR comments an agent posts carry a
-small **Posted by GitDesktop** footer so they're identifiable as automated, and on the
-read side an agent can pull a pull request's full comment set — the conversation, review
-summaries, and the file:line review threads. A board open in the app picks up an agent's
-project change on its next refresh: when you switch back to the app or reopen the board,
-once its data is over a minute old.
+dissolve** a GitHub PR stack, toggle **draft** state, **request reviewers**, **edit**
+and **create labels**, set **assignees** (on issues and PRs), **approve**, **request
+changes**, or **withdraw** either, **start**, **reply to**, and **resolve** review
+threads, add or remove **reactions**, **rerun/cancel/dispatch** CI, **create/update
+releases**, **create, comment on, close/reopen**, and set the **milestone** of issues,
+and, on GitHub, edit **project boards** (**add** this repo's issues and PRs or new
+drafts as cards, **move**, **archive** or **restore** cards, set their **fields**,
+**edit drafts**, and post **status updates**) and **create, comment on, answer, and
+close/reopen discussions**. An agent can set text, number, date, single-select and
+iteration fields, and setting **Status** moves a card between columns on a board grouped
+by Status. One caveat: **creating** a pull request pushes its head branch first, so it
+additionally needs \`--allow-git-write\` (below). A **merge** can carry its own commit
+message, a title and an optional description. On GitHub and GitLab it is sent with the
+head commit it was written for, and the merge is refused if the pull request has moved
+on. A GitLab squash that also writes a merge commit takes a second pair for that commit.
+The same flag also unlocks the linked Jira project's write \`jira_*\` tools —
+**comment**, **close/reopen**, **create**, **assign**, **log work** (a Jira duration
+such as \`2d 4h\`, with an optional note), and **update** (due date, priority, labels,
+and the original and remaining estimates) its issues. Issue writes cover GitHub and
+GitLab (not Bitbucket); discussions and project boards are GitHub-only; PR comments
+cover all three. PR comments an agent posts carry a small **Posted by GitDesktop**
+footer so they're identifiable as automated, and on the read side an agent can pull a
+pull request's full comment set — the conversation, review summaries, and the file:line
+review threads. A board open in the app picks up an agent's project change on its next
+refresh: when you switch back to the app or reopen the board, once its data is over a
+minute old.
 
 **Allow git write** (\`--allow-git-write\`) is a further, independent tier for **recoverable
 local-git mutations** of the bound repo — stage/unstage, commit (and undo the last commit),

@@ -173,8 +173,9 @@ export function AddUpstreamOfferCard({
     <div className="space-y-1.5 rounded-none bg-muted/40 p-2.5 ring-1 ring-foreground/10">
       <p className="text-xs text-muted-foreground">
         This repository is a fork of{" "}
-        <span className="font-mono text-foreground/80">{forkParent}</span>. Add
-        an upstream remote to open pull requests against{" "}
+        <span className="font-mono text-foreground/80">{forkParent}</span>.{" "}
+        <br />
+        Add an upstream remote to open pull requests against{" "}
         <span className="font-mono text-foreground/80">{forkParent}</span>.
       </p>
       <DisabledReasonButton
