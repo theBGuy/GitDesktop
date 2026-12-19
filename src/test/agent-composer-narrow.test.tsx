@@ -36,6 +36,7 @@ import { gitListTracked } from "@/lib/git/api";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { RecordingResizeObserver } from "./narrow-layout";
 import { unmockedCommands } from "./setup";
 
 // The composers' toolbars fold by container queries jsdom never applies, so
@@ -382,35 +383,52 @@ describe("session composer fold", () => {
 
 const TRACKED = Array.from({ length: 10 }, (_, i) => `src/file${i}.ts`);
 
-/** The wrapper the `@` and `/` lists open above, its top `place.top` px down
- *  the window, `place.left` px in and `place.width` px wide. */
+/** The wrapper the `@` and `/` lists open above or below, its top
+ *  `place.top` px down the window, `place.height` px tall, `place.left` px in
+ *  and `place.width` px wide. */
 function listAnchor(field: HTMLElement) {
   const anchor = parts(field).box.parentElement;
   if (!anchor) throw new Error("no list anchor");
-  const place = { top: 0, left: 0, width: 600 };
+  const place = { top: 0, height: 120, left: 0, width: 600 };
   anchor.getBoundingClientRect = () =>
     ({
       top: place.top,
-      bottom: place.top + 120,
+      bottom: place.top + place.height,
       y: place.top,
       left: place.left,
       right: place.left + place.width,
       x: place.left,
       width: place.width,
-      height: 120,
+      height: place.height,
       toJSON: () => ({}),
     }) as DOMRect;
   return { anchor, place };
 }
 
+/** An open list's painted box, read from its inline style: an above list is
+ *  set by `bottom`, a below one by `top`, each `maxHeight` tall. */
+function listBox(list: HTMLElement) {
+  const max = Number.parseFloat(list.style.maxHeight);
+  const top = list.style.top
+    ? Number.parseFloat(list.style.top)
+    : window.innerHeight - Number.parseFloat(list.style.bottom) - max;
+  return { top, bottom: top + max };
+}
+
 const ROW_PX = 28;
 
-/** Lays an open list's rows out ROW_PX apart under its own scroll, showing
- *  as much as its inline cap, since jsdom lays nothing out. */
+/** The rows a list of border-box height `cap` shows: the cap less its top
+ *  and bottom border. */
+const shown = (cap: number) => cap - 2;
+
+/** Lays an open list's rows out ROW_PX apart under its own scroll, inside a
+ *  1 px border, showing as much as its inline cap less both borders, since
+ *  jsdom lays nothing out. */
 function layOutRows(list: HTMLElement) {
+  Object.defineProperty(list, "clientTop", { configurable: true, value: 1 });
   Object.defineProperty(list, "clientHeight", {
     configurable: true,
-    get: () => Number.parseFloat(list.style.maxHeight),
+    get: () => shown(Number.parseFloat(list.style.maxHeight)),
   });
   list.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
   const original = Element.prototype.getBoundingClientRect;
@@ -420,29 +438,10 @@ function layOutRows(list: HTMLElement) {
         this,
       );
       if (i < 0) return original.call(this);
-      const top = i * ROW_PX - list.scrollTop;
+      const top = list.clientTop + i * ROW_PX - list.scrollTop;
       return { top, bottom: top + ROW_PX } as DOMRect;
     },
   );
-}
-
-/** Records the observers made while it is installed. */
-class RecordingResizeObserver {
-  static made: RecordingResizeObserver[] = [];
-  callback: ResizeObserverCallback;
-  observed: Element[] = [];
-  disconnected = false;
-  constructor(callback: ResizeObserverCallback) {
-    this.callback = callback;
-    RecordingResizeObserver.made.push(this);
-  }
-  observe = (el: Element) => {
-    this.observed.push(el);
-  };
-  unobserve = () => undefined;
-  disconnect = () => {
-    this.disconnected = true;
-  };
 }
 
 /** A counter of the window `resize` listeners added since the call and not
@@ -510,7 +509,7 @@ async function openMentions(field: HTMLElement) {
   return { user, list };
 }
 
-describe("composer lists above a tall composer", () => {
+describe("composer lists beside a tall composer", () => {
   beforeEach(() => {
     RecordingResizeObserver.made = [];
     vi.mocked(gitListTracked).mockImplementation(async () =>
@@ -522,7 +521,7 @@ describe("composer lists above a tall composer", () => {
     vi.restoreAllMocks();
   });
 
-  it("caps the @ list at the room above the composer, two rows at least and the ceiling with room to spare", async () => {
+  it("caps the @ list at the room above the composer, opens it below the composer with no room above, and keeps the ceiling with room to spare", async () => {
     mount(<SessionComposer repoPath={REPO} session={null} />);
     const field = textbox("Describe a task for the agent");
     const { place } = listAnchor(field);
@@ -536,10 +535,14 @@ describe("composer lists above a tall composer", () => {
     expect(screen.queryByRole("listbox")).toBeNull();
     place.top = 30;
     await user.type(field, " @");
-    const floored = await screen.findByRole("listbox", {
+    const below = await screen.findByRole("listbox", {
       name: "Repository files",
     });
-    expect(floored.style.maxHeight).toBe("58px");
+    expect(below.style.bottom).toBe("");
+    expect(below.style.top).toBe(`${30 + 120 + 4}px`);
+    expect(below.style.maxHeight).toBe("226px");
+    expect(listBox(below).top).toBeGreaterThanOrEqual(0);
+    expect(listBox(below).bottom).toBeLessThanOrEqual(window.innerHeight);
 
     await user.keyboard("{Escape}");
     place.top = 600;
@@ -547,7 +550,7 @@ describe("composer lists above a tall composer", () => {
     const ample = await screen.findByRole("listbox", {
       name: "Repository files",
     });
-    expect(ample.style.maxHeight).toBe("224px");
+    expect(ample.style.maxHeight).toBe("226px");
   });
 
   it("measures the room up to the window top, past an ancestor that clips", async () => {
@@ -595,7 +598,7 @@ describe("composer lists above a tall composer", () => {
     expect(list.style.width).toBe("500px");
     // 4 px above the composer's top edge, counted up from the window bottom.
     expect(list.style.bottom).toBe(`${window.innerHeight - 600 + 4}px`);
-    expect(list.style.maxHeight).toBe("224px");
+    expect(list.style.maxHeight).toBe("226px");
     expect(liveScrollListeners()).toBe(1);
 
     place.top = 150;
@@ -637,7 +640,7 @@ describe("composer lists above a tall composer", () => {
       "true",
     );
     // The list scrolled its sixth row in; nothing around it moved.
-    expect(list.scrollTop).toBe(6 * ROW_PX - 146);
+    expect(list.scrollTop).toBe(6 * ROW_PX - shown(146));
     expect(box.scrollTop).toBe(120);
     expect(scroll).not.toHaveBeenCalled();
   });
@@ -703,7 +706,7 @@ describe("composer lists above a tall composer", () => {
     place.top = 600;
     await user.type(field, "/");
     const list = await screen.findByRole("listbox", { name: "Slash commands" });
-    expect(list.style.maxHeight).toBe("224px");
+    expect(list.style.maxHeight).toBe("226px");
     const observers = RecordingResizeObserver.made.filter((o) =>
       o.observed.includes(anchor),
     );
@@ -796,7 +799,7 @@ describe("composer lists above a tall composer", () => {
       window.dispatchEvent(new Event("resize"));
     });
     expect(list.style.maxHeight).toBe("146px");
-    expect(list.scrollTop).toBe(8 * ROW_PX - 146);
+    expect(list.scrollTop).toBe(8 * ROW_PX - shown(146));
     expect(scroll).not.toHaveBeenCalled();
   });
 
@@ -810,7 +813,7 @@ describe("composer lists above a tall composer", () => {
     await user.type(field, "/");
     const list = await screen.findByRole("listbox", { name: "Slash commands" });
     const options = await within(list).findAllByRole("option");
-    expect(options.length * ROW_PX).toBeGreaterThan(146);
+    expect(options.length * ROW_PX).toBeGreaterThan(shown(146));
     layOutRows(list);
     await user.keyboard("{ArrowUp}");
     const last = document.getElementById(`session-slash-${options.length - 1}`);
@@ -820,7 +823,7 @@ describe("composer lists above a tall composer", () => {
       window.dispatchEvent(new Event("resize"));
     });
     expect(list.style.maxHeight).toBe("146px");
-    expect(list.scrollTop).toBe(options.length * ROW_PX - 146);
+    expect(list.scrollTop).toBe(options.length * ROW_PX - shown(146));
     expect(scroll).not.toHaveBeenCalled();
   });
 
@@ -961,7 +964,7 @@ describe("composer lists above a tall composer", () => {
       "aria-selected",
       "true",
     );
-    expect(list.scrollTop).toBe(6 * ROW_PX - 146);
+    expect(list.scrollTop).toBe(6 * ROW_PX - shown(146));
     await user.keyboard("{ArrowUp>5/}");
     expect(list.scrollTop).toBe(0);
     // Wrapping to the last row scrolls down to it.
@@ -970,8 +973,203 @@ describe("composer lists above a tall composer", () => {
       "aria-selected",
       "true",
     );
-    expect(list.scrollTop).toBe(8 * ROW_PX - 146);
+    expect(list.scrollTop).toBe(8 * ROW_PX - shown(146));
     expect(scroll).not.toHaveBeenCalled();
+  });
+
+  it("carries the hover title on each clipped span of a / row and an @ row, and only while clipped", async () => {
+    const user = userEvent.setup();
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    listAnchor(field).place.top = 600;
+    const expectClipTitle = (span: Element) => {
+      const clip = (scrollWidth: number) => {
+        Object.defineProperty(span, "scrollWidth", {
+          configurable: true,
+          value: scrollWidth,
+        });
+        Object.defineProperty(span, "clientWidth", {
+          configurable: true,
+          value: 80,
+        });
+      };
+      clip(80);
+      fireEvent.mouseEnter(span);
+      expect(span).not.toHaveAttribute("title");
+      clip(200);
+      fireEvent.mouseEnter(span);
+      expect(span).toHaveAttribute("title", span.textContent?.trim());
+      clip(80);
+      fireEvent.mouseEnter(span);
+      expect(span).not.toHaveAttribute("title");
+    };
+    await user.type(field, "/");
+    const commands = await screen.findByRole("listbox", {
+      name: "Slash commands",
+    });
+    const [hint] = within(commands).getAllByText(/^\[.+\]$/);
+    const command = hint.closest('[role="option"]');
+    if (!command) throw new Error("no option row");
+    const [, hintSpan, description] = Array.from(command.children);
+    expect(hintSpan).toBe(hint);
+    expect(description.textContent).not.toBe("");
+    expectClipTitle(hint);
+    expectClipTitle(description);
+
+    await user.clear(field);
+    await user.type(field, "@");
+    const files = await screen.findByRole("listbox", {
+      name: "Repository files",
+    });
+    const file = await within(files).findByText("file0.ts");
+    const row = file.closest('[role="option"]');
+    if (!row) throw new Error("no option row");
+    const [name, dir] = Array.from(row.children);
+    expect(name).toBe(file);
+    expect(dir.textContent).toBe("src/");
+    expectClipTitle(name);
+    expectClipTitle(dir);
+  });
+
+  it("opens above while the room there holds two rows, the room below being larger", async () => {
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    listAnchor(field).place.top = 150;
+    const { list } = await openMentions(field);
+    expect(list.style.top).toBe("");
+    expect(list.style.bottom).toBe(`${window.innerHeight - 150 + 4}px`);
+    expect(list.style.maxHeight).toBe("146px");
+  });
+
+  it("caps a list opened below at the room under the composer", async () => {
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    Object.assign(listAnchor(field).place, { top: 30, height: 600 });
+    const { list } = await openMentions(field);
+    const room = window.innerHeight - 630 - 4;
+    expect(list.style.bottom).toBe("");
+    expect(list.style.top).toBe(`${630 + 4}px`);
+    expect(list.style.maxHeight).toBe(`${room}px`);
+    expect(listBox(list).bottom).toBeLessThanOrEqual(window.innerHeight);
+  });
+
+  it("opens on the larger side, capped to it, when neither holds two rows", async () => {
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    const { place } = listAnchor(field);
+    // Room above 36 px, below 34 px: above, up to the window top.
+    Object.assign(place, { top: 40, height: window.innerHeight - 78 });
+    const { user, list } = await openMentions(field);
+    expect(list.style.top).toBe("");
+    expect(list.style.maxHeight).toBe("36px");
+    expect(listBox(list).top).toBe(0);
+
+    // Room above 26 px, below 34 px: below, down to the window bottom.
+    await user.keyboard("{Escape}");
+    Object.assign(place, { top: 30, height: window.innerHeight - 68 });
+    await user.type(field, " @");
+    const below = await screen.findByRole("listbox", {
+      name: "Repository files",
+    });
+    expect(below.style.bottom).toBe("");
+    expect(below.style.maxHeight).toBe("34px");
+    expect(listBox(below).bottom).toBe(window.innerHeight);
+  });
+
+  it("keeps the tie above when neither side holds two rows", async () => {
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    // Room above and below both 26 px.
+    Object.assign(listAnchor(field).place, {
+      top: 30,
+      height: window.innerHeight - 60,
+    });
+    const { list } = await openMentions(field);
+    expect(list.style.top).toBe("");
+    expect(list.style.maxHeight).toBe("26px");
+    expect(listBox(list).top).toBe(0);
+  });
+
+  it("keeps an above list inside the window at a fractional top", async () => {
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    listAnchor(field).place.top = 100.6;
+    const { list } = await openMentions(field);
+    expect(list.style.top).toBe("");
+    expect(list.style.maxHeight).toBe("96px");
+    expect(listBox(list).top).toBeGreaterThanOrEqual(0);
+  });
+
+  it("a list opened below follows the composer's bottom edge and re-decides its side as the composer moves", async () => {
+    vi.stubGlobal("ResizeObserver", RecordingResizeObserver);
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    const { anchor, place } = listAnchor(field);
+    place.top = 30;
+    const { list } = await openMentions(field);
+    expect(list.style.top).toBe(`${30 + 120 + 4}px`);
+    const [observer] = RecordingResizeObserver.made.filter((o) =>
+      o.observed.includes(anchor),
+    );
+
+    // The composer grows downward: only its bottom edge moves.
+    place.height = 200;
+    act(() => observer.fire(anchor));
+    expect(list.style.top).toBe(`${30 + 200 + 4}px`);
+    expect(list.style.maxHeight).toBe("226px");
+
+    place.top = 150;
+    place.height = 120;
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(list.style.top).toBe("");
+    expect(list.style.bottom).toBe(`${window.innerHeight - 150 + 4}px`);
+    expect(list.style.maxHeight).toBe("146px");
+  });
+
+  it("a list opened below keeps the ARIA and arrow order", async () => {
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    // Room below 84 px, above 26 px.
+    Object.assign(listAnchor(field).place, { top: 30, height: 650 });
+    const { user, list } = await openMentions(field);
+    expect(list.style.bottom).toBe("");
+    expect(list.style.maxHeight).toBe("84px");
+    expect(list.id).toBe("session-mention-list");
+    expect(field).toHaveAttribute("aria-controls", "session-mention-list");
+    const options = within(list).getAllByRole("option");
+    expect(options.map((o) => o.id)).toEqual(
+      options.map((_, i) => `session-mention-${i}`),
+    );
+    expect(field).toHaveAttribute("aria-activedescendant", "session-mention-0");
+    layOutRows(list);
+    await user.keyboard("{ArrowDown}");
+    expect(field).toHaveAttribute("aria-activedescendant", "session-mention-1");
+    expect(options[1]).toHaveAttribute("aria-selected", "true");
+    expect(options[0]).toHaveAttribute("aria-selected", "false");
+    await user.keyboard("{ArrowDown>4/}");
+    expect(options[5]).toHaveAttribute("aria-selected", "true");
+    expect(list.scrollTop).toBe(6 * ROW_PX - shown(84));
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
+  it("picking from a list opened below keeps the field focused", async () => {
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    listAnchor(field).place.top = 30;
+    const { list } = await openMentions(field);
+    expect(list.style.bottom).toBe("");
+    const [first] = within(list).getAllByRole("option");
+    const [name, dir] = Array.from(first.children);
+    const path = `${dir?.textContent ?? ""}${name.textContent}`;
+    expect(fireEvent.mouseDown(first)).toBe(false);
+    expect(field).toHaveFocus();
+    await waitFor(() =>
+      expect((field as HTMLTextAreaElement).value).toContain(`@${path} `),
+    );
+    expect(screen.queryByRole("listbox")).toBeNull();
   });
 });
 

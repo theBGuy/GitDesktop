@@ -7,6 +7,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { useHiddenTriggerFocus } from "@/features/diff/use-hidden-trigger-focus";
+import { RecordingResizeObserver } from "./narrow-layout";
 
 let returnFocus: () => void = () => undefined;
 
@@ -132,25 +133,6 @@ describe("useHiddenTriggerFocus at a close", () => {
     expect(document.activeElement).toBe(document.body);
   });
 });
-
-/** Records the observers made while it is installed. */
-class RecordingResizeObserver {
-  static made: RecordingResizeObserver[] = [];
-  callback: ResizeObserverCallback;
-  observed: Element[] = [];
-  disconnected = false;
-  constructor(callback: ResizeObserverCallback) {
-    this.callback = callback;
-    RecordingResizeObserver.made.push(this);
-  }
-  observe = (el: Element) => {
-    this.observed.push(el);
-  };
-  unobserve = () => undefined;
-  disconnect = () => {
-    this.disconnected = true;
-  };
-}
 
 /** Mounts the host with its wrapper laid out (a width that shows the
  *  trigger) and returns a resize that shows or hides it, delivering the

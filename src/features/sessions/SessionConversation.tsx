@@ -7,6 +7,7 @@ import { AnimatePresence, m } from "motion/react";
 import {
   type MouseEvent,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
@@ -28,6 +29,10 @@ import {
   useColumnLayoutAnchor,
 } from "./use-column-layout-anchor";
 
+/** The transcript's least height: room for the Latest button with its focus
+ *  ring, the transcript's top padding and two lines of narration. */
+export const TRANSCRIPT_MIN_PX = 64;
+
 /**
  * The conversation column of the agent canvas: a document-style log of turns
  * (your prompt, then the agent's streamed narration + per-turn status), with a
@@ -40,11 +45,16 @@ export function SessionConversation({
   session,
   repoPath,
   terminalOpen,
+  onFloorChange,
 }: {
   session: AgentSession;
   repoPath: string;
   /** The terminal dock is open below this column. */
   terminalOpen: boolean;
+  /** The height this column needs to show its reply bar whole above a
+   *  transcript of {@link TRANSCRIPT_MIN_PX}, reported on mount and on each
+   *  change of its value. */
+  onFloorChange?: (px: number) => void;
 }) {
   const resume = useSessionsStore((s) => s.resume);
   const busy = useSessionsStore((s) => s.busyId === session.id);
@@ -55,6 +65,47 @@ export function SessionConversation({
   // of the toasts' corner, so lifting them would only strand them.
   const bottomBarRef = useRef<HTMLDivElement>(null);
   useToastClearance(bottomBarRef, !terminalOpen);
+  const barBodyRef = useRef<HTMLDivElement>(null);
+  const transcriptBoxRef = useRef<HTMLDivElement>(null);
+  // Each report re-renders the canvas, and the observers fire on every resize
+  // of their boxes, so only a new value is reported.
+  const reportedFloor = useRef<number | null>(null);
+  // The floor counts the bar's natural height (content plus border), not its
+  // box: a bar capped by a short column would otherwise report the cap and
+  // never get its room back.
+  const reportFloor = useEffectEvent(() => {
+    const pane = paneEl.current;
+    const box = transcriptBoxRef.current;
+    const bar = bottomBarRef.current;
+    if (!pane || !box || !bar || pane.offsetHeight === 0) return;
+    const rest = Math.max(
+      0,
+      pane.offsetHeight - box.offsetHeight - bar.offsetHeight,
+    );
+    const natural = bar.scrollHeight + bar.offsetHeight - bar.clientHeight;
+    const floor = rest + natural + TRANSCRIPT_MIN_PX;
+    if (floor === reportedFloor.current) return;
+    reportedFloor.current = floor;
+    onFloorChange?.(floor);
+  });
+  // A plain state update, never flushSync: the report resizes the dock and so
+  // the transcript box, an observed box, and a resize of one inside its own
+  // observer's callback raises Chromium's ResizeObserver loop error. Until it
+  // lands the bar shrinks and scrolls rather than reaching under the dock.
+  // The pane is watched too, so a report skipped while it read 0 runs once it
+  // lays out, even when neither the bar body nor the transcript box resizes.
+  useLayoutEffect(() => {
+    reportFloor();
+    const pane = paneEl.current;
+    const body = barBodyRef.current;
+    const box = transcriptBoxRef.current;
+    if (!pane || !body || !box) return;
+    const observer = new ResizeObserver(() => reportFloor());
+    observer.observe(pane);
+    observer.observe(body);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, []);
   // Whether the view is pinned to the bottom (so streaming output keeps it
   // there). `atBottom` mirrors it for rendering the "Latest" button; `stick`
   // is read by the auto-scroll effect without a stale closure.
@@ -181,7 +232,11 @@ export function SessionConversation({
       className="flex min-h-0 flex-1 flex-col outline-none"
     >
       {find.bar}
-      <div className="relative min-h-0 flex-1">
+      <div
+        ref={transcriptBoxRef}
+        className="relative flex-1"
+        style={{ minHeight: TRANSCRIPT_MIN_PX }}
+      >
         {/* Positioned: the column anchor measures step boxes by their offset
             chain up to this element, which must sit on that chain. */}
         <div
@@ -237,29 +292,38 @@ export function SessionConversation({
           )}
         </AnimatePresence>
       </div>
-      <div ref={bottomBarRef} className="shrink-0 border-t p-2">
-        {session.kept ? (
-          <div className="flex items-center gap-2 px-1 py-1">
-            <span className="min-w-0 flex-1 text-[11px] text-muted-foreground">
-              Kept on <span className="font-mono">{session.branch}</span> —
-              resume to continue the conversation.
-            </span>
-            <Button
-              size="sm"
-              className="shrink-0"
-              disabled={busy}
-              onClick={() => resume(session.id)}
-            >
-              Resume
-            </Button>
-          </div>
-        ) : (
-          <SessionComposer
-            repoPath={repoPath}
-            session={session}
-            handleRef={composerRef}
-          />
-        )}
+      {/* The dock keeps the bar's room, so the bar shrinks and scrolls only in
+          a column too short for it beside the transcript's minimum. Its body
+          is what the floor's observer watches: a capped bar's own box keeps
+          its size when the content grows. */}
+      <div
+        ref={bottomBarRef}
+        className="min-h-0 overflow-x-hidden overflow-y-auto border-t"
+      >
+        <div ref={barBodyRef} className="p-2">
+          {session.kept ? (
+            <div className="flex items-center gap-2 px-1 py-1">
+              <span className="min-w-0 flex-1 text-[11px] text-muted-foreground">
+                Kept on <span className="font-mono">{session.branch}</span> —
+                resume to continue the conversation.
+              </span>
+              <Button
+                size="sm"
+                className="shrink-0"
+                disabled={busy}
+                onClick={() => resume(session.id)}
+              >
+                Resume
+              </Button>
+            </div>
+          ) : (
+            <SessionComposer
+              repoPath={repoPath}
+              session={session}
+              handleRef={composerRef}
+            />
+          )}
+        </div>
       </div>
     </div>
   );

@@ -43,7 +43,7 @@ import {
 import { useRepoKeys, useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
-import { useSpaceAbove } from "@/lib/use-space-above";
+import { type SpaceAbove, useSpaceAbove } from "@/lib/use-space-above";
 import { cn } from "@/lib/utils";
 import {
   AgentPicker,
@@ -88,14 +88,37 @@ function newTaskSurfaceShown(repoPath: string): boolean {
 }
 
 const MAX_MENTIONS = 8;
-/** The `@` and `/` lists' ceiling and their gap above the composer. */
-const LIST_MAX_PX = 224;
+/** The `@` and `/` lists' ceiling, border-box: eight 28 px rows plus the top
+ *  and bottom border, so a full `@` list shows every row with no scroll. */
+const LIST_MAX_PX = 226;
+/** The gap between a list and the composer, on whichever side it opens. */
 const LIST_GAP_PX = 4;
-/** Two 28 px rows plus the border; with less room the list overflows instead. */
+/** Two 28 px rows plus the border, border-box: the room above that keeps a
+ *  list there. */
 const LIST_FLOOR_PX = 58;
 
 /** A list's cap and, once measured, its fixed place on the composer. */
 type ListStyle = React.CSSProperties & { maxHeight: number };
+
+/** Opens a list above the composer while the room there holds two rows or is
+ *  no smaller than the room below (ties keep it above), else below; capped to
+ *  the chosen side's room so the box stays inside the window. Re-decided on
+ *  every measure: the list is fixed and out of flow, so its side never feeds
+ *  back into the measure. */
+function listPlacement(place: SpaceAbove | null): ListStyle {
+  if (place === null) return { maxHeight: LIST_MAX_PX };
+  const above = place.space - LIST_GAP_PX;
+  const below = place.spaceBelow - LIST_GAP_PX;
+  const up = above >= LIST_FLOOR_PX || above >= below;
+  return {
+    maxHeight: Math.min(LIST_MAX_PX, Math.max(0, up ? above : below)),
+    left: place.left,
+    width: place.width,
+    ...(up
+      ? { bottom: place.fromBottom + LIST_GAP_PX }
+      : { top: place.fromTop + LIST_GAP_PX }),
+  };
+}
 
 /** Scrolls `list` alone, the least that shows all of `row`. `scrollIntoView`
  *  would also scroll every scrolling ancestor, the Agent view included. */
@@ -730,27 +753,12 @@ export function SessionComposer({
   // can shrink under a stored index (a refetch, an agent switch).
   const mentionActive = clampHighlight(mentionIndex, matches.length);
   const slashActive = clampHighlight(slashIndex, slashMatches.length);
-  // The lists open upward from the composer, fixed so a scrolling view under a
-  // short window can't clip them, and a long draft can leave less room above
-  // it than their ceiling: cap them at the room up to the window top.
+  // The lists are fixed so a scrolling view under a short window can't clip
+  // them, and open on whichever side of the composer has room, capped to it.
   const [listAnchorRef, anchorPlace] = useSpaceAbove<HTMLDivElement>(
     mention !== null || slash !== null,
   );
-  const listMaxHeight =
-    anchorPlace === null
-      ? LIST_MAX_PX
-      : Math.max(
-          LIST_FLOOR_PX,
-          Math.min(LIST_MAX_PX, anchorPlace.space - LIST_GAP_PX),
-        );
-  const listStyle: ListStyle = {
-    maxHeight: listMaxHeight,
-    ...(anchorPlace && {
-      left: anchorPlace.left,
-      width: anchorPlace.width,
-      bottom: anchorPlace.fromBottom + LIST_GAP_PX,
-    }),
-  };
+  const listStyle = listPlacement(anchorPlace);
 
   const clearDraft = () => {
     setDraft("");
@@ -1321,7 +1329,7 @@ function MentionList({
   index: number;
   loading: boolean;
   query: string;
-  /** The cap the room above the composer allows, and the list's fixed place. */
+  /** The cap and fixed place on whichever side of the composer has room. */
   style: ListStyle;
   onPick: (path: string) => void;
   onHover: (i: number) => void;
@@ -1373,9 +1381,17 @@ function MentionList({
                   : "hover:bg-muted/60",
               )}
             >
-              <span className="truncate font-medium">{name}</span>
+              <span
+                onMouseEnter={clipTitleFromText}
+                className="truncate font-medium"
+              >
+                {name}
+              </span>
               {dir && (
-                <span className="truncate text-[11px] text-muted-foreground">
+                <span
+                  onMouseEnter={clipTitleFromText}
+                  className="truncate text-[11px] text-muted-foreground"
+                >
                   {dir}
                 </span>
               )}
@@ -1388,8 +1404,9 @@ function MentionList({
 }
 
 /** The `/command` autocomplete popover. Mirrors MentionList: a keyboard-driven
- *  listbox above the composer, mouse hover/select via mousedown (so the textarea
- *  keeps focus). Repo/custom commands carry a small source badge. */
+ *  listbox on whichever side of the composer has room, mouse hover/select via
+ *  mousedown (so the textarea keeps focus). Repo/custom commands carry a small
+ *  source badge. */
 function SlashList({
   matches,
   index,
@@ -1403,7 +1420,7 @@ function SlashList({
   index: number;
   loading: boolean;
   query: string;
-  /** The cap the room above the composer allows, and the list's fixed place. */
+  /** The cap and fixed place on whichever side of the composer has room. */
   style: ListStyle;
   onPick: (cmd: SlashCommand) => void;
   onHover: (i: number) => void;
@@ -1475,11 +1492,17 @@ function SlashList({
                 /{c.name}
               </span>
               {c.argumentHint && (
-                <span className="min-w-0 truncate text-[11px] text-muted-foreground">
+                <span
+                  onMouseEnter={clipTitleFromText}
+                  className="min-w-0 truncate text-[11px] text-muted-foreground"
+                >
                   {c.argumentHint}
                 </span>
               )}
-              <span className="min-w-0 truncate text-[11px] text-muted-foreground">
+              <span
+                onMouseEnter={clipTitleFromText}
+                className="min-w-0 truncate text-[11px] text-muted-foreground"
+              >
                 {c.description}
               </span>
               {badge && (

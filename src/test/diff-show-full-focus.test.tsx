@@ -27,6 +27,13 @@ import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { stubCanvas } from "./canvas-stub";
+import {
+  COLLAPSED,
+  FOCUSABLE,
+  laidOutWrap,
+  RecordingResizeObserver,
+  transitionsVisibility,
+} from "./narrow-layout";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -376,75 +383,8 @@ describe("Show full diff keeps the reading position", () => {
   });
 });
 
-/** Records the observers made while it is installed. */
-class RecordingResizeObserver {
-  static made: RecordingResizeObserver[] = [];
-  callback: ResizeObserverCallback;
-  observed: Element[] = [];
-  constructor(callback: ResizeObserverCallback) {
-    this.callback = callback;
-    RecordingResizeObserver.made.push(this);
-  }
-  observe = (el: Element) => {
-    this.observed.push(el);
-  };
-  unobserve = () => undefined;
-  disconnect = () => undefined;
-}
-
-/** Lays `wrap` out (jsdom reports every `offsetParent` as null, a hidden
- *  box) and returns the narrowing that hides it: the box leaves layout and
- *  the wrapper's observer delivers its notification, as the browser does. */
-function laidOutWrap(wrap: HTMLElement) {
-  const observers = RecordingResizeObserver.made.filter((o) =>
-    o.observed.includes(wrap),
-  );
-  expect(observers).toHaveLength(1);
-  const [observer] = observers;
-  let laidOut = true;
-  Object.defineProperty(wrap, "offsetParent", {
-    configurable: true,
-    get: () => (laidOut ? document.body : null),
-  });
-  const notify = () =>
-    observer.callback(
-      [{ target: wrap } as unknown as ResizeObserverEntry],
-      observer as unknown as ResizeObserver,
-    );
-  act(notify);
-  return () =>
-    act(() => {
-      laidOut = false;
-      notify();
-    });
-}
-
-/** Transition utilities whose property list leaves out `visibility`. */
-const VISIBILITY_FREE_TRANSITIONS = new Set([
-  "transition-colors",
-  "transition-opacity",
-  "transition-shadow",
-  "transition-transform",
-  "transition-none",
-]);
-
-/** Whether a collapsed wrapper, or a focusable descendant of it, can
- *  transition `visibility`: on the wrapper that delays the hide the resize close
- *  waits for, on a descendant it keeps that control tabbable meanwhile. Either
- *  a transition utility (variants included) outside the set above, or a
- *  duration with no property, since CSS's initial property is `all`. */
-function transitionsVisibility(el: Element): boolean {
-  const bases = Array.from(el.classList, (c) => c.split(":").at(-1) ?? c);
-  const props = bases.filter((b) => /^transition(-|$)/.test(b));
-  if (props.some((p) => !VISIBILITY_FREE_TRANSITIONS.has(p))) return true;
-  return props.length === 0 && bases.some((b) => b.startsWith("duration-"));
-}
-
-const FOCUSABLE = "button, a[href], input, select, textarea, [tabindex]";
-
 describe("the diff pane's language picker at a narrowing", () => {
   const TS_PATH = "src/lib/thing.ts";
-  const COLLAPSED = ["invisible", "absolute", "size-0", "overflow-hidden"];
 
   beforeEach(() => {
     RecordingResizeObserver.made = [];

@@ -32,6 +32,13 @@ import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { stubCanvas } from "./canvas-stub";
+import {
+  COLLAPSED,
+  FOCUSABLE,
+  laidOutWrap,
+  RecordingResizeObserver,
+  transitionsVisibility,
+} from "./narrow-layout";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -57,32 +64,7 @@ const fileOf = (at: (i: number) => string) =>
 const OLD = fileOf((i) => `l${i}`);
 const NEW = fileOf((i) => (i === 6 ? `L${i}` : `l${i}`));
 const FULL = /Drag across the line numbers to/;
-/** A hidden trigger wrapper's classes: out of flow, zero size, invisible. */
-const COLLAPSED = ["invisible", "absolute", "size-0", "overflow-hidden"];
 const CLEAR_CHORD = "alt+shift+c";
-
-/** Transition utilities whose property list leaves out `visibility`. */
-const VISIBILITY_FREE_TRANSITIONS = new Set([
-  "transition-colors",
-  "transition-opacity",
-  "transition-shadow",
-  "transition-transform",
-  "transition-none",
-]);
-
-/** Whether a collapsed wrapper, or a focusable descendant of it, can
- *  transition `visibility`: on the wrapper that delays the hide the resize close
- *  waits for, on a descendant it keeps that control tabbable meanwhile. Either
- *  a transition utility (variants included) outside the set above, or a
- *  duration with no property, since CSS's initial property is `all`. */
-function transitionsVisibility(el: Element): boolean {
-  const bases = Array.from(el.classList, (c) => c.split(":").at(-1) ?? c);
-  const props = bases.filter((b) => /^transition(-|$)/.test(b));
-  if (props.some((p) => !VISIBILITY_FREE_TRANSITIONS.has(p))) return true;
-  return props.length === 0 && bases.some((b) => b.startsWith("duration-"));
-}
-
-const FOCUSABLE = "button, a[href], input, select, textarea, [tabindex]";
 
 type AppSettings = typeof DEFAULT_SETTINGS;
 
@@ -382,54 +364,6 @@ async function selectAddedLine(container: HTMLElement) {
 
 const controlsOf = (clear: HTMLElement) =>
   clear.closest<HTMLElement>('span[tabindex="-1"]');
-
-/** Records the observers made while it is installed. */
-class RecordingResizeObserver {
-  static made: RecordingResizeObserver[] = [];
-  callback: ResizeObserverCallback;
-  observed: Element[] = [];
-  disconnected = false;
-  constructor(callback: ResizeObserverCallback) {
-    this.callback = callback;
-    RecordingResizeObserver.made.push(this);
-  }
-  observe = (el: Element) => {
-    this.observed.push(el);
-  };
-  unobserve = () => undefined;
-  disconnect = () => {
-    this.disconnected = true;
-  };
-}
-
-/** Lays `wrap` out (jsdom reports every `offsetParent` as null, a hidden
- *  box) and returns the resize that hides it: the box goes display:none,
- *  `during` runs (an engine that blurs the node it hid), and the wrapper's
- *  observer delivers its notification, as the browser does after layout. */
-function laidOutWrap(wrap: HTMLElement) {
-  const observers = RecordingResizeObserver.made.filter((o) =>
-    o.observed.includes(wrap),
-  );
-  expect(observers).toHaveLength(1);
-  const [observer] = observers;
-  let laidOut = true;
-  Object.defineProperty(wrap, "offsetParent", {
-    configurable: true,
-    get: () => (laidOut ? document.body : null),
-  });
-  const notify = () =>
-    observer.callback(
-      [{ target: wrap } as unknown as ResizeObserverEntry],
-      observer as unknown as ResizeObserver,
-    );
-  act(notify);
-  return (during?: () => void) =>
-    act(() => {
-      laidOut = false;
-      during?.();
-      notify();
-    });
-}
 
 /** The language picker's wrapper in the toolbar, once the picker renders. */
 async function pickerWrap(container: HTMLElement) {

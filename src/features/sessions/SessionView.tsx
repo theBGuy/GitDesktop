@@ -37,7 +37,7 @@ import { toastError } from "@/lib/toast";
 import { ContainerLaunchPanel } from "./ContainerLaunchPanel";
 import { PrAuditChip } from "./PrAuditChip";
 import { SessionActivation } from "./SessionActivation";
-import { SessionConversation } from "./SessionConversation";
+import { SessionConversation, TRANSCRIPT_MIN_PX } from "./SessionConversation";
 import { SessionOpenMenu } from "./SessionOpenMenu";
 import { StatusIndicator } from "./status";
 import { type AgentSession, useSessionsStore } from "./store";
@@ -95,6 +95,9 @@ function SessionCanvas({
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmKeepEnsemble, setConfirmKeepEnsemble] = useState(false);
+  const [conversationFloor, setConversationFloor] = useState<number | null>(
+    null,
+  );
   const openLocalPrCreate = useUiStore((s) => s.openLocalPrCreate);
   const portalContainer = usePanelPortalContainer();
   // Integrated terminal state + actions (dock visibility, launch, the container
@@ -387,26 +390,33 @@ function SessionCanvas({
         </div>
       </div>
 
+      {/* The box the column and the dock share: the dock measures it. */}
       <div className="flex min-h-0 flex-1 flex-col">
-        {segment === "conversation" ? (
-          <SessionConversation
-            session={session}
-            repoPath={repoPath}
-            terminalOpen={terminalOpen}
-          />
-        ) : (
-          <SessionChanges session={session} />
-        )}
-      </div>
+        <div className="flex min-h-0 flex-1 flex-col">
+          {segment === "conversation" ? (
+            <SessionConversation
+              session={session}
+              repoPath={repoPath}
+              terminalOpen={terminalOpen}
+              onFloorChange={setConversationFloor}
+            />
+          ) : (
+            <SessionChanges session={session} />
+          )}
+        </div>
 
-      <TerminalDock
-        session={session}
-        open={terminalOpen}
-        onOpenChange={setTerminalOpen}
-        launch={launch}
-        onRestart={restartTerminal}
-        onStop={stopTerminal}
-      />
+        {/* Under Changes the dock keeps the conversation's last floor, so a
+            segment flip never resizes it. */}
+        <TerminalDock
+          session={session}
+          open={terminalOpen}
+          onOpenChange={setTerminalOpen}
+          launch={launch}
+          onRestart={restartTerminal}
+          onStop={stopTerminal}
+          reserve={conversationFloor ?? TRANSCRIPT_MIN_PX}
+        />
+      </div>
 
       <ConfirmDialog
         open={confirmDiscard}
