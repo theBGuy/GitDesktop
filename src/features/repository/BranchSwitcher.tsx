@@ -5190,17 +5190,15 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
             <DisabledReasonButton
               variant="ghost"
               size="sm"
-              // The wrapper is the header's flex item, so it owns the cascade
-              // weight; shrink is weighted by width. In a wide header the badges
-              // (shrink-20) shrink at five times this label's rate (shrink-4)
-              // until their icon-wide floor; in a compact one they are
-              // icon-only and this label shrinks at 20 times the repo name's
-              // rate down to an 8-character floor, in the text-xs `ch` the
-              // button renders. A label of 9 characters or fewer never shrinks,
-              // so the floor can't pad it wider than its text.
+              // The wrapper is the header's flex item, so it owns the weight.
+              // Wide header: the badges (shrink-20) outpace this label (shrink-4).
+              // Compact: this label gives up width first, to 9 text-xs `ch`,
+              // before the repo name (weight 1); shrink is proportional, so the
+              // huge weight rounds the name's share to nothing. A label of 9
+              // characters or fewer never shrinks, so the floor can't pad it.
               wrapperClassName={
                 currentLabel.length > 9
-                  ? "min-w-[calc(9ch+3.125rem)] shrink-20 text-xs @4xl/repo-header:shrink-4"
+                  ? "min-w-[calc(9ch+3.125rem)] shrink-[100000] text-xs @4xl/repo-header:shrink-4"
                   : "shrink-0"
               }
               disabled={busy || amending}

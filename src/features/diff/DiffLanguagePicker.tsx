@@ -60,7 +60,10 @@ export function DiffLanguagePicker({
       customLanguages={effective.customLanguages}
       autoLabel="Auto-detect"
       onClear={clearLang}
-      triggerClassName="text-muted-foreground"
+      // Colors only, over the vendored Button's `transition-all`: both hosts
+      // collapse the trigger's wrapper to `invisible`, and an inherited
+      // visibility transition would keep the hidden trigger tabbable.
+      triggerClassName="text-muted-foreground transition-colors"
       open={open}
       onOpenChange={onOpenChange}
     />

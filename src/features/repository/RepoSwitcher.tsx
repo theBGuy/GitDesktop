@@ -61,14 +61,13 @@ export function RepoSwitcher() {
               size="sm"
               data-repo-picker-trigger
               // A wide header never shrinks the repo name (the vendored
-              // Button's shrink-0). A compact one caps it at 12 characters and
-              // lets it shrink at weight 1 down to its chrome; shrink is
-              // proportional, so beside the branch label's 20 it can lose a
-              // character before that label reaches its floor, and it takes all
-              // the pressure after. The fixed h-7 can't hold two lines: the
-              // worktree line grows the button, which the header re-centers.
+              // Button's shrink-0). A compact one lets it shrink at weight 1
+              // down to its chrome, which beside the branch label's far larger
+              // weight means only once that label is at its floor. The fixed
+              // h-7 can't hold two lines: the worktree line grows the button,
+              // which the header re-centers.
               className={cn(
-                "max-w-56 min-w-0 gap-1.5 @max-4xl/repo-header:max-w-36 @max-4xl/repo-header:min-w-10.5 @max-4xl/repo-header:shrink",
+                "max-w-56 min-w-0 gap-1.5 @max-4xl/repo-header:min-w-10.5 @max-4xl/repo-header:shrink",
                 worktreeName && "h-auto py-1",
               )}
             >

@@ -323,11 +323,35 @@
   text-decoration-thickness: 2px;
 }
 
-/* The working-tree staging view (StagingDiffView) overlays per-hunk action
-   buttons on the right of each `@@` hunk-header row. Reserve room there so a
-   hunk header's trailing section context doesn't run under the buttons. */
-.diff-tailwindcss-wrapper tr.diff-line-hunk td:last-child {
-  padding-right: 9rem;
+/* The staging view measures its hunk overlay and publishes the room it takes
+   (`--gd-hunk-reserve`, on `[data-staging-diff]`); read-only diffs render no
+   buttons there and reserve nothing. */
+[data-staging-diff] .diff-tailwindcss-wrapper tr.diff-line-hunk td:last-child {
+  padding-right: var(--gd-hunk-reserve, 10px);
+}
+
+/* `@@` rows stay on one line. The library sets wrap and break-all inline on
+   this div, hence `!important`; the hosts title a clipped row on hover. */
+.diff-tailwindcss-wrapper tr.diff-line-hunk td.diff-line-hunk-content > div {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre !important;
+  word-break: normal !important;
+}
+
+/* The library sets `--diff-aside-width--` inline with a 40px floor per number;
+   a narrow pane sizes it to the file's digits (`ch` resolves in the number
+   cell's own font). A library upgrade re-checks the three selectors:
+   `tr.diff-line-hunk td.diff-line-hunk-content > div`,
+   `.unified-diff-table-wrapper` and `--diff-aside-width--`. */
+@container diff-rows (width < 28rem) {
+  .diff-tailwindcss-wrapper .unified-diff-table-wrapper {
+    --diff-aside-width--: calc(
+      var(--gd-diff-digits, 4) *
+      1ch +
+      10px
+    ) !important;
+  }
 }
 
 /* The diff line-selection highlight (drag-to-stage individual lines). We paint

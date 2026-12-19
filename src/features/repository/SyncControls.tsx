@@ -1577,6 +1577,8 @@ export function SyncControls({ repoPath }: { repoPath: string }) {
           repoPath={repoPath}
           providers={publish.providers}
           reserveCaret
+          // Folds to its icon on the header's container, not the viewport.
+          foldClassName="@max-3xl/repo-header:hidden"
           // A settled answer is already known, so it wins even offline; before
           // that, offline says the check waits for the connection.
           disabledTitle={

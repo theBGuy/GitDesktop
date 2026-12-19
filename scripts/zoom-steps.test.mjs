@@ -93,20 +93,21 @@ test("nextZoomStep moves one step within [ZOOM_MIN, max]", () => {
 
 test("maxZoomForArea: the largest step whose floor fits, never below 100%", () => {
   assert.equal(maxZoomForArea(5000, 5000), 2);
-  assert.equal(maxZoomForArea(1136, 1000), 2);
-  assert.equal(maxZoomForArea(640, 600), 1.1);
+  assert.equal(maxZoomForArea(1252, 1000), 2);
+  assert.equal(maxZoomForArea(689, 600), 1.1);
+  assert.equal(maxZoomForArea(640, 600), ZOOM_DEFAULT);
   assert.equal(maxZoomForArea(900, 700), 1.25);
   assert.equal(maxZoomForArea(100, 100), ZOOM_DEFAULT);
   // NEGATIVE CONTROL: one pixel short of the 200% floor drops a step.
-  assert.notEqual(maxZoomForArea(1135, 1000), 2);
+  assert.notEqual(maxZoomForArea(1251, 1000), 2);
 });
 
 test("minWindowSizeFor scales the floor, never below the configured minimum", () => {
   assert.deepEqual(minWindowSizeFor(1), { width: 640, height: 600 });
   assert.deepEqual(minWindowSizeFor(0.8), { width: 640, height: 600 });
-  assert.deepEqual(minWindowSizeFor(1.1), { width: 640, height: 600 });
-  assert.deepEqual(minWindowSizeFor(1.25), { width: 710, height: 625 });
-  assert.deepEqual(minWindowSizeFor(2), { width: 1136, height: 1000 });
+  assert.deepEqual(minWindowSizeFor(1.1), { width: 689, height: 600 });
+  assert.deepEqual(minWindowSizeFor(1.25), { width: 783, height: 625 });
+  assert.deepEqual(minWindowSizeFor(2), { width: 1252, height: 1000 });
   assert.notDeepEqual(minWindowSizeFor(1.25), minWindowSizeFor(1));
 });
 

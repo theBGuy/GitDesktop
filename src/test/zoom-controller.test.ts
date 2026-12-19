@@ -729,7 +729,7 @@ describe("window minimum size", () => {
     await start();
     setZoomLevel(1.25, "action");
     await flush();
-    expect(minSizes().at(-1)).toEqual([710, 625]);
+    expect(minSizes().at(-1)).toEqual([783, 625]);
     expect(tauri.setSize).not.toHaveBeenCalled();
     resetZoom("action");
     await flush();
@@ -742,7 +742,7 @@ describe("window minimum size", () => {
     setZoomLevel(1.25, "action");
     await flush();
     const [grown] = tauri.setSize.mock.calls.at(-1) ?? [];
-    expect([grown.width, grown.height]).toEqual([710, 625]);
+    expect([grown.width, grown.height]).toEqual([783, 625]);
   });
 
   it("converts physical to logical before comparing", async () => {
@@ -753,7 +753,7 @@ describe("window minimum size", () => {
     setZoomLevel(1.25, "action");
     await flush();
     const [grown] = tauri.setSize.mock.calls.at(-1) ?? [];
-    expect([grown.width, grown.height]).toEqual([710, 625]);
+    expect([grown.width, grown.height]).toEqual([783, 625]);
   });
 
   it("never shrinks a dimension already above the minimum", async () => {
@@ -774,7 +774,7 @@ describe("window minimum size", () => {
     expect(tauri.setPosition).not.toHaveBeenCalled();
     setZoomLevel(1.25, "action");
     await flush();
-    // 710×625 inner plus the 16×39 frame ends at 420 + 664 > 1040.
+    // 783×625 inner plus the 16×39 frame ends at 420 + 664 > 1040.
     const [moved] = tauri.setPosition.mock.calls.at(-1) ?? [];
     expect([moved.type, moved.x, moved.y]).toEqual(["Physical", 100, 376]);
   });
@@ -788,8 +788,8 @@ describe("window minimum size", () => {
     await start();
     setZoomLevel(1.25, "action");
     await flush();
-    // tao gives the 710×625 minimum 888×781 physical px, 908×830 with the
-    // frame; the logical rect, 907.5×830.25, would land at y 469.75.
+    // tao gives the 783×625 minimum 979×781 physical px, 999×830 with the
+    // frame; the logical rect, 998.75×830.25, would land at y 469.75.
     const [moved] = tauri.setPosition.mock.calls.at(-1) ?? [];
     expect(Number.isInteger(moved.x) && Number.isInteger(moved.y)).toBe(true);
     expect([moved.x, moved.y]).toEqual([100, 470]);
@@ -827,9 +827,9 @@ describe("window minimum size", () => {
     await vi.advanceTimersByTimeAsync(200);
     await flush();
     const [grown] = tauri.setSize.mock.calls.at(-1) ?? [];
-    expect([grown.width, grown.height]).toEqual([710, 625]);
+    expect([grown.width, grown.height]).toEqual([783, 625]);
     // Negative control: once the grow landed, a further pass sends nothing.
-    tauri.innerSize.mockResolvedValue(tauri.size(710, 625));
+    tauri.innerSize.mockResolvedValue(tauri.size(783, 625));
     const mins = tauri.setMinSize.mock.calls.length;
     for (const cb of tauri.moved) cb();
     await vi.advanceTimersByTimeAsync(200);
@@ -844,13 +844,13 @@ describe("window minimum size", () => {
     setZoomLevel(1.25, "action");
     await flush();
     // No retry inside the run: the next request carries it.
-    expect(minSizes()).toEqual([[710, 625]]);
+    expect(minSizes()).toEqual([[783, 625]]);
     for (const cb of tauri.moved) cb();
     await vi.advanceTimersByTimeAsync(200);
     await flush();
     expect(minSizes().slice(-2)).toEqual([
-      [710, 625],
-      [710, 625],
+      [783, 625],
+      [783, 625],
     ]);
   });
 
@@ -864,8 +864,8 @@ describe("window minimum size", () => {
     setZoomLevel(1.25, "action");
     await flush();
     const [moved] = tauri.setPosition.mock.calls.at(-1) ?? [];
-    // The 726×664 outer rect fits at 1920 − 726 and 700 − 664.
-    expect([moved.type, moved.x, moved.y]).toEqual(["Physical", 1194, 36]);
+    // The 799×664 outer rect fits at 1920 − 799 and 700 − 664.
+    expect([moved.type, moved.x, moved.y]).toEqual(["Physical", 1121, 36]);
   });
 
   it("never moves a window that didn't grow", async () => {
@@ -893,7 +893,7 @@ describe("window minimum size", () => {
     await flush();
     expect(tauri.setSize).toHaveBeenCalledTimes(1);
     const [grown] = tauri.setSize.mock.calls[0];
-    expect([grown.width, grown.height]).toEqual([710, 625]);
+    expect([grown.width, grown.height]).toEqual([783, 625]);
   });
 
   it("lands the newest minimum and grow after a rapid there-and-back", async () => {
@@ -908,10 +908,10 @@ describe("window minimum size", () => {
     await flush();
     slow.resolve();
     await flush();
-    expect(minSizes().at(-1)).toEqual([710, 625]);
+    expect(minSizes().at(-1)).toEqual([783, 625]);
     expect(tauri.setSize).toHaveBeenCalledTimes(1);
     const [grown] = tauri.setSize.mock.calls[0];
-    expect([grown.width, grown.height]).toEqual([710, 625]);
+    expect([grown.width, grown.height]).toEqual([783, 625]);
   });
 
   it("retries a grow whose setSize failed on the next pass", async () => {
@@ -924,7 +924,7 @@ describe("window minimum size", () => {
     await pass();
     expect(tauri.setSize).toHaveBeenCalledTimes(2);
     // Negative control: once it landed, a further pass sends nothing.
-    tauri.innerSize.mockResolvedValue(tauri.size(710, 625));
+    tauri.innerSize.mockResolvedValue(tauri.size(783, 625));
     await pass();
     expect(tauri.setSize).toHaveBeenCalledTimes(2);
   });
@@ -935,20 +935,20 @@ describe("window minimum size", () => {
     tauri.innerSize.mockRejectedValueOnce(new Error("ipc"));
     setZoomLevel(1.25, "action");
     await flush();
-    expect(minSizes().at(-1)).toEqual([710, 625]);
+    expect(minSizes().at(-1)).toEqual([783, 625]);
     const [grown] = tauri.setSize.mock.calls.at(-1) ?? [];
-    expect([grown?.width, grown?.height]).toEqual([710, 625]);
+    expect([grown?.width, grown?.height]).toEqual([783, 625]);
     // With the fresh read failing too, the grow waits for the next pass.
     tauri.innerSize
       .mockRejectedValueOnce(new Error("ipc"))
       .mockRejectedValueOnce(new Error("ipc"));
     setZoomLevel(1.5, "action");
     await flush();
-    expect(minSizes().at(-1)).toEqual([852, 750]);
+    expect(minSizes().at(-1)).toEqual([939, 750]);
     expect(tauri.setSize).toHaveBeenCalledTimes(1);
     await pass();
     const [regrown] = tauri.setSize.mock.calls.at(-1) ?? [];
-    expect([regrown?.width, regrown?.height]).toEqual([852, 750]);
+    expect([regrown?.width, regrown?.height]).toEqual([939, 750]);
   });
 
   it("skips the explicit grow after a native one, and moves by the grown size", async () => {
@@ -959,7 +959,7 @@ describe("window minimum size", () => {
     await start();
     // A native grow inside set_min_inner_size: later size reads see the minimum.
     tauri.setMinSize.mockImplementation(async () => {
-      tauri.innerSize.mockResolvedValue(tauri.size(710, 625));
+      tauri.innerSize.mockResolvedValue(tauri.size(783, 625));
     });
     setZoomLevel(1.25, "action");
     await flush();
@@ -995,7 +995,7 @@ describe("window minimum size", () => {
     read.resolve(tauri.size(700, 600));
     await flush();
     expect(tauri.setSize).not.toHaveBeenCalled();
-    expect(minSizes()).not.toContainEqual([852, 750]);
+    expect(minSizes()).not.toContainEqual([939, 750]);
   });
 
   it("never sets a minimum superseded during its window-state read", async () => {
@@ -1020,7 +1020,7 @@ describe("window minimum size", () => {
     await pass();
     slow.resolve();
     await flush();
-    expect(minSizes().filter(([w]) => w === 710)).toHaveLength(1);
+    expect(minSizes().filter(([w]) => w === 783)).toHaveLength(1);
   });
 
   it("counts a rejected window read in the first pass as its answer", async () => {
@@ -1029,7 +1029,7 @@ describe("window minimum size", () => {
       await start();
       setZoomLevel(1.5, "action");
       await flush();
-      expect(minSizes().at(-1), read).toEqual([852, 750]);
+      expect(minSizes().at(-1), read).toEqual([939, 750]);
       __resetZoomForTests();
       vi.clearAllMocks();
     }
@@ -1049,14 +1049,14 @@ describe("window minimum size", () => {
     tauri.innerSize.mockResolvedValue(tauri.size(1600, 1000));
     setZoomLevel(1.5, "action");
     await flush();
-    expect(minSizes().at(-1)).toEqual([852, 750]);
+    expect(minSizes().at(-1)).toEqual([939, 750]);
     // A change waits while the size can't be read, a lowering too: it could
     // grow a window a drag left below it. Read on the next pass, the window
     // meets 100%, so the lowering goes out.
     tauri.innerSize.mockRejectedValueOnce(new Error("ipc"));
     resetZoom("action");
     await flush();
-    expect(minSizes().at(-1)).toEqual([852, 750]);
+    expect(minSizes().at(-1)).toEqual([939, 750]);
     await pass();
     expect(minSizes().at(-1)).toEqual([640, 600]);
     const sent = tauri.setMinSize.mock.calls.length;
@@ -1081,7 +1081,7 @@ describe("window minimum size", () => {
     expect(tauri.setMinSize).not.toHaveBeenCalled();
     answer.resolve(monitor(3840, 2160));
     await flush();
-    expect(minSizes().at(-1)).toEqual([852, 750]);
+    expect(minSizes().at(-1)).toEqual([939, 750]);
   });
 
   it("retries a failed move back on screen on the next pass", async () => {
@@ -1096,8 +1096,8 @@ describe("window minimum size", () => {
       await flush();
       expect(tauri.setSize, read).toHaveBeenCalledTimes(1);
       // The grow landed; the move didn't.
-      tauri.innerSize.mockResolvedValue(tauri.size(710, 625));
-      tauri.outerSize.mockResolvedValue(tauri.size(726, 664));
+      tauri.innerSize.mockResolvedValue(tauri.size(783, 625));
+      tauri.outerSize.mockResolvedValue(tauri.size(799, 664));
       const moves = tauri.setPosition.mock.calls.length;
       await pass();
       expect(tauri.setSize, read).toHaveBeenCalledTimes(1);
@@ -1123,9 +1123,9 @@ describe("window minimum size", () => {
     expect(minSizes()).toEqual([]);
     maximized.resolve(true);
     await flush();
-    expect(minSizes()).toEqual([[852, 750]]);
+    expect(minSizes()).toEqual([[939, 750]]);
     await pass();
-    expect(minSizes()).toEqual([[852, 750]]);
+    expect(minSizes()).toEqual([[939, 750]]);
   });
 
   it("never lets a superseded failed read forget the newer minimum", async () => {
@@ -1138,7 +1138,7 @@ describe("window minimum size", () => {
     maximized.reject(new Error("ipc"));
     await flush();
     await pass();
-    expect(minSizes().filter(([w]) => w === 852)).toHaveLength(1);
+    expect(minSizes().filter(([w]) => w === 939)).toHaveLength(1);
   });
 
   it("waits for the first monitor answer", async () => {
@@ -1152,7 +1152,7 @@ describe("window minimum size", () => {
     expect(tauri.setSize).not.toHaveBeenCalled();
     answer.resolve(monitor(3840, 2160));
     await flush();
-    expect(minSizes().at(-1)).toEqual([852, 750]);
+    expect(minSizes().at(-1)).toEqual([939, 750]);
   });
 
   it("skips the min-size path while minimized, maximized or fullscreen", async () => {
@@ -1215,7 +1215,7 @@ describe("geometry reconciler", () => {
     tauri.innerSize.mockResolvedValue(tauri.size(1600, 1000));
     setZoomLevel(1.5, "action");
     await flush();
-    expect(minSizes()).toEqual([[852, 750]]);
+    expect(minSizes()).toEqual([[939, 750]]);
   });
 
   it("re-sends the minimum after a failed setMinSize, even one equal to the last", async () => {
@@ -1230,7 +1230,7 @@ describe("geometry reconciler", () => {
     dispatchAction("app-zoom-reset");
     await flush();
     expect(minSizes()).toEqual([
-      [710, 625],
+      [783, 625],
       [640, 600],
     ]);
   });
@@ -1243,7 +1243,7 @@ describe("geometry reconciler", () => {
     await pass();
     setZoomLevel(2, "action");
     await flush();
-    expect(minSizes()).not.toContainEqual([1136, 1000]);
+    expect(minSizes()).not.toContainEqual([1252, 1000]);
     expect(native.size).toEqual(tauri.size(700, 600));
   });
 
@@ -1254,12 +1254,12 @@ describe("geometry reconciler", () => {
     await pass();
     setZoomLevel(2, "action");
     await flush();
-    expect(minSizes()).not.toContainEqual([1136, 1000]);
+    expect(minSizes()).not.toContainEqual([1252, 1000]);
     expect(native.size).toEqual(tauri.size(700, 600));
     // Negative control: the known display takes the same raise and grows.
     tauri.currentMonitor.mockResolvedValue(monitor(3840, 2160));
     await pass();
-    expect(native.size).toEqual(tauri.size(1136, 1000));
+    expect(native.size).toEqual(tauri.size(1252, 1000));
   });
 
   /** A 200% reconcile holds its first size read while a newer pass lands an
@@ -1274,7 +1274,7 @@ describe("geometry reconciler", () => {
     await pass();
     read.resolve(tauri.size(700, 600));
     await flush();
-    expect(minSizes()).not.toContainEqual([1136, 1000]);
+    expect(minSizes()).not.toContainEqual([1252, 1000]);
     expect(tauri.setSize).not.toHaveBeenCalled();
     expect(tauri.setPosition).not.toHaveBeenCalled();
   }
@@ -1301,8 +1301,8 @@ describe("geometry reconciler", () => {
     expect(tauri.setSize).toHaveBeenCalledTimes(1);
     tauri.outerSize.mockRejectedValueOnce(new Error("ipc"));
     await pass();
-    tauri.innerSize.mockResolvedValue(tauri.size(710, 625));
-    tauri.outerSize.mockResolvedValue(tauri.size(726, 664));
+    tauri.innerSize.mockResolvedValue(tauri.size(783, 625));
+    tauri.outerSize.mockResolvedValue(tauri.size(799, 664));
     grow.resolve();
     await flush();
     expect(tauri.setPosition).not.toHaveBeenCalled();
@@ -1321,8 +1321,8 @@ describe("geometry reconciler", () => {
     await flush();
     tauri.outerSize.mockRejectedValueOnce(new Error("ipc"));
     await pass();
-    tauri.innerSize.mockResolvedValue(tauri.size(710, 625));
-    tauri.outerSize.mockResolvedValue(tauri.size(726, 664));
+    tauri.innerSize.mockResolvedValue(tauri.size(783, 625));
+    tauri.outerSize.mockResolvedValue(tauri.size(799, 664));
     position.resolve({ x: 100, y: 400 });
     await flush();
     expect(tauri.setPosition).not.toHaveBeenCalled();
@@ -1337,7 +1337,7 @@ describe("geometry reconciler", () => {
 
   it("grows a window a drag left below the accepted minimum on the next pass", async () => {
     // Zoomed from 175% to 200% mid-drag: the drag holds 1294×935 through the
-    // grow, under the 1136×1000 minimum the window accepted.
+    // grow, under the 1252×1000 minimum the window accepted.
     let size = tauri.size(1294, 935);
     tauri.innerSize.mockImplementation(async () => size);
     tauri.outerSize.mockImplementation(async () =>
@@ -1358,7 +1358,7 @@ describe("geometry reconciler", () => {
     tauri.setSize.mockImplementationOnce(async () => undefined);
     setZoomLevel(2, "action");
     await flush();
-    expect(minSizes().at(-1)).toEqual([1136, 1000]);
+    expect(minSizes().at(-1)).toEqual([1252, 1000]);
     expect(size).toEqual(tauri.size(1294, 935));
     const sizes = tauri.setSize.mock.calls.length;
     const moves = tauri.setPosition.mock.calls.length;
@@ -1405,9 +1405,9 @@ describe("geometry reconciler", () => {
     // tao floors the window at round(min × scale), half away from zero; read
     // back in logical px the floor sits a fraction under the minimum.
     for (const [zoom, scale, floor] of [
-      [1.25, 1.25, [888, 781]],
-      [1.75, 1.75, [1740, 1531]],
-      [1.25, 2.25, [1598, 1406]],
+      [1.25, 1.25, [979, 781]],
+      [1.75, 1.75, [1918, 1531]],
+      [1.25, 2.25, [1762, 1406]],
     ] as const) {
       const label = `${zoom} at ${scale}`;
       physicalWindow(tauri.size(floor[0], floor[1]), scale);
@@ -1428,10 +1428,10 @@ describe("geometry reconciler", () => {
   });
 
   it("grows a window one physical pixel under its floor at a fractional scale", async () => {
-    // 994 × 1.75 is 1739.5, which rounds half away from zero to 1740.
+    // 783 × 1.5 is 1174.5, which rounds half away from zero to 1175.
     for (const [zoom, scale, inner, want] of [
-      [1.25, 1.25, [888, 780], [888 / 1.25, 625]],
-      [1.75, 1.75, [1739, 1531], [994, 1531 / 1.75]],
+      [1.25, 1.25, [979, 780], [979 / 1.25, 625]],
+      [1.25, 1.5, [1174, 938], [783, 938 / 1.5]],
     ] as const) {
       const label = `${zoom} at ${scale}`;
       physicalWindow(tauri.size(inner[0], inner[1]), scale);
@@ -1524,20 +1524,20 @@ describe("geometry reconciler", () => {
     // The grow to 200% is swallowed: the window stays 700×600.
     setZoomLevel(2, "action");
     await flush();
-    expect(minSizes().at(-1)).toEqual([1136, 1000]);
+    expect(minSizes().at(-1)).toEqual([1252, 1000]);
     // The newest pass fails, leaving the display unknown.
     tauri.outerSize.mockRejectedValueOnce(new Error("ipc"));
     await pass();
     const native = growNatively(tauri.size(700, 600));
     setZoomLevel(1.5, "action");
     await flush();
-    expect(minSizes().at(-1)).toEqual([1136, 1000]);
+    expect(minSizes().at(-1)).toEqual([1252, 1000]);
     expect(native.size).toEqual(tauri.size(700, 600));
     // A known pass sends it: the window grows and moves back on screen.
     const moves = tauri.setPosition.mock.calls.length;
     await pass();
-    expect(minSizes().at(-1)).toEqual([852, 750]);
-    expect(native.size).toEqual(tauri.size(852, 750));
+    expect(minSizes().at(-1)).toEqual([939, 750]);
+    expect(native.size).toEqual(tauri.size(939, 750));
     expect(tauri.setPosition).toHaveBeenCalledTimes(moves + 1);
     const [moved] = tauri.setPosition.mock.calls.at(-1) ?? [];
     expect([moved?.x, moved?.y]).toEqual([100, 251]);
@@ -1551,13 +1551,13 @@ describe("geometry reconciler", () => {
     setZoomLevel(1.25, "action");
     await flush();
     expect(minSizes()).toEqual([
-      [852, 750],
-      [710, 625],
+      [939, 750],
+      [783, 625],
     ]);
   });
 
   /** A 125% grow whose move holds its position read while a newer pass lands
-   *  `area`; the grown window then reads 710×625. */
+   *  `area`; the grown window then reads 783×625. */
   async function passDuringPositionRead(area: ReturnType<typeof monitor>) {
     await startOnScreen();
     const position = deferred<{ x: number; y: number }>();
@@ -1565,8 +1565,8 @@ describe("geometry reconciler", () => {
     setZoomLevel(1.25, "action");
     await flush();
     tauri.currentMonitor.mockResolvedValue(area);
-    tauri.innerSize.mockResolvedValue(tauri.size(710, 625));
-    tauri.outerSize.mockResolvedValue(tauri.size(726, 664));
+    tauri.innerSize.mockResolvedValue(tauri.size(783, 625));
+    tauri.outerSize.mockResolvedValue(tauri.size(799, 664));
     await pass();
     position.resolve({ x: 100, y: 400 });
     await flush();
@@ -1633,7 +1633,7 @@ describe("geometry reconciler", () => {
     await start();
     setZoomLevel(1.25, "action");
     await flush();
-    expect(minSizes()).toEqual([[710, 625]]);
+    expect(minSizes()).toEqual([[783, 625]]);
   }
 
   it("never grows from a size read a resize event made stale before setSize", async () => {
@@ -1650,13 +1650,13 @@ describe("geometry reconciler", () => {
     // standing, so the grow goes out from it.
     await enlargeDuringRead(() => tauri.windowMoved);
     const [grown] = tauri.setSize.mock.calls.at(-1) ?? [];
-    expect([grown?.width, grown?.height]).toEqual([710, 625]);
+    expect([grown?.width, grown?.height]).toEqual([783, 625]);
   });
 
   it("leaves a size read standing when the window gains focus during it", async () => {
     await enlargeDuringRead(() => focusEvents(true));
     const [grown] = tauri.setSize.mock.calls.at(-1) ?? [];
-    expect([grown?.width, grown?.height]).toEqual([710, 625]);
+    expect([grown?.width, grown?.height]).toEqual([783, 625]);
   });
 
   it("owes no move after a resize skips a re-armed grow", async () => {
@@ -1737,11 +1737,11 @@ describe("geometry reconciler", () => {
   });
 
   it("defers the move back on screen when the window is maximized before it", async () => {
-    // A 710×625 window met the raise with its bottom past the area; a
+    // A 783×625 window met the raise with its bottom past the area; a
     // snap-back to 700×600 re-arms the grow, and the window is maximized
     // during it.
-    tauri.innerSize.mockResolvedValue(tauri.size(710, 625));
-    tauri.outerSize.mockResolvedValue(tauri.size(726, 664));
+    tauri.innerSize.mockResolvedValue(tauri.size(783, 625));
+    tauri.outerSize.mockResolvedValue(tauri.size(799, 664));
     tauri.outerPosition.mockResolvedValue({ x: 100, y: 400 });
     tauri.currentMonitor.mockResolvedValue(monitor(1920, 1040));
     await start();
@@ -1759,8 +1759,8 @@ describe("geometry reconciler", () => {
     expect(tauri.setPosition).not.toHaveBeenCalled();
     // Restored at its grown size, the owed move goes out.
     tauri.isMaximized.mockResolvedValue(false);
-    tauri.innerSize.mockResolvedValue(tauri.size(710, 625));
-    tauri.outerSize.mockResolvedValue(tauri.size(726, 664));
+    tauri.innerSize.mockResolvedValue(tauri.size(783, 625));
+    tauri.outerSize.mockResolvedValue(tauri.size(799, 664));
     tauri.outerPosition.mockResolvedValue({ x: 100, y: 400 });
     await pass();
     expect(tauri.setPosition).toHaveBeenCalledTimes(1);
@@ -1831,7 +1831,7 @@ describe("geometry reconciler", () => {
     await start();
     setZoomLevel(1.25, "action");
     await flush();
-    expect(minSizes()).toEqual([[710, 625]]);
+    expect(minSizes()).toEqual([[783, 625]]);
     expect(tauri.setSize).not.toHaveBeenCalled();
     // NEGATIVE CONTROL: read whole at 100%, the window meets the minimum.
     await pass(tauri.scaled);
@@ -1842,7 +1842,7 @@ describe("geometry reconciler", () => {
     await passDuringPositionRead(areaAt(0, 800));
     expect(tauri.setPosition).toHaveBeenCalledTimes(1);
     const [moved] = tauri.setPosition.mock.calls[0];
-    expect([moved.x, moved.y]).toEqual([800 - 726, 376]);
+    expect([moved.x, moved.y]).toEqual([800 - 799, 376]);
   });
 
   it("places against the new bounds when a pass changes only their x during the position read", async () => {
@@ -1854,7 +1854,7 @@ describe("geometry reconciler", () => {
 
   it("defers the move back on screen when the scale changes during the position read", async () => {
     // The 1920×1080 area keeps its physical bounds at 125%, where the grown
-    // 710×625 window is 888×781 px with a 20×49 px frame.
+    // 783×625 window is 979×781 px with a 20×49 px frame.
     tauri.innerSize.mockResolvedValue(tauri.size(700, 600));
     tauri.outerSize.mockResolvedValue(tauri.size(716, 639));
     tauri.outerPosition.mockResolvedValue({ x: 1200, y: 400 });
@@ -1866,15 +1866,15 @@ describe("geometry reconciler", () => {
     await flush();
     expect(tauri.setSize).toHaveBeenCalledTimes(1);
     tauri.scaleFactor.mockResolvedValue(1.25);
-    tauri.innerSize.mockResolvedValue(tauri.size(888, 781));
-    tauri.outerSize.mockResolvedValue(tauri.size(908, 830));
+    tauri.innerSize.mockResolvedValue(tauri.size(979, 781));
+    tauri.outerSize.mockResolvedValue(tauri.size(999, 830));
     tauri.currentMonitor.mockResolvedValue(monitor(1920, 1080, 1.25));
     await pass(tauri.scaled);
     position.resolve({ x: 1200, y: 400 });
     await flush();
     expect(tauri.setPosition).toHaveBeenCalledTimes(1);
     const [moved] = tauri.setPosition.mock.calls[0];
-    expect([moved.x, moved.y]).toEqual([1920 - 908, 1080 - 830]);
+    expect([moved.x, moved.y]).toEqual([1920 - 999, 1080 - 830]);
   });
 
   it("decides nothing from a size read torn across a scale change", async () => {
@@ -1903,7 +1903,7 @@ describe("geometry reconciler", () => {
     await start();
     setZoomLevel(1.25, "action");
     await flush();
-    expect(minSizes()).toEqual([[710, 625]]);
+    expect(minSizes()).toEqual([[783, 625]]);
     expect(tauri.setSize).not.toHaveBeenCalled();
     // NEGATIVE CONTROL: read whole at 200%, the window meets the minimum.
     await pass(tauri.scaled);
@@ -1930,17 +1930,18 @@ describe("geometry reconciler", () => {
   });
 
   it("leaves a flush window in place at a fractional scale", async () => {
-    // Rebuilt from logical px, 1784 + 14 px at 1.75 lands a hair over 1798.
+    // Its width meets the 1918 px floor and its height doesn't. Rebuilt from
+    // logical px, 1919 + 14 px at 1.75 lands a hair over 1933.
     tauri.scaleFactor.mockResolvedValue(1.75);
-    tauri.innerSize.mockResolvedValue(tauri.size(1784, 1400));
-    tauri.outerSize.mockResolvedValue(tauri.size(1798, 1414));
-    tauri.outerPosition.mockResolvedValue({ x: 3840 - 1798, y: 0 });
+    tauri.innerSize.mockResolvedValue(tauri.size(1919, 1400));
+    tauri.outerSize.mockResolvedValue(tauri.size(1933, 1414));
+    tauri.outerPosition.mockResolvedValue({ x: 3840 - 1933, y: 0 });
     tauri.currentMonitor.mockResolvedValue(monitor(3840, 2160, 1.75));
     await start();
     setZoomLevel(1.75, "action");
     await flush();
     const [grown] = tauri.setSize.mock.calls.at(-1) ?? [];
-    expect([grown?.width, grown?.height]).toEqual([1784 / 1.75, 875]);
+    expect([grown?.width, grown?.height]).toEqual([1919 / 1.75, 875]);
     expect(tauri.setPosition).not.toHaveBeenCalled();
   });
 
@@ -1957,8 +1958,8 @@ describe("geometry reconciler", () => {
     native.gate = Promise.resolve();
     await flush();
     expect(minSizes()).toEqual([
-      [710, 625],
-      [640, 600],
+      [783, 625],
+      [689, 600],
     ]);
     const [moved] = tauri.setPosition.mock.calls.at(-1) ?? [];
     expect([moved?.x, moved?.y]).toEqual([100, 376]);
@@ -1976,17 +1977,17 @@ describe("geometry reconciler", () => {
     setZoomLevel(1.75, "action");
     await flush();
     // Nothing overtakes the call in flight.
-    expect(minSizes()).toEqual([[710, 625]]);
+    expect(minSizes()).toEqual([[783, 625]]);
     slow.resolve();
     await flush();
     expect(tauri.isMinimized).toHaveBeenCalledTimes(runs + 1);
     expect(minSizes()).toEqual([
-      [710, 625],
-      [994, 875],
+      [783, 625],
+      [1096, 875],
     ]);
     expect(tauri.setSize).toHaveBeenCalledTimes(1);
     const [grown] = tauri.setSize.mock.calls[0];
-    expect([grown.width, grown.height]).toEqual([994, 875]);
+    expect([grown.width, grown.height]).toEqual([1096, 875]);
   });
 
   it("never lets an obsolete setMinSize completion stand for the accepted minimum", async () => {
@@ -1998,14 +1999,14 @@ describe("geometry reconciler", () => {
     await flush();
     resetZoom("action");
     await flush();
-    expect(minSizes()).toEqual([[710, 625]]);
+    expect(minSizes()).toEqual([[783, 625]]);
     slow.resolve();
     await flush();
     expect(minSizes()).toEqual([
-      [710, 625],
+      [783, 625],
       [640, 600],
     ]);
-    // The window holds 640×600, so 710×625 is a raise again: held on an
+    // The window holds 640×600, so 783×625 is a raise again: held on an
     // unknown display for a window below it.
     tauri.innerSize.mockResolvedValue(tauri.size(700, 600));
     setZoomLevel(1.25, "action");
@@ -2054,8 +2055,8 @@ describe("geometry reconciler", () => {
     // The window already meets the minimum, yet the move is still owed.
     await pass();
     expect(minSizes()).toEqual([
-      [710, 625],
-      [710, 625],
+      [783, 625],
+      [783, 625],
     ]);
     const [moved] = tauri.setPosition.mock.calls.at(-1) ?? [];
     expect([moved?.x, moved?.y]).toEqual([100, 376]);
@@ -2066,8 +2067,8 @@ describe("geometry reconciler", () => {
     tauri.setPosition.mockRejectedValueOnce(new Error("ipc"));
     setZoomLevel(1.25, "action");
     await flush();
-    tauri.innerSize.mockResolvedValue(tauri.size(710, 625));
-    tauri.outerSize.mockResolvedValue(tauri.size(726, 664));
+    tauri.innerSize.mockResolvedValue(tauri.size(783, 625));
+    tauri.outerSize.mockResolvedValue(tauri.size(799, 664));
     const position = deferred<{ x: number; y: number }>();
     tauri.outerPosition.mockReturnValueOnce(position.promise);
     await pass();
@@ -2086,8 +2087,8 @@ describe("geometry reconciler", () => {
       .mockRejectedValueOnce(new Error("ipc"));
     setZoomLevel(1.25, "action");
     await flush();
-    tauri.innerSize.mockResolvedValue(tauri.size(710, 625));
-    tauri.outerSize.mockResolvedValue(tauri.size(726, 664));
+    tauri.innerSize.mockResolvedValue(tauri.size(783, 625));
+    tauri.outerSize.mockResolvedValue(tauri.size(799, 664));
     await pass();
     // The retry ran (and failed too).
     expect(tauri.outerPosition).toHaveBeenCalledTimes(2);
@@ -2615,7 +2616,7 @@ describe("monitor clamp", () => {
       vi.mocked(loadSettings).mockResolvedValue(settings({ zoom: 1.5 }));
       await start();
       expect(getZoomState()).toEqual({ level: 1.5, max: 2, saved: 1.5 });
-      expect(minSizes().at(-1)).toEqual([852, 750]);
+      expect(minSizes().at(-1)).toEqual([939, 750]);
       __resetZoomForTests();
       vi.clearAllMocks();
     }
@@ -2631,7 +2632,7 @@ describe("monitor clamp", () => {
     for (const cb of tauri.moved) cb();
     await vi.advanceTimersByTimeAsync(200);
     await flush();
-    expect(minSizes().at(-1)).toEqual([710, 625]);
+    expect(minSizes().at(-1)).toEqual([783, 625]);
   });
 
   it("sends an unchanged minimum once, a not-normal pass included", async () => {
@@ -2640,7 +2641,7 @@ describe("monitor clamp", () => {
     expect(minSizes()).toEqual([]);
     setZoomLevel(1.25, "action");
     await flush();
-    expect(minSizes()).toEqual([[710, 625]]);
+    expect(minSizes()).toEqual([[783, 625]]);
     const reads = tauri.innerSize.mock.calls.length;
     await pass();
     // A pass with nothing owed reads the frame (the inner size around the
@@ -2652,7 +2653,7 @@ describe("monitor clamp", () => {
     tauri.isMaximized.mockResolvedValue(false);
     await pass();
     // The window keeps the minimum it accepted across maximize and restore.
-    expect(minSizes()).toEqual([[710, 625]]);
+    expect(minSizes()).toEqual([[783, 625]]);
   });
 
   it("never raises the minimum past the window or grows it when the monitor is unknown", async () => {
@@ -2661,7 +2662,7 @@ describe("monitor clamp", () => {
     await start();
     setZoomLevel(1.25, "action");
     await flush();
-    expect(minSizes()).not.toContainEqual([710, 625]);
+    expect(minSizes()).not.toContainEqual([783, 625]);
     expect(tauri.setSize).not.toHaveBeenCalled();
     expect(tauri.setPosition).not.toHaveBeenCalled();
     // Negative control: a known monitor grows the same window.
@@ -2749,12 +2750,12 @@ describe("monitor pass pins", () => {
     await start();
     expect(getZoomState()).toEqual({ level: 2, max: 2, saved: 2 });
     expect(tauri.setZoom).toHaveBeenLastCalledWith(2);
-    expect(minSizes().at(-1)).toEqual([1136, 1000]);
+    expect(minSizes().at(-1)).toEqual([1252, 1000]);
     tauri.currentMonitor.mockResolvedValue(monitor(1366, 728));
     await pass(focusEvents(true));
     expect(getZoomState()).toEqual({ level: 1.25, max: 1.25, saved: 2 });
     expect(tauri.setZoom).toHaveBeenLastCalledWith(1.25);
-    expect(minSizes().at(-1)).toEqual([710, 625]);
+    expect(minSizes().at(-1)).toEqual([783, 625]);
     expect(__zoomWorkAreaForTests()).toEqual({
       x: 0,
       y: 0,
