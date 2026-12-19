@@ -656,7 +656,7 @@ describe("plan store: Antigravity's session folder", () => {
     await flush();
   });
 
-  it("a removal mid-turn cancels before it cleans", async () => {
+  it("a removal mid-turn sends the cleanup once, after the cancel, while the turn still runs", async () => {
     usePlanStore.setState({ runs: [agy("a")] });
     const turn = await startTurn("a");
     usePlanStore.getState().remove("a");
@@ -665,6 +665,8 @@ describe("plan store: Antigravity's session folder", () => {
     const [cleaned] = vi.mocked(cleanupHostAgentHome).mock.invocationCallOrder;
     expect(cancelled).toBeLessThan(cleaned);
     await turn.settleStale();
+    expect(cleanups()).toEqual([["sid-a"]]);
+    expect(find("a")).toBeUndefined();
   });
 
   it("a Claude run calls nothing", async () => {

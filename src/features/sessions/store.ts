@@ -15,6 +15,8 @@ import {
   type TranscriptSegment,
 } from "@/lib/ai/agent";
 import {
+  CONTAINER_BLOCKED_FALLBACK,
+  CONTAINER_BLOCKED_FALLBACK_IN_SETTINGS,
   CONTAINER_BLOCKED_REASON,
   CONTAINER_BLOCKED_REASON_IN_SETTINGS,
   CONTAINER_CAPABLE,
@@ -135,8 +137,9 @@ export interface AgentSession {
   /** Reasoning/effort level for the next turn ("" = provider default; else
    *  low/medium/high/xhigh). Changeable mid-session; mapped per-CLI in Rust. */
   effort: string;
-  /** Isolation mode, fixed at creation: "worktree" (host, worktree-confined by the
-   *  CLI's own OS sandbox) or "container" (also inside a Docker/Podman container). */
+  /** Isolation mode, fixed at creation: "worktree" (host: starts in the session
+   *  worktree; only Codex's OS sandbox confines its commands) or "container" (inside
+   *  a Docker/Podman container). */
   isolation: "worktree" | "container";
   /** Which CLI drives the session, fixed at creation. */
   agent: AgentKind;
@@ -159,6 +162,9 @@ export interface AgentSession {
   kept: boolean;
   turns: SessionTurn[];
 }
+
+const SETTINGS_UNREAD_START =
+  "Couldn't read your settings, so the session was not started. Try again.";
 
 const SYSTEM_PROMPT =
   "You are an autonomous coding agent working inside an isolated, throwaway git " +
@@ -579,11 +585,13 @@ async function runTurn(
       },
     });
   } catch (e) {
-    patchTurn({
-      status: "error",
-      error: presentError(e).summary,
-      statusText: "",
-    });
+    // A turn Stopped while the run was starting keeps its "Cancelled.".
+    if (find()?.turns[turnIndex]?.status === "running")
+      patchTurn({
+        status: "error",
+        error: presentError(e).summary,
+        statusText: "",
+      });
     setSession((s) => (ownsLastTurn(s) ? { ...s, running: false } : s));
     endTurn();
     return;
@@ -734,23 +742,31 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     if (!task || get().creating) return null;
     set({ creating: true });
     // Isolation is fixed for the life of the session (every turn must run the same way), so
-    // resolve it once. On the host every agent is worktree-confined by its own OS sandbox
-    // (Codex via `-s workspace-write`); "container" adds a kernel boundary. Every agent
-    // honors it — Copilot's container authenticates from `gh auth token` (no mountable creds
+    // resolve it once. On the host only Codex confines its commands (-s workspace-write);
+    // "container" adds a kernel boundary for every agent CONTAINER_CAPABLE allows.
+    // Copilot's container authenticates from `gh auth token` (no mountable creds
     // file). The composer's Isolation row overrides for THIS session; the global setting is
-    // only read (`??` short-circuits the await) when it didn't.
-    const isolation =
-      isolationOverride ??
-      (await loadSettings().catch(() => null))?.agentIsolation ??
-      "worktree";
+    // only read when it didn't, and a failed read starts nothing: a guess could run the agent
+    // with less isolation than the user chose.
+    let isolation = isolationOverride;
+    if (isolation === undefined) {
+      const settings = await loadSettings().catch(() => null);
+      if (!settings) {
+        toast.error(SETTINGS_UNREAD_START);
+        set({ creating: false });
+        return null;
+      }
+      isolation = settings.agentIsolation ?? "worktree";
+    }
     // The composer and dialogs hold this combination; this is the backstop for the
     // routes they can't see (an unresolved setting, a best-of-N arm). Without an
     // override the stored setting chose Container, so the toast points there.
     if (isolation === "container" && !CONTAINER_CAPABLE[agent]) {
       toast.error(
         isolationOverride === undefined
-          ? CONTAINER_BLOCKED_REASON_IN_SETTINGS
-          : CONTAINER_BLOCKED_REASON,
+          ? (CONTAINER_BLOCKED_REASON_IN_SETTINGS[agent] ??
+              CONTAINER_BLOCKED_FALLBACK_IN_SETTINGS)
+          : (CONTAINER_BLOCKED_REASON[agent] ?? CONTAINER_BLOCKED_FALLBACK),
       );
       set({ creating: false });
       return null;

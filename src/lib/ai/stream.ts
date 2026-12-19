@@ -6,7 +6,12 @@ import {
   gitReviewWorktree,
 } from "@/lib/git/api";
 import { toastError } from "@/lib/toast";
-import { cancelAgentReview, providerKind, runAgentReview } from "./agent";
+import {
+  cancelAgentReview,
+  noticeEffect,
+  providerKind,
+  runAgentReview,
+} from "./agent";
 import { createAiClient, ModelRefusalError, runAgenticStream } from "./client";
 import { isCliProvider } from "./providers";
 import { type CliSettleOutcome, createCliSettle } from "./stream-settle";
@@ -55,6 +60,9 @@ export interface CliStreamOpts {
    *  event resolves only when this says so, and otherwise rejects as incomplete;
    *  omitted, such a run is trusted as the backend's cancel and resolves. */
   isCancelled?: () => boolean;
+  /** Receives the sentence of each notice the run sends that has one to show
+   *  (`noticeEffect(...).note`); silent notices never reach it. */
+  onNotice?: (text: string) => void;
 }
 
 /**
@@ -81,6 +89,7 @@ export async function runCliStream({
   onThoughts,
   onTimedOut,
   isCancelled,
+  onNotice,
 }: CliStreamOpts): Promise<void> {
   const kind = providerKind(ai.provider);
   if (!kind) throw new Error(`Unsupported CLI provider: ${ai.provider}`);
@@ -107,7 +116,16 @@ export async function runCliStream({
 
   try {
     await new Promise<void>((resolve, reject) => {
-      const run = createCliSettle({ setText, setStatus });
+      const run = createCliSettle({
+        setText,
+        setStatus,
+        onNotice: onNotice
+          ? (code, text) => {
+              const { note } = noticeEffect({ code, text });
+              if (note !== null) onNotice(note);
+            }
+          : undefined,
+      });
       const settle = (outcome: CliSettleOutcome | null) => {
         if (!outcome) return;
         switch (outcome.kind) {
@@ -202,6 +220,8 @@ export interface StreamAiOpts {
   /** Whether the caller cancelled the run — tells a CLI run that ended with no
    *  terminal event a cancel from an incomplete run. CLI path only. */
   isCancelled?: () => boolean;
+  /** Receives each shown notice sentence the run sends. CLI path only. */
+  onNotice?: (text: string) => void;
   /** CLI path: receives the agent review id (cancel via `cancelAgentReview`). */
   onCliId: (id: string) => void;
   /** HTTP path: receives the AbortController driving the stream (cancel via
@@ -233,11 +253,13 @@ export async function streamAi({
   onThoughts,
   onTimedOut,
   isCancelled,
+  onNotice,
   onCliId,
   onAbort,
 }: StreamAiOpts): Promise<void> {
   if (isCliProvider(ai.provider)) {
     await runCliStream({
+      onNotice,
       ai,
       system,
       prompt,

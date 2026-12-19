@@ -102,7 +102,7 @@ import { useUiStore } from "@/lib/stores/ui";
 import { formatDuration, validEpochMs } from "@/lib/time";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { PR_SWITCH_LOADING_REASON } from "./PrMergeabilityBanner";
-import { ReviewHistory } from "./ReviewHistory";
+import { ReviewHistory, ReviewNotices } from "./ReviewHistory";
 import { ThoughtsDisclosure } from "./ThoughtsDisclosure";
 
 /** Pre-run note shown when a re-run's "changes since" delta couldn't be used. */
@@ -195,6 +195,7 @@ export function PrReviewPanel({
     phase,
     error,
     thoughts,
+    notices,
     startedAt,
     endedAt,
     recordId,
@@ -324,6 +325,8 @@ export function PrReviewPanel({
   // compare and back doesn't discard a choice. A ref, so it resets on remount
   // alongside `reviewOverride` — a one-off choice never leaks past this panel.
   const modelMemory = useRef<Partial<Record<AiProviderId, string>>>({});
+  // The same for the CLI path, which names one provider's binary.
+  const pathMemory = useRef<Partial<Record<AiProviderId, string>>>({});
   const reviewAi = reviewOverride ?? globalReviewAi;
   const provider = reviewAi?.provider ?? "anthropic";
   const needsKey = PROVIDERS_REQUIRING_KEY.includes(provider);
@@ -596,10 +599,12 @@ export function PrReviewPanel({
               if (!v || !reviewAi || v === provider) return;
               const next = v as AiProviderId;
               modelMemory.current[provider] = reviewAi.model;
+              pathMemory.current[provider] = reviewAi.cliPath;
               updateReview({
                 provider: next,
                 model:
                   modelMemory.current[next] ?? defaultModelForProvider(next),
+                cliPath: pathMemory.current[next],
               });
             }}
           >
@@ -993,7 +998,7 @@ export function PrReviewPanel({
               <WarningIcon className="size-3 shrink-0" />
               <span className="min-w-0">
                 This review saw a truncated diff — agentic review lets it read
-                the full changes.
+                the changed files directly.
               </span>
               <button
                 type="button"
@@ -1031,6 +1036,12 @@ export function PrReviewPanel({
                 {DELTA_NOTE[deltaState]}
               </p>
             )}
+          {/* Only a finished review: the text never moves while it streams; a
+              running review shows the sentence only in its status line, before
+              any text arrives. */}
+          {phase === "done" && text.trim() && (
+            <ReviewNotices notices={notices} className="mb-3" />
+          )}
           {phase === "error" ? (
             <div className="space-y-2">
               <p className="flex items-start gap-1.5 text-xs text-destructive">

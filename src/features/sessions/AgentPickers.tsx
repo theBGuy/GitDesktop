@@ -80,10 +80,10 @@ export function modelInputSize(value: string): number {
 }
 
 /** The model for a run: the agent's models are searchable — its live catalog
- *  where the CLI can list one (opencode, Codex, Copilot), else that CLI's static
- *  suggestions — and any other id typed here reaches the CLI verbatim (custom
- *  providers publish ids no static list can carry). `""` is the account default
- *  and shows the placeholder. */
+ *  where the CLI can list one (opencode, Codex, Copilot, Antigravity), else
+ *  that CLI's static suggestions — and any other id typed here reaches the CLI
+ *  verbatim (custom providers publish ids no static list can carry). `""` is
+ *  the account default and shows the placeholder. */
 export function ModelPicker({
   value,
   onChange,
@@ -810,10 +810,10 @@ const AGENT_PICKER_ITEMS: Record<AgentKind, string> = {
   antigravity: "Antigravity",
 };
 
-/** Picks the CLI for a NEW session (fixed once it starts). Every agent runs either
- *  way — host (worktree-confined; Codex adds its own OS-enforced sandbox) or
- *  container, provided that agent is baked into the image. Only Codex's MCP support
- *  is container-only. Reused by the plan composer and the best-of-N arm editor. */
+/** Picks the CLI for a NEW session (fixed once it starts). On the host only Codex's
+ *  commands are confined (its OS sandbox); a container confines any agent baked into
+ *  the image, except Antigravity, which runs on the host only. MCP support varies per
+ *  agent (`mcpSupportedFor`). Reused by the plan composer and the best-of-N arm editor. */
 export function AgentPicker({
   value,
   onChange,

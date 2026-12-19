@@ -41,6 +41,11 @@ export interface PersistedReview {
    *  into the next run's soft context (that reads `text` alone). Absent for
    *  non-agentic / codex runs. Additive optional field; schemaVersion stays 1. */
   thoughts?: string;
+  /** Warning sentences the run sent about steps it skipped or was refused, in
+   *  arrival order, shown above the review text. DISPLAY-ONLY — never fed into the
+   *  next run and never posted. Absent when the run sent none. Additive optional
+   *  field; schemaVersion stays 1. Read it through {@link reviewNotices}. */
+  notices?: string[];
   /** PR head at the time this review ran — the delta anchor for the next run. */
   headSha: string;
   startedAt: number;
@@ -75,6 +80,15 @@ export function isPartialReview(r: Pick<PersistedReview, "phase">): boolean {
  *  record's body. */
 export const reviewText = (r: Pick<PersistedReview, "text">): string =>
   typeof r.text === "string" ? r.text : "";
+
+/** A stored record's warning sentences, type-checked out of untrusted store JSON:
+ *  only the non-empty string members of an array, and none for anything else. */
+export const reviewNotices = (r: Pick<PersistedReview, "notices">): string[] =>
+  Array.isArray(r.notices)
+    ? r.notices.filter(
+        (n): n is string => typeof n === "string" && n.trim() !== "",
+      )
+    : [];
 
 /** A partial record's stop reason, type-checked out of untrusted store JSON: a
  *  non-boolean `timedOut` reads as "failed", a non-string `error` as no reason. */

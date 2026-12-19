@@ -114,6 +114,8 @@ export type ReviewPhase =
   | "error"
   | "cancelled";
 
+const NO_NOTICES: readonly string[] = [];
+
 /** State of one review run, keyed by repo + PR in the store. */
 export interface ReviewEntry {
   phase: ReviewPhase;
@@ -155,6 +157,9 @@ export interface ReviewEntry {
    *  a single patch, so it lives on the entry, not the per-token `texts` map). The
    *  panel shows it behind a "Thought process" disclosure; the dock ignores it. */
   thoughts?: string;
+  /** The distinct warning sentences the run's notices carried, in arrival order.
+   *  The panel shows them above the review text once the review is done. */
+  notices?: string[];
   /** The OTHER review mode a user queued behind this in-flight run — drives the panel's
    *  "runs next" chip. Set only while this entry is running/queued; cleared when the
    *  queued run starts or is dismissed. */
@@ -537,6 +542,7 @@ export async function startReview(
     deltaState: undefined,
     truncatedCoverage: undefined,
     thoughts: undefined,
+    notices: undefined,
     // A fresh run has nothing queued behind it yet; if this IS the drained queued
     // run, clear the chip now that it has become the active run.
     queuedMode: undefined,
@@ -827,6 +833,11 @@ export async function startReview(
       onThoughts: (t) => {
         if (owns()) patch({ thoughts: t });
       },
+      onNotice: (n) => {
+        if (!owns()) return;
+        const seen = useReviewStore.getState().entries[key]?.notices ?? [];
+        if (!seen.includes(n)) patch({ notices: [...seen, n] });
+      },
       onTimedOut: () => {
         timedOut = true;
       },
@@ -863,6 +874,7 @@ export async function startReview(
     // The agentic run's narration, peeled off at settle — persisted as display-only
     // metadata (omitted when empty; the next run's soft context reads `text` alone).
     const thoughts = useReviewStore.getState().entries[key]?.thoughts;
+    const notices = useReviewStore.getState().entries[key]?.notices ?? [];
     if (finalText.trim()) {
       void saveReview(target.repoPath, {
         schemaVersion: 1,
@@ -875,6 +887,7 @@ export async function startReview(
         title,
         text: finalText,
         ...(thoughts?.trim() ? { thoughts } : {}),
+        ...(notices.length > 0 ? { notices } : {}),
         // Empty when the view supplied no head (degenerate no-commits state);
         // the next run then routes to the safe "indeterminate" delta path and
         // self-heals once a later review records a real SHA.
@@ -1230,6 +1243,9 @@ export function useReviewRun(target: ReviewTarget) {
     /** The finished agentic run's streamed narration — shown behind a collapsed
      *  "Thought process" disclosure. Empty on non-agentic / codex runs. */
     thoughts: entry.thoughts ?? "",
+    /** The run's distinct warning sentences, in arrival order; empty when it sent
+     *  none. The panel shows them only on a `done` review. */
+    notices: entry.notices ?? NO_NOTICES,
     /** Epoch ms when the run entered "running" (queue wait excluded) — the anchor
      *  for a live elapsed/duration surface. Absent while queued or idle. */
     startedAt: entry.startedAt,

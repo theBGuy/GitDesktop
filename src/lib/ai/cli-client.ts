@@ -6,6 +6,7 @@ import {
   type ReviewEvent,
   runAgentReview,
 } from "./agent";
+import { VERSION_GATED } from "./agent-capabilities";
 import { PROVIDER_LABELS } from "./providers";
 import { terminalErrorMessage } from "./terminal-error";
 import type { AiClient, AiSettings, AiStreamRequest } from "./types";
@@ -89,6 +90,8 @@ export function createCliClient(settings: AiSettings): AiClient {
         repoPath: req.repoPath,
         repoAware: false,
         mcpSelf: false,
+        // The draft field appends what it gets, so narration must never reach it.
+        wholeAnswer: true,
         reviewId,
         onEvent: push,
       })
@@ -192,6 +195,14 @@ export function createCliClient(settings: AiSettings): AiClient {
           return {
             ok: false,
             message: `${label} CLI not found — install it or set its path in Settings.`,
+          } as const;
+        }
+        // The backend refuses every run of a version-gated CLI whose version it
+        // could not read, so a found binary alone does not pass.
+        if (VERSION_GATED[kind] && !info.version?.trim()) {
+          return {
+            ok: false,
+            message: `GitDesktop could not read the ${label} CLI's version. Check its path in Settings, then try again.`,
           } as const;
         }
         if (info.authed === "notAuthed") {

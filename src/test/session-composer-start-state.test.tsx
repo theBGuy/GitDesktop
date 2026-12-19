@@ -125,6 +125,24 @@ async function typeAndSend(
   await user.click(send);
 }
 
+/** Types a task, switches to Best-of-N and runs the dialog's arms. */
+async function runBestOfN(
+  user: ReturnType<typeof userEvent.setup>,
+  text: string,
+) {
+  await user.type(textarea(), text);
+  await user.click(screen.getByRole("button", { name: "Run options" }));
+  await user.click(await screen.findByRole("radio", { name: "Best-of-N" }));
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: "Best-of-N…" }));
+  const dialog = await screen.findByRole("dialog", {
+    name: "Run this task several ways",
+  });
+  const run = within(dialog).getByRole("button", { name: /^Run \d+ agents$/ });
+  await waitFor(() => expect(run).toBeEnabled());
+  await user.click(run);
+}
+
 /** Makes the next `start` wait; the returned function settles it. */
 function deferStart() {
   let resolve: (id: string | null) => void = () => undefined;
@@ -357,6 +375,33 @@ describe("SessionComposer start state: jump, failed start, repo switch", () => {
     expect(sent).toEqual(expect.any(String));
     expect(sent).not.toBe("/fix the parser");
     expect(textarea()).toHaveValue("/fix the parser");
+  });
+
+  it("a Best-of-N run that started no session gives back the typed command", async () => {
+    const user = userEvent.setup();
+    mount();
+    await runBestOfN(user, "/fix the parser");
+    await act(() => Promise.resolve());
+    expect(startEnsemble).toHaveBeenCalledTimes(1);
+    expect(textarea()).toHaveValue("/fix the parser");
+  });
+
+  it("a Best-of-N run that started no session after a repository switch leaves the draft alone", async () => {
+    let resolve: (ids: string[]) => void = () => undefined;
+    startEnsemble.mockImplementationOnce(
+      () =>
+        new Promise<string[]>((r) => {
+          resolve = r;
+        }),
+    );
+    const user = userEvent.setup();
+    const { update } = mount();
+    await runBestOfN(user, "alpha task");
+    expect(textarea()).toHaveValue("");
+    act(() => useUiStore.setState({ repoPath: OTHER }));
+    update({ repoPath: OTHER });
+    await act(async () => resolve([]));
+    expect(textarea()).toHaveValue("");
   });
 
   it("a start that throws keeps the task", async () => {

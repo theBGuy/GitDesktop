@@ -8,6 +8,7 @@ import { AboutSection } from "@/features/settings/AboutSection";
 import { CliProviderConfig } from "@/features/settings/AiProviderSection";
 import { type AgentInfo, detectAgentCli } from "@/lib/ai/agent";
 import { createCliClient } from "@/lib/ai/cli-client";
+import { PROVIDER_LABELS } from "@/lib/ai/providers";
 import type { AiSettings } from "@/lib/ai/types";
 import type { SystemHealth, ToolStatus } from "@/lib/system/health";
 import { invoke } from "@/lib/tauri/invoke";
@@ -223,7 +224,8 @@ describe("About, the Antigravity row", () => {
     mount(<AboutSection />);
     const row = await agyRow();
     expect(within(row).getByText(WINDOWS_ONLY)).toBeInTheDocument();
-    expect(within(row).getByText("Not found")).toBeInTheDocument();
+    expect(within(row).getByText("Not supported")).toBeInTheDocument();
+    expect(within(row).queryByText("Not found")).toBeNull();
     expect(
       within(row).getByText(
         "Keyless agent sessions, review and generation via your Google account.",
@@ -249,5 +251,38 @@ describe("Settings > AI, Test connection for Antigravity", () => {
       unsupported: WINDOWS_ONLY,
     });
     expect(await test()).toStrictEqual({ ok: false, message: WINDOWS_ONLY });
+  });
+});
+
+describe("Settings > AI, Test connection when the CLI's version can't be read", () => {
+  const unreadVersion = (label: string) =>
+    `GitDesktop could not read the ${label} CLI's version. Check its path in Settings, then try again.`;
+  const test = (provider: AiSettings["provider"]) =>
+    createCliClient({ ...AGY, provider }).testConnection();
+
+  it("fails for Antigravity found with no version", async () => {
+    detects({ version: null });
+    expect(await test("antigravity-cli")).toStrictEqual({
+      ok: false,
+      message: unreadVersion(PROVIDER_LABELS["antigravity-cli"]),
+    });
+  });
+
+  it("fails for opencode found with no version", async () => {
+    detects({ path: "C:/bin/opencode.exe", version: null });
+    expect(await test("opencode-cli")).toStrictEqual({
+      ok: false,
+      message: unreadVersion(PROVIDER_LABELS["opencode-cli"]),
+    });
+  });
+
+  it("passes for Antigravity found with a version", async () => {
+    detects({ version: "1.5.20" });
+    expect(await test("antigravity-cli")).toStrictEqual({ ok: true });
+  });
+
+  it("passes for Claude found with no version, which no run depends on", async () => {
+    detects({ path: "C:/bin/claude.exe", version: null });
+    expect(await test("claude-cli")).toStrictEqual({ ok: true });
   });
 });

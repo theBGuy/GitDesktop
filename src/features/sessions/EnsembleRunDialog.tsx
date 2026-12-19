@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/dialog";
 import type { AgentKind } from "@/lib/ai/agent";
 import {
+  CONTAINER_BLOCKED_FALLBACK,
   CONTAINER_BLOCKED_REASON,
   CONTAINER_CAPABLE,
 } from "@/lib/ai/agent-capabilities";
@@ -161,12 +162,15 @@ function EnsembleArms({
   const containerBlocked = (agent: AgentKind) =>
     isolation === "container" && !CONTAINER_CAPABLE[agent];
   const armNotice = (agent: AgentKind): string | null => {
-    if (containerBlocked(agent)) return CONTAINER_BLOCKED_REASON;
+    if (containerBlocked(agent))
+      return CONTAINER_BLOCKED_REASON[agent] ?? CONTAINER_BLOCKED_FALLBACK;
     if (imageAgents !== undefined && !imageAgents.includes(agent))
       return imageMissingAgentText(agent);
     return null;
   };
-  const runBlocked = arms.some((a) => containerBlocked(a.agent));
+  // Run names the first blocked arm in display order.
+  const firstBlocked = arms.find((a) => containerBlocked(a.agent));
+  const runBlocked = firstBlocked !== undefined;
   const missingSummary = arms
     .map((arm, i) => {
       const notice = armNotice(arm.agent);
@@ -238,7 +242,12 @@ function EnsembleArms({
         </Button>
         <DisabledReasonButton
           disabled={runBlocked}
-          reason={runBlocked ? CONTAINER_BLOCKED_REASON : null}
+          reason={
+            firstBlocked
+              ? (CONTAINER_BLOCKED_REASON[firstBlocked.agent] ??
+                CONTAINER_BLOCKED_FALLBACK)
+              : null
+          }
           onClick={() =>
             onRun(
               arms.map((a) => ({

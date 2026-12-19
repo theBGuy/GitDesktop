@@ -173,6 +173,27 @@ test("status and tool events drive the status line", () => {
   assert.deepEqual(statuses, ["Preparing…", "Reading src/a.ts…", "Searching…"]);
 });
 
+test("a notice reaches onNotice and settles nothing, leaving text and status alone", () => {
+  const texts = [];
+  const statuses = [];
+  const notices = [];
+  const run = createCliSettle({
+    setText: (t) => texts.push(t),
+    setStatus: (s) => statuses.push(s),
+    onNotice: (code, text) => notices.push([code, text]),
+  });
+  assert.equal(run.onEvent({ kind: "delta", text: "A" }), null);
+  assert.equal(
+    run.onEvent({ kind: "notice", code: "agyToolBlocked", text: "S" }),
+    null,
+  );
+  assert.deepEqual(notices, [["agyToolBlocked", "S"]]);
+  assert.deepEqual(texts, ["A"]);
+  assert.deepEqual(statuses, []);
+  // Still unsettled: the terminal that follows settles the run.
+  assert.equal(run.onEvent(done("A")).kind, "done");
+});
+
 test("gate: a returned terminal waits for the channel's own, keeping late deltas in order", async () => {
   const { createChannelGate } = settleModule;
   const { run, texts } = harness();

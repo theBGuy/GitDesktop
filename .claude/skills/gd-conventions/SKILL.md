@@ -2334,7 +2334,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `replaceNativeSession` a run-local flag that lets the next `nativeSession`
   of that run replace the stored id under the store's ownership gate, while
   the notice alone never drops the id. The conversation-id token is opaque and
-  never parsed.
+  never parsed. A review run takes notices through `streamAi`'s `onNotice`,
+  which forwards only a notice whose `noticeEffect` note is non-null; the
+  review store keeps the distinct sentences as `ReviewEntry.notices`
+  (`src/lib/stores/reviews.ts`), saves them with a completed review
+  (`PersistedReview.notices`, read through `reviewNotices`), and the panel and
+  Previous reviews render them through `ReviewNotices`
+  (`src/features/pulls/ReviewHistory.tsx`) as warning paragraphs above the
+  review text, never in the posted body.
 - **Per-agent capabilities** — a new difference between agents is gated on a
   capability `Record` in `src/lib/ai/agent-capabilities.ts`, total over
   `AgentKind`, in place of a list of agent names or a `!== "codex"` test (the
@@ -2690,8 +2697,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   read-back, the model listing and catalog, the sign-in export, and the
   container probe and import clients), the Antigravity model listing (also
   `capture_tree`), and the login-shell probes, which arm their `setsid` child
-  and never call `prepare`. Unarmed on purpose: the
-  gh/glab sign-in child in forge/session.rs, the two console launchers, and
+  and never call `prepare`. Unarmed on purpose:
+  the gh/glab sign-in child in forge/session.rs, the two console launchers, and
   the PTY children (pty.rs `start_kill`): a teardown kills only the live tree,
   reached before the root's kill (Windows: a waited `taskkill /T`; macOS and
   Linux: a parent-pid walk snapshotted before the first signal, hung up, then

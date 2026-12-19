@@ -342,10 +342,10 @@ mod tests {
     fn agy_detect_arm(scan: &crate::source_scan::Scan) -> Result<(), String> {
         use crate::source_scan::{first_failing, Kind};
         let calls = scan.calls("agy_detection");
-        let in_arm =
-            scan.nodes().kind(Kind::If).iter().any(|i| {
-                i.cond().is_some_and(|c| c.is(AGY_ID_COND)) && calls.within(&i).len() == 1
-            });
+        let in_arm = scan.nodes().kind(Kind::If).iter().any(|i| {
+            i.cond().is_some_and(|c| c.is(AGY_ID_COND))
+                && i.body().is_some_and(|then| calls.within(&then).len() == 1)
+        });
         first_failing(&[(
             calls.len() == 1 && in_arm,
             "the Antigravity arm reads its row through one `agy_detection` call",
@@ -366,6 +366,14 @@ mod tests {
             &scan,
             &respelled,
             "callee respelled",
+            clause,
+        );
+        let swapped = crate::agent::tests::then_else_swapped(&scan, &open, AGY_ID_COND);
+        flips(
+            &agy_detect_arm,
+            &scan,
+            &swapped,
+            "then and else swapped",
             clause,
         );
         let call = scan.calls("agy_detection").expect_one();

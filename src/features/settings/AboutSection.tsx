@@ -151,9 +151,10 @@ const TOOL_STATE: Record<ToolState, { word: string; icon: ReactNode }> = {
   },
 };
 
+// A platform refusal comes with found false; it reads as unsupported, not missing.
 function toolState(tool: ToolStatus, unsupported: string | null): ToolState {
-  if (!tool.found) return "missing";
   if (unsupported) return "unsupported";
+  if (!tool.found) return "missing";
   return "installed";
 }
 

@@ -17,6 +17,7 @@ import { useResearchStore } from "@/features/research/store";
 import { clampHighlight } from "@/features/shortcuts/palette-highlight";
 import { type AgentKind, defaultAgentKind } from "@/lib/ai/agent";
 import {
+  CONTAINER_BLOCKED_FALLBACK,
   CONTAINER_BLOCKED_REASON,
   CONTAINER_CAPABLE,
   MCP_DISABLED_REASON,
@@ -145,7 +146,11 @@ function isolationNoteFor({
           : "Runs on the host for this session — file writes are confined by convention, not the kernel.",
     };
   }
-  if (agentBlocked) return { tone: "warn", text: CONTAINER_BLOCKED_REASON };
+  if (agentBlocked)
+    return {
+      tone: "warn",
+      text: CONTAINER_BLOCKED_REASON[agent] ?? CONTAINER_BLOCKED_FALLBACK,
+    };
   // A probe that failed with nothing to show for it. (Once there IS data, a later
   // refetch failing — the recovery poll hitting a blip — shouldn't replace the
   // specific reason Start is blocked with a vaguer one.)
@@ -835,6 +840,8 @@ export function SessionComposer({
       ? effectiveMcp.filter((id) => mcpServersForAgent.some((s) => s.id === id))
       : undefined;
     startedRef.current = true;
+    const typed = draft;
+    const typedIn = repoPath;
     void startEnsemble(
       repoPath,
       pendingEnsemble,
@@ -843,7 +850,9 @@ export function SessionComposer({
       // Every arm runs the same way — arms differ by agent/model/effort only.
       startIsolation ?? undefined,
     ).then((ids) => {
-      if (ids.length === 0) startedRef.current = false;
+      if (ids.length > 0) return;
+      startedRef.current = false;
+      restoreDraft(typed, typedIn);
     });
     clearDraft();
     setPendingEnsemble("");

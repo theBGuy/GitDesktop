@@ -90,6 +90,9 @@ export type CliSettleOutcome =
 export interface CliSettleCallbacks {
   setText: (text: string) => void;
   setStatus: (status: string) => void;
+  /** Receives each `notice` event; a notice settles nothing and touches neither
+   *  the text nor the status. */
+  onNotice?: (code: string, text: string) => void;
 }
 
 /** A short, human status line for a tool step, from the normalized kind + target
@@ -130,6 +133,7 @@ export interface CliSettle {
 export function createCliSettle({
   setText,
   setStatus,
+  onNotice,
 }: CliSettleCallbacks): CliSettle {
   let buffer = "";
   let settled = false;
@@ -142,6 +146,8 @@ export function createCliSettle({
       setStatus(event.text);
     } else if (event.kind === "tool") {
       setStatus(toolStatusLine(event.tool, event.target));
+    } else if (event.kind === "notice") {
+      onNotice?.(event.code, event.text);
     } else if (event.kind === "done") {
       settled = true;
       // An errored run keeps whatever streamed — partial text plus the error, no strip.

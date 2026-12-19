@@ -20,7 +20,7 @@ import { create } from "zustand";
 import { PR_SWITCH_LOADING_REASON } from "@/features/pulls/PrMergeabilityBanner";
 import { PrReviewPanel } from "@/features/pulls/PrReviewPanel";
 import { useArchivedLatch } from "@/features/pulls/RemotePrView";
-import type { AgentInfo } from "@/lib/ai/agent";
+import { type AgentInfo, detectAgentCli } from "@/lib/ai/agent";
 import type { ReviewMode } from "@/lib/ai/types";
 import {
   PR_ARCHIVED_READONLY_MESSAGE,
@@ -57,6 +57,7 @@ const run = vi.hoisted(() => ({
   generating: false,
   phase: undefined as ReviewPhase | undefined,
   mode: "general" as ReviewMode,
+  notices: [] as string[],
 }));
 const stored = vi.hoisted(() => ({
   done: [] as PersistedReview[],
@@ -201,6 +202,7 @@ beforeEach(() => {
   run.generating = false;
   run.phase = undefined;
   run.mode = "general";
+  run.notices = [];
   stored.done = [];
   stored.partials = [];
   stored.gate = null;
@@ -231,6 +233,7 @@ beforeEach(() => {
     phase: run.phase ?? (run.generating ? "running" : "done"),
     error: "",
     thoughts: "",
+    notices: run.notices,
     startedAt: 1_700_000_000_000,
     endedAt: 1_700_000_060_000,
     recordId: run.recordId,
@@ -1094,5 +1097,131 @@ describe("agentic review toggle", () => {
     );
     expect(toggle()).toBeNull();
     expect(screen.queryByText(/^Agentic review/)).toBeNull();
+  });
+});
+
+describe("a review's warning sentences", () => {
+  const BLOCKED = "A permission rule blocked Antigravity's shell step.";
+  const DENIED =
+    "Antigravity skipped a step that needed a permission this run does not have (read_url).";
+  const OLD = "Old findings.";
+  const warning = (text: string) =>
+    screen.queryAllByText(text, { selector: "span" });
+  const follows = (a: Node, b: Node) =>
+    Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+  /** Opens the history row `id` and returns its list item once its text shows. */
+  async function openRow(user: ReturnType<typeof renderPanel>, id: string) {
+    await waitFor(() => expect(user.client.isFetching()).toBe(0));
+    await user.click(screen.getByRole("button", { name: /Previous reviews/ }));
+    const toggle = document.querySelector<HTMLElement>(`[data-row="${id}"]`);
+    if (!toggle) throw new Error("no history row");
+    await user.click(toggle);
+    await screen.findByText(OLD);
+    return screen.getByRole("listitem");
+  }
+
+  it("shows each distinct sentence once, with its icon, above a done review's text", () => {
+    run.phase = "done";
+    run.notices = [BLOCKED, BLOCKED, DENIED];
+    renderPanel();
+    const body = screen.getByText(TEXT);
+    for (const sentence of [BLOCKED, DENIED]) {
+      const shown = warning(sentence);
+      expect(shown).toHaveLength(1);
+      expect(shown[0].parentElement?.querySelector("svg")).not.toBeNull();
+      expect(follows(shown[0], body)).toBe(true);
+    }
+  });
+
+  it.each(["running", "cancelled", "error", "queued", "idle"] as const)(
+    "shows none while the review is %s, text and all",
+    (phase) => {
+      run.phase = phase;
+      run.generating = phase === "running" || phase === "queued";
+      run.notices = [BLOCKED];
+      renderPanel();
+      expect(warning(BLOCKED)).toEqual([]);
+    },
+  );
+
+  it("posts the review text alone while the sentences show", async () => {
+    run.phase = "done";
+    run.notices = [BLOCKED];
+    const user = renderPanel();
+    expect(warning(BLOCKED)).toHaveLength(1);
+    expect(postButton()).not.toHaveAttribute("aria-disabled");
+    await user.click(postButton());
+    await waitFor(() => expect(onPost).toHaveBeenCalledTimes(1));
+    expect(onPost.mock.calls[0][0]).toContain(TEXT);
+    expect(onPost.mock.calls[0][0]).not.toContain(BLOCKED);
+  });
+
+  it("a history row shows its saved sentences above, never inside, its scrolling box", async () => {
+    stored.done = [rec("old", { text: OLD, notices: [BLOCKED] })];
+    const row = await openRow(renderPanel(), "old");
+    const shown = warning(BLOCKED);
+    expect(shown).toHaveLength(1);
+    expect(row.querySelectorAll("p.text-warning")).toHaveLength(1);
+    const box = screen.getByText(OLD).closest(".overflow-y-auto");
+    if (!box) throw new Error("no scrolling box");
+    expect(box.contains(shown[0])).toBe(false);
+    expect(follows(shown[0], box)).toBe(true);
+  });
+
+  it.each([
+    ["absent", {}],
+    ["a string", { notices: BLOCKED }],
+    ["a number and a blank", { notices: [1, ""] }],
+  ])("a history row whose notices are %s shows none", async (_, extra) => {
+    stored.done = [
+      rec("old", { text: OLD, ...(extra as Partial<PersistedReview>) }),
+    ];
+    const row = await openRow(renderPanel(), "old");
+    expect(row.querySelectorAll("p.text-warning")).toHaveLength(0);
+    expect(warning(BLOCKED)).toEqual([]);
+  });
+});
+
+describe("the CLI path across in-panel provider switches", () => {
+  /** Detection answers by path, so this line shows only while the override
+   *  names Claude's binary. */
+  const CLAUDE_NOTE = "This Claude binary is the one at /bin/claude.";
+  const providerPicker = (label: string) => {
+    const trigger = screen
+      .getAllByRole("combobox")
+      .find((el) => el.textContent?.startsWith(label));
+    if (!trigger) throw new Error(`no provider picker showing ${label}`);
+    return trigger;
+  };
+  const lastDetectedPath = () =>
+    vi.mocked(detectAgentCli).mock.calls.at(-1)?.[1];
+
+  it("drops the path on a switch away and restores it on the way back", async () => {
+    settingsMock.value = {
+      ...DEFAULT_SETTINGS,
+      reviewAi: {
+        ...DEFAULT_SETTINGS.reviewAi,
+        provider: "claude-cli",
+        model: "",
+        cliPath: "/bin/claude",
+      },
+    };
+    detectByPath.set("/bin/claude", { found: true, unsupported: CLAUDE_NOTE });
+    const user = renderPanel();
+    await screen.findByText(CLAUDE_NOTE);
+
+    await user.click(providerPicker("Claude Code (CLI)"));
+    await user.click(
+      await screen.findByRole("option", { name: "Codex (CLI)" }),
+    );
+    await waitFor(() => expect(screen.queryByText(CLAUDE_NOTE)).toBeNull());
+    expect(lastDetectedPath()).toBeUndefined();
+
+    await user.click(providerPicker("Codex (CLI)"));
+    await user.click(
+      await screen.findByRole("option", { name: "Claude Code (CLI)" }),
+    );
+    expect(await screen.findByText(CLAUDE_NOTE)).toBeInTheDocument();
   });
 });

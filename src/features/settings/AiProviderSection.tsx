@@ -133,6 +133,8 @@ function ModelPicker({
   const catalog = availableModels.data;
   const models = catalog?.models ?? [];
   const modelMemory = useRef<Partial<Record<AiProviderId, string>>>({});
+  // A CLI path names one provider's binary, so each provider keeps its own.
+  const pathMemory = useRef<Partial<Record<AiProviderId, string>>>({});
   // Only a failed fetch carries unbounded provider prose, so it alone is clamped and
   // given a tooltip; every other line is short enough to render whole.
   const failureReason =
@@ -143,8 +145,9 @@ function ModelPicker({
   const hint = ((): string => {
     switch (true) {
       // Derived, not a provider literal: a CLI with a live catalog (opencode,
-      // Codex, Copilot) falls through to the loading/live branches like an HTTP
-      // provider — and a failed probe falls through so its reason surfaces.
+      // Codex, Copilot, Antigravity) falls through to the loading/live branches
+      // like an HTTP provider — and a failed probe falls through so its reason
+      // surfaces.
       case isCli &&
         catalog?.live !== true &&
         catalog?.cause !== "failed" &&
@@ -174,10 +177,12 @@ function ModelPicker({
 
   function switchProvider(provider: AiProviderId) {
     modelMemory.current[value.provider] = value.model;
+    pathMemory.current[value.provider] = value.cliPath;
     onChange({
       ...value,
       provider,
       model: modelMemory.current[provider] ?? defaultModelForProvider(provider),
+      cliPath: pathMemory.current[provider],
     });
   }
 

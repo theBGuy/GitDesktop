@@ -6,6 +6,7 @@ import {
   CopyIcon,
   PencilSimpleIcon,
   TrashIcon,
+  WarningIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
@@ -59,6 +60,7 @@ import {
   isPartialReview,
   type PersistedReview,
   partialReviewReason,
+  reviewNotices,
   reviewPostedAt,
   reviewText,
 } from "@/lib/pulls/reviews-history";
@@ -73,6 +75,35 @@ import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
 import { PR_SWITCH_LOADING_REASON } from "./PrMergeabilityBanner";
 import { ThoughtsDisclosure } from "./ThoughtsDisclosure";
+
+/**
+ * A review's warning sentences (steps the run skipped or was refused), one row per
+ * distinct sentence, rendered as received. Shared by the live panel and the history
+ * rows, and never part of a posted review. In a history row it sits outside the
+ * row's scrolling box, so it stays in view while that text scrolls.
+ */
+export function ReviewNotices({
+  notices,
+  className,
+}: {
+  notices: readonly string[];
+  className?: string;
+}) {
+  if (notices.length === 0) return null;
+  return (
+    <div className={cn("space-y-1", className)}>
+      {[...new Set(notices)].map((notice) => (
+        <p
+          key={notice}
+          className="flex items-start gap-1.5 text-xs text-warning"
+        >
+          <WarningIcon className="mt-0.5 size-3.5 shrink-0" />
+          <span>{notice}</span>
+        </p>
+      ))}
+    </div>
+  );
+}
 
 /**
  * The "Previous reviews" disclosure — past AI reviews for this PR (both modes) plus
@@ -584,6 +615,10 @@ export function ReviewHistory({
                       </div>
                     ) : (
                       <>
+                        <ReviewNotices
+                          notices={reviewNotices(r)}
+                          className="mb-1"
+                        />
                         {/* Capped + self-scrolling: an expanded review is arbitrarily long,
                             and this disclosure sits in the panel's fixed header, above the
                             Close/Merge controls. */}

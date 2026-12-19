@@ -30,7 +30,7 @@ const providers = [
 ];
 
 const agentAbilities = [
-  "Delegate a task to a Claude, Codex, Copilot, opencode, or Antigravity agent — in an isolated worktree, so your checkout is never touched",
+  "Delegate a task to a Claude, Codex, Copilot, opencode, or Antigravity agent — it starts in a separate worktree on its own branch",
   "Follow every file it reads and edits; expand any edit to its diff inline",
   "Keep the result as a branch, open a local PR from it, or discard it",
   "Best-of-N — fan one task across 2–5 arms, each with its own agent, model & effort, and keep the winner (with an upfront cost estimate)",
@@ -211,8 +211,9 @@ const agentAbilities = [
         <p class="mt-4 max-w-[52ch] leading-relaxed text-muted">
           It also hands a connected agent GitDesktop's own generation recipes (the fully
           assembled commit-message, PR-description, and branch-name prompts) as tools and
-          as MCP prompts. And you can bring your own MCP servers into a session, or browse
-          the official registry to add new ones.
+          as MCP prompts. And you can bring your own MCP servers into a session (Codex in
+          container sessions only, not Antigravity), or browse the official registry to
+          add new ones.
         </p>
       </div>
 

@@ -236,12 +236,19 @@ function StatusLine({
   if (loading) {
     return <Row tone="muted">Checking for Docker / Podman…</Row>;
   }
-  if (!status || !status.runtime) {
+  // A failed probe proves nothing about the runtime, and the composer still
+  // starts a container session then, so this arm claims neither.
+  if (!status) {
+    return <Row tone="warn">Couldn't check for Docker or Podman.</Row>;
+  }
+  // Must agree with the composer, which blocks Start on this answer.
+  if (!status.runtime) {
     return (
       <Row tone="warn">
-        No Docker or Podman found. Sessions still run on the host
-        (worktree-confined — Codex via its own OS sandbox); container isolation
-        needs Docker or Podman installed.
+        No Docker or Podman found, so sessions can't start in a container.
+        Install Docker or Podman, or turn this off to run sessions on the host,
+        each in its own worktree on its own branch, where only Codex's OS
+        sandbox confines an agent's commands.
       </Row>
     );
   }

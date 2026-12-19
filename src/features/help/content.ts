@@ -3134,8 +3134,8 @@ opencode 2 the levels follow the reviewing model, and a level that model lacks i
 as unavailable with the reason. A deeper pass takes longer, so pair a high effort with a
 roomier **Review timeout**. Codex and the API providers always run at their own
 defaults, and Antigravity takes its effort from the review model you pick (one whose
-name ends in low, medium, high or xhigh). **Review timeout** (shown when an agent CLI drives
-reviews or security audits)
+name ends in low, medium, high or xhigh).
+**Review timeout** (shown when an agent CLI drives reviews or security audits)
 caps how long such a review may run before it's stopped: **Auto** allows 5 minutes (20
 when the review is agentic — always, for Codex), or pin a fixed limit that applies to
 every agent-CLI review. Whatever the reviewer already wrote is kept when the limit hits,
@@ -3172,11 +3172,12 @@ while another review streams. Once a review is posted, by you or by an automatio
 delivered it, its row says **Posted to the conversation** with the time, and the button
 becomes **Post again**, which asks before adding a second comment.
 
-**Agentic review.** The panel's **Agentic review** toggle gives the reviewer read-only
-tools so that, instead of relying on the prompt's truncated summary, it pulls the **full PR
-diff**, reads any file at any ref, searches the repo, runs history, and reads the
-PR's existing comments and threads — so big PRs stop hedging about the part they couldn't
-see. It works two ways depending on your review model. **CLI agent models** (Claude,
+**Agentic review.** The panel's **Agentic review** toggle lets the reviewer look
+past the prompt's truncated summary, so big PRs stop hedging about the part they
+couldn't see. Most reviewers get read-only tools that pull the **full PR diff**,
+read any file at any ref, search the repo, run history and read the PR's existing
+comments and threads; Codex and Antigravity reviews reach less, as described
+below. It works two ways depending on your review model. **CLI agent models** (Claude,
 Copilot, opencode) get the tools through GitDesktop attaching to the run as a **read-only
 MCP server**. **HTTP/API models** (Anthropic, OpenAI, Google AI Studio,
 OpenAI-compatible, OpenRouter, Ollama) get a **native, read-only tool loop**
@@ -3192,18 +3193,22 @@ reviewer can explore but never modify — and the status line shows what it's re
 goes. An agentic review reads your repository directly, so your **AI ignore patterns**
 don't limit what it sees — turning it on widens what the reviewer can reach, not just how
 deeply it looks. When a review's diff outgrows the prompt budget, the panel offers one
-click to turn on agentic review for full coverage. A couple of caveats: each tool step is an extra model
-call, so agentic runs are slower and pricier than a one-shot review; and small local models
-(some Ollama models) may not support tool calling — the review fails with a clear message
-suggesting you turn agentic off or pick another model. (Codex reviews already explore the
-repo on their own but can't attach the GitDesktop tools, so they get the file-exploration
-framing without the PR tools.) An agentic **Antigravity** review gets no GitDesktop tools
-either: it runs from an empty folder outside your repository and reads the repository's
-files by path, without editing files, running commands or opening web pages; web search
-stays available to it. When an agentic run finishes, the panel shows only its
-final review; the exploration narration it streamed along the way is tucked under a
-collapsible **Thought process** disclosure below the review (and saved with it in
-*Previous reviews*).
+click to turn on agentic review, which lets the reviewer read the changed files directly.
+A couple of caveats: each tool step is an extra model call, so agentic runs are slower
+and pricier than a one-shot review; and small local models (some Ollama models) may not
+support tool calling — the review fails with a clear message suggesting you turn agentic
+off or pick another model. (Codex reviews already explore the repo on their own but can't
+attach the GitDesktop tools, so they get the file-exploration framing without the PR
+tools.) An agentic **Antigravity** review gets no GitDesktop tools either: it runs from
+an empty folder outside your repository and reads the repository's files by path,
+without editing files, running commands or opening web pages; web search stays available
+to it. When an agentic run finishes, the panel shows only its final review; the
+exploration narration it streamed along the way is tucked under a collapsible
+**Thought process** disclosure below the review (and saved with it in *Previous reviews*).
+
+When an **Antigravity** review you ran from the panel skipped a step or had one denied,
+the finished review keeps the warning that says so above its text, in the panel and in
+*Previous reviews*; the posted comment never includes it.
 
 Every AI-posted review is **clearly machine-authored**: a branded GitDesktop header and
 footer on the comment, and on a **local PR** a "GitDesktop" bot author with a robot avatar.
@@ -4538,9 +4543,9 @@ hand-authored to-dos you track in the app; see the *Issues* section.)`,
     body: `# Agent sessions
 
 The **Agent** tab turns a configured CLI agent (Claude Code, Codex, GitHub Copilot,
-opencode, or Google Antigravity) into a hands-on teammate that can **research**, **plan**,
-and **implement** changes
-for you — safely, in an isolated copy of your repo. It appears when AI features are enabled.
+opencode, or Google Antigravity) into a hands-on teammate that can **research**,
+**plan**, and **implement** changes for you. An implementation session works in a
+separate git worktree on its own branch. It appears when AI features are enabled.
 
 The **sidebar** lists your research, plans, and sessions. Each carries a stable **#N**
 identifier, so an entry can point at what it became — a research run shows the **plan** it
@@ -4571,13 +4576,13 @@ full session if distillation is unavailable or stopped) or **Save report** as a 
 file (written to \`.gitdesktop/research/\` for you to review and commit — never committed for
 you). It searches and reads, and outside opencode it never changes your code. Pick any agent
 (**Claude**, **Codex**, **GitHub Copilot**, **opencode**, or **Antigravity**; the picker
-opens on your **Settings → AI** default agent), and each uses its own native web search and
-fetch, except Antigravity, which searches the web but can't open pages.
+opens on your **Settings → AI** default agent), and each uses its own native web search
+and fetch, except Antigravity, which searches the web but can't open pages.
 (On opencode 1.x, web *search* needs its Exa integration enabled — web *fetch* always works.)
 On opencode, the session also loads the repository's own opencode config and plugins, which
 can widen what it does, so use another agent for a repository you don't trust. Antigravity
-research runs from an empty folder outside your repository and reads the repository's files
-by path, without editing files or running commands.
+research runs from an empty folder outside your repository and reads the repository's
+files by path, without editing files or running commands.
 
 ## Plan a task (read-only)
 
@@ -4602,12 +4607,13 @@ opens on your **Settings → AI** default agent), **model**, and **reasoning eff
 (Low / Medium / High / Max; on opencode 2 the levels follow the chosen model, and levels
 it lacks show as unavailable with the reason; Antigravity sets effort through the model,
 so its levels all show as unavailable and you pick a model whose name ends in low, medium,
-high or xhigh instead), and send. The model box (the same one on research and plan runs)
-filters its suggestions as you type and takes any model id you type, so a custom
-provider's models work without being on the list; for opencode, Codex, Copilot, and
-Antigravity it lists the models your CLI reports (opencode's custom providers included).
-Leave it empty for your account's default. The agent works in an **isolated git worktree** on a
-throwaway branch (\`gd/session/…\`) that never touches your working tree, and commits a
+high or xhigh instead), and send. The model box (the same one on research and plan
+runs) filters its suggestions as you type and takes any model id you type (on
+Antigravity, one without spaces or a leading dash), so a custom provider's models
+work without being on the list; for opencode, Codex, Copilot, and Antigravity it
+lists the models your CLI reports (opencode's custom providers included). Leave it
+empty for your account's default. The agent works in **its own git worktree** on a
+throwaway branch (\`gd/session/…\`), apart from your working tree, and commits a
 **checkpoint** each turn. It works in the open: the conversation shows a **step-by-step
 transcript** of each file it reads, edits, searches, and command it runs, interleaved
 with its narration. When GitDesktop can tell a conversation can't be continued (the
@@ -4801,9 +4807,9 @@ others.
 
 **Best-of-N** runs the same task across 2–5 arms, each with its own agent, model, and
 effort — so different providers attack the problem from different angles. On
-opencode 2 an arm's effort levels follow its model, and levels it lacks show as unavailable
-with the reason. An Antigravity arm takes its effort from its model and draws on your weekly
-Antigravity quota, and a container run can't include one. Each arm runs in
+opencode 2 an arm's effort levels follow its model, and levels it lacks show as
+unavailable with the reason. An Antigravity arm takes its effort from its model and draws
+on your weekly Antigravity quota, and a container run can't include one. Each arm runs in
 its own worktree; review them side by side and **keep the best one** (it discards the
 rest). It's opt-in: a new session runs once unless you set **Run mode** to **Best-of-N**
 under the composer's **Options**. Because fanning out costs real money, a confirmation
@@ -4816,20 +4822,22 @@ rebuild the image) before spending.
 
 ## Isolation
 
-Every session is sandboxed. By default it runs in a **worktree** (a separate working copy
-on a session branch). Optionally, run it inside a **Docker or Podman container** for a
-stronger sandbox — with a built-in **terminal** ({{kbd:agent-toggle-terminal}}) running
-*inside* the container, where you choose which dev-server port(s) to publish before it
-starts. Set the default in **Settings → AI**.
+Every session runs in its own **worktree** (a separate working copy on a session branch).
+On your host, **Codex** runs under its own OS-enforced sandbox, while nothing confines
+the other agents' commands to the worktree. Optionally, run a session inside a
+**Docker or Podman container**, which confines the agent and its commands to the
+container; its built-in **terminal** ({{kbd:agent-toggle-terminal}}) runs *inside* the
+container too, where you choose which dev-server port(s) to publish before it starts.
+Set the default in **Settings → AI**.
 
 **Antigravity runs on this computer only.** An Antigravity session can't use a container,
 and GitDesktop passes it no MCP servers yet. Antigravity's Plan and Research runs start
-from an empty folder outside your repository. Its session turns run in the session's worktree, where it
-edits files and runs commands without asking, and they load the repository's own agy
-configuration (its \`.agents/\` folder), which can start programs that configuration names,
-such as hooks and MCP servers. Once a session has run such a turn, it isn't a read-only
-sandbox afterwards, so use another agent for a repository you don't trust. Web search
-stays available to Antigravity in every mode and can't be turned off.
+from an empty folder outside your repository. Its session turns start in the session's
+worktree, where it edits files and runs commands without asking, and those commands
+aren't confined to the worktree. Each session turn also loads the repository's own agy
+configuration (its \`.agents/\` folder), which can start programs that configuration
+names, such as hooks and MCP servers, so use another agent for a repository you don't
+trust. Web search stays available to Antigravity in every mode and can't be turned off.
 
 **The session terminal.** The session's terminal ({{kbd:agent-toggle-terminal}}) is a real
 shell in its worktree, or inside its container. It keeps running, with its output, while you
@@ -4861,7 +4869,7 @@ states **Settings → AI** can fix (no container runtime, or the agent image not
 come with a jump straight to its **Isolation** section; a stopped engine you start
 yourself. Overriding *down* to **Worktree** when your default is a container says so
 plainly: that run happens on your host, where **Codex** still applies its own
-OS-enforced sandbox and the other agents stay inside the worktree by convention. The
+OS-enforced sandbox and the other agents' writes stay in the worktree by convention. The
 agent image installs opencode 2, so an image built earlier asks for a rebuild (about 1
 GB more to download) before opencode runs in a container. When this computer runs
 opencode 2, a container session copies its opencode sign-ins in at the start, and the
@@ -4951,7 +4959,8 @@ request so it never reaches a server you didn't authorize.
 
 AI streams into the same inputs you'd type in, so it's always editable: **commit
 messages**, **branch names**, **PR titles and descriptions**, **issue drafts**, **release
-notes**, and **repository descriptions**.
+notes**, and **repository descriptions**. With Codex and Antigravity the whole draft
+arrives at once.
 
 The dialogs that draft an issue, a pull request, or release notes keep generating after
 you close them before any of the draft has arrived. Close one with nothing typed and
@@ -5491,14 +5500,14 @@ Sections:
 - **About** — app, OS, and component versions, a **health check** for your installed
   tools (Git, the GitHub / GitLab CLIs{{ai}}, and the Claude Code / Codex / Copilot /
   opencode / Google Antigravity agents{{/ai}}) that flags anything missing (and warns
-  when Git or the GitHub CLI is older than a feature needs), with an **Install** link for a missing tool and an
-  **Update** link for a Git or GitHub CLI that is too old; a tool the app can't use says
-  how to fix it instead. Each installed tool shows its version (when it reports one) and
-  the path GitDesktop found it at, and the GitHub and GitLab CLIs{{ai}}, Claude Code and
-  Codex{{/ai}} also show their sign-in state. The panel shows the window's live
-  position, size and display too, with a button that copies the coordinates.
-  **Re-check** runs the health check again and has the app reload the data it had
-  cached; use it after installing a tool so GitDesktop looks for it afresh without
+  when Git or the GitHub CLI is older than a feature needs), with an **Install** link for
+  a missing tool and an **Update** link for a Git or GitHub CLI that is too old; a tool
+  the app can't use says how to fix it instead. Each installed tool shows its version
+  (when it reports one) and the path GitDesktop found it at, and the GitHub and GitLab
+  CLIs{{ai}}, Claude Code and Codex{{/ai}} also show their sign-in state. The panel shows
+  the window's live position, size and display too, with a button that copies the
+  coordinates. **Re-check** runs the health check again and has the app reload the data
+  it had cached; use it after installing a tool so GitDesktop looks for it afresh without
   waiting for each screen's own refresh. On macOS and Linux it also forgets which tools
   your login shell couldn't find, so they are looked up again.
 

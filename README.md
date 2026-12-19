@@ -87,10 +87,11 @@ one only when you say so (Settings → Updates). To build from source, see
 - **CI debugging**: turn a failed job's logs into a root cause and a fix.
 - **Coding agents with guardrails**: hand a task to Claude Code, Codex,
   Copilot, opencode or Google Antigravity in an isolated worktree (or a
-  container, for all but Antigravity), watch every edit, and keep the result
-  as a branch or local pull request.
-- **MCP in both directions**: give agent sessions your MCP servers, or expose
-  a repository, read-only by default, to Claude Desktop, Cursor or Claude Code.
+  container, for every agent but Antigravity), watch every edit, and keep the
+  result as a branch or local pull request.
+- **MCP in both directions**: give agent sessions your MCP servers (Codex in
+  container sessions only, not Antigravity), or expose a repository, read-only
+  by default, to Claude Desktop, Cursor or Claude Code.
 - **Your provider, or none**: cloud APIs, any OpenAI-compatible endpoint, local
   or LAN Ollama, or the agent CLIs you already use.
 

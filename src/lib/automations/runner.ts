@@ -1,4 +1,6 @@
 import { toast } from "sonner";
+import { providerKind } from "@/lib/ai/agent";
+import { FILES_ON_DISK, READS_REPO_BY_PATH } from "@/lib/ai/agent-capabilities";
 import { createAiClient } from "@/lib/ai/client";
 import { buildAiCommentBody } from "@/lib/ai/comment-branding";
 import { resolveBudgetProfile } from "@/lib/ai/context-budget";
@@ -1851,6 +1853,29 @@ async function generateReviewText(
       ? { body: "", bodyState: undefined }
       : reviewBody(event.body, fetchedBody);
 
+  // The commit an agentic CLI run reads its files at: the reviewed commit, or the
+  // PR head (a pr-sync's full oid when the poll abbreviated it).
+  const cliHeadSha =
+    event.kind === "commit"
+      ? event.hash
+      : event.kind === "pr-sync"
+        ? (event.fetchHeadSha ?? event.headSha)
+        : event.headSha;
+  // What the agentic run can do, from the same capability tables the interactive
+  // review reads. An automated run attaches no MCP tools and no HTTP tool loop.
+  const kind = providerKind(ai.provider);
+  const agentic = agenticRun
+    ? {
+        filesOnDisk: Boolean(kind && cliHeadSha && FILES_ON_DISK[kind]),
+        readsRepoByPath: Boolean(
+          kind && cliHeadSha && READS_REPO_BY_PATH[kind],
+        ),
+        mcpTools: false,
+        httpTools: false,
+        prNumber: remoteNumber === undefined ? undefined : String(remoteNumber),
+      }
+    : undefined;
+
   const { system, prompt } = buildReviewPrompt(
     {
       title: event.title,
@@ -1879,6 +1904,7 @@ async function generateReviewText(
       ...external,
       ...notes,
       ...docs,
+      agentic,
     },
     mode,
   );
@@ -1894,12 +1920,7 @@ async function generateReviewText(
       repoPath: event.repoPath,
       // Read the reviewed commit / PR-head's files in a worktree, not whatever
       // branch happens to be checked out.
-      headSha:
-        event.kind === "commit"
-          ? event.hash
-          : event.kind === "pr-sync"
-            ? (event.fetchHeadSha ?? event.headSha)
-            : event.headSha,
+      headSha: cliHeadSha,
       // The user's Review-timeout override (null = the backend's tier defaults).
       timeoutSecs: reviewTimeoutSecs(appSettings.reviewTimeout),
       timeoutConfigurable: true,

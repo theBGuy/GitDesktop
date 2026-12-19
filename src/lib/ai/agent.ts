@@ -215,7 +215,8 @@ export type ReviewEvent =
   | { kind: "nativeSession"; id: string }
   /** A one-line note for the turn's timeline that is not the agent's output; `code`
    *  says what a store does with it (`noticeEffect`), `text` is the finished sentence
-   *  or empty. Only `agent_session` turns send it. */
+   *  or empty. `agent_session` turns send it, and an Antigravity review sends each
+   *  of its notes as a `status` followed by this event with the same sentence. */
   | { kind: "notice"; code: string; text: string };
 
 /** The provider id each agent kind belongs to — a total map, so a new kind can't
@@ -329,6 +330,10 @@ export interface AgentReviewArgs {
    *  Drives the timed-out message's settings hint, so generation and Debug-with-AI — which
    *  share this command — don't advertise a knob that can't help them. */
   timeoutConfigurable?: boolean;
+  /** True makes an Antigravity run send no `delta`: its `done` alone carries the
+   *  answer (the last text step's text), so an append-only caller never paints the
+   *  narration that streams ahead of it. The other CLIs ignore it. */
+  wholeAnswer?: boolean;
   /** Caller-generated id used to cancel this run via `cancelAgentReview`. */
   reviewId: string;
   onEvent: (event: ReviewEvent) => void;
@@ -387,6 +392,7 @@ export async function runAgentReview(
     mcpSelf: Boolean(args.mcpSelf),
     timeoutSecs: args.timeoutSecs ?? null,
     timeoutConfigurable: Boolean(args.timeoutConfigurable),
+    wholeAnswer: Boolean(args.wholeAnswer),
     reviewId: args.reviewId,
     onEvent: channel,
   });
@@ -435,8 +441,8 @@ export interface AgentSessionArgs {
    *  writing. Ignored without `readOnly`; omitted everywhere else (Plan, Delegate). */
   web?: boolean;
   /** Isolation mode, fixed at session creation. "container" runs the turn inside
-   *  a Docker/Podman container; anything else runs on the host (worktree-confined
-   *  by each CLI's own OS sandbox). */
+   *  a Docker/Podman container; anything else runs on the host, where only Codex's
+   *  OS sandbox confines the CLI's commands. */
   isolation: string;
   /** The CLI's native resume id from turn 1 (the `nativeSession` event), passed
    *  back on resume so a host session continues the right conversation (Codex
@@ -454,10 +460,9 @@ export interface AgentSessionArgs {
  * Runs one turn of a write-capable agent session: the CLI implements
  * `userPrompt` full-auto inside the worktree, streaming the same events as a
  * review. Follow-up turns (`resume: true`) keep the full conversation + worktree
- * state. On the host each CLI is worktree-confined — Codex via its own OS sandbox
- * (`-s workspace-write`), the others "soft" (Claude `bypassPermissions`, Copilot
- * `--add-dir`, opencode `--dangerously-skip-permissions`); Claude and Codex can
- * also run in a container (kernel boundary). Settles like {@link runAgentReview}:
+ * state. On the host only Codex is confined (its OS sandbox, `-s workspace-write`);
+ * the others start in the worktree with nothing confining their commands. Every
+ * agent but Antigravity can also run in a container. Settles like {@link runAgentReview}:
  * with the turn's terminal event after `onEvent` received one, or with `null` at
  * once on cancel. A Claude, Copilot or Antigravity resume (not a fork) whose CLI
  * answers, before any output, that the conversation does not exist runs once more

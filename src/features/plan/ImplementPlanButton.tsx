@@ -14,6 +14,7 @@ import { clearAgentSelection } from "@/features/sessions/agentSelect";
 import { useSessionsStore } from "@/features/sessions/store";
 import { type AgentKind, extractContextPack } from "@/lib/ai/agent";
 import {
+  CONTAINER_BLOCKED_FALLBACK_IN_SETTINGS,
   CONTAINER_BLOCKED_REASON_IN_SETTINGS,
   CONTAINER_CAPABLE,
 } from "@/lib/ai/agent-capabilities";
@@ -71,8 +72,10 @@ export function ImplementPlanButton({ run }: { run: PlanRun }) {
           <Popover.Popup className="w-80 bg-popover p-3 text-popover-foreground shadow-md ring-1 ring-foreground/10">
             <p className="text-xs font-medium">Implement with an agent</p>
             <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-              Starts a write-capable session in an isolated worktree — your
-              working tree is never touched.
+              Starts a write-capable session in its own worktree on its own
+              branch. On the host the agent's commands are not confined to that
+              worktree, except under Codex's OS sandbox; a container session is
+              confined.
             </p>
             <ImplementPickers
               agent={agent}
@@ -95,7 +98,8 @@ export function ImplementPlanButton({ run }: { run: PlanRun }) {
 
 /** Start session, held while the stored isolation is Container and the agent can't
  *  run in one: this popover has no Isolation control, so its reason points at
- *  Settings. Unresolved settings hold nothing; `start()` refuses in their place. */
+ *  Settings. Unresolved settings hold nothing here: `start()` reads them itself and
+ *  refuses when that read fails or names Container for this agent. */
 function StartSessionButton({
   agent,
   onStart,
@@ -112,7 +116,12 @@ function StartSessionButton({
       className="w-full"
       wrapperClassName="mt-2.5 flex w-full"
       disabled={blocked}
-      reason={blocked ? CONTAINER_BLOCKED_REASON_IN_SETTINGS : null}
+      reason={
+        blocked
+          ? (CONTAINER_BLOCKED_REASON_IN_SETTINGS[agent] ??
+            CONTAINER_BLOCKED_FALLBACK_IN_SETTINGS)
+          : null
+      }
       onClick={onStart}
     >
       Start session

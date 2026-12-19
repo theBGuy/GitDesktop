@@ -15,7 +15,11 @@ import {
   runAgentSession,
   type TranscriptSegment,
 } from "@/lib/ai/agent";
-import { HOST_HOME_CLEANUP } from "@/lib/ai/agent-capabilities";
+import {
+  HOST_HOME_CLEANUP,
+  READS_REPO_BY_PATH,
+  WEB_PAGE_READS,
+} from "@/lib/ai/agent-capabilities";
 import {
   buildResearchDistillPrompt,
   buildResearchFollowUp,
@@ -585,6 +589,8 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       repoName: repoNameFromPath(repoPath),
       repoInstructions,
       globalInstructions: settings?.globalInstructions ?? "",
+      webPageReads: WEB_PAGE_READS[args.agent],
+      readsRepoByPath: READS_REPO_BY_PATH[args.agent],
     });
     await runTurn(id, system, prompt, false, token);
   };
@@ -696,6 +702,8 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         message: text,
         depth,
         switched,
+        webPageReads: WEB_PAGE_READS[run.agent],
+        readsRepoByPath: READS_REPO_BY_PATH[run.agent],
       });
       void runTurn(id, "", userPrompt, true);
     },

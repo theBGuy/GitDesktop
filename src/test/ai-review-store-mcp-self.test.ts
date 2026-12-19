@@ -149,7 +149,7 @@ const truncatedContext: ReviewContext = {
 const PARTIAL_LINE =
   "[diff truncated — Review what is shown and note that coverage is partial.]";
 const BY_PATH_LINE =
-  "[diff truncated — Read the full contents of the changed files by absolute path from the repository named at the top of this prompt to review the changes in full. Coverage is your responsibility — do not report partial coverage without first closing this gap.]";
+  "[diff truncated — Read the full contents of the changed files by absolute path from the repository named at the top of this prompt to review the changes in full. Coverage is your responsibility — read every changed file you can first, and report partial coverage for files you could not read (for example deleted ones) and for changes you cannot reconstruct from the PR-head files (removed lines, the original text of replaced lines), naming them.]";
 const ON_DISK_LINE =
   "[diff truncated — Read the omitted or clipped files directly in your working directory and/or pull the complete diff with the `pull_request_diff` tool to review the changes in full. Coverage is your responsibility — do not report partial coverage without first closing this gap.]";
 

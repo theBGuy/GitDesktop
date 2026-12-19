@@ -1083,7 +1083,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Delegate a task to a Claude, Codex, Copilot, opencode or Antigravity agent — searchable model picker (live opencode, Codex, Copilot and Antigravity catalogs), any typed id accepted",
+      "Delegate a task to a Claude, Codex, Copilot, opencode or Antigravity agent — searchable model picker (live opencode, Codex, Copilot and Antigravity catalogs), any typed id accepted (on Antigravity, one without spaces or a leading dash)",
     highlight: true,
   },
   {
@@ -1194,7 +1194,8 @@ export const capabilities: Capability[] = [
   {
     group: "AI · MCP & providers",
     ai: true,
-    label: "Bring your own MCP servers, opted in per session",
+    label:
+      "Bring your own MCP servers, opted in per session (Codex in container sessions only, not Antigravity)",
   },
   {
     group: "AI · MCP & providers",

@@ -320,7 +320,7 @@ describe("Best-of-N with an agent that can't run in a container", () => {
       })),
       reason: AGY_EFFORT,
     });
-    setup("worktree", AGY);
+    const { user } = setup("worktree", AGY);
     await waitFor(() =>
       expect(pickers()[0]).toHaveAttribute("aria-describedby"),
     );
@@ -328,6 +328,18 @@ describe("Best-of-N with an agent that can't run in a container", () => {
       const row = picker.closest("[data-confirm-row]");
       const id = picker.getAttribute("aria-describedby") ?? "";
       expect(row?.querySelector(`[id="${id}"]`)).toHaveTextContent(AGY_EFFORT);
+    }
+    // Every level is blocked, so the picker holds whole: it opens no list by
+    // pointer or keyboard, and its value stays put.
+    for (const picker of pickers()) {
+      expect(picker).toHaveAttribute("aria-disabled", "true");
+      const shown = picker.textContent;
+      await user.click(picker);
+      expect(screen.queryAllByRole("option")).toEqual([]);
+      picker.focus();
+      await user.keyboard("{ArrowDown}{Enter}");
+      expect(screen.queryAllByRole("option")).toEqual([]);
+      expect(picker.textContent).toBe(shown);
     }
   });
 });

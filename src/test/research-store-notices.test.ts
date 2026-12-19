@@ -829,6 +829,45 @@ describe("distill", () => {
   });
 });
 
+describe("research store: the prompts follow the run's own agent", () => {
+  /** The first turn's system and user prompt, then a switched follow-up's prompt. */
+  async function promptsOf(agent: ResearchGenerateArgs["agent"]) {
+    const id = useResearchStore.getState().start({ ...ARGS, agent });
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    const first = `${runs[0].args.systemPrompt}\n${runs[0].args.userPrompt}`;
+    runs[0].settle();
+    await vi.waitFor(() => expect(find(id)?.generating).toBe(false));
+    useResearchStore.getState().sendFollowUp(id, "m", "brainstorm", "");
+    await vi.waitFor(() => expect(runs).toHaveLength(2));
+    const followUp = runs[1].args.userPrompt;
+    runs[1].settle();
+    await flush();
+    return { first, followUp };
+  }
+  const BY_PATH =
+    'names in its "Repository:" line, reading files there by absolute path';
+
+  it("an Antigravity run is told it searches only and reads the repository by path", async () => {
+    const { first, followUp } = await promptsOf("antigravity");
+    for (const text of [first, followUp]) {
+      expect(text).toContain(BY_PATH);
+      expect(text).toContain("web search");
+      expect(text).not.toContain("fetch");
+      expect(text).not.toContain("you actually read");
+    }
+    expect(first).toContain("This run cannot open pages");
+  });
+
+  it("a Claude run keeps the page-reading wording and no by-path rule", async () => {
+    const { first, followUp } = await promptsOf("claude");
+    for (const text of [first, followUp]) {
+      expect(text).toContain("web search/fetch");
+      expect(text).not.toContain(BY_PATH);
+    }
+    expect(first).not.toContain("This run cannot open pages");
+  });
+});
+
 describe("research store: Antigravity's session folder", () => {
   const cleanups = () => vi.mocked(cleanupHostAgentHome).mock.calls;
   const agy = (id: string): ResearchRun => ({
@@ -854,7 +893,7 @@ describe("research store: Antigravity's session folder", () => {
     await flush();
   });
 
-  it("a removal mid-turn cancels before it cleans", async () => {
+  it("a removal mid-turn sends the cleanup once, after the cancel, while the turn still runs", async () => {
     useResearchStore.setState({ runs: [agy("a")] });
     const turn = await startTurn("a");
     useResearchStore.getState().remove("a");
@@ -863,6 +902,8 @@ describe("research store: Antigravity's session folder", () => {
     const [cleaned] = vi.mocked(cleanupHostAgentHome).mock.invocationCallOrder;
     expect(cancelled).toBeLessThan(cleaned);
     await turn.settleStale();
+    expect(cleanups()).toEqual([["sid-a"]]);
+    expect(find("a")).toBeUndefined();
   });
 
   it("a Claude run calls nothing", async () => {
