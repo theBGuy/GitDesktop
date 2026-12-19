@@ -14,6 +14,13 @@ const CSS = readFileSync(join(process.cwd(), "src", "App.css"), "utf8");
 const CONTAINER = "diff-rows";
 const RESERVE_ROW = /tr\.diff-line-hunk td:last-child/;
 const STAGING_SCOPE = "[data-staging-diff]";
+/** Every declaration that can set the reserved cell's right padding. */
+const RIGHT_PADDING = [
+  "padding-right",
+  "padding",
+  "padding-inline",
+  "padding-inline-end",
+];
 const ONE_LINE =
   ".diff-tailwindcss-wrapper tr.diff-line-hunk td.diff-line-hunk-content > div";
 const GUTTER = ".diff-tailwindcss-wrapper .unified-diff-table-wrapper";
@@ -86,21 +93,32 @@ function narrowCssViolations(css: string): string[] {
   const out: string[] = [];
   const rules = parseRules(css);
   const reserves = rules.filter(
-    (r) => RESERVE_ROW.test(r.selector) && r.decls.has("padding-right"),
+    (r) =>
+      RESERVE_ROW.test(r.selector) &&
+      RIGHT_PADDING.some((name) => r.decls.has(name)),
   );
-  if (
-    reserves.some((r) =>
-      selectorList(r.selector).some((s) => !s.includes(STAGING_SCOPE)),
+  const unscoped = (r: Rule) =>
+    selectorList(r.selector).some((s) => !s.includes(STAGING_SCOPE));
+  if (reserves.some(unscoped))
+    out.push("hunk reserve without the staging scope");
+  const measured = (r: Rule) =>
+    r.selector.startsWith(STAGING_SCOPE) &&
+    r.parents.length === 0 &&
+    r.decls.get("padding-right")?.startsWith(`var(${HUNK_RESERVE_VAR},`) ===
+      true;
+  const scoped = reserves.filter(measured);
+  if (scoped.length !== 1) out.push("no measured hunk reserve");
+  // Any other scoped right padding on the row, however nested or ordered, can
+  // win the cascade over the reserve and move the text under the hunk buttons.
+  else if (
+    reserves.some(
+      (r) =>
+        !unscoped(r) &&
+        (r !== scoped[0] ||
+          RIGHT_PADDING.some((n) => n !== "padding-right" && r.decls.has(n))),
     )
   )
-    out.push("hunk reserve without the staging scope");
-  const scoped = reserves.filter(
-    (r) =>
-      r.selector.startsWith(STAGING_SCOPE) &&
-      r.parents.length === 0 &&
-      r.decls.get("padding-right")?.startsWith(`var(${HUNK_RESERVE_VAR},`),
-  );
-  if (scoped.length !== 1) out.push("no measured hunk reserve");
+    out.push("another right padding on the reserved hunk row");
   const oneLine = rules.filter(
     (r) => r.selector === ONE_LINE && r.parents.length === 0,
   );
@@ -168,6 +186,23 @@ describe("App.css narrow diff rules", () => {
     const css = CSS.replace(`var(${HUNK_RESERVE_VAR}, 10px)`, "9rem");
     expect(css).not.toBe(CSS);
     expect(narrowCssViolations(css)).toEqual(["no measured hunk reserve"]);
+  });
+
+  it("fails a later scoped right padding that would override the reserve", () => {
+    const row = ".diff-tailwindcss-wrapper tr.diff-line-hunk td:last-child";
+    const css = `${CSS}\n${STAGING_SCOPE} ${row} {\n  padding-right: 10px;\n}\n`;
+    expect(narrowCssViolations(css)).toEqual([
+      "another right padding on the reserved hunk row",
+    ]);
+  });
+
+  it("fails a padding shorthand beside the reserve in its own rule", () => {
+    const at = `padding-right: var(${HUNK_RESERVE_VAR}, 10px);`;
+    const css = CSS.replace(at, `${at}\n  padding: 0;`);
+    expect(css).not.toBe(CSS);
+    expect(narrowCssViolations(css)).toEqual([
+      "another right padding on the reserved hunk row",
+    ]);
   });
 
   it("fails a gutter rule without !important", () => {

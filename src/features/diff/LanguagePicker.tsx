@@ -8,6 +8,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import type { CustomLanguage } from "@/lib/settings/api";
+import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { commonLanguages, languageLabel, supportedLanguages } from "./syntax";
 
@@ -39,8 +40,10 @@ export function LanguagePicker({
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }) {
-  // The internal state tracks every transition even while controlled, so a
-  // caller that stops passing `open` resumes from the state actually on screen.
+  // The internal state follows every transition this popover makes itself,
+  // even while controlled; a change the caller makes to its own `open` (a
+  // resize close) never reaches it, so a caller that stops passing `open`
+  // resumes from the popover's last own transition.
   const [internalOpen, setInternalOpen] = useState(false);
   const open = openProp ?? internalOpen;
   function setOpen(next: boolean) {
@@ -48,6 +51,9 @@ export function LanguagePicker({
     onOpenChange?.(next);
   }
   const [query, setQuery] = useState("");
+  // Every open starts empty, a controlled close by the caller included (it
+  // never reaches this popover's own onOpenChange).
+  useSeedOnOpen(open, () => setQuery(""));
 
   const customIds = customLanguages.map((c) => c.id).filter(Boolean);
   const customSet = new Set(customIds);
@@ -101,13 +107,7 @@ export function LanguagePicker({
   }
 
   return (
-    <Popover
-      open={open}
-      onOpenChange={(o) => {
-        setOpen(o);
-        if (!o) setQuery("");
-      }}
-    >
+    <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
         render={
           <Button

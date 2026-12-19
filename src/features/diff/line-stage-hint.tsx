@@ -34,7 +34,10 @@ export function LineStageHint({
   const [open, setOpen] = useState(false);
   if (open && !interactive) setOpen(false);
   const { wrapRef, controlsRef, returnFocusIfTriggerHidden } =
-    useHiddenTriggerFocus();
+    useHiddenTriggerFocus({
+      open: open && interactive,
+      close: () => setOpen(false),
+    });
   const verb = staged ? "unstage" : "stage";
   const full = (
     <>
@@ -51,7 +54,9 @@ export function LineStageHint({
   );
   return (
     <InfoNote
-      className="group/hint @max-[28rem]/staging-pane:py-0.5"
+      // Top-aligned while the full text shows, so the dismiss button keeps to
+      // the strip's first line however far the text wraps.
+      className="items-start @max-[28rem]/staging-pane:items-center @max-[28rem]/staging-pane:py-0.5"
       action={
         <button
           type="button"
@@ -74,17 +79,16 @@ export function LineStageHint({
         </button>
       }
     >
-      {/* A silent landing spot for focus when More closes with its trigger
-          already hidden by the container query. While the popup is open the
-          strip stays condensed at any width, so it anchors to a laid-out
-          trigger. */}
+      {/* A silent landing spot for focus when More's trigger goes hidden.
+          The strip follows the pane's width alone: a widen collapses the
+          condensed line (out of flow, zero size, invisible, never
+          display:none, so More still anchors its popup) and closes More at
+          that resize, never under a later press. */}
       <span ref={controlsRef} tabIndex={-1} className="block outline-none">
-        <span className="@max-[28rem]/staging-pane:hidden group-has-[[data-popup-open]]/hint:hidden">
-          {full}
-        </span>
+        <span className="@max-[28rem]/staging-pane:hidden">{full}</span>
         <span
           ref={wrapRef}
-          className="hidden min-w-0 flex-1 items-center gap-2 @max-[28rem]/staging-pane:flex has-[[data-popup-open]]:flex"
+          className="invisible absolute flex size-0 min-w-0 flex-1 items-center gap-2 overflow-hidden @max-[28rem]/staging-pane:visible @max-[28rem]/staging-pane:static @max-[28rem]/staging-pane:size-auto @max-[28rem]/staging-pane:overflow-visible"
         >
           <span className="min-w-0 flex-1 truncate">
             Drag line numbers to select lines to {verb}.

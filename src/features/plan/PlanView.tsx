@@ -156,25 +156,31 @@ export function PlanComposer({
   return (
     // Docked like the Delegate panel: intro floats above, the composer is pinned
     // to the bottom edge so its toolbar holds steady as the textarea grows.
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-y-auto p-6 text-center">
-        <div className="flex max-w-md flex-col gap-2">
-          <h2 className="text-base font-medium text-balance">
-            Plan a task, grounded in your code
-          </h2>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            A read-only agent explores the repo and drafts an agent-ready issue
-            — problem, approach, affected files, acceptance criteria, and a
-            verify plan. Nothing is changed; review it, then file it as an
-            issue. Start several — they run side by side.
-          </p>
-        </div>
-        {planningIssue && (
-          <div className="mt-4 w-full max-w-xl border border-primary/30 bg-muted/40 px-3 py-2 text-left text-xs">
-            <p className="text-muted-foreground">Planning this issue:</p>
-            <p className="mt-0.5 font-medium">{seed?.issueTitle}</p>
+    // Once the intro is at 0 px the column itself scrolls, so a composer taller
+    // than a short window keeps every control reachable.
+    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      {/* The scroll box carries no vertical padding so it can shrink to 0 px
+          and leave a short window's height to the pinned composer. */}
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-y-auto px-6 text-center">
+        <div className="flex w-full flex-col items-center py-6">
+          <div className="flex max-w-md flex-col gap-2">
+            <h2 className="text-base font-medium text-balance">
+              Plan a task, grounded in your code
+            </h2>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              A read-only agent explores the repo and drafts an agent-ready
+              issue — problem, approach, affected files, acceptance criteria,
+              and a verify plan. Nothing is changed; review it, then file it as
+              an issue. Start several — they run side by side.
+            </p>
           </div>
-        )}
+          {planningIssue && (
+            <div className="mt-4 w-full max-w-xl border border-primary/30 bg-muted/40 px-3 py-2 text-left text-xs">
+              <p className="text-muted-foreground">Planning this issue:</p>
+              <p className="mt-0.5 font-medium">{seed?.issueTitle}</p>
+            </div>
+          )}
+        </div>
       </div>
 
       <div ref={composerBarRef} className="shrink-0 border-t p-2">

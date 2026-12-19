@@ -3197,7 +3197,10 @@ export function DiffContent({
     wrapRef: langWrapRef,
     controlsRef,
     returnFocusIfTriggerHidden,
-  } = useHiddenTriggerFocus();
+  } = useHiddenTriggerFocus({
+    open: langOpen,
+    close: () => setLangOpen(false),
+  });
   const hideWhitespace = useHideWhitespace();
   // A change of arm (a push turning a text diff into a typechange, a
   // header-only, binary or empty one) would unmount the rows and an editor
@@ -3600,14 +3603,16 @@ export function DiffContent({
           <span className="contents" ref={captureHeldRef}>
             {/* The only variable-width control here (its label follows the
                 language name), so it's the one that goes under @md — leaving
-                the row a fixed floor. It must stay laid out while its popup
-                is open, though: Base UI anchors to the trigger, and a
-                display:none trigger positions the popup at 0,0.
+                the row a fixed floor. It follows the width alone: a narrowing
+                collapses it (out of flow, zero size, invisible) and closes its
+                popup at that resize. Never display:none: Base UI anchors to
+                the trigger, and a display:none one puts the popup at 0,0, as a
+                palette open below @md would.
                 `empty:hidden` keeps the row's gap off an extensionless file,
                 where the picker renders nothing. */}
             <span
               ref={langWrapRef}
-              className="hidden @md/diff-pane:flex empty:hidden has-[[data-popup-open]]:flex"
+              className="invisible absolute flex size-0 overflow-hidden empty:hidden @md/diff-pane:visible @md/diff-pane:static @md/diff-pane:size-auto @md/diff-pane:overflow-visible"
             >
               <DiffLanguagePicker
                 filePath={filePath}

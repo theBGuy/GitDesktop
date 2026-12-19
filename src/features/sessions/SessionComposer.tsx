@@ -30,6 +30,7 @@ import {
   parseSlashInvocation,
   type SlashCommand,
 } from "@/lib/ai/slash";
+import { clipTitleFromText } from "@/lib/clip-title";
 import { useAgentCommands, useTrackedFiles } from "@/lib/git/queries";
 import { quickTransition } from "@/lib/motion";
 import { asMcpServerArray } from "@/lib/settings/api";
@@ -42,6 +43,7 @@ import {
 import { useRepoKeys, useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
+import { useSpaceAbove } from "@/lib/use-space-above";
 import { cn } from "@/lib/utils";
 import {
   AgentPicker,
@@ -86,6 +88,24 @@ function newTaskSurfaceShown(repoPath: string): boolean {
 }
 
 const MAX_MENTIONS = 8;
+/** The `@` and `/` lists' ceiling and their gap above the composer. */
+const LIST_MAX_PX = 224;
+const LIST_GAP_PX = 4;
+/** Two 28 px rows plus the border; with less room the list overflows instead. */
+const LIST_FLOOR_PX = 58;
+
+/** A list's cap and, once measured, its fixed place on the composer. */
+type ListStyle = React.CSSProperties & { maxHeight: number };
+
+/** Scrolls `list` alone, the least that shows all of `row`. `scrollIntoView`
+ *  would also scroll every scrolling ancestor, the Agent view included. */
+function keepRowInList(list: HTMLElement, row: HTMLElement) {
+  const top = list.getBoundingClientRect().top + list.clientTop;
+  const r = row.getBoundingClientRect();
+  if (r.top < top) list.scrollTop -= top - r.top;
+  else if (r.bottom > top + list.clientHeight)
+    list.scrollTop += r.bottom - (top + list.clientHeight);
+}
 
 /** Stable empty default so the container probe's props don't churn while settings load. */
 const NO_PROVIDERS: string[] = [];
@@ -496,8 +516,15 @@ export function SessionComposer({
   useLayoutEffect(() => {
     const ta = ref.current;
     if (!ta) return;
+    // Collapsing the field to measure it shrinks every scrolling ancestor's
+    // content, and the browser clamps their scroll (a short window scrolls the
+    // Agent view): put each back before anything paints.
+    const kept: [Element, number][] = [];
+    for (let p = ta.parentElement; p; p = p.parentElement)
+      if (p.scrollTop > 0) kept.push([p, p.scrollTop]);
     ta.style.height = "auto";
     ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`;
+    for (const [p, top] of kept) p.scrollTop = top;
   }, [draft]);
 
   // `@file` mentions: list the worktree's tracked files (or the repo's, before a
@@ -703,6 +730,27 @@ export function SessionComposer({
   // can shrink under a stored index (a refetch, an agent switch).
   const mentionActive = clampHighlight(mentionIndex, matches.length);
   const slashActive = clampHighlight(slashIndex, slashMatches.length);
+  // The lists open upward from the composer, fixed so a scrolling view under a
+  // short window can't clip them, and a long draft can leave less room above
+  // it than their ceiling: cap them at the room up to the window top.
+  const [listAnchorRef, anchorPlace] = useSpaceAbove<HTMLDivElement>(
+    mention !== null || slash !== null,
+  );
+  const listMaxHeight =
+    anchorPlace === null
+      ? LIST_MAX_PX
+      : Math.max(
+          LIST_FLOOR_PX,
+          Math.min(LIST_MAX_PX, anchorPlace.space - LIST_GAP_PX),
+        );
+  const listStyle: ListStyle = {
+    maxHeight: listMaxHeight,
+    ...(anchorPlace && {
+      left: anchorPlace.left,
+      width: anchorPlace.width,
+      bottom: anchorPlace.fromBottom + LIST_GAP_PX,
+    }),
+  };
 
   const clearDraft = () => {
     setDraft("");
@@ -1022,13 +1070,14 @@ export function SessionComposer({
             ))}
           </div>
         )}
-        <div className="relative">
+        <div ref={listAnchorRef} className="relative">
           {mention && (
             <MentionList
               matches={matches}
               index={mentionActive}
               loading={tracked.isPending}
               query={mention.query}
+              style={listStyle}
               onPick={insertMention}
               onHover={setMentionIndex}
             />
@@ -1039,6 +1088,7 @@ export function SessionComposer({
               index={slashActive}
               loading={discovered.isPending && draft.startsWith("/")}
               query={slash.query}
+              style={listStyle}
               onPick={selectSlash}
               onHover={setSlashIndex}
             />
@@ -1263,6 +1313,7 @@ function MentionList({
   index,
   loading,
   query,
+  style,
   onPick,
   onHover,
 }: {
@@ -1270,15 +1321,28 @@ function MentionList({
   index: number;
   loading: boolean;
   query: string;
+  /** The cap the room above the composer allows, and the list's fixed place. */
+  style: ListStyle;
   onPick: (path: string) => void;
   onHover: (i: number) => void;
 }) {
+  const listRef = useRef<HTMLDivElement>(null);
+  // Keep the highlighted row visible as it moves, as the cap shrinks and as a
+  // typed filter replaces the rows under a scrolled list.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-scroll on cap and query change
+  useEffect(() => {
+    const row = document.getElementById(`session-mention-${index}`);
+    if (listRef.current && row) keepRowInList(listRef.current, row);
+  }, [index, style.maxHeight, query]);
+
   return (
     <div
+      ref={listRef}
       id="session-mention-list"
       role="listbox"
       aria-label="Repository files"
-      className="absolute bottom-full left-0 z-20 mb-1 max-h-56 w-full overflow-y-auto border bg-popover shadow-md ring-1 ring-foreground/10"
+      style={style}
+      className="fixed z-20 overflow-x-hidden overflow-y-auto border bg-popover shadow-md ring-1 ring-foreground/10"
     >
       {matches.length === 0 ? (
         <p className="px-2.5 py-2 text-[11px] text-muted-foreground">
@@ -1331,6 +1395,7 @@ function SlashList({
   index,
   loading,
   query,
+  style,
   onPick,
   onHover,
 }: {
@@ -1338,23 +1403,28 @@ function SlashList({
   index: number;
   loading: boolean;
   query: string;
+  /** The cap the room above the composer allows, and the list's fixed place. */
+  style: ListStyle;
   onPick: (cmd: SlashCommand) => void;
   onHover: (i: number) => void;
 }) {
-  // Keep the keyboard-highlighted row visible as you arrow through the full,
-  // un-narrowed (scrollable) list.
+  const listRef = useRef<HTMLDivElement>(null);
+  // Keep the highlighted row visible as it moves, as the cap shrinks and as a
+  // typed filter replaces the rows under a scrolled list.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-scroll on cap and query change
   useEffect(() => {
-    document
-      .getElementById(`session-slash-${index}`)
-      ?.scrollIntoView({ block: "nearest" });
-  }, [index]);
+    const row = document.getElementById(`session-slash-${index}`);
+    if (listRef.current && row) keepRowInList(listRef.current, row);
+  }, [index, style.maxHeight, query]);
 
   return (
     <div
+      ref={listRef}
       id="session-slash-list"
       role="listbox"
       aria-label="Slash commands"
-      className="absolute bottom-full left-0 z-20 mb-1 max-h-56 w-full overflow-y-auto border bg-popover shadow-md ring-1 ring-foreground/10"
+      style={style}
+      className="fixed z-20 overflow-x-hidden overflow-y-auto border bg-popover shadow-md ring-1 ring-foreground/10"
     >
       {matches.length === 0 ? (
         <p className="px-2.5 py-2 text-[11px] text-muted-foreground">
@@ -1395,13 +1465,21 @@ function SlashList({
                   : "hover:bg-muted/60",
               )}
             >
-              <span className="shrink-0 font-medium">/{c.name}</span>
+              {/* The name never shrinks, capped at 60% of the row (past it, it
+                  truncates and the hover title names it); the hint and the
+                  description give up their width first; the badge stays. */}
+              <span
+                onMouseEnter={clipTitleFromText}
+                className="max-w-[60%] shrink-0 truncate font-medium"
+              >
+                /{c.name}
+              </span>
               {c.argumentHint && (
-                <span className="shrink-0 text-[11px] text-muted-foreground">
+                <span className="min-w-0 truncate text-[11px] text-muted-foreground">
                   {c.argumentHint}
                 </span>
               )}
-              <span className="truncate text-[11px] text-muted-foreground">
+              <span className="min-w-0 truncate text-[11px] text-muted-foreground">
                 {c.description}
               </span>
               {badge && (

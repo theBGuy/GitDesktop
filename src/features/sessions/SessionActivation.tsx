@@ -137,18 +137,24 @@ export function SessionActivation({ repoPath }: { repoPath: string }) {
       {mode === "delegate" ? (
         // Docked like the conversation footer + VS Code: the welcome text floats
         // in the scrollable area above, the composer is pinned to the bottom edge,
-        // so its toolbar never shifts as the textarea grows upward.
-        <div className="flex min-h-0 flex-1 flex-col">
-          <div className="flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-y-auto p-6 text-center">
-            <div className="flex max-w-md flex-col gap-2">
-              <h2 className="text-base font-medium text-balance">
-                Delegate a task to an agent
-              </h2>
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                The agent runs full-auto in an isolated worktree — your working
-                tree, index, and branch are never touched. Review its changes
-                and keep them when you're happy. Run several at once.
-              </p>
+        // so its toolbar never shifts as the textarea grows upward. Once the
+        // intro is at 0 px the column itself scrolls, so a composer taller than
+        // a short window keeps every control reachable.
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+          {/* The scroll box carries no vertical padding so it can shrink to
+              0 px and leave a short window's height to the pinned composer. */}
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-y-auto px-6 text-center">
+            <div className="flex w-full flex-col items-center py-6">
+              <div className="flex max-w-md flex-col gap-2">
+                <h2 className="text-base font-medium text-balance">
+                  Delegate a task to an agent
+                </h2>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  The agent runs full-auto in an isolated worktree — your
+                  working tree, index, and branch are never touched. Review its
+                  changes and keep them when you're happy. Run several at once.
+                </p>
+              </div>
             </div>
           </div>
           <div ref={composerBarRef} className="shrink-0 border-t p-2">

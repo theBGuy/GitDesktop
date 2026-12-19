@@ -1,8 +1,23 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { DiffContent, GitDiffView } from "@/features/diff/DiffSurface";
 import { DiffPaneHold } from "@/features/diff/diff-pane-hold";
 import { gitFileBase64 } from "@/lib/git/api";
@@ -358,5 +373,159 @@ describe("Show full diff keeps the reading position", () => {
     } finally {
       restore();
     }
+  });
+});
+
+/** Records the observers made while it is installed. */
+class RecordingResizeObserver {
+  static made: RecordingResizeObserver[] = [];
+  callback: ResizeObserverCallback;
+  observed: Element[] = [];
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+    RecordingResizeObserver.made.push(this);
+  }
+  observe = (el: Element) => {
+    this.observed.push(el);
+  };
+  unobserve = () => undefined;
+  disconnect = () => undefined;
+}
+
+/** Lays `wrap` out (jsdom reports every `offsetParent` as null, a hidden
+ *  box) and returns the narrowing that hides it: the box leaves layout and
+ *  the wrapper's observer delivers its notification, as the browser does. */
+function laidOutWrap(wrap: HTMLElement) {
+  const observers = RecordingResizeObserver.made.filter((o) =>
+    o.observed.includes(wrap),
+  );
+  expect(observers).toHaveLength(1);
+  const [observer] = observers;
+  let laidOut = true;
+  Object.defineProperty(wrap, "offsetParent", {
+    configurable: true,
+    get: () => (laidOut ? document.body : null),
+  });
+  const notify = () =>
+    observer.callback(
+      [{ target: wrap } as unknown as ResizeObserverEntry],
+      observer as unknown as ResizeObserver,
+    );
+  act(notify);
+  return () =>
+    act(() => {
+      laidOut = false;
+      notify();
+    });
+}
+
+/** Transition utilities whose property list leaves out `visibility`. */
+const VISIBILITY_FREE_TRANSITIONS = new Set([
+  "transition-colors",
+  "transition-opacity",
+  "transition-shadow",
+  "transition-transform",
+  "transition-none",
+]);
+
+/** Whether a collapsed wrapper, or a focusable descendant of it, can
+ *  transition `visibility`: on the wrapper that delays the hide the resize close
+ *  waits for, on a descendant it keeps that control tabbable meanwhile. Either
+ *  a transition utility (variants included) outside the set above, or a
+ *  duration with no property, since CSS's initial property is `all`. */
+function transitionsVisibility(el: Element): boolean {
+  const bases = Array.from(el.classList, (c) => c.split(":").at(-1) ?? c);
+  const props = bases.filter((b) => /^transition(-|$)/.test(b));
+  if (props.some((p) => !VISIBILITY_FREE_TRANSITIONS.has(p))) return true;
+  return props.length === 0 && bases.some((b) => b.startsWith("duration-"));
+}
+
+const FOCUSABLE = "button, a[href], input, select, textarea, [tabindex]";
+
+describe("the diff pane's language picker at a narrowing", () => {
+  const TS_PATH = "src/lib/thing.ts";
+  const COLLAPSED = ["invisible", "absolute", "size-0", "overflow-hidden"];
+
+  beforeEach(() => {
+    RecordingResizeObserver.made = [];
+    vi.stubGlobal("ResizeObserver", RecordingResizeObserver);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** The picker's wrapper in the path row, once the picker renders. */
+  async function pickerWrap(container: HTMLElement) {
+    return waitFor(() => {
+      const wrap = container.querySelector<HTMLElement>(
+        '[class~="@md/diff-pane:visible"]',
+      );
+      expect(wrap?.querySelector("button")).toBeTruthy();
+      return wrap as HTMLElement;
+    });
+  }
+  /** The path row's controls: the toolbar's focus landing. */
+  const controlsOf = (container: HTMLElement) =>
+    container.querySelector('span.min-h-7[tabindex="-1"]');
+
+  it("collapses its wrapper below the width and restores it at the shown width", async () => {
+    const { container } = render(content(TS_PATH, diffText(TS_PATH, 1, 2)));
+    const wrap = await pickerWrap(container);
+    expect(wrap).toHaveClass(
+      ...COLLAPSED,
+      "@md/diff-pane:visible",
+      "@md/diff-pane:static",
+      "@md/diff-pane:size-auto",
+      "@md/diff-pane:overflow-visible",
+    );
+    expect(wrap).not.toHaveClass("hidden");
+  });
+
+  it("keeps the collapsed wrapper and its controls off any visibility transition", async () => {
+    const { container } = render(content(TS_PATH, diffText(TS_PATH, 1, 2)));
+    const wrap = await pickerWrap(container);
+    const controls = [wrap, ...wrap.querySelectorAll(FOCUSABLE)];
+    expect(controls.length).toBeGreaterThan(1);
+    expect(controls.filter(transitionsVisibility)).toEqual([]);
+  });
+
+  it("closes at the narrowing that hides it, landing focus from its popup on the controls", async () => {
+    const user = userEvent.setup();
+    const { container } = render(content(TS_PATH, diffText(TS_PATH, 1, 2)));
+    const wrap = await pickerWrap(container);
+    const landing = controlsOf(container);
+    expect(landing).not.toBeNull();
+    const narrow = laidOutWrap(wrap);
+    const trigger = within(wrap).getByRole("button");
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(dialog.contains(document.activeElement)).toBe(true),
+    );
+    narrow();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(document.activeElement).toBe(landing);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await act(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
+    expect(document.activeElement).toBe(landing);
+  });
+
+  it("lands focus from its focused trigger at the narrowing that hides it", async () => {
+    const { container } = render(content(TS_PATH, diffText(TS_PATH, 1, 2)));
+    const wrap = await pickerWrap(container);
+    const narrow = laidOutWrap(wrap);
+    within(wrap).getByRole("button").focus();
+    narrow();
+    expect(document.activeElement).toBe(controlsOf(container));
+  });
+
+  it("leaves focus on another control alone at the narrowing", async () => {
+    const { container } = render(content(TS_PATH, diffText(TS_PATH, 1, 2)));
+    const wrap = await pickerWrap(container);
+    const narrow = laidOutWrap(wrap);
+    const elsewhere = screen.getByRole("button", { name: "elsewhere" });
+    elsewhere.focus();
+    narrow();
+    expect(document.activeElement).toBe(elsewhere);
   });
 });

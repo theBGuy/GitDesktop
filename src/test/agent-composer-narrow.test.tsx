@@ -1,8 +1,23 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { PlanComposer } from "@/features/plan/PlanView";
 import {
   ResearchComposer,
@@ -17,6 +32,7 @@ import {
 import { SessionActivation } from "@/features/sessions/SessionActivation";
 import { SessionComposer } from "@/features/sessions/SessionComposer";
 import { type AgentSession, useSessionsStore } from "@/features/sessions/store";
+import { gitListTracked } from "@/lib/git/api";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
@@ -62,6 +78,10 @@ vi.mock("@/lib/git/api/repo-files", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api/repo-files")>()),
   readAgentCommands: async () => [],
 }));
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitListTracked: vi.fn(),
+}));
 vi.mock("@/features/research/persistence", () => ({
   loadPersistedResearch: vi.fn(async () => []),
   savePersistedResearch: vi.fn(async () => undefined),
@@ -75,11 +95,14 @@ vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
   loadPersistedSessions: vi.fn(async () => []),
 }));
 
-// jsdom implements no scrollIntoView; the composer's `/` menu calls it.
+// jsdom implements no scrollIntoView; the list tests spy on it to prove the
+// composer's lists never call it.
 Element.prototype.scrollIntoView ??= () => undefined;
 
 const REPO = "C:/repos/alpha";
-const start = vi.fn(async (): Promise<string | null> => "s1");
+const start = vi.fn<ReturnType<typeof useSessionsStore.getState>["start"]>(
+  async () => "s1",
+);
 const startEnsemble = vi.fn(async (): Promise<string[]> => []);
 
 const SESSION = {
@@ -128,6 +151,22 @@ function mount(node: ReactNode) {
   return render(
     <QueryClientProvider client={client}>{node}</QueryClientProvider>,
   );
+}
+
+/** Types past the caret: the text up to it, which the open list reads as its
+ *  query, stays as it was while the composer renders the edit. */
+function editAfterCaret(field: HTMLElement) {
+  const area = field as HTMLTextAreaElement;
+  const caret = area.selectionStart;
+  const setValue = Object.getOwnPropertyDescriptor(
+    HTMLTextAreaElement.prototype,
+    "value",
+  )?.set;
+  act(() => {
+    setValue?.call(area, `${area.value} tail`);
+    area.setSelectionRange(caret, caret);
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+  });
 }
 
 const textbox = (name: string) => screen.getByRole("textbox", { name });
@@ -337,20 +376,637 @@ describe("session composer fold", () => {
     expect(start).not.toHaveBeenCalled();
     await user.type(field, "{Enter}");
     await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-    expect(JSON.stringify(start.mock.calls[0])).toContain("Fix the parser");
+    expect(start.mock.calls[0][1]).toBe("Fix the parser");
   });
 });
 
-/** The intro's scroll region centers safely: a taller folded toolbar can't
- *  push its heading above the scroll origin. */
+const TRACKED = Array.from({ length: 10 }, (_, i) => `src/file${i}.ts`);
+
+/** The wrapper the `@` and `/` lists open above, its top `place.top` px down
+ *  the window, `place.left` px in and `place.width` px wide. */
+function listAnchor(field: HTMLElement) {
+  const anchor = parts(field).box.parentElement;
+  if (!anchor) throw new Error("no list anchor");
+  const place = { top: 0, left: 0, width: 600 };
+  anchor.getBoundingClientRect = () =>
+    ({
+      top: place.top,
+      bottom: place.top + 120,
+      y: place.top,
+      left: place.left,
+      right: place.left + place.width,
+      x: place.left,
+      width: place.width,
+      height: 120,
+      toJSON: () => ({}),
+    }) as DOMRect;
+  return { anchor, place };
+}
+
+const ROW_PX = 28;
+
+/** Lays an open list's rows out ROW_PX apart under its own scroll, showing
+ *  as much as its inline cap, since jsdom lays nothing out. */
+function layOutRows(list: HTMLElement) {
+  Object.defineProperty(list, "clientHeight", {
+    configurable: true,
+    get: () => Number.parseFloat(list.style.maxHeight),
+  });
+  list.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+  const original = Element.prototype.getBoundingClientRect;
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      const i = Array.from(list.querySelectorAll('[role="option"]')).indexOf(
+        this,
+      );
+      if (i < 0) return original.call(this);
+      const top = i * ROW_PX - list.scrollTop;
+      return { top, bottom: top + ROW_PX } as DOMRect;
+    },
+  );
+}
+
+/** Records the observers made while it is installed. */
+class RecordingResizeObserver {
+  static made: RecordingResizeObserver[] = [];
+  callback: ResizeObserverCallback;
+  observed: Element[] = [];
+  disconnected = false;
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+    RecordingResizeObserver.made.push(this);
+  }
+  observe = (el: Element) => {
+    this.observed.push(el);
+  };
+  unobserve = () => undefined;
+  disconnect = () => {
+    this.disconnected = true;
+  };
+}
+
+/** A counter of the window `resize` listeners added since the call and not
+ *  yet removed. */
+function trackResizeListeners() {
+  const add = vi.spyOn(window, "addEventListener");
+  const remove = vi.spyOn(window, "removeEventListener");
+  return () => {
+    const live = new Set<unknown>();
+    const calls = [
+      ...add.mock.calls.map((c, i) => ({
+        on: true,
+        c,
+        at: add.mock.invocationCallOrder[i],
+      })),
+      ...remove.mock.calls.map((c, i) => ({
+        on: false,
+        c,
+        at: remove.mock.invocationCallOrder[i],
+      })),
+    ].sort((a, b) => a.at - b.at);
+    for (const { on, c } of calls) {
+      if (c[0] !== "resize") continue;
+      if (on) live.add(c[1]);
+      else live.delete(c[1]);
+    }
+    return live.size;
+  };
+}
+
+/** A counter of the `scroll` listeners live on `target`, matched the way the
+ *  DOM matches a removal: same handler and same capture flag. */
+function trackScrollListeners(target: EventTarget) {
+  const live = new Set<string>();
+  const ids = new Map<unknown, number>();
+  const key = (handler: unknown, options: unknown) => {
+    if (!ids.has(handler)) ids.set(handler, ids.size);
+    const capture =
+      typeof options === "boolean"
+        ? options
+        : Boolean((options as { capture?: boolean } | undefined)?.capture);
+    return `${ids.get(handler)}:${capture}`;
+  };
+  const add = target.addEventListener.bind(target);
+  const remove = target.removeEventListener.bind(target);
+  vi.spyOn(target, "addEventListener").mockImplementation((type, h, o) => {
+    if (type === "scroll") live.add(key(h, o));
+    add(type, h, o);
+  });
+  vi.spyOn(target, "removeEventListener").mockImplementation((type, h, o) => {
+    if (type === "scroll") live.delete(key(h, o));
+    remove(type, h, o);
+  });
+  return () => live.size;
+}
+
+async function openMentions(field: HTMLElement) {
+  const user = userEvent.setup();
+  await user.click(field);
+  await user.paste(`${"line\n".repeat(11)}@`);
+  const list = await screen.findByRole("listbox", { name: "Repository files" });
+  await waitFor(() =>
+    expect(within(list).getAllByRole("option")).toHaveLength(8),
+  );
+  return { user, list };
+}
+
+describe("composer lists above a tall composer", () => {
+  beforeEach(() => {
+    RecordingResizeObserver.made = [];
+    vi.mocked(gitListTracked).mockImplementation(async () =>
+      TRACKED.map((path) => ({ path, undecodable: false })),
+    );
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("caps the @ list at the room above the composer, two rows at least and the ceiling with room to spare", async () => {
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    const { place } = listAnchor(field);
+    place.top = 150;
+    const { user, list } = await openMentions(field);
+    expect(list.style.maxHeight).toBe("146px");
+    // The inline cap is the one source of the ceiling.
+    expect(list.getAttribute("class") ?? "").not.toMatch(/(^|\s)max-h-/);
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    place.top = 30;
+    await user.type(field, " @");
+    const floored = await screen.findByRole("listbox", {
+      name: "Repository files",
+    });
+    expect(floored.style.maxHeight).toBe("58px");
+
+    await user.keyboard("{Escape}");
+    place.top = 600;
+    await user.type(field, " @");
+    const ample = await screen.findByRole("listbox", {
+      name: "Repository files",
+    });
+    expect(ample.style.maxHeight).toBe("224px");
+  });
+
+  it("measures the room up to the window top, past an ancestor that clips", async () => {
+    mount(
+      <div
+        style={{ overflowY: "auto" }}
+        ref={(el) => {
+          if (el) el.getBoundingClientRect = () => ({ top: 100 }) as DOMRect;
+        }}
+      >
+        <SessionComposer repoPath={REPO} session={null} />
+      </div>,
+    );
+    const field = textbox("Describe a task for the agent");
+    listAnchor(field).place.top = 150;
+    const { list } = await openMentions(field);
+    // Fixed, the list paints past the scroller, so its room is the window's.
+    expect(list.style.maxHeight).toBe("146px");
+  });
+
+  it("floats fixed on the composer and follows it when an ancestor scrolls, letting go on close", async () => {
+    const view: { el: HTMLElement | null } = { el: null };
+    const user = userEvent.setup();
+    mount(
+      <div
+        style={{ overflowY: "auto" }}
+        ref={(el) => {
+          view.el = el;
+        }}
+      >
+        <SessionComposer repoPath={REPO} session={null} />
+      </div>,
+    );
+    const box = view.el as HTMLElement;
+    const liveScrollListeners = trackScrollListeners(window);
+    const field = textbox("Describe a task for the agent");
+    const { place } = listAnchor(field);
+    Object.assign(place, { top: 600, left: 40, width: 500 });
+    await user.type(field, "/");
+    const list = await screen.findByRole("listbox", { name: "Slash commands" });
+    expect(list).toHaveClass("fixed");
+    for (const anchored of ["absolute", "bottom-full", "mb-1", "w-full"])
+      expect(list).not.toHaveClass(anchored);
+    expect(list.style.left).toBe("40px");
+    expect(list.style.width).toBe("500px");
+    // 4 px above the composer's top edge, counted up from the window bottom.
+    expect(list.style.bottom).toBe(`${window.innerHeight - 600 + 4}px`);
+    expect(list.style.maxHeight).toBe("224px");
+    expect(liveScrollListeners()).toBe(1);
+
+    place.top = 150;
+    act(() => {
+      box.dispatchEvent(new Event("scroll"));
+    });
+    await waitFor(() =>
+      expect(list.style.bottom).toBe(`${window.innerHeight - 150 + 4}px`),
+    );
+    expect(list.style.maxHeight).toBe("146px");
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(liveScrollListeners()).toBe(0);
+  });
+
+  it("opening a list and arrowing through it leave the scrolling view where it is", async () => {
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    const view: { el: HTMLElement | null } = { el: null };
+    mount(
+      <div
+        style={{ overflowY: "auto" }}
+        ref={(el) => {
+          view.el = el;
+        }}
+      >
+        <SessionComposer repoPath={REPO} session={null} />
+      </div>,
+    );
+    const box = view.el as HTMLElement;
+    box.scrollTop = 120;
+    const field = textbox("Describe a task for the agent");
+    listAnchor(field).place.top = 150;
+    const { user, list } = await openMentions(field);
+    layOutRows(list);
+    await user.keyboard("{ArrowDown>5/}");
+    expect(document.getElementById("session-mention-5")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    // The list scrolled its sixth row in; nothing around it moved.
+    expect(list.scrollTop).toBe(6 * ROW_PX - 146);
+    expect(box.scrollTop).toBe(120);
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
+  it("typing keeps a scrolled view where it is while the field re-measures its height", async () => {
+    const view: { el: HTMLElement | null } = { el: null };
+    const user = userEvent.setup();
+    mount(
+      <div
+        style={{ overflowY: "auto" }}
+        ref={(el) => {
+          view.el = el;
+        }}
+      >
+        <SessionComposer repoPath={REPO} session={null} />
+      </div>,
+    );
+    const box = view.el as HTMLElement;
+    const field = textbox("Describe a task for the agent");
+    // A browser's view: the collapsed field shortens the content, and the next
+    // layout clamps the scroll for good (jsdom lays nothing out).
+    const clientHeight = 294;
+    const scrollHeight = () => (field.style.height === "auto" ? 294 : 316);
+    let top = 0;
+    const layout = () => {
+      top = Math.min(top, scrollHeight() - clientHeight);
+    };
+    Object.defineProperty(box, "scrollTop", {
+      configurable: true,
+      get: () => {
+        layout();
+        return top;
+      },
+      set: (v: number) => {
+        top = Math.min(v, scrollHeight() - clientHeight);
+      },
+    });
+    Object.defineProperty(field, "scrollHeight", {
+      configurable: true,
+      get: () => {
+        layout();
+        return 36;
+      },
+    });
+    box.scrollTop = 22;
+    await user.click(field);
+    await user.keyboard("a");
+    expect(field).toHaveValue("a");
+    expect(field.style.height).toBe("36px");
+    expect(box.scrollTop).toBe(22);
+    await user.keyboard(" @");
+    await screen.findByRole("listbox", { name: "Repository files" });
+    expect(box.scrollTop).toBe(22);
+  });
+
+  it("the / list follows a window resize and a composer resize, and lets go of both on close", async () => {
+    vi.stubGlobal("ResizeObserver", RecordingResizeObserver);
+    const liveResizeListeners = trackResizeListeners();
+    const user = userEvent.setup();
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    const { anchor, place } = listAnchor(field);
+    place.top = 600;
+    await user.type(field, "/");
+    const list = await screen.findByRole("listbox", { name: "Slash commands" });
+    expect(list.style.maxHeight).toBe("224px");
+    const observers = RecordingResizeObserver.made.filter((o) =>
+      o.observed.includes(anchor),
+    );
+    expect(observers).toHaveLength(1);
+    expect(liveResizeListeners()).toBe(1);
+
+    place.top = 150;
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(list.style.maxHeight).toBe("146px");
+
+    place.top = 100;
+    act(() => {
+      observers[0].callback([], observers[0] as unknown as ResizeObserver);
+    });
+    expect(list.style.maxHeight).toBe("96px");
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(observers[0].disconnected).toBe(true);
+    expect(liveResizeListeners()).toBe(0);
+  });
+
+  it("follows a box around the composer resizing, up to the document root, as a docked panel opening below does", async () => {
+    vi.stubGlobal("ResizeObserver", RecordingResizeObserver);
+    const clip: { el: HTMLElement | null } = { el: null };
+    mount(
+      <div>
+        <div
+          style={{ overflowY: "auto" }}
+          ref={(el) => {
+            clip.el = el;
+            if (el) el.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+          }}
+        >
+          <SessionComposer repoPath={REPO} session={null} />
+        </div>
+      </div>,
+    );
+    const field = textbox("Describe a task for the agent");
+    const { anchor, place } = listAnchor(field);
+    place.top = 600;
+    const { list } = await openMentions(field);
+    const [observer] = RecordingResizeObserver.made.filter((o) =>
+      o.observed.includes(anchor),
+    );
+    const chain: Element[] = [];
+    for (let box: Element | null = anchor; box; box = box.parentElement)
+      chain.push(box);
+    // A scroller between is no edge: every box up to the root can move it.
+    expect(chain).toContain(clip.el);
+    expect(chain.at(-1)).toBe(document.documentElement);
+    expect(observer.observed).toEqual(chain);
+
+    // The composer's own box keeps its size; only a column around it shrinks.
+    place.top = 200;
+    act(() => {
+      observer.callback(
+        [{ target: chain[1] } as unknown as ResizeObserverEntry],
+        observer as unknown as ResizeObserver,
+      );
+    });
+    expect(list.style.maxHeight).toBe("196px");
+    place.top = 150;
+    act(() => {
+      observer.callback(
+        [{ target: chain.at(-1) } as unknown as ResizeObserverEntry],
+        observer as unknown as ResizeObserver,
+      );
+    });
+    expect(list.style.maxHeight).toBe("146px");
+  });
+
+  it("re-scrolls the highlighted file into view when the cap shrinks under it", async () => {
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    const { place } = listAnchor(field);
+    place.top = 600;
+    const { user, list } = await openMentions(field);
+    layOutRows(list);
+    await user.keyboard("{ArrowUp}");
+    const last = document.getElementById("session-mention-7");
+    expect(last).toHaveAttribute("aria-selected", "true");
+    // Eight rows fit the ceiling: nothing to scroll yet.
+    expect(list.scrollTop).toBe(0);
+    place.top = 150;
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(list.style.maxHeight).toBe("146px");
+    expect(list.scrollTop).toBe(8 * ROW_PX - 146);
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
+  it("re-scrolls the highlighted command into view when the cap shrinks under it", async () => {
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    const user = userEvent.setup();
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    const { place } = listAnchor(field);
+    place.top = 600;
+    await user.type(field, "/");
+    const list = await screen.findByRole("listbox", { name: "Slash commands" });
+    const options = await within(list).findAllByRole("option");
+    expect(options.length * ROW_PX).toBeGreaterThan(146);
+    layOutRows(list);
+    await user.keyboard("{ArrowUp}");
+    const last = document.getElementById(`session-slash-${options.length - 1}`);
+    expect(last).toHaveAttribute("aria-selected", "true");
+    place.top = 150;
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(list.style.maxHeight).toBe("146px");
+    expect(list.scrollTop).toBe(options.length * ROW_PX - 146);
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
+  it("re-scrolls the highlighted file into view when typing filters a scrolled list", async () => {
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    listAnchor(field).place.top = 150;
+    const { user, list } = await openMentions(field);
+    layOutRows(list);
+    expect(document.getElementById("session-mention-0")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    list.scrollTop = 100;
+    await user.type(field, "f");
+    expect(document.getElementById("session-mention-0")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(list.scrollTop).toBe(0);
+    // A render with the same query, highlight and cap leaves the scroll alone.
+    list.scrollTop = 40;
+    editAfterCaret(field);
+    expect(list.scrollTop).toBe(40);
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
+  it("re-scrolls the highlighted command into view when typing filters a scrolled list", async () => {
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    const user = userEvent.setup();
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    listAnchor(field).place.top = 150;
+    await user.type(field, "/");
+    const list = await screen.findByRole("listbox", { name: "Slash commands" });
+    const [top] = await within(list).findAllByRole("option");
+    layOutRows(list);
+    expect(top).toHaveAttribute("aria-selected", "true");
+    const lead = top.textContent?.match(/^\/(\S)/)?.[1];
+    if (!lead) throw new Error("no command name");
+    list.scrollTop = 100;
+    // The top command starts with the typed character, so it stays first.
+    await user.type(field, lead);
+    expect(document.getElementById("session-slash-0")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(list.scrollTop).toBe(0);
+    // A render with the same query, highlight and cap leaves the scroll alone.
+    list.scrollTop = 40;
+    editAfterCaret(field);
+    expect(list.scrollTop).toBe(40);
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
+  it("never scrolls either list sideways, a command's argument hint truncating", async () => {
+    const user = userEvent.setup();
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    listAnchor(field).place.top = 600;
+    await user.type(field, "/");
+    const commands = await screen.findByRole("listbox", {
+      name: "Slash commands",
+    });
+    expect(commands).toHaveClass("overflow-x-hidden");
+    const [hint] = within(commands).getAllByText(/^\[.+\]$/);
+    expect(hint).toHaveClass("min-w-0", "truncate");
+    expect(hint).not.toHaveClass("shrink-0");
+    // The name keeps its width up to a cap; the hint and the description
+    // shrink first, and the badge never does.
+    const row = hint.closest('[role="option"]');
+    if (!row) throw new Error("no option row");
+    const [name, , description] = Array.from(row.children);
+    expect(name.textContent).toMatch(/^\/\S+$/);
+    expect(name).toHaveClass("shrink-0", "max-w-[60%]", "truncate");
+    expect(name).not.toHaveClass("min-w-0");
+    expect(description).toHaveClass("min-w-0", "truncate");
+    expect(description).not.toHaveClass("shrink-0");
+    for (const badge of within(commands).getAllByText(/^(built-in|skill)$/)) {
+      expect(badge).toHaveClass("shrink-0");
+    }
+    // The full name rides a hover title only while it is clipped.
+    const clip = (scrollWidth: number) => {
+      Object.defineProperty(name, "scrollWidth", {
+        configurable: true,
+        value: scrollWidth,
+      });
+      Object.defineProperty(name, "clientWidth", {
+        configurable: true,
+        value: 80,
+      });
+    };
+    clip(80);
+    fireEvent.mouseEnter(name);
+    expect(name).not.toHaveAttribute("title");
+    clip(200);
+    fireEvent.mouseEnter(name);
+    expect(name).toHaveAttribute("title", name.textContent);
+    await user.clear(field);
+    await user.type(field, "@");
+    const files = await screen.findByRole("listbox", {
+      name: "Repository files",
+    });
+    expect(files).toHaveClass("overflow-x-hidden");
+  });
+
+  it("lets go of the observer and the resize listener when it unmounts open", async () => {
+    vi.stubGlobal("ResizeObserver", RecordingResizeObserver);
+    const liveResizeListeners = trackResizeListeners();
+    const view = mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    const { anchor, place } = listAnchor(field);
+    place.top = 600;
+    await openMentions(field);
+    const observers = RecordingResizeObserver.made.filter((o) =>
+      o.observed.includes(anchor),
+    );
+    expect(observers).toHaveLength(1);
+    expect(liveResizeListeners()).toBe(1);
+    view.unmount();
+    expect(observers[0].disconnected).toBe(true);
+    expect(liveResizeListeners()).toBe(0);
+  });
+
+  it("scrolls the arrowed-to file into view", async () => {
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    mount(<SessionComposer repoPath={REPO} session={null} />);
+    const field = textbox("Describe a task for the agent");
+    listAnchor(field).place.top = 150;
+    const { user, list } = await openMentions(field);
+    layOutRows(list);
+    await user.keyboard("{ArrowDown}");
+    // Row 1 already shows whole.
+    expect(list.scrollTop).toBe(0);
+    await user.keyboard("{ArrowDown>4/}");
+    expect(document.getElementById("session-mention-5")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(list.scrollTop).toBe(6 * ROW_PX - 146);
+    await user.keyboard("{ArrowUp>5/}");
+    expect(list.scrollTop).toBe(0);
+    // Wrapping to the last row scrolls down to it.
+    await user.keyboard("{ArrowUp}");
+    expect(document.getElementById("session-mention-7")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(list.scrollTop).toBe(8 * ROW_PX - 146);
+    expect(scroll).not.toHaveBeenCalled();
+  });
+});
+
+/** Utilities that give a box height of its own: padding, margin, border, gap,
+ *  spacing and a non-zero min-height. */
+const BOX_HEIGHT =
+  /^(?:p|py|pt|pb|m|my|mt|mb|border|border-y|border-t|border-b|gap|gap-y|space-y)(?:-|$)|^min-h-(?!0$)/;
+
+/** The intro's scroll region centers safely, so a taller folded toolbar can't
+ *  push its heading above the scroll origin, and it can shrink to 0 px beside
+ *  the composer bar, which can't shrink, inside a view that scrolls once the
+ *  intro is gone. jsdom lays nothing out, so the pin is the classes that
+ *  decide it. */
 function expectSafeIntro() {
   const regions = screen
     .getAllByRole("heading", { level: 2 })
     .map((h) => h.closest(".overflow-y-auto"))
     .filter((r) => r !== null);
   expect(regions).toHaveLength(1);
-  expect(regions[0]).toHaveClass("justify-center-safe");
-  expect(regions[0]).not.toHaveClass("justify-center");
+  const region = regions[0] as HTMLElement;
+  expect(region).toHaveClass("justify-center-safe");
+  expect(region).not.toHaveClass("justify-center");
+  expect(region).toHaveClass("min-h-0", "flex-1");
+  expect([...region.classList].filter((c) => BOX_HEIGHT.test(c))).toEqual([]);
+  const content = region.firstElementChild as HTMLElement;
+  expect(region.children).toHaveLength(1);
+  expect(content).toHaveClass("py-6");
+  const bar = region.nextElementSibling as HTMLElement;
+  expect(bar).toHaveClass("shrink-0");
+  expect(bar).toContainElement(screen.getAllByRole("textbox")[0]);
+  // Past the intro's 0 px the column scrolls as one, never clipping the bar.
+  const view = region.parentElement as HTMLElement;
+  expect(view).toHaveClass("flex", "flex-col", "min-h-0", "flex-1");
+  expect(view).toHaveClass("overflow-y-auto");
+  expect(view.children).toHaveLength(2);
 }
 
 describe("plan and research composer folds", () => {

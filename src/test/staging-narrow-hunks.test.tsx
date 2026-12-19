@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DiffViewer } from "@/features/diff/DiffViewer";
@@ -92,8 +92,9 @@ const libraryDisplayClasses = (span: Element) =>
 const expands = () =>
   document.querySelectorAll<HTMLElement>('[title^="Expand"]');
 
-/** Reports the staging container 300px wide and the overlay 130.4px in. */
-function measureOverlay() {
+/** Reports the staging container 300px wide and the overlay `overlayLeft`
+ *  px in (130.4 by default). */
+function measureOverlay(overlayLeft: () => number = () => 130.4) {
   const real = Element.prototype.getBoundingClientRect;
   vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
     function (this: Element) {
@@ -104,7 +105,7 @@ function measureOverlay() {
       if (this.hasAttribute("data-staging-diff"))
         return { ...box, right: 300, toJSON } as DOMRect;
       if (this.hasAttribute("data-hunk-overlay"))
-        return { ...box, left: 130.4, toJSON } as DOMRect;
+        return { ...box, left: overlayLeft(), toJSON } as DOMRect;
       return rect;
     },
   );
@@ -160,7 +161,28 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
+
+/** Records the observers made while it is installed, and what each watches. */
+class RecordingResizeObserver {
+  static made: RecordingResizeObserver[] = [];
+  callback: ResizeObserverCallback;
+  watched = new Set<Element>();
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+    RecordingResizeObserver.made.push(this);
+  }
+  observe = (el: Element) => {
+    this.watched.add(el);
+  };
+  unobserve = (el: Element) => {
+    this.watched.delete(el);
+  };
+  disconnect = () => {
+    this.watched.clear();
+  };
+}
 
 const stagingContainer = () =>
   document.querySelector<HTMLElement>("[data-staging-diff]");
@@ -198,9 +220,14 @@ describe("staging view in a narrow pane", () => {
 
   it("names the unstaged hunk buttons in full, with a hidden short copy", async () => {
     renderViewer(TWO_HUNKS);
-    const stage = await screen.findAllByRole("button", { name: "Stage hunk" });
-    const discard = screen.getAllByRole("button", { name: "Discard…" });
-    expect(stage.length).toBe(discard.length);
+    // Both hunks keep their actions.
+    await waitFor(() =>
+      expect(
+        screen.getAllByRole("button", { name: "Stage hunk" }),
+      ).toHaveLength(2),
+    );
+    const stage = screen.getAllByRole("button", { name: "Stage hunk" });
+    expect(screen.getAllByRole("button", { name: "Discard…" })).toHaveLength(2);
     expect(screen.queryByRole("button", { name: /Unstage/ })).toBeNull();
     for (const button of stage) {
       // The width queries below name a container the pane really declares.
@@ -222,10 +249,12 @@ describe("staging view in a narrow pane", () => {
 
   it("names a staged diff's only hunk button Unstage hunk", async () => {
     renderViewer(TWO_HUNKS, true);
-    const unstage = await screen.findAllByRole("button", {
-      name: "Unstage hunk",
-    });
-    expect(unstage.length).toBeGreaterThan(0);
+    // Both hunks keep their action.
+    await waitFor(() =>
+      expect(
+        screen.getAllByRole("button", { name: "Unstage hunk" }),
+      ).toHaveLength(2),
+    );
     expect(screen.queryByRole("button", { name: "Stage hunk" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Discard…" })).toBeNull();
   });
@@ -262,6 +291,41 @@ describe("staging view in a narrow pane", () => {
     await waitFor(() =>
       expect(stagingContainer()?.style.getPropertyValue(HUNK_RESERVE_VAR)).toBe(
         "178px",
+      ),
+    );
+  });
+
+  it("re-measures the reserve when the overlay grows inside an unchanged container", async () => {
+    RecordingResizeObserver.made = [];
+    vi.stubGlobal("ResizeObserver", RecordingResizeObserver);
+    let overlayLeft = 130.4;
+    measureOverlay(() => overlayLeft);
+    renderViewer(TWO_HUNKS);
+    await waitFor(() =>
+      expect(stagingContainer()?.style.getPropertyValue(HUNK_RESERVE_VAR)).toBe(
+        "178px",
+      ),
+    );
+    const overlay = document.querySelector("[data-hunk-overlay]");
+    const observers = RecordingResizeObserver.made.filter(
+      (o) => overlay !== null && o.watched.has(overlay),
+    );
+    expect(observers).toHaveLength(1);
+    // Longer labels: the overlay starts 36px further left, the container's
+    // box as it was.
+    overlayLeft = 94.4;
+    // Read inside the notification's own task: no animation frame has run, so
+    // a reserve written only by the frame's measure would still read 178px.
+    let atNotification = "";
+    act(() => {
+      observers[0].callback([], observers[0] as unknown as ResizeObserver);
+      atNotification =
+        stagingContainer()?.style.getPropertyValue(HUNK_RESERVE_VAR) ?? "";
+    });
+    expect(atNotification).toBe("214px");
+    await waitFor(() =>
+      expect(stagingContainer()?.style.getPropertyValue(HUNK_RESERVE_VAR)).toBe(
+        "214px",
       ),
     );
   });

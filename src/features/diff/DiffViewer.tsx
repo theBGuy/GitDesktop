@@ -644,7 +644,10 @@ function WorkingTreeDiff({
     wrapRef: langWrapRef,
     controlsRef,
     returnFocusIfTriggerHidden,
-  } = useHiddenTriggerFocus();
+  } = useHiddenTriggerFocus({
+    open: langOpen,
+    close: () => setLangOpen(false),
+  });
   // A write from this pane, from the press until the reads it changed have
   // answered again: `settled` is null while the write runs, then holds the
   // answer marks the reads' cache entries showed at the settle. Pressing sets
@@ -1500,14 +1503,16 @@ function WorkingTreeDiff({
                   {/* Same treatment as the read-only surface's toolbar: the
                       picker is this row's only variable-width control (its
                       label follows the language name), so it goes under @md to
-                      give the row a fixed floor — but stays laid out while its
-                      popup is open, since Base UI anchors to the trigger and a
-                      display:none trigger positions the popup at 0,0.
+                      give the row a fixed floor. It follows the width alone: a
+                      narrowing collapses it (out of flow, zero size, invisible)
+                      and closes its popup at that resize. Never display:none:
+                      Base UI anchors to the trigger, and a display:none one
+                      puts the popup at 0,0, as a palette open below @md would.
                       `empty:hidden` keeps the row's gap off an extensionless
                       file. */}
                   <span
                     ref={langWrapRef}
-                    className="hidden @md/staging-pane:flex empty:hidden has-[[data-popup-open]]:flex"
+                    className="invisible absolute flex size-0 overflow-hidden empty:hidden @md/staging-pane:visible @md/staging-pane:static @md/staging-pane:size-auto @md/staging-pane:overflow-visible"
                   >
                     <DiffLanguagePicker
                       filePath={file.path}
@@ -2779,22 +2784,33 @@ function StagingDiffView({
     // and only this identity's first measure with rows may repaint, since a
     // later re-measure (resize, mutation) would wipe a live drag's tint.
     let tinted = false;
+    let watchedOverlay: Element | null = null;
     // A build carries its rows prebuilt (see `builtDiffFile`), so this effect's
     // own measure normally finds them; rows the library still inserts late are
     // measured again by the mutation that inserts them. Hunks past the cap have
     // no rows, so only `displayHunks` are measured.
-    const measure = () => {
-      const rootBox = container.getBoundingClientRect();
-      const rootTop = rootBox.top;
-      // The `@@` rows reserve exactly the room the overlay takes, whatever its
-      // label set (long, short, staged); none mounted reserves nothing.
+    // The `@@` rows reserve exactly the room the overlay takes, whatever its
+    // label set (long, short, staged); none mounted reserves nothing.
+    const writeReserve = (rootBox: DOMRect) => {
       const overlay = container.querySelector("[data-hunk-overlay]");
+      // The overlay can grow with the container's width unchanged (its labels
+      // lengthen as a scrollbar takes the width back), so it is observed too.
+      if (overlay !== watchedOverlay) {
+        if (watchedOverlay) ro.unobserve(watchedOverlay);
+        if (overlay) ro.observe(overlay);
+        watchedOverlay = overlay;
+      }
       if (overlay === null) container.style.removeProperty(HUNK_RESERVE_VAR);
       else
         container.style.setProperty(
           HUNK_RESERVE_VAR,
           `${Math.ceil(rootBox.right - overlay.getBoundingClientRect().left) + 8}px`,
         );
+    };
+    const measure = () => {
+      const rootBox = container.getBoundingClientRect();
+      const rootTop = rootBox.top;
+      writeReserve(rootBox);
       const list = displayHunks.map((h, i) => {
         const row = hunkFirstRow(container, h);
         if (!row) return { top: -1, host: "none" as const };
@@ -2837,11 +2853,16 @@ function StagingDiffView({
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(measure);
     };
-    measure();
-    // Resize fires continuously while the pane is resized, so it coalesces to
-    // one measure per frame and the buttons trail a resize by a frame.
-    const ro = new ResizeObserver(schedule);
+    // Resize fires continuously while the pane is resized, so the row measure
+    // coalesces to one per frame and the buttons trail a resize by a frame.
+    // The reserve is written in the callback, before this frame paints, so
+    // the `@@` text never paints under a grown overlay.
+    const ro = new ResizeObserver(() => {
+      writeReserve(container.getBoundingClientRect());
+      schedule();
+    });
     ro.observe(container);
+    measure();
     // Mutation callbacks run as a microtask after the commit that changed the
     // rows (a rebuild, an expand, the Collapse bar mounting), outside React's
     // render and commit, so a measure flushed here paints with those rows; a rAF
