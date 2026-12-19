@@ -9,6 +9,7 @@ import {
   LABELS_REMOTE_CHANGED_NOTE,
   type LabelForgeRule,
   labelDescriptionProblem,
+  labelEditDelta,
   labelForgeRule,
   labelIdsToSend,
   labelNameProblem,
@@ -177,6 +178,13 @@ describe("removesOfGoneLabels", () => {
     ).toEqual([]);
   });
 
+  it("a held id the list lacks is gone even beside a label of its name", () => {
+    const list = [{ ...label("docs"), id: "id-new" }];
+    expect(
+      removesOfGoneLabels(["docs"], list, ids({ docs: "id-docs" }), "github"),
+    ).toEqual(["docs"]);
+  });
+
   it("an empty held id counts as not held", () => {
     const list = [{ ...label("security"), id: "" }];
     expect(removesOfGoneLabels(["docs"], list, ids({}), "github")).toEqual([
@@ -214,6 +222,73 @@ describe("removesOfGoneLabels", () => {
   });
 });
 
+describe("labelEditDelta", () => {
+  const delta = (
+    seed: [string, string][],
+    draft: string[],
+    live: { name: string; id: string }[],
+    rule: LabelForgeRule,
+  ) =>
+    labelEditDelta({ seed: new Map(seed), draft: new Set(draft), live, rule });
+  const NONE = { addNames: [], removeNames: [] };
+
+  it.each(["github", "gitlab", "unknown"] as const)(
+    "%s: an untouched seed and a toggle the live labels show done send nothing",
+    (rule) => {
+      expect(delta([["bug", "id-bug"]], ["bug"], [label("bug")], rule)).toEqual(
+        NONE,
+      );
+      expect(
+        delta(
+          [["bug", "id-bug"]],
+          ["bug", "docs"],
+          [label("bug"), label("docs")],
+          rule,
+        ),
+      ).toEqual(NONE);
+      expect(delta([["bug", "id-bug"]], [], [], rule)).toEqual(NONE);
+    },
+  );
+
+  it.each(["github", "gitlab", "unknown"] as const)(
+    "%s: a remove stands while the live labels hold its open-time id, under its seed spelling",
+    (rule) => {
+      const live = [{ ...label("security"), id: "id-docs" }];
+      expect(delta([["docs", "id-docs"]], [], live, rule)).toEqual({
+        ...NONE,
+        removeNames: ["docs"],
+      });
+    },
+  );
+
+  it("an empty open-time id never matches an id-less live label", () => {
+    const live = [{ ...label("security"), id: "" }];
+    expect(delta([["docs", ""]], [], live, "github")).toEqual(NONE);
+  });
+
+  it("GitHub matches names by the rule; GitLab and an unknown rule exactly", () => {
+    const live = [{ ...label("Docs"), id: "" }];
+    expect(delta([["docs", ""]], [], live, "github")).toEqual({
+      ...NONE,
+      removeNames: ["docs"],
+    });
+    expect(delta([["bug", ""]], ["bug", "docs"], live, "github")).toEqual(NONE);
+    for (const rule of ["gitlab", "unknown"] as const) {
+      expect(delta([["docs", ""]], [], live, rule)).toEqual(NONE);
+      expect(delta([["bug", ""]], ["bug", "docs"], live, rule)).toEqual({
+        addNames: ["docs"],
+        removeNames: [],
+      });
+    }
+  });
+
+  it("an add of the label a remove takes out stays, for the plan to cancel", () => {
+    expect(
+      delta([["docs", "id-docs"]], ["Docs"], [label("docs")], "github"),
+    ).toEqual({ addNames: ["Docs"], removeNames: ["docs"] });
+  });
+});
+
 describe("planLabelEdit", () => {
   const ids = (map: Record<string, string>) => (name: string) =>
     map[name] ?? "";
@@ -226,7 +301,7 @@ describe("planLabelEdit", () => {
       addNames: [],
       removeNames: [],
       handedIdOf: ids({}),
-      appliedIdOf: ids({}),
+      removeIdOf: ids({}),
       rule: "github",
       ...p,
     });
@@ -239,9 +314,9 @@ describe("planLabelEdit", () => {
     notRemoved: [],
   };
 
-  it("a remove resolves by its applied id before its name", () => {
-    // The item still shows docs = id-docs; the list renamed that label and
-    // holds a new docs under another id.
+  it("a remove resolves by its identity before its name", () => {
+    // The label was docs = id-docs at open; the list renamed it and holds a
+    // new docs under another id.
     const list = [
       { ...label("security"), id: "id-docs" },
       { ...label("docs"), id: "id-new" },
@@ -251,17 +326,58 @@ describe("planLabelEdit", () => {
         list,
         removeNames: ["docs"],
         handedIdOf: ids({ docs: "id-new" }),
-        appliedIdOf: ids({ docs: "id-docs" }),
+        removeIdOf: ids({ docs: "id-docs" }),
       }),
     ).toEqual({ ...NOTHING, notRemoved: ["docs"] });
   });
 
-  it("a remove whose applied id the list holds under the same name by the rule sends that id", () => {
+  describe("a remove whose identity the list lacks, beside a new label of its name", () => {
+    const remove = {
+      removeNames: ["docs"],
+      removeIdOf: ids({ docs: "id-docs" }),
+    };
+    const listed = [label("bug"), { ...label("docs"), id: "id-new" }];
+    const sendsIdentity = {
+      ...NOTHING,
+      removeIds: ["id-docs"],
+      removeNames: ["docs"],
+    };
+
+    it("on GitHub below the bound is gone, left out with no note", () => {
+      expect(plan({ ...remove, list: listed })).toEqual(NOTHING);
+    });
+
+    it("at the bound, or with no list, goes out under its identity", () => {
+      const full = [
+        ...listed,
+        ...Array.from({ length: LABEL_LIST_BOUND }, (_, i) => label(`f-${i}`)),
+      ];
+      expect(plan({ ...remove, list: full })).toEqual(sendsIdentity);
+      expect(plan({ ...remove, list: undefined })).toEqual(sendsIdentity);
+    });
+
+    it("under an unknown rule goes out under its identity, never the name's id", () => {
+      expect(plan({ ...remove, list: listed, rule: "unknown" })).toEqual(
+        sendsIdentity,
+      );
+    });
+  });
+
+  it("a remove with no identity resolves by name", () => {
+    expect(
+      plan({
+        list: [{ ...label("docs"), id: "id-new" }],
+        removeNames: ["docs"],
+      }),
+    ).toEqual({ ...NOTHING, removeIds: ["id-new"], removeNames: ["docs"] });
+  });
+
+  it("a remove whose identity the list holds under the same name by the rule sends that id", () => {
     const list = [{ ...label("Docs"), id: "id-docs" }];
     const removeDocs = {
       list,
       removeNames: ["docs"],
-      appliedIdOf: ids({ docs: "id-docs" }),
+      removeIdOf: ids({ docs: "id-docs" }),
     };
     expect(plan(removeDocs)).toEqual({
       ...NOTHING,
@@ -274,11 +390,11 @@ describe("planLabelEdit", () => {
     });
   });
 
-  it("a remove the list lacks by applied id and by name is dropped on GitHub only", () => {
+  it("a remove the list lacks by identity and by name is dropped on GitHub only", () => {
     const removeDocs = {
       list: [label("bug")],
       removeNames: ["docs"],
-      appliedIdOf: ids({ docs: "id-docs" }),
+      removeIdOf: ids({ docs: "id-docs" }),
     };
     expect(plan(removeDocs)).toEqual(NOTHING);
     expect(plan({ ...removeDocs, rule: "unknown" })).toEqual({
@@ -306,7 +422,7 @@ describe("planLabelEdit", () => {
         addNames: ["Docs", "bug"],
         removeNames: ["docs"],
         handedIdOf: ids({ bug: "id-bug" }),
-        appliedIdOf: ids({ docs: "id-docs" }),
+        removeIdOf: ids({ docs: "id-docs" }),
       }),
     ).toEqual({ ...NOTHING, addIds: ["id-bug"], addNames: ["bug"] });
     expect(
@@ -314,7 +430,7 @@ describe("planLabelEdit", () => {
         list,
         addNames: ["Docs"],
         removeNames: ["docs"],
-        appliedIdOf: ids({ docs: "id-docs" }),
+        removeIdOf: ids({ docs: "id-docs" }),
       }),
     ).toEqual(NOTHING);
   });
@@ -339,7 +455,7 @@ describe("planLabelEdit", () => {
     });
   });
 
-  it("over a generated space never sends one id both ways nor an id the list names otherwise", () => {
+  it("over a generated space never sends one id both ways, an id the list names otherwise, or a remove id other than its identity", () => {
     const names = ["docs", "Docs", "bug"];
     const idPool = ["", "i1", "i2"];
     // Every way to give each name in the list an id (or leave it out), ids
@@ -371,7 +487,7 @@ describe("planLabelEdit", () => {
       rule: LabelForgeRule,
       list: { name: string; id: string }[],
       handed: Record<string, string>,
-      applied: Record<string, string>,
+      identity: Record<string, string>,
       [adds, removes]: [string[], string[]],
     ) => {
       const p = planLabelEdit({
@@ -379,14 +495,26 @@ describe("planLabelEdit", () => {
         removeNames: removes,
         list,
         handedIdOf: ids(handed),
-        appliedIdOf: ids(applied),
+        removeIdOf: ids(identity),
         rule,
       });
       const fail = (what: string) =>
         failures.push(
-          `${what}: ${JSON.stringify({ rule, list: list.slice(0, 3), handed, applied, adds, removes })}`,
+          `${what}: ${JSON.stringify({ rule, list: list.slice(0, 3), handed, identity, adds, removes })}`,
         );
       if (p.addIds.some((id) => p.removeIds.includes(id))) fail("both ways");
+      // A remove with an identity sends that id or nothing.
+      const sentIdentities = p.removeNames.map((n) => identity[n] ?? "");
+      if (!sentIdentities.includes(""))
+        for (const id of p.removeIds)
+          if (!sentIdentities.includes(id)) fail(`${id} not an identity`);
+      // A complete GitHub list lacking a remove's identity has it gone.
+      if (rule === "github" && list.length < LABEL_LIST_BOUND)
+        for (const n of p.removeNames) {
+          const id = identity[n] ?? "";
+          if (id !== "" && !list.some((l) => l.id === id))
+            fail(`${n} sent though ${id} is gone`);
+        }
       if (adds.length + removes.length !== 1) return;
       const [name] = [...adds, ...removes];
       for (const id of [...p.addIds, ...p.removeIds]) {
@@ -405,16 +533,16 @@ describe("planLabelEdit", () => {
     for (const list of lists) {
       // Only GitHub's gone rule reads the bound.
       const full = [...list, ...filler];
-      idMaps.forEach((applied, i) => {
+      idMaps.forEach((identity, i) => {
         for (const request of requests) {
           for (const rule of ["github", "gitlab", "unknown"] as const)
             for (const handed of handedMaps) {
-              check(rule, list, handed, applied, request);
+              check(rule, list, handed, identity, request);
               cases++;
             }
-          // Every third applied map at the bound, as each case walks the list.
+          // Every third identity map at the bound, as each case walks the list.
           if (i % 3 === 0) {
-            check("github", full, {}, applied, request);
+            check("github", full, {}, identity, request);
             cases++;
           }
         }

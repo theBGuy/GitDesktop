@@ -24,6 +24,7 @@ import { LabelPicker } from "./LabelPicker";
 import {
   LABEL_CREATE_NEEDS_WRITE,
   LABELS_REMOTE_CHANGED_NOTE,
+  labelEditDelta,
   labelForgeRule,
   labelsNotAddedLine,
   labelsNotRemovedLine,
@@ -76,12 +77,12 @@ export function LabelsPopover({
   const [draft, setDraft] = useState<Set<string>>(new Set());
   // Read only at close: the rows the picker handed over this open session
   // (their ids address a label the live list lost), the remote epoch at open,
-  // and the applied names the draft was seeded from (null once a close has
-  // consumed them). The hosts key this popover per item, so a seed never
+  // and the applied names and ids the draft was seeded from (null once a close
+  // has consumed them). The hosts key this popover per item, so a seed never
   // outlives the item it was taken from.
   const handed = useRef(new Map<string, RepoLabel>());
   const openEpoch = useRef(0);
-  const seeded = useRef<ReadonlySet<string> | null>(null);
+  const seeded = useRef<ReadonlyMap<string, string> | null>(null);
   const queryClient = useQueryClient();
   // Creating a label on GitHub needs write access, held only on the probe's
   // explicit denial. The probe runs while the picker is open under GitHub's
@@ -125,9 +126,9 @@ export function LabelsPopover({
 
   function handleOpenChange(o: boolean) {
     if (o) {
-      const applied = new Set(labels.map((l) => l.name));
+      const applied = new Map(labels.map((l) => [l.name, l.id]));
       seeded.current = applied;
-      setDraft(new Set(applied));
+      setDraft(new Set(applied.keys()));
       handed.current = new Map();
       openEpoch.current = remoteEpochOf(queryClient, repoPath);
       setOpen(true);
@@ -138,11 +139,13 @@ export function LabelsPopover({
     seeded.current = null;
     if (seed === null) return;
     // Only what the user toggled since the open goes out, so a label someone
-    // else added or removed meanwhile is left alone; a toggle the live labels
-    // already show done is dropped.
-    const live = new Set(labels.map((l) => l.name));
-    const addNames = [...draft].filter((n) => !seed.has(n) && !live.has(n));
-    const removeNames = [...seed].filter((n) => !draft.has(n) && live.has(n));
+    // else added or removed meanwhile is left alone.
+    const { addNames, removeNames } = labelEditDelta({
+      seed,
+      draft,
+      live: labels,
+      rule,
+    });
     if (addNames.length === 0 && removeNames.length === 0) return;
     // The draft, its ids and the item number belong to the remote the picker
     // opened on, which a remote write still running at the close may be
@@ -151,13 +154,14 @@ export function LabelsPopover({
       toast.info(LABELS_REMOTE_CHANGED_NOTE);
       return;
     }
-    const appliedIds = new Map(labels.map((l) => [l.name, l.id]));
+    const handedIdOf = (n: string) => handed.current.get(n)?.id ?? "";
+    // A remove names the label as it was at open, never as `labels` now does.
     const plan = planLabelEdit({
       addNames,
       removeNames,
       list: repoLabels.data,
-      handedIdOf: (n) => handed.current.get(n)?.id ?? "",
-      appliedIdOf: (n) => appliedIds.get(n) ?? "",
+      handedIdOf,
+      removeIdOf: (n) => seed.get(n) || handedIdOf(n),
       rule,
     });
     if (plan.notAdded.length > 0) toast.info(labelsNotAddedLine(plan.notAdded));

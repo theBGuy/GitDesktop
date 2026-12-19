@@ -7,7 +7,10 @@ import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LabelsPopover } from "@/features/conversations/LabelsPopover";
-import { LABEL_LIST_BOUND } from "@/features/conversations/label-picker-model";
+import {
+  LABEL_LIST_BOUND,
+  labelsNotRemovedLine,
+} from "@/features/conversations/label-picker-model";
 import {
   forgeEditLabels,
   forgeRepoLabels,
@@ -63,7 +66,12 @@ beforeEach(() => {
   vi.mocked(toast.info).mockReset();
 });
 
-function setup(provider: Provider, applied: string[]) {
+/** Applied labels: a bare name is embedded (no id), a label is taken as is. */
+type Applied = (string | RepoLabel)[];
+const asApplied = (labels: Applied) =>
+  labels.map((l) => (typeof l === "string" ? embedded(l) : l));
+
+function setup(provider: Provider, applied: Applied) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -75,7 +83,7 @@ function setup(provider: Provider, applied: string[]) {
   vi.mocked(forgeStatus).mockResolvedValue(status);
   vi.mocked(forgeRepoWriteAccess).mockReturnValue(new Promise(() => undefined));
   vi.mocked(forgeEditLabels).mockResolvedValue(undefined);
-  const tree = (names: string[]) => (
+  const tree = (names: Applied) => (
     <QueryClientProvider client={client}>
       <LabelsPopover
         repoPath={REPO}
@@ -83,7 +91,7 @@ function setup(provider: Provider, applied: string[]) {
         number={7}
         target={provider === "github" ? "issue" : "mr"}
         labelableId="I_7"
-        labels={names.map(embedded)}
+        labels={asApplied(names)}
         lens={LENS}
       />
     </QueryClientProvider>
@@ -94,7 +102,7 @@ function setup(provider: Provider, applied: string[]) {
     user: userEvent.setup(),
     /** A details refetch while the picker is open: the item's labels as
      *  someone else left them. */
-    refetch: (names: string[]) => view.rerender(tree(names)),
+    refetch: (names: Applied) => view.rerender(tree(names)),
   };
 }
 
@@ -273,6 +281,73 @@ describe("the detail label picker's close delta", () => {
       expect(toast.info).not.toHaveBeenCalled();
     },
   );
+
+  const renamed = (from: RepoLabel, name: string): RepoLabel => ({
+    ...from,
+    name,
+  });
+
+  it.each<[string, Applied, Applied]>([
+    [
+      "its id",
+      [listed("github", "docs")],
+      [renamed(listed("github", "docs"), "Docs")],
+    ],
+    ["no id", ["docs"], ["Docs"]],
+  ])(
+    "GitHub: an uncheck whose label the list and the item, with %s, both rename in case only removes it by id",
+    async (_what, applied, after) => {
+      const docs = listed("github", "docs");
+      const { user, client, refetch } = setup("github", applied);
+      const popup = await open(user);
+      await toggle(user, popup, "docs");
+      await relist(client, [listed("github", "bug"), renamed(docs, "Docs")]);
+      refetch(after);
+      await close(user);
+      expect(sent()).toEqual({
+        addIds: [],
+        removeIds: ["id-docs"],
+        addNames: [],
+        removeNames: ["docs"],
+      });
+      expect(toast.info).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each<[string, Applied]>([
+    ["its id at open", [listed("github", "docs")]],
+    ["no id at open, its row's id", ["docs"]],
+  ])(
+    "GitHub: an uncheck of a label renamed away, by %s, is not removed while a new label takes its name",
+    async (_what, applied) => {
+      const { user, client, refetch } = setup("github", applied);
+      const popup = await open(user);
+      await toggle(user, popup, "docs");
+      const newDocs = { ...listed("github", "docs"), id: "id-new" };
+      await relist(client, [
+        listed("github", "bug"),
+        renamed(listed("github", "docs"), "security"),
+        newDocs,
+      ]);
+      refetch([newDocs]);
+      await close(user);
+      expect(toast.info).toHaveBeenCalledWith(labelsNotRemovedLine(["docs"]));
+      expect(forgeEditLabels).not.toHaveBeenCalled();
+    },
+  );
+
+  it("GitHub: an uncheck of a label the whole list lost, beside a new label of its name, sends and says nothing", async () => {
+    const { user, client } = setup("github", [listed("github", "docs")]);
+    const popup = await open(user);
+    await toggle(user, popup, "docs");
+    await relist(client, [
+      listed("github", "bug"),
+      { ...listed("github", "docs"), id: "id-new" },
+    ]);
+    await close(user);
+    expect(forgeEditLabels).not.toHaveBeenCalled();
+    expect(toast.info).not.toHaveBeenCalled();
+  });
 
   it("an uncheck of a label someone else already removed sends nothing", async () => {
     const { user, refetch } = setup("github", ["bug"]);

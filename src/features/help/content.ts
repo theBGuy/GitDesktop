@@ -2102,7 +2102,7 @@ Type a name no label has and pick the **Create label** row to make it: choose on
 eight colors or enter a hex, add an optional description, and the new label arrives
 checked (GitHub and GitLab). If this repository's remotes were changed in GitDesktop
 after you opened the form, the label isn't created; if they change while it is being
-created, it is created but arrives unchecked. A note says which.
+created and the create succeeds, the label arrives unchecked. A note says which.
 A pull request opened from outside the list (from a notification, **My work**, a board
 card or a link) switches the list to the **Open**, **Merged** or **Closed** tab that
 lists it and scrolls to its row when the list shows it. A local pull request that opens

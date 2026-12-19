@@ -1850,12 +1850,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `label-picker-model.ts`). The host owns the selected set and applies it;
   `onToggle(name, on, label)` always hands over the listed row's `RepoLabel`
   (or the create's result), so a host can address a name the live list no
-  longer holds by the id it showed. A name the loaded labels lack is
+  longer holds by the id it showed. An add the loaded labels lack by name is
   reported, never sent by name: the create dialogs take chips and payload
   from `splitSelectedLabels(...).listed` and name the rest in a `role="status"`
   line, and `LabelsPopover` sends such an add only with the handed row's id,
-  reporting the rest in a toast. With no labels answer, Create issue sends its
-  whole selection and Create pull request none.
+  reporting the rest in a toast. A GitLab remove goes out by name, and a
+  GitHub remove of a label that a loaded list below the walk's bound holds by
+  neither name nor id is left out without a note. With no labels answer,
+  Create issue sends its whole selection and Create pull request none.
   `openHeld` refuses every request to open, a key typed into the closing
   popup included. The Create row is held with `createDisabledReason` as its
   second line, never hidden. A dialog host passes `fromLabelPicker` as
