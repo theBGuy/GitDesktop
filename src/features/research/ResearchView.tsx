@@ -25,6 +25,11 @@ import { useFindScope } from "@/features/find/use-find-scope";
 import { usePlanStore } from "@/features/plan/store";
 import {
   AgentPicker,
+  COMPOSER_CONTAINER_CLASS,
+  COMPOSER_MODEL_CLASS,
+  COMPOSER_PAIR_CLASS,
+  COMPOSER_PICKERS_CLASS,
+  COMPOSER_TOOLBAR_CLASS,
   ComposerOptions,
   ModelPicker,
 } from "@/features/sessions/AgentPickers";
@@ -42,6 +47,7 @@ import { useSettings } from "@/lib/settings/queries";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { toastError } from "@/lib/toast";
 import { useToastClearance } from "@/lib/use-toast-clearance";
+import { cn } from "@/lib/utils";
 import {
   PLAN_BUTTON_LABEL,
   PLAN_BUTTON_REASON,
@@ -280,7 +286,12 @@ export function ResearchComposer({
       </div>
 
       <div ref={composerBarRef} className="shrink-0 border-t p-2">
-        <div className="flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30">
+        <div
+          className={cn(
+            "flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30",
+            COMPOSER_CONTAINER_CLASS,
+          )}
+        >
           <textarea
             value={topic}
             onChange={(e) => setTopic(e.target.value)}
@@ -299,24 +310,29 @@ export function ResearchComposer({
           <p className="text-[11px] leading-relaxed text-muted-foreground">
             {copy.note}
           </p>
-          <div className="flex items-center gap-2 border-t pt-2">
-            <IntentPicker value={depth} onChange={setDepth} />
-            <AgentPicker
-              value={agent}
-              onChange={(a) => {
-                setAgentPick(a);
-                setModel(""); // model lists differ between agents
-                setModelAgent(null);
-              }}
-            />
-            <ModelPicker
-              value={modelForAgent}
-              onChange={(m) => {
-                setModel(m);
-                setModelAgent(agent);
-              }}
-              agent={agent}
-            />
+          <div className={COMPOSER_TOOLBAR_CLASS}>
+            <div className={COMPOSER_PICKERS_CLASS.research}>
+              <IntentPicker value={depth} onChange={setDepth} />
+              <div className={COMPOSER_PAIR_CLASS}>
+                <AgentPicker
+                  value={agent}
+                  onChange={(a) => {
+                    setAgentPick(a);
+                    setModel(""); // model lists differ between agents
+                    setModelAgent(null);
+                  }}
+                />
+                <ModelPicker
+                  value={modelForAgent}
+                  onChange={(m) => {
+                    setModel(m);
+                    setModelAgent(agent);
+                  }}
+                  agent={agent}
+                  className={COMPOSER_MODEL_CLASS.research}
+                />
+              </div>
+            </div>
             <ComposerOptions
               effort={effort}
               onEffort={setEffort}
@@ -324,7 +340,7 @@ export function ResearchComposer({
               effortFor={{ agent, model: modelForAgent, isolation: "worktree" }}
             />
             <div className="ml-auto flex items-center gap-2">
-              <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">
+              <span className="hidden truncate text-[11px] text-muted-foreground @min-[54rem]/composer:inline">
                 {formatBinding("mod+enter")} to research
               </span>
               <Button
@@ -752,7 +768,12 @@ function ResearchFollowUp({ run }: { run: ResearchRun }) {
   }, [text]);
 
   return (
-    <div className="flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30">
+    <div
+      className={cn(
+        "flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30",
+        COMPOSER_CONTAINER_CLASS,
+      )}
+    >
       <textarea
         ref={ref}
         value={text}
@@ -769,17 +790,26 @@ function ResearchFollowUp({ run }: { run: ResearchRun }) {
         aria-label="Continue the research"
         className="max-h-32 min-h-9 w-full resize-none overflow-y-auto bg-transparent text-xs leading-relaxed outline-none placeholder:text-muted-foreground disabled:opacity-60"
       />
-      <div className="flex items-center gap-2 border-t pt-2">
-        <IntentPicker value={depth} onChange={setDepth} />
-        {/* The agent is fixed for the conversation — a quiet label, not a picker. */}
-        <span
-          className="shrink-0 text-[11px] text-muted-foreground"
-          title="The agent can't change mid-conversation"
-        >
-          {AGENT_LABEL[run.agent]}
-        </span>
-        <ModelPicker value={model} onChange={setModel} agent={run.agent} />
-        <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">
+      <div className={COMPOSER_TOOLBAR_CLASS}>
+        {/* The model box stays outside the group, so a folded row puts it on
+            the Send line instead of a third line of its own. */}
+        <div className={COMPOSER_PICKERS_CLASS.researchReply}>
+          <IntentPicker value={depth} onChange={setDepth} />
+          {/* The agent is fixed for the conversation — a quiet label, not a picker. */}
+          <span
+            className="shrink-0 text-[11px] text-muted-foreground"
+            title="The agent can't change mid-conversation"
+          >
+            {AGENT_LABEL[run.agent]}
+          </span>
+        </div>
+        <ModelPicker
+          value={model}
+          onChange={setModel}
+          agent={run.agent}
+          className={COMPOSER_MODEL_CLASS.researchReply}
+        />
+        <span className="hidden truncate text-[11px] text-muted-foreground @min-[39rem]/composer:inline">
           ↵ send · ⇧↵ newline
         </span>
         <DisabledReasonButton

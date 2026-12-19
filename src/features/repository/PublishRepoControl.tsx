@@ -15,6 +15,7 @@ import {
   useRepoIdentity,
 } from "@/lib/git/queries";
 import { useUiStore } from "@/lib/stores/ui";
+import { cn } from "@/lib/utils";
 import { PublishDialog } from "./PublishDialog";
 import {
   PUBLISH_IDENTITY_PENDING,
@@ -96,6 +97,10 @@ export function usePublishProviders(
  * holds as a spinning "Publishing…" carrying the publish as its reason.
  * `reserveCaret` gives every arm the dropdown's width (an invisible caret where
  * no real one shows), for a host whose neighbours must not move.
+ * `foldClassName`, the header host's alone, hides the label and the invisible
+ * caret under that host's container breakpoint, leaving an icon button on the
+ * same element; the label names the button through `aria-label`, since
+ * `display: none` text leaves the name, and the menu gets a width floor.
  * Owns the publish dialog itself.
  */
 export function PublishRepoControl({
@@ -103,11 +108,13 @@ export function PublishRepoControl({
   providers,
   disabledTitle,
   reserveCaret = false,
+  foldClassName,
 }: {
   repoPath: string;
   providers: PublishProvider[];
   disabledTitle?: string;
   reserveCaret?: boolean;
+  foldClassName?: string;
 }) {
   const repoName = useUiStore((s) => s.repoName);
   const [publishOpen, setPublishOpen] = useState(false);
@@ -141,8 +148,13 @@ export function PublishRepoControl({
   // `data-icon="inline-end"` keeps the size's trailing-icon padding, so the
   // placeholder matches the real caret's footprint exactly.
   const caretSpace = reserveCaret ? (
-    <CaretDownIcon data-icon="inline-end" aria-hidden className="invisible" />
+    <CaretDownIcon
+      data-icon="inline-end"
+      aria-hidden
+      className={cn("invisible", foldClassName)}
+    />
   ) : null;
+  const folds = foldClassName !== undefined;
 
   return (
     <>
@@ -158,14 +170,24 @@ export function PublishRepoControl({
                 size="sm"
                 disabled={!!busyReason || !!identityHold}
                 reason={busyReason ?? identityHold}
+                aria-label={folds ? label : undefined}
+                // The header host's hover name, at every width; none while
+                // held, where the reason rides the wrapper's title.
+                title={
+                  folds && !busyReason && !identityHold ? label : undefined
+                }
               />
             }
           >
             {lead}
-            {label}
+            <span className={foldClassName}>{label}</span>
             <CaretDownIcon data-icon="inline-end" />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
+          {/* An icon-wide trigger would size the menu below its rows. */}
+          <DropdownMenuContent
+            align="end"
+            className={folds ? "min-w-48" : undefined}
+          >
             {providers.map((p) => (
               <DropdownMenuItem key={p.id} onClick={() => openPublish(p.id)}>
                 Publish to {p.label}…
@@ -188,9 +210,10 @@ export function PublishRepoControl({
               ? `Create a ${soleTarget.label} repository and push this one`
               : undefined
           }
+          aria-label={folds ? label : undefined}
         >
           {lead}
-          {label}
+          <span className={foldClassName}>{label}</span>
           {caretSpace}
         </DisabledReasonButton>
       ) : null}

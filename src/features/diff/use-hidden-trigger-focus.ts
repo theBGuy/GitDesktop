@@ -10,6 +10,9 @@ import { type RefObject, useLayoutEffect, useRef } from "react";
  * `returnFocusIfTriggerHidden` from the close arm of `onOpenChange`: it catches
  * exactly that case — `offsetParent === null` means the wrapper really went
  * away — and leaves the normal return-to-trigger alone at wider widths.
+ * It moves only focus that was lost with the popup (on `<body>`, detached,
+ * where it sat at the close, or inside the wrapper or landing spot), never
+ * focus the user moved elsewhere after the close (an outside press).
  */
 export function useHiddenTriggerFocus(): {
   wrapRef: RefObject<HTMLSpanElement | null>;
@@ -18,12 +21,21 @@ export function useHiddenTriggerFocus(): {
 } {
   const wrapRef = useRef<HTMLSpanElement>(null);
   const controlsRef = useRef<HTMLSpanElement>(null);
-  const returnFocusIfTriggerHidden = () =>
+  const returnFocusIfTriggerHidden = () => {
+    const atClose = document.activeElement;
     requestAnimationFrame(() => {
-      if (wrapRef.current?.offsetParent === null) {
-        controlsRef.current?.focus();
-      }
+      if (wrapRef.current?.offsetParent !== null) return;
+      const active = document.activeElement;
+      const lost =
+        active === null ||
+        active === document.body ||
+        active === atClose ||
+        !active.isConnected ||
+        wrapRef.current.contains(active) ||
+        controlsRef.current?.contains(active) === true;
+      if (lost) controlsRef.current?.focus();
     });
+  };
   return { wrapRef, controlsRef, returnFocusIfTriggerHidden };
 }
 

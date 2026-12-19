@@ -139,6 +139,7 @@ import {
   RESTORE_BOUND_MS,
   restoreDecision,
 } from "./diff-rows";
+import { DiffRowsRoot } from "./diff-rows-root";
 import { drawnLayout } from "./drawn-layout";
 import {
   createEditorKeep,
@@ -2634,18 +2635,49 @@ function RenderedDiff({
           when the source changes, so a view React keeps across a discarded
           render would repaint in the light theme. And per record: a widget it
           holds open never carries to another record's rows of the same text. */}
-      <DiffRowsHeldContext value={rowsHeld}>
-        <AnchorRenderContext value={renderAnchor ?? null}>
-          {lineWidget?.enabled ? (
-            // Line-comment mode: the multi-select variant adds clickable line numbers
-            // and drag-to-select, opening the composer below the line. Opt-in only.
-            <PaintedRowsBehindContext value={rowsBehind}>
-              <DiffViewWithMultiSelect<AnchorRowData>
+      <DiffRowsRoot diffFile={diffFile}>
+        <DiffRowsHeldContext value={rowsHeld}>
+          <AnchorRenderContext value={renderAnchor ?? null}>
+            {lineWidget?.enabled ? (
+              // Line-comment mode: the multi-select variant adds clickable line numbers
+              // and drag-to-select, opening the composer below the line. Opt-in only.
+              <PaintedRowsBehindContext value={rowsBehind}>
+                <DiffViewWithMultiSelect<AnchorRowData>
+                  key={viewKey(viewGen, diffFile)}
+                  ref={multiSelectRef}
+                  diffFile={diffFile}
+                  // Worker ASTs land as a highlighter PROP, not a rebuild: the view's
+                  // effect applies them to its own clone, so expansion state survives.
+                  registerHighlighter={shownHighlighter}
+                  diffViewMode={diffViewMode}
+                  diffViewTheme={isDark ? "dark" : "light"}
+                  diffViewHighlight
+                  diffViewWrap
+                  diffViewFontSize={12}
+                  extendData={extendData}
+                  renderExtendLine={renderExtendLine}
+                  // Makes line-number cells clickable (flows through to the inner
+                  // DiffView), which is what opens the widget slot.
+                  diffViewAddWidget
+                  enableMultiSelect
+                  // Track the drag range ourselves so a "+" press on ANY line of it opens
+                  // a range composer. The library's own max-line fast path never fires:
+                  // "+" mousedown starts a native single-line selection in an ANCESTOR
+                  // listener (before React's synthetic handlers), wiping the stored
+                  // multiResult; the React onMouseDown then opens the widget and calls
+                  // clearSelection, so mouseup fires no onSelectionComplete. The widget
+                  // renders during the mousedown flush, BEFORE mouseup — so our captured
+                  // range still holds at render time and overrides the single-line report.
+                  onMultiSelectComplete={onMultiSelectComplete}
+                  onMultiSelectChange={onMultiSelectChange}
+                  renderWidgetLine={renderWidgetLine}
+                  onCreateUseWidgetHook={onCreateUseWidgetHook}
+                />
+              </PaintedRowsBehindContext>
+            ) : (
+              <DiffView<AnchorRowData>
                 key={viewKey(viewGen, diffFile)}
-                ref={multiSelectRef}
                 diffFile={diffFile}
-                // Worker ASTs land as a highlighter PROP, not a rebuild: the view's
-                // effect applies them to its own clone, so expansion state survives.
                 registerHighlighter={shownHighlighter}
                 diffViewMode={diffViewMode}
                 diffViewTheme={isDark ? "dark" : "light"}
@@ -2654,41 +2686,12 @@ function RenderedDiff({
                 diffViewFontSize={12}
                 extendData={extendData}
                 renderExtendLine={renderExtendLine}
-                // Makes line-number cells clickable (flows through to the inner
-                // DiffView), which is what opens the widget slot.
-                diffViewAddWidget
-                enableMultiSelect
-                // Track the drag range ourselves so a "+" press on ANY line of it opens
-                // a range composer. The library's own max-line fast path never fires:
-                // "+" mousedown starts a native single-line selection in an ANCESTOR
-                // listener (before React's synthetic handlers), wiping the stored
-                // multiResult; the React onMouseDown then opens the widget and calls
-                // clearSelection, so mouseup fires no onSelectionComplete. The widget
-                // renders during the mousedown flush, BEFORE mouseup — so our captured
-                // range still holds at render time and overrides the single-line report.
-                onMultiSelectComplete={onMultiSelectComplete}
-                onMultiSelectChange={onMultiSelectChange}
-                renderWidgetLine={renderWidgetLine}
                 onCreateUseWidgetHook={onCreateUseWidgetHook}
               />
-            </PaintedRowsBehindContext>
-          ) : (
-            <DiffView<AnchorRowData>
-              key={viewKey(viewGen, diffFile)}
-              diffFile={diffFile}
-              registerHighlighter={shownHighlighter}
-              diffViewMode={diffViewMode}
-              diffViewTheme={isDark ? "dark" : "light"}
-              diffViewHighlight
-              diffViewWrap
-              diffViewFontSize={12}
-              extendData={extendData}
-              renderExtendLine={renderExtendLine}
-              onCreateUseWidgetHook={onCreateUseWidgetHook}
-            />
-          )}
-        </AnchorRenderContext>
-      </DiffRowsHeldContext>
+            )}
+          </AnchorRenderContext>
+        </DiffRowsHeldContext>
+      </DiffRowsRoot>
       <DiffCapFooter
         hidden={shownHidden}
         shortened={shownShortened}

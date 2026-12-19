@@ -12,6 +12,10 @@ import { useFindScope } from "@/features/find/use-find-scope";
 import { AgentNarration } from "@/features/sessions/AgentNarration";
 import {
   AgentPicker,
+  COMPOSER_CONTAINER_CLASS,
+  COMPOSER_MODEL_CLASS,
+  COMPOSER_PICKERS_CLASS,
+  COMPOSER_TOOLBAR_CLASS,
   ComposerOptions,
   ModelPicker,
 } from "@/features/sessions/AgentPickers";
@@ -27,6 +31,7 @@ import { useSettings } from "@/lib/settings/queries";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { useToastClearance } from "@/lib/use-toast-clearance";
+import { cn } from "@/lib/utils";
 import { CreateLocalIssueDialog } from "../issues/CreateLocalIssueDialog";
 import { ImplementPlanButton } from "./ImplementPlanButton";
 import { PlanQuestions } from "./PlanQuestions";
@@ -173,7 +178,12 @@ export function PlanComposer({
       </div>
 
       <div ref={composerBarRef} className="shrink-0 border-t p-2">
-        <div className="flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30">
+        <div
+          className={cn(
+            "flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30",
+            COMPOSER_CONTAINER_CLASS,
+          )}
+        >
           <textarea
             value={goal}
             onChange={(e) => setGoal(e.target.value)}
@@ -193,23 +203,26 @@ export function PlanComposer({
             aria-label="Describe a task to plan"
             className="max-h-48 min-h-16 w-full resize-none bg-transparent text-xs leading-relaxed outline-none placeholder:text-muted-foreground"
           />
-          <div className="flex items-center gap-2 border-t pt-2">
-            <AgentPicker
-              value={agent}
-              onChange={(a) => {
-                setAgentPick(a);
-                setModel("");
-                setModelAgent(null);
-              }}
-            />
-            <ModelPicker
-              value={modelForAgent}
-              onChange={(m) => {
-                setModel(m);
-                setModelAgent(agent);
-              }}
-              agent={agent}
-            />
+          <div className={COMPOSER_TOOLBAR_CLASS}>
+            <div className={COMPOSER_PICKERS_CLASS.task}>
+              <AgentPicker
+                value={agent}
+                onChange={(a) => {
+                  setAgentPick(a);
+                  setModel("");
+                  setModelAgent(null);
+                }}
+              />
+              <ModelPicker
+                value={modelForAgent}
+                onChange={(m) => {
+                  setModel(m);
+                  setModelAgent(agent);
+                }}
+                agent={agent}
+                className={COMPOSER_MODEL_CLASS.task}
+              />
+            </div>
             <ComposerOptions
               effort={effort}
               onEffort={setEffort}
@@ -217,7 +230,7 @@ export function PlanComposer({
               effortFor={{ agent, model: modelForAgent, isolation: "worktree" }}
             />
             <div className="ml-auto flex items-center gap-2">
-              <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">
+              <span className="hidden truncate text-[11px] text-muted-foreground @min-[42rem]/composer:inline">
                 {formatBinding("mod+enter")} to plan
               </span>
               <Button

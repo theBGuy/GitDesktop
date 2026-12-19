@@ -4,6 +4,7 @@ import {
   DiffModeEnum,
   DiffView,
 } from "@git-diff-view/react";
+import { XIcon } from "@phosphor-icons/react";
 import { type QueryKey, useQueryClient } from "@tanstack/react-query";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
@@ -149,14 +150,17 @@ import {
   PANE_SCROLL_KEYS,
   rowForLine,
 } from "./diff-rows";
+import { DiffRowsRoot } from "./diff-rows-root";
 import { FileSlots, useFileSlots } from "./file-slot";
 import { ImagePanes } from "./ImageDiff";
+import { LineStageHint } from "./line-stage-hint";
 import {
   canPreviewMarkdown,
   type MarkdownDiffView,
   MarkdownDocPreview,
   MarkdownViewToggle,
 } from "./MarkdownPreview";
+import { HUNK_RESERVE_VAR } from "./narrow-rows";
 import { SPLIT_MIN_CONTAINER_PX } from "./split-threshold";
 import {
   hunkWritesAllowed,
@@ -794,8 +798,9 @@ function WorkingTreeDiff({
     refetchDiff,
     refetchStatus,
   ]);
-  const selectionBinding =
-    useEffectiveBindings().get("stage-selected-lines") ?? null;
+  const bindings = useEffectiveBindings();
+  const selectionBinding = bindings.get("stage-selected-lines") ?? null;
+  const clearBinding = bindings.get("clear-line-selection") ?? null;
 
   const parsed: ParsedDiff | null = useMemo(() => {
     const data = diff.data;
@@ -919,6 +924,12 @@ function WorkingTreeDiff({
     selectionBinding === null
       ? undefined
       : bindingToAriaKeyshortcuts(selectionBinding);
+  const clearTitle =
+    clearBinding === null
+      ? "Clear selection"
+      : `Clear selection (${formatBinding(clearBinding)})`;
+  const clearKeyshortcuts =
+    clearBinding === null ? undefined : bindingToAriaKeyshortcuts(clearBinding);
   // One source for the count: the visible copy can be truncated by a narrow
   // pane, and the announcement must carry the full text regardless.
   const selectionCountText =
@@ -1142,6 +1153,15 @@ function WorkingTreeDiff({
   // A flip that re-renders in place (the other mode's diff still cached) takes
   // the strip or the selection bar out from under focus.
   useFocusOnControlsSwap(whitespaceOff, focusSink);
+  // Dismissing the hint unmounts the strip once the write settles: focus that
+  // was in the strip at the press lands on the sink, any other stays put.
+  const hintFocusRef = useRef(false);
+  const hintShown =
+    shownView !== null &&
+    !previewOn &&
+    !whitespaceOff &&
+    (settings.data?.showLineStageHint ?? true);
+  useFocusOnControlsSwap(hintShown, focusSink, hintFocusRef);
   // A confirm pending when the slot is held is dropped, not just hidden: a
   // retarget back to this file must never reopen it.
   if (!interactive && discard !== null) setDiscard(null);
@@ -1340,29 +1360,34 @@ function WorkingTreeDiff({
       >
         <PathText
           path={file.path}
-          className="flex-1 font-mono text-xs text-muted-foreground"
+          className={cn(
+            "flex-1 font-mono text-xs text-muted-foreground",
+            selection && "@max-[28rem]/staging-pane:hidden",
+          )}
         />
         {/* min-h-7 pins the cluster to the language picker's h-7 trigger: the
             xs (h-6) selection buttons — and an extensionless file, where the
             picker renders nothing — would otherwise shrink the row by 4px.
-            The selection arm drops shrink-0 so a narrow pane takes width from
-            the count (which truncates) instead of overflowing the row; every
-            Button is shrink-0 by default, so the actions are the floor and
-            can never be squeezed or clipped. tabIndex/outline-none make this a
-            silent landing spot for focus when the picker closes with its
-            trigger already hidden. */}
+            The selection arm can shrink (min-w-0), so the count truncates and
+            the buttons, shrink-0 by default, are the floor; under 28rem the
+            path folds, the gaps tighten and Clear becomes an icon. One line
+            always: a second would move the lines just dragged.
+            tabIndex/outline-none make this a silent landing spot for focus
+            when the picker closes with its trigger already hidden. */}
         <span
           ref={controlsRef}
           tabIndex={-1}
           className={cn(
             "flex min-h-7 items-center gap-1.5 outline-none",
-            selection === null && "shrink-0",
+            selection === null
+              ? "shrink-0"
+              : "min-w-0 @max-[28rem]/staging-pane:flex-1 @max-[28rem]/staging-pane:gap-1",
           )}
         >
           {selection ? (
             <>
               <span
-                className="min-w-0 truncate font-medium text-[11px]"
+                className="min-w-0 truncate font-medium text-[11px] @max-[28rem]/staging-pane:flex-1"
                 title={selectionCountText}
               >
                 {selectionCountText}
@@ -1442,8 +1467,11 @@ function WorkingTreeDiff({
               <DisabledReasonButton
                 variant="ghost"
                 size="xs"
+                className="relative @max-[28rem]/staging-pane:w-6 @max-[28rem]/staging-pane:px-0"
                 disabled={busy}
                 reason={busyReason}
+                title={clearTitle}
+                aria-keyshortcuts={clearKeyshortcuts}
                 onClick={(e) => {
                   selectionFocusRef.current = {
                     ...selectionPress(e.currentTarget, false),
@@ -1452,7 +1480,11 @@ function WorkingTreeDiff({
                   clearSelection();
                 }}
               >
-                Clear
+                <span className="@max-[28rem]/staging-pane:sr-only">Clear</span>
+                <XIcon
+                  aria-hidden
+                  className="hidden @max-[28rem]/staging-pane:block"
+                />
               </DisabledReasonButton>
             </>
           ) : (
@@ -1563,39 +1595,25 @@ function WorkingTreeDiff({
             {/* The drag-the-line-numbers hint is about the staging gutter, so
                 it stays out of Preview, which has no line numbers at all. */}
             {!whitespaceOff && (settings.data?.showLineStageHint ?? true) && (
-              <InfoNote
-                action={
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!settings.data) return;
-                      // A dismissed hint is cosmetic: a failed write only means
-                      // it shows again next time, which needs no toast.
-                      void saveSettings
-                        .mutateAsync({
-                          ...settings.data,
-                          showLineStageHint: false,
-                        })
-                        .catch(() => undefined);
-                    }}
-                    className="shrink-0 font-medium whitespace-nowrap underline underline-offset-2 hover:no-underline"
-                  >
-                    Don't show again
-                  </button>
-                }
-              >
-                Drag across the line numbers to{" "}
-                {file.staged ? "unstage" : "stage"} just those lines, added and
-                removed alike. Hold Shift while dragging to take one side of a
-                change, or {ADDITIVE_MODIFIER} to add to the selection.
-                {selectionBinding !== null && (
-                  <>
-                    {" "}
-                    Press {formatBinding(selectionBinding)} to{" "}
-                    {file.staged ? "unstage" : "stage"} the selection.
-                  </>
-                )}
-              </InfoNote>
+              <LineStageHint
+                staged={file.staged}
+                selectionBinding={selectionBinding}
+                interactive={interactive}
+                onDismiss={(focusInStrip) => {
+                  if (!settings.data) return;
+                  hintFocusRef.current = focusInStrip;
+                  // A dismissed hint is cosmetic: a failed write only means
+                  // it shows again next time, which needs no toast.
+                  void saveSettings
+                    .mutateAsync({
+                      ...settings.data,
+                      showLineStageHint: false,
+                    })
+                    .catch(() => {
+                      hintFocusRef.current = false;
+                    });
+                }}
+              />
             )}
             <StagingDiffView
               repoPath={repoPath}
@@ -1686,9 +1704,8 @@ function WorkingTreeDiff({
 
 const SELECT_CLASS = "gd-line-selected";
 
-// The additive-drag modifier, derived per platform (never a hardcoded key):
-// Cmd on macOS, Ctrl elsewhere — Ctrl-click is the secondary click on macOS.
-const ADDITIVE_MODIFIER = formatBinding("mod");
+// The additive-drag modifier: Cmd on macOS, Ctrl elsewhere — Ctrl-click is
+// the secondary click on macOS.
 const isAdditiveDrag = (e: MouseEvent) => (isMac ? e.metaKey : e.ctrlKey);
 
 // The gutter cells the selection manager starts a drag from: unified's single
@@ -2069,7 +2086,14 @@ function HunkActionButtons({
         onKeyDown={swallowRepeatedActivation}
         onClick={fire(staged ? "unstage" : "stage")}
       >
-        {staged ? "Unstage" : "Stage"} hunk
+        {/* One button at every width: the full label stays in the tree whole,
+            and a narrow pane shows the short one as an aria-hidden copy. */}
+        <span className="@max-[28rem]/staging-pane:sr-only">
+          {staged ? "Unstage hunk" : "Stage hunk"}
+        </span>
+        <span aria-hidden className="hidden @max-[28rem]/staging-pane:inline">
+          {staged ? "Unstage" : "Stage"}
+        </span>
       </DisabledReasonButton>
       {!staged && (
         <DisabledReasonButton
@@ -2757,7 +2781,17 @@ function StagingDiffView({
     // measured again by the mutation that inserts them. Hunks past the cap have
     // no rows, so only `displayHunks` are measured.
     const measure = () => {
-      const rootTop = container.getBoundingClientRect().top;
+      const rootBox = container.getBoundingClientRect();
+      const rootTop = rootBox.top;
+      // The `@@` rows reserve exactly the room the overlay takes, whatever its
+      // label set (long, short, staged); none mounted reserves nothing.
+      const overlay = container.querySelector("[data-hunk-overlay]");
+      if (overlay === null) container.style.removeProperty(HUNK_RESERVE_VAR);
+      else
+        container.style.setProperty(
+          HUNK_RESERVE_VAR,
+          `${Math.ceil(rootBox.right - overlay.getBoundingClientRect().left) + 8}px`,
+        );
       const list = displayHunks.map((h, i) => {
         const row = hunkFirstRow(container, h);
         if (!row) return { top: -1, host: "none" as const };
@@ -3079,6 +3113,7 @@ function StagingDiffView({
   return (
     <div
       ref={containerRef}
+      data-staging-diff
       className="relative"
       onClick={(e) => {
         // The library's expand controls carry the `diff-widget-tooltip` class; a
@@ -3122,22 +3157,24 @@ function StagingDiffView({
       {/* Keyed per build: the library clears its on-screen clone during render
           when the source changes, so a view React keeps across a discarded
           render would repaint in the light theme. */}
-      <DiffView<HunkHeaderData>
-        key={diffFile.getId()}
-        diffFile={diffFile}
-        // Worker ASTs land as a highlighter PROP, not a rebuild: the view's
-        // effect applies them to its own clone, so expansion state survives.
-        registerHighlighter={shownHighlighter}
-        diffViewMode={
-          viewMode === "split" ? DiffModeEnum.Split : DiffModeEnum.Unified
-        }
-        diffViewTheme={isDark ? "dark" : "light"}
-        diffViewHighlight
-        diffViewWrap
-        diffViewFontSize={12}
-        extendData={extendData}
-        renderExtendLine={renderExtendLine}
-      />
+      <DiffRowsRoot diffFile={diffFile}>
+        <DiffView<HunkHeaderData>
+          key={diffFile.getId()}
+          diffFile={diffFile}
+          // Worker ASTs land as a highlighter PROP, not a rebuild: the view's
+          // effect applies them to its own clone, so expansion state survives.
+          registerHighlighter={shownHighlighter}
+          diffViewMode={
+            viewMode === "split" ? DiffModeEnum.Split : DiffModeEnum.Unified
+          }
+          diffViewTheme={isDark ? "dark" : "light"}
+          diffViewHighlight
+          diffViewWrap
+          diffViewFontSize={12}
+          extendData={extendData}
+          renderExtendLine={renderExtendLine}
+        />
+      </DiffRowsRoot>
       {anchors.map((a, i) =>
         displayHunks[i] && i < wholeHunks && a.host === "row" && a.top >= 0 ? (
           // Buttons sit ON the `@@` separator row (never on code), right-aligned
@@ -3145,6 +3182,7 @@ function StagingDiffView({
           // drag: see HunkHeaderBar.
           <div
             key={`${i}:${displayHunks[i].header}`}
+            data-hunk-overlay
             className="absolute right-3 z-10 flex -translate-y-px gap-1"
             style={{ top: a.top }}
             onMouseDown={(e) => e.stopPropagation()}

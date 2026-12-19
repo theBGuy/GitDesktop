@@ -45,6 +45,11 @@ import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import {
   AgentPicker,
+  COMPOSER_CONTAINER_CLASS,
+  COMPOSER_MODEL_CLASS,
+  COMPOSER_PICKERS_CLASS,
+  COMPOSER_TOOLBAR_CLASS,
+  type ComposerFold,
   ComposerOptions,
   type Isolation,
   type IsolationNote,
@@ -304,6 +309,7 @@ export function SessionComposer({
   const startedRef = useRef(false);
 
   const running = session?.running ?? false;
+  const fold: ComposerFold = session ? "reply" : "task";
   // This session's Keep or Discard is in flight (the composer never mounts for a
   // kept session, so Resume never applies here).
   const busy = useSessionsStore(
@@ -1037,7 +1043,12 @@ export function SessionComposer({
               onHover={setSlashIndex}
             />
           )}
-          <div className="flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30">
+          <div
+            className={cn(
+              "flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30",
+              COMPOSER_CONTAINER_CLASS,
+            )}
+          >
             <textarea
               ref={ref}
               autoFocus={autoFocus}
@@ -1116,23 +1127,31 @@ export function SessionComposer({
                 <span id={blockedId}>{BUSY_HOLD_TEXT}</span>
               ) : null}
             </p>
-            <div className="flex items-center gap-2 border-t pt-2">
-              {/* Provider + model stay inline for quick access; run mode, effort,
-                  and MCP collapse into Options so the row never overflows. Best-of-N
-                  hides the inline pickers — each arm sets its own in the dialog. */}
-              {!session && mode === "single" && (
-                <AgentPicker
-                  value={startAgent}
-                  onChange={(a) => {
-                    setStartAgentPick(a);
-                    setStartModel(""); // model lists differ between agents
-                    setStartModelAgent(null);
-                    setStartMcp(null); // re-derive the new agent's default servers
-                  }}
-                />
-              )}
+            <div className={COMPOSER_TOOLBAR_CLASS}>
+              {/* The pickers take a line of their own in a narrow pane. The
+                  group renders `false` in place under Best-of-N (each arm picks
+                  in the dialog), so Options keeps its slot and an open popover
+                  survives a Run mode flip. */}
               {(session || mode === "single") && (
-                <ModelPicker value={model} onChange={onModel} agent={agent} />
+                <div className={COMPOSER_PICKERS_CLASS[fold]}>
+                  {!session && (
+                    <AgentPicker
+                      value={startAgent}
+                      onChange={(a) => {
+                        setStartAgentPick(a);
+                        setStartModel(""); // model lists differ between agents
+                        setStartModelAgent(null);
+                        setStartMcp(null); // re-derive the new agent's default servers
+                      }}
+                    />
+                  )}
+                  <ModelPicker
+                    value={model}
+                    onChange={onModel}
+                    agent={agent}
+                    className={COMPOSER_MODEL_CLASS[fold]}
+                  />
+                </div>
               )}
               <ComposerOptions
                 effort={session || mode === "single" ? effort : undefined}

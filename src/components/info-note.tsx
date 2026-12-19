@@ -32,7 +32,9 @@ export function InfoNote({
         aria-hidden
         className={cn("size-3.5 shrink-0", reserve && "invisible")}
       />
-      <span className={cn("flex-1 leading-snug", reserve && "invisible")}>
+      <span
+        className={cn("min-w-0 flex-1 leading-snug", reserve && "invisible")}
+      >
         {children}
       </span>
       {reserve ? <span className="invisible contents">{action}</span> : action}

@@ -16,6 +16,17 @@ const EXAMPLES = [
 
 type Mode = "delegate" | "plan" | "research";
 
+// Below the strip's query a tab shows its short label; the full label stays
+// in the tab, sr-only, so the accessible name never changes and no word is
+// split across elements.
+const MODES: { value: Mode; label: string; short?: string }[] = [
+  { value: "delegate", label: "Delegate a task", short: "Delegate" },
+  { value: "plan", label: "Plan a task", short: "Plan" },
+  { value: "research", label: "Research" },
+];
+const MODE_LABEL_CLASS = "@max-[20rem]/agent-modes:sr-only";
+const MODE_SHORT_CLASS = "hidden @max-[20rem]/agent-modes:inline";
+
 /**
  * The new-task state of the canvas (shown when nothing is selected): a calm,
  * centered panel with three modes — "Delegate" hands a write-capable agent a job
@@ -89,7 +100,7 @@ export function SessionActivation({ repoPath }: { repoPath: string }) {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="shrink-0 border-b px-3 py-2.5">
+      <div className="@container/agent-modes shrink-0 border-b px-3 py-2.5">
         <Tabs
           value={mode}
           onValueChange={(v) => {
@@ -101,9 +112,24 @@ export function SessionActivation({ repoPath }: { repoPath: string }) {
           }}
         >
           <TabsList>
-            <TabsTrigger value="delegate">Delegate a task</TabsTrigger>
-            <TabsTrigger value="plan">Plan a task</TabsTrigger>
-            <TabsTrigger value="research">Research</TabsTrigger>
+            {MODES.map(({ value, label, short }) => (
+              <TabsTrigger
+                key={value}
+                value={value}
+                title={short ? label : undefined}
+              >
+                {short ? (
+                  <>
+                    <span className={MODE_LABEL_CLASS}>{label}</span>
+                    <span aria-hidden className={MODE_SHORT_CLASS}>
+                      {short}
+                    </span>
+                  </>
+                ) : (
+                  label
+                )}
+              </TabsTrigger>
+            ))}
           </TabsList>
         </Tabs>
       </div>
