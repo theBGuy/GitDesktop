@@ -84,7 +84,7 @@ struct PrDiffArgs {
     /// The pull request number.
     number: u64,
     // One doc line: schemars keeps a doc comment's line breaks in the description.
-    /// A changed file's repo-relative path, as the diff names it (either side of a rename). Omit it for the whole diff from its start.
+    /// A changed file's repo-relative path (either side of a rename), plain or in git's quoted form of the path itself, with its quotes and without the a/ or b/ prefix; a file whose own name is a fully quoted string, or blank, takes the quoted form, as the diff's markers spell it. Omit it for the whole diff from its start.
     #[serde(default)]
     path: Option<String>,
 }
@@ -168,7 +168,7 @@ const FORGE_DIFF_READ_LIMIT_BYTES: usize = 2_000_000;
 const PR_DIFF_PATH_REFUSAL: &str = "path must name a file in this pull request's diff";
 
 /// No section names `path` (`{path}` is replaced).
-const PR_DIFF_PATH_MISSING: &str = "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path exactly as the diff names it (either side of a rename); get_pull_request lists the changed files.";
+const PR_DIFF_PATH_MISSING: &str = "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path as get_pull_request lists it (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the only form for a file whose own name is a fully quoted string or blank.";
 
 /// No section names `path`, in a diff long enough that the read limit may have cut it.
 const PR_DIFF_PATH_MISSING_CUT: &str = "No section of the diff GitDesktop read for this pull request names {path}, but that diff reached GitDesktop's 2,000,000-byte read limit, so the file's changes may lie past where it was cut. get_pull_request lists the changed files.";
@@ -196,7 +196,7 @@ fn is_refused_pr_diff_path(path: &str) -> bool {
 /// The diff's parts: split before every `diff --git ` that starts the
 /// text or follows a `\n`, text before the first header being a part
 /// too. Mirrors `DIFF_SECTION_BOUNDARY` in src/lib/git/diff-split.ts.
-fn diff_parts(diff: &str) -> Vec<&str> {
+pub(super) fn diff_parts(diff: &str) -> Vec<&str> {
     let bytes = diff.as_bytes();
     let mut starts = Vec::new();
     let mut i = 0usize;
@@ -402,46 +402,164 @@ fn section_old_path(part: &str) -> Option<String> {
     None
 }
 
-/// Whether a diff part's decoded new or old name is `path`.
-fn part_decodes_to(part: &str, path: &str) -> bool {
-    section_file_path(part).as_deref() == Some(path)
-        || non_empty(section_old_path(part)).as_deref() == Some(path)
+/// A section's two decoded names: its file ([`section_file_path`]) and, when it has
+/// one, its old name ([`section_old_path`]). Mirrors `sectionNames` in
+/// src/lib/git/diff-split.ts. KEEP IN SYNC.
+pub(super) fn section_names(part: &str) -> (Option<String>, Option<String>) {
+    (section_file_path(part), non_empty(section_old_path(part)))
 }
 
-/// Whether a diff part's exact header name (escapes left encoded, the spelling the
-/// review prompt's truncation markers print) is `path`.
-fn part_header_names(part: &str, path: &str) -> bool {
-    let first_line = part.split('\n').next().unwrap_or_default();
-    super::generate::header_exact_name(first_line).as_deref() == Some(path)
+/// Git's C-quoted spelling of `name` with its quotes, in the `core.quotePath=false`
+/// shape (quote.c, git v2.51.1): `"` and `\` escaped, the seven named escapes, every
+/// other control as three octal digits, everything else raw. Mirrors `quoteCStyle`
+/// in src/lib/git/diff-split.ts. KEEP IN SYNC.
+pub(super) fn c_quote(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('"');
+    for ch in name.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if c < ' ' || c == '\x7f' => out.push_str(&format!("\\{:03o}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
-/// The indices of the parts that name `path`, in diff order. Decoded names across the
-/// whole diff win; the exact header name answers only when no part decodes to `path`,
-/// so an encoded alias never shadows or crowds out a real match under the cap.
-/// Mirrors `matchingParts` in src/lib/ai/review-tools.ts. KEEP IN SYNC.
-fn matching_parts(parts: &[&str], path: &str) -> Vec<usize> {
-    if path.is_empty() {
+/// The label the truncation markers print for a section: its file, else its old
+/// name, raw; quoted by [`c_quote`] when the name begins with `"`, holds a C0
+/// control or DEL, or is blank under [`is_refused_pr_diff_path`], so a raw label
+/// never reads as a quoted request or a refused one and a quoted one decodes back to
+/// the name. Mirrors `markerLabel` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+pub(super) fn marker_label(part: &str) -> Option<String> {
+    let (file, old) = section_names(part);
+    let name = file.or(old)?;
+    let quoted = name.starts_with('"')
+        || name.chars().any(|c| c < ' ' || c == '\x7f')
+        || is_refused_pr_diff_path(&name);
+    Some(if quoted { c_quote(&name) } else { name })
+}
+
+/// A fully quoted request decoded under git's `unquote_c_style` escape set (quote.c,
+/// git v2.51.1): the named escapes `\a \b \f \n \r \t \v \" \\` and exactly three
+/// octal digits whose first is 0 to 3. Nothing for any other escape, a trailing
+/// backslash, an unescaped inner `"`, or a decoding that is not UTF-8 or holds a NUL,
+/// which no file name the tools hold can carry. Mirrors `decodeQuotedPath` in
+/// src/lib/git/diff-split.ts. KEEP IN SYNC.
+pub(super) fn strict_unquote(request: &str) -> Option<String> {
+    let body = request
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))?
+        .as_bytes();
+    let mut out = Vec::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < body.len() {
+        let byte = body[i];
+        if byte == b'"' {
+            return None;
+        }
+        if byte != b'\\' {
+            out.push(byte);
+            i += 1;
+            continue;
+        }
+        let next = *body.get(i + 1)?;
+        let named = match next {
+            b'a' => Some(7),
+            b'b' => Some(8),
+            b'f' => Some(12),
+            b'n' => Some(10),
+            b'r' => Some(13),
+            b't' => Some(9),
+            b'v' => Some(11),
+            b'"' => Some(b'"'),
+            b'\\' => Some(b'\\'),
+            _ => None,
+        };
+        if let Some(mapped) = named {
+            out.push(mapped);
+            i += 2;
+            continue;
+        }
+        let digits = body.get(i + 1..i + 4)?;
+        let octal = |d: u8| (b'0'..=b'7').contains(&d);
+        if !(b'0'..=b'3').contains(&digits[0]) || !octal(digits[1]) || !octal(digits[2]) {
+            return None;
+        }
+        out.push((digits[0] - b'0') * 64 + (digits[1] - b'0') * 8 + (digits[2] - b'0'));
+        i += 4;
+    }
+    let name = String::from_utf8(out).ok()?;
+    (!name.contains('\0')).then_some(name)
+}
+
+/// The name a lookup compares: [`strict_unquote`]'s decoding of a fully quoted
+/// request, else the request itself. Mirrors `resolveRequestedPath` in
+/// src/lib/git/diff-split.ts. KEEP IN SYNC.
+pub(super) fn resolve_requested_path(request: &str) -> String {
+    strict_unquote(request).unwrap_or_else(|| request.to_string())
+}
+
+/// The indices of the parts whose file or old name is the resolved `path`, in diff
+/// order; an empty resolved name matches nothing. Mirrors `matchingParts` in
+/// src/lib/ai/review-tools.ts. KEEP IN SYNC.
+pub(super) fn matching_parts(parts: &[&str], path: &str) -> Vec<usize> {
+    let name = resolve_requested_path(path);
+    if name.is_empty() {
         return Vec::new();
     }
-    let decoded: Vec<usize> = (0..parts.len())
-        .filter(|&i| part_decodes_to(parts[i], path))
-        .collect();
-    if !decoded.is_empty() {
-        return decoded;
-    }
     (0..parts.len())
-        .filter(|&i| part_header_names(parts[i], path))
+        .filter(|&i| {
+            let (file, old) = section_names(parts[i]);
+            file.as_deref() == Some(name.as_str()) || old.as_deref() == Some(name.as_str())
+        })
         .collect()
 }
 
 /// The parts of `diff` that name `path`, in diff order, each exactly as split.
 #[cfg(test)]
-fn pr_diff_file_sections<'a>(diff: &'a str, path: &str) -> Vec<&'a str> {
+pub(super) fn pr_diff_file_sections<'a>(diff: &'a str, path: &str) -> Vec<&'a str> {
     let parts = diff_parts(diff);
     matching_parts(&parts, path)
         .into_iter()
         .map(|i| parts[i])
         .collect()
+}
+
+/// The round trip's misses under `label_of`: for every named part, the lookup of its
+/// label must return exactly the parts whose file or old name is that part's name.
+/// Each miss is the part's first two lines.
+#[cfg(test)]
+pub(super) fn round_trip_misses(
+    diff: &str,
+    label_of: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let parts = diff_parts(diff);
+    let names: Vec<_> = parts.iter().map(|p| section_names(p)).collect();
+    let mut misses = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let (file, old) = &names[i];
+        let Some(name) = file.as_ref().or(old.as_ref()) else {
+            continue;
+        };
+        let sharing: Vec<usize> = (0..parts.len())
+            .filter(|&j| names[j].0.as_ref() == Some(name) || names[j].1.as_ref() == Some(name))
+            .collect();
+        let found = label_of(part).map_or_else(Vec::new, |label| matching_parts(&parts, &label));
+        if found != sharing {
+            misses.push(part.splitn(3, '\n').take(2).collect::<Vec<_>>().join("\n"));
+        }
+    }
+    misses
 }
 
 /// `pull_request_diff`'s answer for a non-refused `path`. A diff that reached the read
@@ -558,7 +676,9 @@ impl GitDesktopMcp {
         description = "Get the unified diff of a pull request by number from the repository's forge \
                        (GitHub, GitLab, or Bitbucket, per its remote). Without `path` it returns \
                        the diff from its start, truncated at a size cap. With `path` (a changed \
-                       file's repo-relative path as the diff names it, either side of a rename) \
+                       file's repo-relative path, either side of a rename; git's quoted form of \
+                       the path works, quotes kept and the a/ or b/ prefix dropped, and is the \
+                       only form for a file whose own name is a fully quoted string or blank) \
                        it returns only that file's part of the diff, truncated at the same cap."
     )]
     async fn pull_request_diff(
@@ -1281,13 +1401,135 @@ mod tests {
     }
 
     #[test]
-    fn pr_diff_path_cases_match_their_sections() {
+    fn pr_diff_sections_name_and_label_as_the_shared_rows() {
         let cases = pr_diff_cases();
         let diff = case_diff(&cases);
-        let all = cases["cases"].as_array().expect("cases");
-        assert_eq!(all.len(), 38);
+        let parts = diff_parts(&diff);
+        let rows = cases["sections"].as_array().expect("sections");
+        assert_eq!(rows.len(), 28);
+        assert_eq!(parts.len(), rows.len());
+        for (part, row) in parts.iter().zip(rows) {
+            let at = first_line(part);
+            let (file, old) = section_names(part);
+            assert_eq!(file.as_deref(), row["file"].as_str(), "{at:?}");
+            assert_eq!(old.as_deref(), row["old"].as_str(), "{at:?}");
+            assert_eq!(
+                marker_label(part).as_deref(),
+                row["label"].as_str(),
+                "{at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr_diff_requests_resolve_as_the_shared_rows() {
+        let cases = pr_diff_cases();
+        let rows = cases["requests"].as_array().expect("requests");
+        assert_eq!(rows.len(), 24);
+        for row in rows {
+            let request = row["request"].as_str().expect("request");
+            let resolved = row["resolved"].as_str().expect("resolved");
+            assert_eq!(resolve_requested_path(request), resolved, "{request:?}");
+            let literal = resolved == request;
+            assert_eq!(strict_unquote(request).is_none(), literal, "{request:?}");
+        }
+    }
+
+    /// The case file's `generated.diff` golden as text.
+    fn generated_diff(cases: &serde_json::Value) -> String {
+        let lines: Vec<&str> = cases["generated"]["diff"]
+            .as_array()
+            .expect("generated diff")
+            .iter()
+            .map(|l| l.as_str().expect("generated line"))
+            .collect();
+        lines.join("\n") + "\n"
+    }
+
+    #[test]
+    fn pr_diff_labels_round_trip_through_the_lookup() {
+        let cases = pr_diff_cases();
+        for diff in [case_diff(&cases), generated_diff(&cases)] {
+            assert_eq!(
+                round_trip_misses(&diff, &marker_label),
+                Vec::<String>::new()
+            );
+        }
+        // The two `cfg/link` parts return each other; the part named only by its
+        // header returns itself.
+        let diff = case_diff(&cases);
+        let link = pr_diff_file_sections(&diff, "cfg/link");
+        assert_eq!(link.len(), 2);
+        let cut = pr_diff_file_sections(&diff, "cut/new.txt");
+        assert_eq!(
+            cut,
+            ["diff --git a/cut/old name.txt b/cut/new.txt\nsimilarity index 90%\n"]
+        );
+    }
+
+    /// The parts of `diff` a lookup under `resolve` returns for `request`.
+    fn lookup_under<'a>(diff: &'a str, request: &str, resolve: fn(&str) -> String) -> Vec<&'a str> {
+        let name = resolve(request);
+        diff_parts(diff)
+            .into_iter()
+            .filter(|part| {
+                let (file, old) = section_names(part);
+                file.as_deref() == Some(name.as_str()) || old.as_deref() == Some(name.as_str())
+            })
+            .map(first_line)
+            .collect()
+    }
+
+    /// Controls: a label read from the header's equal-names split first names the
+    /// other file for the `p b/n.txt b/p` rename, and a raw label for the file named
+    /// `"q"` finds nothing, so both fail the round trip; decoding an unquoted request
+    /// maps the two-backslash spelling onto the one-backslash file.
+    #[test]
+    fn pr_diff_path_controls_fail_under_the_rules_it_replaces() {
+        let cases = pr_diff_cases();
+        let diff = case_diff(&cases);
+        let equal_split = |part: &str| {
+            let names = first_line(part).strip_prefix("diff --git a/")?;
+            let half = names.len().checked_sub(3)? / 2;
+            let split = names.len() >= 5
+                && (names.len() - 3) % 2 == 0
+                && names.get(half..half + 3) == Some(" b/")
+                && names[..half] == names[half + 3..];
+            split.then(|| names[..half].to_string())
+        };
+        let header_first = |part: &str| equal_split(part).or_else(|| marker_label(part));
+        let misses = round_trip_misses(&diff, &header_first);
+        assert_eq!(
+            misses,
+            ["diff --git a/p b/n.txt b/p b/n.txt\nsimilarity index 100%"]
+        );
+        let raw = |part: &str| section_names(part).0;
+        let misses = round_trip_misses(&diff, &raw);
+        assert!(
+            misses
+                .iter()
+                .any(|m| m.starts_with("diff --git \"a/\\\"q\\\"\"")),
+            "{misses:?}"
+        );
+        let permissive = |request: &str| unescape_c_quoted(request);
+        assert_eq!(
+            lookup_under(&diff, "odd/p\\\\q.txt", permissive),
+            ["diff --git \"a/odd/p\\\\q.txt\" \"b/odd/p\\\\q.txt\""]
+        );
+        assert_eq!(
+            lookup_under(&diff, "odd/p\\\\q.txt", resolve_requested_path),
+            ["diff --git \"a/odd/p\\\\\\\\q.txt\" \"b/odd/p\\\\\\\\q.txt\""]
+        );
+    }
+
+    #[test]
+    fn pr_diff_lookups_follow_the_shared_rows() {
+        let cases = pr_diff_cases();
+        let diff = case_diff(&cases);
+        let all = cases["lookups"].as_array().expect("lookups");
+        assert_eq!(all.len(), 56);
         for case in all {
-            let path = case["path"].as_str().expect("path");
+            let path = case["request"].as_str().expect("request");
             let expected: Vec<&str> = case["sections"]
                 .as_array()
                 .expect("sections")
@@ -1338,64 +1580,6 @@ mod tests {
         assert_eq!(pr_diff_for_path(&diff, path), PrDiffPart::Sections(real));
     }
 
-    /// A lookup under a rule the selection must not follow, for the controls below.
-    fn sections_under<'a>(
-        diff: &'a str,
-        path: &str,
-        rule: impl Fn(&str, &str) -> bool,
-    ) -> Vec<&'a str> {
-        diff_parts(diff)
-            .into_iter()
-            .filter(|part| part_decodes_to(part, path) || rule(part, path))
-            .collect()
-    }
-
-    /// The last ` b/` of a part's header, the label any bare header used to answer.
-    fn last_separator_names(part: &str, path: &str) -> bool {
-        let first_line = part.split('\n').next().unwrap_or_default();
-        first_line
-            .rfind(" b/")
-            .is_some_and(|at| first_line[at + 3..].trim_end_matches('\r') == path)
-    }
-
-    /// Controls: an alias matched by the last separator returns the collision part for
-    /// `y.txt`, the label-only rename for `tail.txt`, and crowds the real file out of the
-    /// oversized answer; the exact alias OR-ed with the decoded tier adds the
-    /// one-backslash part to the two-backslash name.
-    #[test]
-    fn pr_diff_path_controls_fail_under_the_rules_it_replaces() {
-        let cases = pr_diff_cases();
-        let diff = case_diff(&cases);
-        let firsts = |sections: Vec<&str>| -> Vec<String> {
-            sections.iter().map(|s| first_line(s).to_string()).collect()
-        };
-        assert_eq!(
-            firsts(sections_under(&diff, "y.txt", last_separator_names)),
-            [
-                "diff --git \"a/odd/say \\\"hi\\\"\" b/odd/x b/y.txt",
-                "diff --git a/odd/x b/y.txt b/odd/x b/y.txt",
-                "diff --git a/y.txt b/y.txt"
-            ]
-        );
-        assert_eq!(
-            firsts(sections_under(&diff, "tail.txt", last_separator_names)),
-            ["diff --git a/odd/r1.txt b/odd/r b/tail.txt"]
-        );
-        let (big, real) = oversized_diff(&cases);
-        let crowded = cap_head(
-            sections_under(&big, "y.txt", last_separator_names).concat(),
-            GH_TEXT_MAX_BYTES,
-        );
-        assert!(!crowded.contains(&real), "the real part survived the cap");
-        assert_eq!(
-            firsts(sections_under(&diff, "odd/p\\\\q.txt", part_header_names)),
-            [
-                "diff --git \"a/odd/p\\\\q.txt\" \"b/odd/p\\\\q.txt\"",
-                "diff --git \"a/odd/p\\\\\\\\q.txt\" \"b/odd/p\\\\\\\\q.txt\""
-            ]
-        );
-    }
-
     #[test]
     fn pr_diff_path_refuses_only_the_six_whitespace_characters() {
         let cases = pr_diff_cases();
@@ -1415,6 +1599,31 @@ mod tests {
                 "U+{code:04X}"
             );
         }
+    }
+
+    /// The tool's own order over every case-file part: its label passes the refusal,
+    /// then resolves and matches the part. Control: without `marker_label`'s blank
+    /// arm the one-space file's label is a bare space, which the tool refuses.
+    #[test]
+    fn pr_diff_tool_answers_every_part_by_its_label() {
+        let cases = pr_diff_cases();
+        let diff = case_diff(&cases);
+        for part in diff_parts(&diff) {
+            let Some(label) = marker_label(part) else {
+                continue;
+            };
+            assert!(!is_refused_pr_diff_path(&label), "{label:?}");
+            let PrDiffPart::Sections(text) = pr_diff_for_path(&diff, &label) else {
+                panic!("{label:?} matched nothing");
+            };
+            assert!(text.contains(part), "{label:?}: {text}");
+        }
+        let one_space = diff_parts(&diff)
+            .into_iter()
+            .find(|part| section_names(part).0.as_deref() == Some(" "))
+            .expect("the one-space part");
+        assert_eq!(marker_label(one_space).as_deref(), Some("\" \""));
+        assert!(is_refused_pr_diff_path(" "));
     }
 
     #[test]
@@ -1540,8 +1749,11 @@ mod tests {
         );
         assert_eq!(
             props["path"]["description"],
-            "A changed file's repo-relative path, as the diff names it (either side of a \
-             rename). Omit it for the whole diff from its start.",
+            "A changed file's repo-relative path (either side of a rename), plain or in \
+             git's quoted form of the path itself, with its quotes and without the a/ or b/ \
+             prefix; a file whose own name is a fully quoted string, or blank, takes the \
+             quoted form, as the diff's markers spell it. Omit it for the whole diff from \
+             its start.",
             "{schema}"
         );
     }

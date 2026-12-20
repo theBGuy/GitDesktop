@@ -1,4 +1,5 @@
 import { renderHook } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   localReviewDiff,
@@ -6,6 +7,8 @@ import {
 } from "@/features/pulls/review-diff";
 import { type ReviewEvent, runAgentReview } from "@/lib/ai/agent";
 import { createAiClient, runAgenticStream } from "@/lib/ai/client";
+import { FORGE_DIFF_READ_LIMIT_BYTES } from "@/lib/ai/forge-diff-limit";
+import { filterDiffByAiIgnore } from "@/lib/ai/ignore";
 import {
   REVIEW_HEAD_UNAVAILABLE,
   REVIEW_HEAD_UNKNOWN,
@@ -65,18 +68,31 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgePrExternalReviews: async () => [],
   readRepoInstructions: async () => null,
 }));
+const mocks = vi.hoisted(() => ({
+  filterDiffByAiIgnore: vi.fn(),
+  toastInfo: vi.fn(),
+  loadSettings: vi.fn(),
+  aiExcludePatterns: vi.fn(),
+}));
 vi.mock("@/lib/settings/api", () => ({
-  loadSettings: async () => ({ aiIgnorePatterns: [], globalInstructions: "" }),
+  loadSettings: mocks.loadSettings,
 }));
 vi.mock("@/lib/ai/ignore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/ignore")>()),
-  aiExcludePatterns: async () => [],
-  filterDiffByAiIgnore: async (a: { text: string; files: unknown[] }) => ({
-    text: a.text,
-    files: a.files,
-    excludedFiles: 0,
-  }),
+  aiExcludePatterns: mocks.aiExcludePatterns,
+  filterDiffByAiIgnore: mocks.filterDiffByAiIgnore,
 }));
+vi.mock("sonner", async (importOriginal) => {
+  const real = await importOriginal<typeof import("sonner")>();
+  return {
+    ...real,
+    toast: Object.assign(
+      (...args: Parameters<typeof real.toast>) => real.toast(...args),
+      real.toast,
+      { info: mocks.toastInfo },
+    ),
+  };
+});
 vi.mock("@/lib/ai/prior-context", () => ({
   resolvePriorContext: async () => ({}),
 }));
@@ -150,6 +166,22 @@ async function streamRun(): Promise<string> {
 const runDir = () => vi.mocked(runAgentReview).mock.calls[0]?.[0].repoPath;
 
 beforeEach(() => {
+  mocks.loadSettings.mockReset();
+  mocks.loadSettings.mockImplementation(async () => ({
+    aiIgnorePatterns: [],
+    globalInstructions: "",
+  }));
+  mocks.aiExcludePatterns.mockReset();
+  mocks.aiExcludePatterns.mockImplementation(async () => []);
+  vi.mocked(filterDiffByAiIgnore).mockReset();
+  vi.mocked(filterDiffByAiIgnore).mockImplementation(async (a) => ({
+    text: a.text,
+    files: a.files,
+    excludedFiles: 0,
+    unreadableFiles: 0,
+    unkeyableSections: 0,
+  }));
+  vi.mocked(toast.info).mockClear();
   vi.mocked(gitReviewWorktree).mockReset();
   vi.mocked(gitBranchTips).mockReset();
   vi.mocked(forgePrView).mockReset();
@@ -868,8 +900,13 @@ describe("a panel review cancelled during its forge reads", () => {
     return { key, loadDiff, state, phase: () => phaseOf(t) };
   }
 
-  const phaseOf = (t: ReviewTarget) =>
-    renderHook(() => useReviewRun(t)).result.current.phase;
+  /** The run's phase, read from a hook unmounted once read. */
+  const phaseOf = (t: ReviewTarget) => {
+    const { result, unmount } = renderHook(() => useReviewRun(t));
+    const { phase } = result.current;
+    unmount();
+    return phase;
+  };
 
   /** Cancels, then lets the run settle with the clock un-advanced and every
    *  held read unanswered. */
@@ -1012,6 +1049,41 @@ describe("a panel review cancelled during its forge reads", () => {
     expect(signalOf(run)?.aborted).toBe(true);
   });
 
+  it("settles at once when cancelled during its settings read", async () => {
+    vi.mocked(forgePrView).mockResolvedValue(prAt(NEXT));
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: DIFF,
+      headProof: "proven",
+    });
+    const settings = held<{ aiIgnorePatterns: string[] }>();
+    mocks.loadSettings.mockImplementationOnce(settings.call);
+    const run = start();
+    await settings.started;
+    await flush();
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+    await cancelAndSettle(run);
+    settings.resolve({ aiIgnorePatterns: [] });
+    await flush();
+    expect(mocks.aiExcludePatterns).not.toHaveBeenCalled();
+    expect(filterDiffByAiIgnore).not.toHaveBeenCalled();
+  });
+
+  it("settles at once when cancelled during its ignore-pattern read", async () => {
+    vi.mocked(forgePrView).mockResolvedValue(prAt(NEXT));
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: DIFF,
+      headProof: "proven",
+    });
+    const patterns = held<string[]>();
+    mocks.aiExcludePatterns.mockImplementationOnce(patterns.call);
+    const run = start();
+    await patterns.started;
+    await cancelAndSettle(run);
+    patterns.resolve([]);
+    await flush();
+    expect(filterDiffByAiIgnore).not.toHaveBeenCalled();
+  });
+
   it("hands its lane slot to the first queued review when a running one is cancelled", async () => {
     vi.mocked(forgePrView).mockResolvedValue(prAt(NEXT));
     vi.mocked(forgePrDiffAt).mockImplementation(() =>
@@ -1027,5 +1099,169 @@ describe("a panel review cancelled during its forge reads", () => {
     await cancelAndSettle(running[0]);
     expect(queued[0].phase()).toBe("running");
     expect(forgePrDiffAt).toHaveBeenCalledTimes(running.length + 1);
+  });
+});
+
+describe("a panel review whose diff the ignore filter empties", () => {
+  const DIFF = "diff --git a/f b/f\n+x\n";
+  const CUT =
+    "Nothing to review — the diff reached the size limit for what a review reads, and the part within that limit has no reviewable changes.";
+  const EXCLUDED =
+    "Every changed file matches your AI ignore patterns — nothing to review.";
+  const refs = { base: "main", head: "feature" };
+  const localTarget: ReviewTarget = {
+    kind: "local",
+    repoPath: "/r-cut-local",
+    repoName: "r",
+    lens: "origin",
+    ref: "local-cut",
+  };
+  const localContext: ReviewContext = {
+    title: "t",
+    body: "",
+    commitSubjects: [],
+    repoPath: "/r-cut-local",
+    lens: "origin",
+    localRefs: refs,
+    loadDiff: (at, signal) => localReviewDiff("/r-cut-local", refs, at, signal),
+  };
+  const remoteTarget: ReviewTarget = {
+    kind: "remote",
+    repoPath: "/r-cut",
+    repoName: "r",
+    lens: "origin",
+    ref: "6",
+  };
+  const later = { path: "later.ts", additions: 1, deletions: 0 };
+  const remoteContext: ReviewContext = {
+    title: "t",
+    body: "",
+    commitSubjects: [],
+    repoPath: "/r-cut",
+    lens: "origin",
+    loadDiff: (at, signal) =>
+      remoteReviewDiff(
+        "/r-cut",
+        6,
+        "origin",
+        { ...prAt(HEAD), files: [later] } as PrDetails,
+        at,
+        signal,
+      ),
+  };
+  /** A filter answer with nothing left and every hidden file a pattern match. */
+  const allExcluded = {
+    text: "",
+    files: [],
+    excludedFiles: 1,
+    unreadableFiles: 0,
+    unkeyableSections: 0,
+  };
+
+  /** One local review of a diff the read flagged cut or not. */
+  async function localReview(truncated: boolean) {
+    vi.mocked(gitBranchDiff).mockResolvedValue({
+      text: DIFF,
+      truncated,
+      files: [],
+      excludedFiles: 0,
+      unreadableFiles: 0,
+    });
+    resetReview(reviewKey(localTarget));
+    await startReview(localTarget, "t", codexOff, "general", localContext);
+    return renderHook(() => useReviewRun(localTarget)).result.current;
+  }
+
+  beforeEach(() => {
+    vi.mocked(gitBranchTips).mockResolvedValue({ main: TIP, feature: HEAD });
+    vi.mocked(gitReviewWorktree).mockResolvedValue(null);
+  });
+
+  it("a cancel during the filter read ends the run before the filter answers", async () => {
+    let answer: (value: typeof allExcluded) => void = () => undefined;
+    vi.mocked(filterDiffByAiIgnore).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    vi.mocked(gitBranchDiff).mockResolvedValue({
+      text: DIFF,
+      truncated: false,
+      files: [],
+      excludedFiles: 0,
+      unreadableFiles: 0,
+    });
+    resetReview(reviewKey(localTarget));
+    const state = { settled: false };
+    const run = startReview(
+      localTarget,
+      "t",
+      codexOff,
+      "general",
+      localContext,
+    ).finally(() => {
+      state.settled = true;
+    });
+    try {
+      await vi.waitFor(() => expect(filterDiffByAiIgnore).toHaveBeenCalled());
+      cancelReview(reviewKey(localTarget));
+      await vi.waitFor(() => expect(state.settled).toBe(true));
+      const entry = renderHook(() => useReviewRun(localTarget)).result.current;
+      expect(entry.phase).toBe("cancelled");
+      expect(entry.error).toBeFalsy();
+      expect(runAgentReview).not.toHaveBeenCalled();
+      expect(toast.info).not.toHaveBeenCalled();
+    } finally {
+      cancelReview(reviewKey(localTarget));
+      answer(allExcluded);
+      await run;
+    }
+  });
+
+  it("a cut local diff the filter empties names the read limit and starts no agent", async () => {
+    vi.mocked(filterDiffByAiIgnore).mockResolvedValue(allExcluded);
+    await localReview(true);
+    expect(toast.info).toHaveBeenCalledWith(CUT);
+    expect(runAgentReview).not.toHaveBeenCalled();
+    expect(saveReview).not.toHaveBeenCalled();
+  });
+
+  it("a cut remote diff the filter empties names the read limit though file rows survive", async () => {
+    const SHORT = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n";
+    vi.mocked(forgePrView).mockResolvedValue({
+      ...prAt(HEAD),
+      files: [later],
+    } as PrDetails);
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: SHORT + "x".repeat(FORGE_DIFF_READ_LIMIT_BYTES - SHORT.length),
+      headProof: "proven",
+    });
+    vi.mocked(filterDiffByAiIgnore).mockImplementation(async (a) => ({
+      ...allExcluded,
+      files: a.files,
+    }));
+    resetReview(reviewKey(remoteTarget));
+    await startReview(remoteTarget, "t", codexOff, "general", remoteContext);
+    expect(vi.mocked(filterDiffByAiIgnore).mock.calls[0]?.[0].files).toEqual([
+      expect.objectContaining({ path: "later.ts" }),
+    ]);
+    expect(toast.info).toHaveBeenCalledWith(CUT);
+    expect(runAgentReview).not.toHaveBeenCalled();
+  });
+
+  it("an uncut diff the patterns empty still says every file matched", async () => {
+    vi.mocked(filterDiffByAiIgnore).mockResolvedValue(allExcluded);
+    await localReview(false);
+    expect(toast.info).toHaveBeenCalledWith(EXCLUDED);
+    expect(toast.info).not.toHaveBeenCalledWith(CUT);
+    expect(runAgentReview).not.toHaveBeenCalled();
+  });
+
+  it("a cut diff with reviewable text left still runs", async () => {
+    const run = await localReview(true);
+    expect(run.phase).toBe("done");
+    expect(runAgentReview).toHaveBeenCalledTimes(1);
+    expect(toast.info).not.toHaveBeenCalledWith(CUT);
   });
 });

@@ -327,6 +327,7 @@ export interface ReviewTask extends ReviewEntry {
 
 /** Why filtering left a review nothing to read, by cause. */
 const EMPTY_REVIEW_COPY: Record<EmptyDiffCause, string> = {
+  cut: "Nothing to review — the diff reached the size limit for what a review reads, and the part within that limit has no reviewable changes.",
   excluded:
     "Every changed file matches your AI ignore patterns — nothing to review.",
   withheld:
@@ -826,7 +827,7 @@ export async function startReview(
         : context
             .loadDiff(undefined, runAbort.signal)
             .then((loaded) => ({ at: undefined, loaded })),
-      loadSettings(),
+      unlessAborted(runAbort.signal, () => loadSettings()),
     ]);
     if (control.cancelled || !snapshot) return;
     const { at, loaded } = snapshot;
@@ -838,14 +839,18 @@ export async function startReview(
     // hand it would protect nothing.
     const excludePatterns = agenticRun
       ? []
-      : await aiExcludePatterns(target.repoPath, appSettings.aiIgnorePatterns);
+      : await unlessAborted(runAbort.signal, () =>
+          aiExcludePatterns(target.repoPath, appSettings.aiIgnorePatterns),
+        );
     if (control.cancelled) return;
-    const filtered = await filterDiffByAiIgnore({
-      repoPath: target.repoPath,
-      text: loaded.text,
-      files: loaded.files,
-      exclude: excludePatterns,
-    });
+    const filtered = await unlessAborted(runAbort.signal, () =>
+      filterDiffByAiIgnore({
+        repoPath: target.repoPath,
+        text: loaded.text,
+        files: loaded.files,
+        exclude: excludePatterns,
+      }),
+    );
     if (control.cancelled) return;
     const diff = {
       text: filtered.text,
@@ -853,19 +858,19 @@ export async function startReview(
       files: filtered.files,
     };
     if (!diff.text.trim()) {
-      // A no-op run shouldn't linger in the dock; a momentary toast is enough. Drop any
-      // queued second mode too — same PR, same empty diff, so it would only load nothing
-      // and toast "No changes" a second time. An all-excluded diff lands here too, and
-      // says so rather than claiming a PR with visible changes has none; neither
-      // withheld sections nor unreadable names may be blamed on the user's patterns.
-      const cause = emptyDiffCause(filtered);
+      // A no-op run leaves the dock with a toast and drops any queued second mode
+      // (same pull request, same empty diff). The toast names why the text is
+      // empty: never "No changes" for a diff the filter emptied or one that was cut.
+      const cause = emptyDiffCause(filtered, loaded.truncated);
       toast.info(cause ? EMPTY_REVIEW_COPY[cause] : "No changes to review.");
       queuedRuns.delete(key);
       useReviewStore.getState().remove(key);
       return;
     }
     // Soft prior-review context (skipped when the user asked to ignore it). Runs
-    // on a held slot after the diff loads — never during the queued wait.
+    // on a held slot after the diff loads — never during the queued wait. Of
+    // the context reads below, only the own-comments harvest takes the signal; the
+    // cancel check after each read stops the run.
     const prior: PriorContext = ignorePrior
       ? {}
       : await resolvePriorContext(
@@ -988,13 +993,12 @@ export async function startReview(
     const localAt = at?.kind === "local" ? at : undefined;
     let diffRange: { from?: string; to: string } | undefined;
     if (localAt && (mcpTools || httpTools)) {
-      const mergeBase = await gitMergeBase(
-        context.repoPath,
-        localAt.base,
-        localAt.head,
-      )
-        .then((sides) => sides.mergeBase || undefined)
-        .catch(() => undefined);
+      // The best-effort catch sits inside the race, so an abort still rejects.
+      const mergeBase = await unlessAborted(runAbort.signal, () =>
+        gitMergeBase(context.repoPath, localAt.base, localAt.head)
+          .then((sides) => sides.mergeBase || undefined)
+          .catch(() => undefined),
+      );
       if (control.cancelled) return;
       diffRange = {
         to: localAt.head,

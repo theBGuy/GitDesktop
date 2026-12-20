@@ -1,4 +1,8 @@
-import { DIFF_SECTION_BOUNDARY, sectionFilePath } from "@/lib/git/diff-split";
+import {
+  DIFF_SECTION_BOUNDARY,
+  markerLabel,
+  sectionNames,
+} from "@/lib/git/diff-split";
 import type { ContextBudgetProfile } from "./context-budget";
 
 /** Character budget for the staged diff inside the AI prompt. */
@@ -164,7 +168,11 @@ const LOW_VALUE_PATH =
   /(^|\/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock|Cargo\.lock|bun\.lockb?|composer\.lock|Gemfile\.lock|go\.sum)$|\.min\.(js|css)$|\.(map|snap)$/;
 
 interface FileSection {
+  /** What the truncation markers print: the section's marker label, else its
+   *  header line. */
   path: string;
+  /** The section's decoded file, else its old name. */
+  name: string | undefined;
   text: string;
 }
 
@@ -174,104 +182,24 @@ export interface BudgetedDiff {
   omittedFiles: string[];
 }
 
-/**
- * The file name a `diff --git` header line spells, escapes left encoded, and
- * whether it is exact. Mirrors `header_name` in
- * src-tauri/src/mcp_server/generate.rs. KEEP IN SYNC.
- *
- * The arms are after git's `git_header_name` arms (apply.c, git v2.51.1), tried
- * here in this order, first hit wins: equal bare names (`a/N b/N`, split by
- * length), a quoted new side (the last ` "b/`), a quoted old side (the token
- * after its closing quote), then the last-separator label (the last ` b/`). Git
- * names no file for two differing bare names, so that last arm is a label only,
- * never exact. Unlike git, the quoted arms skip git's both-sides-equal test, so
- * a rename's quoted new name stays a marker spelling. One trailing CR is CRLF
- * transport (git C-quotes a CR inside a name), and would defeat the
- * `$`-anchored low-value patterns.
- */
-function headerName(
-  header: string,
-): { name: string; exact: boolean } | undefined {
-  const line = header.endsWith("\r") ? header.slice(0, -1) : header;
-  if (!line.startsWith("diff --git ")) return undefined;
-  const rest = line.slice("diff --git ".length);
-  if (rest.startsWith("a/")) {
-    const names = rest.slice(2);
-    if (names.length >= 5 && (names.length - 3) % 2 === 0) {
-      const half = (names.length - 3) / 2;
-      const left = names.slice(0, half);
-      if (
-        names.slice(half, half + 3) === " b/" &&
-        names.slice(half + 3) === left
-      )
-        return { name: left, exact: true };
-    }
-  }
-  const quotedNew = rest.lastIndexOf(' "b/');
-  if (quotedNew >= 0) {
-    const body = rest.slice(quotedNew + 2);
-    const close = body.lastIndexOf('"');
-    const token = close >= 0 ? body.slice(0, close) : body;
-    return { name: token.slice(2), exact: true };
-  }
-  if (rest.startsWith('"')) {
-    let i = 1;
-    // Skip both characters of an escape such as \"; the bound covers a
-    // trailing backslash.
-    while (i < rest.length && rest[i] !== '"') i += rest[i] === "\\" ? 2 : 1;
-    if (i < rest.length && rest[i + 1] === " ") {
-      const token = rest.slice(i + 2);
-      return token.startsWith("b/")
-        ? { name: token.slice(2), exact: true }
-        : undefined;
-    }
-  }
-  const at = rest.lastIndexOf(" b/");
-  return at < 0 ? undefined : { name: rest.slice(at + 3), exact: false };
-}
-
-/**
- * The header line's name by any arm of `headerName`, the last-separator label
- * included; header-only, escapes left encoded. `splitIntoFileSections` falls
- * back to it only after the exact name and the section's decoded new name.
- * Mirrors `header_new_path` in generate.rs. KEEP IN SYNC.
- */
-export function headerNewPath(header: string): string | undefined {
-  return headerName(header)?.name;
-}
-
-/**
- * The header's name only when the header spells it unambiguously (every arm
- * but the last-separator label). review-tools.ts's `pull_request_diff` lookup
- * answers it only when no part matches by decoded names. Mirrors
- * `header_exact_name` in generate.rs. KEEP IN SYNC.
- */
-export function headerExactName(header: string): string | undefined {
-  const named = headerName(header);
-  return named?.exact ? named.name : undefined;
-}
-
-/** A section's marker label: the header's exact name, else the section's own
- *  decoded new name (its `+++ b/` line, else its `rename to` / `copy to` line:
- *  a header with two bare names needs no C-quoting, so decoded is what git
- *  printed), else the last-separator label, else the header line. A rename's
- *  bare label alone can name a file no lookup finds. Mirrors
- *  `split_into_file_sections` in generate.rs. KEEP IN SYNC. */
-function sectionLabel(header: string, part: string): string {
-  return (
-    headerExactName(header) ??
-    sectionFilePath(part) ??
-    headerNewPath(header) ??
-    header
-  );
-}
-
+/** Splits a diff into `diff --git` file sections, each labelled by its
+ *  marker label (the spelling the `pull_request_diff` lookup finds), else its
+ *  whole header line. Text before the first header is no section and is
+ *  dropped. Mirrors `split_into_file_sections` in generate.rs. KEEP IN SYNC. */
 function splitIntoFileSections(diffText: string): FileSection[] {
   const sections: FileSection[] = [];
-  const parts = diffText.split(DIFF_SECTION_BOUNDARY).filter((p) => p.trim());
+  const parts = diffText
+    .split(DIFF_SECTION_BOUNDARY)
+    .filter((p) => p.startsWith("diff --git "));
   for (const part of parts) {
-    const header = part.slice(0, part.indexOf("\n"));
-    sections.push({ path: sectionLabel(header, part), text: part });
+    const end = part.indexOf("\n");
+    const header = end < 0 ? part : part.slice(0, end);
+    const { file, old } = sectionNames(part);
+    sections.push({
+      path: markerLabel(part) ?? header,
+      name: file ?? old,
+      text: part,
+    });
   }
   return sections;
 }
@@ -281,8 +209,8 @@ function splitIntoFileSections(diffText: string): FileSection[] {
  * first, then cap oversized per-file sections, then hard-cap the total.
  *
  * KEEP IN SYNC: src-tauri/src/mcp_server/generate.rs (`budget_diff`,
- * `is_low_value_path`, `split_into_file_sections`, `header_new_path`,
- * `DIFF_CHAR_BUDGET`, `PER_FILE_CAP`) mirrors this for the MCP recipe tools —
+ * `is_low_value_path`, `split_into_file_sections`, `DIFF_CHAR_BUDGET`,
+ * `PER_FILE_CAP`) mirrors this for the MCP recipe tools —
  * with the DEFAULT `budget`/`perFileCap`; the review path scales them per model
  * (see context-budget.ts) while the recipe tools keep the constants.
  */
@@ -299,7 +227,8 @@ export function budgetDiff(
   const omittedFiles: string[] = [];
 
   let kept = sections.filter((s) => {
-    if (LOW_VALUE_PATH.test(s.path)) {
+    // The decoded name, so a quoted label is judged by its real file.
+    if (LOW_VALUE_PATH.test(s.name ?? s.path)) {
       omittedFiles.push(s.path);
       return false;
     }

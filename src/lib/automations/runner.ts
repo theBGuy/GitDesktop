@@ -1587,6 +1587,12 @@ const EMPTY_DIFF_COPY: Record<
   { toast: string; detail?: string }
 > = {
   empty: { toast: "no changes to review" },
+  cut: {
+    toast:
+      "the diff reached the size limit for what a review reads, and the part within that limit has no reviewable changes",
+    detail:
+      "Skipped — the diff reached the size limit for what a review reads, and the part within that limit has no reviewable changes",
+  },
   excluded: {
     toast: "every changed file matches your AI ignore patterns",
     detail: "Skipped — every changed file matches your AI ignore patterns",
@@ -1748,7 +1754,9 @@ async function resolveSnapshot(
 ): Promise<ReviewSnapshot | "head-moved"> {
   if (event.kind === "commit") {
     return {
-      diff: await gitCommitDiff(event.repoPath, event.hash, DIFF_MAX_BYTES),
+      diff: await unlessAborted(signal, () =>
+        gitCommitDiff(event.repoPath, event.hash, DIFF_MAX_BYTES),
+      ),
       head: event.hash,
     };
   }
@@ -1757,15 +1765,21 @@ async function resolveSnapshot(
     event.headSha ||
     undefined;
   if (event.target.type === "local") {
-    // Local PR targets: both branches are inherently local.
+    // Local PR targets: both branches are inherently local. The tip read's
+    // best-effort catch sits inside the race, so a cancel during it rejects and
+    // the branch diff never starts.
     const { repoPath, base, head } = event;
     const tip =
       named ??
-      (await gitBranchTips(repoPath, [head])
-        .then((tips) => tipOf(tips, head))
-        .catch(() => undefined));
+      (await unlessAborted(signal, () =>
+        gitBranchTips(repoPath, [head])
+          .then((tips) => tipOf(tips, head))
+          .catch(() => undefined),
+      ));
     return {
-      diff: await gitBranchDiff(repoPath, base, tip ?? head, DIFF_MAX_BYTES),
+      diff: await unlessAborted(signal, () =>
+        gitBranchDiff(repoPath, base, tip ?? head, DIFF_MAX_BYTES),
+      ),
       head: tip,
     };
   }
@@ -1779,8 +1793,8 @@ async function resolveSnapshot(
  * `signal` aborts the HTTP stream; `onCliId` reports the CLI run's id so the
  * caller can kill the subprocess (CLI providers don't take an AbortSignal).
  * Returns the final answer plus any agentic narration; an {@link EmptyDiffCause}
- * when filtering emptied the diff; or null when there is nothing to review or
- * the run was aborted.
+ * when filtering emptied the diff, or when a cut diff has nothing reviewable in
+ * the part read; or null when there is nothing to review or the run was aborted.
  * `progress` is filled as the run streams, so the caller's catch can keep a
  * timed-out run's output (see {@link RunProgress}).
  */
@@ -1797,17 +1811,21 @@ async function generateReviewText(
   // below (the budget profile reuses the same read) — so they resolve alongside
   // the diff rather than in front of it. The raw diff and the commit it was read
   // at are shared across the pass, so every action reviews and records the same
-  // commit; each action filters the diff with its own patterns below.
+  // commit; each action filters the diff with its own patterns below. The shared
+  // read runs under the signal of the action that started it, so each action
+  // races it under its own: a later action's Stop never waits on that read.
   const [snapshot, appSettings] = await Promise.all([
-    reads.share(SNAPSHOT_READ, () => resolveSnapshot(event, signal)),
-    loadSettings(),
+    unlessAborted(signal, () =>
+      reads.share(SNAPSHOT_READ, () => resolveSnapshot(event, signal)),
+    ),
+    unlessAborted(signal, () => loadSettings()),
   ]);
   if (snapshot === "head-moved") return snapshot;
   const { diff } = snapshot;
   // The record keeps the event's head when it names one, else the head read here.
   if (event.kind !== "commit" && !event.headSha && snapshot.head)
     progress.headSha = snapshot.head;
-  if (!diff.text.trim()) return null;
+  if (!diff.text.trim()) return diff.truncated ? "cut" : null;
   // Cancelled while the diff loaded — don't start the model.
   if (signal.aborted) return null;
   // An automated review is agentic only when the toggle is on AND the provider is
@@ -1817,20 +1835,24 @@ async function generateReviewText(
   const agenticRun = Boolean(ai.cliRepoAware) && isCliProvider(ai.provider);
   const excludePatterns = agenticRun
     ? []
-    : await aiExcludePatterns(event.repoPath, appSettings.aiIgnorePatterns);
+    : await unlessAborted(signal, () =>
+        aiExcludePatterns(event.repoPath, appSettings.aiIgnorePatterns),
+      );
   if (signal.aborted) return null;
 
   // One filter for every resolution path in `resolveSnapshot`: each lands a whole
   // unified diff here, and only `gitBranchDiff` could have excluded server-side.
-  const filtered = await filterDiffByAiIgnore({
-    repoPath: event.repoPath,
-    text: diff.text,
-    files: diff.files,
-    exclude: excludePatterns,
-  });
+  const filtered = await unlessAborted(signal, () =>
+    filterDiffByAiIgnore({
+      repoPath: event.repoPath,
+      text: diff.text,
+      files: diff.files,
+      exclude: excludePatterns,
+    }),
+  );
   // Filtering emptied the diff ⇒ the empty-diff outcome, returned with its cause
-  // so the caller never reports hidden or withheld changes as none.
-  if (!filtered.text.trim()) return emptyDiffCause(filtered);
+  // so the caller never reports hidden, withheld or cut-off changes as none.
+  if (!filtered.text.trim()) return emptyDiffCause(filtered, diff.truncated);
   if (signal.aborted) return null;
 
   // Build on a prior review of this PR + mode (no-op when none) so a re-review focuses on

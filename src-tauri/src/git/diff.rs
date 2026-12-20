@@ -651,13 +651,19 @@ pub(crate) struct PathDiff {
 /// `probe` is the same diff in `--name-status -z` form with NO pathspec, so the
 /// surface's own rename detection decides and the pane agrees with its file list.
 /// A failed probe or re-run is `Err`; a re-run without exactly one rename section
-/// keeps the single-path output.
+/// keeps the single-path output. Both arrays carry options and revisions only: this
+/// function ends the revisions with one `--` on every run, and a second `--` would be
+/// a pathspec selecting a file named `--` (nothing when there is none).
 pub(crate) async fn diff_with_rename_pairing(
     repo: &str,
     file_path: &str,
     content: &[&str],
     probe: &[&str],
 ) -> AppResult<PathDiff> {
+    debug_assert!(
+        !content.contains(&"--") && !probe.contains(&"--"),
+        "diff_with_rename_pairing ends the revisions itself"
+    );
     let new_spec = crate::git::pathspec::literal(file_path);
     let mut args = content.to_vec();
     args.extend(["--", new_spec.as_str()]);
@@ -669,7 +675,9 @@ pub(crate) async fn diff_with_rename_pairing(
     if !shows_new_file(&single) {
         return Ok(unpaired(single));
     }
-    let names = run_git(Some(repo), probe, DEFAULT_TIMEOUT).await?;
+    let mut probe_args = probe.to_vec();
+    probe_args.push("--");
+    let names = run_git(Some(repo), &probe_args, DEFAULT_TIMEOUT).await?;
     // A source name that isn't UTF-8 can't round-trip into a pathspec.
     let Some(old) = rename_source(&names.stdout, file_path.as_bytes())
         .and_then(|old| String::from_utf8(old.to_vec()).ok())
@@ -1820,6 +1828,22 @@ pub(crate) fn parse_numstat_z_rows(text: &str) -> Vec<DiffStatRow> {
         });
     }
     rows
+}
+
+/// Asserts that `args` alone fails as git's ambiguous revision-or-path refusal in
+/// `repo`, so a separator test's repository really holds the collision. Shared by
+/// the separator tests of the diff, compare and MCP read modules.
+#[cfg(test)]
+pub(crate) async fn assert_ambiguous_without_separator(repo: &str, args: &[&str]) {
+    let out = run_git_raw(Some(repo), args, crate::git::runner::TEST_GIT_HANG_GUARD)
+        .await
+        .unwrap();
+    assert_eq!(out.code, 128, "{args:?}: {}", out.stderr);
+    assert!(
+        out.stderr.contains("ambiguous argument"),
+        "{args:?}: {}",
+        out.stderr
+    );
 }
 
 #[cfg(test)]
@@ -5484,6 +5508,59 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[should_panic(expected = "ends the revisions itself")]
+    async fn rename_pairing_refuses_a_probe_that_ends_its_own_revisions() {
+        let _ = diff_with_rename_pairing(
+            ".",
+            "n.txt",
+            &["diff", "--no-ext-diff", "--no-color", "--cached"],
+            &["diff", "--no-ext-diff", "--name-status", "-z", "HEAD", "--"],
+        )
+        .await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[should_panic(expected = "ends the revisions itself")]
+    async fn rename_pairing_refuses_content_that_ends_its_own_revisions() {
+        let _ = diff_with_rename_pairing(
+            ".",
+            "n.txt",
+            &["diff", "--no-ext-diff", "--no-color", "--cached", "--"],
+            &["diff", "--no-ext-diff", "--name-status", "-z", "HEAD"],
+        )
+        .await;
+    }
+
+    /// A session base named like a tracked folder: the probe ends its revisions, so a
+    /// staged rename still pairs.
+    #[tokio::test]
+    async fn session_file_diff_reads_a_base_named_like_a_folder() {
+        let (_tmp, dir, repo) = rename_repo("gd-rename-session-sep-").await;
+        std::fs::write(dir.join("a.txt"), TEN).unwrap();
+        std::fs::create_dir(dir.join("release")).unwrap();
+        std::fs::write(dir.join("release").join("notes.txt"), "n\n").unwrap();
+        commit_all(&repo, "base").await;
+        git_ok(&repo, &["branch", "release"]).await;
+        git_ok(&repo, &["mv", "a.txt", "b.txt"]).await;
+        assert_ambiguous_without_separator(
+            &repo,
+            &["diff", "--no-ext-diff", "--name-status", "-z", "release"],
+        )
+        .await;
+        let d = git_session_file_diff(repo.clone(), "b.txt".into(), "release".into(), None)
+            .await
+            .unwrap();
+        assert!(
+            d.text.contains("rename from a.txt\nrename to b.txt\n"),
+            "{}",
+            d.text
+        );
+        assert_eq!(d.old_path.as_deref(), Some("a.txt"));
     }
 
     #[tokio::test]

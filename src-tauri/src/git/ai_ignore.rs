@@ -717,19 +717,30 @@ pub async fn filtered_diff(
     exclude: &[String],
     recheck: bool,
 ) -> AppResult<FilteredDiff> {
+    // Both arrays carry options and revisions only; every run below ends the
+    // revisions itself, since a second `--` would be a pathspec selecting a file
+    // named `--` (nothing when there is none).
+    debug_assert!(
+        !content_args.contains(&"--") && !numstat_args.contains(&"--"),
+        "filtered_diff ends the revisions itself"
+    );
+    let mut numstat_args = numstat_args.to_vec();
+    numstat_args.push("--");
+    let numstat_args = numstat_args.as_slice();
     // No toplevel resolution here: there are no exclude terms for a subdirectory
     // cwd to void, and `git diff` is cwd-independent anyway (measured, git 2.51.1:
     // `--cached --numstat` returns the same root-relative rows from a
-    // subdirectory). So these spawns stay byte-identical to the unfiltered
-    // command, and the common case pays nothing.
+    // subdirectory), so the common case pays nothing.
     //
     // The fast RETURN carries a second condition: every changed name is valid
     // UTF-8. A name that is not stays hidden with no pattern configured at all, so
     // one here falls through to the two-pass flow — which hides it on the same
     // rule — rather than shipping its content under a `[]` verdict.
     if !has_positive_pattern(exclude) {
+        let mut fast_content = content_args.to_vec();
+        fast_content.push("--");
         let (content, stat) = tokio::try_join!(
-            run_git(Some(repo_path), content_args, DEFAULT_TIMEOUT),
+            run_git(Some(repo_path), &fast_content, DEFAULT_TIMEOUT),
             run_git(Some(repo_path), numstat_args, DEFAULT_TIMEOUT)
         )?;
         let rows = parse_numstat_z_rows_bytes(&stat.stdout);
@@ -866,6 +877,94 @@ mod tests {
     use crate::git::runner::{run_git, run_git_input, TEST_GIT_HANG_GUARD};
     use std::collections::BTreeSet;
     use std::path::Path;
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[should_panic(expected = "ends the revisions itself")]
+    async fn filtered_diff_refuses_names_that_end_their_own_revisions() {
+        let _ = filtered_diff(
+            ".",
+            &["diff", "--no-ext-diff", "--no-color", "--cached"],
+            &["diff", "--cached", "--numstat", "-z", "--"],
+            &[],
+            true,
+        )
+        .await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[should_panic(expected = "ends the revisions itself")]
+    async fn filtered_diff_refuses_content_that_ends_its_own_revisions() {
+        let _ = filtered_diff(
+            ".",
+            &["diff", "--no-ext-diff", "--no-color", "--cached", "--"],
+            &["diff", "--cached", "--numstat", "-z"],
+            &[],
+            true,
+        )
+        .await;
+    }
+
+    /// A root file named `HEAD` beside the working-tree draft's `HEAD` revision: the
+    /// fast path (no pattern) and the two-pass flow (a pattern hiding `b.txt`) both
+    /// end their revisions, so the draft still reads.
+    #[tokio::test]
+    async fn staged_diff_reads_the_working_tree_beside_a_file_named_head() {
+        let tmp = tempfile::Builder::new()
+            .prefix("gd-ai-ignore-head-")
+            .tempdir()
+            .unwrap();
+        let repo = tmp.path().to_string_lossy().into_owned();
+        let git = |args: Vec<&'static str>| {
+            let repo = repo.clone();
+            async move {
+                run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                    .await
+                    .unwrap()
+            }
+        };
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.local"],
+            vec!["config", "user.name", "T"],
+            vec!["config", "core.autocrlf", "false"],
+            vec!["config", "commit.gpgSign", "false"],
+        ] {
+            git(args).await;
+        }
+        std::fs::write(tmp.path().join("a.txt"), "a1\n").unwrap();
+        std::fs::write(tmp.path().join("b.txt"), "b1\n").unwrap();
+        git(vec!["add", "-A"]).await;
+        git(vec!["commit", "-qm", "base"]).await;
+        std::fs::write(tmp.path().join("a.txt"), "a2\n").unwrap();
+        std::fs::write(tmp.path().join("b.txt"), "b2\n").unwrap();
+        std::fs::write(tmp.path().join("HEAD"), "not a revision\n").unwrap();
+        for args in [
+            &["diff", "--no-ext-diff", "HEAD", "--no-color"][..],
+            &["diff", "HEAD", "--numstat", "-z"][..],
+        ] {
+            let out = crate::git::runner::run_git_raw(Some(&repo), args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+            assert_eq!(out.code, 128, "{args:?}: {}", out.stderr);
+            assert!(out.stderr.contains("ambiguous argument"), "{}", out.stderr);
+        }
+
+        let whole = git_staged_diff(repo.clone(), None, None, Some(true))
+            .await
+            .unwrap();
+        assert!(whole.text.contains("+a2\n"), "{}", whole.text);
+        assert!(whole.text.contains("+b2\n"), "{}", whole.text);
+        assert_eq!(whole.files.len(), 2);
+
+        let hidden = git_staged_diff(repo.clone(), None, Some(vec!["b.txt".into()]), Some(true))
+            .await
+            .unwrap();
+        assert!(hidden.text.contains("+a2\n"), "{}", hidden.text);
+        assert!(!hidden.text.contains("b2"), "{}", hidden.text);
+        assert_eq!(hidden.excluded_files, 1);
+    }
 
     #[test]
     fn keeps_negations_in_order_drops_blanks_and_comments() {

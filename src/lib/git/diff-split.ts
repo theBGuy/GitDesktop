@@ -754,6 +754,135 @@ export function sectionOldPath(section: string): string | undefined {
   return undefined;
 }
 
+/** A section's two decoded names: its file ({@link sectionFilePath}) and, when
+ *  it has one, its old name ({@link sectionOldPath}). KEEP IN SYNC: read_forge.rs
+ *  ports this as `section_names`. */
+export function sectionNames(section: string): {
+  file: string | undefined;
+  old: string | undefined;
+} {
+  return {
+    file: sectionFilePath(section),
+    old: sectionOldPath(section) || undefined,
+  };
+}
+
+/** git's single-character escapes, by the control they spell (quote.c). */
+const QUOTE_ESCAPES: Record<string, string> = {
+  '"': '\\"',
+  "\\": "\\\\",
+  "\x07": "\\a",
+  "\b": "\\b",
+  "\t": "\\t",
+  "\n": "\\n",
+  "\v": "\\v",
+  "\f": "\\f",
+  "\r": "\\r",
+};
+
+/** A C0 control or DEL: the characters git's quoting escapes besides `"`
+ *  and `\`. */
+function isControl(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return code < 0x20 || code === 0x7f;
+}
+
+/** git's C-quoted spelling of `name` with its quotes, in the
+ *  `core.quotePath=false` shape (quote.c, git v2.51.1): `"` and `\` escaped, the
+ *  seven named escapes, every other control as three octal digits, everything
+ *  else raw. KEEP IN SYNC: read_forge.rs ports this as `c_quote`. */
+export function quoteCStyle(name: string): string {
+  let out = '"';
+  for (const ch of name) {
+    const named = QUOTE_ESCAPES[ch];
+    if (named !== undefined) out += named;
+    else if (isControl(ch))
+      out += `\\${ch.charCodeAt(0).toString(8).padStart(3, "0")}`;
+    else out += ch;
+  }
+  return `${out}"`;
+}
+
+/** A name of only space, TAB, LF, CR, VT and FF, or none: the set the path
+ *  tools refuse as a request, spelled out so it matches the Rust twins. */
+const BLANK_NAME = /^[ \t\n\r\v\f]*$/;
+
+/** The label truncation markers print for a section: its file, else its old
+ *  name, raw; quoted by {@link quoteCStyle} when the name begins with `"`,
+ *  holds a C0 control or DEL, or is blank (the tools refuse a blank request),
+ *  so a raw label never reads as a quoted request and a quoted one decodes back
+ *  to the name. KEEP IN SYNC: read_forge.rs ports this as `marker_label`. */
+export function markerLabel(section: string): string | undefined {
+  const { file, old } = sectionNames(section);
+  const name = file ?? old;
+  if (name === undefined) return undefined;
+  return name.startsWith('"') ||
+    [...name].some(isControl) ||
+    BLANK_NAME.test(name)
+    ? quoteCStyle(name)
+    : name;
+}
+
+/**
+ * A fully quoted request decoded under git's `unquote_c_style` escape set
+ * (quote.c, git v2.51.1): the named escapes `\a \b \f \n \r \t \v \" \\` and
+ * exactly three octal digits whose first is 0 to 3. Undefined for any other
+ * escape, a trailing backslash, an unescaped inner `"`, or a decoding that is
+ * not UTF-8 or holds a NUL, which no file name the tools hold can carry. Unlike
+ * {@link unescapeCQuoted}, which reads forge diff text leniently, a miss here
+ * leaves the request literal. KEEP IN SYNC: read_forge.rs ports this as
+ * `strict_unquote`.
+ */
+export function decodeQuotedPath(request: string): string | undefined {
+  if (request.length < 2 || !request.startsWith('"') || !request.endsWith('"'))
+    return undefined;
+  const body = request.slice(1, -1);
+  const bytes: number[] = [];
+  let i = 0;
+  while (i < body.length) {
+    const ch = body[i];
+    if (ch === '"') return undefined;
+    if (ch !== "\\") {
+      // A whole unescaped run at once, so a surrogate pair encodes as one
+      // character.
+      const start = i;
+      while (i < body.length && body[i] !== "\\" && body[i] !== '"') i++;
+      for (const byte of encoder.encode(body.slice(start, i))) bytes.push(byte);
+      continue;
+    }
+    const next = body[i + 1];
+    if (next === undefined) return undefined;
+    // git's `unquote_c_style` takes the same nine named escapes C_ESCAPES maps.
+    const named = C_ESCAPES[next];
+    if (named !== undefined) {
+      bytes.push(named);
+      i += 2;
+      continue;
+    }
+    const digits = body.slice(i + 1, i + 4);
+    if (!/^[0-3][0-7]{2}$/.test(digits)) return undefined;
+    bytes.push(Number.parseInt(digits, 8));
+    i += 4;
+  }
+  let name: string;
+  try {
+    // `ignoreBOM`: a leading U+FEFF is part of the name.
+    name = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      new Uint8Array(bytes),
+    );
+  } catch {
+    return undefined;
+  }
+  return name.includes("\0") ? undefined : name;
+}
+
+/** The name a lookup compares: {@link decodeQuotedPath}'s decoding of a fully
+ *  quoted request, else the request itself. KEEP IN SYNC: read_forge.rs ports
+ *  this as `resolve_requested_path`. */
+export function resolveRequestedPath(request: string): string {
+  return decodeQuotedPath(request) ?? request;
+}
+
 const PATCH_HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 /**

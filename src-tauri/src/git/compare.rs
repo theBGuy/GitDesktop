@@ -44,7 +44,7 @@ async fn local_branch_revs(repo_path: &str, base: &str, compare: &str) -> (Strin
 async fn log_range(repo_path: &str, range: &str) -> AppResult<Vec<CommitSummary>> {
     let out = run_git(
         Some(repo_path),
-        &["log", LOG_FORMAT, range],
+        &["log", LOG_FORMAT, range, "--"],
         DEFAULT_TIMEOUT,
     )
     .await?;
@@ -105,7 +105,7 @@ pub(crate) async fn branch_ahead_count_core(
     let (base, compare) = local_branch_revs(repo_path, base, compare).await;
     let out = run_git(
         Some(repo_path),
-        &["rev-list", "--count", &format!("{base}..{compare}")],
+        &["rev-list", "--count", &format!("{base}..{compare}"), "--"],
         DEFAULT_TIMEOUT,
     )
     .await?;
@@ -138,6 +138,7 @@ pub async fn git_branch_diff_files(
             "--numstat",
             "-z",
             &format!("{base}...{compare}"),
+            "--",
         ],
         DEFAULT_TIMEOUT,
     )
@@ -362,7 +363,9 @@ pub(crate) const REFS_DIFF_GIT_REFUSAL: &str = "path must not reach into .git";
 /// Why a `diff_refs` file path is refused, or `None` when it may reach git: empty or
 /// only space, TAB, LF, CR, VT and FF (spelled out, since each language's trim strips
 /// a different set); rooted on `/` or `\`, or on a drive letter; a `..` segment; then a
-/// `.git` segment. Segments split on both slashes. Mirrors `refusedDiffRefsPath` in
+/// `.git` segment. Segments split on both slashes. The MCP tool asks this of the
+/// request and again of its resolved name, so a quoted request that decodes to only
+/// blanks (`" "`) stays refused. Mirrors `refusedDiffRefsPath` in
 /// src/lib/ai/review-tools.ts. KEEP IN SYNC.
 pub(crate) fn refused_refs_diff_path(path: &str) -> Option<&'static str> {
     let b = path.as_bytes();
@@ -380,69 +383,248 @@ pub(crate) fn refused_refs_diff_path(path: &str) -> Option<&'static str> {
         .then_some(REFS_DIFF_GIT_REFUSAL)
 }
 
-/// One file's diff between `revs`, empty when it didn't change. `path` is a literal
-/// pathspec naming either side of a rename: the new side pairs through
-/// `diff_with_rename_pairing`; an old side shows as a deletion alone, so a rename
-/// whose source is `path` re-pairs on its destination. A directory answers every
-/// changed file under it. Callers refuse through [`refused_refs_diff_path`] first.
-pub(crate) async fn refs_path_diff(repo: &str, revs: &[&str], path: &str) -> AppResult<Vec<u8>> {
-    let mut content = vec!["diff", "--no-ext-diff", "--no-color"];
-    content.extend_from_slice(revs);
-    let mut probe = vec!["diff", "--no-ext-diff", "--relative", "--name-status", "-z"];
-    probe.extend_from_slice(revs);
-    let first = crate::git::diff::diff_with_rename_pairing(repo, path, &content, &probe).await?;
-    if !shows_deleted_file(&first.stdout) {
-        return Ok(first.stdout);
+/// The most bytes [`refs_path_diff`]'s content read may pass as arguments, each
+/// counted by [`quoted_arg_bytes`]: CreateProcess caps a whole command line at 32,767
+/// UTF-16 units, which a UTF-8 byte count never undercounts, and the margin holds the
+/// program path and the runner's own `-c` pairs.
+const CONTENT_ARGV_BUDGET_BYTES: usize = 30_000;
+
+/// `arg`'s worst-case length on a Windows command line: its bytes with every `"` and
+/// `\` doubled (std escapes a quote and doubles a backslash run before one), plus two
+/// quotes and a separator.
+fn quoted_arg_bytes(arg: &str) -> usize {
+    arg.len() + arg.bytes().filter(|&b| b == b'"' || b == b'\\').count() + 3
+}
+
+/// Each of `revs` peeled to its commit id, one read each, or `None` when any names
+/// no commit (an unknown name, a tree).
+async fn commit_ids(repo: &str, revs: &[&str]) -> AppResult<Option<Vec<String>>> {
+    let mut ids = Vec::with_capacity(revs.len());
+    for rev in revs {
+        let peeled = format!("{rev}^{{commit}}");
+        let out = run_git_raw(
+            Some(repo),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &peeled,
+            ],
+            DEFAULT_TIMEOUT,
+        )
+        .await?;
+        let id = out.stdout_lossy().trim().to_string();
+        if out.code != 0 || id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        ids.push(id);
     }
-    let names = run_git(Some(repo), &probe, DEFAULT_TIMEOUT).await?;
-    let Some(new_path) = rename_destination(&names.stdout, path.as_bytes())
-        .and_then(|new| String::from_utf8(new.to_vec()).ok())
-    else {
-        return Ok(first.stdout);
+    Ok(Some(ids))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once after [`refs_path_diff`]'s selection read on this thread, so a test
+    /// can move a ref between its reads.
+    static AFTER_SELECTION_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_after_selection_read() {
+    if let Some(hook) = AFTER_SELECTION_READ.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// The diff between `revs` of every changed path git selects for `path` (an already
+/// resolved request, taken as a literal pathspec), each rename paired with its other
+/// side; empty when git selects nothing. `revs` are single revisions, each peeled to
+/// its commit id first so the three reads see the same commits however a ref moves
+/// meanwhile; when one names no commit all are passed as given and git answers or
+/// fails as it would. A pathspec limits the diff before rename detection, so the
+/// selection and the pairs come from two listings, and the content read names the
+/// request plus each partner. `-M` pairs renames whatever `diff.renames` says. When
+/// [`path_diff_specs`] leaves any partner out, the content read takes `--no-renames`
+/// instead, so every rename in the answer renders unpaired rather than git pairing
+/// names over the narrowed set that the full listing did not pair. Callers refuse
+/// through [`refused_refs_diff_path`] first.
+pub(crate) async fn refs_path_diff(repo: &str, revs: &[&str], path: &str) -> AppResult<Vec<u8>> {
+    let ids = commit_ids(repo, revs).await?;
+    let revs: Vec<&str> = match &ids {
+        Some(ids) => ids.iter().map(String::as_str).collect(),
+        None => revs.to_vec(),
     };
-    let paired =
-        crate::git::diff::diff_with_rename_pairing(repo, &new_path, &content, &probe).await?;
-    Ok(if paired.old_path.as_deref() == Some(path) {
-        paired.stdout
-    } else {
-        first.stdout
-    })
+    let spec = crate::git::pathspec::literal(path);
+    // On Windows git reads a backslash in a pathspec as a separator, so a request
+    // naming a backslash-named file selects nothing and a folder request still
+    // returns one under it (measured, git 2.51.1.windows.1); `path_diff_specs`
+    // leaves out a backslash-named partner or exclusion, which would select another
+    // path.
+    let mut select = vec![
+        "diff",
+        "--no-ext-diff",
+        "--relative",
+        "--no-renames",
+        "--name-only",
+        "-z",
+    ];
+    select.extend_from_slice(&revs);
+    select.extend(["--", spec.as_str()]);
+    let selection = run_git(Some(repo), &select, DEFAULT_TIMEOUT).await?.stdout;
+    #[cfg(test)]
+    run_after_selection_read();
+    if selection.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut listing_args = vec!["diff", "--no-ext-diff", "--relative", "--name-status"];
+    listing_args.extend(["-z", "-M"]);
+    listing_args.extend_from_slice(&revs);
+    listing_args.push("--");
+    let listing = run_git(Some(repo), &listing_args, DEFAULT_TIMEOUT)
+        .await?
+        .stdout;
+    let mut content = vec!["diff", "--no-ext-diff", "--no-color", "--no-renames"];
+    content.extend_from_slice(&revs);
+    content.push("--");
+    let fixed: usize = content.iter().map(|arg| quoted_arg_bytes(arg)).sum();
+    let budget = CONTENT_ARGV_BUDGET_BYTES.saturating_sub(fixed);
+    let (specs, paired) = path_diff_specs(path, &selection, &listing, budget);
+    if paired {
+        content[3] = "-M";
+    }
+    content.extend(specs.iter().map(String::as_str));
+    Ok(run_git(Some(repo), &content, DEFAULT_TIMEOUT).await?.stdout)
 }
 
-/// Whether diff output renders a file as a deletion. Hunk lines always carry a
-/// `+`/`-`/space prefix, so a line-start `deleted file mode ` can only be a header.
-fn shows_deleted_file(stdout: &[u8]) -> bool {
-    stdout
-        .split(|&b| b == b'\n')
-        .any(|l| l.starts_with(b"deleted file mode "))
-}
+/// A rename row's `(old, new)` sides, raw bytes.
+type RenamePair<'a> = (&'a [u8], &'a [u8]);
 
-/// The destination of the first rename `--name-status -z` output lists from
-/// `old_path`, compared byte-for-byte (`-z` names are raw, never C-quoted). Rows are
-/// `<status>\0<path>\0`, or `<status>\0<old>\0<new>\0` for renames and copies.
-/// Copies never count.
-fn rename_destination<'a>(name_status_z: &'a [u8], old_path: &[u8]) -> Option<&'a [u8]> {
+/// The `(old, new)` sides of each rename row of `--name-status -z` output, in listing
+/// order (`-z` names are raw bytes, never C-quoted), and every changed path. Copy rows
+/// never pair.
+fn rename_rows(name_status_z: &[u8]) -> (Vec<RenamePair<'_>>, Vec<&[u8]>) {
+    let mut renames = Vec::new();
+    let mut changed = Vec::new();
     let mut tokens = name_status_z.split(|&b| b == 0);
     while let Some(token) = tokens.next() {
-        let status = &token[token.iter().take_while(|&&b| b == b'\n').count()..];
-        let Some(&kind) = status.first() else {
+        let Some(&kind) = token.first() else {
             continue;
         };
         if kind == b'R' || kind == b'C' {
-            let old = tokens.next()?;
-            let new = tokens.next()?;
-            if kind == b'R' && old == old_path {
-                return Some(new);
+            let (Some(old), Some(new)) = (tokens.next(), tokens.next()) else {
+                break;
+            };
+            changed.extend([old, new]);
+            if kind == b'R' {
+                renames.push((old, new));
             }
-        } else {
-            tokens.next()?;
+        } else if let Some(name) = tokens.next() {
+            changed.push(name);
         }
     }
-    None
+    (renames, changed)
 }
 
-/// With `path`, the delta is that one file's (either side of a rename, through
-/// [`refs_path_diff`]) and `files` stays empty: no caller reads it on that route.
+/// The names of `sorted` (byte order) that lie under `folder`: one contiguous run, since
+/// every name led by `folder/` sorts together.
+fn names_under<'a, 'n>(sorted: &'a [&'n [u8]], folder: &[u8]) -> &'a [&'n [u8]] {
+    let mut prefix = folder.to_vec();
+    prefix.push(b'/');
+    let start = sorted.partition_point(|name| *name < prefix.as_slice());
+    let run = sorted[start..].partition_point(|name| name.starts_with(&prefix));
+    &sorted[start..start + run]
+}
+
+/// The pathspecs of [`refs_path_diff`]'s content read, and whether every partner
+/// joined: `path`'s own literal spec, then for each rename with one side in
+/// `selection` (`--name-only -z` bytes) and the other not, that other side's literal
+/// spec (its partner), with an exclusion for every changed path of `listing` that
+/// lies under the partner as a folder and is neither selected nor a partner, so a
+/// file-and-folder swap adds no unrequested file. A partner is left out when its name
+/// or an exclusion is not UTF-8 or, on Windows, holds a backslash (git would read it
+/// as a separator and select another path); when an exclusion would hide a selected
+/// path or a partner; or when its specs, counted by [`quoted_arg_bytes`], would take
+/// the total past `budget` (the request's own spec counts too). A later partner that
+/// fits still joins.
+fn path_diff_specs(
+    path: &str,
+    selection: &[u8],
+    listing: &[u8],
+    budget: usize,
+) -> (Vec<String>, bool) {
+    use std::collections::HashSet;
+    let selected: HashSet<&[u8]> = selection
+        .split(|&b| b == 0)
+        .filter(|n| !n.is_empty())
+        .collect();
+    let (renames, mut changed) = rename_rows(listing);
+    let mut partners: Vec<&[u8]> = Vec::new();
+    let mut partner_set: HashSet<&[u8]> = HashSet::new();
+    for (old, new) in renames {
+        let partner = match (selected.contains(old), selected.contains(new)) {
+            (true, false) => new,
+            (false, true) => old,
+            _ => continue,
+        };
+        if partner_set.insert(partner) {
+            partners.push(partner);
+        }
+    }
+    changed.sort_unstable();
+    changed.dedup();
+    let mut wanted: Vec<&[u8]> = selected.iter().chain(&partner_set).copied().collect();
+    wanted.sort_unstable();
+    let nameable = |name: &[u8]| {
+        std::str::from_utf8(name)
+            .ok()
+            .filter(|name| !(cfg!(windows) && name.contains('\\')))
+            .map(str::to_string)
+    };
+    let own_spec = crate::git::pathspec::literal(path);
+    let mut used = quoted_arg_bytes(&own_spec);
+    let mut specs = vec![own_spec];
+    let mut paired = true;
+    for &partner in &partners {
+        let Some(name) = nameable(partner) else {
+            paired = false;
+            continue;
+        };
+        let partner_spec = crate::git::pathspec::literal(&name);
+        let mut cost = quoted_arg_bytes(&partner_spec);
+        let mut own = vec![partner_spec];
+        let mut usable = used + cost <= budget;
+        for &other in names_under(&changed, partner) {
+            if !usable {
+                break;
+            }
+            if selected.contains(other) || partner_set.contains(other) {
+                continue;
+            }
+            match nameable(other) {
+                Some(excluded) if names_under(&wanted, other).is_empty() => {
+                    let spec = format!(":(exclude,literal){excluded}");
+                    cost += quoted_arg_bytes(&spec);
+                    usable = used + cost <= budget;
+                    own.push(spec);
+                }
+                _ => usable = false,
+            }
+        }
+        if usable {
+            used += cost;
+            specs.extend(own);
+        } else {
+            paired = false;
+        }
+    }
+    (specs, paired)
+}
+
+/// With `path`, the delta is the answer for that file or folder, its renames paired
+/// with their other sides when [`refs_path_diff`] can include every partner (else
+/// all come back unpaired), and `files` stays empty: no caller reads it on that route.
 #[tauri::command]
 pub async fn git_diff_between_refs(
     repo_path: String,
@@ -489,7 +671,9 @@ pub async fn git_diff_between_refs(
     let range = format!("{from_ref}..{to_ref}");
     let cap = max_bytes.unwrap_or(1_000_000);
     if let Some(path) = path.as_deref() {
-        let stdout = refs_path_diff(&repo_path, &[range.as_str()], path).await?;
+        // `diff A..B` is `diff A B`; the path reads take single revisions to pin.
+        let stdout =
+            refs_path_diff(&repo_path, &[from_ref.as_str(), to_ref.as_str()], path).await?;
         let (text, truncated) =
             truncate_at_char_boundary(String::from_utf8_lossy(&stdout).into_owned(), cap);
         return Ok(DeltaDiff {
@@ -503,14 +687,14 @@ pub async fn git_diff_between_refs(
     }
     let text_out = run_git(
         Some(&repo_path),
-        &["diff", "--no-ext-diff", "--no-color", &range],
+        &["diff", "--no-ext-diff", "--no-color", &range, "--"],
         DEFAULT_TIMEOUT,
     )
     .await?;
     let (text, truncated) = truncate_at_char_boundary(text_out.stdout_lossy(), cap);
     let files_out = run_git(
         Some(&repo_path),
-        &["diff", "--numstat", "-z", &range],
+        &["diff", "--numstat", "-z", &range, "--"],
         DEFAULT_TIMEOUT,
     )
     .await?;
@@ -1326,18 +1510,11 @@ async fn run_grep(
     max_hits: usize,
 ) -> AppResult<Option<String>> {
     let max_hits_arg = max_hits.to_string();
-    let with_m = [
-        "grep",
-        "-I",
-        "-n",
-        "-F",
-        "-m",
-        &max_hits_arg,
-        "--no-color",
-        "-e",
-        pattern,
-        at_ref,
-    ];
+    // Shared by both runs: the revision ends with `--`, so a path named like it
+    // never reads as a pathspec.
+    let tail = ["--no-color", "-e", pattern, at_ref, "--"];
+    let mut with_m = vec!["grep", "-I", "-n", "-F", "-m", &max_hits_arg];
+    with_m.extend(tail);
     let out = run_git_raw(Some(repo_path), &with_m, DEFAULT_TIMEOUT).await?;
     match out.code {
         0 => return Ok(Some(out.stdout_lossy())),
@@ -1353,16 +1530,8 @@ async fn run_grep(
 
     // git < 2.38: retry without `-m`. Same args minus the `-m <n>` pair — output is
     // identical, just an uncapped capture (still trimmed by the caller's line/byte caps).
-    let without_m = [
-        "grep",
-        "-I",
-        "-n",
-        "-F",
-        "--no-color",
-        "-e",
-        pattern,
-        at_ref,
-    ];
+    let mut without_m = vec!["grep", "-I", "-n", "-F"];
+    without_m.extend(tail);
     let out = run_git_raw(Some(repo_path), &without_m, DEFAULT_TIMEOUT).await?;
     match out.code {
         0 => Ok(Some(out.stdout_lossy())),
@@ -3079,7 +3248,31 @@ mod tests {
                 "diff --git a/d/b.txt b/d/b.txt"
             ]
         );
-        for path in ["same.txt", "absent.txt", "d/*.txt", "src/*/page.tsx"] {
+        // Git matches the path, normalized spellings included, and adds the partner.
+        for path in ["./old.txt", ".//old.txt", "./new.txt"] {
+            let d = delta(Some(path), None).await.unwrap();
+            assert!(
+                d.text.contains("rename from old.txt\nrename to new.txt\n"),
+                "{path}: {}",
+                d.text
+            );
+            assert_eq!(headers(&d.text).len(), 1, "{path}: {}", d.text);
+        }
+        for path in ["d/", "./d/", "d/./a.txt", "d//a.txt"] {
+            let d = delta(Some(path), None).await.unwrap();
+            let want = usize::from(path.ends_with('/')) + 1;
+            assert_eq!(headers(&d.text).len(), want, "{path}: {}", d.text);
+        }
+        let all = delta(Some("."), None).await.unwrap();
+        assert_eq!(headers(&all.text).len(), 7, "{}", all.text);
+        for path in [
+            "same.txt",
+            "absent.txt",
+            "d/*.txt",
+            "src/*/page.tsx",
+            "old.txt/",
+            "ol*.txt",
+        ] {
             let d = delta(Some(path), None).await.unwrap();
             assert!(matches!(d.reason, DeltaReason::Ok), "{path}");
             assert_eq!(d.text, "", "{path}");
@@ -3100,10 +3293,10 @@ mod tests {
         assert_eq!(whole.files.len(), 7, "the numstat rows still ride along");
     }
 
-    /// Control: the old side alone, without the re-pairing on its destination, renders
-    /// as a deletion, which `refs_path_diff`'s old-side arm turns into the rename.
+    /// Control: without the partner spec an old-side request renders as a deletion,
+    /// which the partner spec turns into the rename.
     #[tokio::test]
-    async fn refs_path_diff_old_side_without_its_arm_shows_a_deletion() {
+    async fn refs_path_diff_old_side_without_its_partner_shows_a_deletion() {
         let tmp = tempfile::Builder::new()
             .prefix("gd-refs-old-")
             .tempdir()
@@ -3111,22 +3304,599 @@ mod tests {
         let (base, head) = refs_path_repo(tmp.path()).await;
         let repo = tmp.path().to_string_lossy().into_owned();
         let range = format!("{base}..{head}");
-        let content = ["diff", "--no-ext-diff", "--no-color", range.as_str()];
-        let probe = [
-            "diff",
-            "--no-ext-diff",
-            "--relative",
-            "--name-status",
-            "-z",
-            range.as_str(),
-        ];
-        let alone = crate::git::diff::diff_with_rename_pairing(&repo, "old.txt", &content, &probe)
+        let alone = run(
+            &repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "-M",
+                &range,
+                "--",
+                ":(literal)old.txt",
+            ],
+        )
+        .await;
+        assert!(alone.contains("deleted file mode"), "{alone}");
+        let paired = refs_path_diff(&repo, &[base.as_str(), head.as_str()], "old.txt")
             .await
             .unwrap();
-        assert!(shows_deleted_file(&alone.stdout));
-        let paired = refs_path_diff(&repo, &[range.as_str()], "old.txt")
+        let paired = String::from_utf8(paired).unwrap();
+        assert!(paired.contains("rename from old.txt\nrename to new.txt\n"));
+        assert!(!paired.contains("deleted file mode"), "{paired}");
+    }
+
+    /// Under `diff.renames=false` both sides of a rename still answer the pair.
+    /// Controls: dropping `-M` from the listing, or from the content read, unpairs it.
+    #[tokio::test]
+    async fn refs_path_diff_pairs_renames_under_diff_renames_false() {
+        let tmp = tempfile::Builder::new()
+            .prefix("gd-refs-norenames-")
+            .tempdir()
+            .unwrap();
+        let (base, head) = refs_path_repo(tmp.path()).await;
+        let repo = tmp.path().to_string_lossy().into_owned();
+        run(&repo, &["config", "diff.renames", "false"]).await;
+        for path in ["old.txt", "new.txt"] {
+            let out = refs_path_diff(&repo, &[base.as_str(), head.as_str()], path)
+                .await
+                .unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(
+                text.contains("rename from old.txt\nrename to new.txt\n"),
+                "{path}: {text}"
+            );
+        }
+    }
+
+    /// The three reads take the commit ids the revisions named at the start: a ref
+    /// moved after the selection read leaves the answer at the old commit. Control:
+    /// passing the revisions as given reads the moved ref's content.
+    #[tokio::test]
+    async fn refs_path_diff_reads_one_pair_of_commits() {
+        let (tmp, repo) = range_repo("gd-refs-pinned-").await;
+        run(&repo, &["checkout", "-q", "feat"]).await;
+        std::fs::write(tmp.path().join("a.txt"), "moved\n").unwrap();
+        run(&repo, &["commit", "-qam", "next"]).await;
+        let next = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        run(&repo, &["reset", "-q", "--hard", "HEAD~1"]).await;
+        run(&repo, &["checkout", "-q", "main"]).await;
+        let feat_ref = tmp
+            .path()
+            .join(".git")
+            .join("refs")
+            .join("heads")
+            .join("feat");
+        assert!(feat_ref.is_file(), "a loose ref to move");
+        let moved_to = format!("{next}\n");
+        AFTER_SELECTION_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&feat_ref, moved_to).unwrap();
+            }));
+        });
+        let out = refs_path_diff(&repo, &[MAIN, FEAT], "a.txt").await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("+a2\n"), "{text}");
+        assert!(!text.contains("+moved\n"), "{text}");
+        let moved = run(&repo, &["rev-parse", FEAT]).await;
+        assert_eq!(moved.trim(), next, "the hook moved the ref");
+    }
+
+    /// When a partner is left out (here past the budget), the content read pairs no
+    /// names: `d/a` (moved out to the long name) and the similar `d/b` (added) would
+    /// otherwise pair as a rename the full listing never made. Control: `-M` on that
+    /// read whatever the partners shows `rename from d/a`.
+    #[tokio::test]
+    async fn refs_path_diff_invents_no_pair_when_a_partner_is_left_out() {
+        let tmp = tempfile::Builder::new()
+            .prefix("gd-refs-noinvent-")
+            .tempdir()
+            .unwrap();
+        let repo = tmp.path().to_string_lossy().into_owned();
+        run(&repo, &["init", "-q"]).await;
+        let long = format!("o/{}", format!("{}/", "x".repeat(250)).repeat(124));
+        let long = format!("{long}a");
+        assert!(quoted_arg_bytes(&long) > CONTENT_ARGV_BUDGET_BYTES);
+        let text_a = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
+        let text_b = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nchanged\n";
+        let data = |text: &str| format!("data {}\n{text}\n", text.len());
+        let stream = format!(
+            "commit refs/heads/main\nmark :1\ncommitter T <t@t.local> 0 +0000\n{}\
+             M 100644 inline d/a\n{}\
+             commit refs/heads/next\nmark :2\ncommitter T <t@t.local> 0 +0000\n{}from :1\n\
+             D d/a\nM 100644 inline {long}\n{}M 100644 inline d/b\n{}",
+            data("base"),
+            data(text_a),
+            data("next"),
+            data(text_a),
+            data(text_b),
+        );
+        crate::git::runner::run_git_input(
+            Some(&repo),
+            &["fast-import", "--quiet"],
+            Some(&stream),
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        let revs = ["refs/heads/main", "refs/heads/next"];
+        let listing = run(
+            &repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--name-status",
+                "-z",
+                "-M",
+                revs[0],
+                revs[1],
+                "--",
+            ],
+        )
+        .await;
+        assert!(listing.contains("R100\0d/a\0o/"), "{listing:?}");
+        assert!(listing.contains("A\0d/b\0"), "{listing:?}");
+        let out = refs_path_diff(&repo, &revs, "d").await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("deleted file mode"), "{text}");
+        assert!(text.contains("new file mode"), "{text}");
+        assert!(!text.contains("rename from"), "{text}");
+    }
+
+    /// A rename from `old\name` beside an independently changed `old/name`: on Windows
+    /// git would read the partner spec as `old/name`, so the partner stays out and the
+    /// request for `new.txt` answers no other file. Control: without the backslash
+    /// rule the answer holds `old/name`.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn refs_path_diff_leaves_out_a_backslash_partner_on_windows() {
+        let tmp = tempfile::Builder::new()
+            .prefix("gd-refs-backslash-")
+            .tempdir()
+            .unwrap();
+        let repo = tmp.path().to_string_lossy().into_owned();
+        run(&repo, &["init", "-q"]).await;
+        run(&repo, &["config", "core.protectNTFS", "false"]).await;
+        let moved = "m1\nm2\nm3\nm4\nm5\nm6\nm7\nm8\n";
+        let data = |text: &str| format!("data {}\n{text}\n", text.len());
+        let stream = format!(
+            "commit refs/heads/main\nmark :1\ncommitter T <t@t.local> 0 +0000\n{}\
+             M 100644 inline \"old\\\\name\"\n{}M 100644 inline old/name\n{}\
+             commit refs/heads/next\nmark :2\ncommitter T <t@t.local> 0 +0000\n{}from :1\n\
+             D \"old\\\\name\"\nM 100644 inline new.txt\n{}M 100644 inline old/name\n{}",
+            data("base"),
+            data(moved),
+            data("before\n"),
+            data("next"),
+            data(moved),
+            data("after\n"),
+        );
+        crate::git::runner::run_git_input(
+            Some(&repo),
+            &["fast-import", "--quiet"],
+            Some(&stream),
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        let revs = ["refs/heads/main", "refs/heads/next"];
+        let out = refs_path_diff(&repo, &revs, "new.txt").await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("b/new.txt"), "{text}");
+        assert!(!text.contains("old/name"), "{text}");
+    }
+
+    fn specs_for(path: &str, selection: &[u8], listing: &[u8]) -> Vec<String> {
+        path_diff_specs(path, selection, listing, CONTENT_ARGV_BUDGET_BYTES).0
+    }
+
+    #[test]
+    fn path_diff_specs_add_each_rename_partner_once() {
+        assert_eq!(
+            specs_for("a.txt", b"a.txt\0", b"M\0a.txt\0"),
+            [":(literal)a.txt"]
+        );
+        let renamed = b"R100\0old.txt\0new.txt\0";
+        assert_eq!(
+            specs_for("old.txt", b"old.txt\0", renamed),
+            [":(literal)old.txt", ":(literal)new.txt"]
+        );
+        assert_eq!(
+            specs_for("new.txt", b"new.txt\0", renamed),
+            [":(literal)new.txt", ":(literal)old.txt"]
+        );
+        // A folder request pairs a file inside it with its partner outside it.
+        assert_eq!(
+            specs_for(
+                "sub",
+                b"sub/x.txt\0sub/y.txt\0",
+                b"R100\0top.txt\0sub/x.txt\0M\0sub/y.txt\0"
+            ),
+            [":(literal)sub", ":(literal)top.txt"]
+        );
+        // A copy never pairs.
+        assert_eq!(
+            specs_for("c.txt", b"c.txt\0", b"C100\0b.txt\0c.txt\0"),
+            [":(literal)c.txt"]
+        );
+    }
+
+    #[test]
+    fn path_diff_specs_exclude_a_swapped_folders_other_files() {
+        let file_to_folder = b"R100\0d\0dnew.txt\0A\0d/child.txt\0";
+        assert_eq!(
+            specs_for("d", b"d\0d/child.txt\0", file_to_folder),
+            [":(literal)d", ":(literal)dnew.txt"]
+        );
+        assert_eq!(
+            specs_for("dnew.txt", b"dnew.txt\0", file_to_folder),
+            [
+                ":(literal)dnew.txt",
+                ":(literal)d",
+                ":(exclude,literal)d/child.txt"
+            ]
+        );
+        let folder_to_file = b"D\0e/child.txt\0R100\0src.txt\0e\0";
+        assert_eq!(
+            specs_for("e", b"e\0e/child.txt\0", folder_to_file),
+            [":(literal)e", ":(literal)src.txt"]
+        );
+        assert_eq!(
+            specs_for("src.txt", b"src.txt\0", folder_to_file),
+            [
+                ":(literal)src.txt",
+                ":(literal)e",
+                ":(exclude,literal)e/child.txt"
+            ]
+        );
+    }
+
+    #[test]
+    fn path_diff_specs_leave_out_a_partner_they_cannot_name() {
+        assert_eq!(
+            specs_for("old.txt", b"old.txt\0", b"R100\0old.txt\0n\xff.txt\0"),
+            [":(literal)old.txt"]
+        );
+        // Excluding `x/y` would hide the selected `x/y/z`, so `x` stays out.
+        assert_eq!(
+            specs_for(
+                "w.txt",
+                b"w.txt\0x/y/z\0",
+                b"R100\0x\0w.txt\0A\0x/y\0A\0x/y/z\0"
+            ),
+            [":(literal)w.txt"]
+        );
+    }
+
+    #[test]
+    fn quoted_arg_bytes_count_windows_worst_case_quoting() {
+        assert_eq!(quoted_arg_bytes(""), 3);
+        assert_eq!(quoted_arg_bytes("a"), 4);
+        assert_eq!(quoted_arg_bytes("a\"b"), 7);
+        assert_eq!(quoted_arg_bytes("a\\b"), 7);
+        assert_eq!(quoted_arg_bytes("é"), 5);
+    }
+
+    #[test]
+    fn path_diff_specs_keep_partners_within_the_budget() {
+        let long = "p".repeat(1_000);
+        let mut listing = Vec::new();
+        let mut selection = Vec::new();
+        for i in 0..20 {
+            listing.extend(format!("R100\0{long}{i:02}\0n{i:02}.txt\0").bytes());
+            selection.extend(format!("n{i:02}.txt\0").bytes());
+        }
+        listing.extend(b"R100\0short.txt\0n99.txt\0");
+        selection.extend(b"n99.txt\0");
+        let budget = 10_000;
+        let (specs, paired) = path_diff_specs("n", &selection, &listing, budget);
+        let own = quoted_arg_bytes(":(literal)n");
+        let partner = quoted_arg_bytes(&format!(":(literal){long}00"));
+        let short = quoted_arg_bytes(":(literal)short.txt");
+        let fit = (budget - own - short) / partner;
+        assert!(fit < 20);
+        assert_eq!(specs.len(), 1 + fit + 1, "{:?}", specs.len());
+        assert_eq!(
+            specs.last().map(String::as_str),
+            Some(":(literal)short.txt")
+        );
+        assert!(!paired);
+        let used: usize = specs.iter().map(|s| quoted_arg_bytes(s)).sum();
+        assert!(used <= budget);
+    }
+
+    /// At the edge: a budget that exactly holds the request and its partner (with
+    /// the partner's exclusion) takes them, one byte less leaves the partner out.
+    #[test]
+    fn path_diff_specs_fill_the_budget_to_the_byte() {
+        let renamed = b"R100\0old.txt\0new.txt\0";
+        let exact = quoted_arg_bytes(":(literal)old.txt") + quoted_arg_bytes(":(literal)new.txt");
+        assert_eq!(
+            path_diff_specs("old.txt", b"old.txt\0", renamed, exact),
+            (
+                vec![
+                    ":(literal)old.txt".to_string(),
+                    ":(literal)new.txt".to_string()
+                ],
+                true
+            )
+        );
+        assert_eq!(
+            path_diff_specs("old.txt", b"old.txt\0", renamed, exact - 1),
+            (vec![":(literal)old.txt".to_string()], false)
+        );
+        let swap = b"R100\0d\0dnew.txt\0A\0d/child.txt\0";
+        let with_exclusion = quoted_arg_bytes(":(literal)dnew.txt")
+            + quoted_arg_bytes(":(literal)d")
+            + quoted_arg_bytes(":(exclude,literal)d/child.txt");
+        assert!(path_diff_specs("dnew.txt", b"dnew.txt\0", swap, with_exclusion).1);
+        assert_eq!(
+            path_diff_specs("dnew.txt", b"dnew.txt\0", swap, with_exclusion - 1),
+            (vec![":(literal)dnew.txt".to_string()], false)
+        );
+        // A request whose own spec passes the budget takes no partner.
+        assert_eq!(
+            path_diff_specs("old.txt", b"old.txt\0", renamed, 0),
+            (vec![":(literal)old.txt".to_string()], false)
+        );
+        assert!(path_diff_specs("a.txt", b"a.txt\0", b"M\0a.txt\0", 0).1);
+    }
+
+    /// Every rename with both sides nameable joins; a left-out one says so.
+    #[test]
+    fn path_diff_specs_report_whether_every_partner_joined() {
+        let renamed = b"R100\0old.txt\0new.txt\0";
+        assert!(path_diff_specs("old.txt", b"old.txt\0", renamed, CONTENT_ARGV_BUDGET_BYTES).1);
+        let unnamed = b"R100\0old.txt\0n\xff.txt\0";
+        assert!(!path_diff_specs("old.txt", b"old.txt\0", unnamed, CONTENT_ARGV_BUDGET_BYTES).1);
+        let backslash = b"R100\0old\\name\0new.txt\0M\0old/name\0";
+        let (specs, paired) = path_diff_specs(
+            "new.txt",
+            b"new.txt\0",
+            backslash,
+            CONTENT_ARGV_BUDGET_BYTES,
+        );
+        assert_eq!(paired, !cfg!(windows));
+        assert_eq!(specs.len(), if cfg!(windows) { 1 } else { 2 }, "{specs:?}");
+        // An exclusion named with a backslash leaves its partner out on Windows too.
+        let excluded = b"R100\0d\0dnew.txt\0A\0d/c\\hild.txt\0";
+        let (specs, paired) = path_diff_specs(
+            "dnew.txt",
+            b"dnew.txt\0",
+            excluded,
+            CONTENT_ARGV_BUDGET_BYTES,
+        );
+        assert_eq!(paired, !cfg!(windows));
+        assert_eq!(specs.len(), if cfg!(windows) { 1 } else { 3 }, "{specs:?}");
+    }
+
+    /// Tens of thousands of rows: the selected files, renames into the request from
+    /// outside it, and a swapped folder whose many children each need an exclusion.
+    #[test]
+    fn path_diff_specs_answer_a_large_listing() {
+        let mut listing = Vec::new();
+        let mut selection = Vec::new();
+        for i in 0..30_000 {
+            listing.extend(format!("M\0big/f{i:05}\0").bytes());
+            selection.extend(format!("big/f{i:05}\0").bytes());
+        }
+        for i in 0..10_000 {
+            listing.extend(format!("R100\0o/r{i:05}\0big/r{i:05}\0").bytes());
+            selection.extend(format!("big/r{i:05}\0").bytes());
+        }
+        listing.extend(b"R100\0p\0big/swap\0");
+        selection.extend(b"big/swap\0");
+        for i in 0..20_000 {
+            listing.extend(format!("A\0p/c{i:05}\0").bytes());
+        }
+        let budget = CONTENT_ARGV_BUDGET_BYTES;
+        let (specs, paired) = path_diff_specs("big", &selection, &listing, budget);
+        assert!(!paired);
+        let own = quoted_arg_bytes(":(literal)big");
+        let partner = quoted_arg_bytes(":(literal)o/r00000");
+        let fit = (budget - own) / partner;
+        assert_eq!(specs.len(), 1 + fit, "{}", specs.len());
+        for (i, spec) in specs[1..].iter().enumerate() {
+            assert_eq!(spec, &format!(":(literal)o/r{i:05}"));
+        }
+        // With room, the swapped folder joins with one exclusion per child.
+        let (specs, _) = path_diff_specs("big/swap", b"big/swap\0", &listing, usize::MAX);
+        assert_eq!(specs.len(), 2 + 20_000);
+        assert_eq!(specs[1], ":(literal)p");
+        assert_eq!(specs[2], ":(exclude,literal)p/c00000");
+    }
+
+    use crate::git::diff::assert_ambiguous_without_separator as assert_ambiguous;
+
+    const MAIN: &str = "refs/heads/main";
+    const FEAT: &str = "refs/heads/feat";
+
+    /// `main` holds `a.txt`, `old.txt`, `grep.txt` and the tracked folder `release/`;
+    /// branch `release` stays there. `feat` adds `added.txt`, changes `a.txt` and
+    /// renames `old.txt` to `new.txt`. Untracked files sit at the exact paths the
+    /// two-dot and three-dot ranges spell and at a root `HEAD`.
+    async fn range_repo(prefix: &str) -> (tempfile::TempDir, String) {
+        let tmp = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+        let root = tmp.path();
+        let repo = root.to_string_lossy().into_owned();
+        let write = |rel: &str, text: &str| {
+            let file = root.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "t@t.local"],
+            vec!["config", "user.name", "T"],
+            vec!["config", "core.autocrlf", "false"],
+            vec!["config", "commit.gpgSign", "false"],
+        ] {
+            run(&repo, &args).await;
+        }
+        write("a.txt", "a1\n");
+        write("old.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n");
+        write("grep.txt", "needle\n");
+        write("release/notes.txt", "n\n");
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "base"]).await;
+        run(&repo, &["branch", "release"]).await;
+        run(&repo, &["checkout", "-qb", "feat"]).await;
+        write("a.txt", "a2\n");
+        write("added.txt", "added\n");
+        run(&repo, &["mv", "old.txt", "new.txt"]).await;
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "feat"]).await;
+        run(&repo, &["checkout", "-q", "main"]).await;
+        for rel in [
+            format!("{MAIN}..{FEAT}"),
+            format!("{FEAT}..{MAIN}"),
+            format!("{MAIN}...{FEAT}"),
+            "HEAD".to_string(),
+        ] {
+            write(&rel, "planted\n");
+        }
+        (tmp, repo)
+    }
+
+    #[tokio::test]
+    async fn refs_path_diff_reads_a_branch_named_like_a_folder() {
+        let (_tmp, repo) = range_repo("gd-sep-refs-path-").await;
+        assert_ambiguous(
+            &repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--name-status",
+                "-z",
+                "release",
+                FEAT,
+            ],
+        )
+        .await;
+        for path in ["new.txt", "old.txt"] {
+            let out = refs_path_diff(&repo, &["release", FEAT], path)
+                .await
+                .unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(
+                text.contains("rename from old.txt\nrename to new.txt\n"),
+                "{path}: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_file_diff_reads_a_range_named_like_a_file() {
+        let (_tmp, repo) = range_repo("gd-sep-branch-file-").await;
+        let range = format!("{MAIN}...{FEAT}");
+        assert_ambiguous(
+            &repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--name-status",
+                "-z",
+                range.as_str(),
+            ],
+        )
+        .await;
+        let d = git_branch_file_diff(
+            repo.clone(),
+            MAIN.into(),
+            FEAT.into(),
+            "added.txt".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(d.text.contains("+added"), "{}", d.text);
+    }
+
+    #[tokio::test]
+    async fn branch_diff_reads_a_range_named_like_a_file() {
+        let (_tmp, repo) = range_repo("gd-sep-branch-diff-").await;
+        let range = format!("{MAIN}...{FEAT}");
+        assert_ambiguous(&repo, &["diff", "--no-ext-diff", "--no-color", &range]).await;
+        let d = git_branch_diff(repo.clone(), MAIN.into(), FEAT.into(), None, None)
             .await
             .unwrap();
-        assert!(!shows_deleted_file(&paired));
+        assert!(d.text.contains("+added"), "{}", d.text);
+        assert_eq!(d.files.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn branch_ahead_count_reads_a_range_named_like_a_file() {
+        let (_tmp, repo) = range_repo("gd-sep-ahead-").await;
+        let range = format!("{MAIN}..{FEAT}");
+        assert_ambiguous(&repo, &["rev-list", "--count", &range]).await;
+        assert_eq!(branch_ahead_count_core(&repo, MAIN, FEAT).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn branch_diff_files_reads_a_range_named_like_a_file() {
+        let (_tmp, repo) = range_repo("gd-sep-diff-files-").await;
+        let range = format!("{MAIN}...{FEAT}");
+        assert_ambiguous(&repo, &["diff", "--no-ext-diff", "--raw", "-z", &range]).await;
+        let files = git_branch_diff_files(repo.clone(), MAIN.into(), FEAT.into())
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn diff_between_refs_reads_a_range_named_like_a_file() {
+        let (_tmp, repo) = range_repo("gd-sep-between-").await;
+        let range = format!("{MAIN}..{FEAT}");
+        assert_ambiguous(&repo, &["diff", "--no-ext-diff", "--no-color", &range]).await;
+        assert_ambiguous(&repo, &["diff", "--numstat", "-z", &range]).await;
+        let d = git_diff_between_refs(repo.clone(), MAIN.into(), FEAT.into(), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(d.reason, DeltaReason::Ok));
+        assert!(d.text.contains("+added"), "{}", d.text);
+        assert_eq!(d.files.len(), 3);
+    }
+
+    /// `git log` reads a range that is also a path without a separator (measured, git
+    /// 2.51.1.windows.1: exit 0 where `rev-list` and `diff` exit 128), so this read
+    /// has no red control; the test pins that it still answers.
+    #[tokio::test]
+    async fn compare_branches_reads_a_range_named_like_a_file() {
+        let (_tmp, repo) = range_repo("gd-sep-compare-").await;
+        let bare = run_git_raw(
+            Some(&repo),
+            &["log", "--oneline", &format!("{MAIN}..{FEAT}")],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bare.code, 0, "{}", bare.stderr);
+        let c = git_compare_branches(repo.clone(), MAIN.into(), FEAT.into())
+            .await
+            .unwrap();
+        assert_eq!((c.ahead.len(), c.behind.len()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn grep_at_ref_reads_a_rev_named_like_a_file() {
+        let (_tmp, repo) = range_repo("gd-sep-grep-").await;
+        assert_ambiguous(
+            &repo,
+            &[
+                "grep",
+                "-I",
+                "-n",
+                "-F",
+                "--no-color",
+                "-e",
+                "needle",
+                "HEAD",
+            ],
+        )
+        .await;
+        let hits = git_grep_at_ref(repo.clone(), "needle".into(), "HEAD".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(hits, "grep.txt:1:needle");
     }
 }

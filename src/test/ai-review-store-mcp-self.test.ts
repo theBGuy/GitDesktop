@@ -13,6 +13,7 @@ import {
 } from "@/lib/git/api";
 import type { PrDetails } from "@/lib/git/types";
 import {
+  cancelReview,
   type ReviewContext,
   type ReviewTarget,
   resetReview,
@@ -403,4 +404,64 @@ describe("a panel review of a forge diff that may be cut at the read limit", () 
       }
     },
   );
+});
+
+describe("a local pull request review stopped during its fork-point read", () => {
+  it("a cancel during the fork-point read frees the lane", async () => {
+    const answers: Array<() => void> = [];
+    vi.mocked(gitMergeBase).mockReset();
+    vi.mocked(gitMergeBase).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answers.push(() =>
+            resolve({ mergeBase: FORK, compareRev: "refs/heads/feature" }),
+          );
+        }),
+    );
+    const ai = {
+      provider: "claude-cli",
+      model: "",
+      cliRepoAware: true,
+    } as AiSettings;
+    /** The run's phase, read from a hook unmounted once read. */
+    const phaseOf = (t: ReviewTarget) => {
+      const { result, unmount } = renderHook(() => useReviewRun(t));
+      const { phase } = result.current;
+      unmount();
+      return phase;
+    };
+    // More reviews than the local lane's largest cap, so one always waits.
+    const targets = Array.from({ length: 9 }, (_, i) => ({
+      ...localTarget,
+      ref: `local-pr-lane-${i + 1}`,
+    }));
+    const runs: Promise<void>[] = [];
+    try {
+      for (const t of targets) {
+        resetReview(reviewKey(t));
+        runs.push(startReview(t, "t", ai, "general", localContext));
+      }
+      await vi.waitFor(() => {
+        const running = targets.filter((t) => phaseOf(t) === "running");
+        expect(running.length).toBeGreaterThan(0);
+        expect(gitMergeBase).toHaveBeenCalledTimes(running.length);
+      });
+      const queued = targets.filter((t) => phaseOf(t) === "queued");
+      expect(queued.length).toBeGreaterThan(0);
+      const waiting = vi.mocked(gitMergeBase).mock.calls.length;
+      cancelReview(reviewKey(targets[0]));
+      await vi.waitFor(() => {
+        expect(phaseOf(queued[0])).toBe("running");
+        expect(gitMergeBase).toHaveBeenCalledTimes(waiting + 1);
+      });
+      // No fork-point read has answered yet, the cancelled run's included.
+      expect(answers).toHaveLength(waiting + 1);
+    } finally {
+      for (const t of targets) cancelReview(reviewKey(t));
+      for (const answer of answers) answer();
+      await Promise.all(runs);
+      for (const t of targets) resetReview(reviewKey(t));
+      vi.mocked(gitMergeBase).mockReset();
+    }
+  });
 });

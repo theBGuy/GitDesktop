@@ -12,14 +12,13 @@ import {
 } from "@/lib/git/api";
 import {
   DIFF_SECTION_BOUNDARY,
-  sectionFilePath,
-  sectionOldPath,
-  unescapeCQuoted,
+  resolveRequestedPath,
+  sectionNames,
 } from "@/lib/git/diff-split";
 import type { CommitSummary } from "@/lib/git/types";
 import { errorMessage } from "@/lib/tauri/invoke";
 import { reachedForgeReadLimit } from "./forge-diff-limit";
-import { headerExactName, safeSlice } from "./truncate";
+import { safeSlice } from "./truncate";
 import type { PromptProvider } from "./types";
 
 /** Context a review tool loop needs to read the PR at its head ref. */
@@ -129,7 +128,7 @@ const READ_FILE_BASE64_MAX = 1_400_000;
 const PR_DIFF_PATH_REFUSAL =
   "path must name a file in this pull request's diff";
 const PR_DIFF_PATH_MISSING =
-  "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path exactly as the diff names it (either side of a rename); get_pull_request lists the changed files.";
+  "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path as get_pull_request lists it (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the only form for a file whose own name is a fully quoted string or blank.";
 const PR_DIFF_PATH_MISSING_CUT =
   "No section of the diff GitDesktop read for this pull request names {path}, but that diff reached GitDesktop's 2,000,000-byte read limit, so the file's changes may lie past where it was cut. get_pull_request lists the changed files.";
 const PR_DIFF_PATH_CUT_TAIL =
@@ -142,29 +141,17 @@ export function isRefusedPrDiffPath(path: string): boolean {
   return /^[ \t\n\r\v\f]*$/.test(path);
 }
 
-/** Whether a diff part's decoded new or old name is `path`. */
-function partDecodesTo(part: string, path: string): boolean {
-  return sectionFilePath(part) === path || sectionOldPath(part) === path;
-}
-
-/** Whether a diff part's exact header name (escapes left encoded, the spelling
- *  the review prompt's truncation markers print) is `path`. */
-function partHeaderNames(part: string, path: string): boolean {
-  // The first line as split on `\n`, the whole part when it has none.
-  const firstLine = part.split("\n", 1)[0] ?? "";
-  return headerExactName(firstLine) === path;
-}
-
-/** The indices of the parts that name `path`, in diff order. Decoded names
- *  across the whole diff win; the exact header name answers only when no part
- *  decodes to `path`, so an encoded alias never shadows or crowds out a real
- *  match under the cap. KEEP IN SYNC with `matching_parts` in read_forge.rs. */
+/** The indices of the parts whose file or old name is the resolved `path`, in
+ *  diff order; an empty resolved name matches nothing. KEEP IN SYNC with
+ *  `matching_parts` in read_forge.rs. */
 function matchingParts(parts: string[], path: string): number[] {
-  if (path === "") return [];
+  const name = resolveRequestedPath(path);
+  if (name === "") return [];
   const indices = parts.map((_, i) => i);
-  const decoded = indices.filter((i) => partDecodesTo(parts[i], path));
-  if (decoded.length > 0) return decoded;
-  return indices.filter((i) => partHeaderNames(parts[i], path));
+  return indices.filter((i) => {
+    const { file, old } = sectionNames(parts[i]);
+    return file === name || old === name;
+  });
 }
 
 /** The parts of `diff` that name `path`, in diff order, each exactly as split
@@ -218,14 +205,19 @@ export function refusedDiffRefsPath(path: string): string | null {
   return null;
 }
 
-/** The git C-quote spelling of `path` decoded (the spelling the review prompt's
- *  truncation markers print), when a second read may try it: the path holds a
- *  backslash, and its decoding differs from it and holds no NUL, which no argv
- *  can carry. Mirrors `marker_spelling_retry` in read_git.rs. */
-function markerSpellingRetry(path: string): string | null {
-  if (!path.includes("\\")) return null;
-  const decoded = unescapeCQuoted(path);
-  return decoded !== path && !decoded.includes("\0") ? decoded : null;
+/** The name `diff_refs` reads for `path`, or why it refuses: the request as
+ *  sent is refused first, then its resolved name when resolving changed it, since
+ *  the decoded text is new model-derived argv input. Mirrors
+ *  `resolved_refs_diff_path` in read_git.rs. KEEP IN SYNC. */
+function resolvedDiffRefsPath(
+  path: string,
+): { path: string } | { refusal: string } {
+  const refused = refusedDiffRefsPath(path);
+  if (refused) return { refusal: refused };
+  const resolved = resolveRequestedPath(path);
+  const refusedResolved =
+    resolved === path ? null : refusedDiffRefsPath(resolved);
+  return refusedResolved ? { refusal: refusedResolved } : { path: resolved };
 }
 
 /**
@@ -387,37 +379,23 @@ export function buildReviewTools(ctx: ReviewToolContext): ToolSet {
       execute: async ({ from, to, path }, { abortSignal }) => {
         try {
           if (abortSignal?.aborted) return "Error: cancelled";
+          let readPath: string | undefined;
           if (path !== undefined) {
-            const refused = refusedDiffRefsPath(path);
-            if (refused) return `Error: ${refused}`;
+            const resolved = resolvedDiffRefsPath(path);
+            if ("refusal" in resolved) return `Error: ${resolved.refusal}`;
+            readPath = resolved.path;
           }
-          let delta = await gitDiffBetweenRefs(
+          const delta = await gitDiffBetweenRefs(
             ctx.repoPath,
             from,
             to,
             FORGE_DIFF_CAP,
-            path,
+            readPath,
           );
-          if (path !== undefined && delta.reason === "ok" && !delta.text) {
-            // One more read with the marker spelling decoded; the decoded text
-            // is new model-derived argv input, so it is refused again first.
-            const decoded = markerSpellingRetry(path);
-            if (decoded !== null) {
-              const refused = refusedDiffRefsPath(decoded);
-              if (refused) return `Error: ${refused}`;
-              if (abortSignal?.aborted) return "Error: cancelled";
-              delta = await gitDiffBetweenRefs(
-                ctx.repoPath,
-                from,
-                to,
-                FORGE_DIFF_CAP,
-                decoded,
-              );
-            }
-            if (delta.reason === "ok" && !delta.text)
-              // A replacer function, so a `$` in the model's path stays literal.
-              return REFS_DIFF_PATH_MISSING.replace("{path}", () => path);
-          }
+          if (path !== undefined && delta.reason === "ok" && !delta.text)
+            // The path as sent; a replacer function, so a `$` in it stays
+            // literal.
+            return REFS_DIFF_PATH_MISSING.replace("{path}", () => path);
           if (delta.reason !== "ok" && !delta.text.trim())
             return `No diff available (${delta.reason}).`;
           let out = delta.text || "(no textual changes)";
@@ -438,7 +416,10 @@ export function buildReviewTools(ctx: ReviewToolContext): ToolSet {
       description:
         "The unified diff of this pull request from the forge, from its start " +
         "up to this tool's size cap. Pass `path` (a changed file's " +
-        "repo-relative path as the diff names it, either side of a rename) to " +
+        "repo-relative path, either side of a rename; git's quoted form of " +
+        "the path works, quotes kept and the a/ or b/ prefix dropped, and is " +
+        "the only form for a file whose own name is a fully quoted string or " +
+        "blank) to " +
         "get only that file's part, up to the same cap: use it for a file the " +
         "review prompt cut or left out.",
       inputSchema: z.object({
@@ -446,8 +427,11 @@ export function buildReviewTools(ctx: ReviewToolContext): ToolSet {
           .string()
           .optional()
           .describe(
-            "A changed file's repo-relative path, as the diff names it " +
-              "(either side of a rename). Omit it for the whole diff from its start.",
+            "A changed file's repo-relative path (either side of a rename), " +
+              "plain or in git's quoted form of the path itself, with its quotes " +
+              "and without the a/ or b/ prefix; a file whose own name is a fully " +
+              "quoted string, or blank, takes the quoted form, as the diff's " +
+              "markers spell it. Omit it for the whole diff from its start.",
           ),
       }),
       execute: async ({ path }, { abortSignal }) => {

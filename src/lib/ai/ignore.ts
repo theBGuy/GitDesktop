@@ -124,11 +124,13 @@ export function unreadableNameCount(filtered: {
   return filtered.unreadableFiles - filtered.unkeyableSections;
 }
 
-/** Why filtering emptied a diff: `withheld` when sections couldn't be checked
- *  against active patterns; otherwise by the hidden names' causes —
- *  `excluded` (the user's patterns), `unreadable-names` (names that aren't
- *  readable text), or `unreadable-and-excluded` (both). */
+/** Why filtering emptied a diff: `cut` when the diff reached the read limit;
+ *  `withheld` when sections couldn't be checked against active patterns;
+ *  otherwise by the hidden names' causes — `excluded` (the user's patterns),
+ *  `unreadable-names` (names that aren't readable text), or
+ *  `unreadable-and-excluded` (both). */
 export type EmptyDiffCause =
+  | "cut"
   | "excluded"
   | "withheld"
   | "unreadable-names"
@@ -141,12 +143,18 @@ const EMPTY_CAUSE_BY_HIDDEN: Record<HiddenCause, EmptyDiffCause> = {
 };
 
 /** The cause to name for a `filterDiffByAiIgnore` result whose text came back
- *  empty; null when nothing was hidden at all. */
-export function emptyDiffCause(filtered: {
-  excludedFiles: number;
-  unreadableFiles: number;
-  unkeyableSections: number;
-}): EmptyDiffCause | null {
+ *  empty; null when nothing was hidden at all. A cut diff's text is only the
+ *  part within the read limit, so it is always `cut`: no cause that speaks for
+ *  the whole diff may be named for it. */
+export function emptyDiffCause(
+  filtered: {
+    excludedFiles: number;
+    unreadableFiles: number;
+    unkeyableSections: number;
+  },
+  truncated: boolean,
+): EmptyDiffCause | null {
+  if (truncated) return "cut";
   if (filtered.unkeyableSections > 0) return "withheld";
   const cause = hiddenCause(
     filtered.excludedFiles,

@@ -2470,33 +2470,66 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **PR diff by file** — both `pull_request_diff` tools (the HTTP one in
   `src/lib/ai/review-tools.ts`, the MCP one in
   `src-tauri/src/mcp_server/read_forge.rs`) take an optional `path` and return
-  the sections it matches, deciding in one split of the diff (`matchingParts` /
-  `matching_parts`): every part whose decoded new path (`sectionFilePath`) or
-  decoded old path (`sectionOldPath`, `src/lib/git/diff-split.ts`) equals
-  `path`; only when none does, the parts whose header name equals it, read by
-  `headerExactName` (truncate.ts; Rust `header_exact_name`, generate.rs). It
-  reads the `diff --git` line after git's `git_header_name` arms (apply.c),
-  tried here in this order: equal bare names, a quoted new side, a quoted old
-  side; escapes stay encoded. Its label twin `headerNewPath` /
-  `header_new_path` adds a last arm for a header git names no file for (the
-  text after its last ` b/`) and never answers a lookup. A section's label in
-  both splitters (`splitIntoFileSections` / `split_into_file_sections`), which
-  the truncation markers, the omitted-file list and the low-value filter read,
-  is the exact name, else the section's decoded new name (its `+++ b/` line,
-  else its `rename to` / `copy to` line), else that last arm, else the header
-  line. Both `diff_refs` tools take an optional `path` too:
-  `refusedDiffRefsPath` / `refused_refs_diff_path` (git/compare.rs) refuse it
-  before any IPC or git call, and `refs_path_diff` (same file, behind the MCP
-  tool and the `git_diff_between_refs` command) returns that file's diff as a
-  literal pathspec after `--`, either side of a rename (an old side re-pairs on
-  its destination), a directory's changed files for a directory. On a miss, a
-  `path` holding a backslash is decoded as git's C-quoted spelling (the one the
-  markers print) at the tool layer, never in `crate::git`, re-run through the
-  refusal predicate and read once more. Both suites read one case file
-  (`src-tauri/src/mcp_server/pr_diff_path_cases.json`, keys including `diff`
-  and its `cases`, `oversized`, `headerNames` and `diffRefs`), so a change to a
-  decoder, a header name or the refusal set moves its twin and that file in the
-  same change.
+  the sections it matches, deciding in one split of the diff (`matchingParts`
+  / `matching_parts`). One naming rule serves labels and lookups, so the file
+  a marker names is the file a lookup returns. A section's names are
+  `sectionNames` / `section_names` (`src/lib/git/diff-split.ts`,
+  `src-tauri/src/mcp_server/read_forge.rs`): its decoded new name
+  (`sectionFilePath`: its `+++ b/` line, else its `rename to` / `copy to`
+  line, else its header) and its decoded old name (`sectionOldPath`). Both
+  splitters (`splitIntoFileSections` / `split_into_file_sections`) carry its
+  label (`markerLabel` / `marker_label`) into the budgeters' truncation
+  markers (and truncate.ts's omitted-file list; the Rust recipes list no
+  omitted files). The label is the new name, else the old one, else the header
+  line: printed raw, or in git's C-quoted form (`quoteCStyle` / `c_quote`, the
+  `core.quotePath=false` shape) when the name begins with `"`, holds a C0
+  control or DEL, or is blank (only space, TAB, LF, CR, VT or FF), so a raw
+  label is never read as a quoted request or a refused one. A file whose own
+  name is a fully quoted string, or blank, is requested only in that quoted
+  form, and the tools' path parameter, tool description and missing text say
+  so in both twins and the case file. The low-value filter reads the decoded
+  name. A request resolves through `resolveRequestedPath` /
+  `resolve_requested_path`: a fully quoted request that `decodeQuotedPath` /
+  `strict_unquote` decodes under git's strict `unquote_c_style` escape set to
+  UTF-8 without a NUL becomes that name, and anything else is matched
+  literally; a part matches when its new or old name equals the resolved
+  request, an empty one matches nothing, and a miss names the request as sent.
+  There is no header alias and no retry. The permissive `unescapeCQuoted` /
+  `unescape_c_quoted` stays for diff text only. Both `diff_refs` tools take an
+  optional `path` too: `refusedDiffRefsPath` / `refused_refs_diff_path`
+  (git/compare.rs) refuse it before any IPC or git call, the tool layer
+  refuses its resolved name again when resolving changed it, and reads once.
+  `refs_path_diff` (in the same file, behind the MCP tool and the
+  `git_diff_between_refs` command) takes the resolved path and single
+  revisions, peels each revision to its commit id first (`commit_ids`, one
+  `rev-parse` each; when one names no commit, all pass as given), so its reads
+  see the same commits however a ref moves, and then runs up to three reads,
+  each ending its revisions with `--`: a selection listing that asks git which
+  changed paths the literal pathspec selects (an empty one ends the call
+  there, after the id reads and this read), a full `--name-status -z -M`
+  listing for the rename pairs (a pathspec limits the diff before rename
+  detection, so one read can't do both), and the content read over
+  `path_diff_specs`: the request's own pathspec, the out-of-selection side of
+  each rename it touches (its partner), and an `:(exclude,literal)` spec for
+  every other changed path under a partner, one neither selected nor a
+  partner, so a file-and-folder swap adds no unrequested file. A partner is
+  left out when a name it needs is not UTF-8 or, on Windows, holds a
+  backslash; when an exclusion would hide a selected path or a partner; or
+  when its specs would take the content read's whole argument list past
+  `CONTENT_ARGV_BUDGET_BYTES` (each argument, the fixed options and revision
+  ids included, counted by `quoted_arg_bytes` at its worst-case Windows
+  quoting, under the command-line limit with a margin). When any partner is
+  left out, the content read takes `--no-renames`, so every rename in that
+  answer comes back unpaired rather than paired by git over the narrowed set.
+  On Windows git reads a backslash in a pathspec as a separator, so a request
+  naming a backslash-named file selects nothing there and a folder request
+  still returns it (a recorded limit; the comment sits at the read). Both
+  suites read one case file
+  (`src-tauri/src/mcp_server/pr_diff_path_cases.json`, keys including `diff`,
+  `sections`, `lookups`, `requests`, `generated`, `oversized` and `diffRefs`;
+  `generated` is real git output that a Rust test checks against a repository
+  built by fast-import), so a change to a decoder, a label or the refusal set
+  moves its twin and that file in the same change.
 - **Per-agent capabilities** — a new difference between agents is gated on a
   capability `Record` in `src/lib/ai/agent-capabilities.ts`, total over
   `AgentKind`, in place of a list of agent names or a `!== "codex"` test (the
@@ -2953,6 +2986,22 @@ one grep away on the named symbol. Grows via Conventions-sync.
   Anything else, including `--quiet`, `--exit-code`, `--binary` and patch
   flags, needs `--no-ext-diff`; `--ext-diff` is refused before `--` in any
   argv-shaped group (guard: check-rust-invariants check K).
+- **A read that takes a typed revision ends its revisions with `--`:** a
+  revision that is also a file or folder name is otherwise ambiguous, and git
+  exits 128. Converted so far: the diff tools' reads and the two helpers below
+  with their callers; a crate census is in the backlog. An argv array handed
+  to `diff_with_rename_pairing` (git/diff.rs) or `filtered_diff`
+  (git/ai_ignore.rs) carries options and revisions only, never `--`: the
+  function ends the revisions once and a `debug_assert!` refuses an array that
+  holds one, since a second `--` is a pathspec named `--`, which selects a
+  real file named `--` when one exists and nothing otherwise. A new direct
+  read that takes such a revision ends with `--` itself. Reads elsewhere that
+  take a commit id, a full ref name or an `a...b` range of those are not yet
+  converted (a backlog census, since only a file named like the whole argument
+  trips them). Exceptions, not a complete list: `rev-parse`, `merge-base` and
+  `cat-file -e` answer beside a same-named path, and an object-name read
+  (`show <rev>:<path>`) stays bare, where `--` turns git's missing-path answer
+  into a bad-revision one.
 - **Merges into a checkout check for ignored files first:** git's merge
   default silently replaces an ignored file the incoming side tracks, and
   merge-ort ignores `--no-overwrite-ignore` on 3-way merges (measured, git
