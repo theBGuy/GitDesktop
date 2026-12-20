@@ -809,9 +809,7 @@ function verdictRank(answer: api.BranchContentMerged | null): number {
 /** Why an open's check is off: the backend's reason, no resolvable default
  *  branch, or a failed base read. */
 export type ContentCheckOffReason =
-  | api.ContentCheckOff
-  | "noDefaultBranch"
-  | "baseFailed";
+  api.ContentCheckOff | "noDefaultBranch" | "baseFailed";
 
 interface LatchedBaseRead {
   base: api.ContentCheckBase | null;

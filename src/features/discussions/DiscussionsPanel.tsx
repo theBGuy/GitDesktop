@@ -63,12 +63,7 @@ const DISCUSSION_SKELETON_ROWS = 3;
 
 /** What the forge and meta probes draw in place of the list, ahead of it. */
 type ProbeArm =
-  | "skeleton"
-  | "not-ready"
-  | "unsupported"
-  | "offline"
-  | "error"
-  | "disabled";
+  "skeleton" | "not-ready" | "unsupported" | "offline" | "error" | "disabled";
 
 export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
   const gh = useForgeStatus(repoPath);

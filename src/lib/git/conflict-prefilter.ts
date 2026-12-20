@@ -21,18 +21,12 @@ export type ConflictBlockReason =
  *  the display cap, a submodule conflict (no text to merge), a symbolic link
  *  itself, or reached through a link. */
 export type ConflictRefusal =
-  | "binary"
-  | "tooLarge"
-  | "submodule"
-  | "linkedLeaf"
-  | "linkedPath";
+  "binary" | "tooLarge" | "submodule" | "linkedLeaf" | "linkedPath";
 
 /** Why "Resolve all with AI" leaves a file out of its walk. `resolved` and the
  *  refusals are the prefilter's own reasons, never part of the blocked gate. */
 export type ConflictSkipReason =
-  | ConflictBlockReason
-  | ConflictRefusal
-  | "resolved";
+  ConflictBlockReason | ConflictRefusal | "resolved";
 
 // Twins of conflict.rs's RESOLVE_TOO_LARGE_REFUSAL and RESOLVE_BINARY_REFUSAL,
 // and of the path-gate sentence closing on ops.rs's DISCARD_LINKED;

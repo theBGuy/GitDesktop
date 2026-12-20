@@ -77,9 +77,7 @@ interface Pane {
  *  read, or still pending. A failure with bytes already loaded keeps showing
  *  them. */
 type SideRead =
-  | { bytes: FileBytes | null }
-  | { error: SideError }
-  | { pending: true };
+  { bytes: FileBytes | null } | { error: SideError } | { pending: true };
 
 function sideRead(
   read: {

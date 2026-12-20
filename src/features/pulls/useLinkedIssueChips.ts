@@ -99,8 +99,7 @@ export function splitBodyRefBlock(
   // Each block line captured bottom-to-top, tagged by kind so the inactive ones
   // can be re-appended in original (top-to-bottom) order.
   type BlockLine =
-    | { kind: "native"; ref: BodyRef }
-    | { kind: "jira"; key: string };
+    { kind: "native"; ref: BodyRef } | { kind: "jira"; key: string };
   const block: BlockLine[] = [];
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];

@@ -152,11 +152,7 @@ export function changesSince(
  *  other content is ready over the build on screen, and waits for the step that
  *  keeps the reader's line; an editor open in the diff holds that step. */
 export type ContentUpgradeDecision =
-  | "pending"
-  | "hunk-only"
-  | "build"
-  | "keep"
-  | "release";
+  "pending" | "hunk-only" | "build" | "keep" | "release";
 
 export interface ContentUpgradeInputs {
   /** The whole-file reads come from a forge, never this clone's objects. */

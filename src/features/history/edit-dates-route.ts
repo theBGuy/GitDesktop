@@ -10,12 +10,7 @@
  *  settles, or the row isn't in the loaded log; `refreshing`: the log and the
  *  unpushed count disagree. */
 export type EditDatesHold =
-  | "op"
-  | "unresolved"
-  | "head-sync"
-  | "refreshing"
-  | "pushed"
-  | "out-of-range";
+  "op" | "unresolved" | "head-sync" | "refreshing" | "pushed" | "out-of-range";
 
 /** The menu-row reason for unmerged entries, shared by Undo and Edit dates. */
 export const RESOLVE_CONFLICTS_HINT = " (resolve the conflicts first)";

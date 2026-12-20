@@ -4,10 +4,7 @@ import { invoke } from "@/lib/tauri/invoke";
 /** Why the backend returned no bytes for a GitHub-hosted image. A kind only:
  *  the backend never ships a message, so no text can carry a credential. */
 export type HostedImageUnavailable =
-  | "refused"
-  | "signedOut"
-  | "missing"
-  | "failed";
+  "refused" | "signedOut" | "missing" | "failed";
 
 /** Exactly one field is non-null. `bytes.base64` is set only beside a sniffed
  *  raster `mime`; a refused preview keeps `tooLarge`/`size` as its reason. */

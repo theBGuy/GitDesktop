@@ -631,8 +631,7 @@ export function sweepOtherOwners(surface: AttachmentSurface, owner: object) {
 /** Where a render may take staged images from: one draft's live entry (the
  *  editor's Preview), or one post's own images (its optimistic row). */
 export type StagedImageSource =
-  | { draftKey: string; owner: object }
-  | { postToken: string };
+  { draftKey: string; owner: object } | { postToken: string };
 
 /** The posting entry, live or parked, whose post minted `token`. */
 function inFlightEntry(token: string): DraftEntry | undefined {

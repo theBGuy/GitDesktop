@@ -7,8 +7,7 @@ import type { MermaidPalette } from "./markdown-mermaid-palette";
 import { type DiagramImage, diagramImageFromSvg } from "./markdown-mermaid-svg";
 
 export type DiagramVerdict =
-  | { state: "drawn"; image: DiagramImage }
-  | { state: "failed" };
+  { state: "drawn"; image: DiagramImage } | { state: "failed" };
 
 /** The answer for a request refused or timed out because a render is stuck:
  *  shown as failed, told apart by identity. Never cached; the engine's

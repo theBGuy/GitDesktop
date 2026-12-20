@@ -8,12 +8,7 @@ import { type RepoTab, useUiStore } from "@/lib/stores/ui";
 /** Semantic tone for a notification's glyph — paired with an icon + word in the
  *  UI so state never rides on color alone (WCAG AA). */
 export type NotificationTone =
-  | "success"
-  | "warning"
-  | "danger"
-  | "info"
-  | "merged"
-  | "neutral";
+  "success" | "warning" | "danger" | "info" | "merged" | "neutral";
 
 /** Every event kind an emitter may push. Closed on the WRITE side only, so a
  *  typo'd kind fails to compile instead of rendering a fallback glyph forever;

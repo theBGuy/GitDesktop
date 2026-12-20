@@ -156,12 +156,7 @@ export const forgePrDeleteReviewComment = (
 
 /** GitHub `ReportedContentClassifiers` reasons for hiding a comment. */
 export type MinimizeReason =
-  | "OFF_TOPIC"
-  | "OUTDATED"
-  | "RESOLVED"
-  | "DUPLICATE"
-  | "SPAM"
-  | "ABUSE";
+  "OFF_TOPIC" | "OUTDATED" | "RESOLVED" | "DUPLICATE" | "SPAM" | "ABUSE";
 
 export const ghPrMinimizeComment = (
   repoPath: string,

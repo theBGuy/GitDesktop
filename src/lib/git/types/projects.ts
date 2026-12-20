@@ -357,11 +357,7 @@ export interface DuplicateViewSource {
 /** The status values GitHub offers a project status update today — the ones this
  *  build can WRITE and names itself. */
 export type ProjectStatusValue =
-  | "INACTIVE"
-  | "ON_TRACK"
-  | "AT_RISK"
-  | "OFF_TRACK"
-  | "COMPLETE";
+  "INACTIVE" | "ON_TRACK" | "AT_RISK" | "OFF_TRACK" | "COMPLETE";
 
 /** One project status update. `status` is GitHub's enum spelling VERBATIM, typed
  *  wide on purpose: null is a real state (an update posted or edited without one),

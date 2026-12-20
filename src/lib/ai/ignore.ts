@@ -129,10 +129,7 @@ export function unreadableNameCount(filtered: {
  *  `excluded` (the user's patterns), `unreadable-names` (names that aren't
  *  readable text), or `unreadable-and-excluded` (both). */
 export type EmptyDiffCause =
-  | "excluded"
-  | "withheld"
-  | "unreadable-names"
-  | "unreadable-and-excluded";
+  "excluded" | "withheld" | "unreadable-names" | "unreadable-and-excluded";
 
 const EMPTY_CAUSE_BY_HIDDEN: Record<HiddenCause, EmptyDiffCause> = {
   patterns: "excluded",

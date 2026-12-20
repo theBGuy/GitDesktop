@@ -97,8 +97,7 @@ function cardValueFor(
  *  drafted does. The hint is a reminder of what they are about to overwrite, never a
  *  seed a write replays back. */
 type FieldHint =
-  | { kind: "agreed"; value: ProjectFieldValue | undefined }
-  | { kind: "mixed" };
+  { kind: "agreed"; value: ProjectFieldValue | undefined } | { kind: "mixed" };
 
 function fieldHint(cards: BoardItem[], def: ProjectFieldDef): FieldHint {
   if (cards.length === 0) return { kind: "agreed", value: undefined };

@@ -216,10 +216,7 @@ export function moreTabRows(
 }
 
 export type SidebarTabGroupId =
-  | "repository"
-  | "collaborate"
-  | "automation"
-  | "code-health";
+  "repository" | "collaborate" | "automation" | "code-health";
 
 /** A fixed group of the side bar and the collapsed bar: ids and labels only,
  *  since icons live in the feature layer (sidebar-tab-icons.ts). */

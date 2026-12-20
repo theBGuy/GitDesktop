@@ -57,8 +57,7 @@ type CloneTab = "github" | "gitlab" | "bitbucket" | "url";
 
 /** A flat, virtualizer-friendly view of the owner-grouped repos. */
 type Row =
-  | { kind: "header"; owner: string }
-  | { kind: "repo"; repo: ForgeRepo };
+  { kind: "header"; owner: string } | { kind: "repo"; repo: ForgeRepo };
 
 const DEFAULTS = { url: "", destination: "", recurseSubmodules: false };
 

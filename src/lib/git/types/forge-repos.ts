@@ -104,12 +104,7 @@ export interface ForgeProviderFeatures {
  *  the separate reviews read (`forge_my_work_reviews`), which has not been
  *  applied yet. */
 export type MyWorkReviewState =
-  | "none"
-  | "requested"
-  | "reviewed"
-  | "notRequested"
-  | "unknown"
-  | "pending";
+  "none" | "requested" | "reviewed" | "notRequested" | "unknown" | "pending";
 
 /** One row of the cross-repo work inbox: the wire shape of `forge_my_work`.
  *  Items come from the provider, not a local repo, so each carries its own

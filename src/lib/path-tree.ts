@@ -153,9 +153,7 @@ export interface TreeRowInfo {
 }
 
 export type TreeArrowStep =
-  | { type: "toggle" }
-  | { type: "move"; index: number }
-  | null;
+  { type: "toggle" } | { type: "move"; index: number } | null;
 
 /**
  * Left/Right over a flattened tree's nav rows. Right: a collapsed folder
