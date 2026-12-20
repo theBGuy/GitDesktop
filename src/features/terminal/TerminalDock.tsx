@@ -418,9 +418,18 @@ export function TerminalDock({
                     tabIndex={0}
                     className="relative max-h-60 overflow-y-auto font-mono text-xs break-all outline-none focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-ring"
                   >
-                    {launch.ports.map((port) => (
-                      <li key={port}>{port}</li>
-                    ))}
+                    {launch.ports.map((port, i) => {
+                      // A port typed twice stays two rows, keyed by occurrence
+                      // after a space, which parsePorts never leaves in a port.
+                      const seen = launch.ports
+                        .slice(0, i)
+                        .filter((p) => p === port).length;
+                      return (
+                        <li key={seen ? `${port} ${seen + 1}` : port}>
+                          {port}
+                        </li>
+                      );
+                    })}
                   </ul>
                 </Popover.Popup>
               </Popover.Positioner>

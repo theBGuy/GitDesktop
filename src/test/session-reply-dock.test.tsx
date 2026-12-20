@@ -17,6 +17,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import {
@@ -35,6 +36,7 @@ import {
 import {
   closeLeftoverTerminals,
   requestTerminalFocus,
+  terminalSessionsUnder,
 } from "@/features/terminal/sessions";
 import { dockHeight } from "@/features/terminal/TerminalDock";
 import { gitListTracked } from "@/lib/git/api";
@@ -184,8 +186,14 @@ vi.mock("@/features/terminal/sessions", async (importOriginal) => {
         registry.real ? actual.startTerminalSession(...a) : true,
     ),
     attachTerminalSession: vi.fn(() => () => undefined),
-    stopTerminalSession: vi.fn(() => Promise.resolve({ ok: true as const })),
-    disposeTerminalSession: vi.fn(() => Promise.resolve()),
+    stopTerminalSession: vi.fn((id: string) =>
+      registry.real
+        ? actual.stopTerminalSession(id)
+        : Promise.resolve({ ok: true as const }),
+    ),
+    disposeTerminalSession: vi.fn((id: string) =>
+      registry.real ? actual.disposeTerminalSession(id) : Promise.resolve(),
+    ),
     // A request for an attached view is spent at once, and a browser refuses
     // focus inside an inert subtree, which jsdom ignores.
     requestTerminalFocus: vi.fn((id: string) => {
@@ -1298,6 +1306,7 @@ describe("a container's requested ports", () => {
     // it; its focus line shows only on a keyboard focus.
     await waitFor(() => expect(portsList()).toHaveFocus());
     expect(portsList()).toHaveAttribute("tabindex", "0");
+    expect(portsList()).toHaveClass("max-h-60", "overflow-y-auto");
     expect(portsList()).toHaveClass(
       "outline-none",
       "focus-visible:outline-1",
@@ -1319,6 +1328,11 @@ describe("a container's requested ports", () => {
     const user = userEvent.setup();
     const l = openContainer(["99999"]);
     await waitFor(() => expect(ptyOpen).toHaveBeenCalledTimes(1));
+    expect(ptyOpen).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ kind: "container", ports: ["99999"] }),
+      expect.any(Function),
+    );
     await expect(vi.mocked(ptyOpen).mock.results[0].value).rejects.toEqual(
       expect.objectContaining({ kind: "invalid_argument" }),
     );
@@ -1333,6 +1347,28 @@ describe("a container's requested ports", () => {
         .getAllByRole("listitem")
         .map((li) => li.textContent),
     ).toEqual(["99999"]);
+
+    // Ending the shell leaves nothing in the real registry.
+    await act(() => endSessionShell(CONTAINER.id));
+    expect(terminalSessionsUnder(CONTAINER.worktreePath)).toEqual([]);
+  });
+
+  it("lists every typed port in order, a repeat included, with no duplicate keys", async () => {
+    const errors = vi.spyOn(console, "error");
+    onTestFinished(() => errors.mockRestore());
+    const user = userEvent.setup();
+    // The first entry is what a "#"-joined occurrence key makes of the last.
+    const ports = ["5173#2", "5173", "5173"];
+    openContainer(ports);
+    await user.click(trigger());
+    expect(
+      within(portsPopup() as HTMLElement)
+        .getAllByRole("listitem")
+        .map((li) => li.textContent),
+    ).toEqual(ports);
+    expect(
+      errors.mock.calls.filter((c) => c.join(" ").includes("same key")),
+    ).toEqual([]);
   });
 
   // The hotkey's route presses nothing outside the popup, so Base UI's own
