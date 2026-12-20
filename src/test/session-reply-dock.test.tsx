@@ -887,6 +887,20 @@ describe("the hidden terminal stays out of reach", () => {
   /** The long reply's floor: its bar above the transcript's minimum. */
   const FLOOR = 282 + TRANSCRIPT_MIN_PX;
   const terminalBox = () => terminalStub().parentElement as HTMLElement;
+  /** A hidden terminal is both out of reach (inert) and unpainted (a full
+   *  clip, never `invisible`, which a Button's transition paints through). */
+  const CLIP = "[clip-path:inset(50%)]";
+  const expectTerminalHidden = (hidden: boolean) => {
+    const box = terminalBox();
+    if (hidden) {
+      expect(box).toHaveAttribute("inert");
+      expect(box).toHaveClass(CLIP);
+      expect(box).not.toHaveClass("invisible");
+    } else {
+      expect(box).not.toHaveAttribute("inert");
+      expect(box).not.toHaveClass(CLIP);
+    }
+  };
   const isInert = (el: Element) => el.closest("[inert]") !== null;
   const header = () => [
     screen.getByRole("button", { name: "Hide terminal" }),
@@ -912,7 +926,7 @@ describe("the hidden terminal stays out of reach", () => {
       prefer(l, 400);
       roomOf(l, room);
       expect(shown(l)).toBe(`${room}px`);
-      expect(terminalBox()).toHaveAttribute("inert");
+      expectTerminalHidden(true);
       for (const button of header()) expect(isInert(button)).toBe(false);
       expect(l.landing.closest("[inert]")).toBeNull();
 
@@ -931,7 +945,7 @@ describe("the hidden terminal stays out of reach", () => {
       );
       expect(term.mounts).toBe(2);
       expect(l.landing).toHaveFocus();
-      expect(terminalBox()).toHaveAttribute("inert");
+      expectTerminalHidden(true);
       expect(requestTerminalFocus).not.toHaveBeenCalled();
       expect(terminalStub()).not.toHaveFocus();
     },
@@ -948,7 +962,7 @@ describe("the hidden terminal stays out of reach", () => {
       prefer(l, 400);
       roomOf(l, room);
       expect(shown(l)).toBe(`${room}px`);
-      expect(terminalBox()).not.toHaveAttribute("inert");
+      expectTerminalHidden(false);
       expect(isInert(terminalStub())).toBe(false);
 
       toggle();
@@ -965,9 +979,9 @@ describe("the hidden terminal stays out of reach", () => {
     const { l } = openCanvas();
     prefer(l, 400);
     roomOf(l, STRIP + ROW_PX);
-    expect(terminalBox()).toHaveAttribute("inert");
+    expectTerminalHidden(true);
     roomOf(l, STRIP + 40);
-    expect(terminalBox()).not.toHaveAttribute("inert");
+    expectTerminalHidden(false);
   });
 
   it("makes the whole dock inert while closed, and operable when reopened with room", () => {
@@ -990,7 +1004,7 @@ describe("the hidden terminal stays out of reach", () => {
     roomOf(l, STRIP);
     toggle();
     expect(l.dock).not.toHaveAttribute("inert");
-    expect(terminalBox()).toHaveAttribute("inert");
+    expectTerminalHidden(true);
     for (const button of header()) expect(isInert(button)).toBe(false);
   });
 
@@ -1007,7 +1021,7 @@ describe("the hidden terminal stays out of reach", () => {
       if (where === "terminal") act(() => terminalStub().focus());
       if (where === "reply") act(() => reply().focus());
       roomOf(l, STRIP);
-      expect(terminalBox()).toHaveAttribute("inert");
+      expectTerminalHidden(true);
       const focused = document.activeElement;
       const expected = {
         terminal: l.landing,
@@ -1019,7 +1033,7 @@ describe("the hidden terminal stays out of reach", () => {
       vi.mocked(requestTerminalFocus).mockClear();
       roomOf(l, 900);
       expect(shown(l)).toBe("400px");
-      expect(terminalBox()).not.toHaveAttribute("inert");
+      expectTerminalHidden(false);
       expect(document.activeElement).toBe(focused);
       expect(requestTerminalFocus).not.toHaveBeenCalled();
     },
@@ -1104,10 +1118,10 @@ describe("the hidden terminal stays out of reach", () => {
       if (lands === "landing") {
         expect(l.landing).toHaveFocus();
         expect(requestTerminalFocus).not.toHaveBeenCalled();
-        expect(terminalBox()).toHaveAttribute("inert");
+        expectTerminalHidden(true);
       } else {
         expect(terminalStub()).toHaveFocus();
-        expect(terminalBox()).not.toHaveAttribute("inert");
+        expectTerminalHidden(false);
       }
     },
   );
@@ -1127,7 +1141,7 @@ describe("the hidden terminal stays out of reach", () => {
     fire(l.body);
     expect(shown(l)).toBe(`${room}px`);
     expect(terminalStub()).toHaveFocus();
-    expect(terminalBox()).not.toHaveAttribute("inert");
+    expectTerminalHidden(false);
   });
 
   it("sends no focus request on a resize after a reopen carried its request", () => {
@@ -1161,12 +1175,12 @@ describe("the hidden terminal stays out of reach", () => {
     prefer(l, 400);
     // Room for the drawn row but not for the fallback.
     roomOf(l, STRIP + ROW_PX + 1);
-    expect(terminalBox()).toHaveAttribute("inert");
+    expectTerminalHidden(true);
     blur();
     vi.mocked(requestTerminalFocus).mockClear();
 
     await act(async () => drawRow(15));
-    expect(terminalBox()).not.toHaveAttribute("inert");
+    expectTerminalHidden(false);
     expect(document.body).toHaveFocus();
     expect(requestTerminalFocus).not.toHaveBeenCalled();
   });
@@ -1181,7 +1195,7 @@ describe("the hidden terminal stays out of reach", () => {
       const { l } = openCanvas();
       prefer(l, 400);
       roomOf(l, STRIP + ROW_PX);
-      expect(terminalBox()).not.toHaveAttribute("inert");
+      expectTerminalHidden(false);
       blur();
       if (where === "terminal") act(() => terminalStub().focus());
       if (where === "reply") act(() => reply().focus());
@@ -1189,7 +1203,7 @@ describe("the hidden terminal stays out of reach", () => {
       await act(async () => {
         drawnRow().style.height = "25px";
       });
-      expect(terminalBox()).toHaveAttribute("inert");
+      expectTerminalHidden(true);
       const expected = {
         terminal: l.landing,
         reply: reply(),

@@ -52,6 +52,18 @@ function drawnRowPx(box: HTMLElement | null): number {
   return (cell > 0 ? cell : FALLBACK_ROW_PX) + TERMINAL_PAD_PX;
 }
 
+/** One React key per entry: a port typed twice stays two rows, its later
+ *  occurrences keyed by the port, a space and the count, since parsePorts
+ *  never leaves a space in a port. */
+function occurrenceKeys(ports: readonly string[]): string[] {
+  const seen = new Map<string, number>();
+  return ports.map((port) => {
+    const n = (seen.get(port) ?? 0) + 1;
+    seen.set(port, n);
+    return n > 1 ? `${port} ${n}` : port;
+  });
+}
+
 /** The shown dock height: `preferred` within [120, 640], further capped at the
  *  `room` the column above leaves it, but never below `floorPx`, the dock's
  *  header strip (drag handle and title row). `room` null means the area has
@@ -262,13 +274,16 @@ export function TerminalDock({
   }, [session.id, token, open, root]);
 
   const shown = dockHeight(height, room, strip);
-  // Below one row the terminal area is clipped out but stays mounted, and
-  // inert, so neither Tab nor a click reaches a shell nobody sees. Focus inside
-  // it lands on the title row's label on that edge only, in this layout
-  // effect, before the browser's focus fixup (at its next rendering update)
-  // would drop it to the page; a request still armed for the view is dropped.
-  // Focus anywhere else stays put, and growing back moves nothing but the
-  // request a gesture carried into that commit (above).
+  // Below one row the terminal stays mounted but fully clipped and inert: the
+  // dock's overflow clip alone leaves what fits of the first row painted, and
+  // `invisible` would let a Retry Button's transition-all keep it painted
+  // through the transition (visibility inherits); neither Tab nor a click may
+  // reach a shell nobody can use. Focus inside it lands on the title row's
+  // label on that edge only, in this layout effect, before the browser's focus
+  // fixup (at its next rendering update) would drop it to the page; a request
+  // still armed for the view is dropped. Focus anywhere else stays put, and
+  // growing back moves nothing but the request a gesture carried into that
+  // commit (above).
   const terminalHidden = open && shown - strip < rowPx;
   const wasHidden = useRef(terminalHidden);
   // A row drawn since the last read may still fit: the re-render that row
@@ -321,6 +336,7 @@ export function TerminalDock({
     isContainer && launch.ports.length > 0
       ? `Requested ports: ${launch.ports.join(" ")}`
       : undefined;
+  const portKeys = occurrenceKeys(launch.ports);
   const termKey = shellPtyId(session.id, launch.token);
   const portsOpen = open && portsTitle !== undefined && portsFor === termKey;
 
@@ -418,18 +434,9 @@ export function TerminalDock({
                     tabIndex={0}
                     className="relative max-h-60 overflow-y-auto font-mono text-xs break-all outline-none focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-ring"
                   >
-                    {launch.ports.map((port, i) => {
-                      // A port typed twice stays two rows, keyed by occurrence
-                      // after a space, which parsePorts never leaves in a port.
-                      const seen = launch.ports
-                        .slice(0, i)
-                        .filter((p) => p === port).length;
-                      return (
-                        <li key={seen ? `${port} ${seen + 1}` : port}>
-                          {port}
-                        </li>
-                      );
-                    })}
+                    {launch.ports.map((port, i) => (
+                      <li key={portKeys[i]}>{port}</li>
+                    ))}
                   </ul>
                 </Popover.Popup>
               </Popover.Positioner>
@@ -496,7 +503,7 @@ export function TerminalDock({
       <div
         ref={termRef}
         inert={terminalHidden}
-        className="flex min-h-0 flex-1 flex-col"
+        className={`flex min-h-0 flex-1 flex-col${terminalHidden ? " [clip-path:inset(50%)]" : ""}`}
       >
         <LazyTerminal
           key={termKey}
