@@ -138,6 +138,11 @@ const EXCLUDED = {
     reason:
       "a Vitest harness whose publish never reaches the backend; it starts one only to test the rename, delete and dialog publish holds",
   },
+  "test/publish-control-fold.test.tsx": {
+    hooks: ["usePublishRepo"],
+    reason:
+      "a Vitest harness whose publish never reaches the backend; it starts one only to test the header Publish control's held, folded form",
+  },
   "test/branch-row-remote-rename.test.tsx": {
     hooks: ["usePush", "useRenameBranchOnRemote"],
     reason:

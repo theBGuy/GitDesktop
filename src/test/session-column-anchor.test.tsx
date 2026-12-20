@@ -1290,11 +1290,7 @@ describe("the session column as its steps open and close", () => {
     const client = newClient();
     flipTo(client, mode);
     const { container } = render(
-      <SessionConversation
-        session={TWO_STEPS}
-        repoPath="/repo"
-        terminalOpen={false}
-      />,
+      <SessionConversation session={TWO_STEPS} repoPath="/repo" />,
       { wrapper: wrap(client) },
     );
     const scroller = container.querySelector<HTMLElement>(".overflow-y-auto");
@@ -1360,11 +1356,7 @@ describe("the session column across a switch", () => {
     vi.mocked(gitSessionFileDiff).mockImplementation(async () => diffOf(TEXT));
     const client = newClient();
     const { container } = render(
-      <SessionConversation
-        session={TWO_STEPS}
-        repoPath="/repo"
-        terminalOpen={false}
-      />,
+      <SessionConversation session={TWO_STEPS} repoPath="/repo" />,
       { wrapper: wrap(client) },
     );
     const scroller = container.querySelector<HTMLElement>(".overflow-y-auto");
@@ -1390,11 +1382,7 @@ describe("the session column across a switch", () => {
     const client = newClient();
     flipTo(client, "split");
     const { container } = render(
-      <SessionConversation
-        session={TWO_STEPS}
-        repoPath="/repo"
-        terminalOpen={false}
-      />,
+      <SessionConversation session={TWO_STEPS} repoPath="/repo" />,
       { wrapper: wrap(client) },
     );
     const scroller = container.querySelector<HTMLElement>(".overflow-y-auto");
@@ -1454,11 +1442,7 @@ async function openSteps(
   flipTo(client, mode);
   const user = userEvent.setup();
   const view = render(
-    <SessionConversation
-      session={TWO_STEPS}
-      repoPath="/repo"
-      terminalOpen={false}
-    />,
+    <SessionConversation session={TWO_STEPS} repoPath="/repo" />,
     { wrapper: wrap(client) },
   );
   const scroller =
@@ -1658,11 +1642,7 @@ describe("the session column's own jumps", () => {
     const user = userEvent.setup();
     const client = newClient();
     const view = render(
-      <SessionConversation
-        session={withTurns(1)}
-        repoPath="/repo"
-        terminalOpen={false}
-      />,
+      <SessionConversation session={withTurns(1)} repoPath="/repo" />,
       { wrapper: wrap(client) },
     );
     const scroller =
@@ -1679,11 +1659,7 @@ describe("the session column's own jumps", () => {
      *  scroll event has reported it yet. */
     const sendTurn = () =>
       view.rerender(
-        <SessionConversation
-          session={withTurns(2)}
-          repoPath="/repo"
-          terminalOpen={false}
-        />,
+        <SessionConversation session={withTurns(2)} repoPath="/repo" />,
       );
     return { client, scroller, sendTurn };
   }
@@ -1742,11 +1718,7 @@ describe("the session column during a live turn", () => {
   function mountLive() {
     let height = 3000;
     const view = render(
-      <SessionConversation
-        session={live(first)}
-        repoPath="/repo"
-        terminalOpen={false}
-      />,
+      <SessionConversation session={live(first)} repoPath="/repo" />,
       { wrapper: wrap(newClient()) },
     );
     const scroller =
@@ -1767,11 +1739,7 @@ describe("the session column during a live turn", () => {
     const appendStep = () => {
       height += 34;
       view.rerender(
-        <SessionConversation
-          session={live(stepped)}
-          repoPath="/repo"
-          terminalOpen={false}
-        />,
+        <SessionConversation session={live(stepped)} repoPath="/repo" />,
       );
     };
     return { scrollTo, appendStep };

@@ -21,8 +21,7 @@ import type {
 /** Where one end of an item's span comes from. GitHub serves no roadmap date
  *  mapping (measured 2026-09-24), so this is the client's own transient pick. */
 export type DateSource =
-  | { kind: "date"; fieldId: string }
-  | { kind: "iteration"; fieldId: string };
+  { kind: "date"; fieldId: string } | { kind: "iteration"; fieldId: string };
 
 export interface DateSources {
   start: DateSource | null;

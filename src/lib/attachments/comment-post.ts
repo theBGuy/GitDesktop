@@ -64,10 +64,7 @@ function didntUpload(failed: readonly string[]): string {
 
 /** A step a create skipped because the created item's number couldn't be read. */
 export type SkippedFollowup =
-  | "project"
-  | "projects"
-  | "sub-issue"
-  | "reviewer-notes";
+  "project" | "projects" | "sub-issue" | "reviewer-notes";
 
 const SKIPPED_STEP: Record<SkippedFollowup, string> = {
   project: "it wasn't added to the project",

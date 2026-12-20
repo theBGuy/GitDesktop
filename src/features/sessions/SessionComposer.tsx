@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
 import { usePlanStore } from "@/features/plan/store";
 import { useResearchStore } from "@/features/research/store";
@@ -36,6 +37,8 @@ import {
   parseSlashInvocation,
   type SlashCommand,
 } from "@/lib/ai/slash";
+import { clipTitleFromText } from "@/lib/clip-title";
+import { fitTextareaHeight } from "@/lib/fit-textarea-height";
 import { useAgentCommands, useTrackedFiles } from "@/lib/git/queries";
 import { quickTransition } from "@/lib/motion";
 import { asMcpServerArray } from "@/lib/settings/api";
@@ -48,9 +51,15 @@ import {
 import { useRepoKeys, useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
+import { type SpaceAbove, useSpaceAbove } from "@/lib/use-space-above";
 import { cn } from "@/lib/utils";
 import {
   AgentPicker,
+  COMPOSER_CONTAINER_CLASS,
+  COMPOSER_MODEL_CLASS,
+  COMPOSER_PICKERS_CLASS,
+  COMPOSER_TOOLBAR_CLASS,
+  type ComposerFold,
   ComposerOptions,
   type Isolation,
   type IsolationNote,
@@ -87,6 +96,47 @@ function newTaskSurfaceShown(repoPath: string): boolean {
 }
 
 const MAX_MENTIONS = 8;
+/** The `@` and `/` lists' ceiling, border-box: eight 28 px rows plus the top
+ *  and bottom border, so a full `@` list shows every row with no scroll. */
+const LIST_MAX_PX = 226;
+/** The gap between a list and the composer, on whichever side it opens. */
+const LIST_GAP_PX = 4;
+/** Two 28 px rows plus the border, border-box: the room above that keeps a
+ *  list there. */
+const LIST_FLOOR_PX = 58;
+
+/** A list's cap and, once measured, its fixed place on the composer. */
+type ListStyle = React.CSSProperties & { maxHeight: number };
+
+/** Opens a list above the composer while the room there holds two rows or is
+ *  no smaller than the room below (ties keep it above), else below; capped to
+ *  the chosen side's room so the box stays inside the window. Re-decided on
+ *  every measure: the list is fixed and out of flow, so its side never feeds
+ *  back into the measure. */
+function listPlacement(place: SpaceAbove | null): ListStyle {
+  if (place === null) return { maxHeight: LIST_MAX_PX };
+  const above = place.space - LIST_GAP_PX;
+  const below = place.spaceBelow - LIST_GAP_PX;
+  const up = above >= LIST_FLOOR_PX || above >= below;
+  return {
+    maxHeight: Math.min(LIST_MAX_PX, Math.max(0, up ? above : below)),
+    left: place.left,
+    width: place.width,
+    ...(up
+      ? { bottom: place.fromBottom + LIST_GAP_PX }
+      : { top: place.fromTop + LIST_GAP_PX }),
+  };
+}
+
+/** Scrolls `list` alone, the least that shows all of `row`. `scrollIntoView`
+ *  would also scroll every scrolling ancestor, the Agent view included. */
+function keepRowInList(list: HTMLElement, row: HTMLElement) {
+  const top = list.getBoundingClientRect().top + list.clientTop;
+  const r = row.getBoundingClientRect();
+  if (r.top < top) list.scrollTop -= top - r.top;
+  else if (r.bottom > top + list.clientHeight)
+    list.scrollTop += r.bottom - (top + list.clientHeight);
+}
 
 /** Stable empty default so the container probe's props don't churn while settings load. */
 const NO_PROVIDERS: string[] = [];
@@ -318,6 +368,7 @@ export function SessionComposer({
   const startedRef = useRef(false);
 
   const running = session?.running ?? false;
+  const fold: ComposerFold = session ? "reply" : "task";
   // This session's Keep or Discard is in flight (the composer never mounts for a
   // kept session, so Resume never applies here).
   const busy = useSessionsStore(
@@ -496,16 +547,10 @@ export function SessionComposer({
     }
   };
 
-  // Auto-grow the textarea with its content up to ~10 lines, then scroll. Done
-  // in JS (not CSS `field-sizing`) so growth is reliable across every webview we
-  // ship on — WebView2, WKWebView, WebKitGTK — not only the ones with the new
-  // CSS property.
+  // Auto-grow the textarea with its content up to ~10 lines, then scroll.
   // biome-ignore lint/correctness/useExhaustiveDependencies: resize on draft change
   useLayoutEffect(() => {
-    const ta = ref.current;
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`;
+    if (ref.current) fitTextareaHeight(ref.current, 160);
   }, [draft]);
 
   // `@file` mentions: list the worktree's tracked files (or the repo's, before a
@@ -721,6 +766,12 @@ export function SessionComposer({
   // can shrink under a stored index (a refetch, an agent switch).
   const mentionActive = clampHighlight(mentionIndex, matches.length);
   const slashActive = clampHighlight(slashIndex, slashMatches.length);
+  // The lists are fixed so a scrolling view under a short window can't clip
+  // them, and open on whichever side of the composer has room, capped to it.
+  const [listAnchorRef, anchorPlace] = useSpaceAbove<HTMLDivElement>(
+    mention !== null || slash !== null,
+  );
+  const listStyle = listPlacement(anchorPlace);
 
   const clearDraft = () => {
     setDraft("");
@@ -1044,13 +1095,14 @@ export function SessionComposer({
             ))}
           </div>
         )}
-        <div className="relative">
+        <div ref={listAnchorRef} className="relative">
           {mention && (
             <MentionList
               matches={matches}
               index={mentionActive}
               loading={tracked.isPending}
               query={mention.query}
+              style={listStyle}
               onPick={insertMention}
               onHover={setMentionIndex}
             />
@@ -1061,11 +1113,17 @@ export function SessionComposer({
               index={slashActive}
               loading={discovered.isPending && draft.startsWith("/")}
               query={slash.query}
+              style={listStyle}
               onPick={selectSlash}
               onHover={setSlashIndex}
             />
           )}
-          <div className="flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30">
+          <div
+            className={cn(
+              "flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30",
+              COMPOSER_CONTAINER_CLASS,
+            )}
+          >
             <textarea
               ref={ref}
               autoFocus={autoFocus}
@@ -1144,23 +1202,31 @@ export function SessionComposer({
                 <span id={blockedId}>{BUSY_HOLD_TEXT}</span>
               ) : null}
             </p>
-            <div className="flex items-center gap-2 border-t pt-2">
-              {/* Provider + model stay inline for quick access; run mode, effort,
-                  and MCP collapse into Options so the row never overflows. Best-of-N
-                  hides the inline pickers — each arm sets its own in the dialog. */}
-              {!session && mode === "single" && (
-                <AgentPicker
-                  value={startAgent}
-                  onChange={(a) => {
-                    setStartAgentPick(a);
-                    setStartModel(""); // model lists differ between agents
-                    setStartModelAgent(null);
-                    setStartMcp(null); // re-derive the new agent's default servers
-                  }}
-                />
-              )}
+            <div className={COMPOSER_TOOLBAR_CLASS}>
+              {/* The pickers take a line of their own in a narrow pane. The
+                  group renders `false` in place under Best-of-N (each arm picks
+                  in the dialog), so Options keeps its slot and an open popover
+                  survives a Run mode flip. */}
               {(session || mode === "single") && (
-                <ModelPicker value={model} onChange={onModel} agent={agent} />
+                <div className={COMPOSER_PICKERS_CLASS[fold]}>
+                  {!session && (
+                    <AgentPicker
+                      value={startAgent}
+                      onChange={(a) => {
+                        setStartAgentPick(a);
+                        setStartModel(""); // model lists differ between agents
+                        setStartModelAgent(null);
+                        setStartMcp(null); // re-derive the new agent's default servers
+                      }}
+                    />
+                  )}
+                  <ModelPicker
+                    value={model}
+                    onChange={onModel}
+                    agent={agent}
+                    className={COMPOSER_MODEL_CLASS[fold]}
+                  />
+                </div>
               )}
               <ComposerOptions
                 effort={session || mode === "single" ? effort : undefined}
@@ -1272,6 +1338,7 @@ function MentionList({
   index,
   loading,
   query,
+  style,
   onPick,
   onHover,
 }: {
@@ -1279,15 +1346,28 @@ function MentionList({
   index: number;
   loading: boolean;
   query: string;
+  /** The cap and fixed place on whichever side of the composer has room. */
+  style: ListStyle;
   onPick: (path: string) => void;
   onHover: (i: number) => void;
 }) {
+  const listRef = useRef<HTMLDivElement>(null);
+  // Keep the highlighted row visible as it moves, as the cap shrinks and as a
+  // typed filter replaces the rows under a scrolled list.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-scroll on cap and query change
+  useEffect(() => {
+    const row = document.getElementById(`session-mention-${index}`);
+    if (listRef.current && row) keepRowInList(listRef.current, row);
+  }, [index, style.maxHeight, query]);
+
   return (
     <div
+      ref={listRef}
       id="session-mention-list"
       role="listbox"
       aria-label="Repository files"
-      className="absolute bottom-full left-0 z-20 mb-1 max-h-56 w-full overflow-y-auto border bg-popover shadow-md ring-1 ring-foreground/10"
+      style={style}
+      className="fixed z-20 overflow-x-hidden overflow-y-auto border bg-popover shadow-md ring-1 ring-foreground/10"
     >
       {matches.length === 0 ? (
         <p className="px-2.5 py-2 text-[11px] text-muted-foreground">
@@ -1318,11 +1398,17 @@ function MentionList({
                   : "hover:bg-muted/60",
               )}
             >
-              <span className="truncate font-medium">{name}</span>
+              <span
+                onMouseEnter={clipTitleFromText}
+                className="truncate font-medium"
+              >
+                {name}
+              </span>
               {dir && (
-                <span className="truncate text-[11px] text-muted-foreground">
-                  {dir}
-                </span>
+                <PathText
+                  path={dir}
+                  className="text-[11px] text-muted-foreground"
+                />
               )}
             </button>
           );
@@ -1333,13 +1419,15 @@ function MentionList({
 }
 
 /** The `/command` autocomplete popover. Mirrors MentionList: a keyboard-driven
- *  listbox above the composer, mouse hover/select via mousedown (so the textarea
- *  keeps focus). Repo/custom commands carry a small source badge. */
+ *  listbox on whichever side of the composer has room, mouse hover/select via
+ *  mousedown (so the textarea keeps focus). Repo/custom commands carry a small
+ *  source badge. */
 function SlashList({
   matches,
   index,
   loading,
   query,
+  style,
   onPick,
   onHover,
 }: {
@@ -1347,23 +1435,28 @@ function SlashList({
   index: number;
   loading: boolean;
   query: string;
+  /** The cap and fixed place on whichever side of the composer has room. */
+  style: ListStyle;
   onPick: (cmd: SlashCommand) => void;
   onHover: (i: number) => void;
 }) {
-  // Keep the keyboard-highlighted row visible as you arrow through the full,
-  // un-narrowed (scrollable) list.
+  const listRef = useRef<HTMLDivElement>(null);
+  // Keep the highlighted row visible as it moves, as the cap shrinks and as a
+  // typed filter replaces the rows under a scrolled list.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-scroll on cap and query change
   useEffect(() => {
-    document
-      .getElementById(`session-slash-${index}`)
-      ?.scrollIntoView({ block: "nearest" });
-  }, [index]);
+    const row = document.getElementById(`session-slash-${index}`);
+    if (listRef.current && row) keepRowInList(listRef.current, row);
+  }, [index, style.maxHeight, query]);
 
   return (
     <div
+      ref={listRef}
       id="session-slash-list"
       role="listbox"
       aria-label="Slash commands"
-      className="absolute bottom-full left-0 z-20 mb-1 max-h-56 w-full overflow-y-auto border bg-popover shadow-md ring-1 ring-foreground/10"
+      style={style}
+      className="fixed z-20 overflow-x-hidden overflow-y-auto border bg-popover shadow-md ring-1 ring-foreground/10"
     >
       {matches.length === 0 ? (
         <p className="px-2.5 py-2 text-[11px] text-muted-foreground">
@@ -1404,13 +1497,27 @@ function SlashList({
                   : "hover:bg-muted/60",
               )}
             >
-              <span className="shrink-0 font-medium">/{c.name}</span>
+              {/* The name never shrinks, capped at 60% of the row (past it, it
+                  truncates and the hover title names it); the hint and the
+                  description give up their width first; the badge stays. */}
+              <span
+                onMouseEnter={clipTitleFromText}
+                className="max-w-[60%] shrink-0 truncate font-medium"
+              >
+                /{c.name}
+              </span>
               {c.argumentHint && (
-                <span className="shrink-0 text-[11px] text-muted-foreground">
+                <span
+                  onMouseEnter={clipTitleFromText}
+                  className="min-w-0 truncate text-[11px] text-muted-foreground"
+                >
                   {c.argumentHint}
                 </span>
               )}
-              <span className="truncate text-[11px] text-muted-foreground">
+              <span
+                onMouseEnter={clipTitleFromText}
+                className="min-w-0 truncate text-[11px] text-muted-foreground"
+              >
                 {c.description}
               </span>
               {badge && (

@@ -27,8 +27,7 @@ export interface PtyOpts {
 /** Streamed from a PTY. `output.data` is base64 (binary- and partial-UTF-8-safe);
  *  `exit.code` is the shell's exit status when known. */
 export type PtyEvent =
-  | { type: "output"; data: string }
-  | { type: "exit"; code: number | null };
+  { type: "output"; data: string } | { type: "exit"; code: number | null };
 
 /** Opens a PTY identified by `id`, streaming its output to `onEvent`. Its one caller
  *  is the terminal session registry (src/features/terminal/sessions.ts): a process

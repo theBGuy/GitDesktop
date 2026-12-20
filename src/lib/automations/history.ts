@@ -62,12 +62,7 @@ export const STEADY_OUTCOME_CODES: readonly AutomationOutcomeCode[] = [
 /** What set this decision in motion — the lifecycle event, the catch-up poll, or
  *  one of the two user-initiated re-fires. */
 export type AutomationTrigger =
-  | "commit"
-  | "pr-open"
-  | "pr-sync"
-  | "catch-up"
-  | "run-now"
-  | "re-run";
+  "commit" | "pr-open" | "pr-sync" | "catch-up" | "run-now" | "re-run";
 
 /** One decision. `action` is null when the decision was made before any action was
  *  considered (an eligibility error, a catch-up pre-filter, a global marker). */

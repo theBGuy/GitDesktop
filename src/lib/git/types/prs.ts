@@ -129,11 +129,7 @@ export type MergeCommitKind = "squash" | "merge";
 /** Why a merge writes no message to edit. `alreadyMerged` comes only from the
  *  local merge plan (a head already part of its base); the forge never sends it. */
 export type NoMergeMessageReason =
-  | "rebase"
-  | "fastForward"
-  | "stacked"
-  | "gitlabFastForward"
-  | "alreadyMerged";
+  "rebase" | "fastForward" | "stacked" | "gitlabFastForward" | "alreadyMerged";
 export interface MergeMessageCommit {
   kind: MergeCommitKind;
   /** `null` = the forge's default text is unknown. */
@@ -370,10 +366,7 @@ export interface PrCheckOut {
  *  itself primes it, so the caller re-polls); "unavailable" = no server truth to be
  *  had (a non-open PR, or Bitbucket). */
 export type PrMergeabilityState =
-  | "conflicting"
-  | "mergeable"
-  | "checking"
-  | "unavailable";
+  "conflicting" | "mergeable" | "checking" | "unavailable";
 
 export interface PrMergeability {
   state: PrMergeabilityState;

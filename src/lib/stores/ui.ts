@@ -69,12 +69,7 @@ import {
 import { startViewTransition } from "@/lib/view-transition";
 
 export type AppView =
-  | "welcome"
-  | "repo"
-  | "settings"
-  | "help"
-  | "explore"
-  | "mywork";
+  "welcome" | "repo" | "settings" | "help" | "explore" | "mywork";
 /** The views that can sit UNDER an overlay — where closing one returns to. */
 type NonOverlayView = "welcome" | "repo";
 /** Views that overlay a real screen. Derived from {@link AppView}, and
@@ -236,11 +231,7 @@ const DEFAULT_FINDINGS_LIMITS: FindingsLimits = {
 
 /** The Changes list's kind chips. */
 export type ChangesFilterKind =
-  | "included"
-  | "excluded"
-  | "new"
-  | "modified"
-  | "deleted";
+  "included" | "excluded" | "new" | "modified" | "deleted";
 
 /** Which bucket the agent session list shows. */
 export type SessionListTab = "active" | "kept" | "archived";

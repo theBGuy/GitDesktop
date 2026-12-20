@@ -248,12 +248,7 @@ export interface ReviewTarget {
 }
 
 export type ReviewPhase =
-  | "idle"
-  | "queued"
-  | "running"
-  | "done"
-  | "error"
-  | "cancelled";
+  "idle" | "queued" | "running" | "done" | "error" | "cancelled";
 
 const NO_NOTICES: readonly string[] = [];
 

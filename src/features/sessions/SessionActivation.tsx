@@ -16,6 +16,17 @@ const EXAMPLES = [
 
 type Mode = "delegate" | "plan" | "research";
 
+// Below the strip's query a tab shows its short label; the full label stays
+// in the tab, sr-only, so the accessible name never changes and no word is
+// split across elements.
+const MODES: { value: Mode; label: string; short?: string }[] = [
+  { value: "delegate", label: "Delegate a task", short: "Delegate" },
+  { value: "plan", label: "Plan a task", short: "Plan" },
+  { value: "research", label: "Research" },
+];
+const MODE_LABEL_CLASS = "@max-[20rem]/agent-modes:sr-only";
+const MODE_SHORT_CLASS = "hidden @max-[20rem]/agent-modes:inline";
+
 /**
  * The new-task state of the canvas (shown when nothing is selected): a calm,
  * centered panel with three modes — "Delegate" hands a write-capable agent a job
@@ -89,7 +100,7 @@ export function SessionActivation({ repoPath }: { repoPath: string }) {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="shrink-0 border-b px-3 py-2.5">
+      <div className="@container/agent-modes shrink-0 border-b px-3 py-2.5">
         <Tabs
           value={mode}
           onValueChange={(v) => {
@@ -101,9 +112,24 @@ export function SessionActivation({ repoPath }: { repoPath: string }) {
           }}
         >
           <TabsList>
-            <TabsTrigger value="delegate">Delegate a task</TabsTrigger>
-            <TabsTrigger value="plan">Plan a task</TabsTrigger>
-            <TabsTrigger value="research">Research</TabsTrigger>
+            {MODES.map(({ value, label, short }) => (
+              <TabsTrigger
+                key={value}
+                value={value}
+                title={short ? label : undefined}
+              >
+                {short ? (
+                  <>
+                    <span className={MODE_LABEL_CLASS}>{label}</span>
+                    <span aria-hidden className={MODE_SHORT_CLASS}>
+                      {short}
+                    </span>
+                  </>
+                ) : (
+                  label
+                )}
+              </TabsTrigger>
+            ))}
           </TabsList>
         </Tabs>
       </div>
@@ -111,20 +137,27 @@ export function SessionActivation({ repoPath }: { repoPath: string }) {
       {mode === "delegate" ? (
         // Docked like the conversation footer + VS Code: the welcome text floats
         // in the scrollable area above, the composer is pinned to the bottom edge,
-        // so its toolbar never shifts as the textarea grows upward.
-        <div className="flex min-h-0 flex-1 flex-col">
-          <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto p-6 text-center">
-            <div className="flex max-w-md flex-col gap-2">
-              <h2 className="text-base font-medium text-balance">
-                Delegate a task to an agent
-              </h2>
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                The agent runs full-auto and starts in its own worktree on its
-                own branch. On the host its commands are not confined to that
-                worktree, except under Codex's OS sandbox; a container session
-                is confined. Review its changes and keep them when you're happy.
-                Run several at once.
-              </p>
+        // so its toolbar never shifts as the textarea grows upward. Once the
+        // intro is at 0 px the column itself scrolls, so a composer taller than
+        // a short window keeps every control reachable. Positioned, so an
+        // sr-only description inside overflows this scroller, never the document.
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
+          {/* The scroll box carries no vertical padding so it can shrink to
+              0 px and leave a short window's height to the pinned composer. */}
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-y-auto px-6 text-center">
+            <div className="flex w-full flex-col items-center py-6">
+              <div className="flex max-w-md flex-col gap-2">
+                <h2 className="text-base font-medium text-balance">
+                  Delegate a task to an agent
+                </h2>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  The agent runs full-auto and starts in its own worktree on its
+                  own branch. On the host its commands are not confined to that
+                  worktree, except under Codex's OS sandbox; a container session
+                  is confined. Review its changes and keep them when you're
+                  happy. Run several at once.
+                </p>
+              </div>
             </div>
           </div>
           <div ref={composerBarRef} className="shrink-0 border-t p-2">

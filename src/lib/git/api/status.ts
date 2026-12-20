@@ -15,10 +15,7 @@ export const gitWorkingLineStats = (repoPath: string) =>
  *  on it (`default-branch`), else every HEAD commit: `on-default-branch` when
  *  HEAD is that branch, `unresolved` when no default verifies. */
 export type UnpushedBasis =
-  | "remotes"
-  | "default-branch"
-  | "on-default-branch"
-  | "unresolved";
+  "remotes" | "default-branch" | "on-default-branch" | "unresolved";
 
 /** `defaultBranch` is non-null only for the two default-branch bases. */
 export interface UnpushedCount {

@@ -12,7 +12,12 @@ import { useFindScope } from "@/features/find/use-find-scope";
 import { AgentNarration } from "@/features/sessions/AgentNarration";
 import {
   AgentPicker,
+  COMPOSER_CONTAINER_CLASS,
+  COMPOSER_MODEL_CLASS,
+  COMPOSER_PICKERS_CLASS,
+  COMPOSER_TOOLBAR_CLASS,
   ComposerOptions,
+  DOCKED_CONTENT_MIN_PX,
   ModelPicker,
 } from "@/features/sessions/AgentPickers";
 import { AgentTranscript } from "@/features/sessions/AgentTranscript";
@@ -21,12 +26,14 @@ import { useSessionsStore } from "@/features/sessions/store";
 import { type AgentKind, defaultAgentKind } from "@/lib/ai/agent";
 import { formatUsd } from "@/lib/ai/cost";
 import { extractPlanQuestions } from "@/lib/ai/prompt";
+import { fitTextareaHeight } from "@/lib/fit-textarea-height";
 import { forgeFeatureReady, useForgeStatus } from "@/lib/git/queries";
 import { eventToBinding, formatBinding } from "@/lib/hotkeys/binding";
 import { useSettings } from "@/lib/settings/queries";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { useToastClearance } from "@/lib/use-toast-clearance";
+import { cn } from "@/lib/utils";
 import { CreateLocalIssueDialog } from "../issues/CreateLocalIssueDialog";
 import { ImplementPlanButton } from "./ImplementPlanButton";
 import { PlanQuestions } from "./PlanQuestions";
@@ -151,29 +158,41 @@ export function PlanComposer({
   return (
     // Docked like the Delegate panel: intro floats above, the composer is pinned
     // to the bottom edge so its toolbar holds steady as the textarea grows.
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto p-6 text-center">
-        <div className="flex max-w-md flex-col gap-2">
-          <h2 className="text-base font-medium text-balance">
-            Plan a task, grounded in your code
-          </h2>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            A read-only agent explores the repo and drafts an agent-ready issue
-            — problem, approach, affected files, acceptance criteria, and a
-            verify plan. Nothing is changed; review it, then file it as an
-            issue. Start several — they run side by side.
-          </p>
-        </div>
-        {planningIssue && (
-          <div className="mt-4 w-full max-w-xl border border-primary/30 bg-muted/40 px-3 py-2 text-left text-xs">
-            <p className="text-muted-foreground">Planning this issue:</p>
-            <p className="mt-0.5 font-medium">{seed?.issueTitle}</p>
+    // Once the intro is at 0 px the column itself scrolls, so a composer taller
+    // than a short window keeps every control reachable. Positioned, so an
+    // sr-only description inside overflows this scroller, never the document.
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
+      {/* The scroll box carries no vertical padding so it can shrink to 0 px
+          and leave a short window's height to the pinned composer. */}
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-y-auto px-6 text-center">
+        <div className="flex w-full flex-col items-center py-6">
+          <div className="flex max-w-md flex-col gap-2">
+            <h2 className="text-base font-medium text-balance">
+              Plan a task, grounded in your code
+            </h2>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              A read-only agent explores the repo and drafts an agent-ready
+              issue — problem, approach, affected files, acceptance criteria,
+              and a verify plan. Nothing is changed; review it, then file it as
+              an issue. Start several — they run side by side.
+            </p>
           </div>
-        )}
+          {planningIssue && (
+            <div className="mt-4 w-full max-w-xl border border-primary/30 bg-muted/40 px-3 py-2 text-left text-xs">
+              <p className="text-muted-foreground">Planning this issue:</p>
+              <p className="mt-0.5 font-medium">{seed?.issueTitle}</p>
+            </div>
+          )}
+        </div>
       </div>
 
       <div ref={composerBarRef} className="shrink-0 border-t p-2">
-        <div className="flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30">
+        <div
+          className={cn(
+            "flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30",
+            COMPOSER_CONTAINER_CLASS,
+          )}
+        >
           <textarea
             value={goal}
             onChange={(e) => setGoal(e.target.value)}
@@ -193,23 +212,26 @@ export function PlanComposer({
             aria-label="Describe a task to plan"
             className="max-h-48 min-h-16 w-full resize-none bg-transparent text-xs leading-relaxed outline-none placeholder:text-muted-foreground"
           />
-          <div className="flex items-center gap-2 border-t pt-2">
-            <AgentPicker
-              value={agent}
-              onChange={(a) => {
-                setAgentPick(a);
-                setModel("");
-                setModelAgent(null);
-              }}
-            />
-            <ModelPicker
-              value={modelForAgent}
-              onChange={(m) => {
-                setModel(m);
-                setModelAgent(agent);
-              }}
-              agent={agent}
-            />
+          <div className={COMPOSER_TOOLBAR_CLASS}>
+            <div className={COMPOSER_PICKERS_CLASS.task}>
+              <AgentPicker
+                value={agent}
+                onChange={(a) => {
+                  setAgentPick(a);
+                  setModel("");
+                  setModelAgent(null);
+                }}
+              />
+              <ModelPicker
+                value={modelForAgent}
+                onChange={(m) => {
+                  setModel(m);
+                  setModelAgent(agent);
+                }}
+                agent={agent}
+                className={COMPOSER_MODEL_CLASS.task}
+              />
+            </div>
             <ComposerOptions
               effort={effort}
               onEffort={setEffort}
@@ -217,7 +239,7 @@ export function PlanComposer({
               effortFor={{ agent, model: modelForAgent, isolation: "worktree" }}
             />
             <div className="ml-auto flex items-center gap-2">
-              <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">
+              <span className="hidden truncate text-[11px] text-muted-foreground @min-[42rem]/composer:inline">
                 {formatBinding("mod+enter")} to plan
               </span>
               <Button
@@ -273,8 +295,8 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
   );
   const locked = Boolean(implementSession);
   const keptImpl = implementSession?.kept ?? false;
-  // Measured from the docked stack's wrapper: its top is the action row's, and it
-  // resizes as the follow-up composer below grows, which moves that row up.
+  // Measured from the docked stack's box: its top is the stack's visible top even
+  // while the stack scrolls, and it rises as the follow-up composer below grows.
   const actionRowRef = useRef<HTMLDivElement>(null);
   useToastClearance(actionRowRef, Boolean(draft || error));
   const goToSession = () => {
@@ -361,7 +383,14 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
         </div>
       )}
 
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+      {/* The plan keeps its minimum; below it the docked stack scrolls. Both
+          are positioned, so an sr-only copy or reason inside either overflows
+          that scroller, never the document. */}
+      <div
+        ref={scrollRef}
+        className="relative flex-1 overflow-y-auto px-3 py-3"
+        style={{ minHeight: DOCKED_CONTENT_MIN_PX }}
+      >
         <div ref={find.rootRef} className="flex flex-col gap-3">
           {error ? (
             <div className="flex items-start gap-2 text-xs text-destructive">
@@ -398,7 +427,10 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
       </div>
 
       {(draft || error) && (
-        <div ref={actionRowRef} className="shrink-0">
+        <div
+          ref={actionRowRef}
+          className="relative min-h-0 overflow-x-hidden overflow-y-auto"
+        >
           <div className="border-t">
             {draft && !locked && draft.unverified.length > 0 && (
               <div className="flex items-start gap-2 border-b bg-warning/10 px-3 py-2 text-[11px] text-warning">
@@ -413,8 +445,10 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
                 </span>
               </div>
             )}
+            {/* Both rows wrap rather than squeeze: a narrow pane moves the
+                buttons onto further lines, right-aligned, labels whole. */}
             {locked ? (
-              <div className="flex items-center gap-2 px-3 py-2.5">
+              <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
                 <span className="min-w-0 text-[11px] text-muted-foreground">
                   {keptImpl
                     ? "Implemented and kept."
@@ -422,7 +456,7 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
                   Read-only.
                 </span>
                 {draft && (
-                  <div className="ml-auto flex shrink-0 items-center gap-2">
+                  <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                     <Button
                       variant="outline"
                       size="sm"
@@ -437,7 +471,7 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
                 )}
               </div>
             ) : (
-              <div className="flex items-center gap-2 px-3 py-2.5">
+              <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
                 <Button variant="outline" size="sm" onClick={replan}>
                   Re-plan
                 </Button>
@@ -450,7 +484,7 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
                   </span>
                 )}
                 {draft && (
-                  <div className="ml-auto flex items-center gap-2">
+                  <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                     <Button
                       variant="outline"
                       size="sm"
@@ -510,14 +544,10 @@ function PlanFollowUp({ run }: { run: PlanRun }) {
     setText("");
   };
 
-  // Auto-grow the textarea with its content (JS, not CSS field-sizing, for webview
-  // portability — see SessionComposer).
+  // Auto-grow the textarea with its content, then scroll.
   // biome-ignore lint/correctness/useExhaustiveDependencies: resize on text change
   useLayoutEffect(() => {
-    const ta = ref.current;
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(ta.scrollHeight, 120)}px`;
+    if (ref.current) fitTextareaHeight(ref.current, 120);
   }, [text]);
 
   return (

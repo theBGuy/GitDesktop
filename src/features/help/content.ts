@@ -771,15 +771,16 @@ the last list up, with a line above it saying it couldn't refresh.
   Git LFS files, wait until they're staged), and conflicted rows show none while the
   conflict is unresolved.
 - **Hunk-level staging** — in a file's diff, each hunk has its own Stage hunk and
-  Discard… buttons, or Unstage hunk on a staged file's diff. Discard returns the hunk
-  to the file's staged version when part of the file is staged, to the last commit
-  otherwise, and removes it from an untracked file. To discard a staged hunk, unstage
-  it first. A very large diff opens with up to its first 1,000 lines, and every hunk
-  shown in full keeps its hunk buttons; **Show full diff** at the bottom brings in the
-  rest. A hunk that limit cuts short gets its buttons once the full diff shows; until
-  then, a drag selection still acts on just its visible lines. Staging, unstaging or
-  discarding a hunk keeps your place in the diff, with keyboard focus on the hunk now in
-  that spot.
+  Discard… buttons, or Unstage hunk on a staged file's diff (in a narrow diff pane they
+  read Stage and Unstage, and a long hunk header shows in full on hover). Discard
+  returns the hunk to the file's staged version when part of the file is staged, to the
+  last commit otherwise, and removes it from an untracked file. To discard a staged
+  hunk, unstage it first. A very large diff opens with up to its first 1,000 lines, and
+  every hunk shown in full keeps its hunk buttons; **Show full diff** at the bottom
+  brings in the rest. A hunk that limit cuts short gets its buttons once the full diff
+  shows; until then, a drag selection still acts on just its visible lines. Staging,
+  unstaging or discarding a hunk keeps your place in the diff, with keyboard focus on
+  the hunk now in that spot.
 - **Line-level staging** — drag across the line-number gutter to select specific lines,
   spanning as many hunks as you like, then stage or discard just those (or unstage
   them, on a staged file's diff). Discarded lines go back where a discarded hunk would:
@@ -1803,12 +1804,13 @@ right on the **Push** and **Pull** buttons.
 
 ## Publish a local repo
 
-A repo with no remote gets **Publish repository…** in the sync bar, and in the panel that
-stands in for the forge tabs until a remote exists. On **GitHub** the dialog opens with an
-**Owner** select above the name: your own account first, then your organizations (up to
-100). Whichever you pick is where the repository is created — GitDesktop then adds it as
-\`origin\` and pushes the current branch. Organizations that don't let you create
-repositories stay in the list, disabled, with **Can't create repositories** on the row.
+A repo with no remote gets **Publish repository…** in the sync bar (an icon when the
+window is narrow), and in the panel that stands in for the forge tabs until a remote
+exists. On **GitHub** the dialog opens with an **Owner** select above the name: your own
+account first, then your organizations (up to 100). Whichever you pick is where the
+repository is created — GitDesktop then adds it as \`origin\` and pushes the current
+branch. Organizations that don't let you create repositories stay in the list, disabled,
+with **Can't create repositories** on the row.
 
 Typing \`owner/name\` in the **Name** field publishes under that owner rather than the
 select — how you reach an organization the list doesn't show. The select itself only
@@ -1829,11 +1831,11 @@ until you remove the mark.
 
 Publishing pushes the current branch's full history, so it can take a few minutes.
 Closing the dialog doesn't stop it: a status line at the top of the repository shows it
-until it finishes, and **Publish repository…** in the sync bar reads **Publishing…** and
-stays disabled meanwhile, so a second publish can't start. Until it finishes, pushes from
-the sync bar and the branch list, tag pushes, new pull requests, and deleting a branch or
-tag on a remote stop with a note that a publish is running, in the repository and
-in its worktrees.
+until it finishes, and **Publish repository…** in the sync bar reads **Publishing…** (a
+spinning icon when the window is narrow) and stays disabled meanwhile, so a second
+publish can't start. Until it finishes, pushes from the sync bar and the branch list,
+tag pushes, new pull requests, and deleting a branch or tag on a remote stop with a note
+that a publish is running, in the repository and in its worktrees.
 
 ## Stash and reapply
 
@@ -4928,7 +4930,9 @@ branch stay as they are and the app says why.
 shell exits. When you open the terminal and one is still up, the **Terminal** button
 offers **Reconnect**, which opens a new shell in it and leaves its server and published
 ports as they are, or **Stop container**, which frees the ports. The dock's restart
-button reconnects the same way, and its **Stop** stops the container.
+button reconnects the same way, and its **Stop** stops the container. When you start
+the terminal with ports, the dock's title lists the ports you asked for where it has
+room, and **Terminal · container** opens the full list.
 
 **Per session.** You don't have to take that default. The composer's **Options** popover
 carries an **Isolation** control (**Worktree** or **Container**) for the session you're

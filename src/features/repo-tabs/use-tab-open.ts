@@ -51,12 +51,7 @@ import {
 } from "./tab-open-state";
 
 export type TabOpenResult =
-  | "opened"
-  | "returned"
-  | "noop"
-  | "superseded"
-  | "missing"
-  | "failed";
+  "opened" | "returned" | "noop" | "superseded" | "missing" | "failed";
 export type TabPickVia = "tab" | "overflow" | "action" | "new_tab";
 
 /** How long a requested pick keeps its busy mark while its landing is unseen:

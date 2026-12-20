@@ -14,11 +14,7 @@ import type { AgentSession } from "./store";
  *  - idle     — nothing to review yet (hollow dot)
  */
 export type SessionStatusKind =
-  | "working"
-  | "error"
-  | "review"
-  | "idle"
-  | "kept";
+  "working" | "error" | "review" | "idle" | "kept";
 
 export function sessionStatus(s: AgentSession): {
   kind: SessionStatusKind;

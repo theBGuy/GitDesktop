@@ -407,11 +407,7 @@ export function ungroupedReason(input: {
 
 /** What a detail pane (one pull request, one issue) draws. */
 export type DetailPaneState =
-  | "skeleton"
-  | "offline"
-  | "error"
-  | "content"
-  | "content-degraded";
+  "skeleton" | "offline" | "error" | "content" | "content-degraded";
 
 /** The detail pane's ladder: loaded content always renders, with a notice when
  *  its refresh failed or is parked offline, since react-query keeps the last

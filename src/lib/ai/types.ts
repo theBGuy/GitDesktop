@@ -157,10 +157,7 @@ export type ReviewMode = (typeof REVIEW_MODES)[number];
  *  `head-unchanged` is JS-only (the Rust command never returns it); the Rust
  *  `missing` reason is mapped to `indeterminate` before it reaches the prompt. */
 export type ReviewDeltaState =
-  | "ok"
-  | "rewritten"
-  | "indeterminate"
-  | "head-unchanged";
+  "ok" | "rewritten" | "indeterminate" | "head-unchanged";
 
 export interface ReviewPromptInput {
   title: string;
