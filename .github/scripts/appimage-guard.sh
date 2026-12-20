@@ -17,8 +17,14 @@ cp "$appimage" "$workdir/app.AppImage"
 chmod +x "$workdir/app.AppImage"
 # --appimage-extract avoids FUSE, which GitHub runners don't provide.
 (cd "$workdir" && ./app.AppImage --appimage-extract >/dev/null)
-[ -f "$workdir/squashfs-root/AppRun" ] && [ -r "$workdir/squashfs-root/AppRun" ] || {
-  echo "FAIL: the bundle has no readable AppRun entry point"
+[ -f "$workdir/squashfs-root/AppRun" ] && [ -r "$workdir/squashfs-root/AppRun" ] &&
+  [ -x "$workdir/squashfs-root/AppRun" ] || {
+  echo "FAIL: the bundle has no readable, executable AppRun entry point"
+  exit 1
+}
+wrapped="$workdir/squashfs-root/AppRun.wrapped"
+[ ! -e "$wrapped" ] && [ ! -L "$wrapped" ] || { [ -f "$wrapped" ] && [ -x "$wrapped" ]; } || {
+  echo "FAIL: the bundle's AppRun.wrapped launcher is not an executable file"
   exit 1
 }
 # Match any soname: a bundled copy breaks EGL wherever it is placed.
