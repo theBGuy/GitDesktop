@@ -570,9 +570,7 @@ function StatusEntry({
  *  captured when the edit OPENS, so a refetch under the dialog can't swap what it
  *  was seeded from. */
 export type StatusEditorState =
-  | { mode: "create" }
-  | { mode: "edit"; update: ProjectStatusUpdate }
-  | null;
+  { mode: "create" } | { mode: "edit"; update: ProjectStatusUpdate } | null;
 
 /** The select's key for "no status", which only an edit offers: GitHub reads a
  *  create with no status as an empty request when nothing else is filled in. */

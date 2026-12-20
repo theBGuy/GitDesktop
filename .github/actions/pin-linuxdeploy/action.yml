@@ -5,8 +5,8 @@ description: >-
   Supply a SHA256-verified runtime input.
 
 # Cache names must match the bundler's tools, including LINUXDEPLOY_COMMIT_HASH.
-# appimage-guard.sh checks the pinned linuxdeploy, bundled AppRun, and cached
-# AppImage plugin.
+# appimage-guard.sh checks the cached and executed copies of linuxdeploy and
+# the AppImage plugin, and the bundled AppRun.
 # It also checks the pinned runtime input.
 
 runs:
@@ -34,13 +34,14 @@ runs:
         # The gate is arch-agnostic (runner.os); this pin is not.
         [ "$(uname -m)" = x86_64 ] || { echo "pin-linuxdeploy is x86_64-only"; exit 1; }
         cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
-        target="$cache_dir/$LINUXDEPLOY_CACHE_NAME"
-        mkdir -p "$cache_dir"
+        linuxdeploy_dir="$cache_dir/${LINUXDEPLOY_CACHE_NAME%.AppImage}"
+        mkdir -p "$linuxdeploy_dir"
+        target="$linuxdeploy_dir/$LINUXDEPLOY_CACHE_NAME"
         curl -fsSL --retry 3 \
           -o "$target" \
           "$LINUXDEPLOY_URL"
-        # The linuxdeploy hash is only valid at seed time: the bundler patches
-        # its cached binary in place (dd zeroes 3 bytes) before running it.
+        # The cached linuxdeploy retains its seed hash. The bundler patches
+        # only the copy in bundle/appimage/tools (dd zeroes 3 bytes) before running it.
         echo "${LINUXDEPLOY_SHA256}  ${target}" | sha256sum -c -
         chmod +x "$target"
         target="$cache_dir/AppRun-x86_64"
@@ -50,10 +51,13 @@ runs:
         echo "${APPRUN_SHA256}  ${target}" | sha256sum -c -
         chmod +x "$target"
         echo "GD_LINUXDEPLOY_PIN=$LINUXDEPLOY_CACHE_NAME" >> "$GITHUB_ENV"
+        echo "GD_LINUXDEPLOY_SHA256=$LINUXDEPLOY_SHA256" >> "$GITHUB_ENV"
         echo "GD_APPRUN_SHA256=$APPRUN_SHA256" >> "$GITHUB_ENV"
 
-        # Tauri's plugin cache filename carries neither architecture nor version.
-        target="$cache_dir/linuxdeploy-plugin-appimage.AppImage"
+        # Tauri's plugin cache directory carries the architecture but no version.
+        plugin_dir="$cache_dir/linuxdeploy-plugin-appimage-x86_64"
+        mkdir -p "$plugin_dir"
+        target="$plugin_dir/linuxdeploy-plugin-appimage.AppImage"
         curl -fsSL --retry 3 \
           -o "$target" \
           "$PLUGIN_URL"

@@ -9,8 +9,7 @@ export const compactNumber = new Intl.NumberFormat(undefined, {
 /** A flat, virtualizer-friendly view of owner-grouped repos: a header row per
  *  owner followed by that owner's repos. */
 export type ExploreRow =
-  | { kind: "header"; owner: string }
-  | { kind: "repo"; repo: ForgeSearchRepo };
+  { kind: "header"; owner: string } | { kind: "repo"; repo: ForgeSearchRepo };
 
 /**
  * Map a {@link ForgeRepo} (the "your repos" shape) onto the richer

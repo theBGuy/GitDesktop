@@ -83,11 +83,7 @@ export interface RunFilters {
 }
 
 export type WorkflowInputKind =
-  | "string"
-  | "choice"
-  | "boolean"
-  | "number"
-  | "environment";
+  "string" | "choice" | "boolean" | "number" | "environment";
 
 /** One `workflow_dispatch` input, in file order. `default` and `options` are the
  *  yml's raw scalar text. */

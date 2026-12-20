@@ -100,8 +100,7 @@ export function interpreterForExt(path: string): Interpreter | null {
 /** Where a task's script comes from: an existing file in the repo (run live, in
  *  place) or an inline body saved with the task. */
 export type TaskSource =
-  | { kind: "file"; path: string }
-  | { kind: "inline"; body: string };
+  { kind: "file"; path: string } | { kind: "inline"; body: string };
 
 /** The `resolve_task_script` command's reply (Rust `ResolvedTaskScript`): where a
  *  file task's script lands in the open repo, and whether it's there. A

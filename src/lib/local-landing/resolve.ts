@@ -49,9 +49,7 @@ export interface LocalLandingOptions {
 }
 
 type Raced =
-  | { kind: "value" }
-  | { kind: "error"; error: unknown }
-  | { kind: "timeout" };
+  { kind: "value" } | { kind: "error"; error: unknown } | { kind: "timeout" };
 
 /** `withDeadline` for a leg that must tell a rejection (its error is the
  *  stale-path evidence) from an expiry (which is evidence of nothing). */

@@ -25,7 +25,13 @@ import { useFindScope } from "@/features/find/use-find-scope";
 import { usePlanStore } from "@/features/plan/store";
 import {
   AgentPicker,
+  COMPOSER_CONTAINER_CLASS,
+  COMPOSER_MODEL_CLASS,
+  COMPOSER_PAIR_CLASS,
+  COMPOSER_PICKERS_CLASS,
+  COMPOSER_TOOLBAR_CLASS,
   ComposerOptions,
+  DOCKED_CONTENT_MIN_PX,
   ModelPicker,
 } from "@/features/sessions/AgentPickers";
 import { AgentTranscript } from "@/features/sessions/AgentTranscript";
@@ -37,11 +43,13 @@ import {
 import { type AgentKind, defaultAgentKind } from "@/lib/ai/agent";
 import { formatUsd } from "@/lib/ai/cost";
 import { copyText } from "@/lib/clipboard";
+import { fitTextareaHeight } from "@/lib/fit-textarea-height";
 import { eventToBinding, formatBinding } from "@/lib/hotkeys/binding";
 import { useSettings } from "@/lib/settings/queries";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { toastError } from "@/lib/toast";
 import { useToastClearance } from "@/lib/use-toast-clearance";
+import { cn } from "@/lib/utils";
 import {
   PLAN_BUTTON_LABEL,
   PLAN_BUTTON_REASON,
@@ -267,20 +275,35 @@ export function ResearchComposer({
   return (
     // Docked like the Delegate/Plan panels: intro floats above, the composer is
     // pinned to the bottom edge so its toolbar holds steady as the textarea grows.
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto p-6 text-center">
-        <div className="flex max-w-md flex-col gap-2">
-          <h2 className="text-base font-medium text-balance">{copy.heading}</h2>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            A read-only agent searches the web and reads your repo, then streams
-            a cited report here. Nothing is changed; turn it into a plan or save
-            it when you're happy. Start several — they run side by side.
-          </p>
+    // Once the intro is at 0 px the column itself scrolls, so a composer taller
+    // than a short window keeps every control reachable. Positioned, so an
+    // sr-only description inside overflows this scroller, never the document.
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
+      {/* The scroll box carries no vertical padding so it can shrink to 0 px
+          and leave a short window's height to the pinned composer. */}
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-y-auto px-6 text-center">
+        <div className="flex w-full flex-col items-center py-6">
+          <div className="flex max-w-md flex-col gap-2">
+            <h2 className="text-base font-medium text-balance">
+              {copy.heading}
+            </h2>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              A read-only agent searches the web and reads your repo, then
+              streams a cited report here. Nothing is changed; turn it into a
+              plan or save it when you're happy. Start several — they run side
+              by side.
+            </p>
+          </div>
         </div>
       </div>
 
       <div ref={composerBarRef} className="shrink-0 border-t p-2">
-        <div className="flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30">
+        <div
+          className={cn(
+            "flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30",
+            COMPOSER_CONTAINER_CLASS,
+          )}
+        >
           <textarea
             value={topic}
             onChange={(e) => setTopic(e.target.value)}
@@ -299,24 +322,29 @@ export function ResearchComposer({
           <p className="text-[11px] leading-relaxed text-muted-foreground">
             {copy.note}
           </p>
-          <div className="flex items-center gap-2 border-t pt-2">
-            <IntentPicker value={depth} onChange={setDepth} />
-            <AgentPicker
-              value={agent}
-              onChange={(a) => {
-                setAgentPick(a);
-                setModel(""); // model lists differ between agents
-                setModelAgent(null);
-              }}
-            />
-            <ModelPicker
-              value={modelForAgent}
-              onChange={(m) => {
-                setModel(m);
-                setModelAgent(agent);
-              }}
-              agent={agent}
-            />
+          <div className={COMPOSER_TOOLBAR_CLASS}>
+            <div className={COMPOSER_PICKERS_CLASS.research}>
+              <IntentPicker value={depth} onChange={setDepth} />
+              <div className={COMPOSER_PAIR_CLASS}>
+                <AgentPicker
+                  value={agent}
+                  onChange={(a) => {
+                    setAgentPick(a);
+                    setModel(""); // model lists differ between agents
+                    setModelAgent(null);
+                  }}
+                />
+                <ModelPicker
+                  value={modelForAgent}
+                  onChange={(m) => {
+                    setModel(m);
+                    setModelAgent(agent);
+                  }}
+                  agent={agent}
+                  className={COMPOSER_MODEL_CLASS.research}
+                />
+              </div>
+            </div>
             <ComposerOptions
               effort={effort}
               onEffort={setEffort}
@@ -324,7 +352,7 @@ export function ResearchComposer({
               effortFor={{ agent, model: modelForAgent, isolation: "worktree" }}
             />
             <div className="ml-auto flex items-center gap-2">
-              <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">
+              <span className="hidden truncate text-[11px] text-muted-foreground @min-[54rem]/composer:inline">
                 {formatBinding("mod+enter")} to research
               </span>
               <Button
@@ -435,8 +463,8 @@ function ResearchResult({ run }: { run: ResearchRun }) {
     error,
     reportPath,
   } = run;
-  // Measured from the docked stack's wrapper: its top is the action row's, and it
-  // resizes as the follow-up composer below grows, which moves that row up.
+  // Measured from the docked stack's box: its top is the stack's visible top even
+  // while the stack scrolls, and it rises as the follow-up composer below grows.
   const actionRowRef = useRef<HTMLDivElement>(null);
   useToastClearance(actionRowRef, Boolean(report || error));
 
@@ -550,7 +578,14 @@ function ResearchResult({ run }: { run: ResearchRun }) {
         </div>
       )}
 
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+      {/* The report keeps its minimum; below it the docked stack scrolls. Both
+          are positioned, so an sr-only copy or reason inside either overflows
+          that scroller, never the document. */}
+      <div
+        ref={scrollRef}
+        className="relative flex-1 overflow-y-auto px-4 py-3"
+        style={{ minHeight: DOCKED_CONTENT_MIN_PX }}
+      >
         <div ref={find.rootRef} className="flex flex-col gap-4">
           {/* The whole session: each completed earlier turn, then the current one. */}
           {history.map((turn, i, arr) => {
@@ -602,9 +637,15 @@ function ResearchResult({ run }: { run: ResearchRun }) {
       </div>
 
       {(report || error) && (
-        <div ref={actionRowRef} className="shrink-0">
+        <div
+          ref={actionRowRef}
+          className="relative min-h-0 overflow-x-hidden overflow-y-auto"
+        >
           <div className="border-t">
-            <div className="flex items-center gap-2 px-3 py-2.5">
+            {/* Wraps rather than squeezing: line breaks read each item's full
+                width, so the path drops to its own line before it shrinks, and
+                only shrinks (middle-truncating) once it is wider than a line. */}
+            <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
               {costUsd != null && (
                 <span
                   className="text-[11px] text-muted-foreground tabular-nums"
@@ -621,7 +662,7 @@ function ResearchResult({ run }: { run: ResearchRun }) {
                 </span>
               )}
               {report && (
-                <div className="ml-auto flex shrink-0 items-center gap-2">
+                <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                   <Button
                     variant="outline"
                     size="sm"
@@ -741,18 +782,19 @@ function ResearchFollowUp({ run }: { run: ResearchRun }) {
     clearResearchFollowUpDraft(run.id);
   };
 
-  // Auto-grow the textarea with its content (JS, not CSS field-sizing, for webview
-  // portability — see SessionComposer).
+  // Auto-grow the textarea with its content, then scroll.
   // biome-ignore lint/correctness/useExhaustiveDependencies: resize on text change
   useLayoutEffect(() => {
-    const ta = ref.current;
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(ta.scrollHeight, 120)}px`;
+    if (ref.current) fitTextareaHeight(ref.current, 120);
   }, [text]);
 
   return (
-    <div className="flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30">
+    <div
+      className={cn(
+        "flex flex-col gap-2 border border-input bg-transparent p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/50 dark:bg-input/30",
+        COMPOSER_CONTAINER_CLASS,
+      )}
+    >
       <textarea
         ref={ref}
         value={text}
@@ -769,17 +811,26 @@ function ResearchFollowUp({ run }: { run: ResearchRun }) {
         aria-label="Continue the research"
         className="max-h-32 min-h-9 w-full resize-none overflow-y-auto bg-transparent text-xs leading-relaxed outline-none placeholder:text-muted-foreground disabled:opacity-60"
       />
-      <div className="flex items-center gap-2 border-t pt-2">
-        <IntentPicker value={depth} onChange={setDepth} />
-        {/* The agent is fixed for the conversation — a quiet label, not a picker. */}
-        <span
-          className="shrink-0 text-[11px] text-muted-foreground"
-          title="The agent can't change mid-conversation"
-        >
-          {AGENT_LABEL[run.agent]}
-        </span>
-        <ModelPicker value={model} onChange={setModel} agent={run.agent} />
-        <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">
+      <div className={COMPOSER_TOOLBAR_CLASS}>
+        {/* The model box stays outside the group, so a folded row puts it on
+            the Send line instead of a third line of its own. */}
+        <div className={COMPOSER_PICKERS_CLASS.researchReply}>
+          <IntentPicker value={depth} onChange={setDepth} />
+          {/* The agent is fixed for the conversation — a quiet label, not a picker. */}
+          <span
+            className="shrink-0 text-[11px] text-muted-foreground"
+            title="The agent can't change mid-conversation"
+          >
+            {AGENT_LABEL[run.agent]}
+          </span>
+        </div>
+        <ModelPicker
+          value={model}
+          onChange={setModel}
+          agent={run.agent}
+          className={COMPOSER_MODEL_CLASS.researchReply}
+        />
+        <span className="hidden truncate text-[11px] text-muted-foreground @min-[39rem]/composer:inline">
           ↵ send · ⇧↵ newline
         </span>
         <DisabledReasonButton

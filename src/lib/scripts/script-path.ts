@@ -14,9 +14,7 @@ export type FlipOutcome =
 
 /** Which missing-file sentence the run dialog shows. */
 export type MissingScriptCase =
-  | "absolute"
-  | "repo-relative"
-  | "global-relative";
+  "absolute" | "repo-relative" | "global-relative";
 
 // Rust's `Path::is_absolute` is per-OS (`/x` isn't absolute on Windows, `C:/x`
 // is relative on Linux); this approximation only decides whether to rewrite and

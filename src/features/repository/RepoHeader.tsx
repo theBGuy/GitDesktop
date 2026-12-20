@@ -19,7 +19,8 @@ export function RepoHeader({ repoPath }: { repoPath: string }) {
 
   return (
     // The named container drives the compact layout of the branch, badges and
-    // repo switcher below 56rem of header content.
+    // repo switcher below 56rem of header content, and folds Publish to its
+    // icon below 48rem.
     <header className="@container/repo-header flex items-center gap-2 border-b px-3 py-2">
       <Button
         variant="ghost"

@@ -33,11 +33,7 @@ import { remoteCompareValue } from "./compare-remote-ref";
 /** `comparing`: a pick's fetch finished and the reads that decide Create are
  *  re-reading; the stamp still holds Create and dims the lists. */
 export type CompareFetchPhase =
-  | "fetching"
-  | "comparing"
-  | "failed"
-  | "offline"
-  | "done";
+  "fetching" | "comparing" | "failed" | "offline" | "done";
 
 /** One remote fetch Compare started, stamped when it started. The panel paints
  *  a stamp only for its own repo and only while its pick is still the current

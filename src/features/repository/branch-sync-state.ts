@@ -64,10 +64,7 @@ export function pushWouldCreate(dest: {
 /** What a branch push did, decided BEFORE the push from last-fetch presence:
  *  the push IPC reports no created-vs-updated signal. */
 export type PushOutcome =
-  | "created"
-  | "updated-and-tracking"
-  | "pushed"
-  | "unknown";
+  "created" | "updated-and-tracking" | "pushed" | "unknown";
 
 /** `willPublish`: the push can create or retrack on the destination. `create`:
  *  the route's willCreateOnRemote/pushWouldCreate result; undefined = presence

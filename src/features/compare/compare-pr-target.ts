@@ -6,12 +6,7 @@ import { remoteCompareValue } from "./compare-remote-ref";
  *  `parent`/`fork` need the lens gate (a GitHub fork with an upstream remote);
  *  `plain` is origin/<b> without it; `own-copy` is origin/<current>. */
 export type ComparePrKind =
-  | "local"
-  | "parent"
-  | "fork"
-  | "plain"
-  | "hidden"
-  | "own-copy";
+  "local" | "parent" | "fork" | "plain" | "hidden" | "own-copy";
 
 const KIND_PROPS: Record<
   ComparePrKind,

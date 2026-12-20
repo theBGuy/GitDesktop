@@ -200,11 +200,7 @@ function movedSourcePath(
 
 export type ModeTransition = "to-exec" | "from-exec" | "other";
 export type HeaderOnlyKind =
-  | "new-empty"
-  | "deleted-empty"
-  | "mode"
-  | "rename"
-  | "copy";
+  "new-empty" | "deleted-empty" | "mode" | "rename" | "copy";
 
 /** A diff section that changes no content: only its header says what changed. */
 export interface HeaderOnlyDiff {

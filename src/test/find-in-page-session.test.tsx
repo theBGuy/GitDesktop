@@ -132,7 +132,7 @@ const filterFocused = vi.fn();
 function Host({ s }: { s: AgentSession }) {
   useHotkeysListener();
   useHotkeyAction("focus-filter", filterFocused);
-  return <SessionConversation session={s} repoPath="C:/repo" terminalOpen />;
+  return <SessionConversation session={s} repoPath="C:/repo" />;
 }
 
 function renderSession(s = session(TURNS)) {

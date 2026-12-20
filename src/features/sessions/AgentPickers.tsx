@@ -52,6 +52,47 @@ import { cn } from "@/lib/utils";
 // their own module so those surfaces don't import each other (the composer imports
 // the ensemble dialog, which needs the pickers — a cycle if they lived together).
 
+/** The Agent tab's composer toolbars that fold at a narrow pane. */
+export type ComposerFold = "task" | "reply" | "research" | "researchReply";
+
+/** On a composer's bordered box, the toolbar's parent: the fold queries read
+ *  its width, never the viewport's. */
+export const COMPOSER_CONTAINER_CLASS = "@container/composer";
+
+/** The height a view's content keeps beside its docked composer bar: below it
+ *  the bar stops growing into the content and scrolls inside itself instead. */
+export const DOCKED_CONTENT_MIN_PX = 64;
+
+export const COMPOSER_TOOLBAR_CLASS =
+  "flex flex-wrap items-center gap-x-2 gap-y-1.5 border-t pt-2";
+
+// Fixed thresholds (the widest line each row can show) decide when a row folds,
+// so a longer agent label or the Options badge never folds it. Inside a folded
+// row the items still wrap by their own widths, so a label change can add a line.
+export const COMPOSER_PICKERS_CLASS: Record<ComposerFold, string> = {
+  task: "flex min-w-0 items-center gap-2 @max-[35rem]/composer:basis-full @max-[35rem]/composer:flex-wrap @max-[35rem]/composer:gap-y-1.5",
+  reply:
+    "flex min-w-0 items-center gap-2 @max-[25rem]/composer:basis-full @max-[25rem]/composer:flex-wrap @max-[25rem]/composer:gap-y-1.5",
+  research:
+    "flex min-w-0 items-center gap-2 @max-[44rem]/composer:basis-full @max-[44rem]/composer:flex-wrap @max-[44rem]/composer:gap-y-1.5",
+  researchReply:
+    "flex min-w-0 items-center gap-2 @max-[30rem]/composer:basis-full",
+};
+
+// A wrapping line breaks on the item's hypothetical size, so the 7rem basis
+// lets the model box share a line whenever its 112 px minimum fits.
+export const COMPOSER_MODEL_CLASS: Record<ComposerFold, string> = {
+  task: "@max-[35rem]/composer:grow @max-[35rem]/composer:basis-28",
+  reply: "@max-[25rem]/composer:grow @max-[25rem]/composer:basis-28",
+  research: "@max-[44rem]/composer:grow @max-[44rem]/composer:basis-28",
+  researchReply: "@max-[30rem]/composer:grow @max-[30rem]/composer:basis-28",
+};
+
+/** The research composer's agent-and-model pair, on a line of its own below
+ *  the narrower threshold so the intent picker keeps the first. */
+export const COMPOSER_PAIR_CLASS =
+  "flex min-w-0 items-center gap-2 @max-[44rem]/composer:grow @max-[31rem]/composer:basis-full @max-[31rem]/composer:flex-wrap @max-[31rem]/composer:gap-y-1.5";
+
 /** Compact display labels for each agent CLI — for list rows, headers, badges. */
 export const AGENT_LABELS: Record<AgentKind, string> = {
   claude: "Claude",
@@ -75,10 +116,13 @@ export function ModelPicker({
   value,
   onChange,
   agent,
+  className,
 }: {
   value: string;
   onChange: (m: string) => void;
   agent: AgentKind;
+  /** Merged last onto the input group, its row's flex item. */
+  className?: string;
 }) {
   // Listing a CLI's catalog spawns it, so the probe waits for intent to pick a
   // model — sticky, so the list stays put for the rest of the picker's life.
@@ -120,7 +164,10 @@ export function ModelPicker({
         // Long ids outrun the capped width with the caret hiding the tail, and
         // an input has no truncation tooltip of its own.
         title={value || undefined}
-        className="h-7 w-auto max-w-44 min-w-28 border-transparent text-muted-foreground hover:bg-muted dark:bg-transparent"
+        className={cn(
+          "h-7 w-auto max-w-44 min-w-28 border-transparent text-muted-foreground hover:bg-muted dark:bg-transparent",
+          className,
+        )}
         onFocus={() => setWanted(true)}
       />
       {/* The input is narrow, so the default `w-(--anchor-width)` popup clips

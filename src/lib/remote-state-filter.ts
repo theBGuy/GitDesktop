@@ -70,9 +70,7 @@ export type PrAlignProbe =
   | { status: "ok"; locked: boolean; state: string | undefined };
 
 export type PrAlignStepResult =
-  | { do: "settle"; tab: PrListTab }
-  | { do: "wait" }
-  | { do: "disarm" };
+  { do: "settle"; tab: PrListTab } | { do: "wait" } | { do: "disarm" };
 
 /** What a pending remote align does next. Only a `lockable` provider's would-be
  *  Closed answer consults `probe`, since a locked GitLab MR reads "MERGING" while

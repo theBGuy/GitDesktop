@@ -72,8 +72,7 @@ export const MERGE_DISCARDED_UNRECORDED_NOTE =
 
 /** What the abort of a refused merge's worktree answered, or its error. */
 export type RefusedMergeDiscard =
-  | { aborted: api.LocalPrMergeAbortOutcome }
-  | { error: unknown };
+  { aborted: api.LocalPrMergeAbortOutcome } | { error: unknown };
 
 /** A merge's outcome; `refused` names why the fresh record kept a conflicted
  *  merge out, and `discard` what the abort of its worktree did. */
@@ -521,8 +520,7 @@ export type LocalPrUpdateFinishResult = {
   approvalCleared: boolean;
 };
 export type LocalPrDiscardResult =
-  | { status: "discarded" }
-  | { status: "updated"; approvalCleared: boolean };
+  { status: "discarded" } | { status: "updated"; approvalCleared: boolean };
 
 export const UPDATE_NOT_OPEN_MESSAGE =
   "This pull request is no longer open, so the update was discarded.";

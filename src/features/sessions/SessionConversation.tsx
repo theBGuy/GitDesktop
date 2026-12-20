@@ -6,7 +6,9 @@ import {
 import { AnimatePresence, m } from "motion/react";
 import {
   type MouseEvent,
+  startTransition,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
@@ -14,6 +16,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useFindScope } from "@/features/find/use-find-scope";
+import { DOCKED_CONTENT_MIN_PX } from "@/features/sessions/AgentPickers";
 import { quickTransition } from "@/lib/motion";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useToastClearance } from "@/lib/use-toast-clearance";
@@ -28,6 +31,11 @@ import {
   useColumnLayoutAnchor,
 } from "./use-column-layout-anchor";
 
+/** The transcript's least height, shared with the other docked views: room
+ *  for the Latest button with its focus ring, the transcript's top padding and
+ *  two lines of narration. */
+export const TRANSCRIPT_MIN_PX = DOCKED_CONTENT_MIN_PX;
+
 /**
  * The conversation column of the agent canvas: a document-style log of turns
  * (your prompt, then the agent's streamed narration + per-turn status), with a
@@ -39,22 +47,72 @@ import {
 export function SessionConversation({
   session,
   repoPath,
-  terminalOpen,
+  onFloorChange,
 }: {
   session: AgentSession;
   repoPath: string;
-  /** The terminal dock is open below this column. */
-  terminalOpen: boolean;
+  /** The height this column needs to show its reply bar whole above a
+   *  transcript of {@link TRANSCRIPT_MIN_PX}, reported on mount and on each
+   *  change of its value. */
+  onFloorChange?: (px: number) => void;
 }) {
   const resume = useSessionsStore((s) => s.resume);
   const busy = useSessionsStore((s) => s.busyId === session.id);
   const scrollRef = useRef<HTMLDivElement>(null);
   const paneEl = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<SessionComposerHandle>(null);
-  // With the terminal dock open below it, the bottom bar sits mid-window, clear
-  // of the toasts' corner, so lifting them would only strand them.
+  // Toasts always sit above the bottom bar, the terminal dock open or closed:
+  // a toast's height varies (a wrapped error), so no dock height keeps one off
+  // Send.
   const bottomBarRef = useRef<HTMLDivElement>(null);
-  useToastClearance(bottomBarRef, !terminalOpen);
+  useToastClearance(bottomBarRef, true);
+  const barBodyRef = useRef<HTMLDivElement>(null);
+  const transcriptBoxRef = useRef<HTMLDivElement>(null);
+  // Each report re-renders the canvas, and the observers fire on every resize
+  // of their boxes, so only a new value is reported.
+  const reportedFloor = useRef<number | null>(null);
+  // The floor counts the bar's natural height (content plus border), not its
+  // box: a bar capped by a short column would otherwise report the cap and
+  // never get its room back.
+  const reportFloor = useEffectEvent(() => {
+    const pane = paneEl.current;
+    const box = transcriptBoxRef.current;
+    const bar = bottomBarRef.current;
+    if (!pane || !box || !bar || pane.offsetHeight === 0) return;
+    const rest = Math.max(
+      0,
+      pane.offsetHeight - box.offsetHeight - bar.offsetHeight,
+    );
+    const natural = bar.scrollHeight + bar.offsetHeight - bar.clientHeight;
+    const floor = rest + natural + TRANSCRIPT_MIN_PX;
+    if (floor === reportedFloor.current) return;
+    reportedFloor.current = floor;
+    onFloorChange?.(floor);
+  });
+  // The observer's report runs in a transition, never flushSync or a plain
+  // update: it resizes the dock and so the transcript box, an observed box,
+  // and a commit inside the delivery raises Chromium's ResizeObserver loop
+  // error. A sync external-store update in the same delivery (the toast
+  // clearance AppToaster reads) would pull a plain update into its commit.
+  // Until it lands the bar shrinks and scrolls rather than reaching under the
+  // dock. The pane is watched too, so a report skipped while it read 0 runs
+  // once it lays out, even when nothing inside it resizes.
+  useLayoutEffect(() => {
+    reportFloor();
+    const pane = paneEl.current;
+    const bar = bottomBarRef.current;
+    const body = barBodyRef.current;
+    const box = transcriptBoxRef.current;
+    if (!pane || !bar || !body || !box) return;
+    const observer = new ResizeObserver(() =>
+      startTransition(() => reportFloor()),
+    );
+    observer.observe(pane);
+    observer.observe(bar);
+    observer.observe(body);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, []);
   // Whether the view is pinned to the bottom (so streaming output keeps it
   // there). `atBottom` mirrors it for rendering the "Latest" button; `stick`
   // is read by the auto-scroll effect without a stale closure.
@@ -181,7 +239,11 @@ export function SessionConversation({
       className="flex min-h-0 flex-1 flex-col outline-none"
     >
       {find.bar}
-      <div className="relative min-h-0 flex-1">
+      <div
+        ref={transcriptBoxRef}
+        className="relative flex-1"
+        style={{ minHeight: TRANSCRIPT_MIN_PX }}
+      >
         {/* Positioned: the column anchor measures step boxes by their offset
             chain up to this element, which must sit on that chain. */}
         <div
@@ -237,29 +299,41 @@ export function SessionConversation({
           )}
         </AnimatePresence>
       </div>
-      <div ref={bottomBarRef} className="shrink-0 border-t p-2">
-        {session.kept ? (
-          <div className="flex items-center gap-2 px-1 py-1">
-            <span className="min-w-0 flex-1 text-[11px] text-muted-foreground">
-              Kept on <span className="font-mono">{session.branch}</span> —
-              resume to continue the conversation.
-            </span>
-            <Button
-              size="sm"
-              className="shrink-0"
-              disabled={busy}
-              onClick={() => resume(session.id)}
-            >
-              Resume
-            </Button>
-          </div>
-        ) : (
-          <SessionComposer
-            repoPath={repoPath}
-            session={session}
-            handleRef={composerRef}
-          />
-        )}
+      {/* The dock keeps the bar's room, so the bar shrinks and scrolls only in
+          a column too short for it beside the transcript's minimum. The
+          floor's observer watches its body, since a capped bar's own box
+          keeps its size when the content grows, and its own box, which alone
+          shrinks when a find bar opens over a transcript at its minimum.
+          Positioned, so the composer's sr-only reason line overflows the bar,
+          never the document. */}
+      <div
+        ref={bottomBarRef}
+        className="relative min-h-0 overflow-x-hidden overflow-y-auto border-t"
+      >
+        <div ref={barBodyRef} className="p-2">
+          {session.kept ? (
+            <div className="flex items-center gap-2 px-1 py-1">
+              <span className="min-w-0 flex-1 text-[11px] text-muted-foreground">
+                Kept on <span className="font-mono">{session.branch}</span> —
+                resume to continue the conversation.
+              </span>
+              <Button
+                size="sm"
+                className="shrink-0"
+                disabled={busy}
+                onClick={() => resume(session.id)}
+              >
+                Resume
+              </Button>
+            </div>
+          ) : (
+            <SessionComposer
+              repoPath={repoPath}
+              session={session}
+              handleRef={composerRef}
+            />
+          )}
+        </div>
       </div>
     </div>
   );

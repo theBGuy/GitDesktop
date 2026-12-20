@@ -76,10 +76,7 @@ export const ghDiscussionReactions = (repoPath: string, number: number) =>
   invoke<IssueReactions>("gh_discussion_reactions", { repoPath, number });
 
 export type DiscussionLockReason =
-  | "OFF_TOPIC"
-  | "TOO_HEATED"
-  | "RESOLVED"
-  | "SPAM";
+  "OFF_TOPIC" | "TOO_HEATED" | "RESOLVED" | "SPAM";
 
 export const ghDiscussionLock = (
   repoPath: string,

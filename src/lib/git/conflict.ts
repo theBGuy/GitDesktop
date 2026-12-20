@@ -44,8 +44,7 @@ export interface ConflictSides {
 /** Verdict of a hash-guarded `resolveConflict` write. `changedOnDisk`: the
  *  working file changed after the caller's read; nothing was written or staged. */
 export type ResolveConflictOutcome =
-  | { kind: "written" }
-  | { kind: "changedOnDisk" };
+  { kind: "written" } | { kind: "changedOnDisk" };
 
 /** The hash-guard refusal, worded identically at both Accepts. */
 export const changedOnDiskCopy = (fileName: string) =>
