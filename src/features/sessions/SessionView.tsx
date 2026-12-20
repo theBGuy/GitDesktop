@@ -34,6 +34,8 @@ import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { usePrAuditByBranch } from "@/lib/pulls/audit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
+import { cn } from "@/lib/utils";
+import { DOCKED_CONTENT_MIN_PX } from "./AgentPickers";
 import { ContainerLaunchPanel } from "./ContainerLaunchPanel";
 import { PrAuditChip } from "./PrAuditChip";
 import { SessionActivation } from "./SessionActivation";
@@ -45,6 +47,12 @@ import { useSessionTerminal } from "./useSessionTerminal";
 import { WorktreeChangesView } from "./WorktreeChangesView";
 
 type Segment = "conversation" | "changes";
+
+/** The Changes view's fixed part above its docked-content minimum at the
+ *  narrowest pane, measured in Chromium (PR #834 round 9 renders): the diff
+ *  views' header and file toolbar take 98 px, and the file rail's "Clear
+ *  filter" empty state ends 166.5 px down, so 103 keeps both whole. */
+const CHANGES_CHROME_PX = 103;
 
 /**
  * The agent "canvas". With no session selected it's the new-session activation
@@ -202,8 +210,15 @@ function SessionCanvas({
   const doCreatePr = () => {
     if (!blocked && kept) openLocalPrCreate({ defaultHead: session.branch });
   };
+  // The floor belongs to the mounted conversation, and its remount re-measures
+  // it (the reply draft does not survive the flip), so a kept floor would size
+  // the dock from the departed conversation for the first commit back.
+  const showSegment = (next: Segment) => {
+    if (next !== "conversation") setConversationFloor(null);
+    setSegment(next);
+  };
   const toggleView = () =>
-    setSegment((s) => (s === "conversation" ? "changes" : "conversation"));
+    showSegment(segment === "conversation" ? "changes" : "conversation");
 
   useHotkeyAction(
     "agent-keep-session",
@@ -321,7 +336,10 @@ function SessionCanvas({
           </div>
         )}
         <div className="flex items-center justify-between gap-2 px-3 py-2.5">
-          <Tabs value={segment} onValueChange={(v) => setSegment(v as Segment)}>
+          <Tabs
+            value={segment}
+            onValueChange={(v) => showSegment(v as Segment)}
+          >
             <TabsList>
               <TabsTrigger value="conversation">Conversation</TabsTrigger>
               <TabsTrigger value="changes">
@@ -416,7 +434,14 @@ function SessionCanvas({
 
       {/* The box the column and the dock share: the dock measures it. */}
       <div ref={dockAreaRef} className="flex min-h-0 flex-1 flex-col">
-        <div className="flex min-h-0 flex-1 flex-col">
+        {/* Clipped under Changes, so a diff view taller than its box never
+            paints over or blocks the dock. */}
+        <div
+          className={cn(
+            "flex min-h-0 flex-1 flex-col",
+            segment === "changes" && "overflow-hidden",
+          )}
+        >
           {segment === "conversation" ? (
             <SessionConversation
               session={session}
@@ -428,8 +453,9 @@ function SessionCanvas({
           )}
         </div>
 
-        {/* Under Changes the dock keeps the conversation's last floor, so a
-            segment flip never resizes it. */}
+        {/* Under Changes the conversation is unmounted, so the dock leaves only
+            the Changes view's minimum: its fixed part plus the docked content's
+            minimum. The dragged height is the dock's own state. */}
         <TerminalDock
           session={session}
           open={terminalOpen}
@@ -437,7 +463,11 @@ function SessionCanvas({
           launch={launch}
           onRestart={restartTerminal}
           onStop={stopFromDock}
-          reserve={conversationFloor ?? TRANSCRIPT_MIN_PX}
+          reserve={
+            segment === "conversation"
+              ? (conversationFloor ?? TRANSCRIPT_MIN_PX)
+              : CHANGES_CHROME_PX + DOCKED_CONTENT_MIN_PX
+          }
           onCloseFocus={focusTerminalControl}
         />
       </div>

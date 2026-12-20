@@ -9,6 +9,7 @@ import { flushSync } from "react-dom";
 import { usePanelPortalContainer } from "@/components/panel-portal";
 import { Button } from "@/components/ui/button";
 import type { AgentSession } from "@/features/sessions/store";
+import { cn } from "@/lib/utils";
 import { LazyTerminal } from "./LazyTerminal";
 import {
   consumeShellFocusRequest,
@@ -503,7 +504,10 @@ export function TerminalDock({
       <div
         ref={termRef}
         inert={terminalHidden}
-        className={`flex min-h-0 flex-1 flex-col${terminalHidden ? " [clip-path:inset(50%)]" : ""}`}
+        className={cn(
+          "flex min-h-0 flex-1 flex-col",
+          terminalHidden && "[clip-path:inset(50%)]",
+        )}
       >
         <LazyTerminal
           key={termKey}

@@ -20,6 +20,7 @@ import {
   onTestFinished,
   vi,
 } from "vitest";
+import { DOCKED_CONTENT_MIN_PX } from "@/features/sessions/AgentPickers";
 import {
   SessionConversation,
   TRANSCRIPT_MIN_PX,
@@ -371,6 +372,9 @@ const fire = (el: Element) =>
 
 type Canvas = ReturnType<typeof layout>;
 const shown = (l: Canvas) => l.dock.style.height;
+/** What the Changes segment keeps above the dock: SessionView's measured
+ *  fixed part (103) plus the docked content's minimum. */
+const CHANGES_RESERVE_PX = 103 + DOCKED_CONTENT_MIN_PX;
 
 /** Reports the conversation's floor, then the area. */
 function settle(l: Canvas) {
@@ -606,27 +610,38 @@ describe("the reply bar keeps its room above the terminal dock", () => {
     expect(shown(l)).toBe(`${500 - (49 + TRANSCRIPT_MIN_PX)}px`);
   });
 
-  it("keeps the dock's height across the Changes segment", async () => {
+  it("reserves only the Changes view's minimum under Changes, clipping it there, and the conversation's floor again on return", async () => {
     const user = userEvent.setup();
     const { l } = openCanvas();
     prefer(l, 400);
     geo.area = 500;
     fire(l.area);
     expect(shown(l)).toBe("154px");
+    const column = l.area.firstElementChild as HTMLElement;
+    expect(column).not.toHaveClass("overflow-hidden");
 
     await user.click(screen.getByRole("tab", { name: /Changes/ }));
     expect(screen.queryByRole("textbox", { name: "Reply to the agent" })).toBe(
       null,
     );
-    expect(shown(l)).toBe("154px");
+    const changesPx = `${Math.min(400, 500 - CHANGES_RESERVE_PX)}px`;
+    expect(shown(l)).toBe(changesPx);
     fire(l.area);
-    expect(shown(l)).toBe("154px");
+    expect(shown(l)).toBe(changesPx);
+    expect(l.area.firstElementChild).toBe(column);
+    expect(column).toHaveClass("overflow-hidden");
 
     await user.click(screen.getByRole("tab", { name: "Conversation" }));
     const back = layout();
     expect(back.dock).toBe(l.dock);
     fire(back.body);
     expect(shown(back)).toBe("154px");
+    expect(column).not.toHaveClass("overflow-hidden");
+
+    // The preference survived both flips.
+    geo.area = 900;
+    fire(back.area);
+    expect(shown(back)).toBe("400px");
   });
 
   it("measures while collapsed, so a reopen lands at the clamped height", () => {
@@ -982,6 +997,89 @@ describe("the hidden terminal stays out of reach", () => {
     expectTerminalHidden(true);
     roomOf(l, STRIP + 40);
     expectTerminalHidden(false);
+  });
+
+  it("brings a terminal squeezed by the conversation back under Changes, and squeezes it again on return", async () => {
+    const user = userEvent.setup();
+    const { l } = openCanvas();
+    prefer(l, 400);
+    roomOf(l, STRIP - 5);
+    expect(shown(l)).toBe(`${STRIP}px`);
+    expectTerminalHidden(true);
+
+    await user.click(screen.getByRole("tab", { name: /Changes/ }));
+    const changesPx = `${Math.min(400, geo.area - CHANGES_RESERVE_PX)}px`;
+    expect(shown(l)).toBe(changesPx);
+    expectTerminalHidden(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
+    expect(shown(l)).toBe("0px");
+    toggle();
+    expect(shown(l)).toBe(changesPx);
+    expectTerminalHidden(false);
+
+    // A drag here clamps to the Changes room and records its preference.
+    drag(l, -50);
+    const dragged = Number.parseFloat(changesPx) - 50;
+    expect(shown(l)).toBe(`${dragged}px`);
+
+    await user.click(screen.getByRole("tab", { name: "Conversation" }));
+    expect(reply()).toBeInTheDocument();
+    const back = layout();
+    expect(back.dock).toBe(l.dock);
+    fire(back.body);
+    expect(shown(back)).toBe(`${STRIP}px`);
+    expectTerminalHidden(true);
+
+    roomOf(back, 900 - FLOOR);
+    expect(shown(back)).toBe(`${dragged}px`);
+  });
+
+  /** Switches to Changes with the terminal focused in a room the long
+   *  reply's floor would squeeze, then back with no focus move. */
+  async function flipBackFocused() {
+    const user = userEvent.setup();
+    const { l } = openCanvas();
+    prefer(l, 400);
+    await user.click(screen.getByRole("tab", { name: /Changes/ }));
+    roomOf(l, STRIP - 5);
+    expectTerminalHidden(false);
+    const stub = terminalStub();
+    act(() => stub.focus());
+    expect(stub).toHaveFocus();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Conversation" }));
+    expect(reply()).toBeInTheDocument();
+    return { l, stub };
+  }
+
+  it("lands focus from the terminal on the title row when the returning conversation's report squeezes it", async () => {
+    const { l } = await flipBackFocused();
+    const back = layout();
+    expect(back.dock).toBe(l.dock);
+    fire(back.body);
+    expect(shown(back)).toBe(`${STRIP}px`);
+    expectTerminalHidden(true);
+    expect(back.landing).toHaveFocus();
+  });
+
+  it("keeps the terminal and its focus on a return whose conversation reports a short bar", async () => {
+    const { l, stub } = await flipBackFocused();
+    // The departed conversation's floor is gone: nothing is squeezed before
+    // the remount reports.
+    expectTerminalHidden(false);
+    expect(stub).toHaveFocus();
+
+    geo.natural = 49;
+    geo.barBox = 49;
+    const back = layout();
+    expect(back.dock).toBe(l.dock);
+    fire(back.body);
+    expect(shown(back)).toBe(
+      `${Math.min(400, geo.area - (49 + TRANSCRIPT_MIN_PX))}px`,
+    );
+    expectTerminalHidden(false);
+    expect(stub).toHaveFocus();
   });
 
   it("makes the whole dock inert while closed, and operable when reopened with room", () => {
