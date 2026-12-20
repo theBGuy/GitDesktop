@@ -6,5 +6,9 @@
   onto further lines instead of running off the edge. In a session, the
   terminal panel gives the reply box its room, shrinking down to its title
   bar if it has to, and the reply box scrolls by itself only in a window too
-  short for it. The **@** file and **/** command lists stay inside the window
-  too, opening below the composer when there isn't room above it.
+  short for it. Notifications in a session sit above the reply box, so they
+  never cover **Send**, and a container terminal's title bar stays on one
+  line, with the ports published as it started one click away under
+  **Terminal · container**. The **@** file and **/** command lists stay
+  inside the window too, opening below the composer when there isn't room
+  above it.

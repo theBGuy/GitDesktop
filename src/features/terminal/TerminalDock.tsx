@@ -1,3 +1,4 @@
+import { Popover } from "@base-ui/react/popover";
 import {
   ArrowClockwiseIcon,
   TerminalWindowIcon,
@@ -5,9 +6,9 @@ import {
 } from "@phosphor-icons/react";
 import { useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import { usePanelPortalContainer } from "@/components/panel-portal";
 import { Button } from "@/components/ui/button";
 import type { AgentSession } from "@/features/sessions/store";
-import { TOAST_BAR_GAP } from "@/lib/toast-clearance";
 import { LazyTerminal } from "./LazyTerminal";
 import {
   consumeShellFocusRequest,
@@ -51,13 +52,6 @@ function drawnRowPx(box: HTMLElement | null): number {
   return (cell > 0 ? cell : FALLBACK_ROW_PX) + TERMINAL_PAD_PX;
 }
 
-/** The dock height below which the reply bar's last row sits in the toasts'
- *  lane: sonner 2.0.8's default bottom offset (24 px; AppToaster passes none
- *  while nothing is lifted), a one-line toast (16 px padding twice, a 1 px
- *  border twice, a 13 px title at line-height 1.5: 54 px), and the gap the
- *  clearance keeps (toast-clearance.ts). */
-export const TOAST_LANE_PX = 24 + 54 + TOAST_BAR_GAP;
-
 /** The shown dock height: `preferred` within [120, 640], further capped at the
  *  `room` the column above leaves it, but never below `floorPx`, the dock's
  *  header strip (drag handle and title row). `room` null means the area has
@@ -95,7 +89,6 @@ export function TerminalDock({
   onRestart,
   onStop,
   reserve = 0,
-  onCompactChange,
   onCloseFocus,
 }: {
   session: AgentSession;
@@ -106,10 +99,6 @@ export function TerminalDock({
   onStop: () => void;
   /** Pixels the column above the dock keeps out of the shared area. */
   reserve?: number;
-  /** Hears each change of whether the open dock is shorter than
-   *  {@link TOAST_LANE_PX}, so the bar above it sits in the toasts' lane; the
-   *  first value is assumed false. */
-  onCompactChange?: (compact: boolean) => void;
   /** Takes focus that was inside the dock when it closed: the closed dock is
    *  inert, so focus left there would fall to the page. */
   onCloseFocus?: () => void;
@@ -129,8 +118,13 @@ export function TerminalDock({
   const [rowPx, setRowPx] = useState(FALLBACK_ROW_PX + TERMINAL_PAD_PX);
   const handleRef = useRef<HTMLDivElement>(null);
   const rowRef = useRef<HTMLDivElement>(null);
-  const landingRef = useRef<HTMLSpanElement>(null);
+  // The title row's label: the ports button, or a silent span without ports.
+  const landingRef = useRef<HTMLElement | null>(null);
+  const setLanding = (el: HTMLElement | null) => {
+    landingRef.current = el;
+  };
   const termRef = useRef<HTMLDivElement>(null);
+  const portalContainer = usePanelPortalContainer();
   // The last read's area, strip and row, current before their state renders.
   const measuredRef = useRef<{
     area: number;
@@ -173,10 +167,50 @@ export function TerminalDock({
     return () => observer.disconnect();
   }, [root]);
 
+  // xterm 6's DOM renderer sizes rows with inline styles that resize nothing
+  // observed, and its rows arrive inside the element it appends to the view's
+  // host (DomRenderer.ts `_updateDimensions`; CoreBrowserTerminal.ts `open`).
+  useLayoutEffect(() => {
+    const box = termRef.current;
+    if (!root || !box) return;
+    // Cheap per record (xterm's viewport writes styles while output scrolls):
+    // state is set only when the padded row changes.
+    const rowChanged = () => {
+      const m = measuredRef.current;
+      const row = drawnRowPx(box);
+      if (m === null || row === m.rowPx) return;
+      measuredRef.current = { ...m, rowPx: row };
+      flushSync(() => setRowPx(row));
+    };
+    const styles = new MutationObserver(rowChanged);
+    styles.observe(box, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["style"],
+    });
+    // Child changes of the box and of each host only: a text render replaces
+    // row children every frame.
+    const arrivals = new MutationObserver(() => {
+      watchHosts();
+      rowChanged();
+    });
+    const watchHosts = () => {
+      arrivals.disconnect();
+      arrivals.observe(box, { childList: true });
+      for (const host of box.children) {
+        arrivals.observe(host, { childList: true });
+      }
+    };
+    watchHosts();
+    return () => {
+      styles.disconnect();
+      arrivals.disconnect();
+    };
+  }, [root]);
+
   // Whether the latest measurement shows none of the terminal; it reads the
   // read() that ran earlier in this commit, before its state renders. The row
-  // is read again here: a view draws its first row without resizing anything
-  // observed, and a changed row re-renders the inert state to match.
+  // is read again here: one drawn in this task is not delivered yet.
   const terminalHiddenNow = useEffectEvent(() => {
     const m = measuredRef.current;
     if (m === null) return false;
@@ -188,17 +222,43 @@ export function TerminalDock({
     return dockHeight(height, m.area - reserve, m.strip) - m.strip < row;
   });
 
+  // A gesture's request held for the commit after the one that consumed its
+  // mark, while this commit's terminal is still inert: a browser refuses focus
+  // there, and the request is spent at once. Declared before the gesture's
+  // effect so it never runs in the commit that set it; it lives exactly one
+  // commit, and a collapse, a new shell or a hide drops it.
+  const carriedFocus = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const id = carriedFocus.current;
+    if (id === null) return;
+    carriedFocus.current = null;
+    if (!open || token === undefined || id !== shellPtyId(session.id, token))
+      return;
+    if (!termRef.current?.hasAttribute("inert")) requestTerminalFocus(id);
+    else landingRef.current?.focus({ preventScroll: true });
+  });
+  useLayoutEffect(
+    () => () => {
+      carriedFocus.current = null;
+    },
+    [],
+  );
+
   // Focus only for a gesture's mark (launch, restart, closed→open), after the
   // commit that opened the dock or mounted the new shell's view; a mount, a
   // re-key or an `<Activity>` show finds no mark and leaves focus alone. It
   // waits for the root, so the first launch decides on a measured area. A
   // dock showing none of the terminal gives the gesture's focus to the title
-  // row's landing spot: a request would land in the hidden terminal.
+  // row's landing spot: a request would land in the hidden terminal. A
+  // terminal the fresh measure shows but this commit rendered inert gets the
+  // request carried (above).
   useLayoutEffect(() => {
     if (token === undefined || !open || !root) return;
     if (!consumeShellFocusRequest(session.id)) return;
+    const id = shellPtyId(session.id, token);
     if (terminalHiddenNow()) landingRef.current?.focus({ preventScroll: true });
-    else requestTerminalFocus(shellPtyId(session.id, token));
+    else if (termRef.current?.hasAttribute("inert")) carriedFocus.current = id;
+    else requestTerminalFocus(id);
   }, [session.id, token, open, root]);
 
   const shown = dockHeight(height, room, strip);
@@ -207,7 +267,8 @@ export function TerminalDock({
   // it lands on the title row's silent spot on that edge only, in this layout
   // effect, before the browser's focus fixup (at its next rendering update)
   // would drop it to the page; a request still armed for the view is dropped.
-  // Focus anywhere else stays put, and growing back moves nothing.
+  // Focus anywhere else stays put, and growing back moves nothing but the
+  // request a gesture carried into that commit (above).
   const terminalHidden = open && shown - strip < rowPx;
   const wasHidden = useRef(terminalHidden);
   // A row drawn since the last read may still fit: the re-render that row
@@ -230,28 +291,26 @@ export function TerminalDock({
   }, [terminalHidden, root, session.id, token]);
 
   // Closing puts focus inside the dock (Hide, the terminal, the landing spot)
-  // on the parent's reopen control, in this commit, before the closed root's
-  // inert drops it to the page; focus anywhere else stays put.
+  // or its ports popup on the parent's reopen control, in this commit, before
+  // the closed root's inert drops it to the page (the popup would hand it to
+  // the inert label); focus anywhere else stays put.
   const wasOpen = useRef(open);
+  const portsPopupRef = useRef<HTMLDivElement>(null);
   const returnFocus = useEffectEvent(() => onCloseFocus?.());
   useLayoutEffect(() => {
     const was = wasOpen.current;
     wasOpen.current = open;
     if (open || !was || !root) return;
-    if (root.contains(document.activeElement)) returnFocus();
+    const focused = document.activeElement;
+    if (root.contains(focused) || portsPopupRef.current?.contains(focused))
+      returnFocus();
   }, [open, root]);
 
-  // Each change, from the commit that made it; a show replay reports nothing.
-  const compact = launch !== null && open && shown < TOAST_LANE_PX;
-  const reportedCompact = useRef(false);
-  const reportCompact = useEffectEvent((value: boolean) =>
-    onCompactChange?.(value),
-  );
-  useLayoutEffect(() => {
-    if (reportedCompact.current === compact) return;
-    reportedCompact.current = compact;
-    reportCompact(compact);
-  }, [compact]);
+  // The ports popover is open for one shell (its pty id) and only while the
+  // dock is: its portalled popup would outlive a closed dock, a replaced shell
+  // or a Stop, and a reopen starts closed.
+  const [portsFor, setPortsFor] = useState<string | null>(null);
+  if (!open && portsFor !== null) setPortsFor(null);
 
   // Nothing launched yet → render nothing (the parent's port popover gates a
   // container launch; a host launch is immediate).
@@ -262,6 +321,8 @@ export function TerminalDock({
     isContainer && launch.ports.length > 0
       ? `Published ports: ${launch.ports.join(" ")}`
       : undefined;
+  const termKey = shellPtyId(session.id, launch.token);
+  const portsOpen = open && portsTitle !== undefined && portsFor === termKey;
 
   const onResizeStart = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -288,7 +349,15 @@ export function TerminalDock({
     window.addEventListener("mouseup", onUp);
   };
 
-  const termKey = shellPtyId(session.id, launch.token);
+  const label = (
+    <>
+      <TerminalWindowIcon className="size-3.5 text-muted-foreground" />
+      <span className="font-medium">Terminal</span>
+      <span className="text-muted-foreground">
+        {isContainer ? "· container" : "· worktree"}
+      </span>
+    </>
+  );
 
   return (
     <div
@@ -308,29 +377,60 @@ export function TerminalDock({
         ref={rowRef}
         className="@container/dock-title flex shrink-0 items-center gap-1.5 px-2 py-1 text-[11px]"
       >
-        {/* tabIndex/outline-none make this a silent landing spot for focus
-            the hidden terminal area gives up. The row stays one line, so the
-            strip's height never depends on the pane's width. The label carries
-            the published ports at every width in its title alone: Chromium and
-            WebKit expose a title beside a name from content as the
-            description, so a second copy in the content would read them twice. */}
-        <span
-          ref={landingRef}
-          tabIndex={-1}
-          title={portsTitle}
-          className="flex shrink-0 items-center gap-1.5 whitespace-nowrap outline-none"
-        >
-          <TerminalWindowIcon className="size-3.5 text-muted-foreground" />
-          <span className="font-medium">Terminal</span>
-          <span className="text-muted-foreground">
-            {isContainer ? "· container" : "· worktree"}
+        {/* The label is where focus the hidden terminal area gives up lands.
+            With published ports it is the button that opens their list, so the
+            list is a Tab away at every width; otherwise a silent spot
+            (tabIndex -1). The row stays one line, so the strip's height never
+            depends on the pane's width: the button's padding is cancelled by
+            an equal negative margin, and its focus line is an inset outline
+            (no layout; forced colors keep it) beside the Buttons' shadow ring. */}
+        {portsTitle ? (
+          <Popover.Root
+            open={portsOpen}
+            onOpenChange={(next) => setPortsFor(next ? termKey : null)}
+          >
+            <Popover.Trigger
+              ref={setLanding}
+              aria-label="Terminal · container"
+              className="-mx-1 flex shrink-0 items-center gap-1.5 px-1 whitespace-nowrap outline-none hover:bg-muted focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-solid focus-visible:outline-ring focus-visible:ring-1 focus-visible:ring-ring/50 aria-expanded:bg-muted"
+            >
+              {label}
+            </Popover.Trigger>
+            <Popover.Portal container={portalContainer}>
+              <Popover.Positioner
+                side="top"
+                align="start"
+                sideOffset={6}
+                className="isolate z-50"
+              >
+                <Popover.Popup
+                  ref={portsPopupRef}
+                  className="max-w-80 bg-popover p-3 text-popover-foreground shadow-md ring-1 ring-foreground/10"
+                >
+                  <p className="mb-2 text-xs font-medium">Published ports</p>
+                  <ul className="relative max-h-60 overflow-y-auto font-mono text-xs break-all">
+                    {launch.ports.map((port) => (
+                      <li key={port}>{port}</li>
+                    ))}
+                  </ul>
+                </Popover.Popup>
+              </Popover.Positioner>
+            </Popover.Portal>
+          </Popover.Root>
+        ) : (
+          <span
+            ref={setLanding}
+            tabIndex={-1}
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap outline-none"
+          >
+            {label}
           </span>
-        </span>
+        )}
         {/* Shown only where the row has room for at least one mapping (about
             343 px at 11 px JetBrains Mono: 16 padding, 151 label, 53 for 8ch,
             28 Restart, 47 Stop, 24 Hide, 24 gaps); 22rem keeps a margin. Below
-            it the label's title holds the list. Hidden from screen readers,
-            which read the label's title. */}
+            it the label's popover holds the list. Hidden from screen readers,
+            which reach the list through the label. */}
         {portsTitle && (
           <span
             aria-hidden

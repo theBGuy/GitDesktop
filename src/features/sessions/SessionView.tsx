@@ -98,8 +98,6 @@ function SessionCanvas({
   const [conversationFloor, setConversationFloor] = useState<number | null>(
     null,
   );
-  // The open dock is short enough that the reply bar sits in the toasts' lane.
-  const [dockCompact, setDockCompact] = useState(false);
   // The header's Terminal control (the toggle, or the container's launch
   // trigger once its shell is gone), which takes focus the dock held when it
   // closed or went away.
@@ -423,8 +421,6 @@ function SessionCanvas({
             <SessionConversation
               session={session}
               repoPath={repoPath}
-              terminalOpen={terminalOpen}
-              dockCompact={dockCompact}
               onFloorChange={setConversationFloor}
             />
           ) : (
@@ -442,7 +438,6 @@ function SessionCanvas({
           onRestart={restartTerminal}
           onStop={stopFromDock}
           reserve={conversationFloor ?? TRANSCRIPT_MIN_PX}
-          onCompactChange={setDockCompact}
           onCloseFocus={focusTerminalControl}
         />
       </div>

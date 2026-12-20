@@ -47,17 +47,10 @@ export const TRANSCRIPT_MIN_PX = DOCKED_CONTENT_MIN_PX;
 export function SessionConversation({
   session,
   repoPath,
-  terminalOpen,
-  dockCompact = false,
   onFloorChange,
 }: {
   session: AgentSession;
   repoPath: string;
-  /** The terminal dock is open below this column. */
-  terminalOpen: boolean;
-  /** The open dock is short enough to put the reply bar in the toasts' lane
-   *  (TerminalDock's `onCompactChange`). */
-  dockCompact?: boolean;
   /** The height this column needs to show its reply bar whole above a
    *  transcript of {@link TRANSCRIPT_MIN_PX}, reported on mount and on each
    *  change of its value. */
@@ -68,11 +61,11 @@ export function SessionConversation({
   const scrollRef = useRef<HTMLDivElement>(null);
   const paneEl = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<SessionComposerHandle>(null);
-  // Toasts clear the bottom bar while it sits in their corner's lane: with the
-  // dock closed, or open but shorter than that lane. Above a taller dock the bar
-  // sits clear of them, and lifting them would only strand them mid-window.
+  // Toasts always sit above the bottom bar, the terminal dock open or closed:
+  // a toast's height varies (a wrapped error), so no dock height keeps one off
+  // Send.
   const bottomBarRef = useRef<HTMLDivElement>(null);
-  useToastClearance(bottomBarRef, !terminalOpen || dockCompact);
+  useToastClearance(bottomBarRef, true);
   const barBodyRef = useRef<HTMLDivElement>(null);
   const transcriptBoxRef = useRef<HTMLDivElement>(null);
   // Each report re-renders the canvas, and the observers fire on every resize

@@ -5,6 +5,8 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
@@ -26,18 +28,20 @@ import { type AgentSession, useSessionsStore } from "@/features/sessions/store";
 import {
   endSessionShell,
   launchSessionShell,
+  restartSessionShell,
+  setSessionShellOpen,
   useSessionShellsStore,
 } from "@/features/terminal/session-shells";
 import {
   closeLeftoverTerminals,
   requestTerminalFocus,
 } from "@/features/terminal/sessions";
-import { dockHeight, TOAST_LANE_PX } from "@/features/terminal/TerminalDock";
+import { dockHeight } from "@/features/terminal/TerminalDock";
 import { gitListTracked } from "@/lib/git/api";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
-import { useToastClearance } from "@/lib/use-toast-clearance";
+import { TOAST_BAR_GAP, toastClearance } from "@/lib/toast-clearance";
 import { RecordingResizeObserver } from "./narrow-layout";
 import { unmockedCommands } from "./setup";
 
@@ -48,8 +52,9 @@ import { unmockedCommands } from "./setup";
 /** `cellPx`: the height xterm's DOM renderer gives each drawn row, or null
  *  for a view that has drawn none. */
 const term = vi.hoisted(() => ({ mounts: 0, cellPx: 15 as number | null }));
-/** The registry's focus requests: one for an attached view focuses it, one
- *  for a view not attached yet stays armed until a cancel drops it. */
+/** The registry's focus requests: one for an attached view focuses it unless
+ *  it sits in an inert subtree, one for a view not attached yet stays armed
+ *  until a cancel drops it. */
 const focusReqs = vi.hoisted(() => ({
   attached: true,
   armed: new Set<string>(),
@@ -156,10 +161,12 @@ vi.mock("@/features/terminal/sessions", async (importOriginal) => ({
   attachTerminalSession: vi.fn(() => () => undefined),
   stopTerminalSession: vi.fn(() => Promise.resolve({ ok: true as const })),
   disposeTerminalSession: vi.fn(() => Promise.resolve()),
+  // A request for an attached view is spent at once, and a browser refuses
+  // focus inside an inert subtree, which jsdom ignores.
   requestTerminalFocus: vi.fn((id: string) => {
     const view = document.querySelector<HTMLElement>("[data-terminal-stub]");
-    if (focusReqs.attached && view) view.focus();
-    else focusReqs.armed.add(id);
+    if (!focusReqs.attached || !view) focusReqs.armed.add(id);
+    else if (!view.closest("[inert]")) view.focus();
   }),
   cancelTerminalFocus: vi.fn((id: string) => {
     focusReqs.armed.delete(id);
@@ -182,12 +189,6 @@ vi.mock("@/features/terminal/LazyTerminal", async () => {
     );
   }
   return { LazyTerminal };
-});
-// Recorded, so a test can tell whether the reply bar lifts the toasts.
-vi.mock("@/lib/use-toast-clearance", async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import("@/lib/use-toast-clearance")>();
-  return { useToastClearance: vi.fn(actual.useToastClearance) };
 });
 
 Element.prototype.scrollIntoView ??= () => undefined;
@@ -323,7 +324,16 @@ function observerOf(el: Element) {
   expect(live).toHaveLength(1);
   return live[0];
 }
-const fire = (el: Element) => act(() => observerOf(el).fire(el));
+/** Delivers `el`'s resize to every observer watching it (the reply bar has
+ *  two: the floor report's and the toast clearance's). */
+const fire = (el: Element) =>
+  act(() => {
+    const live = RecordingResizeObserver.made.filter(
+      (o) => !o.disconnected && o.observed.includes(el),
+    );
+    expect(live.length).toBeGreaterThan(0);
+    for (const o of live) o.fire(el);
+  });
 
 type Canvas = ReturnType<typeof layout>;
 const shown = (l: Canvas) => l.dock.style.height;
@@ -1016,7 +1026,9 @@ describe("the hidden terminal stays out of reach", () => {
     expect(reply()).toHaveFocus();
   });
 
-  /** Draws the view's first row after the dock's last measure. */
+  /** Draws the view's first row after the dock's last measure. The dock's
+   *  mutation observers deliver it once the running task ends, so a gesture
+   *  in the same test step comes first. */
   const drawRow = (cellPx: number) => {
     const rows = document.createElement("div");
     rows.className = "xterm-rows";
@@ -1083,6 +1095,75 @@ describe("the hidden terminal stays out of reach", () => {
     expect(terminalBox()).not.toHaveAttribute("inert");
   });
 
+  it("sends no focus request on a resize after a reopen carried its request", () => {
+    term.cellPx = null;
+    const { l } = openCanvas();
+    prefer(l, 400);
+    fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
+    roomOf(l, STRIP + ROW_PX + 1);
+    drawRow(15);
+    blur();
+    vi.mocked(requestTerminalFocus).mockClear();
+    toggle();
+    expect(requestTerminalFocus).toHaveBeenCalledTimes(1);
+    expect(terminalStub()).toHaveFocus();
+
+    blur();
+    vi.mocked(requestTerminalFocus).mockClear();
+    roomOf(l, 400);
+    roomOf(l, STRIP + ROW_PX + 1);
+    expect(requestTerminalFocus).not.toHaveBeenCalled();
+    expect(document.body).toHaveFocus();
+  });
+
+  /** The row the view drew, xterm's DOM renderer markup. */
+  const drawnRow = () =>
+    terminalStub().querySelector(".xterm-rows > div") as HTMLElement;
+
+  it("re-reads a row the view draws late, with no resize and no gesture", async () => {
+    term.cellPx = null;
+    const { l } = openCanvas();
+    prefer(l, 400);
+    // Room for the drawn row but not for the fallback.
+    roomOf(l, STRIP + ROW_PX + 1);
+    expect(terminalBox()).toHaveAttribute("inert");
+    blur();
+    vi.mocked(requestTerminalFocus).mockClear();
+
+    await act(async () => drawRow(15));
+    expect(terminalBox()).not.toHaveAttribute("inert");
+    expect(document.body).toHaveFocus();
+    expect(requestTerminalFocus).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["in the terminal", "terminal"],
+    ["in the reply box", "reply"],
+    ["on the page", "page"],
+  ] as const)(
+    "turns the terminal inert when its row grows past the room, with focus %s",
+    async (_case, where) => {
+      const { l } = openCanvas();
+      prefer(l, 400);
+      roomOf(l, STRIP + ROW_PX);
+      expect(terminalBox()).not.toHaveAttribute("inert");
+      blur();
+      if (where === "terminal") act(() => terminalStub().focus());
+      if (where === "reply") act(() => reply().focus());
+
+      await act(async () => {
+        drawnRow().style.height = "25px";
+      });
+      expect(terminalBox()).toHaveAttribute("inert");
+      const expected = {
+        terminal: l.landing,
+        reply: reply(),
+        page: document.body,
+      };
+      expect(document.activeElement).toBe(expected[where]);
+    },
+  );
+
   it("re-measures the strip when the title row's height changes", () => {
     const { l } = openCanvas();
     prefer(l, 400);
@@ -1124,12 +1205,11 @@ describe("a container's published ports", () => {
     return l;
   }
 
-  /** The label as a browser exposes it: its name from its content, and its
-   *  title as the description (Chromium and WebKit, measured in Chromium). */
-  const labelPorts = (l: Canvas) => ({
-    name: l.landing.textContent,
-    description: l.landing.getAttribute("title"),
-  });
+  const LABEL = "Terminal · container";
+  const trigger = () => screen.getByRole("button", { name: LABEL });
+  const portsPopup = () =>
+    screen.queryByText("Published ports", { exact: true })?.parentElement ??
+    null;
 
   it.each([
     ["a host session", () => openCanvas().l, "Terminal· worktree"],
@@ -1138,34 +1218,147 @@ describe("a container's published ports", () => {
       () => openContainer([]),
       "Terminal· container",
     ],
-  ])("names no ports for %s", (_case, open, name) => {
-    const l = open();
-    expect(labelPorts(l)).toEqual({ name, description: null });
-    expect(l.row.querySelector("[title^='Published ports']")).toBeNull();
-    expect(l.row).not.toHaveTextContent("Published ports");
-  });
+  ])(
+    "keeps the silent label and names no ports for %s",
+    (_case, open, name) => {
+      const l = open();
+      expect(l.landing.tagName).toBe("SPAN");
+      expect(l.landing).toHaveAttribute("tabindex", "-1");
+      expect(l.landing).toHaveTextContent(name, { normalizeWhitespace: false });
+      expect(l.landing).not.toHaveAttribute("title");
+      expect(
+        within(l.row).queryByRole("button", { name: /^Terminal/ }),
+      ).not.toBeInTheDocument();
+      expect(l.row.querySelector("[title^='Published ports']")).toBeNull();
+      expect(l.row).not.toHaveTextContent("Published ports");
+    },
+  );
 
-  it("names one port on the label and in the inline list", () => {
+  it("makes the label the ports button, and lists one port inline", () => {
     const l = openContainer(["3000:3000"]);
-    expect(labelPorts(l)).toEqual({
-      name: "Terminal· container",
-      description: "Published ports: 3000:3000",
-    });
+    expect(trigger()).toBe(l.landing);
+    expect(trigger()).toHaveAttribute("type", "button");
+    expect(trigger().tabIndex).toBe(0);
+    expect(trigger()).toHaveAttribute("aria-expanded", "false");
+    // The list's home is the popover: no title repeats it as a description.
+    expect(trigger()).not.toHaveAttribute("title");
+    expect(trigger()).toHaveClass(
+      "-mx-1",
+      "px-1",
+      "shrink-0",
+      "whitespace-nowrap",
+    );
     const span = screen.getByText("3000:3000");
     expect(l.row).toContainElement(span);
     expect(span).toHaveAttribute("title", "Published ports: 3000:3000");
   });
 
-  it("folds seven ports into the label below the list's width, and keeps the reply bar's room with Find open", () => {
+  it("opens every mapping from the keyboard, and Escape returns focus to the label", async () => {
+    const user = userEvent.setup();
+    const ports = [...SEVEN, "127.0.0.1:15432:5432"];
+    openContainer(ports);
+    act(() => trigger().focus());
+    await user.keyboard("{Enter}");
+    const popup = portsPopup();
+    expect(popup).not.toBeNull();
+    expect(trigger()).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(popup as HTMLElement)
+        .getAllByRole("listitem")
+        .map((li) => li.textContent),
+    ).toEqual(ports);
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(portsPopup()).toBeNull());
+    expect(trigger()).toHaveFocus();
+  });
+
+  // The hotkey's route presses nothing outside the popup, so Base UI's own
+  // outside-press dismissal never runs for it.
+  it.each([
+    ["Hide pressed", "press"],
+    ["the hotkey's route", "store"],
+  ] as const)(
+    "closes the list when the dock closes (%s), and a reopen starts closed",
+    async (_case, route) => {
+      const user = userEvent.setup();
+      openContainer(SEVEN);
+      await user.click(trigger());
+      expect(portsPopup()).not.toBeNull();
+
+      if (route === "press")
+        fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
+      else {
+        // A press that never focused the label (WebKit's buttons), so the
+        // dock's close moves no focus out of the popover either.
+        act(() => (document.activeElement as HTMLElement).blur());
+        expect(portsPopup()).not.toBeNull();
+        act(() => setSessionShellOpen(CONTAINER.id, false));
+      }
+      await waitFor(() => expect(portsPopup()).toBeNull());
+      act(() => setSessionShellOpen(CONTAINER.id, true));
+      expect(trigger()).toHaveAttribute("aria-expanded", "false");
+      expect(portsPopup()).toBeNull();
+    },
+  );
+
+  it.each([
+    ["Restart pressed", "press"],
+    ["a restart from elsewhere", "store"],
+  ] as const)(
+    "closes the list when the shell is replaced (%s)",
+    async (_case, route) => {
+      const user = userEvent.setup();
+      openContainer(SEVEN);
+      await user.click(trigger());
+      expect(portsPopup()).not.toBeNull();
+
+      if (route === "press")
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: "Restart or reconnect the shell",
+          }),
+        );
+      else act(() => restartSessionShell(CONTAINER));
+      expect(term.mounts).toBe(2);
+      await waitFor(() => expect(portsPopup()).toBeNull());
+      expect(trigger()).toHaveAttribute("aria-expanded", "false");
+    },
+  );
+
+  it("gives focus in the list to the Terminal toggle when the dock closes", async () => {
+    const user = userEvent.setup();
+    openContainer(SEVEN);
+    act(() => trigger().focus());
+    await user.keyboard("{Enter}");
+    // Base UI moves focus into the popup it opened from the keyboard.
+    await waitFor(() =>
+      expect(
+        portsPopup()?.parentElement?.contains(document.activeElement),
+      ).toBe(true),
+    );
+
+    fireEvent.click(screen.getByTitle("Toggle the terminal"));
+    expect(screen.getByTitle("Toggle the terminal")).toHaveFocus();
+  });
+
+  it("lands focus from the hidden terminal on the ports button", () => {
+    const l = openContainer(SEVEN);
+    prefer(l, 400);
+    act(() => terminalStub().focus());
+    geo.area = 282 + TRANSCRIPT_MIN_PX + STRIP;
+    fire(l.area);
+    expect(shown(l)).toBe(`${STRIP}px`);
+    expect(trigger()).toHaveFocus();
+  });
+
+  it("folds seven ports into the label's list below the inline list's width, and keeps the reply bar's room with Find open", () => {
     const l = openContainer(SEVEN);
     const list = SEVEN.join(" ");
-    // At every width the label carries the list once, in its title (its
-    // description), never in its name; the inline list shows only once the row
-    // has room for it.
-    expect(labelPorts(l)).toEqual({
-      name: "Terminal· container",
-      description: `Published ports: ${list}`,
-    });
+    // At every width the label opens the list; the inline list shows only once
+    // the row has room for it.
+    expect(trigger()).toBe(l.landing);
+    expect(trigger()).not.toHaveAttribute("title");
     expect(l.row).toHaveClass("@container/dock-title");
     const span = screen.getByText(list);
     expect(span).toHaveTextContent(list);
@@ -1234,46 +1427,60 @@ describe("a container's published ports", () => {
 
 describe("toasts over the reply bar", () => {
   const FLOOR = 282 + TRANSCRIPT_MIN_PX;
-  /** Whether the bar's latest render asks toasts to clear it. */
-  const lifted = (l: Canvas) =>
-    vi
-      .mocked(useToastClearance)
-      .mock.calls.filter(([ref]) => ref.current === l.bar)
-      .at(-1)?.[1];
+  /** The bar's top edge with the canvas at the window's bottom: the dock's
+   *  shown height and the bar's box above it. */
+  const barTop = (l: Canvas) =>
+    window.innerHeight - Number.parseFloat(shown(l)) - geo.barBox;
+  /** Gives the bar a live box at `barTop`. Zero width: jsdom has no
+   *  IntersectionObserver, and a widthless box arms no move watch. */
+  function placeBar(l: Canvas) {
+    const rect = () =>
+      ({
+        x: 0,
+        y: barTop(l),
+        top: barTop(l),
+        bottom: barTop(l) + geo.barBox,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: geo.barBox,
+      }) as DOMRect;
+    l.bar.getBoundingClientRect = rect;
+    l.bar.getClientRects = () => [rect()] as unknown as DOMRectList;
+  }
+  const remeasure = () => act(() => window.dispatchEvent(new Event("resize")));
+  /** The clearance that puts toasts the gap above the bar. */
+  const clearsBar = (l: Canvas) =>
+    Math.round(window.innerHeight - barTop(l)) + TOAST_BAR_GAP;
 
-  it("clear the bar while the dock is closed or shorter than the toasts' lane", () => {
+  it("clear the bar with the terminal open tall, open at the strip, and closed", () => {
     const { l } = openCanvas();
     prefer(l, 400);
-    expect(lifted(l)).toBe(false);
-
-    geo.area = FLOOR + TOAST_LANE_PX;
-    fire(l.area);
-    expect(shown(l)).toBe(`${TOAST_LANE_PX}px`);
-    expect(lifted(l)).toBe(false);
-
-    geo.area = FLOOR + TOAST_LANE_PX - 1;
-    fire(l.area);
-    expect(lifted(l)).toBe(true);
-
-    geo.area = 900;
-    fire(l.area);
+    placeBar(l);
+    remeasure();
     expect(shown(l)).toBe("400px");
-    expect(lifted(l)).toBe(false);
+    expect(toastClearance()).toBe(clearsBar(l));
 
-    fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
-    expect(lifted(l)).toBe(true);
-    fireEvent.click(screen.getByTitle("Toggle the terminal"));
-    expect(lifted(l)).toBe(false);
-
-    // Closed while compact: the bar keeps its clearance, and a reopen at the
-    // same height takes it up again.
     geo.area = FLOOR + STRIP;
     fire(l.area);
-    expect(lifted(l)).toBe(true);
+    remeasure();
+    expect(shown(l)).toBe(`${STRIP}px`);
+    expect(toastClearance()).toBe(clearsBar(l));
+
     fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
-    expect(lifted(l)).toBe(true);
-    fireEvent.click(screen.getByTitle("Toggle the terminal"));
-    expect(lifted(l)).toBe(true);
+    remeasure();
+    expect(shown(l)).toBe("0px");
+    expect(toastClearance()).toBe(clearsBar(l));
+    expect(toastClearance()).toBe(geo.barBox + TOAST_BAR_GAP);
+  });
+
+  it("drops the bar's clearance when the conversation unmounts", () => {
+    const { view, l } = openCanvas();
+    placeBar(l);
+    remeasure();
+    expect(toastClearance()).toBe(clearsBar(l));
+    view.unmount();
+    expect(toastClearance()).toBe(0);
   });
 });
 
@@ -1285,7 +1492,6 @@ describe("the conversation's floor report", () => {
       <SessionConversation
         session={SESSION}
         repoPath={REPO}
-        terminalOpen
         onFloorChange={onFloorChange}
       />,
     );
@@ -1336,7 +1542,6 @@ describe("the conversation's floor report", () => {
       <SessionConversation
         session={SESSION}
         repoPath={REPO}
-        terminalOpen
         onFloorChange={onFloorChange}
       />,
     );
