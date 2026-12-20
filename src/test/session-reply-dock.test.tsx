@@ -38,6 +38,7 @@ import {
 } from "@/features/terminal/sessions";
 import { dockHeight } from "@/features/terminal/TerminalDock";
 import { gitListTracked } from "@/lib/git/api";
+import { ptyOpen } from "@/lib/pty";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
@@ -155,23 +156,48 @@ vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
     ),
   };
 });
-vi.mock("@/features/terminal/sessions", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/features/terminal/sessions")>()),
-  startTerminalSession: vi.fn(() => true),
-  attachTerminalSession: vi.fn(() => () => undefined),
-  stopTerminalSession: vi.fn(() => Promise.resolve({ ok: true as const })),
-  disposeTerminalSession: vi.fn(() => Promise.resolve()),
-  // A request for an attached view is spent at once, and a browser refuses
-  // focus inside an inert subtree, which jsdom ignores.
-  requestTerminalFocus: vi.fn((id: string) => {
-    const view = document.querySelector<HTMLElement>("[data-terminal-stub]");
-    if (!focusReqs.attached || !view) focusReqs.armed.add(id);
-    else if (!view.closest("[inert]")) view.focus();
-  }),
-  cancelTerminalFocus: vi.fn((id: string) => {
-    focusReqs.armed.delete(id);
-  }),
+/** `real`: a start calls through to the real registry, over a PTY seam whose
+ *  open rejects as the backend refuses a port spec. */
+const registry = vi.hoisted(() => ({ real: false }));
+vi.mock("@/lib/pty", async () => ({
+  ...(await import("./pty-boundary")).pty,
+  ptyOpen: vi.fn(() =>
+    Promise.reject({
+      kind: "invalid_argument",
+      message: 'invalid port "99999"',
+    }),
+  ),
 }));
+vi.mock("@xterm/xterm", async () => ({
+  Terminal: (await import("./pty-boundary")).FakeTerminal,
+}));
+vi.mock("@xterm/addon-fit", async () => ({
+  FitAddon: (await import("./pty-boundary")).FakeFit,
+}));
+vi.mock("@/features/terminal/sessions", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/features/terminal/sessions")>();
+  return {
+    ...actual,
+    startTerminalSession: vi.fn(
+      (...a: Parameters<typeof actual.startTerminalSession>) =>
+        registry.real ? actual.startTerminalSession(...a) : true,
+    ),
+    attachTerminalSession: vi.fn(() => () => undefined),
+    stopTerminalSession: vi.fn(() => Promise.resolve({ ok: true as const })),
+    disposeTerminalSession: vi.fn(() => Promise.resolve()),
+    // A request for an attached view is spent at once, and a browser refuses
+    // focus inside an inert subtree, which jsdom ignores.
+    requestTerminalFocus: vi.fn((id: string) => {
+      const view = document.querySelector<HTMLElement>("[data-terminal-stub]");
+      if (!focusReqs.attached || !view) focusReqs.armed.add(id);
+      else if (!view.closest("[inert]")) view.focus();
+    }),
+    cancelTerminalFocus: vi.fn((id: string) => {
+      focusReqs.armed.delete(id);
+    }),
+  };
+});
 // The terminal view, one counted instance per mount, tabbable as xterm's
 // input is, with the row markup xterm's DOM renderer draws.
 vi.mock("@/features/terminal/LazyTerminal", async () => {
@@ -378,6 +404,7 @@ beforeEach(() => {
   titleRowPx = TITLE_ROW_PX;
   term.mounts = 0;
   term.cellPx = 15;
+  registry.real = false;
   focusReqs.attached = true;
   focusReqs.armed.clear();
   RecordingResizeObserver.made = [];
@@ -1180,7 +1207,7 @@ describe("the hidden terminal stays out of reach", () => {
   });
 });
 
-describe("a container's published ports", () => {
+describe("a container's requested ports", () => {
   const CONTAINER = {
     ...SESSION,
     isolation: "container",
@@ -1208,8 +1235,8 @@ describe("a container's published ports", () => {
   const LABEL = "Terminal · container";
   const trigger = () => screen.getByRole("button", { name: LABEL });
   const portsPopup = () =>
-    screen.queryByText("Published ports", { exact: true })?.parentElement ??
-    null;
+    screen.queryByRole("dialog", { name: "Requested ports" });
+  const portsList = () => within(portsPopup() as HTMLElement).getByRole("list");
 
   it.each([
     ["a host session", () => openCanvas().l, "Terminal· worktree"],
@@ -1229,8 +1256,8 @@ describe("a container's published ports", () => {
       expect(
         within(l.row).queryByRole("button", { name: /^Terminal/ }),
       ).not.toBeInTheDocument();
-      expect(l.row.querySelector("[title^='Published ports']")).toBeNull();
-      expect(l.row).not.toHaveTextContent("Published ports");
+      expect(l.row.querySelector("[title^='Requested ports']")).toBeNull();
+      expect(l.row).not.toHaveTextContent("Requested ports");
     },
   );
 
@@ -1250,12 +1277,12 @@ describe("a container's published ports", () => {
     );
     const span = screen.getByText("3000:3000");
     expect(l.row).toContainElement(span);
-    expect(span).toHaveAttribute("title", "Published ports: 3000:3000");
+    expect(span).toHaveAttribute("title", "Requested ports: 3000:3000");
   });
 
-  it("opens every mapping from the keyboard, and Escape returns focus to the label", async () => {
+  it("opens every mapping from the keyboard onto the list, and Escape from it returns focus to the label", async () => {
     const user = userEvent.setup();
-    const ports = [...SEVEN, "127.0.0.1:15432:5432"];
+    const ports = [...SEVEN, "15432:5432"];
     openContainer(ports);
     act(() => trigger().focus());
     await user.keyboard("{Enter}");
@@ -1267,10 +1294,45 @@ describe("a container's published ports", () => {
         .getAllByRole("listitem")
         .map((li) => li.textContent),
     ).toEqual(ports);
+    // The scroller is the popup's one tab stop, so a keyboard open lands on
+    // it; its focus line shows only on a keyboard focus.
+    await waitFor(() => expect(portsList()).toHaveFocus());
+    expect(portsList()).toHaveAttribute("tabindex", "0");
+    expect(portsList()).toHaveClass(
+      "outline-none",
+      "focus-visible:outline-1",
+      "focus-visible:outline-solid",
+      "focus-visible:outline-ring",
+      "focus-visible:outline-offset-2",
+    );
+    expect(
+      [...portsList().classList].filter((c) => /^outline-(?!none$)/.test(c)),
+    ).toEqual([]);
 
     await user.keyboard("{Escape}");
     await waitFor(() => expect(portsPopup()).toBeNull());
     expect(trigger()).toHaveFocus();
+  });
+
+  it("keeps naming the requested port after its container's start is refused", async () => {
+    registry.real = true;
+    const user = userEvent.setup();
+    const l = openContainer(["99999"]);
+    await waitFor(() => expect(ptyOpen).toHaveBeenCalledTimes(1));
+    await expect(vi.mocked(ptyOpen).mock.results[0].value).rejects.toEqual(
+      expect.objectContaining({ kind: "invalid_argument" }),
+    );
+    await act(async () => undefined);
+
+    const span = screen.getByText("99999");
+    expect(l.row).toContainElement(span);
+    expect(span).toHaveAttribute("title", "Requested ports: 99999");
+    await user.click(trigger());
+    expect(
+      within(portsPopup() as HTMLElement)
+        .getAllByRole("listitem")
+        .map((li) => li.textContent),
+    ).toEqual(["99999"]);
   });
 
   // The hotkey's route presses nothing outside the popup, so Base UI's own
@@ -1362,7 +1424,7 @@ describe("a container's published ports", () => {
     expect(l.row).toHaveClass("@container/dock-title");
     const span = screen.getByText(list);
     expect(span).toHaveTextContent(list);
-    expect(span).toHaveAttribute("title", `Published ports: ${list}`);
+    expect(span).toHaveAttribute("title", `Requested ports: ${list}`);
     expect(span).toHaveAttribute("aria-hidden", "true");
     expect(span).toHaveClass(
       "hidden",

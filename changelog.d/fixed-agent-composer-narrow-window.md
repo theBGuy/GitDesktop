@@ -8,7 +8,7 @@
   bar if it has to, and the reply box scrolls by itself only in a window too
   short for it. Notifications in a session sit above the reply box, so they
   never cover **Send**, and a container terminal's title bar stays on one
-  line, with the ports published as it started one click away under
+  line, with the ports it was asked to publish one click away under
   **Terminal · container**. The **@** file and **/** command lists stay
   inside the window too, opening below the composer when there isn't room
   above it.

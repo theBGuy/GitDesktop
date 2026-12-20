@@ -4824,9 +4824,9 @@ branch stay as they are and the app says why.
 shell exits. When you open the terminal and one is still up, the **Terminal** button
 offers **Reconnect**, which opens a new shell in it and leaves its server and published
 ports as they are, or **Stop container**, which frees the ports. The dock's restart
-button reconnects the same way, and its **Stop** stops the container. When you publish
-ports as the terminal starts, the dock's title lists them where it has room, and
-**Terminal · container** opens the full list.
+button reconnects the same way, and its **Stop** stops the container. When you start
+the terminal with ports, the dock's title lists the ports you asked for where it has
+room, and **Terminal · container** opens the full list.
 
 **Per session.** You don't have to take that default. The composer's **Options** popover
 carries an **Isolation** control (**Worktree** or **Container**) for the session you're

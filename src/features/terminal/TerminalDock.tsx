@@ -264,7 +264,7 @@ export function TerminalDock({
   const shown = dockHeight(height, room, strip);
   // Below one row the terminal area is clipped out but stays mounted, and
   // inert, so neither Tab nor a click reaches a shell nobody sees. Focus inside
-  // it lands on the title row's silent spot on that edge only, in this layout
+  // it lands on the title row's label on that edge only, in this layout
   // effect, before the browser's focus fixup (at its next rendering update)
   // would drop it to the page; a request still armed for the view is dropped.
   // Focus anywhere else stays put, and growing back moves nothing but the
@@ -319,7 +319,7 @@ export function TerminalDock({
   const isContainer = session.isolation === "container";
   const portsTitle =
     isContainer && launch.ports.length > 0
-      ? `Published ports: ${launch.ports.join(" ")}`
+      ? `Requested ports: ${launch.ports.join(" ")}`
       : undefined;
   const termKey = shellPtyId(session.id, launch.token);
   const portsOpen = open && portsTitle !== undefined && portsFor === termKey;
@@ -378,7 +378,7 @@ export function TerminalDock({
         className="@container/dock-title flex shrink-0 items-center gap-1.5 px-2 py-1 text-[11px]"
       >
         {/* The label is where focus the hidden terminal area gives up lands.
-            With published ports it is the button that opens their list, so the
+            With requested ports it is the button that opens their list, so the
             list is a Tab away at every width; otherwise a silent spot
             (tabIndex -1). The row stays one line, so the strip's height never
             depends on the pane's width: the button's padding is cancelled by
@@ -407,8 +407,17 @@ export function TerminalDock({
                   ref={portsPopupRef}
                   className="max-w-80 bg-popover p-3 text-popover-foreground shadow-md ring-1 ring-foreground/10"
                 >
-                  <p className="mb-2 text-xs font-medium">Published ports</p>
-                  <ul className="relative max-h-60 overflow-y-auto font-mono text-xs break-all">
+                  {/* The launch's ports, not a live mapping: the dock never
+                      learns whether the container published them. */}
+                  <Popover.Title className="mb-2 text-xs font-medium">
+                    Requested ports
+                  </Popover.Title>
+                  {/* A tab stop, since WebKit can't focus a scroller by
+                      itself; its focus line sits outside the list's text. */}
+                  <ul
+                    tabIndex={0}
+                    className="relative max-h-60 overflow-y-auto font-mono text-xs break-all outline-none focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-ring"
+                  >
                     {launch.ports.map((port) => (
                       <li key={port}>{port}</li>
                     ))}
