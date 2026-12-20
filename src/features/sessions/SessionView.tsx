@@ -6,7 +6,7 @@ import {
   TreeStructureIcon,
   UsersThreeIcon,
 } from "@phosphor-icons/react";
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { usePanelPortalContainer } from "@/components/panel-portal";
 import { Button } from "@/components/ui/button";
@@ -34,10 +34,12 @@ import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { usePrAuditByBranch } from "@/lib/pulls/audit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
+import { cn } from "@/lib/utils";
+import { DOCKED_CONTENT_MIN_PX } from "./AgentPickers";
 import { ContainerLaunchPanel } from "./ContainerLaunchPanel";
 import { PrAuditChip } from "./PrAuditChip";
 import { SessionActivation } from "./SessionActivation";
-import { SessionConversation } from "./SessionConversation";
+import { SessionConversation, TRANSCRIPT_MIN_PX } from "./SessionConversation";
 import { SessionOpenMenu } from "./SessionOpenMenu";
 import { StatusIndicator } from "./status";
 import { type AgentSession, useSessionsStore } from "./store";
@@ -45,6 +47,12 @@ import { useSessionTerminal } from "./useSessionTerminal";
 import { WorktreeChangesView } from "./WorktreeChangesView";
 
 type Segment = "conversation" | "changes";
+
+/** The Changes view's fixed part above its docked-content minimum at the
+ *  narrowest pane, measured in Chromium (PR #834 round 9 renders): the diff
+ *  views' header and file toolbar take 98 px, and the file rail's "Clear
+ *  filter" empty state ends 166.5 px down, so 103 keeps both whole. */
+const CHANGES_CHROME_PX = 103;
 
 /**
  * The agent "canvas". With no session selected it's the new-session activation
@@ -95,6 +103,17 @@ function SessionCanvas({
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmKeepEnsemble, setConfirmKeepEnsemble] = useState(false);
+  const [conversationFloor, setConversationFloor] = useState<number | null>(
+    null,
+  );
+  // The header's Terminal control (the toggle, or the container's launch
+  // trigger once its shell is gone), which takes focus the dock held when it
+  // closed or went away.
+  const terminalToggleRef = useRef<HTMLButtonElement>(null);
+  const dockAreaRef = useRef<HTMLDivElement>(null);
+  // Set by a Stop pressed with focus in the dock, consumed once the dock has
+  // unmounted: its root leaving the DOM drops that focus to the page.
+  const stopFocusPending = useRef(false);
   const openLocalPrCreate = useUiStore((s) => s.openLocalPrCreate);
   const portalContainer = usePanelPortalContainer();
   // Integrated terminal state + actions (dock visibility, launch, the container
@@ -111,6 +130,20 @@ function SessionCanvas({
     stopTerminal,
     toggleTerminal,
   } = useSessionTerminal(session);
+  const focusTerminalControl = () =>
+    terminalToggleRef.current?.focus({ preventScroll: true });
+  // Read before the stop: once the shell's record drops, the dock unmounts.
+  const stopFromDock = () => {
+    const dock = dockAreaRef.current?.querySelector("[data-terminal-dock]");
+    stopFocusPending.current =
+      launch !== null && dock?.contains(document.activeElement) === true;
+    stopTerminal();
+  };
+  useLayoutEffect(() => {
+    if (launch !== null || !stopFocusPending.current) return;
+    stopFocusPending.current = false;
+    focusTerminalControl();
+  });
 
   const kept = session.kept;
   const hasCommits = kept || session.headHash !== session.base;
@@ -177,8 +210,15 @@ function SessionCanvas({
   const doCreatePr = () => {
     if (!blocked && kept) openLocalPrCreate({ defaultHead: session.branch });
   };
+  // The floor belongs to the mounted conversation, and its remount re-measures
+  // it (the reply draft does not survive the flip), so a kept floor would size
+  // the dock from the departed conversation for the first commit back.
+  const showSegment = (next: Segment) => {
+    if (next !== "conversation") setConversationFloor(null);
+    setSegment(next);
+  };
   const toggleView = () =>
-    setSegment((s) => (s === "conversation" ? "changes" : "conversation"));
+    showSegment(segment === "conversation" ? "changes" : "conversation");
 
   useHotkeyAction(
     "agent-keep-session",
@@ -296,7 +336,10 @@ function SessionCanvas({
           </div>
         )}
         <div className="flex items-center justify-between gap-2 px-3 py-2.5">
-          <Tabs value={segment} onValueChange={(v) => setSegment(v as Segment)}>
+          <Tabs
+            value={segment}
+            onValueChange={(v) => showSegment(v as Segment)}
+          >
             <TabsList>
               <TabsTrigger value="conversation">Conversation</TabsTrigger>
               <TabsTrigger value="changes">
@@ -326,6 +369,7 @@ function SessionCanvas({
               onOpenChange={setLaunchPopoverOpen}
             >
               <Popover.Trigger
+                ref={terminalToggleRef}
                 render={
                   <Button
                     size="xs"
@@ -375,6 +419,7 @@ function SessionCanvas({
             </Popover.Root>
           ) : (
             <Button
+              ref={terminalToggleRef}
               size="xs"
               variant={terminalOpen ? "secondary" : "ghost"}
               onClick={toggleTerminal}
@@ -387,26 +432,45 @@ function SessionCanvas({
         </div>
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col">
-        {segment === "conversation" ? (
-          <SessionConversation
-            session={session}
-            repoPath={repoPath}
-            terminalOpen={terminalOpen}
-          />
-        ) : (
-          <SessionChanges session={session} />
-        )}
-      </div>
+      {/* The box the column and the dock share: the dock measures it. */}
+      <div ref={dockAreaRef} className="flex min-h-0 flex-1 flex-col">
+        {/* Clipped under Changes, so a diff view taller than its box never
+            paints over or blocks the dock. */}
+        <div
+          className={cn(
+            "flex min-h-0 flex-1 flex-col",
+            segment === "changes" && "overflow-hidden",
+          )}
+        >
+          {segment === "conversation" ? (
+            <SessionConversation
+              session={session}
+              repoPath={repoPath}
+              onFloorChange={setConversationFloor}
+            />
+          ) : (
+            <SessionChanges session={session} />
+          )}
+        </div>
 
-      <TerminalDock
-        session={session}
-        open={terminalOpen}
-        onOpenChange={setTerminalOpen}
-        launch={launch}
-        onRestart={restartTerminal}
-        onStop={stopTerminal}
-      />
+        {/* Under Changes the conversation is unmounted, so the dock leaves only
+            the Changes view's minimum: its fixed part plus the docked content's
+            minimum. The dragged height is the dock's own state. */}
+        <TerminalDock
+          session={session}
+          open={terminalOpen}
+          onOpenChange={setTerminalOpen}
+          launch={launch}
+          onRestart={restartTerminal}
+          onStop={stopFromDock}
+          reserve={
+            segment === "conversation"
+              ? (conversationFloor ?? TRANSCRIPT_MIN_PX)
+              : CHANGES_CHROME_PX + DOCKED_CONTENT_MIN_PX
+          }
+          onCloseFocus={focusTerminalControl}
+        />
+      </div>
 
       <ConfirmDialog
         open={confirmDiscard}

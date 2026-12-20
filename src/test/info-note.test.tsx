@@ -28,6 +28,11 @@ describe("InfoNote", () => {
       "size-3.5 shrink-0",
     );
     expect(container.querySelector(".invisible")).toBeNull();
+    // A truncating child can shrink only if the text span can, and a span that
+    // can shrink breaks an unbreakable token rather than paint over the action.
+    const text = screen.getByText("Select cards with a modifier click.");
+    expect(text.classList.contains("min-w-0")).toBe(true);
+    expect(text.classList.contains("wrap-break-word")).toBe(true);
     const button = screen.getByRole("button", { name: "Don't show again" });
     expect(button.parentElement).toBe(root);
   });

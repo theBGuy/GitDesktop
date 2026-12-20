@@ -257,7 +257,6 @@ describe("the agent views", () => {
               turn("Second", fence(last), status, segmented),
             ])}
             repoPath="C:/repo"
-            terminalOpen
           />,
         );
         await quietPeriods();

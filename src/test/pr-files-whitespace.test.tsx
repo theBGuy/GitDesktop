@@ -1266,7 +1266,7 @@ describe("Pull request Files tab: flipping Hide whitespace", () => {
     await settle();
     // The language picker: a toolbar control the whitespace-only arm drops.
     const picker = document.querySelector<HTMLElement>(
-      'span[class*="@md/diff-pane:flex"] button',
+      'span[class*="@md/diff-pane:visible"] button',
     );
     expect(picker).not.toBeNull();
     act(() => picker?.focus());

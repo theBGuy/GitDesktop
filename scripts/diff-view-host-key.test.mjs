@@ -42,7 +42,15 @@
 //      (src/test/held-data.test.ts holds that proof's controls), and its raw
 //      text names no `@ts-ignore`, `@ts-expect-error` or `@ts-nocheck` (in any
 //      case, a string or comment included), which could silence those lines;
-//      the file unread or unreadable FAILS.
+//      the file unread or unreadable FAILS;
+//   T6 every `<DiffView` / `<DiffViewWithMultiSelect` open tag sits inside a
+//      `<DiffRowsRoot` element of the same file, the box App.css's narrow
+//      rules query: an earlier line that starts with `<DiffRowsRoot` at a
+//      smaller indent, one of whose own attributes (read as T1 reads a host
+//      tag) is exactly `diffFile={diffFile}`, and whose closing line (the
+//      first later line at that same indent that starts `</DiffRowsRoot>`)
+//      comes after the host tag's last line; such a wrapper with no closing
+//      line FAILS.
 // Out of its sight: the library components imported under another name, a
 // `key` arriving through a spread, a `diffFile` that names something other
 // than the retained build, a keeper restored in a file that never names
@@ -52,7 +60,9 @@
 // nested component closure, a `.map(() => ...)` callback, a branch not taken,
 // or a scope that declares its own `mark`; a per-caller case skipped from
 // inside a callback or a hook in its describe (`ctx.skip()`); and a per-caller
-// case registered under a condition (`if (...) it(...)`).
+// case registered under a condition (`if (...) it(...)`); the rows wrapper
+// imported under another name, a library view reached through another
+// component, and a wrapper's `diffFile` naming another build.
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
@@ -123,6 +133,9 @@ const HOST_KEYS = [
     file: "src/features/diff/DiffSurface.tsx",
   },
 ];
+const ROWS_ROOT = /^<DiffRowsRoot(?![\w$])/;
+const ROWS_ROOT_FILE = "diffFile={diffFile}";
+const ROWS_ROOT_CLOSE = /^<\/DiffRowsRoot>/;
 const ANCHOR_CALL = /\buseModeLineAnchor\(/g;
 const ANCHOR_NAME = /\buseModeLineAnchor\b/g;
 const IMPORT_LIST = /\bimport\s*\{([^}]*)\}\s*from\b/g;
@@ -174,6 +187,40 @@ function heldAsserts(text, masked) {
       out.push(`T5 ${SURFACE}:${i + 1}: \`${directive[0]}\` can silence tsc`);
   });
   return out;
+}
+
+/** The last line of the open tag at line `i`, indent `start`. */
+function tagEnd(lines, i, start, col) {
+  if (!/^(?:<[^=]*>)?$/.test(lines[i].slice(col).trimEnd())) return i;
+  for (let j = i + 1; j < lines.length; j++)
+    if (indentOf(lines[j]) === start && /^\/?>$/.test(lines[j].trim()))
+      return j;
+  return lines.length;
+}
+
+/** T6 for the host tag at line `i`: its enclosing rows wrapper, or why not. */
+function rowsRootOf(lines, i, start, col) {
+  const end = tagEnd(lines, i, start, col);
+  const out = [];
+  for (let j = i - 1; j >= 0; j--) {
+    const at = indentOf(lines[j]);
+    const head = lines[j].slice(at);
+    if (at >= start || !ROWS_ROOT.test(head)) continue;
+    const own = ownAttrs(lines, j, at, at + "<DiffRowsRoot".length);
+    if (!own.attrs?.includes(ROWS_ROOT_FILE)) continue;
+    let close = -1;
+    for (let k = j + 1; k < lines.length; k++)
+      if (indentOf(lines[k]) === at && ROWS_ROOT_CLOSE.test(lines[k].trim())) {
+        close = k;
+        break;
+      }
+    if (close === -1) {
+      out.push(`:${j + 1} <DiffRowsRoot>: the open tag has no closing line`);
+      continue;
+    }
+    if (close > end) return out;
+  }
+  return [...out, null];
 }
 
 // The mutation tests rescan the shipped corpus, whose texts repeat: each text
@@ -231,6 +278,12 @@ function scanCounts(corpus) {
           )
         )
           out.push(`T1 ${at}: no key on the retained build (HOST_KEYS)`);
+        for (const miss of rowsRootOf(lines, i, m.index, m.index + m[0].length))
+          out.push(
+            miss === null
+              ? `T6 ${at}: no enclosing <DiffRowsRoot ${ROWS_ROOT_FILE}>`
+              : `T6 ${rel}${miss}`,
+          );
       }
       for (const m of line.matchAll(/<SnapshotMark\b/g)) {
         const own = ownAttrs(lines, i, m.index, m.index + m[0].length);
@@ -457,11 +510,82 @@ test("T1: a host outside Biome's line form fails closed", () => {
   assert.deepEqual(
     scan(
       withFile(
-        `export const v = (\n  <DiffView a="x" ${KEY} b={c(d)} />\n);\n`,
+        `export const v = (\n  <DiffRowsRoot diffFile={diffFile}>\n    <DiffView a="x" ${KEY} b={c(d)} />\n  </DiffRowsRoot>\n);\n`,
       ),
     ),
     [],
   );
+});
+
+const ROWS_OPEN = `<DiffRowsRoot ${ROWS_ROOT_FILE}>`;
+const NO_ROOT = `no enclosing <DiffRowsRoot ${ROWS_ROOT_FILE}>`;
+
+/** The T6 violations of a corpus. */
+const t6 = (corpus) => scan(corpus).filter((v) => v.startsWith("T6"));
+
+test("T6: each rows wrapper respelled as a div names the hosts it held", () => {
+  for (const [file, tags] of [
+    [VIEWER, ["DiffView"]],
+    [SURFACE, ["DiffViewWithMultiSelect", "DiffView"]],
+  ]) {
+    const text = REAL.get(file);
+    assert.equal(text.split(ROWS_OPEN).length, 2, file);
+    assert.equal(text.split("</DiffRowsRoot>").length, 2, file);
+    const corpus = new Map(REAL);
+    corpus.set(
+      file,
+      text
+        .replace(ROWS_OPEN, () => "<div>")
+        .replace("</DiffRowsRoot>", () => "</div>"),
+    );
+    const out = scan(corpus);
+    assert.equal(out.length, tags.length, out.join("\n"));
+    tags.forEach((tag, n) =>
+      assert.match(
+        out[n],
+        new RegExp(`^T6 ${file}:\\d+ <${tag}>: ${NO_ROOT}$`),
+      ),
+    );
+  }
+});
+
+test("T6: a wrapper naming another build doesn't count", () => {
+  const { corpus } = mutate(
+    VIEWER,
+    ROWS_OPEN,
+    "<DiffRowsRoot diffFile={builtDiffFile}>",
+  );
+  const out = scan(corpus);
+  assert.equal(out.length, 1, out.join("\n"));
+  assert.match(
+    out[0],
+    new RegExp(`^T6 ${VIEWER}:\\d+ <DiffView>: ${NO_ROOT}$`),
+  );
+});
+
+test("T6: a sibling wrapper, a bare host and an unclosed wrapper fail", () => {
+  const at = "T6 src/extra.tsx";
+  for (const [body, verdict] of [
+    // A wrapper closed before the host, at a smaller indent.
+    [
+      `export const v = (\n  <>\n    ${ROWS_OPEN}\n      <span />\n    </DiffRowsRoot>\n    <section>\n      <DiffView ${KEY} />\n    </section>\n  </>\n);\n`,
+      [`${at}:7 <DiffView>: ${NO_ROOT}`],
+    ],
+    // No wrapper at all.
+    [
+      `export const v = (\n  <DiffView ${KEY} />\n);\n`,
+      [`${at}:2 <DiffView>: ${NO_ROOT}`],
+    ],
+    // A wrapper whose closing tag sits at another indent has no closing line.
+    [
+      `export const v = (\n  ${ROWS_OPEN}\n    <DiffView ${KEY} />\n    </DiffRowsRoot>\n);\n`,
+      [
+        `${at}:2 <DiffRowsRoot>: the open tag has no closing line`,
+        `${at}:3 <DiffView>: ${NO_ROOT}`,
+      ],
+    ],
+  ])
+    assert.deepEqual(t6(withFile(body)), verdict, body);
 });
 
 test("T2: dropping each caller's mark names it", () => {
