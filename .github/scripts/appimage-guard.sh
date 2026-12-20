@@ -17,6 +17,10 @@ cp "$appimage" "$workdir/app.AppImage"
 chmod +x "$workdir/app.AppImage"
 # --appimage-extract avoids FUSE, which GitHub runners don't provide.
 (cd "$workdir" && ./app.AppImage --appimage-extract >/dev/null)
+[ -f "$workdir/squashfs-root/AppRun" ] && [ -r "$workdir/squashfs-root/AppRun" ] || {
+  echo "FAIL: the bundle has no readable AppRun entry point"
+  exit 1
+}
 # Match any soname: a bundled copy breaks EGL wherever it is placed.
 found=$(find "$workdir/squashfs-root" -name 'libwayland-client.so*' -print -quit)
 if [ -n "$found" ]; then
@@ -183,8 +187,11 @@ for script in "$workdir"/squashfs-root/AppRun "$workdir"/squashfs-root/apprun-ho
   [ -f "$script" ] || continue
   scripts=$((scripts + 1))
   # -I so a binary AppRun yields no matches instead of "Binary file matches".
-  exported=$(grep -IE '^[[:space:]]*export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*=.*\$\{?APPDIR' "$script" \
-    | sed -E 's/^[[:space:]]*export[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)=.*/\1/' || true)
+  if ! exported=$( { grep -IE '^[[:space:]]*export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*=.*\$\{?APPDIR' "$script" || [ $? -eq 1 ]; } \
+    | sed -E 's/^[[:space:]]*export[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)=.*/\1/'); then
+    echo "FAIL: cannot read $script"
+    exit 1
+  fi
   for name in $exported; do
     case "$allowed" in
       *" $name "*) ;;
