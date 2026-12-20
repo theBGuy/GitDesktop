@@ -9,6 +9,7 @@ import {
   type ExternalContext,
   resolveExternalContext,
 } from "@/lib/ai/external-context";
+import { reachedForgeReadLimit } from "@/lib/ai/forge-diff-limit";
 import {
   aiExcludePatterns,
   type EmptyDiffCause,
@@ -82,12 +83,14 @@ import {
 import {
   hasLiveAutomationRun,
   pinnableHead,
+  REVIEW_DIFF_UNPROVEN,
   REVIEW_HEAD_MOVING,
   type ReviewTarget,
   readPinnedForgeDiff,
   registerAutomationRun,
   resetReview,
   reviewPin,
+  unlessAborted,
   waitPrDiffRecheck,
 } from "@/lib/stores/reviews";
 import { errorMessage, invoke } from "@/lib/tauri/invoke";
@@ -1638,10 +1641,11 @@ interface ReviewSnapshot {
   head?: string;
 }
 
-/** A forge diff has no numstat, so its file summary comes from the text. */
+/** A forge diff has no numstat, so its file summary comes from the text; the
+ *  raw text's byte length tells whether the forge cut it at its read limit. */
 const forgeDiff = (text: string): EventDiff => ({
   text,
-  truncated: false,
+  truncated: reachedForgeReadLimit(text),
   files: diffSectionStats(text),
 });
 
@@ -1656,9 +1660,10 @@ function forgeHead(pr: PrDetails): string | undefined {
  *  is checked against a forge read, read once more after the recheck wait when
  *  it disagrees, fails or names no head; then a readable other head answers
  *  "head-moved", a failed read fails the review and no head fails it with
- *  `REVIEW_HEAD_UNKNOWN`. Read by number, unchecked: an event naming no head
- *  whose read fails or names no full head, and an abbreviated event head the
- *  forge names only abbreviated. A second move stops the review. */
+ *  `REVIEW_HEAD_UNKNOWN`. Read by number, unchecked, only for an event naming
+ *  no head whose read fails or names no full head; a named head no read gives
+ *  in full stops the review with `REVIEW_DIFF_UNPROVEN`. A second move stops
+ *  the review. */
 async function forgeSnapshot(
   repoPath: string,
   prNumber: number,
@@ -1666,16 +1671,24 @@ async function forgeSnapshot(
   signal: AbortSignal,
 ): Promise<ReviewSnapshot | "head-moved"> {
   // Origin-pinned — the poller is origin-scoped, so this tracks the fork's own PRs.
-  const view = () => forgePrView(repoPath, prNumber, "origin");
+  const readView = () => forgePrView(repoPath, prNumber, "origin");
+  // Every read races the run's abort, so a Stop rejects at once with its reason
+  // and starts no later read; the failed-read arm sits inside the race, so an
+  // abort never reads as "no head".
+  const view = () => unlessAborted(signal, readView);
+  const viewOrNone = () =>
+    unlessAborted(signal, () => readView().catch(() => undefined));
   const want = named?.toLowerCase();
   const fullNamed = want && FULL_OID_RE.test(want) ? want : undefined;
   let head: string;
   let pin: ReturnType<typeof reviewPin>;
   if (!want) {
-    const pr = await view().catch(() => undefined);
+    const pr = await viewOrNone();
     const full = pr && pinnableHead(pr);
     if (!pr || !full) {
-      const text = await forgePrDiff(repoPath, prNumber, "origin");
+      const text = await unlessAborted(signal, () =>
+        forgePrDiff(repoPath, prNumber, "origin"),
+      );
       return { diff: forgeDiff(text), head: undefined };
     }
     head = full;
@@ -1685,7 +1698,7 @@ async function forgeSnapshot(
       const evidence = read && forgeHead(read);
       return !!evidence && sameSha(evidence, want);
     };
-    let pr = await view().catch(() => undefined);
+    let pr = await viewOrNone();
     if (!agrees(pr)) {
       // A lagging replica or a push: only a second read's answer decides, and
       // a failed one fails the review with its own error.
@@ -1695,10 +1708,7 @@ async function forgeSnapshot(
       if (!agrees(pr)) return "head-moved";
     }
     const full = fullNamed ?? pinnableHead(pr);
-    if (!full) {
-      const text = await forgePrDiff(repoPath, prNumber, "origin");
-      return { diff: forgeDiff(text), head: named };
-    }
+    if (!full) throw new Error(REVIEW_DIFF_UNPROVEN);
     head = full;
     pin = reviewPin(pr, head);
   }
@@ -1715,7 +1725,7 @@ async function forgeSnapshot(
     // decides. Any readable head that differs from the event's is evidence of
     // a move; only a full one is adopted, since the by-target read refuses a
     // short head.
-    const fresh = await view().catch(() => undefined);
+    const fresh = await viewOrNone();
     const evidence = fresh && forgeHead(fresh);
     if (want && evidence && !sameSha(evidence, want)) return "head-moved";
     const freshFull = fresh && pinnableHead(fresh);

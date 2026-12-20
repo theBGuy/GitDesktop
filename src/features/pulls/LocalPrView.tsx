@@ -1707,8 +1707,13 @@ export function LocalPrView({
             // on the keys they used before the lens dimension existed.
             lens: "origin",
             localRefs: { base: pr.base, head: pr.head },
-            loadDiff: (at) =>
-              localReviewDiff(repoPath, { base: pr.base, head: pr.head }, at),
+            loadDiff: (at, signal) =>
+              localReviewDiff(
+                repoPath,
+                { base: pr.base, head: pr.head },
+                at,
+                signal,
+              ),
           }}
           posting={reviewPosting}
           // The body arrives pre-branded from the panel; stamp the synthetic

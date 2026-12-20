@@ -18485,17 +18485,31 @@ opencode/x-preview-f-free
         let start = src.find(head)?;
         let open = start + src[start..].find("{\n")? + 2;
         let close = open + src[open..].find("\n}\n")?;
-        let code: String = src[open..close]
+        Some(stripped_code(&src[open..close]))
+    }
+
+    /// `stripped_fn_body`'s normalization of fn code: whole `//` lines dropped, whitespace
+    /// removed, and a comma directly before `)` dropped.
+    fn stripped_code(code: &str) -> String {
+        let code: String = code
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect();
         let stripped: String = code.split_whitespace().collect();
-        Some(stripped.replace(",)", ")"))
+        stripped.replace(",)", ")")
     }
 
     /// stream_agent's body as the wiring pin reads it.
     fn stream_agent_body(src: &str) -> Option<String> {
         stripped_fn_body(src, "async fn stream_agent(")
+    }
+
+    /// stream_agent's stripped body as `stream_agent_body` gives it, read from the scan's own
+    /// open text, so a source mutation reaches the text rules too.
+    fn scan_body(scan: &crate::source_scan::Scan) -> String {
+        let open = crate::source_scan::open_text(scan);
+        let start = open.find("{\n").expect("the body's opening line") + 2;
+        stripped_code(&open[start..])
     }
 
     const DEADLINE_CLAUSE: &str = "the one deadline arm is off once an Antigravity result was read";
@@ -18589,31 +18603,120 @@ opencode/x-preview-f-free
     const DECISION: &str = "iftree_guard_disarms(cfg!(unix),reaped,kill_tree_on_exit,forced){tree.disarm();}else{tree.kill();}";
     const GRACE_KILL: &str = "ifgrace_expired{kill_process_tree(&mutchild,&tree);let_=tokio::time::timeout(CHILD_REAP_GRACE,child.wait()).await;}";
     const CONTAINER_RM: &str = "ifforced{ifletSome((runtime,name))=&container_kill{let_=run_capture(runtime,&[\"rm\",\"-f\",name],DETECT_TIMEOUT).await;}}";
-    /// A post-loop wait raced against the run's Stop, which sets `cancelled`.
-    const STOP_RACE: &str = "unless_stopped(&cancel,&mutcancelled,";
-    const UNIX_STOP_WAIT: &str =
-        "unless_stopped(&cancel,&mutcancelled,wait_exit_unreaped(pid,CHILD_EXIT_GRACE)).await;kill_process_tree(&mutchild,&tree);";
+    /// The grace wait's race: the run's Stop, which sets `cancelled`, against the bounded wait.
+    const GRACE_RACE_ARGS: [&str; 3] = [
+        "&cancel",
+        "&mut cancelled",
+        "tokio::time::timeout(CHILD_EXIT_GRACE, child.wait())",
+    ];
+    const UNIX_WAIT: &str = "wait_exit_unreaped(pid, CHILD_EXIT_GRACE)";
+    const GROUP_KILL: &str = "kill_process_tree(&mut child, &tree);";
 
-    /// Breaches of the guard decision's wiring in stream_agent's stripped body, one
-    /// message per broken rule, each led by its number. No process test reaches them:
-    /// no fixture outlives the exit grace, and `let reaped = true;` passes every one.
-    fn run_tree_wiring_violations(body: &str) -> Vec<String> {
+    /// Whether a Local's pattern text binds `grace_expired` itself, `mut` or a type annotation
+    /// aside (`pat()` joins tokens by one space).
+    fn binds_grace(pat: &str) -> bool {
+        let name = pat.split(" : ").next().unwrap_or(pat);
+        name.strip_prefix("mut ").unwrap_or(name) == "grace_expired"
+    }
+
+    /// The sole `let grace_expired` statement, or how many statements bind it.
+    fn grace_local(
+        scan: &crate::source_scan::Scan,
+    ) -> Result<crate::source_scan::Node<'_>, String> {
+        let locals = scan
+            .nodes()
+            .kind(crate::source_scan::Kind::Local)
+            .filter(|l| l.pat().is_some_and(|p| binds_grace(&p)));
+        match locals.len() {
+            1 => Ok(locals.expect_one()),
+            n => Err(format!("{n} statements start `letgrace_expired=`")),
+        }
+    }
+
+    /// Whether `call` races the run's Stop: `&cancel, &mut cancelled` lead its arguments.
+    fn races_the_stop(call: &crate::source_scan::Node) -> bool {
+        call.arg(0).is_some_and(|a| a.is("&cancel"))
+            && call.arg(1).is_some_and(|a| a.is("&mut cancelled"))
+    }
+
+    /// `grace_expired` is the bounded child wait raced against the Stop, and a Stop or a
+    /// timed-out wait both count as an expired grace.
+    fn grace_wait_shape(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        let local = grace_local(scan)?;
+        let calls = scan.calls("unless_stopped").within(&local);
+        let call = (calls.len() == 1).then(|| calls.expect_one());
+        let stop_expires = call.is_some_and(|c| c.chain_names() == ["await", "is_none_or"]);
+        let timeout_expires = stop_expires
+            && call.is_some_and(|c| {
+                c.chain()[1]
+                    .arg(0)
+                    .is_some_and(|a| a.is("|waited| waited.is_err()"))
+            });
+        crate::source_scan::first_failing(&[
+            (
+                call.is_some_and(|c| races_the_stop(&c)),
+                "the grace wait is raced against the Stop",
+            ),
+            (
+                call.is_some_and(|c| c.args_are(&GRACE_RACE_ARGS)),
+                "the raced wait is the bounded child wait",
+            ),
+            (stop_expires, "a Stop counts as an expired grace"),
+            (
+                timeout_expires,
+                "a timed-out wait counts as an expired grace",
+            ),
+        ])
+    }
+
+    /// Both post-loop waits race the Stop, and the unix review wait, so raced and awaited
+    /// alone, is followed directly by the group kill.
+    fn stop_wait_shape(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        let all = scan.calls("unless_stopped");
+        let raced: Vec<_> = all.iter().filter(races_the_stop).collect();
+        let waits = scan.calls("wait_exit_unreaped");
+        let unix = (waits.len() == 1)
+            .then(|| waits.expect_one())
+            .filter(|w| w.is(UNIX_WAIT))
+            .and_then(|w| {
+                raced
+                    .iter()
+                    .copied()
+                    .find(|c| c.arg(2).is_some_and(|a| a.at() == w.at()))
+            });
+        let awaited = unix.and_then(|c| {
+            if c.chain_names() != ["await"] {
+                return None;
+            }
+            let stmt = c.stmt()?;
+            (stmt.expr()?.at() == c.chain()[0].at()).then_some(stmt)
+        });
+        let killed = awaited
+            .and_then(|s| s.next())
+            .is_some_and(|n| n.is(GROUP_KILL));
+        crate::source_scan::first_failing(&[
+            (
+                all.len() == 2 && raced.len() == 2,
+                "both post-loop waits race the Stop",
+            ),
+            (unix.is_some(), "the unix wait is raced"),
+            (awaited.is_some(), "the raced unix wait is awaited alone"),
+            (killed, "the group kill follows the raced unix wait"),
+        ])
+    }
+
+    /// Breaches of stream_agent's guard decision wiring, one message per broken rule led by
+    /// its number; rules 1 and 11 read the scan's nodes, the rest its stripped body. No process
+    /// test reaches them: no fixture outlives the exit grace, and `let reaped = true;` passes.
+    fn run_tree_wiring_violations(scan: &crate::source_scan::Scan, body: &str) -> Vec<String> {
         let mut bad = Vec::new();
-        match sole_statement(body, "letgrace_expired=") {
-            Ok(s)
-                if [
-                    STOP_RACE,
-                    "CHILD_EXIT_GRACE",
-                    "child.wait()",
-                    ".is_none_or(",
-                    ".is_err()",
-                ]
-                .iter()
-                .all(|n| s.contains(n)) => {}
-            Ok(s) => bad.push(format!(
-                "1: grace_expired is not the bounded wait's result: {s}"
-            )),
+        match grace_local(scan) {
             Err(e) => bad.push(format!("1: {e}")),
+            Ok(local) if grace_wait_shape(scan).is_err() => bad.push(format!(
+                "1: grace_expired is not the bounded wait's result: {}",
+                stripped_code(local.src())
+            )),
+            Ok(_) => {}
         }
         match sole_statement(body, "letforced=") {
             Ok(s)
@@ -18713,7 +18816,7 @@ opencode/x-preview-f-free
         if body.matches(CONTAINER_RM).count() != 1 {
             bad.push("10: a forced end does not remove the session container".into());
         }
-        if body.matches(UNIX_STOP_WAIT).count() != 1 || body.matches(STOP_RACE).count() != 2 {
+        if stop_wait_shape(scan).is_err() {
             bad.push("11: a post-loop wait does not end on a Stop".into());
         }
         bad
@@ -18721,8 +18824,17 @@ opencode/x-preview-f-free
 
     #[test]
     fn run_tree_decision_wiring_is_pinned() {
-        let body = stream_agent_body(include_str!("agent.rs")).expect("stream_agent's body");
-        assert_eq!(run_tree_wiring_violations(&body), Vec::<String>::new());
+        use crate::source_scan::{flips, holds, open_text, spliced, Scan};
+        let src = include_str!("agent.rs");
+        let scan = Scan::of_fn("agent.rs", src, "stream_agent");
+        let body = stream_agent_body(src).expect("stream_agent's body");
+        assert_eq!(scan_body(&scan), body);
+        assert_eq!(
+            run_tree_wiring_violations(&scan, &body),
+            Vec::<String>::new()
+        );
+        assert_eq!(grace_wait_shape(&scan), Ok(()));
+        assert_eq!(stop_wait_shape(&scan), Ok(()));
         let mutate = |needle: &str, with: &str| {
             assert!(
                 body.contains(needle),
@@ -18730,53 +18842,236 @@ opencode/x-preview-f-free
             );
             body.replacen(needle, with, 1)
         };
-        // Each control's whole violation list, one message per broken rule.
+        // Each control's whole violation list, one message per broken rule. A text control
+        // edits only what rules 1 and 11 never read, so it keeps the unedited scan.
         let breaks = |mutated: &str, want: &str| {
-            assert_eq!(run_tree_wiring_violations(mutated), [want]);
+            assert_eq!(run_tree_wiring_violations(&scan, mutated), [want]);
         };
         breaks(
             &mutate("||grace_expired;", ";"),
             "2: forced is not cancelled || timed_out || grace_expired: letforced=cancelled||timed_out;",
         );
-        let grace = sole_statement(&body, "letgrace_expired=").expect("the grace statement");
+        // Source controls: the edited fn feeds both the node rules and the text rules.
+        let open = open_text(&scan);
+        let violations_of = |mutant: &str| {
+            let edited = Scan::body(scan.label(), mutant);
+            run_tree_wiring_violations(&edited, &scan_body(&edited))
+        };
+        let shape_message = |mutant: &str| {
+            let edited = Scan::body(scan.label(), mutant);
+            let local = grace_local(&edited).expect("one grace statement");
+            format!(
+                "1: grace_expired is not the bounded wait's result: {}",
+                stripped_code(local.src())
+            )
+        };
+        let grace_check = |s: &Scan| grace_wait_shape(s);
+        let stop_check = |s: &Scan| stop_wait_shape(s);
+        let stop_unraced = "11: a post-loop wait does not end on a Stop";
+        let local = grace_local(&scan).expect("the grace statement");
+        let grace = local.at();
+        let grace_call = scan.calls("unless_stopped").within(&local).expect_one();
+        let unix_call = scan
+            .calls("unless_stopped")
+            .filter(|c| !scan.calls("wait_exit_unreaped").within(c).is_empty())
+            .expect_one();
+        let is_err = scan.methods("is_err").within(&local).expect_one().at();
+        let is_ok_mutant = spliced(&open, is_err, "waited.is_ok()");
+        flips(
+            &grace_check,
+            &scan,
+            &is_ok_mutant,
+            "a timed-out wait read as a finished one",
+            "a timed-out wait counts as an expired grace",
+        );
         let is_ok = concat!(
             "1: grace_expired is not the bounded wait's result: letgrace_expired=",
             "!group_killed&&unless_stopped(&cancel,&mutcancelled,",
             "tokio::time::timeout(CHILD_EXIT_GRACE,child.wait())).await.is_none_or(|waited|waited.is_ok());",
         );
-        breaks(
-            &mutate(grace, &grace.replace(".is_err()", ".is_ok()")),
-            is_ok,
-        );
+        assert_eq!(violations_of(&is_ok_mutant), [is_ok]);
         // A Stop that ends the grace wait must still take the grace's kill.
-        let stop_spared = grace.replace(".is_none_or(", ".is_some_and(");
-        breaks(
-            &mutate(grace, &stop_spared),
-            &format!("1: grace_expired is not the bounded wait's result: {stop_spared}"),
+        let spared = local.src().replace(".is_none_or(", ".is_some_and(");
+        assert_ne!(spared, local.src());
+        let spared = spliced(&open, grace.clone(), &spared);
+        flips(
+            &grace_check,
+            &scan,
+            &spared,
+            "a Stop read as a finished wait",
+            "a Stop counts as an expired grace",
         );
-        // Either wait no longer raced against the Stop: the unix review wait, the grace's.
-        let unraced =
-            "wait_exit_unreaped(pid,CHILD_EXIT_GRACE).await;kill_process_tree(&mutchild,&tree);";
-        breaks(
-            &mutate(UNIX_STOP_WAIT, unraced),
-            "11: a post-loop wait does not end on a Stop",
+        assert_eq!(violations_of(&spared), [shape_message(&spared)]);
+        // Either wait no longer raced against the Stop: the grace's, the unix review wait.
+        let bounded = grace_call.arg(2).expect("the bounded wait").src();
+        let grace_unraced = spliced(&open, grace_call.at(), &format!("Some({bounded})"));
+        flips(
+            &grace_check,
+            &scan,
+            &grace_unraced,
+            "the grace wait unraced",
+            "the grace wait is raced against the Stop",
         );
-        let grace_unraced = grace.replace(STOP_RACE, "Some(");
+        flips(
+            &stop_check,
+            &scan,
+            &grace_unraced,
+            "the grace wait unraced",
+            "both post-loop waits race the Stop",
+        );
         assert_eq!(
-            run_tree_wiring_violations(&mutate(grace, &grace_unraced)),
-            [
-                format!("1: grace_expired is not the bounded wait's result: {grace_unraced}"),
-                "11: a post-loop wait does not end on a Stop".to_string(),
-            ]
+            violations_of(&grace_unraced),
+            [shape_message(&grace_unraced), stop_unraced.to_string()]
+        );
+        // Read on every host: the scan walks the `#[cfg(unix)]` statement as source.
+        let unix_wait = unix_call.arg(2).expect("the unix wait").src();
+        let unix_unraced = spliced(&open, unix_call.at(), unix_wait);
+        flips(
+            &stop_check,
+            &scan,
+            &unix_unraced,
+            "the unix wait unraced",
+            "both post-loop waits race the Stop",
+        );
+        assert_eq!(violations_of(&unix_unraced), [stop_unraced]);
+        let grace_unbounded = spliced(
+            &open,
+            grace_call.arg(2).expect("the bounded wait").at(),
+            "child.wait()",
+        );
+        flips(
+            &grace_check,
+            &scan,
+            &grace_unbounded,
+            "the grace wait unbounded",
+            "the raced wait is the bounded child wait",
+        );
+        assert_eq!(
+            violations_of(&grace_unbounded),
+            [shape_message(&grace_unbounded)]
+        );
+        let unix_slept = spliced(
+            &open,
+            unix_call.arg(2).expect("the unix wait").at(),
+            "tokio::time::sleep(CHILD_EXIT_GRACE)",
+        );
+        flips(
+            &stop_check,
+            &scan,
+            &unix_slept,
+            "the unix wait replaced by a sleep",
+            "the unix wait is raced",
+        );
+        assert_eq!(violations_of(&unix_slept), [stop_unraced]);
+        let unix_await = unix_call.chain()[0].at();
+        let unix_read = spliced(
+            &open,
+            unix_await.clone(),
+            &format!("{}.is_some()", &open[unix_await]),
+        );
+        flips(
+            &stop_check,
+            &scan,
+            &unix_read,
+            "the unix wait's outcome read further",
+            "the raced unix wait is awaited alone",
+        );
+        assert_eq!(violations_of(&unix_read), [stop_unraced]);
+        let kill = unix_call
+            .stmt()
+            .and_then(|s| s.next())
+            .expect("the group kill");
+        let reap = kill.next().expect("the reap after the group kill");
+        let (k, r) = (kill.at(), reap.at());
+        let reap_first = format!(
+            "{}{}{}{}{}",
+            &open[..k.start],
+            reap.src(),
+            &open[k.end..r.start],
+            kill.src(),
+            &open[r.end..]
+        );
+        flips(
+            &stop_check,
+            &scan,
+            &reap_first,
+            "the reap moved before the group kill",
+            "the group kill follows the raced unix wait",
+        );
+        assert_eq!(violations_of(&reap_first), [stop_unraced]);
+        // The reads do not hang on rustfmt's line breaks or its trailing commas.
+        let one_line = concat!(
+            "let grace_expired = !group_killed && unless_stopped(&cancel, &mut cancelled, ",
+            "tokio::time::timeout(CHILD_EXIT_GRACE, child.wait())).await",
+            ".is_none_or(|waited| waited.is_err());",
+        );
+        let one_line = spliced(&open, grace.clone(), one_line);
+        holds(&grace_check, &scan, &one_line, "the grace wait on one line");
+        holds(&stop_check, &scan, &one_line, "the grace wait on one line");
+        // Nor on how the binding is spelled: a typed or mutable binding is the same rule.
+        for (binding, what) in [
+            ("let grace_expired: bool =", "the grace binding typed"),
+            (
+                "let mut grace_expired: bool =",
+                "the grace binding mutable and typed",
+            ),
+        ] {
+            let typed = local.src().replacen("let grace_expired =", binding, 1);
+            assert_ne!(typed, local.src(), "{what}");
+            let typed = spliced(&open, grace.clone(), &typed);
+            holds(&grace_check, &scan, &typed, what);
+            holds(&stop_check, &scan, &typed, what);
+            assert_eq!(violations_of(&typed), Vec::<String>::new(), "{what}");
+        }
+        let unix_one_line = spliced(
+            &open,
+            unix_call.at(),
+            "unless_stopped(&cancel, &mut cancelled, wait_exit_unreaped(pid, CHILD_EXIT_GRACE))",
+        );
+        holds(
+            &stop_check,
+            &scan,
+            &unix_one_line,
+            "the unix wait on one line",
         );
         // Dropping the bounded wait altogether also drops one of rule 7's awaits.
         assert_eq!(
-            run_tree_wiring_violations(&mutate(grace, "letgrace_expired=false;")),
+            violations_of(&spliced(&open, grace.clone(), "let grace_expired = false;")),
             [
                 "1: grace_expired is not the bounded wait's result: letgrace_expired=false;",
                 "7: 3 awaits from group_killed to the last reap, expected 4",
-                "11: a post-loop wait does not end on a Stop",
+                stop_unraced,
             ]
+        );
+        // The grace statement holds an await, so a copy or a removal of it also breaks
+        // rule 7's count.
+        let doubled = spliced(
+            &open,
+            grace.clone(),
+            &format!("{}\n    {}", local.src(), local.src()),
+        );
+        flips(
+            &grace_check,
+            &scan,
+            &doubled,
+            "the grace statement doubled",
+            "2 statements start `letgrace_expired=`",
+        );
+        assert_eq!(
+            violations_of(&doubled),
+            [
+                "1: 2 statements start `letgrace_expired=`",
+                "7: 5 awaits from group_killed to the last reap, expected 4",
+                stop_unraced,
+            ],
+        );
+        assert_eq!(
+            violations_of(&spliced(&open, grace.clone(), "")),
+            [
+                "1: 0 statements start `letgrace_expired=`",
+                "7: 3 awaits from group_killed to the last reap, expected 4",
+                stop_unraced,
+            ],
         );
         breaks(
             &mutate("letreaped=child.id().is_none();", "letreaped=true;"),
@@ -18853,31 +19148,14 @@ opencode/x-preview-f-free
             &format!("{};letreaped=", mutate(reaped, "")),
             "3: `letreaped=` has no `;`",
         );
-        // Rules 1 and 2 read their statements through the same `sole_statement`; the grace
-        // statement holds an await, so a copy or a move of it also breaks rule 7's count.
+        // Rules 2 and 3 read their statements through the same `sole_statement`.
         let forced = sole_statement(&body, "letforced=").expect("the forced statement");
-        assert_eq!(
-            run_tree_wiring_violations(&mutate(grace, &format!("{grace}{grace}"))),
-            [
-                "1: 2 statements start `letgrace_expired=`",
-                "7: 5 awaits from group_killed to the last reap, expected 4",
-                "11: a post-loop wait does not end on a Stop",
-            ],
-        );
-        assert_eq!(
-            run_tree_wiring_violations(&format!("{};letgrace_expired=", mutate(grace, ""))),
-            [
-                "1: `letgrace_expired=` has no `;`",
-                "7: 3 awaits from group_killed to the last reap, expected 4",
-                "11: a post-loop wait does not end on a Stop",
-            ],
-        );
         breaks(
             &mutate(forced, &format!("{forced}{forced}")),
             "2: 2 statements start `letforced=`",
         );
         assert_eq!(
-            run_tree_wiring_violations(&format!("{};letforced=", mutate(forced, ""))),
+            run_tree_wiring_violations(&scan, &format!("{};letforced=", mutate(forced, ""))),
             [
                 "2: `letforced=` has no `;`",
                 "5: the order is not reap, forced, decision, kill, rm, stderr join",

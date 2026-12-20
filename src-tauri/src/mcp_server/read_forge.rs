@@ -158,9 +158,9 @@ pub(super) async fn ensure_github_for(repo: &str, feature: &str) -> Result<(), M
     Ok(())
 }
 
-/// The byte count every forge backend cuts a pull request diff at, on a char boundary
-/// and without a marker: `gh_pr_diff` (github/pr.rs), `diff_pr` (forge/gitlab.rs) and
-/// `diff_pr` (forge/bitbucket.rs). A cut leaves between this minus 3 and this many bytes.
+/// The byte count every pull request diff text read from a forge is cut at, on a char
+/// boundary and without a marker (github/pr.rs, forge/gitlab.rs, forge/bitbucket.rs,
+/// forge/pr_content.rs). A cut leaves between this minus 3 and this many bytes.
 const FORGE_DIFF_READ_LIMIT_BYTES: usize = 2_000_000;
 
 /// `pull_request_diff`'s answer to an empty `path` or one of only the six whitespace
@@ -240,7 +240,7 @@ fn first_line_rest<'a>(part: &'a str, prefixes: &[&str]) -> Option<&'a str> {
 
 /// Port of `unescapeCQuoted` in src/lib/git/diff-split.ts. KEEP IN SYNC.
 /// Decodes a git C-quoted body to BYTES, then UTF-8, so `\303\251` reads as one char.
-fn unescape_c_quoted(body: &str) -> String {
+pub(super) fn unescape_c_quoted(body: &str) -> String {
     let b = body.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0usize;
@@ -365,7 +365,8 @@ fn header_file_path(rest: &str) -> Option<String> {
 
 /// Port of `sectionFilePath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
 /// A usable `+++` name wins, then a rename/copy destination, then the header.
-fn section_file_path(part: &str) -> Option<String> {
+/// generate.rs's `split_into_file_sections` labels a section with it too.
+pub(super) fn section_file_path(part: &str) -> Option<String> {
     let plus = first_line_rest(part, &["+++ "]);
     let moved = first_line_rest(part, &["rename to ", "copy to "]);
     let header = first_line_rest(part, &["diff --git "]);
@@ -401,36 +402,56 @@ fn section_old_path(part: &str) -> Option<String> {
     None
 }
 
-/// Whether a diff part names `path`: its decoded new path, its decoded old path, or the
-/// b-side name the review prompt's truncation markers print (escapes left encoded).
-fn part_names_path(part: &str, path: &str) -> bool {
-    let first_line = part.split('\n').next().unwrap_or_default();
-    [
-        section_file_path(part),
-        non_empty(section_old_path(part)),
-        non_empty(super::generate::header_new_path(first_line)),
-    ]
-    .iter()
-    .any(|name| name.as_deref() == Some(path))
+/// Whether a diff part's decoded new or old name is `path`.
+fn part_decodes_to(part: &str, path: &str) -> bool {
+    section_file_path(part).as_deref() == Some(path)
+        || non_empty(section_old_path(part)).as_deref() == Some(path)
 }
 
-/// The parts of `diff` that name `path`, in diff order, each exactly as split.
-fn pr_diff_file_sections<'a>(diff: &'a str, path: &str) -> Vec<&'a str> {
+/// Whether a diff part's exact header name (escapes left encoded, the spelling the
+/// review prompt's truncation markers print) is `path`.
+fn part_header_names(part: &str, path: &str) -> bool {
+    let first_line = part.split('\n').next().unwrap_or_default();
+    super::generate::header_exact_name(first_line).as_deref() == Some(path)
+}
+
+/// The indices of the parts that name `path`, in diff order. Decoded names across the
+/// whole diff win; the exact header name answers only when no part decodes to `path`,
+/// so an encoded alias never shadows or crowds out a real match under the cap.
+/// Mirrors `matchingParts` in src/lib/ai/review-tools.ts. KEEP IN SYNC.
+fn matching_parts(parts: &[&str], path: &str) -> Vec<usize> {
     if path.is_empty() {
         return Vec::new();
     }
-    diff_parts(diff)
+    let decoded: Vec<usize> = (0..parts.len())
+        .filter(|&i| part_decodes_to(parts[i], path))
+        .collect();
+    if !decoded.is_empty() {
+        return decoded;
+    }
+    (0..parts.len())
+        .filter(|&i| part_header_names(parts[i], path))
+        .collect()
+}
+
+/// The parts of `diff` that name `path`, in diff order, each exactly as split.
+#[cfg(test)]
+fn pr_diff_file_sections<'a>(diff: &'a str, path: &str) -> Vec<&'a str> {
+    let parts = diff_parts(diff);
+    matching_parts(&parts, path)
         .into_iter()
-        .filter(|part| part_names_path(part, path))
+        .map(|i| parts[i])
         .collect()
 }
 
 /// `pull_request_diff`'s answer for a non-refused `path`. A diff that reached the read
 /// limit hedges: a miss may lie past the cut, and a matched final part may be cut short.
+/// Mirrors `prDiffForPath` in src/lib/ai/review-tools.ts. KEEP IN SYNC.
 fn pr_diff_for_path(diff: &str, path: &str) -> PrDiffPart {
     let reached_limit = diff.len() >= FORGE_DIFF_READ_LIMIT_BYTES - 3;
-    let sections = pr_diff_file_sections(diff, path);
-    let Some(last) = sections.last() else {
+    let parts = diff_parts(diff);
+    let selection = matching_parts(&parts, path);
+    let Some(&last) = selection.last() else {
         let template = if reached_limit {
             PR_DIFF_PATH_MISSING_CUT
         } else {
@@ -438,9 +459,8 @@ fn pr_diff_for_path(diff: &str, path: &str) -> PrDiffPart {
         };
         return PrDiffPart::Missing(template.replace("{path}", path));
     };
-    let ends_diff = diff_parts(diff)
-        .last()
-        .is_some_and(|final_part| std::ptr::eq(*final_part, *last));
+    let ends_diff = last + 1 == parts.len();
+    let sections: Vec<&str> = selection.iter().map(|&i| parts[i]).collect();
     let mut text = cap_head(sections.concat(), GH_TEXT_MAX_BYTES);
     if reached_limit && ends_diff {
         text.push_str(PR_DIFF_PATH_CUT_TAIL);
@@ -1265,7 +1285,7 @@ mod tests {
         let cases = pr_diff_cases();
         let diff = case_diff(&cases);
         let all = cases["cases"].as_array().expect("cases");
-        assert_eq!(all.len(), 32);
+        assert_eq!(all.len(), 38);
         for case in all {
             let path = case["path"].as_str().expect("path");
             let expected: Vec<&str> = case["sections"]
@@ -1288,6 +1308,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The case file's `oversized` recipe: the false part (its header, then
+    /// `fillCount` fill lines) ahead of the real part, every line ending in `\n`.
+    fn oversized_diff(cases: &serde_json::Value) -> (String, String) {
+        let recipe = &cases["oversized"];
+        let fill = format!("{}\n", recipe["fillLine"].as_str().expect("fillLine"));
+        let count =
+            usize::try_from(recipe["fillCount"].as_u64().expect("fillCount")).expect("fits");
+        let real: Vec<&str> = recipe["real"]
+            .as_array()
+            .expect("real")
+            .iter()
+            .map(|l| l.as_str().expect("real line"))
+            .collect();
+        let real = real.join("\n") + "\n";
+        let header = recipe["falseHeader"].as_str().expect("falseHeader");
+        let diff = format!("{header}\n{}{real}", fill.repeat(count));
+        (diff, real)
+    }
+
+    #[test]
+    fn pr_diff_path_returns_the_real_file_behind_an_oversized_alias() {
+        let cases = pr_diff_cases();
+        let (diff, real) = oversized_diff(&cases);
+        assert!(diff.len() - real.len() > GH_TEXT_MAX_BYTES);
+        let path = cases["oversized"]["path"].as_str().expect("path");
+        assert_eq!(pr_diff_for_path(&diff, path), PrDiffPart::Sections(real));
+    }
+
+    /// A lookup under a rule the selection must not follow, for the controls below.
+    fn sections_under<'a>(
+        diff: &'a str,
+        path: &str,
+        rule: impl Fn(&str, &str) -> bool,
+    ) -> Vec<&'a str> {
+        diff_parts(diff)
+            .into_iter()
+            .filter(|part| part_decodes_to(part, path) || rule(part, path))
+            .collect()
+    }
+
+    /// The last ` b/` of a part's header, the label any bare header used to answer.
+    fn last_separator_names(part: &str, path: &str) -> bool {
+        let first_line = part.split('\n').next().unwrap_or_default();
+        first_line
+            .rfind(" b/")
+            .is_some_and(|at| first_line[at + 3..].trim_end_matches('\r') == path)
+    }
+
+    /// Controls: an alias matched by the last separator returns the collision part for
+    /// `y.txt`, the label-only rename for `tail.txt`, and crowds the real file out of the
+    /// oversized answer; the exact alias OR-ed with the decoded tier adds the
+    /// one-backslash part to the two-backslash name.
+    #[test]
+    fn pr_diff_path_controls_fail_under_the_rules_it_replaces() {
+        let cases = pr_diff_cases();
+        let diff = case_diff(&cases);
+        let firsts = |sections: Vec<&str>| -> Vec<String> {
+            sections.iter().map(|s| first_line(s).to_string()).collect()
+        };
+        assert_eq!(
+            firsts(sections_under(&diff, "y.txt", last_separator_names)),
+            [
+                "diff --git \"a/odd/say \\\"hi\\\"\" b/odd/x b/y.txt",
+                "diff --git a/odd/x b/y.txt b/odd/x b/y.txt",
+                "diff --git a/y.txt b/y.txt"
+            ]
+        );
+        assert_eq!(
+            firsts(sections_under(&diff, "tail.txt", last_separator_names)),
+            ["diff --git a/odd/r1.txt b/odd/r b/tail.txt"]
+        );
+        let (big, real) = oversized_diff(&cases);
+        let crowded = cap_head(
+            sections_under(&big, "y.txt", last_separator_names).concat(),
+            GH_TEXT_MAX_BYTES,
+        );
+        assert!(!crowded.contains(&real), "the real part survived the cap");
+        assert_eq!(
+            firsts(sections_under(&diff, "odd/p\\\\q.txt", part_header_names)),
+            [
+                "diff --git \"a/odd/p\\\\q.txt\" \"b/odd/p\\\\q.txt\"",
+                "diff --git \"a/odd/p\\\\\\\\q.txt\" \"b/odd/p\\\\\\\\q.txt\""
+            ]
+        );
     }
 
     #[test]

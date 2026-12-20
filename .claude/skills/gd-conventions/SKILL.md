@@ -2151,6 +2151,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (`src/lib/automations/run-reads.ts`): single-flight, rejection-evicting, and
   entries the run's own delivery can change are evicted after each action that
   ran. Consumers never mutate a shared result.
+- **Forge diff read limit and review aborts** — whether a forge pull request
+  diff was cut at the backends' read limit is decided in one TypeScript place,
+  `reachedForgeReadLimit` beside `FORGE_DIFF_READ_LIMIT_BYTES`
+  (`src/lib/ai/forge-diff-limit.ts`, KEEP IN SYNC with read_forge.rs's const
+  and the `reached_limit` check in `pr_diff_for_path`): a forge diff's
+  `truncated` flag and the review tools' read-limit notes read it, never an
+  inline byte count. A review read that must not outlive the run's abort goes
+  through `unlessAborted(signal, read)` (`src/lib/stores/reviews.ts`): it
+  rejects with the signal's reason the moment the signal aborts (at once,
+  without calling `read`, when it already has), and the read's late answer is
+  dropped and its late failure observed, since the read itself can't be
+  stopped.
 - **Mutation identity pinning** — every mutation is constructed through
   `useMutation` from `@/lib/started-mutation`, never react-query's own (guard:
   `raw-react-query-mutation`, with `started-mutation-present` pinning the
@@ -2450,19 +2462,41 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `startReview`'s diff-only run with no `readReviewAt` answer (its read
   failed or named no full head) calls `loadDiff()` with no `at`, and
   `remoteReviewDiff` then reads the shared `prDiffOptions` query unchecked
-  (`prDiffText` refuses only a moved entry); and the runner's two by-number
-  `forgePrDiff` arms (an event naming no head whose read fails or names no full
-  head, and an abbreviated event head the forge names only abbreviated) read
-  the diff unchecked.
+  (`prDiffText` refuses only a moved entry); and the runner's one by-number
+  `forgePrDiff` arm (an event naming no head whose read fails or names no full
+  head) reads the diff unchecked. An event-named head that no read gives in
+  full (an abbreviated head the forge names only abbreviated) throws
+  `REVIEW_DIFF_UNPROVEN`.
 - **PR diff by file** — both `pull_request_diff` tools (the HTTP one in
   `src/lib/ai/review-tools.ts`, the MCP one in
   `src-tauri/src/mcp_server/read_forge.rs`) take an optional `path` and return
-  the sections it matches: its decoded new path (`sectionFilePath`), its
-  decoded old path (`sectionOldPath`, `src/lib/git/diff-split.ts`), or the
-  b-side name the prompt's truncation markers print (`headerNewPath`). The
-  Rust side ports those decoders, and both suites read one case file
-  (`src-tauri/src/mcp_server/pr_diff_path_cases.json`), so a change to a
-  decoder moves its twin and that file in the same change.
+  the sections it matches, deciding in one split of the diff (`matchingParts` /
+  `matching_parts`): every part whose decoded new path (`sectionFilePath`) or
+  decoded old path (`sectionOldPath`, `src/lib/git/diff-split.ts`) equals
+  `path`; only when none does, the parts whose header name equals it, read by
+  `headerExactName` (truncate.ts; Rust `header_exact_name`, generate.rs). It
+  reads the `diff --git` line after git's `git_header_name` arms (apply.c),
+  tried here in this order: equal bare names, a quoted new side, a quoted old
+  side; escapes stay encoded. Its label twin `headerNewPath` /
+  `header_new_path` adds a last arm for a header git names no file for (the
+  text after its last ` b/`) and never answers a lookup. A section's label in
+  both splitters (`splitIntoFileSections` / `split_into_file_sections`), which
+  the truncation markers, the omitted-file list and the low-value filter read,
+  is the exact name, else the section's decoded new name (its `+++ b/` line,
+  else its `rename to` / `copy to` line), else that last arm, else the header
+  line. Both `diff_refs` tools take an optional `path` too:
+  `refusedDiffRefsPath` / `refused_refs_diff_path` (git/compare.rs) refuse it
+  before any IPC or git call, and `refs_path_diff` (same file, behind the MCP
+  tool and the `git_diff_between_refs` command) returns that file's diff as a
+  literal pathspec after `--`, either side of a rename (an old side re-pairs on
+  its destination), a directory's changed files for a directory. On a miss, a
+  `path` holding a backslash is decoded as git's C-quoted spelling (the one the
+  markers print) at the tool layer, never in `crate::git`, re-run through the
+  refusal predicate and read once more. Both suites read one case file
+  (`src-tauri/src/mcp_server/pr_diff_path_cases.json`, keys including `diff`
+  and its `cases`, `oversized`, `headerNames` and `diffRefs`), so a change to a
+  decoder, a header name or the refusal set moves its twin and that file in the
+  same change.
 - **Per-agent capabilities** — a new difference between agents is gated on a
   capability `Record` in `src/lib/ai/agent-capabilities.ts`, total over
   `AgentKind`, in place of a list of agent names or a `!== "codex"` test (the

@@ -1,5 +1,5 @@
 import { renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   localReviewDiff,
   remoteReviewDiff,
@@ -23,9 +23,10 @@ import {
   gitRemoveWorktree,
   gitReviewWorktree,
 } from "@/lib/git/api";
-import { PrDiffMovedError } from "@/lib/git/queries";
+import { PR_DIFF_MOVED_RECHECK_MS, PrDiffMovedError } from "@/lib/git/queries";
 import type { PrDetails } from "@/lib/git/types";
 import { saveReview } from "@/lib/pulls/reviews-history";
+import { queryClient } from "@/lib/query-client";
 import {
   cancelReview,
   REVIEW_DIFF_UNPROVEN,
@@ -586,7 +587,7 @@ describe("the review panel, which reads the head itself", () => {
     });
     expect(run.phase).toBe("done");
     expect(gitBranchTips).toHaveBeenCalledWith("/r-local", ["main", "feature"]);
-    expect(loadDiff).toHaveBeenCalledWith();
+    expect(loadDiff).toHaveBeenCalledWith(undefined, expect.any(AbortSignal));
     expect((await saved())?.headSha).toBe("");
   });
 });
@@ -799,5 +800,232 @@ describe("a review's commit snapshot", () => {
     await run;
     expect(gitBranchDiff).not.toHaveBeenCalled();
     expect(runAgentReview).not.toHaveBeenCalled();
+  });
+});
+
+describe("a panel review cancelled during its forge reads", () => {
+  const NEXT = "1111111111111111111111111111111111111111";
+  const LAST = "2222222222222222222222222222222222222222";
+  const DIFF = "diff --git a/f b/f\n+x\n";
+  const target = (ref: string): ReviewTarget => ({
+    kind: "remote",
+    repoPath: "/r-cancel",
+    repoName: "r",
+    lens: "origin",
+    ref,
+  });
+
+  /** Every read the block holds, rejected in cleanup if still open. */
+  let holds: { reject: (e: unknown) => void }[] = [];
+  let runs: Promise<void>[] = [];
+  let keys: string[] = [];
+
+  /** A read the test answers itself; `started` resolves once it is called. */
+  function held<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((r) => {
+      markStarted = r;
+    });
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    holds.push({ reject });
+    const call = () => {
+      markStarted();
+      return promise;
+    };
+    return { resolve, started, call };
+  }
+
+  /** Lets every settled promise run on without moving the fake clock. */
+  const flush = () => vi.advanceTimersByTimeAsync(0);
+
+  /** Starts a review on `ref` through the real remote diff builder, and
+   *  reports whether its run has settled. */
+  function start(ref = "5") {
+    const loadDiff = vi.fn<ReviewContext["loadDiff"]>((at, signal) =>
+      remoteReviewDiff("/r-cancel", 5, "origin", prAt(HEAD), at, signal),
+    );
+    const t = target(ref);
+    const key = reviewKey(t);
+    resetReview(key);
+    keys.push(key);
+    const state = { settled: false };
+    const run = startReview(t, "t", claudeOff, "general", {
+      title: "t",
+      body: "",
+      commitSubjects: [],
+      repoPath: "/r-cancel",
+      lens: "origin",
+      loadDiff,
+    }).finally(() => {
+      state.settled = true;
+    });
+    runs.push(run);
+    return { key, loadDiff, state, phase: () => phaseOf(t) };
+  }
+
+  const phaseOf = (t: ReviewTarget) =>
+    renderHook(() => useReviewRun(t)).result.current.phase;
+
+  /** Cancels, then lets the run settle with the clock un-advanced and every
+   *  held read unanswered. */
+  async function cancelAndSettle(run: ReturnType<typeof start>) {
+    cancelReview(run.key);
+    await flush();
+    expect(run.state.settled).toBe(true);
+    expect(run.phase()).toBe("cancelled");
+  }
+
+  /** The signal the run handed its diff load on call `i`. */
+  const signalOf = (run: ReturnType<typeof start>, i = 0) =>
+    run.loadDiff.mock.calls[i]?.[1];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    holds = [];
+    runs = [];
+    keys = [];
+    vi.mocked(gitReviewWorktree).mockResolvedValue(null);
+  });
+
+  afterEach(async () => {
+    for (const key of keys) cancelReview(key);
+    for (const h of holds) h.reject(new Error("cleanup"));
+    // Past any wait a failing case left armed, so every run settles.
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS * 2);
+    await Promise.allSettled(runs);
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("settles at once when cancelled during its first head read", async () => {
+    const view = held<PrDetails>();
+    vi.mocked(forgePrView).mockImplementationOnce(view.call);
+    const run = start();
+    await view.started;
+    await cancelAndSettle(run);
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS * 2);
+    view.resolve(prAt(NEXT));
+    await flush();
+    expect(run.loadDiff).not.toHaveBeenCalled();
+    expect(forgePrDiffAt).not.toHaveBeenCalled();
+  });
+
+  it("settles at once when cancelled during its diff read, and reads no proof", async () => {
+    vi.mocked(forgePrView).mockResolvedValue(prAt(NEXT));
+    const read = held<Awaited<ReturnType<typeof forgePrDiffAt>>>();
+    vi.mocked(forgePrDiffAt).mockImplementationOnce(read.call);
+    const run = start();
+    await read.started;
+    expect(signalOf(run)).toBeInstanceOf(AbortSignal);
+    await cancelAndSettle(run);
+    expect(signalOf(run)?.aborted).toBe(true);
+    read.resolve({ diff: DIFF, headProof: "unproven" });
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS * 2);
+    expect(forgePrHeadProof).not.toHaveBeenCalled();
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+  });
+
+  it("settles at once when cancelled during its head proof read", async () => {
+    vi.mocked(forgePrView).mockResolvedValue(prAt(NEXT));
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: DIFF,
+      headProof: "unproven",
+    });
+    const proof = held<Awaited<ReturnType<typeof forgePrHeadProof>>>();
+    vi.mocked(forgePrHeadProof).mockImplementationOnce(proof.call);
+    const run = start();
+    await proof.started;
+    await cancelAndSettle(run);
+    proof.resolve("unproven");
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS * 2);
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+    expect(forgePrHeadProof).toHaveBeenCalledTimes(1);
+  });
+
+  it("settles at once when cancelled during the wait after an unproven diff", async () => {
+    vi.mocked(forgePrView).mockResolvedValue(prAt(NEXT));
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: DIFF,
+      headProof: "unproven",
+    });
+    vi.mocked(forgePrHeadProof).mockResolvedValue("unproven");
+    const run = start();
+    await flush();
+    expect(forgePrHeadProof).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    await cancelAndSettle(run);
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS * 2);
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+  });
+
+  it("settles at once when cancelled during the wait after a moved diff", async () => {
+    vi.mocked(forgePrView).mockResolvedValue(prAt(NEXT));
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: DIFF,
+      headProof: "moved",
+    });
+    const run = start();
+    await flush();
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    await cancelAndSettle(run);
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS * 2);
+    expect(forgePrView).toHaveBeenCalledTimes(1);
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+  });
+
+  it("settles at once when cancelled during the head read after a moved diff", async () => {
+    const reread = held<PrDetails>();
+    vi.mocked(forgePrView)
+      .mockResolvedValueOnce(prAt(NEXT))
+      .mockImplementationOnce(reread.call);
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: DIFF,
+      headProof: "moved",
+    });
+    const run = start();
+    await flush();
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS);
+    await reread.started;
+    await cancelAndSettle(run);
+    reread.resolve(prAt(LAST));
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS * 2);
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands the unpinned diff load a signal, and settles at once when cancelled during it", async () => {
+    vi.mocked(forgePrView).mockRejectedValue(new Error("offline"));
+    const read = held<never>();
+    vi.spyOn(queryClient, "ensureQueryData").mockImplementationOnce(read.call);
+    const run = start();
+    await read.started;
+    expect(run.loadDiff).toHaveBeenCalledWith(
+      undefined,
+      expect.any(AbortSignal),
+    );
+    await cancelAndSettle(run);
+    expect(signalOf(run)?.aborted).toBe(true);
+  });
+
+  it("hands its lane slot to the first queued review when a running one is cancelled", async () => {
+    vi.mocked(forgePrView).mockResolvedValue(prAt(NEXT));
+    vi.mocked(forgePrDiffAt).mockImplementation(() =>
+      held<Awaited<ReturnType<typeof forgePrDiffAt>>>().call(),
+    );
+    // More reviews than the local lane's largest cap, so one always waits.
+    const all = Array.from({ length: 9 }, (_, i) => start(String(i + 1)));
+    await flush();
+    const queued = all.filter((r) => r.phase() === "queued");
+    const running = all.filter((r) => r.phase() === "running");
+    expect(queued.length).toBeGreaterThan(0);
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(running.length);
+    await cancelAndSettle(running[0]);
+    expect(queued[0].phase()).toBe("running");
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(running.length + 1);
   });
 });

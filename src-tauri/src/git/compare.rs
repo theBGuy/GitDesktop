@@ -354,15 +354,108 @@ fn empty_delta(resolvable: bool, reason: DeltaReason) -> DeltaDiff {
     }
 }
 
+/// The refusal for a `diff_refs` path that isn't repo-relative.
+pub(crate) const REFS_DIFF_PATH_REFUSAL: &str = "path must be repo-relative";
+/// The refusal for a `diff_refs` path with a `.git` segment.
+pub(crate) const REFS_DIFF_GIT_REFUSAL: &str = "path must not reach into .git";
+
+/// Why a `diff_refs` file path is refused, or `None` when it may reach git: empty or
+/// only space, TAB, LF, CR, VT and FF (spelled out, since each language's trim strips
+/// a different set); rooted on `/` or `\`, or on a drive letter; a `..` segment; then a
+/// `.git` segment. Segments split on both slashes. Mirrors `refusedDiffRefsPath` in
+/// src/lib/ai/review-tools.ts. KEEP IN SYNC.
+pub(crate) fn refused_refs_diff_path(path: &str) -> Option<&'static str> {
+    let b = path.as_bytes();
+    let blank = b
+        .iter()
+        .all(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c));
+    let rooted = matches!(b.first(), Some(b'/' | b'\\'));
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let mut segments = path.split(['/', '\\']);
+    if blank || rooted || drive || segments.clone().any(|s| s == "..") {
+        return Some(REFS_DIFF_PATH_REFUSAL);
+    }
+    segments
+        .any(|s| s == ".git")
+        .then_some(REFS_DIFF_GIT_REFUSAL)
+}
+
+/// One file's diff between `revs`, empty when it didn't change. `path` is a literal
+/// pathspec naming either side of a rename: the new side pairs through
+/// `diff_with_rename_pairing`; an old side shows as a deletion alone, so a rename
+/// whose source is `path` re-pairs on its destination. A directory answers every
+/// changed file under it. Callers refuse through [`refused_refs_diff_path`] first.
+pub(crate) async fn refs_path_diff(repo: &str, revs: &[&str], path: &str) -> AppResult<Vec<u8>> {
+    let mut content = vec!["diff", "--no-ext-diff", "--no-color"];
+    content.extend_from_slice(revs);
+    let mut probe = vec!["diff", "--no-ext-diff", "--relative", "--name-status", "-z"];
+    probe.extend_from_slice(revs);
+    let first = crate::git::diff::diff_with_rename_pairing(repo, path, &content, &probe).await?;
+    if !shows_deleted_file(&first.stdout) {
+        return Ok(first.stdout);
+    }
+    let names = run_git(Some(repo), &probe, DEFAULT_TIMEOUT).await?;
+    let Some(new_path) = rename_destination(&names.stdout, path.as_bytes())
+        .and_then(|new| String::from_utf8(new.to_vec()).ok())
+    else {
+        return Ok(first.stdout);
+    };
+    let paired =
+        crate::git::diff::diff_with_rename_pairing(repo, &new_path, &content, &probe).await?;
+    Ok(if paired.old_path.as_deref() == Some(path) {
+        paired.stdout
+    } else {
+        first.stdout
+    })
+}
+
+/// Whether diff output renders a file as a deletion. Hunk lines always carry a
+/// `+`/`-`/space prefix, so a line-start `deleted file mode ` can only be a header.
+fn shows_deleted_file(stdout: &[u8]) -> bool {
+    stdout
+        .split(|&b| b == b'\n')
+        .any(|l| l.starts_with(b"deleted file mode "))
+}
+
+/// The destination of the first rename `--name-status -z` output lists from
+/// `old_path`, compared byte-for-byte (`-z` names are raw, never C-quoted). Rows are
+/// `<status>\0<path>\0`, or `<status>\0<old>\0<new>\0` for renames and copies.
+/// Copies never count.
+fn rename_destination<'a>(name_status_z: &'a [u8], old_path: &[u8]) -> Option<&'a [u8]> {
+    let mut tokens = name_status_z.split(|&b| b == 0);
+    while let Some(token) = tokens.next() {
+        let status = &token[token.iter().take_while(|&&b| b == b'\n').count()..];
+        let Some(&kind) = status.first() else {
+            continue;
+        };
+        if kind == b'R' || kind == b'C' {
+            let old = tokens.next()?;
+            let new = tokens.next()?;
+            if kind == b'R' && old == old_path {
+                return Some(new);
+            }
+        } else {
+            tokens.next()?;
+        }
+    }
+    None
+}
+
+/// With `path`, the delta is that one file's (either side of a rename, through
+/// [`refs_path_diff`]) and `files` stays empty: no caller reads it on that route.
 #[tauri::command]
 pub async fn git_diff_between_refs(
     repo_path: String,
     from_ref: String,
     to_ref: String,
     max_bytes: Option<usize>,
+    path: Option<String>,
 ) -> AppResult<DeltaDiff> {
     validate_ref(&from_ref)?;
     validate_ref(&to_ref)?;
+    if let Some(reason) = path.as_deref().and_then(refused_refs_diff_path) {
+        return Err(AppError::InvalidArgument(reason.to_string()));
+    }
 
     // 1. Presence — both must be local objects. `cat-file -e` exits 0 iff the
     //    object resolves locally; a remote SHA never fetched exits non-zero.
@@ -394,14 +487,27 @@ pub async fn git_diff_between_refs(
 
     // 3. The delta itself — two-dot, so genuinely "what changed from..to".
     let range = format!("{from_ref}..{to_ref}");
+    let cap = max_bytes.unwrap_or(1_000_000);
+    if let Some(path) = path.as_deref() {
+        let stdout = refs_path_diff(&repo_path, &[range.as_str()], path).await?;
+        let (text, truncated) =
+            truncate_at_char_boundary(String::from_utf8_lossy(&stdout).into_owned(), cap);
+        return Ok(DeltaDiff {
+            resolvable: true,
+            is_ancestor: true,
+            reason: DeltaReason::Ok,
+            text,
+            truncated,
+            files: Vec::new(),
+        });
+    }
     let text_out = run_git(
         Some(&repo_path),
         &["diff", "--no-ext-diff", "--no-color", &range],
         DEFAULT_TIMEOUT,
     )
     .await?;
-    let (text, truncated) =
-        truncate_at_char_boundary(text_out.stdout_lossy(), max_bytes.unwrap_or(1_000_000));
+    let (text, truncated) = truncate_at_char_boundary(text_out.stdout_lossy(), cap);
     let files_out = run_git(
         Some(&repo_path),
         &["diff", "--numstat", "-z", &range],
@@ -2837,5 +2943,190 @@ mod tests {
             .await
             .unwrap();
         assert!(!std::path::Path::new(&path).exists());
+    }
+
+    /// The `diffRefs` rows the HTTP tool's suite reads too.
+    fn diff_refs_cases() -> serde_json::Value {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../mcp_server/pr_diff_path_cases.json"))
+                .expect("case file parses");
+        cases["diffRefs"].clone()
+    }
+
+    #[test]
+    fn refs_diff_path_refusals_follow_the_shared_rows() {
+        let cases = diff_refs_cases();
+        assert_eq!(REFS_DIFF_PATH_REFUSAL, cases["refusal"]);
+        assert_eq!(REFS_DIFF_GIT_REFUSAL, cases["gitRefusal"]);
+        let refused = cases["refused"].as_array().expect("refused");
+        assert_eq!(refused.len(), 13);
+        for row in refused {
+            let path = row["path"].as_str().expect("path");
+            let message = row["message"].as_str().expect("message");
+            assert_eq!(refused_refs_diff_path(path), Some(message), "{path:?}");
+        }
+        assert_eq!(
+            refused_refs_diff_path("\x0b\x0c"),
+            Some(REFS_DIFF_PATH_REFUSAL)
+        );
+        let accepted = cases["accepted"].as_array().expect("accepted");
+        assert_eq!(accepted.len(), 8);
+        for path in accepted {
+            let path = path.as_str().expect("accepted path");
+            assert_eq!(refused_refs_diff_path(path), None, "{path:?}");
+        }
+    }
+
+    /// Base: `old.txt`, `d/a.txt`, `d/b.txt`, `same.txt` and two glob-sibling pages.
+    /// Head: `old.txt` renamed to `new.txt`, both `d/` files and both pages changed,
+    /// `added.txt` and `café.txt` added. Returns the two commits.
+    async fn refs_path_repo(root: &std::path::Path) -> (String, String) {
+        let repo = root.to_string_lossy().into_owned();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.local"],
+            vec!["config", "user.name", "T"],
+            vec!["config", "core.autocrlf", "false"],
+            vec!["config", "core.quotePath", "true"],
+            vec!["config", "diff.renames", "true"],
+            vec!["config", "commit.gpgSign", "false"],
+        ] {
+            run(&repo, &args).await;
+        }
+        let write = |rel: &str, text: &str| {
+            let file = root.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write("old.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n");
+        write("d/a.txt", "1\n");
+        write("d/b.txt", "1\n");
+        write("same.txt", "same\n");
+        write("src/[slug]/page.tsx", "1\n");
+        write("src/s/page.tsx", "1\n");
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "base"]).await;
+        let base = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        run(&repo, &["mv", "old.txt", "new.txt"]).await;
+        write("d/a.txt", "2\n");
+        write("d/b.txt", "2\n");
+        write("src/[slug]/page.tsx", "2\n");
+        write("src/s/page.tsx", "2\n");
+        write("added.txt", "add\n");
+        write("café.txt", "hi\n");
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "head"]).await;
+        let head = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        (base, head)
+    }
+
+    fn headers(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|l| l.starts_with("diff --git "))
+            .collect()
+    }
+
+    /// Either side of the rename answers its one paired section through the command;
+    /// a plain change answers git's own literal-pathspec bytes; a directory answers its
+    /// changed files; an unchanged file and a glob spelled as a path answer nothing;
+    /// a refused path never reaches git; without `path` the answer is unchanged.
+    #[tokio::test]
+    async fn diff_between_refs_answers_one_file_by_path() {
+        let tmp = tempfile::Builder::new()
+            .prefix("gd-refs-path-")
+            .tempdir()
+            .unwrap();
+        let (base, head) = refs_path_repo(tmp.path()).await;
+        let repo = tmp.path().to_string_lossy().into_owned();
+        let delta = |path: Option<&str>, max: Option<usize>| {
+            git_diff_between_refs(
+                repo.clone(),
+                base.clone(),
+                head.clone(),
+                max,
+                path.map(str::to_string),
+            )
+        };
+        for path in ["old.txt", "new.txt"] {
+            let d = delta(Some(path), None).await.unwrap();
+            assert!(
+                d.text.contains("rename from old.txt\nrename to new.txt\n"),
+                "{path}: {}",
+                d.text
+            );
+            assert!(!d.text.contains("new file mode"), "{path}: {}", d.text);
+            assert!(!d.text.contains("deleted file mode"), "{path}: {}", d.text);
+            assert_eq!(headers(&d.text).len(), 1, "{path}: {}", d.text);
+            assert!(d.files.is_empty());
+        }
+        let range = format!("{base}..{head}");
+        for path in ["added.txt", "d/a.txt", "src/[slug]/page.tsx"] {
+            let d = delta(Some(path), None).await.unwrap();
+            let spec = format!(":(literal){path}");
+            let git = run(
+                &repo,
+                &["diff", "--no-ext-diff", "--no-color", &range, "--", &spec],
+            )
+            .await;
+            assert!(!git.is_empty(), "{path}");
+            assert_eq!(d.text, git, "{path}");
+        }
+        let dir = delta(Some("d"), None).await.unwrap();
+        assert_eq!(
+            headers(&dir.text),
+            [
+                "diff --git a/d/a.txt b/d/a.txt",
+                "diff --git a/d/b.txt b/d/b.txt"
+            ]
+        );
+        for path in ["same.txt", "absent.txt", "d/*.txt", "src/*/page.tsx"] {
+            let d = delta(Some(path), None).await.unwrap();
+            assert!(matches!(d.reason, DeltaReason::Ok), "{path}");
+            assert_eq!(d.text, "", "{path}");
+        }
+        let capped = delta(Some("d/a.txt"), Some(20)).await.unwrap();
+        assert!(capped.truncated);
+        assert!(capped.text.len() <= 20, "{}", capped.text);
+        for path in ["", "../x", ".git/config"] {
+            let err = delta(Some(path), None).await.err().expect(path);
+            assert!(
+                matches!(&err, AppError::InvalidArgument(m) if Some(m.as_str()) == refused_refs_diff_path(path)),
+                "{path:?}: {err:?}"
+            );
+        }
+        let whole = delta(None, None).await.unwrap();
+        let git = run(&repo, &["diff", "--no-ext-diff", "--no-color", &range]).await;
+        assert_eq!(whole.text, git);
+        assert_eq!(whole.files.len(), 7, "the numstat rows still ride along");
+    }
+
+    /// Control: the old side alone, without the re-pairing on its destination, renders
+    /// as a deletion, which `refs_path_diff`'s old-side arm turns into the rename.
+    #[tokio::test]
+    async fn refs_path_diff_old_side_without_its_arm_shows_a_deletion() {
+        let tmp = tempfile::Builder::new()
+            .prefix("gd-refs-old-")
+            .tempdir()
+            .unwrap();
+        let (base, head) = refs_path_repo(tmp.path()).await;
+        let repo = tmp.path().to_string_lossy().into_owned();
+        let range = format!("{base}..{head}");
+        let content = ["diff", "--no-ext-diff", "--no-color", range.as_str()];
+        let probe = [
+            "diff",
+            "--no-ext-diff",
+            "--relative",
+            "--name-status",
+            "-z",
+            range.as_str(),
+        ];
+        let alone = crate::git::diff::diff_with_rename_pairing(&repo, "old.txt", &content, &probe)
+            .await
+            .unwrap();
+        assert!(shows_deleted_file(&alone.stdout));
+        let paired = refs_path_diff(&repo, &[range.as_str()], "old.txt")
+            .await
+            .unwrap();
+        assert!(!shows_deleted_file(&paired));
     }
 }

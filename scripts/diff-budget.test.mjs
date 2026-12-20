@@ -31,3 +31,18 @@ test("a lockfile section with a CR decoy header is omitted whole", () => {
   assert.equal(result.text, ordinary);
   assert.deepEqual(result.omittedFiles, ["pnpm-lock.yaml"]);
 });
+
+test("an omitted file is listed by its whole name when the name holds ` b/`", () => {
+  const sameName = "diff --git a/x b/y.txt b/x b/y.txt\nold mode 100644\n";
+  const quotedOld =
+    'diff --git "a/odd/say \\"hi\\"" b/odd/x b/y.txt\nold mode 100644\n';
+  const result = budgetDiff(sameName + quotedOld, 10);
+  assert.deepEqual(result.omittedFiles, ["x b/y.txt", "odd/x b/y.txt"]);
+});
+
+test("a rename with two bare names is listed by its decoded new name", () => {
+  const rename =
+    "diff --git a/odd/r1.txt b/odd/r b/tail.txt\nsimilarity index 90%\nrename from odd/r1.txt\nrename to odd/r b/tail.txt\n";
+  const result = budgetDiff(rename, 10);
+  assert.deepEqual(result.omittedFiles, ["odd/r b/tail.txt"]);
+});

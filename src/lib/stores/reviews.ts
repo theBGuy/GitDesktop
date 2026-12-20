@@ -105,8 +105,9 @@ export interface ReviewContext {
   /** Lazily fetch the combined diff (only when a review is actually run), at the
    *  commit the run read (`at`), or unpinned when no head could be read. A
    *  remote read whose forge names another head or base throws
-   *  `PrDiffMovedError`. */
-  loadDiff: (at?: ReviewAt) => Promise<ReviewDiff>;
+   *  `PrDiffMovedError`. An abort during a read rejects with the signal's
+   *  reason. */
+  loadDiff: (at?: ReviewAt, signal?: AbortSignal) => Promise<ReviewDiff>;
 }
 
 /** A review's diff and its file rows. `filesUnknown`, from a pinned remote
@@ -167,13 +168,39 @@ export function waitPrDiffRecheck(signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** `read()`'s outcome, or a rejection with the signal's reason the moment it
+ *  aborts; an already aborted signal never calls `read`. The read itself can't
+ *  be stopped: its late answer is dropped and its late failure observed. */
+export function unlessAborted<T>(
+  signal: AbortSignal | undefined,
+  read: () => Promise<T>,
+): Promise<T> {
+  if (!signal) return read();
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    read().then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** A pull request's diff at `pin`, or "moved" when the forge, or the head
  *  read started after an unproven answer, names another head or base on either
  *  attempt. A failed or silent proof read proves nothing: an unproven attempt
  *  waits {@link waitPrDiffRecheck} and reads the diff again, and a second
  *  unproven attempt throws `REVIEW_DIFF_UNPROVEN`. A failed diff read rejects
- *  with its error, and an abort during the wait with the signal's reason. The
- *  text returned is the proving attempt's. */
+ *  with its error, and an abort during a read or the recheck wait with the
+ *  signal's reason, starting no further read. The text returned is the proving
+ *  attempt's. */
 export async function readPinnedForgeDiff(
   repoPath: string,
   number: number,
@@ -182,11 +209,17 @@ export async function readPinnedForgeDiff(
   signal?: AbortSignal,
 ): Promise<{ text: string } | "moved"> {
   const attempt = async () => {
-    const answer = await forgePrDiffAt(repoPath, number, lens, pin);
+    const answer = await unlessAborted(signal, () =>
+      forgePrDiffAt(repoPath, number, lens, pin),
+    );
     let proof = answer.headProof;
+    // The proof read's own failure stays inside the race, so an abort is never
+    // read as "unproven".
     if (proof !== "proven" && proof !== "moved")
-      proof = await forgePrHeadProof(repoPath, number, lens, pin).catch(
-        () => "unproven" as const,
+      proof = await unlessAborted(signal, () =>
+        forgePrHeadProof(repoPath, number, lens, pin).catch(
+          () => "unproven" as const,
+        ),
       );
     return { proof, text: answer.diff };
   };
@@ -598,24 +631,25 @@ async function readReviewAt(
 /** The diff at `first`. A remote read the forge says moved waits out a replica
  *  flipping back, reads the head again (a failed or head-less read keeps the
  *  current one) and reads once more; a second move stops the run. Null when
- *  the run was cancelled meanwhile. */
+ *  the run was cancelled meanwhile; an abort rejects with the signal's reason. */
 async function loadPinnedDiff(
   context: ReviewContext,
   target: ReviewTarget,
   first: ReviewAt,
   control: RunControl,
+  signal: AbortSignal,
 ): Promise<{ at: ReviewAt; loaded: ReviewDiff } | null> {
   const attempt = (at: ReviewAt) =>
-    context.loadDiff(at).catch((e: unknown) => {
+    context.loadDiff(at, signal).catch((e: unknown) => {
       if (e instanceof PrDiffMovedError) return "moved" as const;
       throw e;
     });
   let at = first;
   const loaded = await attempt(at);
   if (loaded !== "moved") return { at, loaded };
-  await new Promise((resolve) => setTimeout(resolve, PR_DIFF_MOVED_RECHECK_MS));
+  await waitPrDiffRecheck(signal);
   if (control.cancelled) return null;
-  at = (await readReviewAt(context, target)) ?? at;
+  at = (await unlessAborted(signal, () => readReviewAt(context, target))) ?? at;
   if (control.cancelled) return null;
   const again = await attempt(at);
   if (again === "moved") throw new Error(REVIEW_HEAD_MOVING);
@@ -734,11 +768,17 @@ export async function startReview(
   let startedAtMs: number | undefined;
   let timedOut = false;
   // The commit this run read before its diff, which its diff, fork point,
-  // workspace, tools and saved record all name; absent for a headless run whose
+  // workspace, tools and saved record all name (the live pull request tools
+  // excepted: they read the forge by number); absent for a headless run whose
   // read failed.
   let snapshotHead: string | undefined;
   try {
     if (control.cancelled) return;
+    // Wired before the first forge read, so a cancel rejects whichever read is
+    // in flight and the `finally` frees the slot at once; the distillation
+    // reuses it, and the stream replaces `control.abort` once it opens.
+    const runAbort = new AbortController();
+    control.abort = runAbort;
     // Wall-clock start, stamped once the run leaves the queue — the queue wait is
     // excluded. One value feeds both the live entry and the persisted record, so they
     // measure the same span.
@@ -771,7 +811,10 @@ export async function startReview(
     // The commit comes first, so the diff is read at it. A run that reads the
     // repository (its CLI workspace, or an HTTP run's tools) stops without one;
     // a diff-only run reads the diff unpinned and records no head.
-    const firstAt = await readReviewAt(context, target);
+    // Raced outside `readReviewAt`, whose catch would read an abort as no head.
+    const firstAt = await unlessAborted(runAbort.signal, () =>
+      readReviewAt(context, target),
+    );
     if (control.cancelled) return;
     if (!firstAt && (cliReadsRepo(ai) || agenticRun))
       throw new Error(REVIEW_HEAD_UNKNOWN);
@@ -779,8 +822,10 @@ export async function startReview(
     // below — so they ride alongside the diff rather than in front of it.
     const [snapshot, appSettings] = await Promise.all([
       firstAt
-        ? loadPinnedDiff(context, target, firstAt, control)
-        : context.loadDiff().then((loaded) => ({ at: undefined, loaded })),
+        ? loadPinnedDiff(context, target, firstAt, control, runAbort.signal)
+        : context
+            .loadDiff(undefined, runAbort.signal)
+            .then((loaded) => ({ at: undefined, loaded })),
       loadSettings(),
     ]);
     if (control.cancelled || !snapshot) return;
@@ -849,12 +894,6 @@ export async function startReview(
     // for Codex and HTTP providers, which the setting doesn't drive).
     const effort = reviewEffortLevel(ai.provider, appSettings.reviewEffort);
     if (control.cancelled) return;
-    // Own-comments distillation runs a generation-model call that can outlast a dock
-    // Cancel, and the review stream only gets an abort handle later (via `onAbort`).
-    // Wire an AbortController in NOW so `cancelReview`'s `control.abort?.abort()`
-    // reaches the distill; streamAi reassigns `control.abort` once the stream opens.
-    const preAbort = new AbortController();
-    control.abort = preAbort;
     // The harvests' shared review-activity read. Each resolver calls it only past its
     // own remote/number/provider gates, with the same origin-pinned arguments its
     // inline read would use.
@@ -896,7 +935,7 @@ export async function startReview(
         context.provider,
         {
           distill: true,
-          signal: preAbort.signal,
+          signal: runAbort.signal,
           ownBudgetChars: budgetProfile.ownCharBudget,
           // Distillation can hold this harvest for minutes on a CLI model. Surface it in
           // the dock's status row so the wait reads as work, not a hang. Gated on

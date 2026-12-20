@@ -78,6 +78,56 @@ struct DiffRefsArgs {
     base: String,
     /// The "to" ref (head) — branch, tag, or SHA.
     head: String,
+    /// A changed file's repo-relative path (either side of a rename); a directory returns every changed file under it, up to the cap. Omit it for the whole diff from its start.
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// `diff_refs`'s answer when `path` names no change (`{path}` is replaced).
+const REFS_DIFF_PATH_MISSING: &str = "No changes to {path} between these two revisions. Pass a changed file's repo-relative path (either side of a rename).";
+
+/// The git C-quote spelling of `path` decoded (the spelling the review prompt's
+/// truncation markers print), when a second read may try it: the path holds a
+/// backslash, and its decoding differs from it and holds no NUL, which no argv can carry.
+fn marker_spelling_retry(path: &str) -> Option<String> {
+    if !path.contains('\\') {
+        return None;
+    }
+    let decoded = super::read_forge::unescape_c_quoted(path);
+    (decoded != path && !decoded.contains('\0')).then_some(decoded)
+}
+
+/// `diff_refs`'s answer for `path`: one read, then on a miss at most one more with the
+/// marker spelling decoded, which passes the refusal predicate again first. A second
+/// miss names the path as the caller sent it.
+async fn refs_diff_for_path(repo: &str, revs: &[&str], path: &str) -> Result<String, McpError> {
+    let refuse = |p: &str| {
+        crate::git::compare::refused_refs_diff_path(p)
+            .map(|reason| McpError::invalid_params(reason, None))
+    };
+    if let Some(err) = refuse(path) {
+        return Err(err);
+    }
+    let mut stdout = crate::git::compare::refs_path_diff(repo, revs, path)
+        .await
+        .map_err(app_err)?;
+    if stdout.is_empty() {
+        if let Some(decoded) = marker_spelling_retry(path) {
+            if let Some(err) = refuse(&decoded) {
+                return Err(err);
+            }
+            stdout = crate::git::compare::refs_path_diff(repo, revs, &decoded)
+                .await
+                .map_err(app_err)?;
+        }
+    }
+    if stdout.is_empty() {
+        return Ok(REFS_DIFF_PATH_MISSING.replace("{path}", path));
+    }
+    Ok(cap_head(
+        String::from_utf8_lossy(&stdout).into_owned(),
+        super::DIFF_MAX_BYTES,
+    ))
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -246,7 +296,10 @@ impl GitDesktopMcp {
     #[tool(
         description = "Raw unified diff between two refs (branches, tags, or SHAs) — the full \
                        difference between base and head (the two endpoints, not an ancestry range), \
-                       so it never silently empties on diverged branches. Large diffs are truncated."
+                       so it never silently empties on diverged branches. Large diffs are truncated. \
+                       With `path` (a repo-relative file path, either side of a rename; a directory \
+                       returns every changed file under it) it returns only that file's diff, \
+                       truncated at the same cap."
     )]
     async fn diff_refs(
         &self,
@@ -254,6 +307,10 @@ impl GitDesktopMcp {
     ) -> Result<CallToolResult, McpError> {
         ensure_not_flag(&args.base, "base")?;
         ensure_not_flag(&args.head, "head")?;
+        if let Some(path) = args.path.as_deref() {
+            let text = refs_diff_for_path(&self.repo, &[&args.base, &args.head], path).await?;
+            return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
+        }
         diff_text(
             &self.repo,
             &[
@@ -638,6 +695,186 @@ mod tests {
                 "staged={staged}: {text}"
             );
             assert!(!text.contains("new file mode"), "staged={staged}: {text}");
+        }
+    }
+
+    #[test]
+    fn diff_refs_path_texts_and_decodings_match_the_case_file() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("pr_diff_path_cases.json")).unwrap();
+        let rows = &cases["diffRefs"];
+        assert_eq!(REFS_DIFF_PATH_MISSING, rows["missing"]);
+        let decoded = rows["decoded"].as_array().expect("decoded");
+        assert_eq!(decoded.len(), 5);
+        for row in decoded {
+            let path = row["path"].as_str().expect("path");
+            let text = row["decoded"].as_str().expect("decoded");
+            assert_eq!(
+                crate::git::compare::refused_refs_diff_path(path),
+                None,
+                "{path:?}"
+            );
+            assert_eq!(super::super::read_forge::unescape_c_quoted(path), text);
+            let retried = marker_spelling_retry(path);
+            assert_eq!(
+                retried.is_some(),
+                row["retry"].as_bool().unwrap(),
+                "{path:?}"
+            );
+            if let Some(retried) = retried {
+                assert_eq!(retried, text);
+            }
+            assert_eq!(
+                crate::git::compare::refused_refs_diff_path(text),
+                row["refusal"].as_str(),
+                "{path:?}"
+            );
+        }
+        // A path without a backslash decodes to itself and is read once; every
+        // backslash changes the decoding, an unknown escape or a trailing one included.
+        assert_eq!(marker_spelling_retry("plain.txt"), None);
+        assert_eq!(
+            marker_spelling_retry("a\\qb.txt").as_deref(),
+            Some("aqb.txt")
+        );
+        assert_eq!(marker_spelling_retry("a\\").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn diff_refs_schema_takes_an_optional_path() {
+        let tool = GitDesktopMcp::read_git_router()
+            .list_all()
+            .into_iter()
+            .find(|t| t.name == "diff_refs")
+            .expect("diff_refs is listed");
+        let schema = serde_json::Value::Object((*tool.input_schema).clone());
+        let mut names: Vec<&str> = schema["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["base", "head", "path"], "{schema}");
+        assert_eq!(schema["required"], serde_json::json!(["base", "head"]));
+    }
+
+    /// `diff_refs` with `path`: either side of a rename answers its section, a plain
+    /// add git's literal-pathspec bytes, a miss and a glob the miss text naming the
+    /// path as sent, a C-quoted marker spelling its file on the second read, a decoded
+    /// spelling the predicate refuses `invalid_params`, and a subdirectory-bound server
+    /// pairs a rename inside it from either side.
+    #[tokio::test]
+    async fn diff_refs_answers_one_file_by_path() {
+        let (tmp, root, sha) = renamed_repo().await;
+        let base = git(&root, &["rev-parse", &format!("{sha}~1")])
+            .await
+            .trim()
+            .to_string();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("d.txt"), "s1\ns2\ns3\ns4\ns5\ns6\ns7\ns8\n").unwrap();
+        std::fs::write(tmp.path().join("café.txt"), "hi\n").unwrap();
+        git(&root, &["add", "-A"]).await;
+        git(&root, &["commit", "-qm", "more"]).await;
+        let more = git(&root, &["rev-parse", "HEAD"]).await.trim().to_string();
+        git(&root, &["mv", "sub/d.txt", "sub/e.txt"]).await;
+        git(&root, &["commit", "-qm", "sub rename"]).await;
+        let moved = git(&root, &["rev-parse", "HEAD"]).await.trim().to_string();
+
+        let at = |repo: &str| GitDesktopMcp::with_options(repo.into(), false, false, false, false);
+        let ask = |server: &GitDesktopMcp, from: &str, to: &str, path: Option<&str>| {
+            let args = DiffRefsArgs {
+                base: from.into(),
+                head: to.into(),
+                path: path.map(str::to_string),
+            };
+            let server = server.clone();
+            async move { server.diff_refs(Parameters(args)).await }
+        };
+        let text = |r: CallToolResult| r.content[0].as_text().unwrap().text.clone();
+        let server = at(&root);
+
+        for path in ["a.txt", "b.txt"] {
+            let t = text(ask(&server, &base, &sha, Some(path)).await.unwrap());
+            assert!(
+                t.contains("rename from a.txt\nrename to b.txt\n"),
+                "{path}: {t}"
+            );
+            assert!(!t.contains("new file mode"), "{path}: {t}");
+            assert!(!t.contains("deleted file mode"), "{path}: {t}");
+        }
+        let added = text(ask(&server, &base, &sha, Some("n.txt")).await.unwrap());
+        let single = git(
+            &root,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                &base,
+                &sha,
+                "--",
+                ":(literal)n.txt",
+            ],
+        )
+        .await;
+        assert_eq!(added, single);
+        for path in ["absent.txt", "*.txt", "caf\\303\\252.txt"] {
+            let t = text(ask(&server, &base, &sha, Some(path)).await.unwrap());
+            assert_eq!(t, REFS_DIFF_PATH_MISSING.replace("{path}", path));
+        }
+        let cafe = text(
+            ask(&server, &sha, &more, Some("caf\\303\\251.txt"))
+                .await
+                .unwrap(),
+        );
+        let cafe_git = git(
+            &root,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                &sha,
+                &more,
+                "--",
+                ":(literal)café.txt",
+            ],
+        )
+        .await;
+        assert!(cafe_git.contains("new file mode"), "{cafe_git}");
+        assert_eq!(cafe, cafe_git);
+        for (path, reason) in [
+            (
+                "a/\\056\\056/x",
+                crate::git::compare::REFS_DIFF_PATH_REFUSAL,
+            ),
+            (
+                "x/\\056git/config",
+                crate::git::compare::REFS_DIFF_GIT_REFUSAL,
+            ),
+            ("../x", crate::git::compare::REFS_DIFF_PATH_REFUSAL),
+            ("", crate::git::compare::REFS_DIFF_PATH_REFUSAL),
+        ] {
+            let err = ask(&server, &base, &sha, Some(path)).await.unwrap_err();
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{path:?}");
+            assert_eq!(err.message, reason, "{path:?}");
+        }
+        let whole = text(ask(&server, &base, &sha, None).await.unwrap());
+        let git_whole = git(
+            &root,
+            &["diff", "--no-ext-diff", "--no-color", &base, &sha, "--"],
+        )
+        .await;
+        assert_eq!(whole, git_whole);
+
+        let in_sub = at(&sub.to_string_lossy());
+        for path in ["d.txt", "e.txt"] {
+            let t = text(ask(&in_sub, &more, &moved, Some(path)).await.unwrap());
+            assert!(
+                t.contains("rename from sub/d.txt\nrename to sub/e.txt\n"),
+                "{path}: {t}"
+            );
+            assert!(!t.contains("file mode"), "{path}: {t}");
         }
     }
 

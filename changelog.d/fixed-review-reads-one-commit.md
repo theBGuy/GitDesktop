@@ -6,5 +6,6 @@
   agent review run in a checkout already at that commit also reads its
   uncommitted edits, a review you start from the panel that doesn't read your
   repository can read the diff unchecked when its pull request's full head
-  commit can't be read, and so can an automated review when neither its event
-  nor a read of the pull request gives a full head commit.
+  commit can't be read, and so can an automated review whose event names no
+  head commit when a read of the pull request fails or gives no full head
+  commit.

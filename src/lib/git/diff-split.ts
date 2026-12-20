@@ -27,7 +27,7 @@ const C_ESCAPES: Record<string, number> = {
  * buffer at the end. Decoding escape-by-escape into characters would turn every
  * non-ASCII path into mojibake.
  */
-function unescapeCQuoted(body: string): string {
+export function unescapeCQuoted(body: string): string {
   const bytes: number[] = [];
   let i = 0;
   while (i < body.length) {

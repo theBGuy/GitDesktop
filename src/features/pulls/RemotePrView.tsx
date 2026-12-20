@@ -103,6 +103,7 @@ import { useFindScope } from "@/features/find/use-find-scope";
 import { AssigneesPopover } from "@/features/issues/IssueMetaPickers";
 import { JiraRefRow } from "@/features/issues/JiraRefRow";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
+import { reachedForgeReadLimit } from "@/lib/ai/forge-diff-limit";
 import {
   aiExcludePatterns,
   filterDiffByAiIgnore,
@@ -4174,10 +4175,10 @@ export function RemotePrView({
           deleted: f.deletions,
           isBinary: bins.has(f.path),
         }));
-        // A forge-supplied diff arrives whole, so it is filtered client-side.
-        // NEVER write the result back into the query cache: the same string
-        // feeds the Files tab, the review threads and the AI review panel, all
-        // of which want the full diff.
+        // A forge diff arrives unfiltered and may be cut at the read limit, so
+        // it is filtered here and its flag read from the raw text. NEVER write
+        // the result back into the query cache: the Files tab, the review
+        // threads and the AI review panel read the same string unfiltered.
         const hidden = await filterDiffByAiIgnore({
           repoPath,
           text,
@@ -4186,7 +4187,7 @@ export function RemotePrView({
         });
         return {
           text: hidden.text,
-          truncated: false,
+          truncated: reachedForgeReadLimit(text),
           files: hidden.files,
           excludedFiles: hidden.excludedFiles,
           unreadableFiles: unreadableNameCount(hidden),
@@ -5211,8 +5212,8 @@ export function RemotePrView({
             provider: provider ?? undefined,
             // Read at the commit the run read; a proven entry usePrDiff cached
             // for that exact target is reused.
-            loadDiff: (at) =>
-              remoteReviewDiff(repoPath, shownNumber, lens, pr, at),
+            loadDiff: (at, signal) =>
+              remoteReviewDiff(repoPath, shownNumber, lens, pr, at, signal),
           }}
           posting={commentPending}
           // The context above is seeded from the rendered PR, so through a switch

@@ -14,10 +14,12 @@ import {
   DIFF_SECTION_BOUNDARY,
   sectionFilePath,
   sectionOldPath,
+  unescapeCQuoted,
 } from "@/lib/git/diff-split";
 import type { CommitSummary } from "@/lib/git/types";
 import { errorMessage } from "@/lib/tauri/invoke";
-import { headerNewPath, safeSlice } from "./truncate";
+import { reachedForgeReadLimit } from "./forge-diff-limit";
+import { headerExactName, safeSlice } from "./truncate";
 import type { PromptProvider } from "./types";
 
 /** Context a review tool loop needs to read the PR at its head ref. */
@@ -122,12 +124,6 @@ const FORGE_DIFF_CAP = 100_000;
 // Base64 ≈ 4/3 × bytes ⇒ ~1.4M chars ≈ a 1 MB file.
 const READ_FILE_BASE64_MAX = 1_400_000;
 
-/** The byte count every forge backend cuts a pull request diff at, on a char
- *  boundary and without a marker: `gh_pr_diff` (github/pr.rs), `diff_pr`
- *  (forge/gitlab.rs) and `diff_pr` (forge/bitbucket.rs). A cut leaves between
- *  this minus 3 and this many bytes. KEEP IN SYNC with read_forge.rs. */
-const FORGE_DIFF_READ_LIMIT_BYTES = 2_000_000;
-
 // The `pull_request_diff` path texts, byte-identical to read_forge.rs's
 // consts; both suites assert them against the shared case file beside it.
 const PR_DIFF_PATH_REFUSAL =
@@ -146,49 +142,90 @@ export function isRefusedPrDiffPath(path: string): boolean {
   return /^[ \t\n\r\v\f]*$/.test(path);
 }
 
-/** Whether a diff part names `path`: its decoded new path, its decoded old path,
- *  or the b-side name the prompt's truncation markers print (escapes left
- *  encoded). KEEP IN SYNC with `part_names_path` in read_forge.rs. */
-function partNamesPath(part: string, path: string): boolean {
+/** Whether a diff part's decoded new or old name is `path`. */
+function partDecodesTo(part: string, path: string): boolean {
+  return sectionFilePath(part) === path || sectionOldPath(part) === path;
+}
+
+/** Whether a diff part's exact header name (escapes left encoded, the spelling
+ *  the review prompt's truncation markers print) is `path`. */
+function partHeaderNames(part: string, path: string): boolean {
   // The first line as split on `\n`, the whole part when it has none.
   const firstLine = part.split("\n", 1)[0] ?? "";
-  return (
-    sectionFilePath(part) === path ||
-    sectionOldPath(part) === path ||
-    headerNewPath(firstLine) === path
-  );
+  return headerExactName(firstLine) === path;
+}
+
+/** The indices of the parts that name `path`, in diff order. Decoded names
+ *  across the whole diff win; the exact header name answers only when no part
+ *  decodes to `path`, so an encoded alias never shadows or crowds out a real
+ *  match under the cap. KEEP IN SYNC with `matching_parts` in read_forge.rs. */
+function matchingParts(parts: string[], path: string): number[] {
+  if (path === "") return [];
+  const indices = parts.map((_, i) => i);
+  const decoded = indices.filter((i) => partDecodesTo(parts[i], path));
+  if (decoded.length > 0) return decoded;
+  return indices.filter((i) => partHeaderNames(parts[i], path));
 }
 
 /** The parts of `diff` that name `path`, in diff order, each exactly as split
  *  (text before the first header is a part too). */
 export function prDiffFileSections(diff: string, path: string): string[] {
-  if (path === "") return [];
-  return diff
-    .split(DIFF_SECTION_BOUNDARY)
-    .filter((part) => partNamesPath(part, path));
+  const parts = diff.split(DIFF_SECTION_BOUNDARY);
+  return matchingParts(parts, path).map((i) => parts[i]);
 }
 
 /** `pull_request_diff`'s answer for a non-refused `path`. A diff that reached
  *  the read limit hedges: a miss may lie past the cut, and a matched final part
- *  may be cut short (the backends drop their cut flag). */
+ *  may be cut short (the backends drop their cut flag). KEEP IN SYNC with
+ *  `pr_diff_for_path` in read_forge.rs. */
 export function prDiffForPath(diff: string, path: string): string {
-  // Bytes, not UTF-16 units: the backends cut at a byte count.
-  const reachedLimit =
-    new TextEncoder().encode(diff).length >= FORGE_DIFF_READ_LIMIT_BYTES - 3;
-  const sections = prDiffFileSections(diff, path);
-  if (sections.length === 0) {
+  const reachedLimit = reachedForgeReadLimit(diff);
+  const parts = diff.split(DIFF_SECTION_BOUNDARY);
+  const selection = matchingParts(parts, path);
+  const last = selection.at(-1);
+  if (last === undefined) {
     const template = reachedLimit
       ? PR_DIFF_PATH_MISSING_CUT
       : PR_DIFF_PATH_MISSING;
     // A replacer function, so a `$` in the model's path stays literal.
     return template.replace("{path}", () => path);
   }
-  // The last matched part ends the diff exactly when the final part matches.
-  const finalPart = diff.split(DIFF_SECTION_BOUNDARY).at(-1) ?? "";
+  const sections = selection.map((i) => parts[i]);
   const text = UNTRUSTED_PREFIX + capHead(sections.join(""), FORGE_DIFF_CAP);
-  return reachedLimit && partNamesPath(finalPart, path)
+  return reachedLimit && last === parts.length - 1
     ? text + PR_DIFF_PATH_CUT_TAIL
     : text;
+}
+
+const REFS_DIFF_PATH_REFUSAL = "path must be repo-relative";
+const REFS_DIFF_GIT_REFUSAL = "path must not reach into .git";
+// Byte-identical to read_git.rs's `REFS_DIFF_PATH_MISSING`; both suites assert
+// it against the shared case file.
+const REFS_DIFF_PATH_MISSING =
+  "No changes to {path} between these two revisions. Pass a changed file's repo-relative path (either side of a rename).";
+
+/** Why `diff_refs` refuses `path`, or null when git may read it. The blank set
+ *  is spelled out, never `trim()`, so it matches `refused_refs_diff_path`
+ *  (git/compare.rs) exactly; `unsafePath` is not reused for that reason. */
+export function refusedDiffRefsPath(path: string): string | null {
+  if (/^[ \t\n\r\v\f]*$/.test(path)) return REFS_DIFF_PATH_REFUSAL;
+  if (path.startsWith("/") || path.startsWith("\\"))
+    return REFS_DIFF_PATH_REFUSAL;
+  if (/^[A-Za-z]:/.test(path)) return REFS_DIFF_PATH_REFUSAL;
+  const segments = path.split(/[\\/]/);
+  if (segments.includes("..")) return REFS_DIFF_PATH_REFUSAL;
+  if (segments.includes(".git")) return REFS_DIFF_GIT_REFUSAL;
+  return null;
+}
+
+/** The git C-quote spelling of `path` decoded (the spelling the review prompt's
+ *  truncation markers print), when a second read may try it: the path holds a
+ *  backslash, and its decoding differs from it and holds no NUL, which no argv
+ *  can carry. Mirrors `marker_spelling_retry` in read_git.rs. */
+function markerSpellingRetry(path: string): string | null {
+  if (!path.includes("\\")) return null;
+  const decoded = unescapeCQuoted(path);
+  return decoded !== path && !decoded.includes("\0") ? decoded : null;
 }
 
 /**
@@ -330,21 +367,57 @@ export function buildReviewTools(ctx: ReviewToolContext): ToolSet {
 
     diff_refs: tool({
       description:
-        "The unified diff between two revisions (`from`..`to`) — commit SHAs, " +
-        "branches, or tags. Useful for reading changes beyond a truncated diff.",
+        "The unified diff between two revisions (`from`..`to`): commit SHAs, " +
+        "branches, or tags, up to this tool's size cap. Pass `path` (a changed " +
+        "file's repo-relative path, either side of a rename; a directory " +
+        "returns every changed file under it) to get only that file's diff, up " +
+        "to the same cap: use it for a file the review prompt cut or left out.",
       inputSchema: z.object({
         from: z.string().describe("Base revision."),
         to: z.string().describe("Target revision."),
+        path: z
+          .string()
+          .optional()
+          .describe(
+            "A changed file's repo-relative path (either side of a rename); a " +
+              "directory returns every changed file under it, up to the cap. " +
+              "Omit it for the whole diff from its start.",
+          ),
       }),
-      execute: async ({ from, to }, { abortSignal }) => {
+      execute: async ({ from, to, path }, { abortSignal }) => {
         try {
           if (abortSignal?.aborted) return "Error: cancelled";
-          const delta = await gitDiffBetweenRefs(
+          if (path !== undefined) {
+            const refused = refusedDiffRefsPath(path);
+            if (refused) return `Error: ${refused}`;
+          }
+          let delta = await gitDiffBetweenRefs(
             ctx.repoPath,
             from,
             to,
             FORGE_DIFF_CAP,
+            path,
           );
+          if (path !== undefined && delta.reason === "ok" && !delta.text) {
+            // One more read with the marker spelling decoded; the decoded text
+            // is new model-derived argv input, so it is refused again first.
+            const decoded = markerSpellingRetry(path);
+            if (decoded !== null) {
+              const refused = refusedDiffRefsPath(decoded);
+              if (refused) return `Error: ${refused}`;
+              if (abortSignal?.aborted) return "Error: cancelled";
+              delta = await gitDiffBetweenRefs(
+                ctx.repoPath,
+                from,
+                to,
+                FORGE_DIFF_CAP,
+                decoded,
+              );
+            }
+            if (delta.reason === "ok" && !delta.text)
+              // A replacer function, so a `$` in the model's path stays literal.
+              return REFS_DIFF_PATH_MISSING.replace("{path}", () => path);
+          }
           if (delta.reason !== "ok" && !delta.text.trim())
             return `No diff available (${delta.reason}).`;
           let out = delta.text || "(no textual changes)";
@@ -542,6 +615,7 @@ export function httpToolStatusLine(toolName: string, input: unknown): string {
     case "file_history":
       return "Listing history…";
     case "diff_refs":
+      if (path) return `Diffing ${path}…`;
       return from && to ? `Diffing ${from}..${to}…` : "Diffing revisions…";
     case "get_pull_request":
     case "list_pull_request_comments":

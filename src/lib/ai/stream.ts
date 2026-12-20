@@ -144,7 +144,8 @@ export async function runCliStream({
   // always does, runs in a detached review worktree pinned at the reviewed commit,
   // so it reads that commit's files, never the user's current branch. The backend
   // hands out one reused per-repo worktree, and a throwaway mint when another
-  // review already holds it; null means the checkout is already at that commit.
+  // review already holds it. Null means the checkout is already at that commit,
+  // and the run then reads that checkout in place, uncommitted edits included.
   let cwd = repoPath;
   let worktree: string | null = null;
   if (readsRepo && headSha) {

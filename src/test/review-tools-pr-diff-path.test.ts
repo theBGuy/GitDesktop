@@ -8,18 +8,44 @@ import {
   isRefusedPrDiffPath,
   prDiffFileSections,
   prDiffForPath,
+  refusedDiffRefsPath,
 } from "@/lib/ai/review-tools";
-import { forgePrDiff } from "@/lib/git/api";
+import { budgetDiff, headerExactName, headerNewPath } from "@/lib/ai/truncate";
+import { forgePrDiff, gitDiffBetweenRefs } from "@/lib/git/api";
+import { unescapeCQuoted } from "@/lib/git/diff-split";
+import type { DeltaDiff } from "@/lib/git/types";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   forgePrDiff: vi.fn(),
+  gitDiffBetweenRefs: vi.fn(),
 }));
 
 /** The case file the MCP tool's Rust tests read too. */
 interface CaseFile {
   diff: string[];
   cases: { path: string; sections: string[] }[];
+  oversized: {
+    path: string;
+    falseHeader: string;
+    fillLine: string;
+    fillCount: number;
+    real: string[];
+  };
+  headerNames: { header: string; name: string | null; exact: boolean }[];
+  diffRefs: {
+    refusal: string;
+    gitRefusal: string;
+    missing: string;
+    refused: { path: string; message: string }[];
+    accepted: string[];
+    decoded: {
+      path: string;
+      decoded: string;
+      retry: boolean;
+      refusal: string | null;
+    }[];
+  };
   refusals: string[];
   refusal: string;
   missing: string;
@@ -56,6 +82,10 @@ async function runTool(input: { path?: string }): Promise<unknown> {
 }
 
 describe("the shared pull_request_diff path cases", () => {
+  it("holds thirty-eight rows, as the Rust suite counts", () => {
+    expect(CASES.cases).toHaveLength(38);
+  });
+
   it.each(CASES.cases.map((c) => [JSON.stringify(c.path), c] as const))(
     "matches %s to its sections",
     (_, c) => {
@@ -188,6 +218,230 @@ describe("the HTTP pull_request_diff tool", () => {
       expect(forgePrDiff).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("the shared header-name rows", () => {
+  it.each(CASES.headerNames.map((r) => [JSON.stringify(r.header), r] as const))(
+    "names %s",
+    (_, row) => {
+      expect(headerNewPath(row.header)).toBe(row.name ?? undefined);
+      expect(headerExactName(row.header)).toBe(
+        row.exact ? (row.name ?? undefined) : undefined,
+      );
+    },
+  );
+});
+
+describe("a rename whose header holds two bare names", () => {
+  const rename =
+    "diff --git a/odd/r1.txt b/odd/r b/tail.txt\nsimilarity index 90%\nrename from odd/r1.txt\nrename to odd/r b/tail.txt\n";
+
+  it("is found by the name its marker label prints", () => {
+    const { omittedFiles } = budgetDiff(rename, 10);
+    expect(omittedFiles).toEqual(["odd/r b/tail.txt"]);
+    expect(prDiffFileSections(rename, omittedFiles[0])).toEqual([rename]);
+    expect(prDiffForPath(rename, omittedFiles[0])).toBe(UNTRUSTED + rename);
+  });
+});
+
+describe("a false header match larger than the tool's cap", () => {
+  const o = CASES.oversized;
+  const real = `${o.real.join("\n")}\n`;
+  const diff = `${o.falseHeader}\n${`${o.fillLine}\n`.repeat(o.fillCount)}${real}`;
+
+  it("leaves the real file's part whole", () => {
+    expect(diff.length - real.length).toBeGreaterThan(100_000);
+    const answer = prDiffForPath(diff, o.path);
+    expect(answer).toBe(UNTRUSTED + real);
+    expect(answer).not.toContain("[... truncated]");
+  });
+});
+
+describe("the diff_refs path predicate", () => {
+  const refs = CASES.diffRefs;
+
+  it("spells the same two refusals as the case file", () => {
+    const messages = new Set(refs.refused.map((r) => r.message));
+    expect(messages).toEqual(new Set([refs.refusal, refs.gitRefusal]));
+  });
+
+  it.each(refs.refused.map((r) => [JSON.stringify(r.path), r] as const))(
+    "refuses %s",
+    (_, row) => {
+      expect(refusedDiffRefsPath(row.path)).toBe(row.message);
+    },
+  );
+
+  it.each(refs.accepted.map((p) => [JSON.stringify(p), p] as const))(
+    "accepts %s",
+    (_, path) => {
+      expect(refusedDiffRefsPath(path)).toBeNull();
+    },
+  );
+
+  it.each(refs.decoded.map((r) => [JSON.stringify(r.path), r] as const))(
+    "decodes %s as the retry would",
+    (_, row) => {
+      expect(refusedDiffRefsPath(row.path)).toBeNull();
+      const decoded = unescapeCQuoted(row.path);
+      expect(decoded).toBe(row.decoded);
+      expect(decoded !== row.path && !decoded.includes("\0")).toBe(row.retry);
+      expect(refusedDiffRefsPath(decoded)).toBe(row.refusal);
+    },
+  );
+});
+
+const delta = (text: string, over: Partial<DeltaDiff> = {}): DeltaDiff => ({
+  resolvable: true,
+  isAncestor: true,
+  reason: "ok",
+  text,
+  truncated: false,
+  files: [],
+  ...over,
+});
+
+const refsMissing = (path: string) =>
+  CASES.diffRefs.missing.replace("{path}", () => path);
+
+/** Runs the HTTP `diff_refs` tool of `/repo` from `a` to `b`. */
+async function runRefs(
+  input: { path?: string },
+  abortSignal?: AbortSignal,
+): Promise<unknown> {
+  const tools = buildReviewTools({ repoPath: "/repo" });
+  const tool = tools.diff_refs as Tool<
+    { from: string; to: string; path?: string },
+    string
+  >;
+  return tool.execute?.(
+    { from: "a", to: "b", ...input },
+    { toolCallId: "call-1", messages: [], abortSignal },
+  );
+}
+
+/** The fifth argument (`path`) of each `gitDiffBetweenRefs` call. */
+const pathArgs = () =>
+  vi.mocked(gitDiffBetweenRefs).mock.calls.map((c) => c[4]);
+
+const ESCAPED = "caf\\303\\251.txt";
+const DECODED = "café.txt";
+const SECTION = "diff --git a/café.txt b/café.txt\n+x\n";
+
+describe("the HTTP diff_refs tool", () => {
+  beforeEach(() => {
+    vi.mocked(gitDiffBetweenRefs).mockReset();
+  });
+
+  it("answers the whole diff without a path, as before", async () => {
+    vi.mocked(gitDiffBetweenRefs).mockResolvedValue(delta("whole\n"));
+    expect(await runRefs({})).toBe("whole\n");
+    expect(gitDiffBetweenRefs).toHaveBeenCalledWith(
+      "/repo",
+      "a",
+      "b",
+      100_000,
+      undefined,
+    );
+    vi.mocked(gitDiffBetweenRefs).mockResolvedValue(delta(""));
+    expect(await runRefs({})).toBe("(no textual changes)");
+  });
+
+  it("passes a path through and answers that file's diff", async () => {
+    vi.mocked(gitDiffBetweenRefs).mockResolvedValue(delta("one file\n"));
+    expect(await runRefs({ path: "src/a.ts" })).toBe("one file\n");
+    expect(pathArgs()).toEqual(["src/a.ts"]);
+  });
+
+  it("keeps the cap marker for a file's diff", async () => {
+    vi.mocked(gitDiffBetweenRefs).mockResolvedValue(
+      delta("head", { truncated: true }),
+    );
+    expect(await runRefs({ path: "big.txt" })).toBe("head\n[diff truncated]");
+  });
+
+  it.each(
+    CASES.diffRefs.refused.map((r) => [JSON.stringify(r.path), r] as const),
+  )("refuses %s before reading git", async (_, row) => {
+    expect(await runRefs({ path: row.path })).toBe(`Error: ${row.message}`);
+    expect(gitDiffBetweenRefs).not.toHaveBeenCalled();
+  });
+
+  it("answers a miss once for a path without a backslash", async () => {
+    vi.mocked(gitDiffBetweenRefs).mockResolvedValue(delta(""));
+    expect(await runRefs({ path: "src/$&.ts" })).toBe(refsMissing("src/$&.ts"));
+    expect(pathArgs()).toEqual(["src/$&.ts"]);
+  });
+
+  it("reads a marker spelling again decoded", async () => {
+    vi.mocked(gitDiffBetweenRefs).mockImplementation(
+      async (_r, _f, _t, _m, path) => delta(path === DECODED ? SECTION : ""),
+    );
+    expect(await runRefs({ path: ESCAPED })).toBe(SECTION);
+    expect(pathArgs()).toEqual([ESCAPED, DECODED]);
+  });
+
+  it("names the path as sent after a second miss", async () => {
+    vi.mocked(gitDiffBetweenRefs).mockResolvedValue(delta(""));
+    expect(await runRefs({ path: ESCAPED })).toBe(refsMissing(ESCAPED));
+    expect(pathArgs()).toEqual([ESCAPED, DECODED]);
+  });
+
+  it.each(
+    CASES.diffRefs.decoded
+      .filter((r) => r.refusal !== null)
+      .map((r) => [JSON.stringify(r.path), r] as const),
+  )("refuses %s once decoded, after one read", async (_, row) => {
+    vi.mocked(gitDiffBetweenRefs).mockResolvedValue(delta(""));
+    expect(await runRefs({ path: row.path })).toBe(`Error: ${row.refusal}`);
+    expect(pathArgs()).toEqual([row.path]);
+  });
+
+  it("reads a spelling that decodes to a NUL once", async () => {
+    const path = "a/\\000b";
+    vi.mocked(gitDiffBetweenRefs).mockResolvedValue(delta(""));
+    expect(await runRefs({ path })).toBe(refsMissing(path));
+    expect(pathArgs()).toEqual([path]);
+  });
+
+  it("doesn't retry a first read that found the file", async () => {
+    vi.mocked(gitDiffBetweenRefs).mockResolvedValue(delta(SECTION));
+    expect(await runRefs({ path: ESCAPED })).toBe(SECTION);
+    expect(pathArgs()).toEqual([ESCAPED]);
+  });
+
+  it("doesn't retry a first read that couldn't diff", async () => {
+    vi.mocked(gitDiffBetweenRefs).mockResolvedValue(
+      delta("", { reason: "missing" }),
+    );
+    expect(await runRefs({ path: ESCAPED })).toBe(
+      "No diff available (missing).",
+    );
+    expect(pathArgs()).toEqual([ESCAPED]);
+  });
+
+  it("stops before the second read when cancelled during the first", async () => {
+    const controller = new AbortController();
+    vi.mocked(gitDiffBetweenRefs).mockImplementation(async () => {
+      controller.abort();
+      return delta("");
+    });
+    expect(await runRefs({ path: ESCAPED }, controller.signal)).toBe(
+      "Error: cancelled",
+    );
+    expect(pathArgs()).toEqual([ESCAPED]);
+  });
+});
+
+describe("the diff_refs status line", () => {
+  it("names the file a path asks for", () => {
+    expect(
+      httpToolStatusLine("diff_refs", { from: "a", to: "b", path: "x.ts" }),
+    ).toBe("Diffing x.ts…");
+    expect(httpToolStatusLine("diff_refs", { from: "a", to: "b" })).toBe(
+      "Diffing a..b…",
+    );
+  });
 });
 
 describe("the pull_request_diff status line", () => {

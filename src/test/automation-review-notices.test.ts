@@ -11,6 +11,7 @@ import {
 } from "vitest";
 import { CHANNEL_TERMINAL_WAIT_MS, runAgentReview } from "@/lib/ai/agent";
 import { REVIEWER_WARNINGS_LEAD } from "@/lib/ai/comment-branding";
+import { FORGE_DIFF_READ_LIMIT_BYTES } from "@/lib/ai/forge-diff-limit";
 import {
   REVIEW_HEAD_UNAVAILABLE,
   REVIEW_HEAD_UNKNOWN,
@@ -76,6 +77,8 @@ const h = vi.hoisted(() => ({
   realRunAgentReview: null as null | ((...a: never[]) => Promise<unknown>),
   /** What the mocked `agent_review` command answers. */
   agentReviewReply: null as unknown,
+  /** The text the ignore filter leaves; null keeps the diff whole. */
+  filteredText: null as string | null,
 }));
 
 vi.mock("@/lib/ai/stream", async (importOriginal) => {
@@ -212,7 +215,7 @@ vi.mock("@/lib/ai/ignore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/ignore")>()),
   aiExcludePatterns: async () => [],
   filterDiffByAiIgnore: async (a: { text: string; files: unknown[] }) => ({
-    text: a.text,
+    text: h.filteredText ?? a.text,
     files: a.files,
     excludedFiles: 0,
   }),
@@ -350,6 +353,7 @@ beforeEach(() => {
   h.notices = [FIRST, SECOND, FIRST];
   h.commands = [];
   h.localBodies = [];
+  h.filteredText = null;
   vi.mocked(runCliStream).mockReset();
   vi.mocked(runCliStream).mockImplementation(async (args) => {
     for (const n of h.notices) args.onNotice?.(n);
@@ -504,6 +508,41 @@ describe("an automated review that sent warnings, then timed out", () => {
   });
 });
 
+describe("an automated review of a forge diff that may be cut at the read limit", () => {
+  const SHORT_DIFF =
+    "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n";
+
+  it.each([
+    ["at the read limit", "/r-cut-at-limit", FORGE_DIFF_READ_LIMIT_BYTES, true],
+    [
+      "one byte under where a cut ends",
+      "/r-cut-under",
+      FORGE_DIFF_READ_LIMIT_BYTES - 4,
+      false,
+    ],
+  ] as const)(
+    "tells the reviewer whether coverage is partial for a forge text %s, though filtering shortened it",
+    async (_, repo, bytes, cut) => {
+      vi.mocked(forgePrDiffAt).mockResolvedValue({
+        diff: SHORT_DIFF + "x".repeat(bytes - SHORT_DIFF.length),
+        headProof: "proven",
+      });
+      h.filteredText = SHORT_DIFF;
+      runRemote(repo);
+      await settled();
+      const args = JSON.stringify(vi.mocked(runCliStream).mock.calls[0]?.[0]);
+      // The filtered text reached the prompt, so the budget cut nothing.
+      expect(args).not.toContain("x".repeat(100));
+      if (cut) {
+        expect(args).toContain("[diff truncated");
+        expect(args).toContain(
+          "Review what is shown and note that coverage is partial.",
+        );
+      } else expect(args).not.toContain("[diff truncated");
+    },
+  );
+});
+
 describe("an automated review that sent no warnings", () => {
   it("posts no warnings line, saves no warnings and announces success", async () => {
     h.notices = [];
@@ -616,6 +655,27 @@ describe("an automated review that reads the repository", () => {
     remoteBody();
     await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
     expect(savedRecord().headSha).toBe(PR_HEAD);
+  });
+
+  it("an automated review of a remote pull request with no head whose read fails reads its diff by number", async () => {
+    // A diff-only run, so a headless read may go on unpinned.
+    h.ai = {
+      provider: "claude-cli",
+      model: "m",
+      cliRepoAware: false,
+    } as AiSettings;
+    vi.mocked(runCliStream).mockImplementation(async (args) => {
+      args.setText("Looks good.");
+    });
+    vi.mocked(forgePrDiff).mockClear();
+    vi.mocked(forgePrView).mockRejectedValue(new Error("offline"));
+    triggerAutomations(
+      openEvent("/r-open-unread", { type: "remote", number: 12 }),
+    );
+    await settled();
+    expect(forgePrDiff).toHaveBeenCalledWith("/r-open-unread", 12, "origin");
+    expect(forgePrDiffAt).not.toHaveBeenCalled();
+    remoteBody();
   });
 
   it("an automated review of a remote pull request whose event names its head records that head", async () => {
@@ -896,6 +956,36 @@ describe("an automated review that reads the repository", () => {
       expect(saveReview).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ["names the same head abbreviated", "/r-sync-short-only", [SHORT_HEAD]],
+      [
+        "names another head and its re-read agrees abbreviated",
+        "/r-sync-short-again",
+        [HEAD_TWO, SHORT_HEAD],
+      ],
+    ])(
+      "a pr-sync naming an abbreviated head whose pull request read %s stops as unproven and reads no diff",
+      async (_, repo, heads) => {
+        vi.mocked(forgePrDiff).mockClear();
+        for (const head of heads)
+          vi.mocked(forgePrView).mockResolvedValueOnce({
+            ...PR_VIEW,
+            headSha: head,
+            commits: [],
+          });
+        triggerAutomations(syncEvent(repo, SHORT_HEAD));
+        expect(await failure()).toContain(REVIEW_DIFF_UNPROVEN);
+        await historyRecords("failed");
+        expect(forgePrView).toHaveBeenCalledTimes(heads.length);
+        expect(forgePrDiff).not.toHaveBeenCalled();
+        expect(forgePrDiffAt).not.toHaveBeenCalled();
+        expect(runAgentReview).not.toHaveBeenCalled();
+        expect(forgePrComment).not.toHaveBeenCalled();
+        expect(saveReview).not.toHaveBeenCalled();
+        expect(h.commands).toContain("release_automation_claim");
+      },
+    );
+
     it("a pr-sync naming a full head whose pull request reads both fail stops with the read's error", async () => {
       vi.mocked(forgePrDiff).mockClear();
       vi.mocked(forgePrView).mockRejectedValue(new Error("offline"));
@@ -1060,6 +1150,36 @@ describe("an automated review that reads the repository", () => {
       expect(String(vi.mocked(toast.info).mock.calls)).not.toContain(
         HEAD_MOVED_TOAST,
       );
+    });
+
+    it("a pr-sync stopped while its pull request read is held settles as cancelled and reads nothing more", async () => {
+      let answer: (pr: PrDetails) => void = () => undefined;
+      vi.mocked(forgePrView).mockImplementationOnce(
+        () =>
+          new Promise<PrDetails>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      triggerAutomations(syncEvent("/r-sync-held-stop", PR_HEAD));
+      await vi.waitFor(() => expect(forgePrView).toHaveBeenCalledTimes(1));
+      const tasks = renderHook(() => useReviewTasks()).result.current;
+      const key = tasks.find((t) => t.key.startsWith("auto:"))?.key;
+      if (!key) throw new Error("the automated run has no task row");
+      cancelReview(key);
+      await vi.waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(
+          "AI review cancelled.",
+          expect.anything(),
+        ),
+      );
+      await historyRecords("cancelled");
+      // The held read's late answer starts nothing.
+      answer(PR_VIEW);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(forgePrView).toHaveBeenCalledTimes(1);
+      expect(forgePrDiffAt).not.toHaveBeenCalled();
+      expect(forgePrDiff).not.toHaveBeenCalled();
+      expect(runAgentReview).not.toHaveBeenCalled();
     });
 
     it.each([

@@ -3198,20 +3198,23 @@ becomes **Post again**, which asks before adding a second comment.
 
 **Agentic review.** The panel's **Agentic review** toggle lets the reviewer look
 past the prompt's truncated summary, so big PRs stop hedging about the part they
-couldn't see. Most reviewers get read-only tools that pull the **PR diff, whole or
-one file at a time**, so the files the prompt cut or left out stay in reach (each
-read is capped in size, and a diff too large for GitDesktop's read can still leave
-its last files out), read any file at any ref, search the repo, run history and
-read the PR's existing comments and threads; Codex and Antigravity reviews reach
-less, as described below. When even the tools' output is capped, the reviewer
-is asked to name what it couldn't read. It works two ways depending on your
-review model. **CLI agent models** (Claude, Copilot, opencode) get the tools through
-GitDesktop attaching to the run as a **read-only MCP server**. **HTTP/API models**
-(Anthropic, OpenAI, Google AI Studio, OpenAI-compatible, OpenRouter, Ollama) get a
-**native, read-only tool loop** instead — with **no review workspace to prepare**, so
-those reviews skip the "Preparing review workspace…" wait. A CLI agent review does
-prepare one, but only once per repository: a single review workspace is shared by all
-of that repository's worktrees and re-pointed at each new commit, so "Preparing review
+couldn't see. In a review you start from the panel, most reviewers get read-only tools
+that pull the **diff, whole or one file at a time** (a remote pull request's from the
+forge, a local one's from its fork point to its head), so the files the prompt cut or
+left out stay in reach (each read is capped in size, and a remote diff too large for
+GitDesktop's read can still leave its last files out), read any file at any ref, search
+the repo, run history and, for a remote pull request, read its existing comments and
+threads; Codex and Antigravity reviews reach less, as described below. Automated reviews
+get none of these tools; a CLI agent there reads the files the prompt left out from its
+checkout. When even the tools' output is capped, the reviewer is asked to name what it
+couldn't read. It works two ways depending on your review model. **CLI agent
+models** (Claude, Copilot, opencode) get the tools through GitDesktop attaching to
+the run as a **read-only MCP server**. **HTTP/API models** (Anthropic, OpenAI,
+Google AI Studio, OpenAI-compatible, OpenRouter, Ollama) get a **native, read-only
+tool loop** instead — with **no review workspace to prepare**, so those reviews skip
+the "Preparing review workspace…" wait. A CLI agent review does prepare one, but
+only once per repository: a single review workspace is shared by all of that
+repository's worktrees and re-pointed at each new commit, so "Preparing review
 workspace…" is near-instant after the first review (a second review running at the
 same time in the same repository prepares its own temporary workspace). A workspace
 left untouched for about a week is reclaimed on startup, and the next review builds a
@@ -3229,16 +3232,18 @@ runs; a CLI agent review that reads your repository runs in your checkout when i
 already at the reviewed commit, so uncommitted edits there are part of what it reads;
 a review you start from the panel that doesn't read your repository can read the
 diff unchecked when its pull request's full head commit can't be read; and so can an
-automated review when neither its event nor a read of the pull request gives a full
-head commit. If GitDesktop can't tell which commit to show a review that reads your
-repository, or can't prepare that commit, the review stops with a message before the
-model runs instead of reviewing another checkout. An automated review stopped for
-any of these reasons posts nothing and is recorded as failed. An automated review
-of a remote pull request whose event named a head commit compares it with the pull
-request's current head, and reads the pull request once more a second later when they
-disagree or the first read fails or names no head. It is skipped when that second
+automated review whose event names no head commit, when a read of the pull request fails
+or gives no full head commit. If GitDesktop can't tell which commit to show a review
+that reads your repository, or can't prepare that commit, the review stops with a
+message before the model runs instead of reviewing another checkout. An automated review
+stopped for any of these reasons posts nothing and is recorded as failed. An automated
+review of a remote pull request whose event named a head commit compares it with the
+pull request's current head, and reads the pull request once more a second later when
+they disagree or the first read fails or names no head. It is skipped when that second
 read names another commit, and Automation history says so; it fails with the read's
 error when the second read fails, and with a message when it names no head commit.
+It also stops with a message when the pull request's head agrees with the event's but
+neither the event nor a read of the pull request gives that commit in full.
 Either way it's **read-only end to end** — only read tools exist in the loop, so the
 reviewer can explore but never modify — and the status line shows what it's reading as it
 goes. An agentic review reads your repository directly, so your **AI ignore patterns**

@@ -1,11 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   localReviewDiff,
   remoteReviewDiff,
 } from "@/features/pulls/review-diff";
+import { FORGE_DIFF_READ_LIMIT_BYTES } from "@/lib/ai/forge-diff-limit";
 import { forgePrDiffAt, forgePrHeadProof, gitBranchDiff } from "@/lib/git/api";
 import { PR_DIFF_MOVED_RECHECK_MS, PrDiffMovedError } from "@/lib/git/queries";
 import type { PrDetails } from "@/lib/git/types";
+import { queryClient } from "@/lib/query-client";
 import {
   pinnableHead,
   REVIEW_DIFF_UNPROVEN,
@@ -14,7 +16,8 @@ import {
 } from "@/lib/stores/reviews";
 
 // The review's diff builders read the commit the run pinned, never a branch
-// name or the view's own head, and report a forge move as a move.
+// name or the view's own head, and report a forge move as a move. Every test
+// runs on fake timers: none waits on real time.
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -39,7 +42,30 @@ const prAt = (head: string, filesUnknown = false) =>
     url: "",
   }) as unknown as PrDetails;
 
+/** A read the test answers itself; `started` resolves once it is called. */
+function held<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  let markStarted!: () => void;
+  const started = new Promise<void>((r) => {
+    markStarted = r;
+  });
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  const call = () => {
+    markStarted();
+    return promise;
+  };
+  return { resolve, reject, started, call };
+}
+
+/** Lets every settled promise run on without moving the fake clock. */
+const flush = () => vi.advanceTimersByTimeAsync(0);
+
 beforeEach(() => {
+  vi.useFakeTimers();
   vi.mocked(gitBranchDiff).mockReset();
   vi.mocked(gitBranchDiff).mockResolvedValue({
     text: DIFF,
@@ -50,6 +76,11 @@ beforeEach(() => {
   });
   vi.mocked(forgePrDiffAt).mockReset();
   vi.mocked(forgePrHeadProof).mockReset();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe("a local review's diff", () => {
@@ -68,9 +99,34 @@ describe("a local review's diff", () => {
     await localReviewDiff("/r", refs);
     expect(gitBranchDiff).toHaveBeenCalledWith("/r", "main", "feature", 200000);
   });
+
+  it("rejects at once with the signal's reason when it aborts during the read", async () => {
+    const read = held<Awaited<ReturnType<typeof gitBranchDiff>>>();
+    vi.mocked(gitBranchDiff).mockImplementationOnce(read.call);
+    const controller = new AbortController();
+    const diff = localReviewDiff("/r", refs, undefined, controller.signal);
+    await read.started;
+    const reason = new Error("cancelled");
+    controller.abort(reason);
+    await expect(diff).rejects.toBe(reason);
+    read.reject(new Error("late"));
+    await flush();
+  });
+
+  it("starts no read when its signal has already aborted", async () => {
+    const controller = new AbortController();
+    const reason = new Error("cancelled");
+    controller.abort(reason);
+    await expect(
+      localReviewDiff("/r", refs, undefined, controller.signal),
+    ).rejects.toBe(reason);
+    expect(gitBranchDiff).not.toHaveBeenCalled();
+  });
 });
 
 describe("a remote review's diff", () => {
+  const at = { kind: "remote", head: HEAD, pr: prAt(HEAD) } as const;
+
   it("reads the forge at the pinned head and the read's base, with that read's files", async () => {
     vi.mocked(forgePrDiffAt).mockResolvedValue({
       diff: DIFF,
@@ -92,16 +148,32 @@ describe("a remote review's diff", () => {
     expect(diff.files.map((f) => f.path)).toEqual(["f"]);
   });
 
+  it.each([
+    ["at the forge's read limit", FORGE_DIFF_READ_LIMIT_BYTES, true],
+    ["one byte under where a cut ends", FORGE_DIFF_READ_LIMIT_BYTES - 4, false],
+  ] as const)(
+    "says whether a forge text %s may be cut",
+    async (_, bytes, truncated) => {
+      vi.mocked(forgePrDiffAt).mockResolvedValue({
+        diff: DIFF + "x".repeat(bytes - DIFF.length),
+        headProof: "proven",
+      });
+      const diff = await remoteReviewDiff("/r", 7, "origin", prAt(HEAD), at);
+      expect(diff.truncated).toBe(truncated);
+    },
+  );
+
   it("stops after a second unproven attempt when every head proof fails", async () => {
     vi.mocked(forgePrDiffAt).mockResolvedValue({
       diff: DIFF,
       headProof: "unproven",
     });
     vi.mocked(forgePrHeadProof).mockRejectedValue(new Error("offline"));
-    const at = { kind: "remote", head: HEAD, pr: prAt(HEAD) } as const;
-    await expect(
+    const diff = expect(
       remoteReviewDiff("/r", 7, "origin", prAt(HEAD), at),
     ).rejects.toThrow(REVIEW_DIFF_UNPROVEN);
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS);
+    await diff;
     expect(forgePrDiffAt).toHaveBeenCalledTimes(2);
     expect(forgePrHeadProof).toHaveBeenCalledTimes(2);
   });
@@ -117,12 +189,77 @@ describe("a remote review's diff", () => {
         headProof: diffProof,
       });
       vi.mocked(forgePrHeadProof).mockResolvedValue(headProof);
-      const at = { kind: "remote", head: HEAD, pr: prAt(HEAD) } as const;
       await expect(
         remoteReviewDiff("/r", 7, "origin", prAt(HEAD), at),
       ).rejects.toBeInstanceOf(PrDiffMovedError);
     },
   );
+
+  it("rejects at once with the signal's reason when it aborts during a pinned read", async () => {
+    const read = held<Awaited<ReturnType<typeof forgePrDiffAt>>>();
+    vi.mocked(forgePrDiffAt).mockImplementationOnce(read.call);
+    const controller = new AbortController();
+    const diff = remoteReviewDiff(
+      "/r",
+      7,
+      "origin",
+      prAt(HEAD),
+      at,
+      controller.signal,
+    );
+    await read.started;
+    const reason = new Error("cancelled");
+    controller.abort(reason);
+    await expect(diff).rejects.toBe(reason);
+    read.reject(new Error("late"));
+    await flush();
+    expect(forgePrHeadProof).not.toHaveBeenCalled();
+  });
+
+  it("rejects at once with the signal's reason when it aborts during the view's own diff read", async () => {
+    const read = held<never>();
+    const ensure = vi
+      .spyOn(queryClient, "ensureQueryData")
+      .mockImplementationOnce(read.call);
+    const controller = new AbortController();
+    const diff = remoteReviewDiff(
+      "/r",
+      7,
+      "origin",
+      prAt(VIEW_HEAD),
+      undefined,
+      controller.signal,
+    );
+    await read.started;
+    const reason = new Error("cancelled");
+    controller.abort(reason);
+    await expect(diff).rejects.toBe(reason);
+    read.reject(new Error("late"));
+    await flush();
+    expect(ensure).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts no read on either arm when its signal has already aborted", async () => {
+    const ensure = vi.spyOn(queryClient, "ensureQueryData");
+    const controller = new AbortController();
+    const reason = new Error("cancelled");
+    controller.abort(reason);
+    await expect(
+      remoteReviewDiff("/r", 7, "origin", prAt(HEAD), at, controller.signal),
+    ).rejects.toBe(reason);
+    await expect(
+      remoteReviewDiff(
+        "/r",
+        7,
+        "origin",
+        prAt(VIEW_HEAD),
+        undefined,
+        controller.signal,
+      ),
+    ).rejects.toBe(reason);
+    expect(forgePrDiffAt).not.toHaveBeenCalled();
+    expect(ensure).not.toHaveBeenCalled();
+  });
 });
 
 describe("a pinned forge diff read", () => {
@@ -138,8 +275,9 @@ describe("a pinned forge diff read", () => {
   it("returns the proving attempt's text after an unproven first answer", async () => {
     answers("unproven", "proven");
     vi.mocked(forgePrHeadProof).mockResolvedValue("unproven");
-    const read = await readPinnedForgeDiff("/r", 7, "origin", pin);
-    expect(read).toEqual({ text: "+second" });
+    const read = readPinnedForgeDiff("/r", 7, "origin", pin);
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS);
+    expect(await read).toEqual({ text: "+second" });
     expect(forgePrDiffAt).toHaveBeenCalledTimes(2);
     expect(forgePrHeadProof).toHaveBeenCalledTimes(1);
   });
@@ -148,7 +286,9 @@ describe("a pinned forge diff read", () => {
     answers("unproven", "unproven");
     vi.mocked(forgePrHeadProof).mockResolvedValue("unproven");
     const read = readPinnedForgeDiff("/r", 7, "origin", pin);
-    await expect(read).rejects.toThrow(REVIEW_DIFF_UNPROVEN);
+    const unproven = expect(read).rejects.toThrow(REVIEW_DIFF_UNPROVEN);
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS);
+    await unproven;
     await expect(read).rejects.toBeInstanceOf(Error);
   });
 
@@ -158,17 +298,18 @@ describe("a pinned forge diff read", () => {
   ] as const)("answers moved when %s does", async (_, proofs) => {
     answers(...proofs);
     vi.mocked(forgePrHeadProof).mockResolvedValue("unproven");
-    expect(await readPinnedForgeDiff("/r", 7, "origin", pin)).toBe("moved");
+    const read = readPinnedForgeDiff("/r", 7, "origin", pin);
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS);
+    expect(await read).toBe("moved");
     expect(forgePrDiffAt).toHaveBeenCalledTimes(proofs.length);
   });
 
   it("reads once, with no wait, when the first answer proves", async () => {
     answers("proven");
-    const started = performance.now();
     expect(await readPinnedForgeDiff("/r", 7, "origin", pin)).toEqual({
       text: "+first",
     });
-    expect(performance.now() - started).toBeLessThan(PR_DIFF_MOVED_RECHECK_MS);
+    expect(vi.getTimerCount()).toBe(0);
     expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
     expect(forgePrHeadProof).not.toHaveBeenCalled();
   });
@@ -178,11 +319,68 @@ describe("a pinned forge diff read", () => {
     vi.mocked(forgePrHeadProof).mockResolvedValue("unproven");
     const controller = new AbortController();
     const read = readPinnedForgeDiff("/r", 7, "origin", pin, controller.signal);
-    await vi.waitFor(() => expect(forgePrHeadProof).toHaveBeenCalled());
+    await flush();
+    expect(vi.getTimerCount()).toBe(1);
     const reason = new Error("cancelled");
     controller.abort(reason);
     await expect(read).rejects.toBe(reason);
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS * 2);
     expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts no read when its signal has already aborted", async () => {
+    const controller = new AbortController();
+    const reason = new Error("cancelled");
+    controller.abort(reason);
+    await expect(
+      readPinnedForgeDiff("/r", 7, "origin", pin, controller.signal),
+    ).rejects.toBe(reason);
+    expect(forgePrDiffAt).not.toHaveBeenCalled();
+  });
+
+  it("starts no proof read once its signal aborts during the first diff read", async () => {
+    const read = held<Awaited<ReturnType<typeof forgePrDiffAt>>>();
+    vi.mocked(forgePrDiffAt).mockImplementationOnce(read.call);
+    const controller = new AbortController();
+    const pinned = readPinnedForgeDiff(
+      "/r",
+      7,
+      "origin",
+      pin,
+      controller.signal,
+    );
+    await read.started;
+    const reason = new Error("cancelled");
+    controller.abort(reason);
+    await expect(pinned).rejects.toBe(reason);
+    read.resolve({ diff: "+late", headProof: "unproven" });
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS * 2);
+    expect(forgePrHeadProof).not.toHaveBeenCalled();
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects with the signal's reason, not as unproven, when it aborts during the second attempt's proof read", async () => {
+    answers("unproven", "unproven");
+    const proof = held<Awaited<ReturnType<typeof forgePrHeadProof>>>();
+    vi.mocked(forgePrHeadProof)
+      .mockResolvedValueOnce("unproven")
+      .mockImplementationOnce(proof.call);
+    const controller = new AbortController();
+    const pinned = readPinnedForgeDiff(
+      "/r",
+      7,
+      "origin",
+      pin,
+      controller.signal,
+    );
+    await vi.advanceTimersByTimeAsync(PR_DIFF_MOVED_RECHECK_MS);
+    await proof.started;
+    const reason = new Error("cancelled");
+    controller.abort(reason);
+    await expect(pinned).rejects.toBe(reason);
+    proof.reject(new Error("late"));
+    await flush();
+    expect(forgePrDiffAt).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -198,10 +396,10 @@ describe("the wait before a pinned diff is read again", () => {
     const controller = new AbortController();
     const reason = new Error("gone");
     const wait = waitPrDiffRecheck(controller.signal);
-    setTimeout(() => controller.abort(reason), 10);
-    const started = performance.now();
+    expect(vi.getTimerCount()).toBe(1);
+    controller.abort(reason);
     await expect(wait).rejects.toBe(reason);
-    expect(performance.now() - started).toBeLessThan(PR_DIFF_MOVED_RECHECK_MS);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

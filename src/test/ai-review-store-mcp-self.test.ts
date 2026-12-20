@@ -1,9 +1,16 @@
 import { renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { remoteReviewDiff } from "@/features/pulls/review-diff";
+import { FORGE_DIFF_READ_LIMIT_BYTES } from "@/lib/ai/forge-diff-limit";
 import { buildReviewTools } from "@/lib/ai/review-tools";
 import { REVIEW_HEAD_UNKNOWN, streamAi } from "@/lib/ai/stream";
 import type { AiProviderId, AiSettings } from "@/lib/ai/types";
-import { forgePrView, gitBranchTips, gitMergeBase } from "@/lib/git/api";
+import {
+  forgePrDiffAt,
+  forgePrView,
+  gitBranchTips,
+  gitMergeBase,
+} from "@/lib/git/api";
 import type { PrDetails } from "@/lib/git/types";
 import {
   type ReviewContext,
@@ -13,6 +20,11 @@ import {
   startReview,
   useReviewRun,
 } from "@/lib/stores/reviews";
+
+const h = vi.hoisted(() => ({
+  /** The text the ignore filter leaves; null keeps the diff whole. */
+  filteredText: null as string | null,
+}));
 
 vi.mock("@/lib/ai/stream", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/stream")>()),
@@ -44,7 +56,7 @@ vi.mock("@/lib/ai/ignore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/ignore")>()),
   aiExcludePatterns: async () => [],
   filterDiffByAiIgnore: async (a: { text: string; files: unknown[] }) => ({
-    text: a.text,
+    text: h.filteredText ?? a.text,
     files: a.files,
     excludedFiles: 0,
   }),
@@ -89,6 +101,7 @@ const TIP = "89abcdef0123456789abcdef0123456789abcdef";
 // Every review reads its commit first: the remote target's from the forge, a
 // local one's from its branch tips.
 beforeEach(() => {
+  h.filteredText = null;
   vi.mocked(forgePrView).mockReset();
   vi.mocked(forgePrView).mockResolvedValue({
     headSha: HEAD,
@@ -182,7 +195,7 @@ const PARTIAL_LINE =
 const BY_PATH_LINE =
   "[diff truncated — Read the full contents of the changed files by absolute path from the repository named at the top of this prompt to review the changes in full. Coverage is your responsibility — read every changed file you can first, and report partial coverage for files you could not read (for example deleted ones) and for changes you cannot reconstruct from the files at the reviewed commit (removed lines, the original text of replaced lines), naming them.]";
 const ON_DISK_LINE =
-  "[diff truncated — Read the omitted or clipped files directly in your working directory and/or pull each file the prompt cut or left out with the `pull_request_diff` tool, passing its path (`get_pull_request` lists the changed files) to review the rest of the changes. Coverage is your responsibility — recover what is missing with these tools first, then report partial coverage for whatever stays unread (their output is capped too), naming it.]";
+  "[diff truncated — Read the omitted or clipped files directly in your working directory and/or pull each file the prompt cut or left out with the `pull_request_diff` tool, passing its path (`get_pull_request` lists the changed files) to review the rest of the changes. Coverage is your responsibility — recover what is missing with these tools first, then report partial coverage for whatever stays unread (their output is capped too), naming it. The diff GitDesktop read for this pull request may itself have been cut at its read limit, so a file past that point is in neither this prompt nor `pull_request_diff`: read it with `read_file` where it still exists, and name the files you could not cover.]";
 
 describe("a truncated diff's coverage line", () => {
   it("tells an agentic Antigravity review to read the changed files by path", async () => {
@@ -270,7 +283,7 @@ describe("a local pull request's truncated diff", () => {
     const note = await localTruncationNote();
     expect(gitMergeBase).toHaveBeenCalledWith("/r", BASE_TIP, TIP);
     expect(note).toContain(
-      `pull the missing ranges with the \`diff_refs\` tool (base \`${FORK}\`, head \`${TIP}\`)`,
+      `pull each file the prompt cut or left out with the \`diff_refs\` tool (base \`${FORK}\`, head \`${TIP}\`), passing its path to review the rest of the changes.`,
     );
     expect(note).not.toContain("pull_request_diff");
   });
@@ -337,6 +350,57 @@ describe("an HTTP review of a local pull request", () => {
       expect(run.error).toBe(REVIEW_HEAD_UNKNOWN);
       expect(buildReviewTools).not.toHaveBeenCalled();
       expect(streamAi).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe("a panel review of a forge diff that may be cut at the read limit", () => {
+  const SHORT_DIFF =
+    "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n";
+  const view = {
+    headSha: HEAD,
+    commits: [],
+    files: [{ path: "f", additions: 1, deletions: 0 }],
+    baseRefName: "main",
+    baseSha: null,
+    url: "",
+  } as unknown as PrDetails;
+  const forgeContext: ReviewContext = {
+    ...context,
+    loadDiff: (at, signal) =>
+      remoteReviewDiff("/r", 7, "origin", view, at, signal),
+  };
+
+  it.each([
+    ["at the read limit", FORGE_DIFF_READ_LIMIT_BYTES, true],
+    ["one byte under where a cut ends", FORGE_DIFF_READ_LIMIT_BYTES - 4, false],
+  ] as const)(
+    "tells the reviewer whether coverage is partial for a forge text %s, though filtering shortened it",
+    async (_, bytes, cut) => {
+      vi.mocked(forgePrView).mockResolvedValue(view);
+      vi.mocked(forgePrDiffAt).mockResolvedValue({
+        diff: SHORT_DIFF + "x".repeat(bytes - SHORT_DIFF.length),
+        headProof: "proven",
+      });
+      h.filteredText = SHORT_DIFF;
+      vi.mocked(streamAi).mockImplementationOnce(async (opts) => {
+        opts.setText("Looks good.");
+      });
+      const { prompt } = await reviewRun("claude-cli", false, forgeContext);
+      // The filtered text reached the prompt, so the budget cut nothing.
+      expect(prompt).not.toContain("x".repeat(100));
+      const run = renderHook(() => useReviewRun(target)).result.current;
+      expect(run.phase).toBe("done");
+      if (cut) {
+        expect(prompt).toContain("[diff truncated");
+        expect(prompt).toContain(
+          "Review what is shown and note that coverage is partial.",
+        );
+        expect(run.truncatedCoverage).toBe(true);
+      } else {
+        expect(prompt).not.toContain("[diff truncated");
+        expect(run.truncatedCoverage).toBe(false);
+      }
     },
   );
 });

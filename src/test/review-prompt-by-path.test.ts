@@ -13,15 +13,19 @@ const FORK = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
 const HEAD = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 
 /** The system and user prompts of a truncated review run with the given agent
- *  capabilities. */
-function truncatedRun(agentic: ReviewPromptInput["agentic"]) {
+ *  capabilities. By default the input says the diff was cut before the prompt
+ *  (`diffTruncated`) and the text itself fits the budget. */
+function truncatedRun(
+  agentic: ReviewPromptInput["agentic"],
+  diff: { diffText?: string; diffTruncated?: boolean } = {},
+) {
   return buildReviewPrompt(
     {
       title: "t",
       body: "",
       commitSubjects: [],
-      diffText: "diff --git a/f b/f\n+x\n",
-      diffTruncated: true,
+      diffText: diff.diffText ?? "diff --git a/f b/f\n+x\n",
+      diffTruncated: diff.diffTruncated ?? true,
       files: [],
       agentic,
     },
@@ -87,7 +91,7 @@ describe("a truncated review's coverage sentence", () => {
       }),
     );
     expect(note).toContain(
-      `Pull the missing ranges with the \`diff_refs\` tool (base \`${FORK}\`, head \`${HEAD}\`) to review the changes in full.`,
+      `Pull each file the prompt cut or left out with the \`diff_refs\` tool (base \`${FORK}\`, head \`${HEAD}\`), passing its path, to review the rest of the changes.`,
     );
     expect(note).toContain(CLOSE_GAP);
     expect(note).not.toContain("pull_request_diff");
@@ -103,7 +107,7 @@ describe("a truncated review's coverage sentence", () => {
       }),
     );
     expect(note).toContain(
-      `Pull the missing ranges with the \`diff_refs\` tool (from \`${FORK}\`, to \`${HEAD}\`) to review the changes in full.`,
+      `Pull each file the prompt cut or left out with the \`diff_refs\` tool (from \`${FORK}\`, to \`${HEAD}\`), passing its path, to review the rest of the changes.`,
     );
     expect(note).toContain(CLOSE_GAP);
     expect(note).not.toContain("pull_request_diff");
@@ -118,7 +122,7 @@ describe("a truncated review's coverage sentence", () => {
       }),
     );
     expect(note).toContain(
-      `Read the omitted or clipped files directly in your working directory and/or pull the missing ranges with the \`diff_refs\` tool (base \`${FORK}\`, head \`${HEAD}\`) to review the changes in full.`,
+      `Read the omitted or clipped files directly in your working directory and/or pull each file the prompt cut or left out with the \`diff_refs\` tool (base \`${FORK}\`, head \`${HEAD}\`), passing its path to review the rest of the changes.`,
     );
     expect(note).toContain(CLOSE_GAP);
   });
@@ -157,8 +161,8 @@ describe("a truncated review's coverage sentence", () => {
     expect(note).not.toContain("pull_request_diff");
   });
 
-  // "To review the changes in full" is the reader's goal, not a claim about the
-  // tool's output, so the check is for the words qualifying a diff.
+  // The note's goal words describe the reader's aim, not the tool's output, so
+  // the check is for the words qualifying a diff.
   it("never calls a local reader's diff_refs output whole, full or complete", () => {
     let checked = 0;
     for (const tools of [
@@ -191,7 +195,7 @@ describe("a truncated review's coverage sentence", () => {
         diffRange: { from: FORK, to: HEAD },
       }).system,
     ).toContain(
-      `rely on \`read_file\`, \`blame\`, \`log\`, and \`diff_refs\` instead; \`diff_refs\` with base \`${FORK}\`, head \`${HEAD}\` returns this review's diff, which the tool cuts when it is large.`,
+      `rely on \`read_file\`, \`blame\`, \`log\`, and \`diff_refs\` instead; \`diff_refs\` with base \`${FORK}\`, head \`${HEAD}\` returns this review's diff up to the tool's size cap; pass \`path\` for one changed file's part of it, up to the same cap.`,
     );
     expect(
       truncatedRun({
@@ -201,7 +205,7 @@ describe("a truncated review's coverage sentence", () => {
         diffRange: { from: FORK, to: HEAD },
       }).system,
     ).toContain(
-      `read the head commit's files and history directly; \`diff_refs\` with from \`${FORK}\`, to \`${HEAD}\` returns this review's diff, which the tool cuts when it is large.`,
+      `read the head commit's files and history directly; \`diff_refs\` with from \`${FORK}\`, to \`${HEAD}\` returns this review's diff up to the tool's size cap; pass \`path\` for one changed file's part of it, up to the same cap.`,
     );
   });
 
@@ -219,6 +223,55 @@ describe("a truncated review's coverage sentence", () => {
     );
     expect(note).toContain(CLOSE_GAP);
     expect(note).not.toContain("diff_refs");
+  });
+});
+
+const FORGE_CUT =
+  " The diff GitDesktop read for this pull request may itself have been cut at its read limit, so a file past that point is in neither this prompt nor `pull_request_diff`: read it with `read_file` where it still exists, and name the files you could not cover.";
+
+/** A diff over every review budget, so the prompt cuts it by itself. */
+const OVER_BUDGET = `diff --git a/f b/f\n${"+x\n".repeat(200_000)}`;
+
+describe("a numbered pull request's diff cut at the forge read limit", () => {
+  const numbered = [
+    ["MCP", { filesOnDisk: false, mcpTools: true, prNumber: "7" }],
+    [
+      "HTTP",
+      { filesOnDisk: false, mcpTools: false, httpTools: true, prNumber: "7" },
+    ],
+    ["files-on-disk", { filesOnDisk: true, mcpTools: true, prNumber: "7" }],
+  ] as const;
+
+  it.each(numbered)(
+    "tells the %s reader that pull_request_diff holds no file past the cut",
+    (_, agentic) => {
+      const note = truncationNote(truncatedPrompt(agentic));
+      expect(note).toContain(`${CLOSE_GAP}${FORGE_CUT}]`);
+    },
+  );
+
+  it.each(numbered)(
+    "leaves it out for the %s reader when only the prompt budget cut the diff",
+    (_, agentic) => {
+      const note = truncationNote(
+        truncatedRun(agentic, { diffText: OVER_BUDGET, diffTruncated: false })
+          .prompt,
+      );
+      expect(note).toContain(`${CLOSE_GAP}]`);
+      expect(note).not.toContain(FORGE_CUT);
+    },
+  );
+
+  it("leaves it out for a local diff_refs reader", () => {
+    const note = truncationNote(
+      truncatedPrompt({
+        filesOnDisk: false,
+        mcpTools: true,
+        diffRange: { from: FORK, to: HEAD },
+      }),
+    );
+    expect(note).toContain(`${CLOSE_GAP}]`);
+    expect(note).not.toContain(FORGE_CUT);
   });
 });
 

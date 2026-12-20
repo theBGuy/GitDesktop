@@ -135,7 +135,8 @@ const REVIEW_DIFF_FILE = "features/pulls/review-diff.ts";
 /** Where the two AI sites' keys drift from the record the view shows, one line
  *  per site (empty when none does). RemotePrView's own diff read and its
  *  `remoteReviewDiff(…)` call pass `shownNumber` beside that record (`prForGen`
- *  aliases `pr`, details.data, for the Edit dialog's hoisted closure);
+ *  aliases `pr`, details.data, for the Edit dialog's hoisted closure), and that
+ *  call forwards the run's abort `signal`, which tsc can't require of a closure;
  *  review-diff.ts keys both of its reads on the number and record it was
  *  handed, the view's target unpinned and the run's pinned target. */
 export function aiSiteDrift(files) {
@@ -166,8 +167,8 @@ export function aiSiteDrift(files) {
     });
   check(
     "RemotePrView remoteReviewDiff",
-    reviewCalls.map((args) => [args[1], args[3]]),
-    [["shownNumber", "pr"]],
+    reviewCalls.map((args) => [args[1], args[3], args[5]]),
+    [["shownNumber", "pr", "signal"]],
   );
   return drift;
 }
@@ -188,7 +189,23 @@ test("control: a review diff keyed on another number fails the pin", () => {
   ]);
   assert.notDeepEqual(swapped, files, "the control changed the view");
   assert.deepEqual(aiSiteDrift(swapped), [
-    'RemotePrView remoteReviewDiff: [["selectedNumber","pr"]]',
+    'RemotePrView remoteReviewDiff: [["selectedNumber","pr","signal"]]',
+  ]);
+});
+
+test("control: a review diff that drops the abort signal fails the pin", () => {
+  const dropped = files.map(([file, text]) => [
+    file,
+    file.endsWith(VIEW_FILE)
+      ? text.replace(
+          "remoteReviewDiff(repoPath, shownNumber, lens, pr, at, signal)",
+          "remoteReviewDiff(repoPath, shownNumber, lens, pr, at)",
+        )
+      : text,
+  ]);
+  assert.notDeepEqual(dropped, files, "the control changed the view");
+  assert.deepEqual(aiSiteDrift(dropped), [
+    'RemotePrView remoteReviewDiff: [["shownNumber","pr",null]]',
   ]);
 });
 
