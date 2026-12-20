@@ -155,8 +155,7 @@ const VIEW_COPY: Record<StashesView, { title: string; description: string }> = {
 /** Which list the inner file browser was opened from. Both kinds read the stash
  *  commit by its sha, never a live stash's `stash@{N}` slot, which shifts. */
 type FileSource =
-  | { kind: "stash"; sha: string }
-  | { kind: "orphaned"; sha: string };
+  { kind: "stash"; sha: string } | { kind: "orphaned"; sha: string };
 
 /** Apply and pop differ only in what becomes of the stash afterward. The pop
  *  wording is kept in step BY HAND with the branch menu's "Pop latest stash"

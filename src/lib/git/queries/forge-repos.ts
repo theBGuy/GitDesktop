@@ -177,11 +177,7 @@ export const myWorkReviewsKey = (
  *  outcome for the current page (the page is refetching, or the provider has
  *  no review read). */
 export type MyWorkReviewsPhase =
-  | "none"
-  | "checking"
-  | "offline"
-  | "landed"
-  | "failed";
+  "none" | "checking" | "offline" | "landed" | "failed";
 
 /** Which providers have a review read after their page read. */
 const HAS_REVIEWS_READ: Record<ForgeProvider, boolean> = {

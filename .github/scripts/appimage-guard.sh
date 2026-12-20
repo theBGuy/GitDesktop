@@ -2,8 +2,8 @@
 # Run from the repo root. Reject bundled libwayland-client and $APPDIR-derived
 # variables that the startup scripts or the launcher binary set outside the
 # `allowed` list below (exactly the union of agent.rs's child-env tables).
-# Check the pinned linuxdeploy, bundled AppRun, and cached AppImage plugin;
-# CI requires their pin exports.
+# Check the bundled AppRun and the cached and executed copies of linuxdeploy
+# and the AppImage plugin. CI requires their pin exports.
 # Check the pinned runtime input; CI also requires its pin exports.
 set -euo pipefail
 
@@ -17,6 +17,16 @@ cp "$appimage" "$workdir/app.AppImage"
 chmod +x "$workdir/app.AppImage"
 # --appimage-extract avoids FUSE, which GitHub runners don't provide.
 (cd "$workdir" && ./app.AppImage --appimage-extract >/dev/null)
+[ -f "$workdir/squashfs-root/AppRun" ] && [ -r "$workdir/squashfs-root/AppRun" ] &&
+  [ -x "$workdir/squashfs-root/AppRun" ] || {
+  echo "FAIL: the bundle has no readable, executable AppRun entry point"
+  exit 1
+}
+wrapped="$workdir/squashfs-root/AppRun.wrapped"
+[ ! -e "$wrapped" ] && [ ! -L "$wrapped" ] || { [ -f "$wrapped" ] && [ -x "$wrapped" ]; } || {
+  echo "FAIL: the bundle's AppRun.wrapped launcher is not an executable file"
+  exit 1
+}
 # Match any soname: a bundled copy breaks EGL wherever it is placed.
 found=$(find "$workdir/squashfs-root" -name 'libwayland-client.so*' -print -quit)
 if [ -n "$found" ]; then
@@ -26,26 +36,65 @@ fi
 echo "OK: $(basename "$appimage") does not bundle libwayland-client"
 # A CLI bump that renames a cached tool, or a moved tool directory, silently
 # bypasses the seed. The pins must match the executed tool and bundled launcher.
-if [ -n "${GD_LINUXDEPLOY_PIN:-}" ]; then
-  cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
-  linuxdeploy_files=()
-  for tool in "$cache_dir"/linuxdeploy-*.AppImage; do
-    [ -f "$tool" ] || continue
+tools_dir="src-tauri/target/release/bundle/appimage/tools"
+require_linuxdeploy_entry() {
+  local dir=$1 suffix=$2 expected=$3 tool
+  local entries=()
+  for tool in "$dir"/linuxdeploy-*"$suffix"; do
+    [ -e "$tool" ] || [ -L "$tool" ] || continue
     case "${tool##*/}" in linuxdeploy-plugin-*) continue ;; esac
-    linuxdeploy_files+=("${tool##*/}")
+    entries+=("${tool##*/}")
   done
-  if [ "${#linuxdeploy_files[@]}" -ne 1 ] || [ "${linuxdeploy_files[0]}" != "$GD_LINUXDEPLOY_PIN" ]; then
-    echo "FAIL: the bundler used a linuxdeploy other than the pinned $GD_LINUXDEPLOY_PIN:"
-    if [ "${#linuxdeploy_files[@]}" -eq 0 ]; then
+  if [ "${#entries[@]}" -ne 1 ] || [ "${entries[0]}" != "$expected" ]; then
+    echo "FAIL: expected only $expected in $dir; found:"
+    if [ "${#entries[@]}" -eq 0 ]; then
       echo "none"
     else
-      printf '%s\n' "${linuxdeploy_files[@]}"
+      printf '%s\n' "${entries[@]}"
     fi
     exit 1
   fi
-  if ! linuxdeploy_marker=$(od -An -tx1 -j8 -N3 "$cache_dir/$GD_LINUXDEPLOY_PIN" | awk '{$1=$1; print}') \
+}
+
+require_pinned_hash() {
+  local file=$1 expected=$2 hash
+  if [ ! -f "$file" ] || ! hash=$(sha256sum "$file" 2>/dev/null); then
+    echo "FAIL: missing or unreadable pinned tool $file"
+    exit 1
+  fi
+  hash="${hash%% *}"
+  if [ "$hash" != "$expected" ]; then
+    echo "FAIL: expected SHA256 $expected for $file; found $hash"
+    exit 1
+  fi
+}
+
+if [ -n "${GD_LINUXDEPLOY_PIN:-}" ]; then
+  if [ -z "${GD_LINUXDEPLOY_SHA256:-}" ]; then
+    echo "FAIL: GD_LINUXDEPLOY_PIN=$GD_LINUXDEPLOY_PIN without GD_LINUXDEPLOY_SHA256"
+    exit 1
+  fi
+  cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
+  linuxdeploy_dir="${GD_LINUXDEPLOY_PIN%.AppImage}"
+  require_linuxdeploy_entry "$cache_dir" "" "$linuxdeploy_dir"
+  cached="$cache_dir/$linuxdeploy_dir/$GD_LINUXDEPLOY_PIN"
+  require_pinned_hash "$cached" "$GD_LINUXDEPLOY_SHA256"
+  require_linuxdeploy_entry "$tools_dir" ".AppImage" "$GD_LINUXDEPLOY_PIN"
+  executed="$tools_dir/$GD_LINUXDEPLOY_PIN"
+  if [ ! -f "$executed" ] \
+    || ! linuxdeploy_marker=$(od -An -tx1 -j8 -N3 "$executed" | awk '{$1=$1; print}') \
     || [ "$linuxdeploy_marker" != "00 00 00" ]; then
-    echo "FAIL: the bundler did not run the pinned $GD_LINUXDEPLOY_PIN"
+    echo "FAIL: expected 00 00 00 at offset 8 in $executed; found ${linuxdeploy_marker:-none}"
+    exit 1
+  fi
+  reference="$workdir/$GD_LINUXDEPLOY_PIN"
+  if ! cp "$cached" "$reference" \
+    || ! dd if=/dev/zero of="$reference" bs=1 count=3 seek=8 conv=notrunc status=none; then
+    echo "FAIL: could not create the patched reference from $cached"
+    exit 1
+  fi
+  if ! cmp "$reference" "$executed"; then
+    echo "FAIL: $executed does not match the pinned $cached with bytes 8-10 zeroed"
     exit 1
   fi
   echo "OK: the bundler ran the pinned $GD_LINUXDEPLOY_PIN"
@@ -71,16 +120,15 @@ elif [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   exit 1
 fi
 
-# The plugin is not dd-patched: its cached bytes must still match the seed.
-if [ -n "${GD_PLUGIN_APPIMAGE_SHA256:-}" ]; then
-  cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
-  plugin_files=()
-  for tool in "$cache_dir"/linuxdeploy-plugin-appimage*; do
+require_appimage_plugin_entry() {
+  local dir=$1 expected=$2 tool
+  local plugin_files=()
+  for tool in "$dir"/linuxdeploy-plugin-appimage*; do
     [ -e "$tool" ] || [ -L "$tool" ] || continue
     plugin_files+=("${tool##*/}")
   done
-  if [ "${#plugin_files[@]}" -ne 1 ] || [ "${plugin_files[0]}" != "linuxdeploy-plugin-appimage.AppImage" ]; then
-    echo "FAIL: expected only the pinned linuxdeploy-plugin-appimage.AppImage; found:"
+  if [ "${#plugin_files[@]}" -ne 1 ] || [ "${plugin_files[0]}" != "$expected" ]; then
+    echo "FAIL: expected only $expected in $dir; found:"
     if [ "${#plugin_files[@]}" -eq 0 ]; then
       echo "none"
     else
@@ -88,15 +136,18 @@ if [ -n "${GD_PLUGIN_APPIMAGE_SHA256:-}" ]; then
     fi
     exit 1
   fi
-  plugin="$cache_dir/linuxdeploy-plugin-appimage.AppImage"
-  plugin_hash=$(sha256sum "$plugin" 2>/dev/null) || plugin_hash=none
-  plugin_hash="${plugin_hash%% *}"
-  if [ "$plugin_hash" != "$GD_PLUGIN_APPIMAGE_SHA256" ]; then
-    echo "FAIL: the cached AppImage plugin is not the pinned build"
-    echo "$plugin_hash"
-    exit 1
-  fi
-  echo "OK: the cached AppImage plugin is the pinned build"
+}
+
+# The plugin is not dd-patched: its cached and executed bytes must still match the seed.
+if [ -n "${GD_PLUGIN_APPIMAGE_SHA256:-}" ]; then
+  cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
+  plugin_dir="linuxdeploy-plugin-appimage-x86_64"
+  require_appimage_plugin_entry "$cache_dir" "$plugin_dir"
+  plugin="linuxdeploy-plugin-appimage.AppImage"
+  require_pinned_hash "$cache_dir/$plugin_dir/$plugin" "$GD_PLUGIN_APPIMAGE_SHA256"
+  require_appimage_plugin_entry "$tools_dir" "$plugin"
+  require_pinned_hash "$tools_dir/$plugin" "$GD_PLUGIN_APPIMAGE_SHA256"
+  echo "OK: the cached and executed AppImage plugin copies match the pinned build"
 elif [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   echo "FAIL: the pin-linuxdeploy action did not export GD_PLUGIN_APPIMAGE_SHA256"
   exit 1
@@ -142,8 +193,11 @@ for script in "$workdir"/squashfs-root/AppRun "$workdir"/squashfs-root/apprun-ho
   [ -f "$script" ] || continue
   scripts=$((scripts + 1))
   # -I so a binary AppRun yields no matches instead of "Binary file matches".
-  exported=$(grep -IE '^[[:space:]]*export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*=.*\$\{?APPDIR' "$script" \
-    | sed -E 's/^[[:space:]]*export[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)=.*/\1/' || true)
+  if ! exported=$( { grep -IE '^[[:space:]]*export[[:space:]]+[A-Za-z_][A-Za-z0-9_]*=.*\$\{?APPDIR' "$script" || [ $? -eq 1 ]; } \
+    | sed -E 's/^[[:space:]]*export[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)=.*/\1/'); then
+    echo "FAIL: cannot read $script"
+    exit 1
+  fi
   for name in $exported; do
     case "$allowed" in
       *" $name "*) ;;

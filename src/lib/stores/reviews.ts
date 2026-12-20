@@ -102,12 +102,7 @@ export interface ReviewTarget {
 }
 
 export type ReviewPhase =
-  | "idle"
-  | "queued"
-  | "running"
-  | "done"
-  | "error"
-  | "cancelled";
+  "idle" | "queued" | "running" | "done" | "error" | "cancelled";
 
 /** State of one review run, keyed by repo + PR in the store. */
 export interface ReviewEntry {

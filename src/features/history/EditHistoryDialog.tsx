@@ -169,12 +169,7 @@ const END_REASON: Record<ChronoEnd, string> = {
 /** Why a row's date button is held. `busy` keeps an open editor rendered and
  *  inert; every other hold renders no editor (a draft survives and returns). */
 type DateHold =
-  | "busy"
-  | "loading"
-  | "failed"
-  | "unreadable"
-  | "fold"
-  | "dropped";
+  "busy" | "loading" | "failed" | "unreadable" | "fold" | "dropped";
 const DATE_HOLD_REASON: Record<DateHold, string> = {
   busy: BUSY_REASON,
   loading: "Loading dates…",

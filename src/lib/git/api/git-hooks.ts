@@ -44,8 +44,7 @@ export const gitHookSetEnabled = (
 /** What a delete did. With `expectedManaged` given, a hook whose managed state
  *  no longer matches it is left in place and its current state comes back. */
 export type HookDeleteOutcome =
-  | { status: "deleted" }
-  | { status: "managedChanged"; managed: boolean };
+  { status: "deleted" } | { status: "managedChanged"; managed: boolean };
 
 export const gitHookDelete = (
   repoPath: string,

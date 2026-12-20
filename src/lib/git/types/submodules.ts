@@ -45,11 +45,7 @@ export interface SubmoduleRemoveOutcome {
  *  `.git` (`notInitialized`), nothing (`missing`), a file (`replaced`), or a
  *  repository whose status read failed (`unreadable`). */
 export type SubmoduleCheckout =
-  | "ok"
-  | "notInitialized"
-  | "missing"
-  | "replaced"
-  | "unreadable";
+  "ok" | "notInitialized" | "missing" | "replaced" | "unreadable";
 
 export interface SubmoduleCommit {
   sha: string;
@@ -262,9 +258,7 @@ export interface SubmoduleFetchResult {
 }
 
 export type SubmodulePickUnstaged =
-  | "pointerMoved"
-  | "stageFailed"
-  | "stageUnconfirmed";
+  "pointerMoved" | "stageFailed" | "stageUnconfirmed";
 
 export type SubmodulePickOutcome =
   | {

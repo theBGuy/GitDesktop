@@ -108,10 +108,7 @@ export const repairWorktrees = (repoPath: string) =>
  *  (`sparedMoved`), or its tip couldn't be read or git refused the delete
  *  (`sparedUnreadable`). `notRequested`: no branch passed, or already gone. */
 export type BranchCleanup =
-  | "deleted"
-  | "sparedMoved"
-  | "sparedUnreadable"
-  | "notRequested";
+  "deleted" | "sparedMoved" | "sparedUnreadable" | "notRequested";
 
 /** Mirrors `WorktreeRemoveOutcome` in `src-tauri/src/git/worktree.rs`. */
 export interface WorktreeRemoveOutcome {

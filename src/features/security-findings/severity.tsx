@@ -13,12 +13,7 @@ import { cn } from "@/lib/utils";
  *  missing or unrecognized value falls into (repo advisories may carry no
  *  severity at all). No GitHub surface reports `info`. */
 export type SeverityLevel =
-  | "critical"
-  | "high"
-  | "medium"
-  | "low"
-  | "info"
-  | "unknown";
+  "critical" | "high" | "medium" | "low" | "info" | "unknown";
 
 /** Severity tone, via the app's semantic tokens. Critical and high share the
  *  destructive tone and are told apart by icon weight + label, never by color;
@@ -241,12 +236,7 @@ export function ValidityChip({ validity }: { validity: string | null }) {
  *  maintainability call by a linter, not a security severity, so it is never
  *  relabeled "Critical" — only *ranked* alongside them. */
 export type CqLevel =
-  | "blocker"
-  | "critical"
-  | "major"
-  | "minor"
-  | "info"
-  | "unknown";
+  "blocker" | "critical" | "major" | "minor" | "info" | "unknown";
 
 const CQ_LABEL: Record<CqLevel, string> = {
   blocker: "Blocker",

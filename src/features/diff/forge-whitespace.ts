@@ -10,10 +10,7 @@ import { hunksMatchContent } from "./hunk-match.ts";
 
 /** Why one file keeps showing whitespace changes while the setting hides them. */
 export type WhitespaceShownKind =
-  | "incomparable"
-  | "tooLarge"
-  | "mismatch"
-  | "offline";
+  "incomparable" | "tooLarge" | "mismatch" | "offline";
 
 export const WHITESPACE_SHOWN_REASON: Record<WhitespaceShownKind, string> = {
   incomparable: "its two versions couldn't be compared",

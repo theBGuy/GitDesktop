@@ -49,12 +49,7 @@ import {
  *  hand off, a destination outside the repository (`//host`), or a
  *  repository-relative path on a body with no forge to resolve it against. */
 export type InertVariant =
-  | "empty"
-  | "fragment"
-  | "scheme"
-  | "external"
-  | "notRepoPath"
-  | "repoNoForge";
+  "empty" | "fragment" | "scheme" | "external" | "notRepoPath" | "repoNoForge";
 
 /** What an anchor in a rendered body opens a card for: a forge reference that
  *  fully validated against the emitting renderer's grammar (what the click

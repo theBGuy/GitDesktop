@@ -38,8 +38,7 @@ export interface ConflictBlock {
 }
 
 export type Segment =
-  | { kind: "context"; text: string }
-  | ({ kind: "conflict" } & ConflictBlock);
+  { kind: "context"; text: string } | ({ kind: "conflict" } & ConflictBlock);
 
 /** Which side(s) to keep when resolving a conflict block. */
 export type ConflictChoice = "current" | "incoming" | "both";

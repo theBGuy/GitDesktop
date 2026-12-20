@@ -8,12 +8,7 @@ import type { CommitDate, RewriteStep } from "@/lib/git/types";
  * contents, **drop** removes it.
  */
 export type RowAction =
-  | "pick"
-  | "reword"
-  | "squash"
-  | "fixup"
-  | "edit"
-  | "drop";
+  "pick" | "reword" | "squash" | "fixup" | "edit" | "drop";
 
 export interface EditRow {
   hash: string;
