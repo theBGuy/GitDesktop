@@ -93,12 +93,20 @@ Changes to be committed:
 	new file:   frostdates.py
 ```
 
+That list is what your first commit will hold, and the push sends it to the
+server. If one of the files holds a password or a key, as a `.env` often does,
+take it out before you commit: run `git rm --cached .env`, with that file's
+name, add the name to a `.gitignore`, and run `git add .gitignore`.
+
 If your commit stopped for a different reason, its own message says which:
 
 - "nothing added to commit but untracked files present": run `git add .`
-  first. `git commit -am` skips files Git hasn't seen before.
-- "nothing to commit": the project has no files yet, or only empty folders,
-  which Git doesn't record. Add a file.
+  first, then check the list in `git status` for passwords and keys, as above.
+  `git commit -am` skips files Git hasn't seen before.
+- "nothing to commit": the project has no files Git can record. It's empty,
+  has only empty folders, or a `.gitignore` excludes everything in it. Add
+  a file, or take out the rule that excludes yours, then run `git add .` and
+  check the list the same way.
 - "Aborting commit due to empty commit message": give it one,
   as in `git commit -m "First commit"`.
 - Text that isn't Git's own usually comes from a pre-commit hook.
@@ -128,9 +136,11 @@ This commit worked, and the push still fails.
 ## `main` or `master`
 
 The commit's own output names the branch it landed on:
-`[master (root-commit) 3d53d2c]`. The instructions push `main`, and the only
-branch in this repository is `master`. If the repository on the server is
-empty, or already has a `main`, rename yours and push again:
+`[master (root-commit) 3d53d2c]`. The instructions push `main`, and the
+only branch in this repository is `master`. `git ls-remote origin` lists
+the server's branches as `refs/heads/` and a name, and prints nothing for
+an empty repository. If the server is empty, or already has a `main`, rename
+yours and push again:
 
 ```sh
 $ git branch -m main
@@ -145,26 +155,26 @@ branch 'main' set up to track 'origin/main'.
 If the server has a `master` and no `main`, keep your branch's name and
 push that: `git push -u origin master`.
 
-It also happens the other way round: you're on `main`, and the instructions push
+It also happens the other way around: you're on `main`, and the instructions push
 `master`. If the server has a `master` and no `main`, run `git branch -m master`
 and push again. Otherwise, push the name you have with `git push -u origin main`.
 
 A push that now comes back `[rejected]` with "fetch first" is a different
-problem. The server has a commit you don't, often a README the host added
-when you created the repository. `git pull --rebase origin main` (or `master`,
-if that's what you pushed) puts your commits on top of it, and then the same
-push works. If both sides have a `README.md`, the pull stops on a conflict.
-Edit the file down to one version and run `git add README.md`, and do the same
-for any other file Git lists. Then run `git rebase --continue` and save the
-commit message it opens. If it stops again at a later commit, repeat those
-steps. Once Git says "Successfully rebased", run that push again.
+problem. The server has a commit you don't, often a README the host added when
+you created the repository. `git pull --rebase origin main` (or `master`, if
+that's what you pushed) puts your commits on top of it, and then the same push
+works. If both sides have a `README.md` and they differ, the pull stops on a
+conflict. Edit the file down to one version and run `git add README.md`, and
+do the same for any other file Git lists. Then run `git rebase --continue`
+and save the commit message it opens. If it stops again at a later commit,
+repeat those steps. Once Git says "Successfully rebased", run that push again.
 
 You'll also see `git push -u origin master:main` suggested. In a push, the name
 before the colon is yours and the one after it is the server's (in a fetch,
 [the sides are swapped](/blog/update-a-branch-without-checking-it-out/)).
-That push works, but a plain `git push` afterward stops with "The upstream
-branch of your current branch does not match the name of your current branch".
-Renaming the branch with `git branch -m main` clears that up.
+That push works, but by default a plain `git push` afterward stops with "The
+upstream branch of your current branch does not match the name of your current
+branch". Renaming the branch with `git branch -m main` clears that up.
 
 The name you start with depends on who packaged your Git. Git's own default
 is still `master`, and Git for Windows keeps that unless you pick another name
@@ -207,8 +217,8 @@ use that name here and below):
 What you get is the latest commit on `main`, which may be newer than the
 tag, so build the release itself in a job that checks out the tag. If
 `git push origin main` then fails on permissions, look at the job's token.
-In a new personal repository it's read-only by default, and `contents: write`
-under `permissions:` in the workflow changes that.
+In a new personal repository it's read-only by default. Put `contents: write`
+under `permissions:` in the job that pushes, and the other jobs stay read-only.
 
 GitLab's runner checks out a detached HEAD every time, even in a pipeline
 for `main`. There the push is `git push origin HEAD:main`, which sends the
@@ -240,11 +250,15 @@ set `fetch-depth: 0` on GitHub, or `GIT_DEPTH: 0` under `variables:` on GitLab.
 `dev`, that's `git push -u origin dev`. Capitals count, so `Main` and `main`
 are different names.
 
-A teammate's branch isn't in your list until you make a local branch
-from it. Run `git fetch origin`, and it shows up in `git branch -a` as
-`remotes/origin/teammate`. Then `git switch --track origin/teammate` makes
-the local branch. If you're pushing a tag you haven't made yet, make it first:
-`git tag v1.2.0` puts it on the commit you're on.
+A teammate's branch isn't one of yours until you make a local branch from it.
+If you cloned with `--depth 1`, your copy only follows one branch, so first run
+`git remote set-branches --add origin teammate`. Then run `git fetch origin`,
+and the branch shows up in `git branch -a` as `remotes/origin/teammate`.
+`git switch --track origin/teammate` makes the local branch from it. It starts
+with your teammate's commits, and any you made on another branch stay there.
+
+If you're pushing a tag you haven't made yet, make it first: `git tag v1.2.0`
+puts it on the commit you're on.
 
 ## When the name matches more than one
 
@@ -271,15 +285,18 @@ repositories start with:
 git config --global init.defaultBranch main
 ```
 
-After the first commit, `git push -u origin HEAD` pushes the branch you're on
-under its own name, so there's nothing to mistype. `HEAD` is Git's word for
-where you are now.
+After the first commit, `git push -u origin HEAD` pushes the branch you're
+on under its own name, so there's nothing to mistype. `HEAD` is Git's word
+for where you are now. That push doesn't check which names the server has,
+so if you're on `master` and the server uses `main`, or the other way around,
+[fix that first](#main-or-master).
 
-In a repository with an `origin`, [GitDesktop](/features/)'s **Publish branch**
-button does the same for a branch's first push. Before the first commit it's
-disabled and says why: "Publish branch — main has no commits yet; make your
-first commit to publish it". Your name, email and default branch name are on
-the **Git** page of its settings, which saves them to your global Git config.
+In a repository with an `origin`, [GitDesktop](/features/)'s **Publish
+branch** button makes the same push the first time, so check the name there
+too. Before the first commit it's disabled and says why: "Publish branch —
+main has no commits yet; make your first commit to publish it". Your name,
+email and default branch name are on the **Git** page of its settings, which
+saves them to your global Git config.
 
 Git can only push a name it can find on your side.
 
