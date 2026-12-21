@@ -346,7 +346,13 @@ const REFSPEC_ALLOWLIST = [
   },
   {
     file: "git/branches/refs.rs",
-    fn: "branch_first_rev_keeps_a_full_object_id",
+    fn: "full_id_branch_names_read_branch_first_or_pinned",
+    rationale:
+      "#[cfg(test)] fixture — update-ref targets in a temp repo, named with the commit id that repo's rev-parse printed and that id with its last digit changed",
+  },
+  {
+    file: "git/branches/refs.rs",
+    fn: "merge_takes_a_full_id_named_branch_shadowed_by_a_tag",
     rationale:
       "#[cfg(test)] fixture — update-ref targets in a temp repo, named with the commit id that repo's rev-parse printed",
   },

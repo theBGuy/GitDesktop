@@ -2491,7 +2491,7 @@ mod tests {
             serde_json::from_str(include_str!("pr_diff_path_cases.json"))
                 .expect("case file parses");
         let cuts = cases["cuts"].as_array().expect("cuts");
-        assert_eq!(cuts.len(), 18);
+        assert_eq!(cuts.len(), 21);
         for cut in cuts {
             let lines: Vec<&str> = cut["diff"]
                 .as_array()

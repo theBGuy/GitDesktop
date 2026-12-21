@@ -13,6 +13,7 @@ import {
 import {
   DIFF_SECTION_BOUNDARY,
   resolveRequestedPath,
+  sectionNames,
   strictSectionNames,
 } from "@/lib/git/diff-split";
 import type { CommitSummary } from "@/lib/git/types";
@@ -134,6 +135,8 @@ const PR_DIFF_PATH_MISSING_CUT =
   "No section of the diff GitDesktop read for this pull request names {path}, but that diff reached GitDesktop's 2,000,000-byte read limit, so the file's changes may lie past where it was cut. get_pull_request lists the changed files.";
 const PR_DIFF_PATH_CUT_TAIL =
   "\n\nThis file's part ends the diff GitDesktop read, which reached its 2,000,000-byte read limit, so it may be cut short.";
+const PR_DIFF_PATH_CUT_HEADER_TAIL =
+  "\n\nThe diff GitDesktop read reached its 2,000,000-byte read limit and was cut inside a later file's header, so more of this file's changes may lie past where it was cut.";
 
 /** An empty `path`, or one of only space, TAB, LF, CR, VT and FF. Spelled out,
  *  never `trim()`: each language's trim strips a different set, and
@@ -165,8 +168,9 @@ export function prDiffFileSections(diff: string, path: string): string[] {
 }
 
 /** `pull_request_diff`'s answer for a non-refused `path`. A diff that reached
- *  the read limit hedges: a miss may lie past the cut, and a matched final part
- *  may be cut short (the backends drop their cut flag). KEEP IN SYNC with
+ *  the read limit hedges: a miss may lie past the cut, a matched final part
+ *  may be cut short, and a final part that names nothing may hide more of the
+ *  matched file (the backends drop their cut flag). KEEP IN SYNC with
  *  `pr_diff_for_path` in read_forge.rs. */
 export function prDiffForPath(diff: string, path: string): string {
   const reachedLimit = reachedForgeReadLimit(diff);
@@ -182,8 +186,11 @@ export function prDiffForPath(diff: string, path: string): string {
   }
   const sections = selection.map((i) => parts[i]);
   const text = UNTRUSTED_PREFIX + capHead(sections.join(""), FORGE_DIFF_CAP);
-  return reachedLimit && last === parts.length - 1
-    ? text + PR_DIFF_PATH_CUT_TAIL
+  if (!reachedLimit) return text;
+  if (last === parts.length - 1) return text + PR_DIFF_PATH_CUT_TAIL;
+  const final = sectionNames(parts[parts.length - 1]);
+  return final.file === undefined && final.old === undefined
+    ? text + PR_DIFF_PATH_CUT_HEADER_TAIL
     : text;
 }
 

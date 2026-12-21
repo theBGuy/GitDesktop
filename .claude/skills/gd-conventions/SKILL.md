@@ -2160,9 +2160,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   at the backends' read limit is decided in one TypeScript place,
   `reachedForgeReadLimit` beside `FORGE_DIFF_READ_LIMIT_BYTES`
   (`src/lib/ai/forge-diff-limit.ts`, KEEP IN SYNC with read_forge.rs's const
-  and the `reached_limit` check in `pr_diff_for_path`): a forge diff's
-  `truncated` flag and the review tools' read-limit notes read it, never an
-  inline byte count.
+  and the `reached_limit` check in `pr_diff_for_path`): the review tools'
+  read-limit notes read it, never an inline byte count.
 - **PR diff by file** — both `pull_request_diff` tools (the HTTP one in
   `src/lib/ai/review-tools.ts`, the MCP one in
   `src-tauri/src/mcp_server/read_forge.rs`) take an optional `path` and return
@@ -2180,16 +2179,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   a cut header leaves the fragment no name, so it gets no file row and no
   lookup match, and the budgeters label it by its header line. With no
   complete destination line, a complete `rename from` / `copy from` line
-  fixes where the header's a-side field ends; without one, a bare header
-  with several ` b/` candidates names no file when a complete line shows a
-  rename or copy (which never keeps its name, so the equal-name split is no
-  answer either) or when the header is the section's only complete line
-  (the cut may have taken the `similarity index` line that would show
-  one) or, lacking an equal-name split, only `old mode` / `new mode` lines
-  follow it (git writes a rename's mode lines before its similarity
-  line, and only a rename or copy has differing names; with the split,
-  those lines are also a whole pure mode change, which keeps the split),
-  since any choice of separator there would be a guess. Both splitters
+  fixes where the header's a-side field ends, else a complete `---` line's
+  name does (cut at its first TAB; `/dev/null` fixes nothing); without
+  either, a bare header with several space-led `b/` candidates names no file
+  when a complete line shows a rename or copy (which never keeps its name,
+  so the equal-name split is no answer either) or when the header is the
+  section's only complete line (the cut may have taken the `similarity index`
+  line that would show one) or, lacking an equal-name split, only `old mode`
+  / `new mode` lines follow it (git writes a rename's mode lines before its
+  similarity line, and only a rename or copy has differing names; with the
+  split, those lines are also a whole pure mode change, which keeps the
+  split), since any choice of separator there would be a guess. Both splitters
   (`splitIntoFileSections` / `split_into_file_sections`) read those
   names once and carry the label built from them (`nameLabel` / `name_label`;
   `markerLabel` / `marker_label` is the same label for a whole section) into
@@ -2502,7 +2502,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   range, a `^{commit}` peel, a rev-taking argv, a `fetch` refspec source) bare:
   gitrevisions resolves a same-named tag first. Resolve it via
   `git::branches::branch_first_rev` (once per side for a pair; inside
-  compare.rs, `local_branch_revs`) or read the tip sha via
+  compare.rs, `local_branch_revs`, whose `pinned_or_branch_rev` keeps a full
+  commit id the object for review diffs' pinned ids) or read the tip sha via
   `git::branches::branch_tip_sha`; frontend composes pass `refs/heads/…` /
   `refs/remotes/…` as the rev and keep the short name for display.
   `<branch>@{upstream}` stays bare — git looks that name up as a branch and

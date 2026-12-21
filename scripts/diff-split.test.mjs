@@ -2540,7 +2540,7 @@ const CUTS = JSON.parse(
 ).cuts;
 
 test("a cut final line names no file row and keys no section", () => {
-  assert.equal(CUTS.length, 18);
+  assert.equal(CUTS.length, 21);
   for (const cut of CUTS) {
     const text = cut.diff.join("\n");
     const files = cut.sections.flatMap((row) => row.file ?? []);

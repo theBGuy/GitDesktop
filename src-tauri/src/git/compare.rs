@@ -31,13 +31,14 @@ fn validate_ref(name: &str) -> AppResult<()> {
 }
 
 /// `base`/`compare` for the surfaces whose callers name LOCAL BRANCHES (the Compare
-/// tab, local PRs, the changes panel's count): each local branch is read by its full
-/// ref, never a same-named tag; remote-tracking refs and shas pass through. Not used
-/// by `git_branch_ahead`, which release notes also hand TAGS.
+/// tab, local PRs, the changes panel's count) or pinned commit ids (review diffs):
+/// each local branch is read by its full ref, never a same-named tag, and a full id
+/// stays the object; remote-tracking refs and shas pass through. Not used by
+/// `git_branch_ahead`, which release notes also hand TAGS.
 async fn local_branch_revs(repo_path: &str, base: &str, compare: &str) -> (String, String) {
     (
-        crate::git::branches::branch_first_rev(repo_path, base).await,
-        crate::git::branches::branch_first_rev(repo_path, compare).await,
+        crate::git::branches::pinned_or_branch_rev(repo_path, base).await,
+        crate::git::branches::pinned_or_branch_rev(repo_path, compare).await,
     )
 }
 
@@ -318,7 +319,7 @@ pub async fn git_merge_base(
 pub enum DeltaReason {
     /// `from..to` is a clean append; `text`/`files` carry the delta.
     Ok,
-    /// One or both refs aren't local objects (e.g. a remote SHA never fetched).
+    /// One or both refs name no local commit (e.g. a remote SHA never fetched).
     Missing,
     /// `from` is not an ancestor of `to` — branch was rebased / force-pushed.
     Rewritten,
@@ -444,11 +445,22 @@ thread_local! {
     /// can move a ref between its reads.
     static AFTER_SELECTION_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Run once after [`git_diff_between_refs`] pins its endpoints on this thread, so
+    /// a test can move a ref before the ancestry read.
+    static AFTER_ENDPOINTS_PINNED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 fn run_after_selection_read() {
     if let Some(hook) = AFTER_SELECTION_READ.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn run_after_endpoints_pinned() {
+    if let Some(hook) = AFTER_ENDPOINTS_PINNED.with(|slot| slot.borrow_mut().take()) {
         hook();
     }
 }
@@ -681,6 +693,14 @@ pub async fn git_diff_between_refs(
             return Ok(empty_delta(false, DeltaReason::Missing));
         }
     }
+    // Every later read takes these commit ids, so a ref a fetch or push moves meanwhile
+    // can't pair one history's verdict with another's diff.
+    let Some(ids) = commit_ids(&repo_path, &[from_ref.as_str(), to_ref.as_str()]).await? else {
+        return Ok(empty_delta(false, DeltaReason::Missing));
+    };
+    let (from_id, to_id) = (ids[0].as_str(), ids[1].as_str());
+    #[cfg(test)]
+    run_after_endpoints_pinned();
 
     // 2. Ancestry — exit 0 = ancestor (clean append), 1 = not (rebase/force-push),
     //    anything else (e.g. 128 on a shallow clone) = couldn't determine. Only a
@@ -688,7 +708,7 @@ pub async fn git_diff_between_refs(
     //    "rewritten" and "indeterminate" are distinct.
     let anc = run_git_raw(
         Some(&repo_path),
-        &["merge-base", "--is-ancestor", &from_ref, &to_ref],
+        &["merge-base", "--is-ancestor", from_id, to_id],
         DEFAULT_TIMEOUT,
     )
     .await?;
@@ -699,12 +719,11 @@ pub async fn git_diff_between_refs(
     }
 
     // 3. The delta itself — two-dot, so genuinely "what changed from..to".
-    let range = format!("{from_ref}..{to_ref}");
+    let range = format!("{from_id}..{to_id}");
     let cap = max_bytes.unwrap_or(1_000_000);
     if let Some(path) = path.as_deref() {
-        // `diff A..B` is `diff A B`; the path reads take single revisions to pin.
-        let stdout =
-            refs_path_diff(&repo_path, &[from_ref.as_str(), to_ref.as_str()], path).await?;
+        // `diff A..B` is `diff A B`; the path reads take single revisions.
+        let stdout = refs_path_diff(&repo_path, &[from_id, to_id], path).await?;
         let (text, truncated) =
             truncate_at_char_boundary(String::from_utf8_lossy(&stdout).into_owned(), cap);
         return Ok(DeltaDiff {
@@ -3879,6 +3898,63 @@ mod tests {
         assert!(matches!(d.reason, DeltaReason::Ok));
         assert!(d.text.contains("+added"), "{}", d.text);
         assert_eq!(d.files.len(), 3);
+    }
+
+    /// Both routes read the commits the endpoints named when they were pinned: `feat`
+    /// moved to an unrelated commit before the ancestry read still answers an ancestor
+    /// and the original diff. Controls: the ancestry read on the names answers
+    /// rewritten, the diff reads on them show the moved commit's content.
+    #[tokio::test]
+    async fn diff_between_refs_reads_the_endpoints_it_pinned() {
+        let (tmp, repo) = range_repo("gd-between-pinned-").await;
+        std::fs::write(tmp.path().join("a.txt"), "moved\n").unwrap();
+        run(&repo, &["commit", "-qam", "unrelated"]).await;
+        let tree = run(&repo, &["rev-parse", "HEAD^{tree}"]).await;
+        let unrelated = run(&repo, &["commit-tree", tree.trim(), "-m", "unrelated"]).await;
+        let unrelated = unrelated.trim().to_string();
+        run(&repo, &["reset", "-q", "--hard", "HEAD~1"]).await;
+        let feat_tip = run(&repo, &["rev-parse", FEAT]).await;
+        let feat_ref = tmp.path().join(".git/refs/heads/feat");
+        assert!(feat_ref.is_file(), "a loose ref to move");
+
+        for path in [None, Some("a.txt")] {
+            let (moved_ref, moved_to) = (feat_ref.clone(), format!("{unrelated}\n"));
+            AFTER_ENDPOINTS_PINNED.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    std::fs::write(&moved_ref, moved_to).unwrap();
+                }));
+            });
+            let d = git_diff_between_refs(
+                repo.clone(),
+                MAIN.into(),
+                FEAT.into(),
+                None,
+                path.map(str::to_string),
+            )
+            .await
+            .unwrap();
+            let moved = run(&repo, &["rev-parse", FEAT]).await;
+            assert_eq!(moved.trim(), unrelated, "{path:?}: the hook moved the ref");
+            assert!(matches!(d.reason, DeltaReason::Ok), "{path:?}");
+            assert!(d.is_ancestor, "{path:?}");
+            assert!(d.text.contains("+a2\n"), "{path:?}: {}", d.text);
+            assert!(!d.text.contains("+moved\n"), "{path:?}: {}", d.text);
+            let want_files = if path.is_some() { 0 } else { 3 };
+            assert_eq!(d.files.len(), want_files, "{path:?}");
+            std::fs::write(&feat_ref, &feat_tip).unwrap();
+        }
+    }
+
+    /// A full commit id that also names a branch and a tag elsewhere is the commit for
+    /// the pinned reads review diffs send. Control: the branch-first read counts the
+    /// branch, which holds nothing `main` lacks.
+    #[tokio::test]
+    async fn ahead_count_keeps_a_full_id_named_like_a_branch() {
+        let (_tmp, repo) = range_repo("gd-between-full-id-").await;
+        let id = run(&repo, &["rev-parse", FEAT]).await.trim().to_string();
+        run(&repo, &["branch", &id, MAIN]).await;
+        run(&repo, &["tag", &id, MAIN]).await;
+        assert_eq!(branch_ahead_count_core(&repo, MAIN, &id).await.unwrap(), 1);
     }
 
     /// `git log` reads a range that is also a path without a separator (measured, git

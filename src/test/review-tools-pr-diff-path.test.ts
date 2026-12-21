@@ -68,6 +68,7 @@ interface CaseFile {
   missing: string;
   missingCut: string;
   cutTail: string;
+  cutHeaderTail: string;
   cutAtBytes: number;
   cuts: {
     diff: string[];
@@ -79,6 +80,14 @@ interface CaseFile {
     restored: { file: string | null; old: string | null }[];
     lookups: { request: string; sections: string[] }[];
   }[];
+  headerCuts: {
+    path: string;
+    rows: {
+      tail: string[];
+      matches: number;
+      note: "cutTail" | "cutHeaderTail" | null;
+    }[];
+  };
   generated: {
     rows: { status: string; old: string | null; path: string }[];
     diff: string[];
@@ -145,7 +154,7 @@ describe("the shared pull_request_diff path cases", () => {
     expect(CASES.requests).toHaveLength(24);
     expect(CASES.diffRefs.requests).toHaveLength(19);
     expect(CASES.generated.rows).toHaveLength(23);
-    expect(CASES.cuts).toHaveLength(18);
+    expect(CASES.cuts).toHaveLength(21);
   });
 
   it("names and labels every part as its sections row", () => {
@@ -334,6 +343,31 @@ describe("a diff cut inside its final part's line", () => {
     );
     expect(named.endsWith(`+++ b/src/pay${CASES.cutTail}`)).toBe(true);
   });
+});
+
+describe("a diff cut inside a later part's header", () => {
+  const { path, rows } = CASES.headerCuts;
+  const [head] = prDiffFileSections(DIFF, path);
+  const bytes = (s: string) => new TextEncoder().encode(s).length;
+
+  it("holds the rows the Rust suite pins", () => {
+    expect(rows).toHaveLength(3);
+  });
+
+  it.each(rows.map((r) => [firstLine(r.tail.at(-1) ?? ""), r] as const))(
+    "answers the first part of a text ending %s with its notes",
+    (_, row) => {
+      const tail = row.tail.join("\n");
+      const fill = "diff --git a/fill.txt b/fill.txt\n";
+      const pad =
+        CASES.cutAtBytes - bytes(head) - bytes(tail) - bytes(fill) - 1;
+      const diff = `${fill}${"x".repeat(pad)}\n${head}${tail}`;
+      expect(bytes(diff)).toBe(CASES.cutAtBytes);
+      const note = row.note === null ? "" : CASES[row.note];
+      const matched = row.matches === 2 ? head + tail : head;
+      expect(prDiffForPath(diff, path)).toBe(UNTRUSTED + matched + note);
+    },
+  );
 });
 
 describe("a matched section over the tool's cap", () => {
