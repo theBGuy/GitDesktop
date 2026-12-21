@@ -396,9 +396,10 @@ export function ReviewHistory({
     const confirmed = await asking;
     if (prompted) await promptClosed(before);
     if (!mountedRef.current || scopeKeyRef.current !== startedFor) return;
-    // Before the stale check: the dropped row's focus is owed either way.
+    // Before the stale check: the dropped row's focus is owed either way,
+    // except under a newer prompt, which owns focus.
     if (!recordsRef.current.some((x) => x.id === r.id)) {
-      landSuccessor?.();
+      if (useConfirm.getState().request === null) landSuccessor?.();
       return;
     }
     if (!confirmed || staleRef.current) return;

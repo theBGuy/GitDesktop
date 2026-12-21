@@ -577,6 +577,56 @@ describe("delete", () => {
     },
   );
 
+  // Control: land without checking for a newer prompt; red: the header's
+  // focusin.
+  it("a row a refetch drops under the prompt takes no focus while a newer prompt is open", async () => {
+    const user = userEvent.setup();
+    const client = await mount(user);
+    await user.click(trashOf("r1", REVIEW_LABEL));
+    await screen.findByRole("dialog", { name: `${REVIEW_LABEL}?` });
+    state.done = state.done.filter((r) => r.id !== "r1");
+    await act(() => client.invalidateQueries());
+    await waitFor(() =>
+      expect(document.querySelector('[data-row="r1"]')).toBeNull(),
+    );
+    const focused: (string | null)[] = [];
+    const onFocusIn = (e: FocusEvent) => {
+      const row = (e.target as Element).closest("[data-row]");
+      if (row) focused.push(row.getAttribute("data-row"));
+    };
+    document.addEventListener("focusin", onFocusIn, true);
+    try {
+      const before = useConfirm.getState().closesCompleted;
+      fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+      expect(useConfirm.getState().request).toBeNull();
+      expect(useConfirm.getState().closesCompleted).toBe(before);
+      act(() => {
+        void useConfirm.getState().ask({
+          title: "Newer prompt?",
+          body: "Asked while the first one closes.",
+          confirmLabel: "Go",
+        });
+      });
+      const newer = await screen.findByRole("dialog", {
+        name: "Newer prompt?",
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      expect(focused).toEqual([]);
+      expect(newer).toContainElement(document.activeElement as HTMLElement);
+      expect(nothingDeleted()).toBe(true);
+    } finally {
+      document.removeEventListener("focusin", onFocusIn, true);
+    }
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Newer prompt?" }),
+      ).toBeNull(),
+    );
+  });
+
   // Control: land only while focus is lost; red: focus stays on r2's trash.
   // With the prompted trash gone, the close gives focus back to an earlier
   // opener that is still mounted.

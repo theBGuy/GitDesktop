@@ -346,11 +346,12 @@ function reveal(id: string, current: number, from?: "opening" | "bar") {
   const row = revealInScrollHost
     ? pane.querySelector(`[${FIND_BAR_ATTR}]`)?.parentElement
     : null;
-  if (row && from === "opening") revealElement(row, stop);
+  const inUse = row && (from || row.contains(document.activeElement));
+  // With no match to give way to, a row in use comes back into view too.
+  if (inUse && (from === "opening" || current < 0)) revealElement(row, stop);
   if (current < 0) return;
   revealRange(ranges[current], stop);
-  if (!row || !(from || row.contains(document.activeElement))) return;
-  if (!wholeInView(row)) revealRangeBeside(ranges[current], row, stop);
+  if (inUse && !wholeInView(row)) revealRangeBeside(ranges[current], row, stop);
 }
 
 /** The host reveals a new row and its current match from the commit that
@@ -621,10 +622,15 @@ export function setOption(key: keyof FindOptions, value: boolean) {
   if (id !== null) rerun(id, 1, "bar");
 }
 
-/** `from` "bar": the press was on the bar's own button, wherever focus is. */
+/** `from` "bar": the press was on the bar's own button, wherever focus is.
+ *  With no match there is nothing to step to, but a row in use still shows. */
 export function step(dir: 1 | -1, from?: "bar") {
   const id = snapshot.openOn;
-  if (id === null || ranges.length === 0 || !scopeAnswers(id)) return;
+  if (id === null || !scopeAnswers(id)) return;
+  if (ranges.length === 0) {
+    reveal(id, -1, from);
+    return;
+  }
   const current = stepIndex(snapshot.current, ranges.length, dir);
   paint(current);
   set({ current });

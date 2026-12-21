@@ -821,6 +821,100 @@ describe("find bar", () => {
     press(field(), "Escape");
   });
 
+  describe("a row the match scrolled off, once no match is left", () => {
+    /** Three substring matches, none of them a whole word, in a column too
+     *  short for the row and the match: the match shows, the row doesn't. */
+    async function rowOffScreen() {
+      const column = await stubColumn(100);
+      await openWith("fo");
+      expect(status()).toHaveTextContent("1 of 3");
+      expect(field()).toHaveFocus();
+      expect(column.shown()).toEqual({ row: false, match: true });
+      return column;
+    }
+
+    /** Re-renders the pane's prose with no match in it and lets the re-count
+     *  frame run. */
+    async function recountToNone(container: HTMLElement) {
+      const body = container.querySelector(".markdown-body") as HTMLElement;
+      body.innerHTML = "<p>nothing here</p>";
+      await deliverMutations();
+      await waitFor(() => expect(status()).toHaveTextContent("No matches"));
+    }
+
+    const outside = () => screen.getByRole("button", { name: "outside" });
+    const wholeWord = () =>
+      screen.getByRole("button", { name: "Match whole word" });
+
+    // Control: return on no match before the row's reveal; red: every case's
+    // row. Drop `from` from the in-use test; red: the mouse case's row.
+    it.each<[string, () => void, string]>([
+      [
+        "turning Whole word on from its focused toggle",
+        () => {
+          wholeWord().focus({ preventScroll: true });
+          fireEvent.click(wholeWord());
+        },
+        "No matches",
+      ],
+      [
+        "a mouse press of Whole word that leaves focus elsewhere",
+        () => {
+          outside().focus({ preventScroll: true });
+          fireEvent.click(wholeWord());
+        },
+        "No matches",
+      ],
+      [
+        "typing a query that matches nothing",
+        () => fireEvent.change(field(), { target: { value: "fox" } }),
+        "No matches",
+      ],
+      [
+        "clearing the query",
+        () => fireEvent.change(field(), { target: { value: "" } }),
+        "",
+      ],
+    ])("%s shows the row", async (_name, go, said) => {
+      const { shown } = await rowOffScreen();
+      go();
+      expect(status().textContent).toBe(said);
+      expect(shown().row).toBe(true);
+      press(field(), "Escape");
+    });
+
+    // Control: reveal from the re-count; red: the kept offset. Return from the
+    // step on no match; red: the row after the key.
+    it.each(["Enter", "F3"])(
+      "a re-count to no match scrolls nothing; %s in the field then shows the row",
+      async (key) => {
+        const { container, shown } = await rowOffScreen();
+        const at = container.scrollTop;
+        await recountToNone(container);
+        expect(field()).toHaveFocus();
+        expect(container.scrollTop).toBe(at);
+        expect(shown().row).toBe(false);
+        press(field(), key);
+        expect(shown().row).toBe(true);
+        press(field(), "Escape");
+      },
+    );
+
+    // Control: show the row on no match whether or not it is in use; red: the
+    // kept offset.
+    it("F3 on no match with focus outside the bar scrolls nothing", async () => {
+      const { container, shown } = await rowOffScreen();
+      const at = container.scrollTop;
+      await recountToNone(container);
+      outside().focus({ preventScroll: true });
+      press(outside(), "F3");
+      expect(status()).toHaveTextContent("No matches");
+      expect(container.scrollTop).toBe(at);
+      expect(shown().row).toBe(false);
+      press(field(), "Escape");
+    });
+  });
+
   // Control: drop the focus condition of the try; red: the 314.
   it("stepping with focus outside the bar keeps the match's margin", async () => {
     const { container, shown } = await stubColumn(190);
