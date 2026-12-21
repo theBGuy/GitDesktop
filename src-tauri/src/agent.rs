@@ -6256,8 +6256,8 @@ async fn stream_agent(
     // as EOF.
     let mut read_failed = false;
     let mut terminal: Option<ReviewEvent> = None;
-    // An Antigravity run's parser state; a review's notes go to its status line, a
-    // session's to its transcript.
+    // An Antigravity run's parser state; a review's notes go to its status line and a
+    // notice, a session's to a notice alone, which its transcript shows.
     let mut agy = (kind == AgentKind::Antigravity).then(|| {
         crate::agy::AgyStream::new(if kill_tree_on_exit {
             crate::agy::AgySurface::Review

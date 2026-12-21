@@ -415,7 +415,7 @@ pub async fn agent_host_home_cleanup(app: tauri::AppHandle, session_id: String) 
 /// What an agy run may do, bound once per run by `agy_prepare_run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AgyAccess {
-    /// No repository at all: generation and diff-only review.
+    /// No repository at all, and no file read: generation and diff-only review.
     Isolated,
     /// Reads any file by absolute path, writes nothing.
     RepoRead,
@@ -427,6 +427,14 @@ pub(crate) enum AgyAccess {
 const AGY_SETTINGS_FILE: &str = "settings.json";
 
 const AGY_READ_ONLY_DENY: [&str; 4] = [
+    "write_file(*)",
+    "command(*)",
+    "read_url(*)",
+    "execute_url(*)",
+];
+
+const AGY_ISOLATED_DENY: [&str; 5] = [
+    "read_file(*)",
     "write_file(*)",
     "command(*)",
     "read_url(*)",
@@ -455,10 +463,13 @@ struct AgyPermissions {
 }
 
 /// The `--settings` file's exact bytes for a mode: the deny list is the only read-only
-/// guard, and a write session may run any command.
+/// guard, and a write session may run any command. `Isolated` also denies every file
+/// read, since agy's auto mode reads outside the workspace without asking and only a
+/// deny rule binds in every mode.
 pub(crate) fn agy_settings_json(access: AgyAccess) -> String {
     let (allow, deny): (&'static [&'static str], &'static [&'static str]) = match access {
-        AgyAccess::Isolated | AgyAccess::RepoRead => (&[], &AGY_READ_ONLY_DENY),
+        AgyAccess::Isolated => (&[], &AGY_ISOLATED_DENY),
+        AgyAccess::RepoRead => (&[], &AGY_READ_ONLY_DENY),
         AgyAccess::Write => (&AGY_WRITE_ALLOW, &[]),
     };
     let settings = AgySettings {
@@ -2808,8 +2819,7 @@ mod tests {
         );
     }
 
-    const ISOLATED_BYTES: &str =
-        r#"{"permissions":{"deny":["write_file(*)","command(*)","read_url(*)","execute_url(*)"]}}"#;
+    const ISOLATED_BYTES: &str = r#"{"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)"]}}"#;
     const REPO_READ_BYTES: &str = r#"{"permissions":{"deny":["write_file(*)","command(*)","read_url(*)","execute_url(*)"]},"allowNonWorkspaceAccess":true}"#;
     const WRITE_BYTES: &str = r#"{"permissions":{"allow":["command(*)"]}}"#;
 
@@ -2830,7 +2840,7 @@ mod tests {
                 ISOLATED_BYTES.len(),
                 REPO_READ_BYTES.len()
             ],
-            [40, 86, 117]
+            [40, 101, 117]
         );
     }
 

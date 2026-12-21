@@ -78,24 +78,25 @@ their own privacy policies, not ours:
 - **Google Antigravity CLI (only if you choose it).** Antigravity signs in with
   your Google account inside `agy`; GitDesktop never reads its credentials.
   Generation, reviews, Plan and Research run from an empty folder outside your
-  repository and can't edit files, run commands or open URLs; a review, Plan or
-  Research run that reads your repository reads its files by path, and can read
-  any other file your user account can read the same way. Web search stays
-  available to Antigravity in every mode and can't be turned off. Agent
-  sessions that make changes run in the session's worktree, edit files and run
-  commands without asking, and load the repository's own agy configuration (its
-  `.agents/` folder), which can start programs that configuration names, such
-  as hooks and MCP servers. Once a session has run such a turn, it isn't a
-  read-only sandbox afterwards, so use another agent for a repository you
-  don't trust. Those sessions run with a home folder of their own: GitDesktop
-  passes your global Git config through, but settings in it that start from
-  your home folder don't apply to Git commands the agent runs itself (`~/`
-  include paths, `includeIf` rules written with `~`, and the default global
-  ignore file in your home folder). A commit the agent makes itself uses your
-  default identity where such a rule would pick a work one; GitDesktop's own
-  turn commits are unaffected. For Antigravity sessions, use absolute paths in
-  your global Git config, and set `core.excludesFile` to your ignore file's
-  absolute path if you rely on the default one.
+  repository and can't edit files, run commands or open URLs. Generation, and a
+  review that doesn't read your repository, can't read any file either; a
+  review, Plan or Research run that reads your repository reads its files
+  by path, and can read any other file your user account can read the same
+  way. Web search stays available to Antigravity in every mode and can't be
+  turned off. Agent sessions that make changes run in the session's worktree,
+  edit files and run commands without asking, and load the repository's own agy
+  configuration (its `.agents/` folder), which can start programs that
+  configuration names, such as hooks and MCP servers. Once a session has run
+  such a turn, it isn't a read-only sandbox afterwards, so use another agent
+  for a repository you don't trust. Those sessions run with a home folder of
+  their own: GitDesktop passes your global Git config through, but settings in
+  it that start from your home folder don't apply to Git commands the agent
+  runs itself (`~/` include paths, `includeIf` rules written with `~`, and the
+  default global ignore file in your home folder). A commit the agent makes
+  itself uses your default identity where such a rule would pick a work one;
+  GitDesktop's own turn commits are unaffected. For Antigravity sessions, use
+  absolute paths in your global Git config, and set `core.excludesFile` to your
+  ignore file's absolute path if you rely on the default one.
 
 ## The gitdesktop.app website
 
