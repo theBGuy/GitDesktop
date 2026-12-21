@@ -30,6 +30,7 @@ import { useResearchStore } from "@/features/research/store";
 import { TerminalDock } from "@/features/terminal/TerminalDock";
 import { formatUsd } from "@/lib/ai/cost";
 import { openContainerShell } from "@/lib/ai/sandbox";
+import { commitRev } from "@/lib/git/ref-name";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { usePrAuditByBranch } from "@/lib/pulls/audit";
 import { useUiStore } from "@/lib/stores/ui";
@@ -653,6 +654,7 @@ export function SessionChanges({ session }: { session: AgentSession }) {
         <BranchDiffView
           repoPath={session.kept ? session.repoPath : session.worktreePath}
           base={session.base}
+          baseRev={commitRev(session.base)}
           compare={session.branch}
           filterSurface="session"
         />

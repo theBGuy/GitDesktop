@@ -83,18 +83,22 @@ export const gitBranchDiff = (
 
 /** The literal `fromRef..toRef` diff — "what changed since the last review".
  *  Soft, best-effort: never throws for missing/rewritten history; the result's
- *  `reason` says why the delta is absent so the caller can fall back. */
+ *  `reason` says why the delta is absent so the caller can fall back. A `path`
+ *  narrows it to that changed file (either side of a rename) or directory, and
+ *  then lists no `files`. */
 export const gitDiffBetweenRefs = (
   repoPath: string,
   fromRef: string,
   toRef: string,
   maxBytes?: number,
+  path?: string,
 ) =>
   invoke<DeltaDiff>("git_diff_between_refs", {
     repoPath,
     fromRef,
     toRef,
     maxBytes: maxBytes ?? null,
+    path: path ?? null,
   });
 
 /** Best-effort fetch of specific commit SHAs from origin, so a remote PR's
