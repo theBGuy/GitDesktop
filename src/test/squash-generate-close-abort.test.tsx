@@ -390,6 +390,13 @@ describe("SquashDialog's generation", () => {
       await screen.findByRole("button", { name: /^Generate/ }),
     );
     await waitFor(() => expect(feeds).toHaveLength(1));
+    expect(gitBranchDiff).toHaveBeenCalledWith(
+      "/repo",
+      `${"f".repeat(40)}^{commit}`,
+      `${"b".repeat(40)}^{commit}`,
+      200_000,
+      [],
+    );
     tab.setShown(false);
     expect(signals[0].aborted).toBe(false);
     await act(async () => feeds[0].push("Squash the fixups"));

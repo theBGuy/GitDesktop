@@ -99,7 +99,7 @@ vi.mock("@/lib/ai/stream", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/stream")>()),
   useAiTextStream: () => ({
     ...useStream(),
-    run: async () => true,
+    run: async () => useStream.getState().text,
     cancel: () => undefined,
     reset: () => undefined,
     status: "",

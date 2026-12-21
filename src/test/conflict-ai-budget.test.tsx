@@ -124,7 +124,7 @@ beforeEach(() => {
     }),
   );
   stream.run.mockReset();
-  stream.run.mockImplementation(async () => false);
+  stream.run.mockImplementation(async () => null);
   useUiStore.setState(useUiStore.getInitialState(), true);
   useUiStore.setState({ repoPath: REPO });
   useConflictResolve.setState(useConflictResolve.getInitialState(), true);

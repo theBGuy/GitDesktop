@@ -1514,7 +1514,7 @@ describe("an automated review that reads the repository", () => {
     expect(gitBranchDiff).toHaveBeenCalledWith(
       "/r-open-local-head",
       "main",
-      LOCAL_HEAD,
+      `${LOCAL_HEAD}^{commit}`,
       200_000,
     );
     expect(gitReviewWorktree).toHaveBeenCalledWith(
@@ -1523,11 +1523,34 @@ describe("an automated review that reads the repository", () => {
     );
   });
 
+  it("an automated review of a local pull request whose head can't be read diffs both branch names", async () => {
+    vi.mocked(gitBranchDiff).mockClear();
+    vi.mocked(gitBranchTips).mockRejectedValue(new Error("git failed"));
+    triggerAutomations(
+      openEvent("/r-open-local-unread", { type: "local", id: "lp-1" }),
+    );
+    await vi.waitFor(() => expect(gitBranchDiff).toHaveBeenCalled());
+    expect(gitBranchDiff).toHaveBeenCalledWith(
+      "/r-open-local-unread",
+      "main",
+      "lp-head",
+      200_000,
+    );
+    expect(await failure()).toBeTruthy();
+  });
+
   it("an automated review of a local pull request with no head reads it from the branch tip", async () => {
+    vi.mocked(gitBranchDiff).mockClear();
     triggerAutomations(
       openEvent("/r-open-local", { type: "local", id: "lp-1" }),
     );
     await settled();
+    expect(gitBranchDiff).toHaveBeenCalledWith(
+      "/r-open-local",
+      "main",
+      `${LOCAL_HEAD}^{commit}`,
+      200_000,
+    );
     expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-local", LOCAL_HEAD);
     expect(h.localBodies).toHaveLength(1);
   });

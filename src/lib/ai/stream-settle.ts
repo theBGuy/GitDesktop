@@ -3,6 +3,7 @@
 // drives. Free of `@/` aliases and runtime tauri imports so
 // scripts/stream-settle.test.mjs loads it under Node's type stripping.
 import type { AgentToolKind, ReviewEvent } from "./agent.ts";
+import { withoutLocalFileLinks } from "./local-file-links.ts";
 import { terminalErrorMessage } from "./terminal-error.ts";
 
 const isTerminal = (event: ReviewEvent) =>
@@ -139,6 +140,8 @@ export interface CliSettleCallbacks {
   /** Receives each `notice` event; a notice settles nothing and touches neither
    *  the text nor the status. */
   onNotice?: (code: string, text: string) => void;
+  /** The output is file content or data, so nothing in it is rewritten. */
+  verbatim?: boolean;
 }
 
 /** A short, human status line for a tool step, from the normalized kind + target
@@ -180,14 +183,19 @@ export function createCliSettle({
   setText,
   setStatus,
   onNotice,
+  verbatim,
 }: CliSettleCallbacks): CliSettle {
+  // Raw: narration is peeled by comparing it with the terminal event's raw text.
   let buffer = "";
   let settled = false;
+  const clean = (text: string) =>
+    verbatim ? text : withoutLocalFileLinks(text);
+  const show = (text: string) => setText(clean(text));
   const onEvent = (event: ReviewEvent): CliSettleOutcome | null => {
     if (settled) return null;
     if (event.kind === "delta") {
       buffer += event.text;
-      setText(buffer);
+      show(buffer);
     } else if (event.kind === "status") {
       setStatus(event.text);
     } else if (event.kind === "tool") {
@@ -213,7 +221,7 @@ export function createCliSettle({
       // — so the final answer wins (buffer only as a fallback for a degenerate empty
       // terminal event) and the narration is peeled off as separate "thoughts".
       const final = event.text.trim() ? event.text : buffer;
-      setText(final);
+      show(final);
       // Peel narration ONLY on a genuine suffix match (deltas may prepend a separator
       // before the final answer). A mismatched buffer is NOT narration — it's a
       // fallen-short delta stream or a drifted wire format, and a spurious "thoughts"
@@ -224,7 +232,9 @@ export function createCliSettle({
         buffer !== event.text &&
         buffer.endsWith(event.text)
       ) {
-        thoughts = buffer.slice(0, buffer.length - event.text.length).trim();
+        thoughts = clean(
+          buffer.slice(0, buffer.length - event.text.length).trim(),
+        );
       }
       return { kind: "done", costUsd: event.costUsd, thoughts };
     } else if (event.kind === "error") {
@@ -235,7 +245,7 @@ export function createCliSettle({
       const partial = event.partialText?.trim() ? event.partialText : "";
       if (partial && !buffer) {
         buffer = partial;
-        setText(buffer);
+        show(buffer);
       }
       return {
         kind: "failed",

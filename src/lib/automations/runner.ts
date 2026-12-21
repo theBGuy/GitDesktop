@@ -50,6 +50,7 @@ import {
 import { forgeFileRows } from "@/lib/git/forge-file-rows";
 import { FULL_OID_RE } from "@/lib/git/oid";
 import { repoKeys } from "@/lib/git/queries";
+import { commitRev } from "@/lib/git/ref-name";
 import { repoIdentity } from "@/lib/git/repo-identity";
 import {
   type DiffStatEntry,
@@ -1838,7 +1839,12 @@ async function resolveSnapshot(
       ));
     return {
       diff: await unlessAborted(signal, () =>
-        gitBranchDiff(repoPath, base, tip ?? head, DIFF_MAX_BYTES),
+        gitBranchDiff(
+          repoPath,
+          base,
+          tip ? commitRev(tip) : head,
+          DIFF_MAX_BYTES,
+        ),
       ),
       head: tip,
     };

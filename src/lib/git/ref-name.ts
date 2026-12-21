@@ -7,6 +7,11 @@ export function sanitizeRefName(raw: string): string {
   return raw.trim().replace(/\s+/g, "-");
 }
 
+/** The rev naming exactly the commit whose FULL id is `sha`: no ref name can hold
+ *  a `^`, and git reads a full id before any ref. Only for a full id that was
+ *  read: a name or a short id resolves a same-named tag first. */
+export const commitRev = (sha: string): string => `${sha}^{commit}`;
+
 /** The namespace reserved for agent-session branches. */
 export const SESSION_BRANCH_PREFIX = "gd/session/";
 

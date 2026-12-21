@@ -114,6 +114,14 @@ async function startGenerate(user: ReturnType<typeof userEvent.setup>) {
   await waitFor(() => expect(generate).toBeEnabled());
   await user.click(generate);
   await waitFor(() => expect(feeds).toHaveLength(1));
+  // The commit against its parent, both pinned as commits.
+  expect(gitBranchDiff).toHaveBeenLastCalledWith(
+    "/repo",
+    `${SECOND.hash}^^{commit}`,
+    `${SECOND.hash}^{commit}`,
+    200_000,
+    [],
+  );
 }
 
 const messageOf = (subject: string) =>
@@ -162,6 +170,19 @@ describe("Edit history reword generation", () => {
     dialog.rerender(true);
     await waitFor(() =>
       expect(messageOf("Second")).toHaveValue("Reword the second commit"),
+    );
+  });
+
+  it("drops a link to a local file that arrives in two chunks", async () => {
+    const user = userEvent.setup();
+    renderDialog();
+    await rewordSecond(user);
+    await startGenerate(user);
+    await act(async () => feeds[0].push("Fix [src/a.ts](file:///C:/Us"));
+    await act(async () => feeds[0].push("ers/me/src/a.ts)"));
+    await act(async () => feeds[0].end());
+    await waitFor(() =>
+      expect(messageOf("Second")).toHaveValue("Fix src/a.ts"),
     );
   });
 

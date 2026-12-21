@@ -6173,6 +6173,9 @@ async fn stream_agent(
     on_event: &dyn EventSink,
     // An opencode 2 run's parser state; `None` for every other run.
     mut opencode2: Option<Opencode2Stream>,
+    // What an Antigravity run may do, from its setup; `None` for every other run. Nothing
+    // else here tells a diff-only review from one that reads the repository.
+    agy_access: Option<crate::agy::AgyAccess>,
 ) -> AppResult<Option<ReviewEvent>> {
     // Before the sanitize below, which reads whatever that capture landed.
     if wait_for_executing_capture(&cancel).await {
@@ -6258,12 +6261,13 @@ async fn stream_agent(
     let mut terminal: Option<ReviewEvent> = None;
     // An Antigravity run's parser state; a review's notes go to its status line and a
     // notice, a session's to a notice alone, which its transcript shows.
-    let mut agy = (kind == AgentKind::Antigravity).then(|| {
-        crate::agy::AgyStream::new(if kill_tree_on_exit {
+    let mut agy = agy_access.map(|access| {
+        let surface = if kill_tree_on_exit {
             crate::agy::AgySurface::Review
         } else {
             crate::agy::AgySurface::Session
-        })
+        };
+        crate::agy::AgyStream::new(surface, access)
     });
     let mut agy_result_seen = false;
     // Unarmed until the result line resets it; a year is past any run's timeout.
@@ -6720,6 +6724,7 @@ pub async fn agent_review(
         true,
         &extra_env,
         on_event,
+        None,
         None,
     )
     .await;
@@ -7303,6 +7308,7 @@ pub async fn agent_session(
             &extra_env,
             &on_event,
             None,
+            None,
         )
         .await;
     }
@@ -7364,6 +7370,7 @@ pub async fn agent_session(
         false,
         &host_extra_env,
         &on_event,
+        None,
         None,
     )
     .await
@@ -7486,6 +7493,7 @@ async fn opencode2_review(
                 parser: crate::opencode2::StreamParser::new(lock.as_ref()),
                 native: None,
             }),
+            None,
         )
         .await
     }
@@ -7623,6 +7631,7 @@ async fn opencode2_host_session(
             parser: crate::opencode2::StreamParser::new(lock.as_ref()),
             native: Some(tag),
         }),
+        None,
     )
     .await
 }
@@ -7906,6 +7915,7 @@ async fn opencode2_container_session(
             parser: crate::opencode2::StreamParser::new(lock.as_ref()),
             native: Some(tag),
         }),
+        None,
     )
     .await
 }
@@ -7985,6 +7995,7 @@ async fn agy_review(
                 whole_answer,
             },
             None,
+            Some(spawn.access),
         )
         .await
     }
@@ -8013,6 +8024,7 @@ fn agy_review_prompt(preamble: Option<&str>, system_prompt: &str, user_prompt: &
 
 /// What one agy run or session turn spawns with.
 struct AgySpawn {
+    access: crate::agy::AgyAccess,
     cwd: String,
     args: Vec<String>,
     env: Vec<(&'static str, String)>,
@@ -8051,6 +8063,7 @@ fn agy_spawn_setup(
     let env = crate::agy::agy_env(&home, git_global);
     let args = crate::agy::agy_args(&run, model, resume_id)?;
     Ok(AgySpawn {
+        access,
         cwd,
         args,
         env,
@@ -8229,6 +8242,7 @@ async fn agy_host_session(
         &turn.env,
         &on_event,
         None,
+        Some(turn.access),
     )
     .await;
     drop(sweep);
@@ -10568,7 +10582,7 @@ pub(crate) mod tests {
         );
     }
 
-    const AGY_RUN_SPAWN_ARGS: [(usize, &str); 7] = [
+    const AGY_RUN_SPAWN_ARGS: [(usize, &str); 8] = [
         (1, "AgentKind::Antigravity"),
         (3, "spawn.args"),
         (4, "spawn.stdin"),
@@ -10576,6 +10590,7 @@ pub(crate) mod tests {
         (10, "true"),
         (11, "&spawn.env"),
         (13, "None"),
+        (14, "Some(spawn.access)"),
     ];
 
     fn agy_review_shape(scan: &crate::source_scan::Scan) -> Result<(), String> {
@@ -10650,7 +10665,7 @@ pub(crate) mod tests {
                         .iter()
                         .all(|(k, code)| s.arg(*k).is_some_and(|a| a.is(code)))
                 }),
-                "the spawn takes the run's own folder, argv and env",
+                "the spawn takes the run's own folder, argv, env and access",
             ),
             (
                 spawn.as_ref().is_some_and(|s| {
@@ -10781,7 +10796,18 @@ pub(crate) mod tests {
             &scan,
             &spliced(&open, arg_of("stream_agent", 5), "&repo_path"),
             "the spawn in the repository",
-            "the spawn takes the run's own folder, argv and env",
+            "the spawn takes the run's own folder, argv, env and access",
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(
+                &open,
+                arg_of("stream_agent", 14),
+                "Some(crate::agy::AgyAccess::RepoRead)",
+            ),
+            "a hard-coded access",
+            "the spawn takes the run's own folder, argv, env and access",
         );
         flips(
             &check,
@@ -11234,7 +11260,7 @@ pub(crate) mod tests {
         "crate::agy::real_git_global()",
         "crate::agy::git_entry_on_disk",
     ];
-    const AGY_SESSION_SPAWN_ARGS: [&str; 14] = [
+    const AGY_SESSION_SPAWN_ARGS: [&str; 15] = [
         "cancel",
         "AgentKind::Antigravity",
         "&binary",
@@ -11249,6 +11275,7 @@ pub(crate) mod tests {
         "&turn.env",
         "&on_event",
         "None",
+        "Some(turn.access)",
     ];
 
     const AGY_DISCARDED: &str =
@@ -17233,6 +17260,7 @@ opencode/x-preview-f-free
             &[],
             &sink,
             None,
+            None,
         )
         .await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -17298,6 +17326,7 @@ opencode/x-preview-f-free
             &[],
             &sink,
             None,
+            None,
         )
         .await;
         assert!(
@@ -17339,6 +17368,7 @@ opencode/x-preview-f-free
                 &[],
                 &sink,
                 None,
+                agy_read_access(kind),
             )
             .await;
             assert!(matches!(result, Ok(None)), "{kind:?}: {result:?}");
@@ -17523,15 +17553,30 @@ opencode/x-preview-f-free
         kill_tree_on_exit: bool,
     ) -> (AppResult<Option<ReviewEvent>>, Vec<ReviewEvent>) {
         let sink = collector();
-        let result =
-            agy_printed_run_into(case, kind, stdout, stderr, kill_tree_on_exit, &sink).await;
+        let result = agy_printed_run_into(
+            case,
+            kind,
+            agy_read_access(kind),
+            stdout,
+            stderr,
+            kill_tree_on_exit,
+            &sink,
+        )
+        .await;
         (result, sink.events.into_inner().unwrap())
+    }
+
+    /// The access a stand-in run of `kind` passes: a repository-reading run's for
+    /// Antigravity, none for the others.
+    fn agy_read_access(kind: AgentKind) -> Option<crate::agy::AgyAccess> {
+        (kind == AgentKind::Antigravity).then_some(crate::agy::AgyAccess::RepoRead)
     }
 
     /// `agy_printed_run` sending through the caller's sink.
     async fn agy_printed_run_into(
         case: &str,
         kind: AgentKind,
+        agy_access: Option<crate::agy::AgyAccess>,
         stdout: &str,
         stderr: &str,
         kill_tree_on_exit: bool,
@@ -17573,6 +17618,7 @@ opencode/x-preview-f-free
             &[],
             sink,
             None,
+            agy_access,
         )
         .await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -17592,6 +17638,7 @@ opencode/x-preview-f-free
             let result = agy_printed_run_into(
                 "recorded",
                 AgentKind::Antigravity,
+                agy_read_access(AgentKind::Antigravity),
                 AGY_BLOCKED_COMMAND,
                 "",
                 true,
@@ -17685,6 +17732,33 @@ opencode/x-preview-f-free
             message(other_kind),
             "jetski: re-run with --dangerously-skip-permissions\nboom"
         );
+    }
+
+    #[tokio::test]
+    async fn antigravity_run_access_decides_whether_a_blocked_read_is_noted() {
+        use crate::agy::AgyAccess;
+        let blocked_read = AGY_BLOCKED_COMMAND.replace(r#""run_command""#, r#""read_file""#);
+        assert_ne!(blocked_read, AGY_BLOCKED_COMMAND);
+        for (access, noted) in [(AgyAccess::Isolated, 0), (AgyAccess::RepoRead, 2)] {
+            let sink = collector();
+            let result = agy_printed_run_into(
+                "access",
+                AgentKind::Antigravity,
+                Some(access),
+                &blocked_read,
+                "",
+                true,
+                &sink,
+            )
+            .await;
+            assert!(result.is_ok_and(|r| r.is_some()), "{access:?}");
+            let events = sink.events.into_inner().unwrap();
+            let notes = events
+                .iter()
+                .filter(|e| matches!(e, ReviewEvent::Status { .. } | ReviewEvent::Notice { .. }))
+                .count();
+            assert_eq!(notes, noted, "{access:?}: {events:?}");
+        }
     }
 
     #[tokio::test]
@@ -18049,6 +18123,7 @@ opencode/x-preview-f-free
             &[],
             sink,
             None,
+            agy_read_access(kind),
         )
     }
 

@@ -282,11 +282,28 @@ describe("a local pull request's truncated diff", () => {
       compareRev: "refs/heads/feature",
     });
     const note = await localTruncationNote();
-    expect(gitMergeBase).toHaveBeenCalledWith("/r", BASE_TIP, TIP);
+    expect(gitMergeBase).toHaveBeenCalledWith(
+      "/r",
+      `${BASE_TIP}^{commit}`,
+      `${TIP}^{commit}`,
+    );
     expect(note).toContain(
       `pull each file the prompt cut or left out with the \`diff_refs\` tool (base \`${FORK}\`, head \`${TIP}\`), passing its path to review the rest of the changes.`,
     );
     expect(note).not.toContain("pull_request_diff");
+    const sent = vi.mocked(streamAi).mock.calls[0]?.[0];
+    expect(sent?.headSha).toBe(TIP);
+    expect(JSON.stringify(sent)).not.toContain("^{commit}");
+  });
+
+  it("reads the fork point from the bare base name when the base tip is unread", async () => {
+    vi.mocked(gitBranchTips).mockResolvedValue({ feature: TIP });
+    vi.mocked(gitMergeBase).mockResolvedValue({
+      mergeBase: FORK,
+      compareRev: "refs/heads/feature",
+    });
+    await localTruncationNote();
+    expect(gitMergeBase).toHaveBeenCalledWith("/r", "main", `${TIP}^{commit}`);
   });
 
   it("has the reader report what it could not read when the fork-point read fails", async () => {

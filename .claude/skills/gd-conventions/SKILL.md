@@ -2160,8 +2160,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   at the backends' read limit is decided in one TypeScript place,
   `reachedForgeReadLimit` beside `FORGE_DIFF_READ_LIMIT_BYTES`
   (`src/lib/ai/forge-diff-limit.ts`, KEEP IN SYNC with read_forge.rs's const
-  and the `reached_limit` check in `pr_diff_for_path`): the review tools'
-  read-limit notes read it, never an inline byte count.
+  and the `reached_limit` check in `pr_diff_for_path`): a forge diff's
+  `truncated` flag and the review tools' read-limit notes read it, never an
+  inline byte count.
 - **PR diff by file** — both `pull_request_diff` tools (the HTTP one in
   `src/lib/ai/review-tools.ts`, the MCP one in
   `src-tauri/src/mcp_server/read_forge.rs`) take an optional `path` and return

@@ -59,6 +59,7 @@ import {
 } from "@/lib/git/api";
 import { FULL_OID_RE } from "@/lib/git/oid";
 import { PR_DIFF_MOVED_RECHECK_MS, PrDiffMovedError } from "@/lib/git/queries";
+import { commitRev } from "@/lib/git/ref-name";
 import { repoIdentity } from "@/lib/git/repo-identity";
 import {
   type DiffStatEntry,
@@ -121,7 +122,9 @@ export interface ReviewDiff {
 
 /** The commit a review reads and the comparison its diff is read at. */
 export type ReviewAt =
-  | { kind: "local"; head: string; base: string } // base: tip sha, or the base name when unread
+  /** `head` is a bare sha. `baseRev` is the base tip pinned by `commitRev`, or
+   *  the base name when its tip was unread: a rev for git, never shown. */
+  | { kind: "local"; head: string; baseRev: string }
   | { kind: "remote"; head: string; pr: PrDetails };
 
 /** A review whose pull request kept moving while its diff loaded. */
@@ -607,7 +610,12 @@ async function readReviewAt(
       ]);
       const head = tipOf(tips, refs.head);
       if (!head) return undefined;
-      return { kind: "local", head, base: tipOf(tips, refs.base) ?? refs.base };
+      const base = tipOf(tips, refs.base);
+      return {
+        kind: "local",
+        head,
+        baseRev: base ? commitRev(base) : refs.base,
+      };
     }
     if (target.kind === "remote" && /^\d+$/.test(target.ref)) {
       const pr = await forgePrView(
@@ -990,7 +998,7 @@ export async function startReview(
     if (localAt && (mcpTools || httpTools)) {
       // The best-effort catch sits inside the race, so an abort still rejects.
       const mergeBase = await unlessAborted(runAbort.signal, () =>
-        gitMergeBase(context.repoPath, localAt.base, localAt.head)
+        gitMergeBase(context.repoPath, localAt.baseRev, commitRev(localAt.head))
           .then((sides) => sides.mergeBase || undefined)
           .catch(() => undefined),
       );

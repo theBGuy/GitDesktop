@@ -589,6 +589,42 @@ describe("plan store: notices and the stored conversation id", () => {
   );
 });
 
+describe("plan store: links to local files", () => {
+  const LINK = "[`src/a.ts`](file:///C:/Users/me/repo/src/a.ts#L5)";
+  const MD = `Title: Fix ${LINK}\n\n## Goal\n\nChange ${LINK}.`;
+
+  it.each([
+    ["plain", MD],
+    ["wrapped in a fence", `\`\`\`markdown\n${MD}\n\`\`\``],
+  ])("never reach the draft (%s answer)", async (_how, text) => {
+    usePlanStore.setState({ runs: [plan("a")] });
+    const run = await startTurn("a");
+    run.emit({ kind: "done", text, costUsd: null, isError: false });
+    await run.finish();
+    expect(find("a")?.draft).toMatchObject({
+      title: "Fix `src/a.ts`:5",
+      body: "## Goal\n\nChange `src/a.ts`:5.",
+    });
+  });
+
+  it("never reach the stored text, streamed or left by a killed run", async () => {
+    usePlanStore.setState({ runs: [plan("a"), plan("b")] });
+    const a = await startTurn("a");
+    a.emit({ kind: "delta", text: `Change ${LINK}.` });
+    expect(find("a")?.text).toBe("Change `src/a.ts`:5.");
+    await a.finish();
+    const b = await startTurn("b");
+    b.emit({
+      kind: "error",
+      message: "timed out",
+      partialText: `Change ${LINK}.`,
+      timedOut: true,
+    });
+    await b.finish();
+    expect(find("b")?.text).toBe("Change `src/a.ts`:5.");
+  });
+});
+
 describe("plan store: every Stop and Dismiss cancels its own turn's run id", () => {
   const cancelCalls = () => vi.mocked(cancelAgentSession).mock.calls;
 

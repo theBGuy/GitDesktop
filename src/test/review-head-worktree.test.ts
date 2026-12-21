@@ -701,8 +701,8 @@ describe("a review's commit snapshot", () => {
     expect(run.phase).toBe("done");
     expect(gitBranchDiff).toHaveBeenCalledWith(
       "/r-snap-local",
-      BASE_TIP,
-      TIP,
+      `${BASE_TIP}^{commit}`,
+      `${TIP}^{commit}`,
       200000,
     );
     expect(gitReviewWorktree).toHaveBeenCalledWith("/r-snap-local", TIP);
@@ -715,7 +715,7 @@ describe("a review's commit snapshot", () => {
     expect(gitBranchDiff).toHaveBeenCalledWith(
       "/r-snap-local",
       "main",
-      TIP,
+      `${TIP}^{commit}`,
       200000,
     );
   });

@@ -20,6 +20,7 @@ import {
   READS_REPO_BY_PATH,
   WEB_PAGE_READS,
 } from "@/lib/ai/agent-capabilities";
+import { withoutLocalFileLinks } from "@/lib/ai/local-file-links";
 import {
   buildResearchDistillPrompt,
   buildResearchFollowUp,
@@ -149,7 +150,8 @@ export interface ResearchRun {
   /** The user stopped this run mid-turn (Stop). Idle but restartable; tells the
    *  canvas to offer Restart instead of treating partial output as a report. */
   stopped: boolean;
-  /** The latest streamed report markdown (replaced each turn). */
+  /** The latest streamed report markdown (replaced each turn), without links to
+   *  local files; `segments` keep them. */
   text: string;
   /** Transient tool-activity note (e.g. "Searching the web…"). */
   status: string;
@@ -241,16 +243,15 @@ function slugify(title: string): string {
   );
 }
 
-/** Drop any pre-report narration (the streamed report is already cleaned by
- *  `extractResearchReport`; this is the fallback for a turn we only have raw text
- *  for, e.g. reloaded). */
+/** Drop any pre-report narration and links to local files: the fallback for a turn
+ *  with no parsed report (stopped, failed or reloaded), and the distilled brief. */
 function cleanReportText(text: string): string {
   const t = text
     .replace(/^\s*```[a-z]*\n?/i, "")
     .replace(/```\s*$/g, "")
     .trim();
   const at = t.search(/^#{1,6}\s+\S/m);
-  return at > 0 ? t.slice(at).trim() : t;
+  return withoutLocalFileLinks(at > 0 ? t.slice(at).trim() : t);
 }
 
 /**
@@ -480,7 +481,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
             finalText += ev.text;
             const cur = get().runs.find((r) => r.id === id);
             patch(id, {
-              text: finalText,
+              text: withoutLocalFileLinks(finalText),
               segments: appendTranscriptText(cur?.segments ?? [], ev.text),
               status: "",
             });
@@ -531,7 +532,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
               finalText = ev.partialText;
               const cur = get().runs.find((r) => r.id === id);
               patch(id, {
-                text: finalText,
+                text: withoutLocalFileLinks(finalText),
                 segments: ensureTranscriptText(cur?.segments ?? [], finalText),
               });
             }
@@ -551,7 +552,11 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       notifyDone(true);
       return;
     }
-    const { title, report } = extractResearchReport(finalText);
+    const parsed = extractResearchReport(finalText);
+    // Cleaned after the parse, which unwraps a fence around the whole answer: links
+    // inside a fence are code, and left alone.
+    const title = withoutLocalFileLinks(parsed.title);
+    const report = withoutLocalFileLinks(parsed.report);
     if (!report.trim()) {
       patch(id, {
         generating: false,

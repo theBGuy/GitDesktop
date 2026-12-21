@@ -93,6 +93,54 @@ test("a terminal carried only by the return settles as done", () => {
   assert.equal(whole.texts.at(-1), FINAL);
 });
 
+test("local file links leave every text and the thoughts, and the narration still peels", () => {
+  const { run, texts } = harness();
+  const link = "[src/a.ts](file:///C:/Users/me/repo/src/a.ts#L5-L8)";
+  const answer = `### Report\nSee ${link}.`;
+  run.onEvent(delta(`Reading ${link}…`));
+  run.onEvent(delta("\n\n"));
+  run.onEvent(delta(answer));
+  assert.deepEqual(run.onEvent(done(answer)), {
+    kind: "done",
+    costUsd: null,
+    thoughts: "Reading src/a.ts:5-8…",
+  });
+  assert.equal(texts.at(-1), "### Report\nSee src/a.ts:5-8.");
+  assert.deepEqual(
+    texts.filter((t) => /file:/i.test(t)),
+    [],
+  );
+
+  const killed = harness();
+  killed.run.onEvent(error("timed out", { partialText: answer }));
+  assert.deepEqual(killed.texts, ["### Report\nSee src/a.ts:5-8."]);
+});
+
+test("verbatim leaves the text raw on every path", () => {
+  const answer = "[a](file:///x) file:///C:/Users/me/a";
+  for (const verbatim of [true, false]) {
+    const settle = (events) => {
+      const texts = [];
+      const run = createCliSettle({
+        setText: (t) => texts.push(t),
+        setStatus: () => {},
+        verbatim,
+      });
+      const outcome = events.map((e) => run.onEvent(e)).at(-1);
+      return { texts, outcome };
+    };
+    const shown = verbatim ? answer : "a a";
+    const finished = settle([delta(answer), delta(answer), done(answer)]);
+    assert.equal(finished.texts[0], shown);
+    assert.equal(finished.texts.at(-1), shown);
+    assert.equal(finished.outcome.thoughts, shown);
+    assert.deepEqual(
+      settle([error("timed out", { partialText: answer })]).texts,
+      [shown],
+    );
+  }
+});
+
 test("a cancelled bare return resolves, keeping the buffer as-is", () => {
   const { run, texts } = harness();
   for (const d of CUT_DELTAS) run.onEvent(delta(d));

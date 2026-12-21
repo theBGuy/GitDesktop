@@ -6,4 +6,6 @@
   names end in low, medium, high or xhigh), and each run draws on your weekly
   Antigravity quota. When a permission rule blocks a review's step, or
   Antigravity skips one it lacks permission for, the finished review keeps a
-  warning line saying so, in Previous reviews and in what an automation posts.
+  warning line saying so, in Previous reviews and in what an automation posts. A
+  review that isn't agentic can't read your files, so a file read blocked there
+  adds no warning.

@@ -909,9 +909,10 @@ const AGY_PRINT_TIMEOUT: &str = "Antigravity stopped at its own time limit befor
 #[derive(Debug)]
 pub(crate) struct AgyStream {
     surface: AgySurface,
+    access: AgyAccess,
     /// Step indexes already reported as a tool step.
     tools: HashSet<i64>,
-    /// Step indexes already noted as blocked by a rule.
+    /// Step indexes a rule blocked, those that sent no note included.
     blocked: HashSet<i64>,
     /// Whether any text was streamed.
     streamed: bool,
@@ -930,9 +931,10 @@ pub(crate) struct AgyStream {
 }
 
 impl AgyStream {
-    pub(crate) fn new(surface: AgySurface) -> Self {
+    pub(crate) fn new(surface: AgySurface, access: AgyAccess) -> Self {
         Self {
             surface,
+            access,
             tools: HashSet::new(),
             blocked: HashSet::new(),
             streamed: false,
@@ -973,6 +975,13 @@ impl AgyStream {
         }
     }
 
+    /// Whether a rule-blocked step is one this run's settings deny by design: an
+    /// `Isolated` run was never meant to read files, so its reader gets no warning.
+    fn blocked_by_design(&self, tool_name: Option<&str>) -> bool {
+        self.access == AgyAccess::Isolated
+            && AGY_FILE_READ_KINDS.contains(&agy_tool_kind(tool_name))
+    }
+
     /// A note sent to this run's reader: a review gets its status line, then the same
     /// sentence as a notice; a session gets the notice alone.
     fn note(&self, code: &'static str, text: String) -> Vec<ReviewEvent> {
@@ -985,6 +994,9 @@ impl AgyStream {
         }
     }
 }
+
+/// The `agy_tool_kind` categories that only read or look for files.
+const AGY_FILE_READ_KINDS: [&str; 3] = ["read", "list", "search"];
 
 /// The app's tool category for an agy tool name.
 fn agy_tool_kind(name: Option<&str>) -> &'static str {
@@ -1176,7 +1188,9 @@ fn parse_step(step: &Value, st: &mut AgyStream) -> Vec<ReviewEvent> {
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
                 .is_some_and(|m| m.contains(AGY_DENY_RULE_MARK));
-            if rule_blocked && st.blocked.insert(index) {
+            // Every block is recorded, since `agy_conclusion` decides on it; only the note
+            // is left out.
+            if rule_blocked && st.blocked.insert(index) && !st.blocked_by_design(name) {
                 let text = format!(
                     "A permission rule blocked Antigravity's {} step.",
                     blocked_step_name(name)
@@ -1981,7 +1995,16 @@ mod tests {
 
     /// Feeds every line through the parser, asserting that none yields a terminal.
     fn parse_all(lines: &[&str], surface: AgySurface) -> (Vec<ReviewEvent>, AgyStream) {
-        let mut st = AgyStream::new(surface);
+        parse_all_as(lines, surface, AgyAccess::RepoRead)
+    }
+
+    /// `parse_all` for a run of the given access.
+    fn parse_all_as(
+        lines: &[&str],
+        surface: AgySurface,
+        access: AgyAccess,
+    ) -> (Vec<ReviewEvent>, AgyStream) {
+        let mut st = AgyStream::new(surface, access);
         let mut events = Vec::new();
         for line in lines {
             let got = parse_agy_line(line, &mut st);
@@ -2024,7 +2047,7 @@ mod tests {
     }
 
     fn one_line(capture: &str, at: usize) -> Vec<Value> {
-        let mut st = AgyStream::new(AgySurface::Session);
+        let mut st = AgyStream::new(AgySurface::Session, AgyAccess::RepoRead);
         wire(&parse_agy_line(lines_of(capture)[at], &mut st))
     }
 
@@ -2041,7 +2064,7 @@ mod tests {
     #[test]
     fn init_line_hands_back_the_top_level_conversation_id() {
         let init = lines_of(T1_RUN1)[0];
-        let mut st = AgyStream::new(AgySurface::Session);
+        let mut st = AgyStream::new(AgySurface::Session, AgyAccess::RepoRead);
         assert_eq!(
             wire(&parse_agy_line(init, &mut st)),
             vec![native("432879bf-2a4d-4247-80a2-4647c4cb5b01")]
@@ -2076,7 +2099,7 @@ mod tests {
         nested["init"]["conversation_id"] = json!("432879bf-2a4d-4247-80a2-4647c4cb5b01");
         shapes.push(nested);
         for shape in shapes {
-            let mut st = AgyStream::new(AgySurface::Session);
+            let mut st = AgyStream::new(AgySurface::Session, AgyAccess::RepoRead);
             assert!(
                 parse_agy_line(&shape.to_string(), &mut st).is_empty(),
                 "{shape}"
@@ -2163,14 +2186,14 @@ mod tests {
             "\"tool_name\":\"mystery\"",
             1,
         );
-        let mut st = AgyStream::new(AgySurface::Session);
+        let mut st = AgyStream::new(AgySurface::Session, AgyAccess::RepoRead);
         assert_eq!(
             wire(&parse_agy_line(&unknown, &mut st)),
             vec![tool("other", Some("git status"))]
         );
         let unnumbered = write[6].replacen("\"step_index\":4,", "", 1);
         assert_ne!(unnumbered, write[6]);
-        let mut st = AgyStream::new(AgySurface::Session);
+        let mut st = AgyStream::new(AgySurface::Session, AgyAccess::RepoRead);
         assert!(parse_agy_line(&unnumbered, &mut st).is_empty());
     }
 
@@ -2232,7 +2255,7 @@ mod tests {
                 "A permission rule blocked Antigravity's tool step.",
             ),
         ] {
-            let mut st = AgyStream::new(AgySurface::Session);
+            let mut st = AgyStream::new(AgySurface::Session, AgyAccess::RepoRead);
             let got = of_kind(&wire(&parse_agy_line(&line, &mut st)), "notice");
             assert_eq!(got, vec![notice("agyToolBlocked", text)]);
             texts.extend(got);
@@ -2261,7 +2284,7 @@ mod tests {
                 &format!("\"tool_name\":\"{id}\""),
                 1,
             );
-            let mut st = AgyStream::new(AgySurface::Session);
+            let mut st = AgyStream::new(AgySurface::Session, AgyAccess::RepoRead);
             texts.extend(of_kind(&wire(&parse_agy_line(&line, &mut st)), "notice"));
         }
         assert_eq!(texts.len(), 3 + known.len());
@@ -2291,11 +2314,11 @@ mod tests {
             r#"{"event":"step_update","step_update":{"step_type":"mystery","step_index":1}}"#,
             typed.as_str(),
         ] {
-            let mut st = AgyStream::new(AgySurface::Session);
+            let mut st = AgyStream::new(AgySurface::Session, AgyAccess::RepoRead);
             assert!(parse_agy_line(line, &mut st).is_empty(), "{line:?}");
             assert!(!st.result_seen());
         }
-        let mut st = AgyStream::new(AgySurface::Session);
+        let mut st = AgyStream::new(AgySurface::Session, AgyAccess::RepoRead);
         assert_eq!(
             wire(&parse_agy_line(&format!("{init}\r"), &mut st)),
             vec![native("432879bf-2a4d-4247-80a2-4647c4cb5b01")]
@@ -2461,13 +2484,13 @@ mod tests {
     #[test]
     fn an_init_after_the_result_emits_nothing() {
         let lines = lines_of(T1_RUN1);
-        let mut st = AgyStream::new(AgySurface::Session);
+        let mut st = AgyStream::new(AgySurface::Session, AgyAccess::RepoRead);
         for line in &lines {
             parse_agy_line(line, &mut st);
         }
         assert!(st.result_seen());
         assert!(parse_agy_line(lines_of(T2_CMD)[0], &mut st).is_empty());
-        let mut fresh = AgyStream::new(AgySurface::Session);
+        let mut fresh = AgyStream::new(AgySurface::Session, AgyAccess::RepoRead);
         assert_eq!(
             wire(&parse_agy_line(lines_of(T2_CMD)[0], &mut fresh)),
             vec![native("ce4777fd-f505-4730-bf64-0b575cb6989b")]
@@ -2658,6 +2681,130 @@ mod tests {
         assert_eq!(terminal["kind"], "done");
         assert_eq!(terminal["isError"], false);
         assert!(of_kind(&events, "error").is_empty());
+    }
+
+    /// The blocked capture's step line for `tool_name` at `index`.
+    fn rule_blocked_line(tool_name: &str, index: i64) -> String {
+        let mut line: Value = serde_json::from_str(lines_of(T2_CMD)[4]).expect("the blocked step");
+        line["step_update"]["tool_name"] = json!(tool_name);
+        line["step_update"]["step_index"] = json!(index);
+        line.to_string()
+    }
+
+    /// A streamed text step's line at `index`.
+    fn text_line(text: &str, index: i64) -> String {
+        json!({"event": "step_update", "step_update": {
+            "step_index": index, "state": "DONE", "step_type": "agent_response", "text_delta": text
+        }})
+        .to_string()
+    }
+
+    /// A review's status lines and notices, then its terminal, over `tools` blocked by a
+    /// rule and `answer` streamed after them.
+    fn blocked_review(access: AgyAccess, tools: &[&str], answer: &str) -> (Vec<Value>, Value) {
+        let mut lines: Vec<String> = (2..)
+            .zip(tools)
+            .map(|(index, name)| rule_blocked_line(name, index))
+            .collect();
+        if !answer.is_empty() {
+            lines.push(text_line(answer, 90));
+        }
+        lines.push(result_line(&format!(
+            r#""status":"SUCCESS","response":"{answer}""#
+        )));
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let (mut events, st) = parse_all_as(&lines, AgySurface::Review, access);
+        events.extend(agy_conclusion(st, false, ""));
+        let events = wire(&events);
+        let notes = [of_kind(&events, "status"), of_kind(&events, "notice")].concat();
+        (notes, first_terminal(&events).clone())
+    }
+
+    const FILE_READ_TOOLS: [&str; 5] = [
+        "read_file",
+        "list_dir",
+        "grep_search",
+        "view_file",
+        "find_by_name",
+    ];
+
+    /// The status lines, then the notices, of a review whose blocked `steps` are noted.
+    fn block_notes(steps: &[&str]) -> Vec<Value> {
+        let text = |step: &&str| format!("A permission rule blocked Antigravity's {step} step.");
+        let statuses = steps.iter().map(|s| status(&text(s)));
+        let notices = steps.iter().map(|s| notice("agyToolBlocked", &text(s)));
+        statuses.chain(notices).collect()
+    }
+
+    #[test]
+    fn an_isolated_review_sends_no_note_for_a_blocked_file_read() {
+        let (notes, terminal) = blocked_review(AgyAccess::Isolated, &FILE_READ_TOOLS, "Reviewed.");
+        assert_eq!(notes, Vec::<Value>::new());
+        assert_eq!(terminal["kind"], "done", "{terminal}");
+        assert_eq!(terminal["text"], "Reviewed.");
+        assert_eq!(terminal["isError"], false);
+    }
+
+    #[test]
+    fn a_repo_reading_review_still_notes_a_blocked_file_read() {
+        let (notes, terminal) = blocked_review(AgyAccess::RepoRead, &FILE_READ_TOOLS, "Reviewed.");
+        assert_eq!(
+            notes,
+            block_notes(&[
+                "file read",
+                "file listing",
+                "file search",
+                "file read",
+                "file listing",
+            ])
+        );
+        assert_eq!(terminal["kind"], "done", "{terminal}");
+    }
+
+    #[test]
+    fn an_isolated_review_still_notes_every_other_blocked_step() {
+        for (name, step) in [
+            ("run_command", "command"),
+            ("write_file", "file write"),
+            ("edit_file", "file edit"),
+            ("read_url_content", "web page fetch"),
+            ("search_web", "web search"),
+            ("invoke_subagent", "subagent"),
+            ("mystery_tool", "mystery_tool"),
+        ] {
+            let (notes, terminal) =
+                blocked_review(AgyAccess::Isolated, &["read_file", name], "Reviewed.");
+            assert_eq!(notes, block_notes(&[step]), "{name}");
+            assert_eq!(terminal["kind"], "done", "{name}: {terminal}");
+        }
+    }
+
+    #[test]
+    fn an_isolated_run_with_no_answer_after_a_blocked_read_fails_with_the_blocked_sentence() {
+        for name in FILE_READ_TOOLS {
+            let (notes, terminal) = blocked_review(AgyAccess::Isolated, &[name], "");
+            assert_eq!(notes, Vec::<Value>::new(), "{name}");
+            assert_eq!(terminal["kind"], "error", "{name}: {terminal}");
+            assert_eq!(terminal["message"], AGY_BLOCKED_NO_ANSWER, "{name}");
+        }
+        let narration = "I'll read the file first.";
+        let said = text_line(narration, 1);
+        let blocked = rule_blocked_line("read_file", 2);
+        let result = result_line(&format!(r#""status":"SUCCESS","response":"{narration}""#));
+        let (_, st) = parse_all_as(
+            &[said.as_str(), blocked.as_str(), result.as_str()],
+            AgySurface::Review,
+            AgyAccess::Isolated,
+        );
+        assert_eq!(
+            wire(&agy_conclusion(st, false, "")),
+            vec![json!({
+                "kind": "error",
+                "message": AGY_BLOCKED_NO_ANSWER,
+                "partialText": narration,
+                "timedOut": false
+            })]
+        );
     }
 
     #[test]

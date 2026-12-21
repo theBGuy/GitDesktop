@@ -7,6 +7,7 @@ import {
   prDiffOptions,
   prDiffText,
 } from "@/lib/git/queries";
+import { commitRev } from "@/lib/git/ref-name";
 import { type PrDetails, prDiffTarget, type RemoteLens } from "@/lib/git/types";
 import { queryClient } from "@/lib/query-client";
 import {
@@ -27,7 +28,9 @@ export async function localReviewDiff(
   signal?: AbortSignal,
 ): Promise<ReviewDiff> {
   const [base, head] =
-    at?.kind === "local" ? [at.base, at.head] : [refs.base, refs.head];
+    at?.kind === "local"
+      ? [at.baseRev, commitRev(at.head)]
+      : [refs.base, refs.head];
   const d = await unlessAborted(signal, () =>
     gitBranchDiff(repoPath, base, head, 200000),
   );

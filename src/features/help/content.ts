@@ -3271,7 +3271,8 @@ below the review (and saved with it in *Previous reviews*).
 When an **Antigravity** review skipped a step or had one denied, the finished review
 keeps the warning that says so above its text, in the panel and in *Previous reviews*.
 A review an automation posts carries it as one line starting **Reviewer warnings:**;
-posting a review from the panel leaves it out.
+posting a review from the panel leaves it out. An Antigravity review that isn't agentic
+can't read your files, so a file read, listing or search blocked there adds no warning.
 
 Every AI-posted review is **clearly machine-authored**: a branded GitDesktop header and
 footer on the comment, and on a **local PR** a "GitDesktop" bot author with a robot avatar.

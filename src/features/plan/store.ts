@@ -14,6 +14,7 @@ import {
   type TranscriptSegment,
 } from "@/lib/ai/agent";
 import { HOST_HOME_CLEANUP } from "@/lib/ai/agent-capabilities";
+import { withoutLocalFileLinks } from "@/lib/ai/local-file-links";
 import {
   buildPlanPrompt,
   extractPlanDraft,
@@ -110,7 +111,7 @@ export interface PlanRun {
    *  result view to offer Restart instead of treating partial output as a draft. */
   stopped: boolean;
   /** The latest streamed plan markdown (replaced each turn — a refine re-outputs
-   *  the full updated plan). */
+   *  the full updated plan), without links to local files; `segments` keep them. */
   text: string;
   /** Transient tool-activity note (e.g. "Reading files…"). */
   status: string;
@@ -338,7 +339,7 @@ export const usePlanStore = create<PlanState>((set, get) => {
             finalText += ev.text;
             const cur = get().runs.find((r) => r.id === id);
             patch(id, {
-              text: finalText,
+              text: withoutLocalFileLinks(finalText),
               segments: appendTranscriptText(cur?.segments ?? [], ev.text),
               status: "",
             });
@@ -388,7 +389,7 @@ export const usePlanStore = create<PlanState>((set, get) => {
               finalText = ev.partialText;
               const cur = get().runs.find((r) => r.id === id);
               patch(id, {
-                text: finalText,
+                text: withoutLocalFileLinks(finalText),
                 segments: ensureTranscriptText(cur?.segments ?? [], finalText),
               });
             }
@@ -408,7 +409,11 @@ export const usePlanStore = create<PlanState>((set, get) => {
       notifyDone(true);
       return;
     }
-    const { title, body } = extractPlanDraft(finalText);
+    const parsed = extractPlanDraft(finalText);
+    // Cleaned after the parse, which unwraps a fence around the whole answer: links
+    // inside a fence are code, and left alone.
+    const title = withoutLocalFileLinks(parsed.title);
+    const body = withoutLocalFileLinks(parsed.body);
     if (!body.trim()) {
       patch(id, {
         generating: false,

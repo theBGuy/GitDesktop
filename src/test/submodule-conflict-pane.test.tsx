@@ -210,7 +210,7 @@ beforeEach(() => {
     }),
   );
   vi.mocked(gitStage).mockImplementation(async () => undefined);
-  stream.run.mockImplementation(async () => false);
+  stream.run.mockImplementation(async () => null);
   vi.mocked(toast.info).mockClear();
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.error).mockClear();

@@ -72,6 +72,9 @@ export interface CliStreamOpts {
   /** Receives the sentence of each notice the run sends that has one to show
    *  (`noticeEffect(...).note`); silent notices never reach it. */
   onNotice?: (text: string) => void;
+  /** The output is file content or data, so nothing in it is rewritten; omitted, it
+   *  is prose and loses its links to local files. */
+  verbatim?: boolean;
 }
 
 /** Why a repo-aware review stopped before it ran: the commit it reads couldn't
@@ -124,6 +127,7 @@ export async function runCliStream({
   onTimedOut,
   isCancelled,
   onNotice,
+  verbatim,
 }: CliStreamOpts): Promise<void> {
   const kind = providerKind(ai.provider);
   if (!kind) throw new Error(`Unsupported CLI provider: ${ai.provider}`);
@@ -176,6 +180,7 @@ export async function runCliStream({
       const run = createCliSettle({
         setText,
         setStatus,
+        verbatim,
         onNotice: onNotice
           ? (code, text) => {
               const { note } = noticeEffect({ code, text });
@@ -282,6 +287,8 @@ export interface StreamAiOpts {
   isCancelled?: () => boolean;
   /** Receives each shown notice sentence the run sends. CLI path only. */
   onNotice?: (text: string) => void;
+  /** See `CliStreamOpts.verbatim`. CLI path only; HTTP text is never rewritten. */
+  verbatim?: boolean;
   /** CLI path: receives the agent review id (cancel via `cancelAgentReview`). */
   onCliId: (id: string) => void;
   /** HTTP path: receives the AbortController driving the stream (cancel via
@@ -315,12 +322,14 @@ export async function streamAi({
   onTimedOut,
   isCancelled,
   onNotice,
+  verbatim,
   onCliId,
   onAbort,
 }: StreamAiOpts): Promise<void> {
   if (isCliProvider(ai.provider)) {
     await runCliStream({
       onNotice,
+      verbatim,
       ai,
       system,
       prompt,
@@ -391,14 +400,17 @@ export interface RunStreamArgs {
   system: string;
   prompt: string;
   repoPath: string;
+  /** See `CliStreamOpts.verbatim`. */
+  verbatim?: boolean;
 }
 
 /**
  * Generic streaming-AI hook: routes a system+prompt to an HTTP provider (Vercel
  * AI SDK) or a CLI agent subprocess, accumulating the response into `text`.
- * `repoPath` is only used by CLI providers. `run` resolves true only for a run that
- * completed without error and without a cancel, so a caller that consumes `text`
- * afterwards can tell a real result from a failed/cancelled partial.
+ * `repoPath` is only used by CLI providers. `run` resolves with the final text of a
+ * run that completed, and null for one that failed, was cancelled or was superseded.
+ * A caller consuming the result reads that, never `text`: a run can settle before
+ * React commits its last update.
  */
 export function useAiTextStream() {
   const [generating, setGenerating] = useState(false);
@@ -426,11 +438,13 @@ export function useAiTextStream() {
   }, []);
 
   const run = useCallback(
-    async (ai: AiSettings, args: RunStreamArgs): Promise<boolean> => {
+    async (ai: AiSettings, args: RunStreamArgs): Promise<string | null> => {
       const gen = ++runGenRef.current;
       const isCurrent = () => gen === runGenRef.current;
+      let finalText = "";
       // A superseded run must not touch the shared state the newer run now owns.
       const putText = (t: string) => {
+        finalText = t;
         if (isCurrent()) setText(t);
       };
       const putStatus = (s: string) => {
@@ -446,6 +460,7 @@ export function useAiTextStream() {
           system: args.system,
           prompt: args.prompt,
           repoPath: args.repoPath,
+          verbatim: args.verbatim,
           setText: putText,
           setStatus: putStatus,
           isCancelled: () => cancelledRef.current,
@@ -459,10 +474,10 @@ export function useAiTextStream() {
         // A cancel can also settle cleanly (a killed CLI run returns with no terminal
         // event), so success is "no throw AND not cancelled" — and a superseded run
         // must report failure rather than read the newer run's reset cancel flag.
-        return isCurrent() && !cancelledRef.current;
+        return isCurrent() && !cancelledRef.current ? finalText : null;
       } catch (e) {
         if (!cancelledRef.current && isCurrent()) toastError(e);
-        return false;
+        return null;
       } finally {
         // Only the latest run settles the shared state.
         if (isCurrent()) {

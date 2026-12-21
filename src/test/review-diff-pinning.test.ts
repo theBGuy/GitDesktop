@@ -6,6 +6,7 @@ import {
 import { FORGE_DIFF_READ_LIMIT_BYTES } from "@/lib/ai/forge-diff-limit";
 import { forgePrDiffAt, forgePrHeadProof, gitBranchDiff } from "@/lib/git/api";
 import { PR_DIFF_MOVED_RECHECK_MS, PrDiffMovedError } from "@/lib/git/queries";
+import { commitRev } from "@/lib/git/ref-name";
 import type { PrDetails } from "@/lib/git/types";
 import { queryClient } from "@/lib/query-client";
 import {
@@ -83,16 +84,39 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("commitRev spells a commit id as a rev no ref name can equal", () => {
+  expect(commitRev(HEAD)).toBe(`${HEAD}^{commit}`);
+});
+
 describe("a local review's diff", () => {
   const refs = { base: "main", head: "feature" };
 
-  it("reads the pinned shas, never the branch names", async () => {
+  it("reads the pinned commits, spelled so that no ref can capture them", async () => {
     await localReviewDiff("/r", refs, {
       kind: "local",
       head: HEAD,
-      base: BASE_SHA,
+      baseRev: `${BASE_SHA}^{commit}`,
     });
-    expect(gitBranchDiff).toHaveBeenCalledWith("/r", BASE_SHA, HEAD, 200000);
+    expect(gitBranchDiff).toHaveBeenCalledWith(
+      "/r",
+      `${BASE_SHA}^{commit}`,
+      `${HEAD}^{commit}`,
+      200000,
+    );
+  });
+
+  it("reads the base by its bare name when only the head was pinned", async () => {
+    await localReviewDiff("/r", refs, {
+      kind: "local",
+      head: HEAD,
+      baseRev: "main",
+    });
+    expect(gitBranchDiff).toHaveBeenCalledWith(
+      "/r",
+      "main",
+      `${HEAD}^{commit}`,
+      200000,
+    );
   });
 
   it("reads the branch names when the run pinned nothing", async () => {
