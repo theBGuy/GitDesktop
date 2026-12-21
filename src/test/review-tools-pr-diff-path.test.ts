@@ -145,7 +145,7 @@ describe("the shared pull_request_diff path cases", () => {
     expect(CASES.requests).toHaveLength(24);
     expect(CASES.diffRefs.requests).toHaveLength(19);
     expect(CASES.generated.rows).toHaveLength(23);
-    expect(CASES.cuts).toHaveLength(8);
+    expect(CASES.cuts).toHaveLength(18);
   });
 
   it("names and labels every part as its sections row", () => {

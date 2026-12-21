@@ -344,6 +344,18 @@ const REFSPEC_ALLOWLIST = [
     rationale:
       "validates via validate_branch_name at fn entry (rev-expression syntax rejected before the probe)",
   },
+  {
+    file: "git/branches/refs.rs",
+    fn: "branch_first_rev_keeps_a_full_object_id",
+    rationale:
+      "#[cfg(test)] fixture — update-ref targets in a temp repo, named with the commit id that repo's rev-parse printed",
+  },
+  {
+    file: "git/branches/refs.rs",
+    fn: "full_width_names_follow_the_format",
+    rationale:
+      "#[cfg(test)] fixture — update-ref targets in a temp repo, named with that repo's own commit id and a fixed hex literal",
+  },
 ];
 
 // Check B. Empty by design: secrets ride `run_gh_input` / `json_body_args` stdin

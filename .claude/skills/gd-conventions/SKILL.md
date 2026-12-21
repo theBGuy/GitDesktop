@@ -2180,9 +2180,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   a cut header leaves the fragment no name, so it gets no file row and no
   lookup match, and the budgeters label it by its header line. With no
   complete destination line, a complete `rename from` / `copy from` line
-  fixes where the header's a-side field ends; without one, a rename or copy
-  whose bare header has several ` b/` candidates and no equal-name split
-  names no file, since any separator choice would be a guess. Both splitters
+  fixes where the header's a-side field ends; without one, a bare header
+  with several ` b/` candidates names no file when a complete line shows a
+  rename or copy (which never keeps its name, so the equal-name split is no
+  answer either) or when the header is the section's only complete line
+  (the cut may have taken the `similarity index` line that would show
+  one) or, lacking an equal-name split, only `old mode` / `new mode` lines
+  follow it (git writes a rename's mode lines before its similarity
+  line, and only a rename or copy has differing names; with the split,
+  those lines are also a whole pure mode change, which keeps the split),
+  since any choice of separator there would be a guess. Both splitters
   (`splitIntoFileSections` / `split_into_file_sections`) read those
   names once and carry the label built from them (`nameLabel` / `name_label`;
   `markerLabel` / `marker_label` is the same label for a whole section) into
@@ -2205,6 +2212,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   UTF-8 without a NUL becomes that name, and anything else is matched
   literally; a part matches when its new or old name equals the resolved
   request, an empty one matches nothing, and a miss names the request as sent.
+  A C-quoted name whose bytes are not UTF-8 matches nothing, though the part's
+  other name still can (`strictSectionNames` / `strict_section_names`).
   There is no header alias and no retry. The permissive `unescapeCQuoted` /
   `unescape_c_quoted` stays for diff text only (private to its module). Both
   `diff_refs` tools take an optional `path` too: `refusedDiffRefsPath` /
