@@ -13,7 +13,7 @@ import {
 import {
   DIFF_SECTION_BOUNDARY,
   resolveRequestedPath,
-  sectionNames,
+  strictSectionNames,
 } from "@/lib/git/diff-split";
 import type { CommitSummary } from "@/lib/git/types";
 import { isWindows } from "@/lib/hotkeys/binding";
@@ -143,14 +143,16 @@ export function isRefusedPrDiffPath(path: string): boolean {
 }
 
 /** The indices of the parts whose file or old name is the resolved `path`, in
- *  diff order; an empty resolved name matches nothing. KEEP IN SYNC with
- *  `matching_parts` in read_forge.rs. */
+ *  diff order; an empty resolved name matches nothing, and neither does a
+ *  name whose own bytes are not UTF-8 ({@link strictSectionNames}), while the
+ *  part's other name still can. KEEP IN SYNC with `matching_parts` in
+ *  read_forge.rs. */
 function matchingParts(parts: string[], path: string): number[] {
   const name = resolveRequestedPath(path);
   if (name === "") return [];
   const indices = parts.map((_, i) => i);
   return indices.filter((i) => {
-    const { file, old } = sectionNames(parts[i]);
+    const { file, old } = strictSectionNames(parts[i]);
     return file === name || old === name;
   });
 }

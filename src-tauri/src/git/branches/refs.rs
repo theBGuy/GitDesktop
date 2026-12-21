@@ -61,12 +61,29 @@ pub(crate) async fn head_is_unborn(repo_path: &str) -> AppResult<bool> {
 /// Anything that names no local branch (a remote-tracking ref, sha, rev expression)
 /// passes through, as does a failed read, leaving each command's own error to surface.
 /// An input already spelled as a full ref (`refs/...`) is returned untouched, so a
-/// branch literally named `refs/heads/x` can never capture it. Callers validate `name`
-/// first. Not for inputs that may legitimately be TAGS: a tag sharing a branch's name
-/// would lose to the branch.
+/// branch literally named `refs/heads/x` can never capture it. So is a full-length
+/// object id in the repository's own format: git reads one as the object whatever refs
+/// share its name, while the other format's width is a ref name there. Callers
+/// validate `name` first. Not for inputs that may legitimately be TAGS: a tag sharing
+/// a branch's name would lose to the branch.
 pub(crate) async fn branch_first_rev(repo_path: &str, name: &str) -> String {
     if name.starts_with("refs/") {
         return name.to_string();
+    }
+    // All hex, so it cannot read as an option. git echoes a full id of its own width
+    // (lowercased, existing or not) and resolves any other name to the ref's target.
+    if matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let verified = run_git_raw(
+            Some(repo_path),
+            &["rev-parse", "--verify", "--quiet", name],
+            DEFAULT_TIMEOUT,
+        )
+        .await;
+        if let Ok(out) = verified {
+            if out.code == 0 && out.stdout_lossy().trim() == name.to_ascii_lowercase() {
+                return name.to_string();
+            }
+        }
     }
     // Ambiguous names answer empty on stdout with exit 0 (the error rides stderr).
     let resolved = run_git_raw(
@@ -363,6 +380,102 @@ mod tests {
                 "refs/heads/plain"
             ]
         );
+    }
+
+    /// A full object id is the object even when a branch and a tag both take its name
+    /// and point elsewhere: `--symbolic-full-name` answers empty there, and the branch
+    /// listing would otherwise hand back the branch's full ref.
+    #[tokio::test]
+    async fn branch_first_rev_keeps_a_full_object_id() {
+        let (_base, base_dir) = temp_base("branch-first-rev-full-id");
+        let repo = base_dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "a.txt").await;
+        let id = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("a.txt"), "moved\n").unwrap();
+        run(&repo_s, &["commit", "-qam", "moved"]).await;
+        let elsewhere = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        assert_ne!(id, elsewhere);
+        for full in [format!("refs/heads/{id}"), format!("refs/tags/{id}")] {
+            run(&repo_s, &["update-ref", &full, &elsewhere]).await;
+        }
+
+        for name in [id.clone(), id.to_ascii_uppercase()] {
+            let rev = super::branch_first_rev(&repo_s, &name).await;
+            assert_eq!(rev, name);
+            let read = run(&repo_s, &["rev-parse", &rev]).await;
+            assert_eq!(read.trim(), id, "{name}");
+        }
+    }
+
+    /// In a repository of `format`, its own-width full id with a branch and a tag of
+    /// its name stays the object, while a name of the other format's width (a ref name
+    /// there) with a branch and a tag on different commits takes the branch.
+    async fn full_width_names_follow_the_format(format: &str, other_width: usize) {
+        let (_base, base_dir) = temp_base(&format!("branch-first-rev-{format}"));
+        let repo = base_dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        let object_format = format!("--object-format={format}");
+        run(
+            &repo_s,
+            &[
+                "-c",
+                "init.defaultRefFormat=files",
+                "init",
+                "-q",
+                &object_format,
+            ],
+        )
+        .await;
+        run(&repo_s, &["config", "user.email", "t@t.local"]).await;
+        run(&repo_s, &["config", "user.name", "T"]).await;
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        run(&repo_s, &["add", "-A"]).await;
+        run(&repo_s, &["commit", "-qm", "seed"]).await;
+        let id = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("a.txt"), "moved\n").unwrap();
+        run(&repo_s, &["commit", "-qam", "moved"]).await;
+        let elsewhere = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let other = "0123456789abcdef".repeat(4)[..other_width].to_string();
+        for (full, at) in [
+            (format!("refs/heads/{id}"), &elsewhere),
+            (format!("refs/tags/{id}"), &elsewhere),
+            (format!("refs/heads/{other}"), &elsewhere),
+            (format!("refs/tags/{other}"), &id),
+        ] {
+            run(&repo_s, &["update-ref", &full, at]).await;
+        }
+
+        let rev = super::branch_first_rev(&repo_s, &id).await;
+        assert_eq!(rev, id, "{format}");
+        assert_eq!(run(&repo_s, &["rev-parse", &rev]).await.trim(), id);
+        let rev = super::branch_first_rev(&repo_s, &other).await;
+        assert_eq!(rev, format!("refs/heads/{other}"), "{format}");
+        assert_eq!(run(&repo_s, &["rev-parse", &rev]).await.trim(), elsewhere);
+    }
+
+    #[tokio::test]
+    async fn branch_first_rev_reads_a_sha1_repos_64_hex_name_as_a_ref() {
+        full_width_names_follow_the_format("sha1", 64).await;
+    }
+
+    #[tokio::test]
+    async fn branch_first_rev_reads_a_sha256_repos_40_hex_name_as_a_ref() {
+        full_width_names_follow_the_format("sha256", 40).await;
     }
 
     #[test]

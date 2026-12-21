@@ -68,12 +68,28 @@ function unescapeCQuoted(body: string): string {
     for (const byte of encoder.encode(char)) bytes.push(byte);
     i += char.length;
   }
-  // `ignoreBOM`: a leading U+FEFF is part of the name, and a prefix-less
-  // rename/copy name starts the buffer with it.
-  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(
-    new Uint8Array(bytes),
-  );
+  const buffer = new Uint8Array(bytes);
+  try {
+    return strictNameDecoder.decode(buffer);
+  } catch {
+    // A name whose bytes are not UTF-8 still labels its section, as U+FFFD
+    // runs; the count lets the lookups tell it from a real U+FFFD name.
+    lossyNameDecodes++;
+    return lossyNameDecoder.decode(buffer);
+  }
 }
+
+// `ignoreBOM`: a leading U+FEFF is part of the name, and a prefix-less
+// rename/copy name starts the buffer with it.
+const strictNameDecoder = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
+const lossyNameDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/** The C-quoted names {@link unescapeCQuoted} decoded with U+FFFD for bytes
+ *  that are not UTF-8. */
+let lossyNameDecodes = 0;
 
 /**
  * The new-file path from a header token, which is `b/<path>` either bare or
@@ -161,10 +177,16 @@ function equalNameSplit(rest: string): string | undefined {
 /**
  * The header's new path when no complete line names the destination. A
  * complete `rename from` / `copy from` line fixes where the a-side field ends,
- * so the rest is the b-side field. Without that split, a rename or copy whose
- * bare header holds several ` b/` candidates and no equal-name split names no
- * file: any separator would be a guess. KEEP IN SYNC: read_forge.rs ports this
- * as `move_header_path`.
+ * so the rest is the b-side field. Without that split, a bare header holding
+ * several ` b/` candidates names no file when a complete line shows a rename
+ * or copy (which never keeps its name, so the equal-name split is no answer
+ * either) or when the header is the only complete line (the `similarity
+ * index` line that would show one may be what was cut): any separator would be
+ * a guess. So does a header with no equal-name split followed only by `old
+ * mode` / `new mode` lines: differing names come only from a rename or copy,
+ * whose similarity line git writes after its mode lines. With an equal-name
+ * split those lines are also a whole pure mode change, which keeps the split.
+ * KEEP IN SYNC: read_forge.rs ports this as `move_header_path`.
  */
 function moveHeaderPath(complete: string, header: string): string | undefined {
   const source = complete
@@ -183,12 +205,18 @@ function moveHeaderPath(complete: string, header: string): string | undefined {
     /(?<![^\n])(?:similarity index |(?:rename|copy) (?:from|to) [^\n])/.test(
       complete,
     );
+  const after = complete.split("\n").slice(1, -1);
+  const headerOnly = after.length === 0;
+  const modeOnly =
+    !headerOnly &&
+    after.every((l) => l.startsWith("old mode ") || l.startsWith("new mode "));
   const ambiguous =
     !header.startsWith('"') &&
     !header.includes(' "b/') &&
-    header.split(" b/").length > 2 &&
-    equalNameSplit(header) === undefined;
-  return moving && ambiguous ? undefined : headerFilePath(header);
+    header.split(" b/").length > 2;
+  const cut =
+    moving || headerOnly || (modeOnly && equalNameSplit(header) === undefined);
+  return cut && ambiguous ? undefined : headerFilePath(header);
 }
 
 /**
@@ -790,8 +818,18 @@ export function splitUnifiedDiff(
  *  header; without one, its `--- a/<old>` name when that differs from the new
  *  path (GitLab drops the rename lines when it withholds a body). Undefined for
  *  any other section. Only complete lines count ({@link completeLines}).
- *  KEEP IN SYNC: read_forge.rs ports this as `section_old_path`. */
+ *  Read through {@link oldPathBeside}, which read_forge.rs ports. */
 export function sectionOldPath(section: string): string | undefined {
+  return oldPathBeside(section, sectionFilePath(section));
+}
+
+/** {@link sectionOldPath} given the section's already-read new path `file`,
+ *  so a caller can bracket the two reads apart. KEEP IN SYNC: read_forge.rs
+ *  ports this as `old_path_beside`. */
+function oldPathBeside(
+  section: string,
+  file: string | undefined,
+): string | undefined {
   const lines = completeLines(section).split("\n");
   const first = (lines[0] ?? "").replace(/\r$/, "");
   if (!first.startsWith("diff --git ")) return undefined;
@@ -800,9 +838,7 @@ export function sectionOldPath(section: string): string | undefined {
     const line = raw.replace(/\r$/, "");
     if (line.startsWith("--- ")) {
       const old = sideFilePath(line.slice(4), "a/");
-      return old !== undefined && old !== sectionFilePath(section)
-        ? old
-        : undefined;
+      return old !== undefined && old !== file ? old : undefined;
     }
     if (
       line.startsWith("diff --git ") ||
@@ -823,9 +859,26 @@ export function sectionNames(section: string): {
   file: string | undefined;
   old: string | undefined;
 } {
+  const file = sectionFilePath(section);
+  return { file, old: oldPathBeside(section, file) || undefined };
+}
+
+/** {@link sectionNames} for a lookup to compare, per name: a name whose own
+ *  C-quoted bytes are not UTF-8 is undefined, since its U+FFFD runs would also
+ *  match a file really named with U+FFFD; the other name stays. KEEP IN SYNC:
+ *  read_forge.rs ports this as `strict_section_names`. */
+export function strictSectionNames(
+  section: string,
+): ReturnType<typeof sectionNames> {
+  let before = lossyNameDecodes;
+  const file = sectionFilePath(section);
+  const fileExact = lossyNameDecodes === before;
+  before = lossyNameDecodes;
+  const old = oldPathBeside(section, file) || undefined;
+  const oldExact = lossyNameDecodes === before;
   return {
-    file: sectionFilePath(section),
-    old: sectionOldPath(section) || undefined,
+    file: fileExact ? file : undefined,
+    old: oldExact ? old : undefined,
   };
 }
 

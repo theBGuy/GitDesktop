@@ -282,7 +282,18 @@ fn unescape_c_quoted(body: &str) -> String {
         }
         // An unknown escape keeps its character: the loop copies its bytes next.
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).unwrap_or_else(|e| {
+        // A name whose bytes are not UTF-8 still labels its part, as U+FFFD runs;
+        // the count lets the lookups tell it from a real U+FFFD name.
+        LOSSY_NAME_DECODES.with(|n| n.set(n.get().wrapping_add(1)));
+        String::from_utf8_lossy(e.as_bytes()).into_owned()
+    })
+}
+
+thread_local! {
+    /// The C-quoted names [`unescape_c_quoted`] decoded with U+FFFD for bytes that are
+    /// not UTF-8. Mirrors `lossyNameDecodes` in src/lib/git/diff-split.ts.
+    static LOSSY_NAME_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Port of `sideFilePath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
@@ -352,9 +363,15 @@ fn equal_name_split(rest: &str) -> Option<String> {
 
 /// Port of `moveHeaderPath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
 /// The header's new path when no complete line names the destination. A complete
-/// `rename from` / `copy from` line fixes where the a-side field ends; without that
-/// split, a rename or copy whose bare header holds several ` b/` candidates and no
-/// equal-name split names no file, since any separator would be a guess.
+/// `rename from` / `copy from` line fixes where the a-side field ends. Without that
+/// split, a bare header holding several ` b/` candidates names no file when a complete
+/// line shows a rename or copy (which never keeps its name, so the equal-name split is
+/// no answer either) or when the header is the only complete line (the `similarity
+/// index` line that would show one may be what was cut): any separator would be a guess.
+/// So does a header with no equal-name split followed only by `old mode` / `new mode`
+/// lines: differing names come only from a rename or copy, whose similarity line git
+/// writes after its mode lines. With an equal-name split those lines are also a whole
+/// pure mode change, which keeps the split.
 fn move_header_path(complete: &str, header: &str) -> Option<String> {
     let source = first_line_rest(complete, &["rename from ", "copy from "]);
     if let Some(source) = source.filter(|s| !s.is_empty()) {
@@ -377,11 +394,18 @@ fn move_header_path(complete: &str, header: &str) -> Option<String> {
                 .iter()
                 .any(|p| line.strip_prefix(p).is_some_and(|v| !v.is_empty()))
     });
-    let ambiguous = !header.starts_with('"')
-        && !header.contains(" \"b/")
-        && header.matches(" b/").count() > 1
-        && equal_name_split(header).is_none();
-    if moving && ambiguous {
+    // The complete lines after the header (`complete` ends with `\n`).
+    let after: Vec<&str> = complete.split('\n').skip(1).collect();
+    let after = &after[..after.len().saturating_sub(1)];
+    let header_only = after.is_empty();
+    let mode_only = !header_only
+        && after
+            .iter()
+            .all(|l| l.starts_with("old mode ") || l.starts_with("new mode "));
+    let ambiguous =
+        !header.starts_with('"') && !header.contains(" \"b/") && header.matches(" b/").count() > 1;
+    let cut = moving || header_only || (mode_only && equal_name_split(header).is_none());
+    if cut && ambiguous {
         return None;
     }
     header_file_path(header)
@@ -434,10 +458,12 @@ pub(super) fn section_file_path(part: &str) -> Option<String> {
         .or_else(|| non_empty(header.and_then(|h| move_header_path(part, h))))
 }
 
-/// Port of `sectionOldPath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// Port of `oldPathBeside` (`sectionOldPath` given the new path) in
+/// src/lib/git/diff-split.ts. KEEP IN SYNC.
 /// A `rename from` / `copy from` name from the section's own header, else a `--- a/`
-/// name that differs from the new path, each from a complete line ([`complete_lines`]).
-fn section_old_path(part: &str) -> Option<String> {
+/// name that differs from the part's already-read new path `file`, each from a complete
+/// line ([`complete_lines`]). Taking `file` lets a caller bracket the two reads apart.
+fn old_path_beside(part: &str, file: Option<&str>) -> Option<String> {
     let part = complete_lines(part);
     let mut lines = part.split('\n');
     let first = strip_one_cr(lines.next().unwrap_or_default());
@@ -446,7 +472,7 @@ fn section_old_path(part: &str) -> Option<String> {
         let line = strip_one_cr(raw);
         if let Some(rest) = line.strip_prefix("--- ") {
             let old = side_file_path(rest, "a/")?;
-            return (Some(old.as_str()) != section_file_path(part).as_deref()).then_some(old);
+            return (Some(old.as_str()) != file).then_some(old);
         }
         if line.starts_with("diff --git ") || line.starts_with("---") || line.starts_with("@@") {
             return None;
@@ -463,10 +489,27 @@ fn section_old_path(part: &str) -> Option<String> {
 }
 
 /// A section's two decoded names: its file ([`section_file_path`]) and, when it has
-/// one, its old name ([`section_old_path`]). Mirrors `sectionNames` in
+/// one, its old name ([`old_path_beside`]). Mirrors `sectionNames` in
 /// src/lib/git/diff-split.ts. KEEP IN SYNC.
 pub(super) fn section_names(part: &str) -> (Option<String>, Option<String>) {
-    (section_file_path(part), non_empty(section_old_path(part)))
+    let file = section_file_path(part);
+    let old = non_empty(old_path_beside(part, file.as_deref()));
+    (file, old)
+}
+
+/// [`section_names`] for a lookup to compare, per name: a name whose own C-quoted
+/// bytes are not UTF-8 is `None`, since its U+FFFD runs would also match a file really
+/// named with U+FFFD; the other name stays. Mirrors `strictSectionNames` in
+/// src/lib/git/diff-split.ts. KEEP IN SYNC.
+pub(super) fn strict_section_names(part: &str) -> (Option<String>, Option<String>) {
+    let count = || LOSSY_NAME_DECODES.with(std::cell::Cell::get);
+    let before = count();
+    let file = section_file_path(part);
+    let file_exact = count() == before;
+    let before = count();
+    let old = non_empty(old_path_beside(part, file.as_deref()));
+    let old_exact = count() == before;
+    (file.filter(|_| file_exact), old.filter(|_| old_exact))
 }
 
 /// Git's C-quoted spelling of `name` with its quotes, in the `core.quotePath=false`
@@ -581,8 +624,9 @@ pub(super) fn resolve_requested_path(request: &str) -> String {
 }
 
 /// The indices of the parts whose file or old name is the resolved `path`, in diff
-/// order; an empty resolved name matches nothing. Mirrors `matchingParts` in
-/// src/lib/ai/review-tools.ts. KEEP IN SYNC.
+/// order; an empty resolved name matches nothing, and neither does a name whose own
+/// bytes are not UTF-8 ([`strict_section_names`]), while the part's other name still
+/// can. Mirrors `matchingParts` in src/lib/ai/review-tools.ts. KEEP IN SYNC.
 pub(super) fn matching_parts(parts: &[&str], path: &str) -> Vec<usize> {
     let name = resolve_requested_path(path);
     if name.is_empty() {
@@ -590,7 +634,7 @@ pub(super) fn matching_parts(parts: &[&str], path: &str) -> Vec<usize> {
     }
     (0..parts.len())
         .filter(|&i| {
-            let (file, old) = section_names(parts[i]);
+            let (file, old) = strict_section_names(parts[i]);
             file.as_deref() == Some(name.as_str()) || old.as_deref() == Some(name.as_str())
         })
         .collect()
@@ -1648,7 +1692,7 @@ mod tests {
     fn a_cut_final_line_names_no_part() {
         let cases = pr_diff_cases();
         let cuts = cut_diffs(&cases);
-        assert_eq!(cuts.len(), 8);
+        assert_eq!(cuts.len(), 18);
         let mut misses = Vec::new();
         for (diff, cut) in &cuts {
             let parts = diff_parts(diff);

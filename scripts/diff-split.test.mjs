@@ -2540,7 +2540,7 @@ const CUTS = JSON.parse(
 ).cuts;
 
 test("a cut final line names no file row and keys no section", () => {
-  assert.equal(CUTS.length, 8);
+  assert.equal(CUTS.length, 18);
   for (const cut of CUTS) {
     const text = cut.diff.join("\n");
     const files = cut.sections.flatMap((row) => row.file ?? []);
@@ -2549,7 +2549,12 @@ test("a cut final line names no file row and keys no section", () => {
       files,
       text,
     );
-    assert.deepEqual([...splitUnifiedDiff(text).keys()], files, text);
+    // A Map key per name: parts sharing one (a U+FFFD decode) share a key.
+    assert.deepEqual(
+      [...splitUnifiedDiff(text).keys()],
+      [...new Set(files)],
+      text,
+    );
     assert.deepEqual(
       text
         .split(DIFF_SECTION_BOUNDARY)

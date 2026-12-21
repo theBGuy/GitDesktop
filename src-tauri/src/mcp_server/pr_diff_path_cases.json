@@ -477,6 +477,212 @@
         { "request": "old.txt", "sections": [] },
         { "request": "ol", "sections": [] }
       ]
+    },
+    {
+      "diff": [
+        "diff --git a/p b/n.txt b/p b/n.txt",
+        "similarity index 100%",
+        ""
+      ],
+      "sections": [
+        { "file": null, "old": null, "label": null }
+      ],
+      "restored": [
+        { "file": null, "old": null }
+      ],
+      "lookups": [
+        { "request": "p b/n.txt", "sections": [] },
+        { "request": "n.txt", "sections": [] },
+        { "request": "p b/n.txt b/p", "sections": [] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/old.txt b/new b/tail.txt",
+        ""
+      ],
+      "sections": [
+        { "file": null, "old": null, "label": null }
+      ],
+      "restored": [
+        { "file": "tail.txt", "old": null }
+      ],
+      "lookups": [
+        { "request": "tail.txt", "sections": [] },
+        { "request": "new b/tail.txt", "sections": [] },
+        { "request": "old.txt", "sections": [] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/p b/n.txt b/p b/n.txt",
+        ""
+      ],
+      "sections": [
+        { "file": null, "old": null, "label": null }
+      ],
+      "restored": [
+        { "file": "p b/n.txt", "old": null }
+      ],
+      "lookups": [
+        { "request": "p b/n.txt", "sections": [] },
+        { "request": "n.txt", "sections": [] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/docs/old.md b/docs/new.md",
+        ""
+      ],
+      "sections": [
+        { "file": "docs/new.md", "old": null, "label": "docs/new.md" }
+      ],
+      "restored": [
+        { "file": "docs/new.md", "old": null }
+      ],
+      "lookups": [
+        { "request": "docs/new.md", "sections": ["diff --git a/docs/old.md b/docs/new.md"] },
+        { "request": "docs/old.md", "sections": [] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git \"a/bad\\377.txt\" \"b/bad\\377.txt\"",
+        "--- \"a/bad\\377.txt\"",
+        "+++ \"b/bad\\377.txt\"",
+        "@@ -1 +1 @@",
+        "-not utf-8 one",
+        "+not utf-8 two",
+        "diff --git \"a/bad\\357\\277\\275.txt\" \"b/bad\\357\\277\\275.txt\"",
+        "--- \"a/bad\\357\\277\\275.txt\"",
+        "+++ \"b/bad\\357\\277\\275.txt\"",
+        "@@ -1 +1 @@",
+        "-replacement one",
+        "+replacement two",
+        ""
+      ],
+      "sections": [
+        { "file": "bad\ufffd.txt", "old": null, "label": "bad\ufffd.txt" },
+        { "file": "bad\ufffd.txt", "old": null, "label": "bad\ufffd.txt" }
+      ],
+      "restored": [
+        { "file": "bad\ufffd.txt", "old": null },
+        { "file": "bad\ufffd.txt", "old": null }
+      ],
+      "lookups": [
+        {
+          "request": "bad\ufffd.txt",
+          "sections": ["diff --git \"a/bad\\357\\277\\275.txt\" \"b/bad\\357\\277\\275.txt\""]
+        },
+        {
+          "request": "\"bad\\357\\277\\275.txt\"",
+          "sections": ["diff --git \"a/bad\\357\\277\\275.txt\" \"b/bad\\357\\277\\275.txt\""]
+        },
+        { "request": "\"bad\\377.txt\"", "sections": [] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git \"a/caf\\351.txt\" \"b/caf\\303\\251.txt\"",
+        "similarity index 100%",
+        "rename from \"caf\\351.txt\"",
+        "rename to \"caf\\303\\251.txt\"",
+        ""
+      ],
+      "sections": [
+        { "file": "café.txt", "old": "caf\ufffd.txt", "label": "café.txt" }
+      ],
+      "restored": [
+        { "file": "café.txt", "old": "caf\ufffd.txt" }
+      ],
+      "lookups": [
+        {
+          "request": "café.txt",
+          "sections": ["diff --git \"a/caf\\351.txt\" \"b/caf\\303\\251.txt\""]
+        },
+        { "request": "caf\ufffd.txt", "sections": [] },
+        { "request": "\"caf\\351.txt\"", "sections": [] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git \"a/caf\\303\\251.txt\" \"b/caf\\351.txt\"",
+        "similarity index 100%",
+        "rename from \"caf\\303\\251.txt\"",
+        "rename to \"caf\\351.txt\"",
+        ""
+      ],
+      "sections": [
+        { "file": "caf\ufffd.txt", "old": "café.txt", "label": "caf\ufffd.txt" }
+      ],
+      "restored": [
+        { "file": "caf\ufffd.txt", "old": "café.txt" }
+      ],
+      "lookups": [
+        {
+          "request": "café.txt",
+          "sections": ["diff --git \"a/caf\\303\\251.txt\" \"b/caf\\351.txt\""]
+        },
+        { "request": "caf\ufffd.txt", "sections": [] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git \"a/bad\\377.txt\" \"b/bad\\357\\277\\275.txt\"",
+        "similarity index 100%",
+        "rename from \"bad\\377.txt\"",
+        "rename to \"bad\\357\\277\\275.txt\"",
+        ""
+      ],
+      "sections": [
+        { "file": "bad\ufffd.txt", "old": "bad\ufffd.txt", "label": "bad\ufffd.txt" }
+      ],
+      "restored": [
+        { "file": "bad\ufffd.txt", "old": "bad\ufffd.txt" }
+      ],
+      "lookups": [
+        {
+          "request": "bad\ufffd.txt",
+          "sections": ["diff --git \"a/bad\\377.txt\" \"b/bad\\357\\277\\275.txt\""]
+        }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/old.txt b/new b/tail.txt",
+        "old mode 100644",
+        "new mode 100755",
+        "similarity ind"
+      ],
+      "sections": [
+        { "file": null, "old": null, "label": null }
+      ],
+      "restored": [
+        { "file": "tail.txt", "old": null }
+      ],
+      "lookups": [
+        { "request": "tail.txt", "sections": [] },
+        { "request": "new b/tail.txt", "sections": [] },
+        { "request": "old.txt", "sections": [] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/old.txt b/new b/tail.txt",
+        "old mode 100644",
+        "new mo"
+      ],
+      "sections": [
+        { "file": null, "old": null, "label": null }
+      ],
+      "restored": [
+        { "file": "tail.txt", "old": null }
+      ],
+      "lookups": [
+        { "request": "tail.txt", "sections": [] },
+        { "request": "new b/tail.txt", "sections": [] },
+        { "request": "old.txt", "sections": [] }
+      ]
     }
   ],
   "generated": {
