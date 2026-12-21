@@ -95,11 +95,12 @@ Changes to be committed:
 
 That list is what your first commit will hold, and the push sends it to the
 server. `git diff --cached` shows what's inside the files (press `q` to leave
-it). If one of them holds a password or a key, as a `.env` often does, take
-it out before you commit: run `git rm --cached .env`, with that file's name,
-add the name to a `.gitignore`, and run `git add .gitignore`. If the password
-is inside a file that has to go to the server, such as your code, delete it
-from that file instead, and run `git add` on the file again.
+it). If one of them holds a password or a key, as a `.env` often does, take it
+out before you commit: run `git rm --cached -f .env`, with that file's name,
+add the name to a `.gitignore`, and run `git add .gitignore`. The `--cached`
+keeps the file on your disk. If the password is inside a file that has to go
+to the server, such as your code, delete it from that file instead, and run
+`git add` on the file again.
 
 If your commit stopped for a different reason, its own message says which:
 
@@ -255,8 +256,8 @@ set `fetch-depth: 0` on GitHub, or `GIT_DEPTH: 0` under `variables:` on GitLab.
 `dev`, that's `git push -u origin dev`. Capitals count, so `Main` and `main`
 are different names.
 
-A teammate's branch isn't one of yours until you make a local branch from
-it. If you cloned with `--depth` or `--single-branch`, your copy only follows
+A teammate's branch isn't one of yours until you make a local branch from it. If
+you cloned with `--depth` or `--single-branch`, your copy normally follows only
 one branch, so first run `git remote set-branches origin "*"` to follow them
 all. Then run `git fetch origin`, and the branch shows up in `git branch -a`
 as `remotes/origin/teammate`. `git switch --track origin/teammate` makes the
