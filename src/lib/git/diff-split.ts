@@ -175,9 +175,33 @@ function equalNameSplit(rest: string): string | undefined {
 }
 
 /**
+ * The header's b-side when the first complete `--- ` line ahead of any hunk
+ * spells its a-side field. The token ends at its first TAB (git's separator
+ * after a name holding a space; a C-quoted token escapes its own TABs), and
+ * `/dev/null` spells none. KEEP IN SYNC: read_forge.rs ports this as
+ * `minus_witness_path`.
+ */
+function minusWitnessPath(
+  complete: string,
+  header: string,
+): string | undefined {
+  for (const raw of complete.split("\n").slice(1)) {
+    const line = raw.replace(/\r$/, "");
+    if (line.startsWith("@@")) return undefined;
+    if (!line.startsWith("--- ")) continue;
+    const token = line.slice(4).split("\t")[0];
+    if (!token || token === "/dev/null" || !header.startsWith(`${token} `))
+      return undefined;
+    return newFilePath(header.slice(token.length + 1)) || undefined;
+  }
+  return undefined;
+}
+
+/**
  * The header's new path when no complete line names the destination. A
  * complete `rename from` / `copy from` line fixes where the a-side field ends,
- * so the rest is the b-side field. Without that split, a bare header holding
+ * else a complete `--- ` line does ({@link minusWitnessPath}), so the rest is
+ * the b-side field. Without that split, a bare header holding
  * several ` b/` candidates names no file when a complete line shows a rename
  * or copy (which never keeps its name, so the equal-name split is no answer
  * either) or when the header is the only complete line (the `similarity
@@ -201,6 +225,8 @@ function moveHeaderPath(complete: string, header: string): string | undefined {
       if (named) return named;
     }
   }
+  const witnessed = minusWitnessPath(complete, header);
+  if (witnessed) return witnessed;
   const moving =
     /(?<![^\n])(?:similarity index |(?:rename|copy) (?:from|to) [^\n])/.test(
       complete,

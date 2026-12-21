@@ -313,6 +313,7 @@
   "missing": "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path as get_pull_request lists it (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the form to use for a file whose own name is a fully quoted string or blank.",
   "missingCut": "No section of the diff GitDesktop read for this pull request names {path}, but that diff reached GitDesktop's 2,000,000-byte read limit, so the file's changes may lie past where it was cut. get_pull_request lists the changed files.",
   "cutTail": "\n\nThis file's part ends the diff GitDesktop read, which reached its 2,000,000-byte read limit, so it may be cut short.",
+  "cutHeaderTail": "\n\nThe diff GitDesktop read reached its 2,000,000-byte read limit and was cut inside a later file's header, so more of this file's changes may lie past where it was cut.",
   "cutAtBytes": 1999997,
   "cuts": [
     {
@@ -683,8 +684,74 @@
         { "request": "new b/tail.txt", "sections": [] },
         { "request": "old.txt", "sections": [] }
       ]
+    },
+    {
+      "diff": [
+        "diff --git a/old.txt b/new b/tail.txt",
+        "--- a/old.txt",
+        "+++ b/ne"
+      ],
+      "sections": [
+        { "file": "new b/tail.txt", "old": "old.txt", "label": "new b/tail.txt" }
+      ],
+      "restored": [
+        { "file": "ne", "old": "old.txt" }
+      ],
+      "lookups": [
+        { "request": "new b/tail.txt", "sections": ["diff --git a/old.txt b/new b/tail.txt"] },
+        { "request": "old.txt", "sections": ["diff --git a/old.txt b/new b/tail.txt"] },
+        { "request": "tail.txt", "sections": [] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/old x.txt b/new b/tail.txt",
+        "--- a/old x.txt\t",
+        "+++ b/ne"
+      ],
+      "sections": [
+        { "file": "new b/tail.txt", "old": "old x.txt", "label": "new b/tail.txt" }
+      ],
+      "restored": [
+        { "file": "ne", "old": "old x.txt" }
+      ],
+      "lookups": [
+        { "request": "new b/tail.txt", "sections": ["diff --git a/old x.txt b/new b/tail.txt"] },
+        { "request": "old x.txt", "sections": ["diff --git a/old x.txt b/new b/tail.txt"] },
+        { "request": "tail.txt", "sections": [] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/new b/tail.txt b/new b/tail.txt",
+        "new file mode 100644",
+        "--- /dev/null",
+        "+++ b/ne"
+      ],
+      "sections": [
+        { "file": "new b/tail.txt", "old": null, "label": "new b/tail.txt" }
+      ],
+      "restored": [
+        { "file": "ne", "old": null }
+      ],
+      "lookups": [
+        { "request": "new b/tail.txt", "sections": ["diff --git a/new b/tail.txt b/new b/tail.txt"] },
+        { "request": "tail.txt", "sections": [] }
+      ]
     }
   ],
+  "headerCuts": {
+    "path": "cfg/link",
+    "rows": [
+      { "tail": ["diff --git a/cfg/lin"], "matches": 1, "note": "cutHeaderTail" },
+      {
+        "tail": ["diff --git a/cfg/link b/cfg/link", "new file mode 100644", "--- /dev/null", "+++ b/cfg/li"],
+        "matches": 2,
+        "note": "cutTail"
+      },
+      { "tail": ["diff --git a/src/app.ts b/src/app.ts", "--- a/src/ap"], "matches": 1, "note": null }
+    ]
+  },
   "generated": {
     "rows": [
       { "status":"M", "old":null, "path":"\"all\"" },

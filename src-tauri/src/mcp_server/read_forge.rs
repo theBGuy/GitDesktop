@@ -176,6 +176,10 @@ const PR_DIFF_PATH_MISSING_CUT: &str = "No section of the diff GitDesktop read f
 /// Appended after the cap when the matched part ends a diff that may have been cut.
 const PR_DIFF_PATH_CUT_TAIL: &str = "\n\nThis file's part ends the diff GitDesktop read, which reached its 2,000,000-byte read limit, so it may be cut short.";
 
+/// Appended after the cap when the diff may have been cut inside a later part's header,
+/// which then names no file, so a further part of the matched file may lie past the cut.
+const PR_DIFF_PATH_CUT_HEADER_TAIL: &str = "\n\nThe diff GitDesktop read reached its 2,000,000-byte read limit and was cut inside a later file's header, so more of this file's changes may lie past where it was cut.";
+
 /// `pull_request_diff`'s answer for a non-refused `path`.
 #[derive(Debug, PartialEq, Eq)]
 enum PrDiffPart {
@@ -361,13 +365,35 @@ fn equal_name_split(rest: &str) -> Option<String> {
     (&n[half..half + 3] == b" b/" && n[..half] == n[half + 3..]).then(|| names[..half].to_string())
 }
 
+/// Port of `minusWitnessPath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// The header's b-side when the first complete `--- ` line ahead of any hunk spells
+/// its a-side field. The token ends at its first TAB (git's separator after a name
+/// holding a space; a C-quoted token escapes its own TABs), and `/dev/null` spells none.
+fn minus_witness_path(complete: &str, header: &str) -> Option<String> {
+    let token = complete
+        .split('\n')
+        .skip(1)
+        .map(strip_one_cr)
+        .take_while(|line| !line.starts_with("@@"))
+        .find_map(|line| line.strip_prefix("--- "))?
+        .split('\t')
+        .next()
+        .unwrap_or_default();
+    if token.is_empty() || token == "/dev/null" {
+        return None;
+    }
+    let rest = header.strip_prefix(token)?.strip_prefix(' ')?;
+    non_empty(side_file_path(rest, "b/"))
+}
+
 /// Port of `moveHeaderPath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
 /// The header's new path when no complete line names the destination. A complete
-/// `rename from` / `copy from` line fixes where the a-side field ends. Without that
-/// split, a bare header holding several ` b/` candidates names no file when a complete
-/// line shows a rename or copy (which never keeps its name, so the equal-name split is
-/// no answer either) or when the header is the only complete line (the `similarity
-/// index` line that would show one may be what was cut): any separator would be a guess.
+/// `rename from` / `copy from` line fixes where the a-side field ends, else a complete
+/// `--- ` line does ([`minus_witness_path`]). Without that split, a bare header holding
+/// several ` b/` candidates names no file when a complete line shows a rename or copy
+/// (which never keeps its name, so the equal-name split is no answer either) or when
+/// the header is the only complete line (the `similarity index` line that would show
+/// one may be what was cut): any separator would be a guess.
 /// So does a header with no equal-name split followed only by `old mode` / `new mode`
 /// lines: differing names come only from a rename or copy, whose similarity line git
 /// writes after its mode lines. With an equal-name split those lines are also a whole
@@ -387,6 +413,9 @@ fn move_header_path(complete: &str, header: &str) -> Option<String> {
         if named.is_some() {
             return named;
         }
+    }
+    if let Some(named) = minus_witness_path(complete, header) {
+        return Some(named);
     }
     let moving = complete.split('\n').any(|line| {
         line.starts_with("similarity index ")
@@ -678,7 +707,8 @@ pub(super) fn round_trip_misses(
 }
 
 /// `pull_request_diff`'s answer for a non-refused `path`. A diff that reached the read
-/// limit hedges: a miss may lie past the cut, and a matched final part may be cut short.
+/// limit hedges: a miss may lie past the cut, a matched final part may be cut short, and
+/// a final part that names nothing may hide more of the matched file.
 /// Mirrors `prDiffForPath` in src/lib/ai/review-tools.ts. KEEP IN SYNC.
 fn pr_diff_for_path(diff: &str, path: &str) -> PrDiffPart {
     let reached_limit = diff.len() >= FORGE_DIFF_READ_LIMIT_BYTES - 3;
@@ -693,10 +723,15 @@ fn pr_diff_for_path(diff: &str, path: &str) -> PrDiffPart {
         return PrDiffPart::Missing(template.replace("{path}", path));
     };
     let ends_diff = last + 1 == parts.len();
+    let final_unnamed = parts
+        .last()
+        .is_some_and(|p| section_names(p) == (None, None));
     let sections: Vec<&str> = selection.iter().map(|&i| parts[i]).collect();
     let mut text = cap_head(sections.concat(), GH_TEXT_MAX_BYTES);
     if reached_limit && ends_diff {
         text.push_str(PR_DIFF_PATH_CUT_TAIL);
+    } else if reached_limit && final_unnamed {
+        text.push_str(PR_DIFF_PATH_CUT_HEADER_TAIL);
     }
     PrDiffPart::Sections(text)
 }
@@ -1512,6 +1547,10 @@ mod tests {
         assert_eq!(PR_DIFF_PATH_MISSING, case_str(&cases, "missing"));
         assert_eq!(PR_DIFF_PATH_MISSING_CUT, case_str(&cases, "missingCut"));
         assert_eq!(PR_DIFF_PATH_CUT_TAIL, case_str(&cases, "cutTail"));
+        assert_eq!(
+            PR_DIFF_PATH_CUT_HEADER_TAIL,
+            case_str(&cases, "cutHeaderTail")
+        );
         assert_eq!(FORGE_DIFF_READ_LIMIT_BYTES - 3, cut_at_bytes(&cases));
     }
 
@@ -1692,7 +1731,7 @@ mod tests {
     fn a_cut_final_line_names_no_part() {
         let cases = pr_diff_cases();
         let cuts = cut_diffs(&cases);
-        assert_eq!(cuts.len(), 18);
+        assert_eq!(cuts.len(), 21);
         let mut misses = Vec::new();
         for (diff, cut) in &cuts {
             let parts = diff_parts(diff);
@@ -1757,6 +1796,46 @@ mod tests {
         assert!(named.starts_with("diff --git a/src/payment.ts"), "{named}");
         let tail_end = format!("+++ b/src/pay{}", case_str(&cases, "cutTail"));
         assert!(named.ends_with(&tail_end), "{named}");
+    }
+
+    /// The case file's `headerCuts` rows: the case diff's first `cfg/link` part, then
+    /// each row's cut tail, behind filler that brings the text to the read limit. A tail
+    /// cut inside its header names nothing and adds `cutHeaderTail`; a tail that names a
+    /// part keeps the notes a named final part gets.
+    #[test]
+    fn a_cut_inside_a_later_header_notes_the_matched_file() {
+        let cases = pr_diff_cases();
+        let header_cuts = &cases["headerCuts"];
+        let path = header_cuts["path"].as_str().expect("path");
+        let case = case_diff(&cases);
+        let head = pr_diff_file_sections(&case, path)[0];
+        let rows = header_cuts["rows"].as_array().expect("rows");
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let tail: Vec<&str> = row["tail"]
+                .as_array()
+                .expect("tail")
+                .iter()
+                .map(|l| l.as_str().expect("tail line"))
+                .collect();
+            let tail = tail.join("\n");
+            let fill = "diff --git a/fill.txt b/fill.txt\n";
+            let pad = cut_at_bytes(&cases) - head.len() - tail.len() - fill.len() - 1;
+            let diff = format!("{fill}{}\n{head}{tail}", "x".repeat(pad));
+            assert_eq!(diff.len(), cut_at_bytes(&cases));
+            let mut want = head.to_string();
+            if row["matches"].as_u64() == Some(2) {
+                want.push_str(&tail);
+            }
+            if let Some(note) = row["note"].as_str() {
+                want.push_str(case_str(&cases, note));
+            }
+            assert_eq!(
+                pr_diff_for_path(&diff, path),
+                PrDiffPart::Sections(want),
+                "{tail:?}"
+            );
+        }
     }
 
     /// The case file's `oversized` recipe: the false part (its header, then
