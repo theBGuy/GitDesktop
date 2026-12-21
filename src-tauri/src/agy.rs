@@ -871,7 +871,8 @@ const AGY_WAITING: &str = "Antigravity stopped to ask for a permission. GitDeskt
 /// The text agy's own rule-block error carries; a soft denial's does not.
 const AGY_DENY_RULE_MARK: &str = "Matches user-configured deny rule";
 
-/// Which reader a run's notes go to: a review shows a status line, a session a notice.
+/// Which reader a run's notes go to: a review gets a status line and a notice, a session a
+/// notice alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AgySurface {
     Review,

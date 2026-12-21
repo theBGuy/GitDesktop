@@ -1854,7 +1854,8 @@ async function resolveSnapshot(
  * caller can kill the subprocess (CLI providers don't take an AbortSignal).
  * Returns the final answer plus any agentic narration; an {@link EmptyDiffCause}
  * when filtering emptied the diff, or when a cut diff has nothing reviewable in
- * the part read; or null when there is nothing to review or the run was aborted.
+ * the part read; `"head-moved"` when the forge has moved past the head the event
+ * named; or null when there is nothing to review or the run was aborted.
  * `progress` is filled as the run streams, so the caller's catch can keep a
  * timed-out run's output (see {@link RunProgress}).
  */

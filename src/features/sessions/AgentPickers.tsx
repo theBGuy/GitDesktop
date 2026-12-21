@@ -123,8 +123,9 @@ export function modelInputSize(value: string): number {
 /** The model for a run: the agent's models are searchable — its live catalog
  *  where the CLI can list one (opencode, Codex, Copilot, Antigravity), else
  *  that CLI's static suggestions — and any other id typed here reaches the CLI
- *  verbatim (custom providers publish ids no static list can carry). `""` is
- *  the account default and shows the placeholder. */
+ *  verbatim (custom providers publish ids no static list can carry), except
+ *  that Antigravity refuses one starting with "-" or holding whitespace or
+ *  control characters. `""` is the account default and shows the placeholder. */
 export function ModelPicker({
   value,
   onChange,
