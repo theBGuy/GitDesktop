@@ -16,6 +16,7 @@ import {
   sectionNames,
 } from "@/lib/git/diff-split";
 import type { CommitSummary } from "@/lib/git/types";
+import { isWindows } from "@/lib/hotkeys/binding";
 import { errorMessage } from "@/lib/tauri/invoke";
 import { reachedForgeReadLimit } from "./forge-diff-limit";
 import { safeSlice } from "./truncate";
@@ -128,7 +129,7 @@ const READ_FILE_BASE64_MAX = 1_400_000;
 const PR_DIFF_PATH_REFUSAL =
   "path must name a file in this pull request's diff";
 const PR_DIFF_PATH_MISSING =
-  "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path as get_pull_request lists it (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the only form for a file whose own name is a fully quoted string or blank.";
+  "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path as get_pull_request lists it (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the form to use for a file whose own name is a fully quoted string or blank.";
 const PR_DIFF_PATH_MISSING_CUT =
   "No section of the diff GitDesktop read for this pull request names {path}, but that diff reached GitDesktop's 2,000,000-byte read limit, so the file's changes may lie past where it was cut. get_pull_request lists the changed files.";
 const PR_DIFF_PATH_CUT_TAIL =
@@ -186,10 +187,12 @@ export function prDiffForPath(diff: string, path: string): string {
 
 const REFS_DIFF_PATH_REFUSAL = "path must be repo-relative";
 const REFS_DIFF_GIT_REFUSAL = "path must not reach into .git";
+const REFS_DIFF_BACKSLASH_REFUSAL =
+  "path must not hold a backslash on Windows; use / between folders";
 // Byte-identical to read_git.rs's `REFS_DIFF_PATH_MISSING`; both suites assert
 // it against the shared case file.
 const REFS_DIFF_PATH_MISSING =
-  "No changes to {path} between these two revisions. Pass a changed file's repo-relative path (either side of a rename).";
+  "No changes to {path} between these two revisions. Pass a changed file's path (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the form to use for a file whose own name is a fully quoted string.";
 
 /** Why `diff_refs` refuses `path`, or null when git may read it. The blank set
  *  is spelled out, never `trim()`, so it matches `refused_refs_diff_path`
@@ -205,10 +208,24 @@ export function refusedDiffRefsPath(path: string): string | null {
   return null;
 }
 
+/** Why a resolved `diff_refs` name is refused on `windows`: git there reads a
+ *  backslash in a pathspec as a separator, so `old\name` would select
+ *  `old/name`. Asked of the RESOLVED name, so a quoted request whose decoding
+ *  holds no backslash passes. Kept apart from {@link refusedDiffRefsPath} so
+ *  that one stays the same on every platform. Mirrors `refused_backslash_name`
+ *  in git/compare.rs. KEEP IN SYNC. */
+export function refusedBackslashName(
+  name: string,
+  windows: boolean,
+): string | null {
+  return windows && name.includes("\\") ? REFS_DIFF_BACKSLASH_REFUSAL : null;
+}
+
 /** The name `diff_refs` reads for `path`, or why it refuses: the request as
  *  sent is refused first, then its resolved name when resolving changed it, since
- *  the decoded text is new model-derived argv input. Mirrors
- *  `resolved_refs_diff_path` in read_git.rs. KEEP IN SYNC. */
+ *  the decoded text is new model-derived argv input, and the resolved name always
+ *  passes the Windows backslash rule. Mirrors `resolved_refs_diff_path` in
+ *  read_git.rs. KEEP IN SYNC. */
 function resolvedDiffRefsPath(
   path: string,
 ): { path: string } | { refusal: string } {
@@ -216,7 +233,8 @@ function resolvedDiffRefsPath(
   if (refused) return { refusal: refused };
   const resolved = resolveRequestedPath(path);
   const refusedResolved =
-    resolved === path ? null : refusedDiffRefsPath(resolved);
+    (resolved === path ? null : refusedDiffRefsPath(resolved)) ??
+    refusedBackslashName(resolved, isWindows);
   return refusedResolved ? { refusal: refusedResolved } : { path: resolved };
 }
 
@@ -361,9 +379,15 @@ export function buildReviewTools(ctx: ReviewToolContext): ToolSet {
       description:
         "The unified diff between two revisions (`from`..`to`): commit SHAs, " +
         "branches, or tags, up to this tool's size cap. Pass `path` (a changed " +
-        "file's repo-relative path, either side of a rename; a directory " +
-        "returns every changed file under it) to get only that file's diff, up " +
-        "to the same cap: use it for a file the review prompt cut or left out.",
+        "file's repo-relative path, either side of a rename; git's quoted form " +
+        "of the path works, quotes kept and the a/ or b/ prefix dropped, and is " +
+        "the form to use for a file whose own name is a fully quoted string; a " +
+        "directory returns every changed file under it) to get only that " +
+        "file's diff, up to the same cap: use it for a file the review prompt " +
+        'cut or left out. It answers "No diff available (<reason>)." instead ' +
+        "when a revision isn't held locally (missing), `from` isn't an " +
+        "ancestor of `to` (rewritten), or their ancestry can't be read " +
+        "(indeterminate).",
       inputSchema: z.object({
         from: z.string().describe("Base revision."),
         to: z.string().describe("Target revision."),
@@ -371,9 +395,12 @@ export function buildReviewTools(ctx: ReviewToolContext): ToolSet {
           .string()
           .optional()
           .describe(
-            "A changed file's repo-relative path (either side of a rename); a " +
-              "directory returns every changed file under it, up to the cap. " +
-              "Omit it for the whole diff from its start.",
+            "A changed file's repo-relative path (either side of a rename); " +
+              "git's quoted form of that path also works, with its quotes and " +
+              "without the a/ or b/ prefix, and is the form to use for a file " +
+              "whose own name is a fully quoted string. A directory returns " +
+              "every changed file under it, up to the cap. Omit it for the " +
+              "whole diff from its start.",
           ),
       }),
       execute: async ({ from, to, path }, { abortSignal }) => {
@@ -418,7 +445,7 @@ export function buildReviewTools(ctx: ReviewToolContext): ToolSet {
         "up to this tool's size cap. Pass `path` (a changed file's " +
         "repo-relative path, either side of a rename; git's quoted form of " +
         "the path works, quotes kept and the a/ or b/ prefix dropped, and is " +
-        "the only form for a file whose own name is a fully quoted string or " +
+        "the form to use for a file whose own name is a fully quoted string or " +
         "blank) to " +
         "get only that file's part, up to the same cap: use it for a file the " +
         "review prompt cut or left out.",

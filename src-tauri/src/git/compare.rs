@@ -365,8 +365,10 @@ pub(crate) const REFS_DIFF_GIT_REFUSAL: &str = "path must not reach into .git";
 /// a different set); rooted on `/` or `\`, or on a drive letter; a `..` segment; then a
 /// `.git` segment. Segments split on both slashes. The MCP tool asks this of the
 /// request and again of its resolved name, so a quoted request that decodes to only
-/// blanks (`" "`) stays refused. Mirrors `refusedDiffRefsPath` in
-/// src/lib/ai/review-tools.ts. KEEP IN SYNC.
+/// blanks (`" "`) stays refused. The Windows backslash rule is
+/// [`refused_backslash_name`], kept apart so this predicate answers the same on every
+/// platform. Mirrors `refusedDiffRefsPath` in src/lib/ai/review-tools.ts. KEEP IN
+/// SYNC.
 pub(crate) fn refused_refs_diff_path(path: &str) -> Option<&'static str> {
     let b = path.as_bytes();
     let blank = b
@@ -381,6 +383,19 @@ pub(crate) fn refused_refs_diff_path(path: &str) -> Option<&'static str> {
     segments
         .any(|s| s == ".git")
         .then_some(REFS_DIFF_GIT_REFUSAL)
+}
+
+/// The refusal for a `diff_refs` name holding a backslash on Windows.
+pub(crate) const REFS_DIFF_BACKSLASH_REFUSAL: &str =
+    "path must not hold a backslash on Windows; use / between folders";
+
+/// Why a resolved `diff_refs` name is refused on `windows`: git there reads a
+/// backslash in a pathspec as a separator, so `old\name` would select `old/name`
+/// (measured, git 2.51.1.windows.1). Asked of the RESOLVED name, so a quoted request
+/// whose decoding holds no backslash passes. Mirrors `refusedBackslashName` in
+/// src/lib/ai/review-tools.ts. KEEP IN SYNC.
+pub(crate) fn refused_backslash_name(name: &str, windows: bool) -> Option<&'static str> {
+    (windows && name.contains('\\')).then_some(REFS_DIFF_BACKSLASH_REFUSAL)
 }
 
 /// The most bytes [`refs_path_diff`]'s content read may pass as arguments, each
@@ -449,19 +464,21 @@ fn run_after_selection_read() {
 /// [`path_diff_specs`] leaves any partner out, the content read takes `--no-renames`
 /// instead, so every rename in the answer renders unpaired rather than git pairing
 /// names over the narrowed set that the full listing did not pair. Callers refuse
-/// through [`refused_refs_diff_path`] first.
+/// through [`refused_refs_diff_path`] first; on Windows a `path` holding a backslash
+/// returns [`REFS_DIFF_BACKSLASH_REFUSAL`] as an invalid argument before any read.
 pub(crate) async fn refs_path_diff(repo: &str, revs: &[&str], path: &str) -> AppResult<Vec<u8>> {
+    if let Some(reason) = refused_backslash_name(path, cfg!(windows)) {
+        return Err(AppError::InvalidArgument(reason.to_string()));
+    }
     let ids = commit_ids(repo, revs).await?;
     let revs: Vec<&str> = match &ids {
         Some(ids) => ids.iter().map(String::as_str).collect(),
         None => revs.to_vec(),
     };
     let spec = crate::git::pathspec::literal(path);
-    // On Windows git reads a backslash in a pathspec as a separator, so a request
-    // naming a backslash-named file selects nothing and a folder request still
-    // returns one under it (measured, git 2.51.1.windows.1); `path_diff_specs`
-    // leaves out a backslash-named partner or exclusion, which would select another
-    // path.
+    // On Windows git reads a backslash in a pathspec as a separator and would select
+    // another path, so a backslash request is refused above and `path_diff_specs`
+    // leaves out a backslash-named partner or exclusion for the same reason.
     let mut select = vec![
         "diff",
         "--no-ext-diff",
@@ -485,7 +502,15 @@ pub(crate) async fn refs_path_diff(repo: &str, revs: &[&str], path: &str) -> App
     let listing = run_git(Some(repo), &listing_args, DEFAULT_TIMEOUT)
         .await?
         .stdout;
-    let mut content = vec!["diff", "--no-ext-diff", "--no-color", "--no-renames"];
+    // The pathspecs read from the cwd like the listings, while `--no-relative` keeps
+    // a user's `diff.relative` from naming the answer's files from it.
+    let mut content = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        "--no-renames",
+        "--no-relative",
+    ];
     content.extend_from_slice(&revs);
     content.push("--");
     let fixed: usize = content.iter().map(|arg| quoted_arg_bytes(arg)).sum();
@@ -636,6 +661,12 @@ pub async fn git_diff_between_refs(
     validate_ref(&from_ref)?;
     validate_ref(&to_ref)?;
     if let Some(reason) = path.as_deref().and_then(refused_refs_diff_path) {
+        return Err(AppError::InvalidArgument(reason.to_string()));
+    }
+    if let Some(reason) = path
+        .as_deref()
+        .and_then(|p| refused_backslash_name(p, cfg!(windows)))
+    {
         return Err(AppError::InvalidArgument(reason.to_string()));
     }
 
@@ -3127,6 +3158,7 @@ mod tests {
         let cases = diff_refs_cases();
         assert_eq!(REFS_DIFF_PATH_REFUSAL, cases["refusal"]);
         assert_eq!(REFS_DIFF_GIT_REFUSAL, cases["gitRefusal"]);
+        assert_eq!(REFS_DIFF_BACKSLASH_REFUSAL, cases["backslashRefusal"]);
         let refused = cases["refused"].as_array().expect("refused");
         assert_eq!(refused.len(), 13);
         for row in refused {
@@ -3198,7 +3230,8 @@ mod tests {
     /// Either side of the rename answers its one paired section through the command;
     /// a plain change answers git's own literal-pathspec bytes; a directory answers its
     /// changed files; an unchanged file and a glob spelled as a path answer nothing;
-    /// a refused path never reaches git; without `path` the answer is unchanged.
+    /// a refused path never reaches git, a backslash name on Windows included; without
+    /// `path` the answer is unchanged.
     #[tokio::test]
     async fn diff_between_refs_answers_one_file_by_path() {
         let tmp = tempfile::Builder::new()
@@ -3276,6 +3309,37 @@ mod tests {
             let d = delta(Some(path), None).await.unwrap();
             assert!(matches!(d.reason, DeltaReason::Ok), "{path}");
             assert_eq!(d.text, "", "{path}");
+        }
+        // A backslash name is refused on Windows before the presence read, so an
+        // unfetched `from` answers the refusal too; elsewhere it is a literal name.
+        let unheld = "d".repeat(40);
+        let from_unheld = |path: &str| {
+            git_diff_between_refs(
+                repo.clone(),
+                unheld.clone(),
+                head.clone(),
+                None,
+                Some(path.to_string()),
+            )
+        };
+        let control = from_unheld("d/a.txt").await.unwrap();
+        assert!(matches!(control.reason, DeltaReason::Missing));
+        for path in ["d\\a.txt", "d\\"] {
+            let held = delta(Some(path), None).await;
+            let missing = from_unheld(path).await;
+            if cfg!(windows) {
+                for answer in [held.err(), missing.err()] {
+                    assert!(
+                        matches!(&answer, Some(AppError::InvalidArgument(m)) if m == REFS_DIFF_BACKSLASH_REFUSAL),
+                        "{path:?}: {answer:?}"
+                    );
+                }
+            } else {
+                let d = held.unwrap();
+                assert!(matches!(d.reason, DeltaReason::Ok), "{path:?}");
+                assert_eq!(d.text, "", "{path:?}");
+                assert!(matches!(missing.unwrap().reason, DeltaReason::Missing));
+            }
         }
         let capped = delta(Some("d/a.txt"), Some(20)).await.unwrap();
         assert!(capped.truncated);
@@ -3446,7 +3510,9 @@ mod tests {
     /// A rename from `old\name` beside an independently changed `old/name`: on Windows
     /// git would read the partner spec as `old/name`, so the partner stays out and the
     /// request for `new.txt` answers no other file. Control: without the backslash
-    /// rule the answer holds `old/name`.
+    /// rule the answer holds `old/name`. A request for `old\name` is refused, and one
+    /// for `old/name` selects only `old/name`, never its backslash twin (measured, git
+    /// 2.51.1.windows.1).
     #[cfg(windows)]
     #[tokio::test]
     async fn refs_path_diff_leaves_out_a_backslash_partner_on_windows() {
@@ -3484,6 +3550,15 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("b/new.txt"), "{text}");
         assert!(!text.contains("old/name"), "{text}");
+        let refused = refs_path_diff(&repo, &revs, "old\\name").await;
+        assert!(
+            matches!(&refused, Err(AppError::InvalidArgument(m)) if m == REFS_DIFF_BACKSLASH_REFUSAL),
+            "{refused:?}"
+        );
+        let slash = refs_path_diff(&repo, &revs, "old/name").await.unwrap();
+        let slash = String::from_utf8(slash).unwrap();
+        assert!(slash.contains("b/old/name"), "{slash}");
+        assert!(!slash.contains("new.txt"), "{slash}");
     }
 
     fn specs_for(path: &str, selection: &[u8], listing: &[u8]) -> Vec<String> {

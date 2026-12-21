@@ -227,7 +227,7 @@ describe("a truncated review's coverage sentence", () => {
 });
 
 const FORGE_CUT =
-  " The diff GitDesktop read for this pull request may itself have been cut at its read limit, so a file past that point is in neither this prompt nor `pull_request_diff`: read it with `read_file` where it still exists, and name the files you could not cover.";
+  " The diff GitDesktop read for this pull request may itself have been cut at its read limit, so a file past that point has its changes in neither this prompt nor `pull_request_diff`: read it with `read_file` where it still exists, and name the files you could not cover.";
 
 /** A diff over every review budget, so the prompt cuts it by itself. */
 const OVER_BUDGET = `diff --git a/f b/f\n${"+x\n".repeat(200_000)}`;

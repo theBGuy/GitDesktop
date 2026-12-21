@@ -47,7 +47,7 @@ import {
   readRepoInstructions,
   tipOf,
 } from "@/lib/git/api";
-import { diffSectionStats } from "@/lib/git/diff-split";
+import { forgeFileRows } from "@/lib/git/forge-file-rows";
 import { FULL_OID_RE } from "@/lib/git/oid";
 import { repoKeys } from "@/lib/git/queries";
 import { repoIdentity } from "@/lib/git/repo-identity";
@@ -1638,7 +1638,14 @@ interface RunProgress {
 const SNAPSHOT_READ = "snapshot";
 const EXTERNAL_REVIEWS_READ = "extrev:";
 
-type EventDiff = { text: string; truncated: boolean; files: DiffStatEntry[] };
+type EventDiff = {
+  text: string;
+  truncated: boolean;
+  files: DiffStatEntry[];
+  /** The file list may be partial: its read said so, it may describe another
+   *  head, or it was read off a cut text. */
+  filesUnknown?: boolean;
+};
 
 /** One pass's diff and the commit it was read at (absent for an unpinned read),
  *  which every action of the pass reviews, works from and records. */
@@ -1647,13 +1654,46 @@ interface ReviewSnapshot {
   head?: string;
 }
 
-/** A forge diff has no numstat, so its file summary comes from the text; the
- *  raw text's byte length tells whether the forge cut it at its read limit. */
-const forgeDiff = (text: string): EventDiff => ({
-  text,
-  truncated: reachedForgeReadLimit(text),
-  files: diffSectionStats(text),
-});
+/** A forge diff read with no pull request read beside it: its file summary
+ *  comes from the text, so a text the forge cut at its read limit names
+ *  nothing past the cut, and its list says it may be incomplete. */
+function textOnlyDiff(text: string): EventDiff {
+  const truncated = reachedForgeReadLimit(text);
+  return {
+    text,
+    truncated,
+    files: forgeFileRows(text, [], true),
+    filesUnknown: truncated,
+  };
+}
+
+/** A forge diff with its file rows from a pull request read beside it, built
+ *  as the review panel builds them, so a file past a cut is still listed. With
+ *  `head`, a read naming no head or another one can't vouch for that head's
+ *  list; without one (a text read by number) nothing ties the text to the
+ *  list's head, so the list is always taken as partial. `otherPin` says the
+ *  comparison was pinned from another read than `pr`, whose list then can't
+ *  vouch for it either. */
+function forgeDiffWithFiles(
+  text: string,
+  pr: PrDetails,
+  head: string | undefined,
+  otherPin = false,
+): EventDiff {
+  const evidence = forgeHead(pr);
+  const filesUnknown =
+    pr.filesUnknown ||
+    otherPin ||
+    !head ||
+    !evidence ||
+    !sameSha(evidence, head);
+  return {
+    text,
+    truncated: reachedForgeReadLimit(text),
+    files: forgeFileRows(text, pr.files, filesUnknown),
+    filesUnknown,
+  };
+}
 
 /** The head a pull request read names, full or abbreviated: 7 to 64 hex
  *  characters, lowercased. Anything else names no head. */
@@ -1688,6 +1728,10 @@ async function forgeSnapshot(
   const fullNamed = want && FULL_OID_RE.test(want) ? want : undefined;
   let head: string;
   let pin: ReturnType<typeof reviewPin>;
+  // The read `pin` came from, whose files list describes the pinned comparison,
+  // unless `listFromOtherRead` says the pin was taken from a later read.
+  let pinnedPr: PrDetails;
+  let listFromOtherRead = false;
   if (!want) {
     const pr = await viewOrNone();
     const full = pr && pinnableHead(pr);
@@ -1695,10 +1739,14 @@ async function forgeSnapshot(
       const text = await unlessAborted(signal, () =>
         forgePrDiff(repoPath, prNumber, "origin"),
       );
-      return { diff: forgeDiff(text), head: undefined };
+      return {
+        diff: pr ? forgeDiffWithFiles(text, pr, undefined) : textOnlyDiff(text),
+        head: undefined,
+      };
     }
     head = full;
     pin = reviewPin(pr, head);
+    pinnedPr = pr;
   } else {
     const agrees = (read: PrDetails | undefined): read is PrDetails => {
       const evidence = read && forgeHead(read);
@@ -1717,6 +1765,7 @@ async function forgeSnapshot(
     if (!full) throw new Error(REVIEW_DIFF_UNPROVEN);
     head = full;
     pin = reviewPin(pr, head);
+    pinnedPr = pr;
   }
   let read = await readPinnedForgeDiff(
     repoPath,
@@ -1736,11 +1785,22 @@ async function forgeSnapshot(
     if (want && evidence && !sameSha(evidence, want)) return "head-moved";
     const freshFull = fresh && pinnableHead(fresh);
     if (!want && freshFull) head = freshFull;
-    if (fresh) pin = reviewPin(fresh, head);
+    if (fresh) {
+      pin = reviewPin(fresh, head);
+      // Only a read naming the pinned head describes its files; otherwise the
+      // earlier read, whose head agreed, keeps the list, as partial, since the
+      // pin (its base included) now comes from `fresh`.
+      const freshHead = forgeHead(fresh);
+      if (freshHead && sameSha(freshHead, head)) pinnedPr = fresh;
+      else listFromOtherRead = true;
+    }
     read = await readPinnedForgeDiff(repoPath, prNumber, "origin", pin, signal);
     if (read === "moved") throw new Error(REVIEW_HEAD_MOVING);
   }
-  return { diff: forgeDiff(read.text), head };
+  return {
+    diff: forgeDiffWithFiles(read.text, pinnedPr, head, listFromOtherRead),
+    head,
+  };
 }
 
 /** The whole unified diff a review event covers, read at one commit, from
@@ -2024,6 +2084,7 @@ async function generateReviewText(
         event.kind === "commit" ? undefined : event.commitsUnknown,
       diffText: filtered.text,
       diffTruncated: diff.truncated,
+      filesUnknown: diff.filesUnknown,
       files: filtered.files.map((f) => ({
         path: f.path,
         added: f.added,

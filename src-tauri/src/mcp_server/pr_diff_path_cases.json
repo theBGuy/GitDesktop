@@ -268,7 +268,8 @@
   "diffRefs": {
     "refusal": "path must be repo-relative",
     "gitRefusal": "path must not reach into .git",
-    "missing": "No changes to {path} between these two revisions. Pass a changed file's repo-relative path (either side of a rename).",
+    "backslashRefusal": "path must not hold a backslash on Windows; use / between folders",
+    "missing": "No changes to {path} between these two revisions. Pass a changed file's path (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the form to use for a file whose own name is a fully quoted string.",
     "refused": [
       { "path": "", "message": "path must be repo-relative" },
       { "path": " ", "message": "path must be repo-relative" },
@@ -286,29 +287,203 @@
     ],
     "accepted": ["a.txt", "dir/a b.txt", ".gitignore", "a/.github/x", "...", "\u00a0", "src/[slug]/page.tsx", "caf\\303\\251.txt"],
     "requests": [
-      { "path": "\"a/\\056\\056/x\"", "resolved": "a/../x", "refusal": "path must be repo-relative" },
-      { "path": "\"/abs\"", "resolved": "/abs", "refusal": "path must be repo-relative" },
-      { "path": "\"\"", "resolved": "", "refusal": "path must be repo-relative" },
-      { "path": "\"x/\\056git/config\"", "resolved": "x/.git/config", "refusal": "path must not reach into .git" },
-      { "path": "a/\\056\\056/x", "resolved": "a/\\056\\056/x", "refusal": null },
-      { "path": "x/\\056git/config", "resolved": "x/\\056git/config", "refusal": null },
-      { "path": "\"caf\\303\\251.txt\"", "resolved": "café.txt", "refusal": null },
-      { "path": "\"dir/\\\"q\\\".txt\"", "resolved": "dir/\"q\".txt", "refusal": null },
-      { "path": "\"a/\\000b\"", "resolved": "\"a/\\000b\"", "refusal": null },
-      { "path": "caf\\303\\251.txt", "resolved": "caf\\303\\251.txt", "refusal": null },
-      { "path": "\" \"", "resolved": " ", "refusal": "path must be repo-relative" }
+      { "path": "\"a/\\056\\056/x\"", "resolved": "a/../x", "refusal": "path must be repo-relative", "windowsRefusal": "path must be repo-relative" },
+      { "path": "\"/abs\"", "resolved": "/abs", "refusal": "path must be repo-relative", "windowsRefusal": "path must be repo-relative" },
+      { "path": "\"\"", "resolved": "", "refusal": "path must be repo-relative", "windowsRefusal": "path must be repo-relative" },
+      { "path": "\"x/\\056git/config\"", "resolved": "x/.git/config", "refusal": "path must not reach into .git", "windowsRefusal": "path must not reach into .git" },
+      { "path": "a/\\056\\056/x", "resolved": "a/\\056\\056/x", "refusal": null, "windowsRefusal": "path must not hold a backslash on Windows; use / between folders" },
+      { "path": "x/\\056git/config", "resolved": "x/\\056git/config", "refusal": null, "windowsRefusal": "path must not hold a backslash on Windows; use / between folders" },
+      { "path": "\"caf\\303\\251.txt\"", "resolved": "café.txt", "refusal": null, "windowsRefusal": null },
+      { "path": "\"dir/\\\"q\\\".txt\"", "resolved": "dir/\"q\".txt", "refusal": null, "windowsRefusal": null },
+      { "path": "\"a/\\000b\"", "resolved": "\"a/\\000b\"", "refusal": null, "windowsRefusal": "path must not hold a backslash on Windows; use / between folders" },
+      { "path": "caf\\303\\251.txt", "resolved": "caf\\303\\251.txt", "refusal": null, "windowsRefusal": "path must not hold a backslash on Windows; use / between folders" },
+      { "path": "\" \"", "resolved": " ", "refusal": "path must be repo-relative", "windowsRefusal": "path must be repo-relative" },
+      { "path": "old\\name", "resolved": "old\\name", "refusal": null, "windowsRefusal": "path must not hold a backslash on Windows; use / between folders" },
+      { "path": "\"old\\\\name\"", "resolved": "old\\name", "refusal": null, "windowsRefusal": "path must not hold a backslash on Windows; use / between folders" },
+      { "path": "old/name", "resolved": "old/name", "refusal": null, "windowsRefusal": null },
+      { "path": "old\\", "resolved": "old\\", "refusal": null, "windowsRefusal": "path must not hold a backslash on Windows; use / between folders" },
+      { "path": "\"all\"", "resolved": "all", "refusal": null, "windowsRefusal": null },
+      { "path": "\"\\\"all\\\"\"", "resolved": "\"all\"", "refusal": null, "windowsRefusal": null },
+      { "path": "\"a\\134..\\134x\"", "resolved": "a\\..\\x", "refusal": "path must be repo-relative", "windowsRefusal": "path must be repo-relative" },
+      { "path": "\"x\\134.git\\134config\"", "resolved": "x\\.git\\config", "refusal": "path must not reach into .git", "windowsRefusal": "path must not reach into .git" }
     ]
   },
   "refusals": ["", " ", "\t\r\n\f "],
   "refusal": "path must name a file in this pull request's diff",
-  "missing": "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path as get_pull_request lists it (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the only form for a file whose own name is a fully quoted string or blank.",
+  "missing": "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path as get_pull_request lists it (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the form to use for a file whose own name is a fully quoted string or blank.",
   "missingCut": "No section of the diff GitDesktop read for this pull request names {path}, but that diff reached GitDesktop's 2,000,000-byte read limit, so the file's changes may lie past where it was cut. get_pull_request lists the changed files.",
   "cutTail": "\n\nThis file's part ends the diff GitDesktop read, which reached its 2,000,000-byte read limit, so it may be cut short.",
   "cutAtBytes": 1999997,
+  "cuts": [
+    {
+      "diff": [
+        "diff --git a/src/app.ts b/src/app.ts",
+        "--- a/src/app.ts",
+        "+++ b/src/app.ts",
+        "@@ -1 +1 @@",
+        "-old",
+        "+new",
+        "diff --git a/src/payment.ts b/src/payment.ts",
+        "index 1111111..2222222 100644",
+        "--- a/src/payment.ts",
+        "+++ b/src/pay"
+      ],
+      "sections": [
+        { "file": "src/app.ts", "old": null, "label": "src/app.ts" },
+        { "file": "src/payment.ts", "old": null, "label": "src/payment.ts" }
+      ],
+      "restored": [
+        { "file": "src/app.ts", "old": null },
+        { "file": "src/pay", "old": "src/payment.ts" }
+      ],
+      "lookups": [
+        { "request": "src/pay", "sections": [] },
+        { "request": "src/payment.ts", "sections": ["diff --git a/src/payment.ts b/src/payment.ts"] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/src/app.ts b/src/app.ts",
+        "--- a/src/app.ts",
+        "+++ b/src/app.ts",
+        "@@ -1 +1 @@",
+        "-old",
+        "+new",
+        "diff --git a/src/payment.ts b/src/pay"
+      ],
+      "sections": [
+        { "file": "src/app.ts", "old": null, "label": "src/app.ts" },
+        { "file": null, "old": null, "label": null }
+      ],
+      "restored": [
+        { "file": "src/app.ts", "old": null },
+        { "file": "src/pay", "old": null }
+      ],
+      "lookups": [
+        { "request": "src/pay", "sections": [] },
+        { "request": "src/payment.ts", "sections": [] },
+        { "request": "src/app.ts", "sections": ["diff --git a/src/app.ts b/src/app.ts"] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/docs/old.md b/docs/new.md",
+        "similarity index 100%",
+        "rename from docs/old.md",
+        "rename to docs/ne"
+      ],
+      "sections": [
+        { "file": "docs/new.md", "old": "docs/old.md", "label": "docs/new.md" }
+      ],
+      "restored": [
+        { "file": "docs/ne", "old": "docs/old.md" }
+      ],
+      "lookups": [
+        { "request": "docs/ne", "sections": [] },
+        { "request": "docs/new.md", "sections": ["diff --git a/docs/old.md b/docs/new.md"] },
+        { "request": "docs/old.md", "sections": ["diff --git a/docs/old.md b/docs/new.md"] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/docs/old.md b/docs/new.md",
+        "similarity index 100%",
+        "rename from docs/ol"
+      ],
+      "sections": [
+        { "file": "docs/new.md", "old": null, "label": "docs/new.md" }
+      ],
+      "restored": [
+        { "file": "docs/new.md", "old": "docs/ol" }
+      ],
+      "lookups": [
+        { "request": "docs/ol", "sections": [] },
+        { "request": "docs/old.md", "sections": [] },
+        { "request": "docs/new.md", "sections": ["diff --git a/docs/old.md b/docs/new.md"] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/old.txt b/new b/tail.txt",
+        "similarity index 100%",
+        "rename from old.txt",
+        "rename to new b/tail.txt"
+      ],
+      "sections": [
+        { "file": "new b/tail.txt", "old": "old.txt", "label": "new b/tail.txt" }
+      ],
+      "restored": [
+        { "file": "new b/tail.txt", "old": "old.txt" }
+      ],
+      "lookups": [
+        { "request": "new b/tail.txt", "sections": ["diff --git a/old.txt b/new b/tail.txt"] },
+        { "request": "tail.txt", "sections": [] },
+        { "request": "old.txt", "sections": ["diff --git a/old.txt b/new b/tail.txt"] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/old.txt b/new b/tail.txt",
+        "similarity index 100%",
+        "copy from old.txt",
+        "copy to new b/tail.txt"
+      ],
+      "sections": [
+        { "file": "new b/tail.txt", "old": "old.txt", "label": "new b/tail.txt" }
+      ],
+      "restored": [
+        { "file": "new b/tail.txt", "old": "old.txt" }
+      ],
+      "lookups": [
+        { "request": "new b/tail.txt", "sections": ["diff --git a/old.txt b/new b/tail.txt"] },
+        { "request": "tail.txt", "sections": [] },
+        { "request": "old.txt", "sections": ["diff --git a/old.txt b/new b/tail.txt"] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/old.txt b/new b/tail.txt\r",
+        "similarity index 100%\r",
+        "rename from old.txt\r",
+        "rename to new b/tail.txt\r"
+      ],
+      "sections": [
+        { "file": "new b/tail.txt", "old": "old.txt", "label": "new b/tail.txt" }
+      ],
+      "restored": [
+        { "file": "new b/tail.txt", "old": "old.txt" }
+      ],
+      "lookups": [
+        { "request": "new b/tail.txt", "sections": ["diff --git a/old.txt b/new b/tail.txt\r"] },
+        { "request": "tail.txt", "sections": [] },
+        { "request": "old.txt", "sections": ["diff --git a/old.txt b/new b/tail.txt\r"] }
+      ]
+    },
+    {
+      "diff": [
+        "diff --git a/old.txt b/new b/tail.txt",
+        "similarity index 100%",
+        "rename from ol"
+      ],
+      "sections": [
+        { "file": null, "old": null, "label": null }
+      ],
+      "restored": [
+        { "file": null, "old": "ol" }
+      ],
+      "lookups": [
+        { "request": "tail.txt", "sections": [] },
+        { "request": "new b/tail.txt", "sections": [] },
+        { "request": "old.txt", "sections": [] },
+        { "request": "ol", "sections": [] }
+      ]
+    }
+  ],
   "generated": {
     "rows": [
       { "status":"M", "old":null, "path":"\"all\"" },
       { "status":"M", "old":null, "path":"\"lead.txt" },
+      { "status":"M", "old":null, "path":"all" },
       { "status":"M", "old":null, "path":"back\\slash.txt" },
       { "status":"M", "old":null, "path":"café.txt" },
       { "status":"D", "old":null, "path":"del.txt" },
@@ -321,6 +496,8 @@
       { "status":"M", "old":null, "path":"mode.sh" },
       { "status":"R100", "old":"p b/n.txt b/p", "path":"n.txt" },
       { "status":"M", "old":null, "path":"new\nline.txt" },
+      { "status":"M", "old":null, "path":"old/name" },
+      { "status":"M", "old":null, "path":"old\\name" },
       { "status":"A", "old":null, "path":"p b/n.txt" },
       { "status":"R100", "old":"plain-old.txt", "path":"plain-new.txt" },
       { "status":"M", "old":null, "path":"sp ace.txt" },
@@ -341,6 +518,12 @@
       "@@ -1 +1 @@",
       "-lead quote one",
       "+lead quote two",
+      "diff --git a/all b/all",
+      "--- a/all",
+      "+++ b/all",
+      "@@ -1 +1 @@",
+      "-all plain one",
+      "+all plain two",
       "diff --git \"a/back\\\\slash.txt\" \"b/back\\\\slash.txt\"",
       "--- \"a/back\\\\slash.txt\"",
       "+++ \"b/back\\\\slash.txt\"",
@@ -404,6 +587,18 @@
       "@@ -1 +1 @@",
       "-newline one",
       "+newline two",
+      "diff --git a/old/name b/old/name",
+      "--- a/old/name",
+      "+++ b/old/name",
+      "@@ -1 +1 @@",
+      "-old slash one",
+      "+old slash two",
+      "diff --git \"a/old\\\\name\" \"b/old\\\\name\"",
+      "--- \"a/old\\\\name\"",
+      "+++ \"b/old\\\\name\"",
+      "@@ -1 +1 @@",
+      "-old backslash one",
+      "+old backslash two",
       "diff --git a/p b/n.txt b/p b/n.txt",
       "new file mode 100644",
       "--- /dev/null",

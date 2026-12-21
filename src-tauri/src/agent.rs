@@ -6409,11 +6409,25 @@ async fn stream_agent(
             let _ = run_capture(runtime, &["rm", "-f", name], DETECT_TIMEOUT).await;
         }
     }
-    let stderr_text = match tokio::time::timeout(CHILD_EXIT_GRACE, &mut stderr_task).await {
-        Ok(joined) => joined.unwrap_or_default(),
-        // The read never ended (something still holds the pipe open) — abandon it and
-        // report with no stderr, which only weakens the no-result message below.
-        Err(_) => {
+    // A Stop during the join ends the turn as stopped and kills nothing: a session that
+    // exited cleanly has already disarmed its guard above and keeps what its turn started.
+    // A Stop already read skips the join, since its notification is spent.
+    let join = if cancelled {
+        None
+    } else {
+        unless_stopped(
+            &cancel,
+            &mut cancelled,
+            tokio::time::timeout(CHILD_EXIT_GRACE, &mut stderr_task),
+        )
+        .await
+    };
+    let stderr_text = match join {
+        Some(Ok(joined)) => joined.unwrap_or_default(),
+        // The read never ended (something still holds the pipe open) or was stopped:
+        // abandon it, since dropping the handle would only detach it, and report with no
+        // stderr, which only weakens the no-result message below.
+        Some(Err(_)) | None => {
             stderr_task.abort();
             String::new()
         }
@@ -18319,6 +18333,49 @@ opencode/x-preview-f-free
         stop_in_exit_wait(AgentKind::Claude, true, after, true).await;
     }
 
+    /// A Stop sent while a cleanly ended session's stderr join waits on a holder that
+    /// keeps only stderr ends the run with no terminal, and kills nothing: the holder
+    /// still alive is the proof the Stop landed after the clean end's disarm. Antigravity
+    /// sends its terminal only after the join, so an unheard Stop would return its `Done`.
+    #[tokio::test]
+    async fn run_tree_stop_in_the_stderr_join_ends_the_turn_as_stopped() {
+        let dir = tree_dir();
+        let holder = Holder::new(dir.path());
+        let (bin, args) = fake_agent(dir.path(), &holder, Keeps::StderrOnly, true);
+        std::fs::write(dir.path().join("out.jsonl"), AGY_PLAIN_SUCCESS).expect("write out.jsonl");
+        let sink = collector();
+        let cancel = Arc::new(Notify::new());
+        let mut run = Box::pin(fake_run_as(
+            AgentKind::Antigravity,
+            HANG_GUARD,
+            cancel.clone(),
+            &bin,
+            args,
+            dir.path(),
+            false,
+            &sink,
+        ));
+        start_run(&mut run, dir.path(), &holder).await;
+        let_go(dir.path());
+        drive_past_result_line(&mut run, &sink, Duration::from_secs(2)).await;
+        cancel.notify_one();
+        let result = run.await;
+        assert!(
+            matches!(result, Ok(None)),
+            "a Stop in the stderr join returns no terminal, got {result:?}"
+        );
+        assert!(
+            holder.confirm_alive(HANG_GUARD),
+            "the Stop killed the cleanly ended session's holder"
+        );
+        holder.release();
+        assert!(
+            wait_until(|| !holder.alive(), HANG_GUARD),
+            "the released holder never exited"
+        );
+        remove_when_free(dir);
+    }
+
     #[tokio::test]
     async fn run_tree_cancelled_session_kills_its_holder() {
         let dir = tree_dir();
@@ -18610,6 +18667,10 @@ opencode/x-preview-f-free
         "tokio::time::timeout(CHILD_EXIT_GRACE, child.wait())",
     ];
     const UNIX_WAIT: &str = "wait_exit_unreaped(pid, CHILD_EXIT_GRACE)";
+    const STDERR_JOIN_WAIT: &str = "tokio::time::timeout(CHILD_EXIT_GRACE, &mut stderr_task)";
+    /// The join's one arm for an expired read or a Stop: the read task is aborted, since a
+    /// dropped handle only detaches it.
+    const JOIN_ABANDON: &str = "Some(Err(_))|None=>{stderr_task.abort();String::new()}";
     const GROUP_KILL: &str = "kill_process_tree(&mut child, &tree);";
 
     /// Whether a Local's pattern text binds `grace_expired` itself, `mut` or a type annotation
@@ -18669,11 +18730,32 @@ opencode/x-preview-f-free
         ])
     }
 
-    /// Both post-loop waits race the Stop, and the unix review wait, so raced and awaited
-    /// alone, is followed directly by the group kill.
+    /// Both exit waits and the stderr join race the Stop (the bounded reaps after a kill
+    /// do not), a Stop already read skips the join, and the unix review wait, so raced and
+    /// awaited alone, is followed directly by the group kill.
     fn stop_wait_shape(scan: &crate::source_scan::Scan) -> Result<(), String> {
         let all = scan.calls("unless_stopped");
         let raced: Vec<_> = all.iter().filter(races_the_stop).collect();
+        let joins: Vec<_> = raced
+            .iter()
+            .copied()
+            .filter(|c| c.arg(2).is_some_and(|a| a.is(STDERR_JOIN_WAIT)))
+            .collect();
+        // The join sits in the else branch of an `if cancelled { None }`.
+        let skipped = joins.first().is_some_and(|join| {
+            let at = join.at();
+            scan.nodes()
+                .kind(crate::source_scan::Kind::If)
+                .iter()
+                .any(|i| {
+                    i.cond().is_some_and(|c| c.is("cancelled"))
+                        && i.body().is_some_and(|b| b.is("{ None }"))
+                        && i.else_body().is_some_and(|e| {
+                            let range = e.at();
+                            range.start <= at.start && at.end <= range.end
+                        })
+                })
+        });
         let waits = scan.calls("wait_exit_unreaped");
         let unix = (waits.len() == 1)
             .then(|| waits.expect_one())
@@ -18696,9 +18778,11 @@ opencode/x-preview-f-free
             .is_some_and(|n| n.is(GROUP_KILL));
         crate::source_scan::first_failing(&[
             (
-                all.len() == 2 && raced.len() == 2,
-                "both post-loop waits race the Stop",
+                all.len() == 3 && raced.len() == 3,
+                "both exit waits and the stderr join race the Stop",
             ),
+            (joins.len() == 1, "the stderr join is raced"),
+            (skipped, "a Stop already read skips the stderr join"),
             (unix.is_some(), "the unix wait is raced"),
             (awaited.is_some(), "the raced unix wait is awaited alone"),
             (killed, "the group kill follows the raced unix wait"),
@@ -18819,6 +18903,9 @@ opencode/x-preview-f-free
         if stop_wait_shape(scan).is_err() {
             bad.push("11: a post-loop wait does not end on a Stop".into());
         }
+        if body.matches(JOIN_ABANDON).count() != 1 {
+            bad.push("12: a Stop in the stderr join does not abandon the read".into());
+        }
         bad
     }
 
@@ -18875,6 +18962,10 @@ opencode/x-preview-f-free
             .calls("unless_stopped")
             .filter(|c| !scan.calls("wait_exit_unreaped").within(c).is_empty())
             .expect_one();
+        let join_call = scan
+            .calls("unless_stopped")
+            .filter(|c| c.arg(2).is_some_and(|a| a.src().contains("stderr_task")))
+            .expect_one();
         let is_err = scan.methods("is_err").within(&local).expect_one().at();
         let is_ok_mutant = spliced(&open, is_err, "waited.is_ok()");
         flips(
@@ -18902,7 +18993,8 @@ opencode/x-preview-f-free
             "a Stop counts as an expired grace",
         );
         assert_eq!(violations_of(&spared), [shape_message(&spared)]);
-        // Either wait no longer raced against the Stop: the grace's, the unix review wait.
+        // A wait no longer raced against the Stop: the grace's, the unix review wait, the
+        // stderr join.
         let bounded = grace_call.arg(2).expect("the bounded wait").src();
         let grace_unraced = spliced(&open, grace_call.at(), &format!("Some({bounded})"));
         flips(
@@ -18917,7 +19009,7 @@ opencode/x-preview-f-free
             &scan,
             &grace_unraced,
             "the grace wait unraced",
-            "both post-loop waits race the Stop",
+            "both exit waits and the stderr join race the Stop",
         );
         assert_eq!(
             violations_of(&grace_unraced),
@@ -18931,9 +19023,67 @@ opencode/x-preview-f-free
             &scan,
             &unix_unraced,
             "the unix wait unraced",
-            "both post-loop waits race the Stop",
+            "both exit waits and the stderr join race the Stop",
         );
         assert_eq!(violations_of(&unix_unraced), [stop_unraced]);
+        let join_wait = join_call.arg(2).expect("the join's wait").src();
+        let join_unraced = spliced(&open, join_call.at(), &format!("Some({join_wait})"));
+        flips(
+            &stop_check,
+            &scan,
+            &join_unraced,
+            "the stderr join unraced",
+            "both exit waits and the stderr join race the Stop",
+        );
+        assert_eq!(violations_of(&join_unraced), [stop_unraced]);
+        // Still raced, but not on the join's own grace, so the count holds.
+        let join_regraced = spliced(
+            &open,
+            join_call.arg(2).expect("the join's wait").at(),
+            "tokio::time::timeout(CHILD_REAP_GRACE, &mut stderr_task)",
+        );
+        flips(
+            &stop_check,
+            &scan,
+            &join_regraced,
+            "the stderr join's wait replaced",
+            "the stderr join is raced",
+        );
+        assert_eq!(violations_of(&join_regraced), [stop_unraced]);
+        // A Stop already read no longer skips the join: the skip dropped, or keyed on
+        // another flag.
+        let call_at = join_call.at();
+        let skip = scan
+            .nodes()
+            .kind(crate::source_scan::Kind::If)
+            .filter(|i| {
+                i.else_body()
+                    .is_some_and(|e| e.at().start <= call_at.start && call_at.end <= e.at().end)
+            })
+            .expect_one();
+        let join_await = join_call.chain()[0].at();
+        let unskipped = spliced(&open, skip.at(), &open[join_await]);
+        flips(
+            &stop_check,
+            &scan,
+            &unskipped,
+            "the skip dropped",
+            "a Stop already read skips the stderr join",
+        );
+        assert_eq!(violations_of(&unskipped), [stop_unraced]);
+        let mis_keyed = spliced(
+            &open,
+            skip.cond().expect("the skip's flag").at(),
+            "timed_out",
+        );
+        flips(
+            &stop_check,
+            &scan,
+            &mis_keyed,
+            "the skip keyed on the deadline",
+            "a Stop already read skips the stderr join",
+        );
+        assert_eq!(violations_of(&mis_keyed), [stop_unraced]);
         let grace_unbounded = spliced(
             &open,
             grace_call.arg(2).expect("the bounded wait").at(),
@@ -19086,7 +19236,7 @@ opencode/x-preview-f-free
         let from = body.find("letforced=").expect("the decision's start");
         let to = body.find(end).expect("the decision's end") + end.len();
         let lifted = spliced(&body, from..to, "");
-        let join = lifted.find("letstderr_text=").expect("the stderr join");
+        let join = lifted.find("letjoin=").expect("the stderr join");
         let moved = spliced(&lifted, join..join, &body[from..to]);
         breaks(
             &moved,
@@ -19164,6 +19314,10 @@ opencode/x-preview-f-free
         breaks(
             &mutate("&mutstderr_task", "&mutstderr_other"),
             "5: a step is missing: [\"stderr join\"]",
+        );
+        breaks(
+            &mutate("stderr_task.abort();String::new()", "String::new()"),
+            "12: a Stop in the stderr join does not abandon the read",
         );
         breaks(
             &mutate("cmd.spawn()", "cmd.launch()"),

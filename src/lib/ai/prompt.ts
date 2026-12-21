@@ -1,8 +1,10 @@
 import {
   DIFF_SECTION_BOUNDARY,
-  diffSectionStats,
+  nameLabel,
   sectionIsBinary,
+  sectionNames,
 } from "@/lib/git/diff-split";
+import { forgeFileRows } from "@/lib/git/forge-file-rows";
 import type { ContextPack } from "./agent";
 import { branchPrefixSection } from "./branch-prefixes";
 import { distillReadme } from "./readme";
@@ -328,6 +330,26 @@ function renderJiraLine(
 const FILES_DERIVED_LINE = "[file list derived from the diff]";
 const GITLAB_FILES_UNKNOWN_LINE =
   "[GitLab's changes limit applies to the file list and diff; both may be incomplete]";
+// A cut diff (a read's byte cap, a local cap or the prompt budget) can't stand
+// in for a partial list, so these name no cause.
+const FILES_CUT_PARTIAL_LINE =
+  "[file list may be incomplete, and the diff below was cut short — a changed file may appear in neither]";
+const FILES_CUT_UNAVAILABLE_LINE =
+  "[file list unavailable, and the diff below was cut short — files past the cut are named nowhere in this prompt]";
+const COMMITS_CUT_PARTIAL_LINE =
+  "[commit list may be incomplete, and the diff below was cut short]";
+const COMMITS_CUT_UNAVAILABLE_LINE =
+  "[commit list unavailable, and the diff below was cut short]";
+const DELTA_CUT_TRUNCATED_LINE =
+  "[delta truncated — the current diff below was cut short too, so neither shows every change.]";
+/** The PR generator's cut-diff note's close when a list it points at may be partial. */
+const PR_LISTS_MAY_BE_PARTIAL =
+  "The commit list and file summary above may name changes the diff leaves out, though they may be incomplete too.";
+/** How many listed files without a diff section a cut review note names. */
+const UNSHOWN_FILES_CAP = 20;
+/** How a delta body that sends the reader to the diff ends when that diff was cut. */
+const CUT_DIFF_TAIL =
+  ", though it was cut short and may not show every change.)";
 
 /** The files a "Files changed" section lists. An empty list beside a non-empty
  *  diff (typically a failed forge file-list read) is read off the diff and
@@ -338,18 +360,20 @@ export function promptFileList(
   diffText: string,
 ): { files: PrPromptInput["files"]; derived: boolean } {
   if (files.length > 0 || !diffText.trim()) return { files, derived: false };
-  const fromDiff = diffSectionStats(diffText);
+  const fromDiff = forgeFileRows(diffText, [], true);
   return { files: fromDiff, derived: fromDiff.length > 0 };
 }
 
 /** GitLab's /changes cap affects both the list and diff, including derived lists.
  *  Without a disclosure, output is byte-identical to the generate.rs MCP twin,
- *  whose numstat lists are never partial. */
+ *  whose numstat lists are never partial. A cut diff can't stand in for a partial
+ *  list, so the line says the diff was cut, in place of GitLab's own line. */
 function filesChangedSection(
   files: PrPromptInput["files"],
   diffText: string,
   unknown?: boolean,
   provider?: PromptProvider,
+  cut?: boolean,
 ): string {
   const listed = promptFileList(files, diffText);
   const summary = listed.files
@@ -358,6 +382,10 @@ function filesChangedSection(
     )
     .join("\n");
   const section = `## Files changed\n${summary || "(none)"}`;
+  if (unknown && cut)
+    return listed.files.length > 0
+      ? `${section}\n${FILES_CUT_PARTIAL_LINE}`
+      : `${section}\n${FILES_CUT_UNAVAILABLE_LINE}`;
   if (unknown && provider === "gitlab")
     return `${section}\n${GITLAB_FILES_UNKNOWN_LINE}`;
   if (listed.derived) return `${section}\n${FILES_DERIVED_LINE}`;
@@ -367,17 +395,72 @@ function filesChangedSection(
     : `${section}\n[file list unavailable — the diff is authoritative]`;
 }
 
+/** Whether a section's own header, before its body starts, carries git's
+ *  `rename from` line. */
+function hasRenameFrom(section: string): boolean {
+  for (const raw of section.split("\n").slice(1)) {
+    const line = raw.replace(/\r$/, "");
+    if (
+      line.startsWith("diff --git ") ||
+      line.startsWith("---") ||
+      line.startsWith("@@")
+    )
+      return false;
+    if (line.startsWith("rename from ")) return true;
+  }
+  return false;
+}
+
+/** A cut review note's sentence naming the "Files changed" rows that match
+ *  neither name of any section of the diff as read, labelled as the budget's
+ *  omissions are; "" when every row has one. A file the budget dropped has a
+ *  section, so it is never named twice. Only a rename's old name counts: a
+ *  copy's source is still a file of its own, whose section may be past the cut. */
+function unshownFilesNote(
+  files: ReviewPromptInput["files"],
+  diffText: string,
+): string {
+  const named = new Set<string>();
+  for (const part of diffText.split(DIFF_SECTION_BOUNDARY)) {
+    if (!part.trim()) continue;
+    try {
+      const { file, old } = sectionNames(part);
+      if (file !== undefined) named.add(file);
+      if (old !== undefined && hasRenameFrom(part)) named.add(old);
+    } catch {
+      // A section whose names can't be read vouches for no row.
+    }
+  }
+  const unshown = promptFileList(files, diffText)
+    .files.filter((f) => !named.has(f.path))
+    .map((f) => nameLabel(f.path));
+  if (unshown.length === 0) return "";
+  const shown = unshown.slice(0, UNSHOWN_FILES_CAP).join(", ");
+  const more = unshown.length - UNSHOWN_FILES_CAP;
+  return more > 0
+    ? ` ${unshown.length} listed file(s) have no section in the diff; the first ${UNSHOWN_FILES_CAP}: ${shown}, and ${more} more.`
+    : ` ${unshown.length} listed file(s) have no section in the diff: ${shown}.`;
+}
+
 /** A commit-subjects section, or null with nothing to say. `unknown` (the forge's
  *  read failed or hit a cap) appends one disclosure line; without it the section is
- *  byte-identical to the MCP twin's, whose local commit lists are never partial. */
+ *  byte-identical to the MCP twin's, whose local commit lists are never partial.
+ *  A cut diff can't stand in for a partial list, so the line says it was cut. */
 function commitListSection(
   heading: string,
   subjects: string[],
   unknown: boolean | undefined,
+  cut?: boolean,
 ): string | null {
   if (subjects.length === 0 && !unknown) return null;
   const lines = subjects.map((s) => `- ${s}`);
-  if (unknown)
+  if (unknown && cut)
+    lines.push(
+      subjects.length > 0
+        ? COMMITS_CUT_PARTIAL_LINE
+        : COMMITS_CUT_UNAVAILABLE_LINE,
+    );
+  else if (unknown)
     lines.push(
       subjects.length > 0
         ? "[commit list may be incomplete — the diff is authoritative]"
@@ -434,6 +517,9 @@ export function buildPrPrompt(input: PrPromptInput): {
   }
 
   const budgeted = budgetDiff(stripBinarySections(input.diffText));
+  // Any trim of the diff shown, the read's or the budget's, before any section
+  // renders, so no section calls a cut diff authoritative.
+  const cut = budgeted.truncated || Boolean(input.diffTruncated);
 
   const promptParts = [
     `This ${prNoun} merges \`${input.headBranch}\` into \`${input.baseBranch}\`.`,
@@ -442,6 +528,7 @@ export function buildPrPrompt(input: PrPromptInput): {
     `## Commits in this ${abbrev}`,
     input.commitSubjects,
     input.commitsUnknown,
+    cut,
   );
   if (commitsSection) promptParts.push(commitsSection);
   const filesSection =
@@ -450,6 +537,7 @@ export function buildPrPrompt(input: PrPromptInput): {
       input.diffText,
       input.filesUnknown,
       input.provider,
+      cut,
     ) +
     hiddenFilesNote(
       input.excludedFiles ?? 0,
@@ -468,12 +556,18 @@ export function buildPrPrompt(input: PrPromptInput): {
   }
 
   let diffSection = `## Combined diff\n${budgeted.text}`;
-  if (budgeted.truncated || input.diffTruncated) {
+  if (cut) {
     const omitted =
       budgeted.omittedFiles.length > 0
         ? ` ${budgeted.omittedFiles.length} file(s) omitted: ${budgeted.omittedFiles.join(", ")}.`
         : "";
-    diffSection += `\n[diff truncated —${omitted} Rely on the commit list and file summary above for full coverage.]`;
+    // Without either flag the note stays byte-identical to generate.rs's, whose
+    // lists are never partial.
+    const listsCover =
+      input.filesUnknown || input.commitsUnknown
+        ? PR_LISTS_MAY_BE_PARTIAL
+        : "Rely on the commit list and file summary above for full coverage.";
+    diffSection += `\n[diff truncated —${omitted} ${listsCover}]`;
   }
   promptParts.push(diffSection);
 
@@ -874,40 +968,73 @@ function agenticReviewClause(agentic: {
   return parts.join(" ");
 }
 
-/** The "Changes since that review" section body, varying by delta state. */
+/** The "Changes since that review" section body, varying by delta state. A cut
+ *  current diff (`cut`) can't stand in for what the delta leaves out, so no line
+ *  then calls it authoritative or the full diff. */
 function deltaSection(
   state: ReviewDeltaState | undefined,
   extras: ReviewExtras,
   upstreamTruncated: boolean,
   excludedFiles: number,
   unreadableFiles: number,
+  cut: boolean,
 ): string {
   const header = "## Changes since that review";
   if (state === "rewritten") {
-    return `${header}\n(The branch was rewritten since the last review — re-review the full diff below from scratch.)`;
+    return cut
+      ? `${header}\n(The branch was rewritten since the last review — re-review the diff below from scratch${CUT_DIFF_TAIL}`
+      : `${header}\n(The branch was rewritten since the last review — re-review the full diff below from scratch.)`;
   }
   if (state === "indeterminate") {
-    return `${header}\n(The previous commit isn't available locally — re-review the full diff below from scratch.)`;
+    return cut
+      ? `${header}\n(The previous commit isn't available locally — re-review the diff below from scratch${CUT_DIFF_TAIL}`
+      : `${header}\n(The previous commit isn't available locally — re-review the full diff below from scratch.)`;
   }
   if (state === "head-unchanged") {
-    return `${header}\n(The PR head is unchanged since the last review; the base branch may have advanced. Re-review the full diff below.)`;
+    return cut
+      ? `${header}\n(The PR head is unchanged since the last review; the base branch may have advanced. Re-review the diff below${CUT_DIFF_TAIL}`
+      : `${header}\n(The PR head is unchanged since the last review; the base branch may have advanced. Re-review the full diff below.)`;
   }
   if (extras.deltaDropped) {
     // Distinct from an empty delta: there WERE changes, but the soft delta was
     // dropped to keep the authoritative diff in budget — don't say "no changes".
-    return `${header}\n(The delta was omitted to keep the current diff in context — re-review the full diff below.)`;
+    return cut
+      ? `${header}\n(The delta was omitted to keep the current diff in context — re-review the diff below${CUT_DIFF_TAIL}`
+      : `${header}\n(The delta was omitted to keep the current diff in context — re-review the full diff below.)`;
   }
   // An empty body with files hidden or withheld is NOT "nothing changed" —
   // saying so would pass a filtered delta off as complete. Withheld sections
-  // never met a pattern, so only `excludedFiles` may name the user's rules.
+  // never met a pattern, so only `excludedFiles` may name the user's rules. A
+  // cut delta's bodies speak only for the part that was read, and one the
+  // budget emptied, or cut with nothing hidden, says its changes went unshown.
+  const deltaCut = upstreamTruncated || extras.delta.truncated;
   const body =
     extras.delta.text.trim() ||
     (() => {
       switch (true) {
+        case extras.delta.truncated ||
+          (deltaCut && excludedFiles === 0 && unreadableFiles === 0):
+          return cut
+            ? `(the changes since that review were cut before any could be shown — re-review the diff below${CUT_DIFF_TAIL}`
+            : "(the changes since that review were cut before any could be shown — re-review the full diff below.)";
+        case deltaCut && excludedFiles > 0 && unreadableFiles > 0:
+          return cut
+            ? `(every file in the part of the delta that was read is hidden by the user's AI ignore rules or was withheld because it couldn't be checked against them — re-review the diff below${CUT_DIFF_TAIL}`
+            : "(every file in the part of the delta that was read is hidden by the user's AI ignore rules or was withheld because it couldn't be checked against them — re-review the full diff below.)";
+        case deltaCut && unreadableFiles > 0:
+          return cut
+            ? `(the changes in the part of the delta that was read were withheld because they couldn't be checked against the user's AI ignore rules — re-review the diff below${CUT_DIFF_TAIL}`
+            : "(the changes in the part of the delta that was read were withheld because they couldn't be checked against the user's AI ignore rules — re-review the full diff below.)";
+        case deltaCut:
+          return "(every file in the part of the delta that was read is hidden by the user's AI ignore rules)";
         case excludedFiles > 0 && unreadableFiles > 0:
-          return "(every file changed since that review is hidden by the user's AI ignore rules or was withheld because it couldn't be checked against them — re-review the full diff below.)";
+          return cut
+            ? `(every file changed since that review is hidden by the user's AI ignore rules or was withheld because it couldn't be checked against them — re-review the diff below${CUT_DIFF_TAIL}`
+            : "(every file changed since that review is hidden by the user's AI ignore rules or was withheld because it couldn't be checked against them — re-review the full diff below.)";
         case unreadableFiles > 0:
-          return "(the changes since that review were withheld because they couldn't be checked against the user's AI ignore rules — re-review the full diff below.)";
+          return cut
+            ? `(the changes since that review were withheld because they couldn't be checked against the user's AI ignore rules — re-review the diff below${CUT_DIFF_TAIL}`
+            : "(the changes since that review were withheld because they couldn't be checked against the user's AI ignore rules — re-review the full diff below.)";
         case excludedFiles > 0:
           return "(every file changed since that review is hidden by the user's AI ignore rules)";
         default:
@@ -916,11 +1043,14 @@ function deltaSection(
     })();
   let section = `${header}\n${body}`;
   if (extras.delta.text.trim() && unreadableFiles > 0) {
-    section += `\n[${unreadableFiles} section(s) of the delta withheld — the full current diff below is authoritative.]`;
+    section += cut
+      ? `\n[${unreadableFiles} section(s) of the delta withheld — the current diff below was cut short, so it may not show them either.]`
+      : `\n[${unreadableFiles} section(s) of the delta withheld — the full current diff below is authoritative.]`;
   }
   if (upstreamTruncated || extras.delta.truncated) {
-    section +=
-      "\n[delta truncated — the full current diff below is authoritative.]";
+    section += cut
+      ? `\n${DELTA_CUT_TRUNCATED_LINE}`
+      : "\n[delta truncated — the full current diff below is authoritative.]";
   }
   return section;
 }
@@ -970,6 +1100,9 @@ export function buildReviewPrompt(
     input.budgetProfile?.diffCharBudget,
     input.budgetProfile?.perFileCap,
   );
+  // Any trim of the diff shown, the read's or the budget's, before any section
+  // renders, so no section calls a cut diff authoritative or the full diff.
+  const diffTruncated = budgeted.truncated || Boolean(input.diffTruncated);
 
   const promptParts: string[] = [];
   if (input.title.trim()) {
@@ -1012,6 +1145,7 @@ export function buildReviewPrompt(
     "## Commits",
     input.commitSubjects,
     input.commitsUnknown,
+    diffTruncated,
   );
   if (commitsSection) promptParts.push(commitsSection);
   // Stronger wording than the generator's twin: an invented finding about a
@@ -1022,6 +1156,7 @@ export function buildReviewPrompt(
       input.diffText,
       input.filesUnknown,
       input.provider,
+      diffTruncated,
     ) +
     hiddenFilesNote(
       input.excludedFiles ?? 0,
@@ -1081,6 +1216,7 @@ export function buildReviewPrompt(
           Boolean(input.deltaTruncated),
           input.deltaExcludedFiles ?? 0,
           input.deltaUnreadableFiles ?? 0,
+          diffTruncated,
         ),
       );
     }
@@ -1147,13 +1283,12 @@ export function buildReviewPrompt(
     }
   }
 
-  const diffTruncated = budgeted.truncated || input.diffTruncated;
   let diffSection = `## Diff\n${budgeted.text}`;
   if (diffTruncated) {
     const omitted =
-      budgeted.omittedFiles.length > 0
+      (budgeted.omittedFiles.length > 0
         ? ` ${budgeted.omittedFiles.length} file(s) omitted: ${budgeted.omittedFiles.join(", ")}.`
-        : "";
+        : "") + unshownFilesNote(input.files, input.diffText);
     // A reviewer is told to CLOSE the gap only when it has a tool that returns this
     // review's diff; a reader of files alone cannot reconstruct a deleted file or
     // removed lines, so it is told to report what it could not read instead.
@@ -1221,7 +1356,7 @@ export function buildReviewPrompt(
       // cut is out of its reach too; `diff_refs` reads git per file and has no such cut.
       const forgeCut =
         diffTool === "pull_request_diff" && input.diffTruncated
-          ? " The diff GitDesktop read for this pull request may itself have been cut at its read limit, so a file past that point is in neither this prompt nor `pull_request_diff`: read it with `read_file` where it still exists, and name the files you could not cover."
+          ? " The diff GitDesktop read for this pull request may itself have been cut at its read limit, so a file past that point has its changes in neither this prompt nor `pull_request_diff`: read it with `read_file` where it still exists, and name the files you could not cover."
           : "";
       diffSection += `\n[diff truncated —${omitted} ${instruction} ${coverage}${forgeCut}]`;
     } else {

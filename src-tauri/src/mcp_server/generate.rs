@@ -255,10 +255,10 @@ fn is_low_value_path(path: &str) -> bool {
 
 /// Split a diff into `diff --git` file sections, mirroring `splitIntoFileSections` in
 /// truncate.ts: split so each section starts at a `diff --git ` header and drop
-/// whitespace-only parts. A section's label is read_forge.rs's `marker_label` (its
-/// decoded name, C-quoted when it begins with `"`, holds a C0 control or DEL, or is
-/// blank), the spelling the `pull_request_diff` lookup finds, else the whole header
-/// line; the low-value filter reads the decoded name.
+/// whitespace-only parts. A section's label is read_forge.rs's `name_label` of its
+/// decoded new name, else its old name (C-quoted when it begins with `"`, holds a C0
+/// control or DEL, or is blank), the spelling the `pull_request_diff` lookup finds,
+/// else the whole header line; the low-value filter reads the decoded name.
 fn split_into_file_sections(diff_text: &str) -> Vec<DiffFileSection<'_>> {
     let mut starts: Vec<usize> = Vec::new();
     let bytes = diff_text.as_bytes();
@@ -285,10 +285,13 @@ fn split_into_file_sections(diff_text: &str) -> Vec<DiffFileSection<'_>> {
         }
         let header = part.split('\n').next().unwrap_or(part);
         let (file, old) = super::read_forge::section_names(part);
-        let path = super::read_forge::marker_label(part).unwrap_or_else(|| header.to_string());
+        let name = file.or(old);
+        let path = name
+            .as_deref()
+            .map_or_else(|| header.to_string(), super::read_forge::name_label);
         sections.push(DiffFileSection {
             path,
-            name: file.or(old),
+            name,
             text: part,
         });
     }
@@ -2479,6 +2482,37 @@ mod tests {
         assert!(!budgeted.text.contains("+lock"), "{}", budgeted.text);
     }
 
+    /// The case file's `cuts` texts, each joined with no final LF as the read limit
+    /// leaves one: a section is labelled as its row, and a part whose header the cut
+    /// reached has no name and keeps its whole header line as its label.
+    #[test]
+    fn a_cut_final_line_labels_no_section() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("pr_diff_path_cases.json"))
+                .expect("case file parses");
+        let cuts = cases["cuts"].as_array().expect("cuts");
+        assert_eq!(cuts.len(), 8);
+        for cut in cuts {
+            let lines: Vec<&str> = cut["diff"]
+                .as_array()
+                .expect("cut diff")
+                .iter()
+                .map(|l| l.as_str().expect("cut line"))
+                .collect();
+            let diff = lines.join("\n");
+            let rows = cut["sections"].as_array().expect("sections");
+            let sections = split_into_file_sections(&diff);
+            assert_eq!(sections.len(), rows.len(), "{diff:?}");
+            for (section, row) in sections.iter().zip(rows) {
+                let header = section.text.split('\n').next().unwrap_or_default();
+                let label = row["label"].as_str().unwrap_or(header);
+                assert_eq!(section.path, label, "{diff:?}");
+                let name = row["file"].as_str().or(row["old"].as_str());
+                assert_eq!(section.name.as_deref(), name, "{diff:?}");
+            }
+        }
+    }
+
     /// The same literal section as truncate.ts's suites: a bare rename header whose
     /// last-separator label (`tail.txt`) names no file is labelled by its decoded new
     /// name, which the `pull_request_diff` lookup finds.
@@ -2496,10 +2530,11 @@ mod tests {
             labels("diff --git a/lib/before.rs b/lib/after.rs\n--- a/lib/before.rs\n+++ b/lib/after.rs\n"),
             ["lib/after.rs"]
         );
-        // With no name line to decode, the label falls back to the header.
+        // With no name line to fix the split, the rename's two-candidate header names no
+        // file, and the label falls back to the header line.
         assert_eq!(
             labels("diff --git a/odd/r1.txt b/odd/r b/tail.txt\nsimilarity index 90%\n"),
-            ["tail.txt"]
+            ["diff --git a/odd/r1.txt b/odd/r b/tail.txt"]
         );
 
         // The truncation marker prints that label.

@@ -19,6 +19,7 @@ import {
   binaryRowPaths,
   binarySizeSummary,
   classifyHeaderOnlyDiff,
+  DIFF_SECTION_BOUNDARY,
   decodeQuotedPath,
   diffLines,
   diffSectionStats,
@@ -27,6 +28,7 @@ import {
   isTypechangeDiff,
   MODE_CHANGE,
   markerLabel,
+  nameLabel,
   parseModeChange,
   patchLines,
   quoteCStyle,
@@ -1010,6 +1012,44 @@ for (const { name, text } of notHeaderOnly) {
     assert.equal(classifyHeaderOnlyDiff(text), null);
   });
 }
+
+// A byte cap (the forge read limit) can end a text inside a name; only a move
+// line ended by LF names anything.
+const cutMoves = [
+  [
+    "a cut rename destination",
+    "diff --git a/docs/old.md b/docs/new.md\nsimilarity index 100%\nrename from docs/old.md\nrename to docs/ne",
+  ],
+  [
+    "a cut copy destination",
+    "diff --git a/lib/orig.rs b/lib/copy.rs\nsimilarity index 100%\ncopy from lib/orig.rs\ncopy to lib/co",
+  ],
+  [
+    "a cut CRLF rename destination",
+    "diff --git a/a.txt b/b.txt\r\nsimilarity index 100%\r\nrename from a.txt\r\nrename to b.t",
+  ],
+  [
+    "a cut rename source after its destination",
+    "diff --git a/docs/old.md b/docs/new.md\nrename to docs/new.md\nrename from docs/ol",
+  ],
+];
+
+for (const [name, text] of cutMoves) {
+  test(`classifyHeaderOnlyDiff: ${name} names nothing`, () => {
+    assert.equal(classifyHeaderOnlyDiff(text), null);
+    // The same lines ended by LF classify, so the cut alone decides.
+    assert.notEqual(classifyHeaderOnlyDiff(`${text}\n`), null);
+  });
+}
+
+test("classifyHeaderOnlyDiff: a quiet final line without LF keeps the rename", () => {
+  assert.deepEqual(
+    classifyHeaderOnlyDiff(
+      "diff --git a/e.txt b/f.txt\nsimilarity index 100%\nrename from e.txt\nrename to f.txt\nindex e69de29..e69de29 100644",
+    ),
+    { kind: "rename", oldPath: "e.txt", newPath: "f.txt" },
+  );
+});
 
 test("header-only copy: total Records, sentence case, no trailing period", () => {
   assert.deepEqual(Object.keys(MODE_CHANGE).sort(), [
@@ -2455,6 +2495,21 @@ test("a section's label is its decoded name, quoted only when quote-led, holding
     assert.equal(markerLabel(section), label, section);
 });
 
+test("a name's label is the name raw unless it needs git's quoting", () => {
+  const rows = [
+    ["a.txt", "a.txt"],
+    ["café.txt", "café.txt"],
+    [" lead.txt", " lead.txt"],
+    ["old\\name", "old\\name"],
+    ['"all"', '"\\"all\\""'],
+    ["t\tb.txt", '"t\\tb.txt"'],
+    ["del\x7f.txt", '"del\\177.txt"'],
+    [" ", '" "'],
+  ];
+  for (const [name, label] of rows)
+    assert.equal(nameLabel(name), label, JSON.stringify(name));
+});
+
 test("a blank name's quoted label resolves back to the name", () => {
   for (const name of [" ", "  "])
     assert.equal(decodeQuotedPath(quoteCStyle(name)), name);
@@ -2475,4 +2530,48 @@ test("a section's names are its file and, for a rename, its old name", () => {
     file: undefined,
     old: undefined,
   });
+});
+
+// The case file's `cuts` texts, each joined with no final LF, as the forge read
+// limit leaves one; read_forge.rs and generate.rs read the same rows.
+const CASE_FILE = "../src-tauri/src/mcp_server/pr_diff_path_cases.json";
+const CUTS = JSON.parse(
+  readFileSync(new URL(CASE_FILE, import.meta.url), "utf8"),
+).cuts;
+
+test("a cut final line names no file row and keys no section", () => {
+  assert.equal(CUTS.length, 8);
+  for (const cut of CUTS) {
+    const text = cut.diff.join("\n");
+    const files = cut.sections.flatMap((row) => row.file ?? []);
+    assert.deepEqual(
+      diffSectionStats(text).map((s) => s.path),
+      files,
+      text,
+    );
+    assert.deepEqual([...splitUnifiedDiff(text).keys()], files, text);
+    assert.deepEqual(
+      text
+        .split(DIFF_SECTION_BOUNDARY)
+        .map((part) => sectionOldPath(part) ?? null),
+      cut.sections.map((row) => row.old),
+      text,
+    );
+  }
+});
+
+test("a final line ended by LF is still a name source", () => {
+  for (const cut of CUTS) {
+    const whole = `${cut.diff.join("\n")}\n`;
+    assert.deepEqual(
+      whole.split(DIFF_SECTION_BOUNDARY).map((part) => {
+        const { file, old } = sectionNames(part);
+        return { file: file ?? null, old: old ?? null };
+      }),
+      cut.restored,
+      whole,
+    );
+  }
+  assert.equal(sectionFilePath("diff --git a/x.txt b/x.txt\n"), "x.txt");
+  assert.equal(sectionFilePath("diff --git a/x.txt b/x.txt"), undefined);
 });

@@ -56,14 +56,14 @@ struct BlameArgs {
 struct CommitDiffArgs {
     /// Commit SHA, or any rev (branch, tag, HEAD).
     sha: String,
-    /// Limit to a single file (repo-relative). Omit for the whole commit.
+    /// Limit to one file, its path relative to the folder this server is bound to (its `--repo`, or the folder it started in); the diff names files from the repository root. Omit for the whole commit.
     #[serde(default)]
     path: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct WorkingDiffArgs {
-    /// Limit to a single file (repo-relative). Omit for all changes.
+    /// Limit to one file, its path relative to the folder this server is bound to (its `--repo`, or the folder it started in); the diff names files from the repository root. Omit for all changes.
     #[serde(default)]
     path: Option<String>,
     /// Show only staged changes (vs HEAD). Default false = all uncommitted
@@ -78,25 +78,30 @@ struct DiffRefsArgs {
     base: String,
     /// The "to" ref (head) — branch, tag, or SHA.
     head: String,
-    /// A changed file's repo-relative path (either side of a rename); a directory returns every changed file under it, up to the cap. Omit it for the whole diff from its start.
+    /// A changed file's path, relative to the folder this server is bound to (its `--repo`, or the folder it started in), either side of a rename; git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the form to use for a file whose own name is a fully quoted string. A directory returns every changed file under it, up to the cap. The diff names files from the repository root. Omit it for the whole diff from its start.
     #[serde(default)]
     path: Option<String>,
 }
 
 /// `diff_refs`'s answer when `path` names no change (`{path}` is replaced).
-const REFS_DIFF_PATH_MISSING: &str = "No changes to {path} between these two revisions. Pass a changed file's repo-relative path (either side of a rename).";
+const REFS_DIFF_PATH_MISSING: &str = "No changes to {path} between these two revisions. Pass a changed file's path (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the form to use for a file whose own name is a fully quoted string.";
 
 /// The name `diff_refs` reads for `path`, or why it is refused: the request as sent
 /// passes the refusal predicate, then its resolved name (a fully quoted request
-/// decodes under git's strict escape set) passes it again when resolving changed it.
+/// decodes under git's strict escape set) passes it again when resolving changed it,
+/// and always passes the Windows backslash rule.
 fn resolved_refs_diff_path(path: &str) -> Result<String, &'static str> {
-    if let Some(reason) = crate::git::compare::refused_refs_diff_path(path) {
+    use crate::git::compare::{refused_backslash_name, refused_refs_diff_path};
+    if let Some(reason) = refused_refs_diff_path(path) {
         return Err(reason);
     }
     let resolved = super::read_forge::resolve_requested_path(path);
-    match crate::git::compare::refused_refs_diff_path(&resolved) {
-        Some(reason) if resolved != path => Err(reason),
-        _ => Ok(resolved),
+    if let Some(reason) = refused_refs_diff_path(&resolved).filter(|_| resolved != path) {
+        return Err(reason);
+    }
+    match refused_backslash_name(&resolved, cfg!(windows)) {
+        Some(reason) => Err(reason),
+        None => Ok(resolved),
     }
 }
 
@@ -284,9 +289,13 @@ impl GitDesktopMcp {
         description = "Raw unified diff between two refs (branches, tags, or SHAs) — the full \
                        difference between base and head (the two endpoints, not an ancestry range), \
                        so it never silently empties on diverged branches. Large diffs are truncated. \
-                       With `path` (a repo-relative file path, either side of a rename; a directory \
-                       returns every changed file under it) it returns only that file's diff, \
-                       truncated at the same cap."
+                       With `path` (a changed file's path relative to the folder this server is \
+                       bound to, its `--repo` or the folder it started in, either side of a rename; \
+                       git's quoted form of that path works, quotes kept and the a/ or b/ prefix \
+                       dropped, and is the form to use for a file whose own name is a fully quoted \
+                       string; a directory returns every changed file under it) it returns only \
+                       that file's diff, truncated at the same cap; the diff names files from the \
+                       repository root."
     )]
     async fn diff_refs(
         &self,
@@ -304,6 +313,7 @@ impl GitDesktopMcp {
                 "diff",
                 "--no-ext-diff",
                 "--no-color",
+                "--no-relative",
                 &args.base,
                 &args.head,
                 "--",
@@ -509,13 +519,21 @@ async fn read_file_core(
 /// whole-file add; the pairing passes literal pathspecs, since a raw `[slug]`-style
 /// path would splice a glob-sibling's hunks into the answer. The probe runs
 /// `--relative` because `repo` may be a subdirectory: its names then match the
-/// cwd-relative `path`, and a rename from outside that directory stays an add.
+/// cwd-relative `path`, and a rename from outside that directory stays an add. The
+/// content read takes `--no-relative`, so a user's `diff.relative=true` neither
+/// names its files from that directory nor drops the files outside it.
 async fn commit_diff_text(
     repo: &str,
     sha: &str,
     path: Option<&str>,
 ) -> crate::error::AppResult<String> {
-    let content = ["show", "--no-show-signature", "--no-color", sha];
+    let content = [
+        "show",
+        "--no-show-signature",
+        "--no-color",
+        "--no-relative",
+        sha,
+    ];
     let stdout = match path {
         Some(path) => {
             let probe = [
@@ -546,7 +564,7 @@ async fn commit_diff_text(
 }
 
 /// `working_diff`'s uncapped text, its `path` answer paired like `commit_diff`'s
-/// (relative probe included).
+/// (relative probe and `--no-relative` content read included).
 /// `git diff HEAD` = staged + unstaged vs HEAD; `git diff --cached` = staged vs
 /// HEAD. Scoping to a path keeps the same base (unlike the per-file UI command,
 /// whose unstaged arm diffs against the index).
@@ -556,7 +574,13 @@ async fn working_diff_text(
     path: Option<&str>,
 ) -> crate::error::AppResult<String> {
     let against = if staged { "--cached" } else { "HEAD" };
-    let content = ["diff", "--no-ext-diff", "--no-color", against];
+    let content = [
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        "--no-relative",
+        against,
+    ];
     let stdout = match path {
         Some(path) => {
             let probe = [
@@ -697,6 +721,81 @@ mod tests {
         }
     }
 
+    /// Under a user's `diff.relative=true`, a server bound to a subdirectory still
+    /// answers every diff tool with files named from the root, and the whole-diff
+    /// arms keep the change outside that directory.
+    #[tokio::test]
+    async fn diff_tools_name_files_from_the_root_under_diff_relative() {
+        let (tmp, root, _) = renamed_repo().await;
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("d.txt"), "s1\ns2\ns3\ns4\ns5\ns6\ns7\ns8\n").unwrap();
+        std::fs::write(tmp.path().join("o.txt"), "o1\n").unwrap();
+        git(&root, &["add", "-A"]).await;
+        git(&root, &["commit", "-qm", "sub"]).await;
+        let base = git(&root, &["rev-parse", "HEAD"]).await.trim().to_string();
+        git(&root, &["mv", "sub/d.txt", "sub/e.txt"]).await;
+        std::fs::write(tmp.path().join("o.txt"), "o2\n").unwrap();
+        git(&root, &["add", "-A"]).await;
+        git(&root, &["commit", "-qm", "moved"]).await;
+        let moved = git(&root, &["rev-parse", "HEAD"]).await.trim().to_string();
+        git(&root, &["mv", "sub/e.txt", "sub/f.txt"]).await;
+        std::fs::write(tmp.path().join("o.txt"), "o3\n").unwrap();
+        git(&root, &["add", "-A"]).await;
+        git(&root, &["config", "diff.relative", "true"]).await;
+
+        let server = GitDesktopMcp::with_options(
+            sub.to_string_lossy().into_owned(),
+            false,
+            false,
+            false,
+            false,
+        );
+        let text = |r: CallToolResult| r.content[0].as_text().unwrap().text.clone();
+        let commit = |path: Option<&str>| {
+            server.commit_diff(Parameters(CommitDiffArgs {
+                sha: moved.clone(),
+                path: path.map(str::to_string),
+            }))
+        };
+        let working = |staged: bool, path: Option<&str>| {
+            server.working_diff(Parameters(WorkingDiffArgs {
+                path: path.map(str::to_string),
+                staged: Some(staged),
+            }))
+        };
+        let refs = |path: Option<&str>| {
+            server.diff_refs(Parameters(DiffRefsArgs {
+                base: base.clone(),
+                head: moved.clone(),
+                path: path.map(str::to_string),
+            }))
+        };
+        let committed = "rename from sub/d.txt\nrename to sub/e.txt\n";
+        let staged_rename = "rename from sub/e.txt\nrename to sub/f.txt\n";
+        let outside = "diff --git a/o.txt b/o.txt\n";
+
+        let t = text(commit(Some("e.txt")).await.unwrap());
+        assert!(t.contains(committed), "{t}");
+        let t = text(commit(None).await.unwrap());
+        assert!(t.contains(committed) && t.contains(outside), "{t}");
+        for path in ["d.txt", "e.txt"] {
+            let t = text(refs(Some(path)).await.unwrap());
+            assert!(t.contains(committed), "{path}: {t}");
+        }
+        let t = text(refs(None).await.unwrap());
+        assert!(t.contains(committed) && t.contains(outside), "{t}");
+        for staged in [true, false] {
+            let t = text(working(staged, Some("f.txt")).await.unwrap());
+            assert!(t.contains(staged_rename), "staged={staged}: {t}");
+            let t = text(working(staged, None).await.unwrap());
+            assert!(
+                t.contains(staged_rename) && t.contains(outside),
+                "staged={staged}: {t}"
+            );
+        }
+    }
+
     #[test]
     fn diff_refs_requests_resolve_and_refuse_as_the_shared_rows() {
         let cases: serde_json::Value =
@@ -704,7 +803,8 @@ mod tests {
         let rows = &cases["diffRefs"];
         assert_eq!(REFS_DIFF_PATH_MISSING, rows["missing"]);
         let requests = rows["requests"].as_array().expect("requests");
-        assert_eq!(requests.len(), 11);
+        assert_eq!(requests.len(), 19);
+        use crate::git::compare::refused_backslash_name;
         for row in requests {
             let path = row["path"].as_str().expect("path");
             let resolved = row["resolved"].as_str().expect("resolved");
@@ -713,7 +813,24 @@ mod tests {
                 resolved,
                 "{path:?}"
             );
-            let expected = match row["refusal"].as_str() {
+            let refusal = row["refusal"].as_str();
+            assert!(
+                matches!(row.get("windowsRefusal"), Some(v) if v.is_null() || v.is_string()),
+                "{path:?}"
+            );
+            let windows_refusal = row["windowsRefusal"].as_str();
+            // Both platforms' answers, read on either one.
+            assert_eq!(
+                refusal.or_else(|| refused_backslash_name(resolved, true)),
+                windows_refusal,
+                "{path:?}"
+            );
+            assert_eq!(refused_backslash_name(resolved, false), None, "{path:?}");
+            let expected = match if cfg!(windows) {
+                windows_refusal
+            } else {
+                refusal
+            } {
                 Some(reason) => Err(reason),
                 None => Ok(resolved.to_string()),
             };
@@ -721,6 +838,8 @@ mod tests {
         }
     }
 
+    use crate::error::AppError;
+    use crate::git::compare::REFS_DIFF_BACKSLASH_REFUSAL;
     use crate::git::diff::assert_ambiguous_without_separator as assert_ambiguous;
 
     /// `HEAD` beside a root file named `HEAD`: the path answer's probe and the no-path
@@ -772,12 +891,13 @@ mod tests {
     );
 
     /// The fast-import corpus the shared case file's `generated` golden was read from:
-    /// a space, ` b/`, a leading quote, an inner quote, a wholly quoted name, one and
-    /// two backslashes (apart: Windows fast-import refuses two in a row), a tab, a
-    /// newline, a non-ASCII letter, renames (plain, into a spaced name, the
-    /// `p b/n.txt b/p` pair), a file that becomes a folder and the reverse, a deletion
-    /// and a mode change. No path sits at a backslash name's slash spelling and no
-    /// rename has a backslash-named side, so Windows answers those names as empty.
+    /// a space, ` b/`, a leading quote, an inner quote, a wholly quoted name beside its
+    /// plain twin, one and two backslashes (apart: Windows fast-import refuses two in a
+    /// row), `old\name` beside its slash twin `old/name`, a tab, a newline, a non-ASCII
+    /// letter, renames (plain, into a spaced name, the `p b/n.txt b/p` pair), a file
+    /// that becomes a folder and the reverse, a deletion and a mode change. No rename
+    /// has a backslash-named side; Windows refuses a request whose resolved name holds
+    /// a backslash.
     fn generated_corpus() -> Vec<CorpusEntry> {
         const R1: &str = "rename 1 line 1\nrename 1 line 2\nrename 1 line 3\nrename 1 line 4\nrename 1 line 5\nrename 1 line 6\nrename 1 line 7\nrename 1 line 8\n";
         const R2: &str = "rename 2 line 1\nrename 2 line 2\nrename 2 line 3\nrename 2 line 4\nrename 2 line 5\nrename 2 line 6\nrename 2 line 7\nrename 2 line 8\n";
@@ -806,6 +926,7 @@ mod tests {
                 Some("all quoted two\n"),
                 m,
             ),
+            ("all", Some("all plain one\n"), Some("all plain two\n"), m),
             (
                 "back\\slash.txt",
                 Some("one backslash one\n"),
@@ -816,6 +937,18 @@ mod tests {
                 "two\\back\\slash.txt",
                 Some("two backslashes one\n"),
                 Some("two backslashes two\n"),
+                m,
+            ),
+            (
+                "old/name",
+                Some("old slash one\n"),
+                Some("old slash two\n"),
+                m,
+            ),
+            (
+                "old\\name",
+                Some("old backslash one\n"),
+                Some("old backslash two\n"),
                 m,
             ),
             ("t\tab.txt", Some("tab one\n"), Some("tab two\n"), m),
@@ -996,7 +1129,7 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(golden_rows.len(), 20);
+        assert_eq!(golden_rows.len(), 23);
         assert_eq!(rows, golden_rows);
 
         let whole = quoted_git(
@@ -1105,34 +1238,77 @@ mod tests {
                         || old.as_deref().is_some_and(|o| selected.contains(&o))
                 })
                 .collect();
-            let answer = crate::git::compare::refs_path_diff(&repo, &revs, request)
-                .await
-                .unwrap();
-            let answer = String::from_utf8(answer).unwrap();
-            assert_eq!(part_names(&answer), row_names(&touched), "{request:?}");
+            let answer = crate::git::compare::refs_path_diff(&repo, &revs, request).await;
             if request.contains('\\') && cfg!(windows) {
-                assert_eq!(answer, "", "{request:?}");
+                assert!(
+                    matches!(&answer, Err(AppError::InvalidArgument(m)) if m == REFS_DIFF_BACKSLASH_REFUSAL),
+                    "{request:?}: {answer:?}"
+                );
+                continue;
             }
-            if request.contains('\\') && !cfg!(windows) {
+            let answer = String::from_utf8(answer.unwrap()).unwrap();
+            assert_eq!(part_names(&answer), row_names(&touched), "{request:?}");
+            if request.contains('\\') {
                 assert!(!touched.is_empty(), "{request:?}");
             }
         }
 
-        // Each quoted label reaches its file through the tool's request rule.
+        // Each quoted label reaches its file through the tool's request rule, except
+        // one whose name holds a backslash on Windows, which is refused.
         for part in super::super::read_forge::diff_parts(&whole) {
             let Some(label) = super::super::read_forge::marker_label(part) else {
                 continue;
             };
-            let name = super::super::read_forge::resolve_requested_path(&label);
-            if !label.starts_with('"') || (cfg!(windows) && name.contains('\\')) {
+            if !label.starts_with('"') {
                 continue;
             }
-            let text = refs_diff_for_path(&repo, &revs, &label).await.unwrap();
+            let name = super::super::read_forge::resolve_requested_path(&label);
+            let answer = refs_diff_for_path(&repo, &revs, &label).await;
+            if cfg!(windows) && name.contains('\\') {
+                let err = answer.unwrap_err();
+                assert_eq!(
+                    err.code,
+                    rmcp::model::ErrorCode::INVALID_PARAMS,
+                    "{label:?}"
+                );
+                assert_eq!(err.message, REFS_DIFF_BACKSLASH_REFUSAL, "{label:?}");
+                continue;
+            }
+            let text = answer.unwrap();
             let names = part_names(&text);
             assert!(
                 names.contains(&super::super::read_forge::section_names(part)),
                 "{label:?}: {text}"
             );
+        }
+
+        // A request spelled like a fully quoted file's own name decodes to its plain
+        // twin; a backslash name, plain or quoted, answers only its own file outside
+        // Windows and is refused on Windows, never answering its slash twin.
+        let text = refs_diff_for_path(&repo, &revs, "\"all\"").await.unwrap();
+        assert_eq!(
+            part_names(&text),
+            [(Some("all".to_string()), None)],
+            "{text}"
+        );
+        for request in ["old\\name", "\"old\\\\name\""] {
+            let answer = refs_diff_for_path(&repo, &revs, request).await;
+            if cfg!(windows) {
+                let err = answer.unwrap_err();
+                assert_eq!(
+                    err.code,
+                    rmcp::model::ErrorCode::INVALID_PARAMS,
+                    "{request:?}"
+                );
+                assert_eq!(err.message, REFS_DIFF_BACKSLASH_REFUSAL, "{request:?}");
+            } else {
+                let text = answer.unwrap();
+                assert_eq!(
+                    part_names(&text),
+                    [(Some("old\\name".to_string()), None)],
+                    "{request:?}: {text}"
+                );
+            }
         }
     }
 
@@ -1157,7 +1333,8 @@ mod tests {
 
     /// `diff_refs` with `path`: either side of a rename answers its section, a plain add
     /// git's literal-pathspec bytes, a miss and a glob the miss text naming the path as
-    /// sent (an unquoted escaped spelling included), git's quoted spelling its file, a
+    /// sent (an unquoted escaped spelling too, except on Windows, which refuses its
+    /// backslash), git's quoted spelling its file, a
     /// quoted spelling whose decoding the predicate refuses `invalid_params`, and a
     /// subdirectory-bound server pairs a rename inside it from either side.
     #[tokio::test]
@@ -1215,26 +1392,27 @@ mod tests {
         )
         .await;
         assert_eq!(added, single);
-        for path in [
-            "absent.txt",
-            "*.txt",
-            "caf\\303\\252.txt",
-            "\"caf\\303\\252.txt\"",
-        ] {
+        for path in ["absent.txt", "*.txt", "\"caf\\303\\252.txt\""] {
             let t = text(ask(&server, &base, &sha, Some(path)).await.unwrap());
             assert_eq!(t, REFS_DIFF_PATH_MISSING.replace("{path}", path));
         }
-        // An unquoted escaped spelling is a literal name and misses; the quoted one is
-        // git's spelling of the file and reads it.
-        let escaped = text(
-            ask(&server, &sha, &more, Some("caf\\303\\251.txt"))
-                .await
-                .unwrap(),
-        );
-        assert_eq!(
-            escaped,
-            REFS_DIFF_PATH_MISSING.replace("{path}", "caf\\303\\251.txt")
-        );
+        // An unquoted escaped spelling holds a backslash: Windows refuses it, elsewhere
+        // it is a literal name and misses. The quoted one is git's spelling of the file
+        // and reads it.
+        for (from, to, path) in [
+            (&base, &sha, "caf\\303\\252.txt"),
+            (&sha, &more, "caf\\303\\251.txt"),
+        ] {
+            let answer = ask(&server, from, to, Some(path)).await;
+            if cfg!(windows) {
+                let err = answer.unwrap_err();
+                assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{path:?}");
+                assert_eq!(err.message, REFS_DIFF_BACKSLASH_REFUSAL, "{path:?}");
+            } else {
+                let t = text(answer.unwrap());
+                assert_eq!(t, REFS_DIFF_PATH_MISSING.replace("{path}", path));
+            }
+        }
         let cafe = text(
             ask(&server, &sha, &more, Some("\"caf\\303\\251.txt\""))
                 .await

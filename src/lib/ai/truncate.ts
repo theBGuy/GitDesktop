@@ -1,6 +1,6 @@
 import {
   DIFF_SECTION_BOUNDARY,
-  markerLabel,
+  nameLabel,
   sectionNames,
 } from "@/lib/git/diff-split";
 import type { ContextBudgetProfile } from "./context-budget";
@@ -195,9 +195,10 @@ function splitIntoFileSections(diffText: string): FileSection[] {
     const end = part.indexOf("\n");
     const header = end < 0 ? part : part.slice(0, end);
     const { file, old } = sectionNames(part);
+    const name = file ?? old;
     sections.push({
-      path: markerLabel(part) ?? header,
-      name: file ?? old,
+      path: name === undefined ? header : nameLabel(name),
+      name,
       text: part,
     });
   }

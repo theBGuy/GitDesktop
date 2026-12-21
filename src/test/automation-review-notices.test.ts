@@ -263,7 +263,40 @@ const PR_VIEW = {
   headSha: PR_HEAD,
   commits: [],
   commitsUnknown: false,
+  files: [{ path: "f", additions: 1, deletions: 0 }],
+  filesUnknown: false,
+  filesTruncated: false,
 } as unknown as PrDetails;
+
+/** A one-file forge diff, and the same text padded to the forge's read limit
+ *  so the cut lands inside that file's hunk. */
+const ONE_FILE_DIFF =
+  "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n";
+const CUT_DIFF =
+  ONE_FILE_DIFF +
+  "x".repeat(FORGE_DIFF_READ_LIMIT_BYTES - ONE_FILE_DIFF.length);
+
+/** The file-list lines a cut diff gets in place of the "authoritative" ones. */
+const FILES_CUT_PARTIAL_LINE =
+  "[file list may be incomplete, and the diff below was cut short — a changed file may appear in neither]";
+const FILES_PARTIAL_LINE =
+  "[file list may be incomplete — the diff is authoritative]";
+
+/** `PR_VIEW` listing `paths` as its changed files, each with five added lines
+ *  after `f`'s one. */
+const viewListing = (...paths: string[]) =>
+  ({
+    ...PR_VIEW,
+    files: [
+      { path: "f", additions: 1, deletions: 0 },
+      ...paths.map((path) => ({ path, additions: 5, deletions: 0 })),
+    ],
+  }) as PrDetails;
+
+/** Every argument of the one model run, serialized, so a prompt line can be
+ *  looked for whichever field carries it. */
+const modelRunArgs = () =>
+  JSON.stringify(vi.mocked(runCliStream).mock.calls[0]?.[0]);
 
 /** The tail of the toast a review skipped for a replaced head shows. */
 const HEAD_MOVED_TOAST =
@@ -559,6 +592,94 @@ describe("an automated review of a forge diff that may be cut at the read limit"
       } else expect(args).not.toContain("[diff truncated");
     },
   );
+
+  it("lists a file whose section lies past the cut from the pull request read", async () => {
+    vi.mocked(forgePrView).mockImplementation(async () =>
+      viewListing("src/payment.ts"),
+    );
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: CUT_DIFF,
+      headProof: "proven",
+    });
+    h.filteredText = SHORT_DIFF;
+    runRemote("/r-past-cut");
+    await settled();
+    const args = modelRunArgs();
+    expect(args).toContain("src/payment.ts +5 -0");
+    expect(args).not.toContain("diff --git a/src/payment.ts");
+    expect(args).not.toContain("[file list");
+    // The ignore filter sees the listed name, so a hidden one is dropped.
+    expect(
+      vi
+        .mocked(filterDiffByAiIgnore)
+        .mock.calls[0]?.[0].files.map((f) => f.path),
+    ).toContain("src/payment.ts");
+  });
+
+  it("says a partial list past the cut appears in neither list nor diff", async () => {
+    vi.mocked(forgePrView).mockImplementation(async () => ({
+      ...viewListing("src/payment.ts"),
+      filesUnknown: true,
+    }));
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: CUT_DIFF,
+      headProof: "proven",
+    });
+    h.filteredText = SHORT_DIFF;
+    runRemote("/r-past-cut-partial");
+    await settled();
+    const args = modelRunArgs();
+    expect(args).toContain(FILES_CUT_PARTIAL_LINE);
+    expect(args).not.toContain("the diff is authoritative");
+  });
+
+  it("leaves out a listed file the ignore rules hide", async () => {
+    vi.mocked(forgePrView).mockImplementation(async () =>
+      viewListing("src/payment.ts"),
+    );
+    vi.mocked(filterDiffByAiIgnore).mockImplementation(async (a) => ({
+      text: a.text,
+      files: a.files.filter((f) => f.path !== "src/payment.ts"),
+      excludedFiles: 1,
+      unreadableFiles: 0,
+      unkeyableSections: 0,
+    }));
+    runRemote("/r-list-hidden");
+    await settled();
+    const args = modelRunArgs();
+    expect(args).toContain("f +1 -0");
+    expect(args).not.toContain("src/payment.ts");
+  });
+
+  it("lists the text's sections a partial list lacks, a binary one included", async () => {
+    const extra =
+      "diff --git a/src/extra.ts b/src/extra.ts\n--- a/src/extra.ts\n+++ b/src/extra.ts\n@@ -1 +1,2 @@\n-a\n+b\n+c\n";
+    const binary =
+      "diff --git a/img/logo.png b/img/logo.png\nindex 1111111..2222222 100644\nBinary files a/img/logo.png and b/img/logo.png differ\n";
+    vi.mocked(forgePrView).mockImplementation(async () => ({
+      ...viewListing("src/listed.ts"),
+      filesUnknown: true,
+    }));
+    vi.mocked(forgePrDiffAt).mockResolvedValue({
+      diff: ONE_FILE_DIFF + extra + binary,
+      headProof: "proven",
+    });
+    runRemote("/r-list-partial-unlisted");
+    await settled();
+    expect(modelRunArgs()).toContain(
+      `f +1 -0\\nsrc/listed.ts +5 -0\\nsrc/extra.ts +2 -1\\nimg/logo.png (binary)\\n${FILES_PARTIAL_LINE}`,
+    );
+  });
+
+  it("calls an uncut diff authoritative over a partial list", async () => {
+    vi.mocked(forgePrView).mockImplementation(async () => ({
+      ...PR_VIEW,
+      filesUnknown: true,
+    }));
+    runRemote("/r-uncut-partial");
+    await settled();
+    expect(modelRunArgs()).toContain(FILES_PARTIAL_LINE);
+  });
 });
 
 describe("an automated review that sent no warnings", () => {
@@ -695,6 +816,46 @@ describe("an automated review that reads the repository", () => {
     expect(forgePrDiffAt).not.toHaveBeenCalled();
     remoteBody();
   });
+
+  // A file<->symlink typechange in each direction, as git splits it.
+  const LINK_TO_BINARY =
+    "diff --git a/x b/x\ndeleted file mode 120000\nindex 3333ccc..0000000\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\n" +
+    "diff --git a/x b/x\nnew file mode 100644\nindex 0000000..4444ddd\nBinary files /dev/null and b/x differ\n";
+  const BINARY_TO_LINK =
+    "diff --git a/x b/x\ndeleted file mode 100644\nindex 5555eee..0000000\nBinary files a/x and /dev/null differ\n" +
+    "diff --git a/x b/x\nnew file mode 120000\nindex 0000000..6666fff\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+target\n";
+
+  it.each([
+    ["symlink to binary", "/r-open-unread-l2b", LINK_TO_BINARY, 0, 1],
+    ["binary to symlink", "/r-open-unread-b2l", BINARY_TO_LINK, 1, 0],
+  ] as const)(
+    "an automated review of a remote pull request with no head whose read fails lists a %s typechange once",
+    async (_, repo, typechange, added, deleted) => {
+      h.ai = {
+        provider: "claude-cli",
+        model: "m",
+        cliRepoAware: false,
+      } as AiSettings;
+      vi.mocked(runCliStream).mockImplementation(async (args) => {
+        args.setText("Looks good.");
+      });
+      const binary =
+        "diff --git a/img.png b/img.png\nindex 1111111..2222222 100644\nBinary files a/img.png and b/img.png differ\n";
+      vi.mocked(forgePrDiff).mockClear();
+      vi.mocked(forgePrDiff).mockResolvedValueOnce(
+        typechange + ONE_FILE_DIFF + binary,
+      );
+      vi.mocked(forgePrView).mockRejectedValue(new Error("offline"));
+      triggerAutomations(openEvent(repo, { type: "remote", number: 12 }));
+      await settled();
+      expect(forgePrDiff).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(filterDiffByAiIgnore).mock.calls[0]?.[0].files).toEqual([
+        { path: "x", added, deleted, isBinary: false },
+        { path: "f", added: 1, deleted: 0, isBinary: false },
+        { path: "img.png", added: 0, deleted: 0, isBinary: true },
+      ]);
+    },
+  );
 
   it("an automated review of a remote pull request whose event names its head records that head", async () => {
     const eventHead = PR_HEAD;
@@ -895,6 +1056,131 @@ describe("an automated review that reads the repository", () => {
     ).toEqual([PR_HEAD, PR_HEAD]);
     await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
     expect(savedRecord().headSha).toBe(PR_HEAD);
+  });
+
+  describe("the files list it reviews", () => {
+    beforeEach(() => {
+      // A diff-only run, whose prompt the stub captures.
+      h.ai = {
+        provider: "claude-cli",
+        model: "m",
+        cliRepoAware: false,
+      } as AiSettings;
+      vi.mocked(runCliStream).mockImplementation(async (args) => {
+        args.setText("Looks good.");
+      });
+    });
+
+    it("comes from the re-read that answered after a move", async () => {
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce(viewListing("src/first.ts"))
+        .mockResolvedValue(viewListing("src/fresh.ts"));
+      vi.mocked(forgePrDiffAt).mockResolvedValueOnce({
+        diff: "",
+        headProof: "moved",
+      });
+      triggerAutomations(
+        openEvent("/r-list-moved", { type: "remote", number: 12 }),
+      );
+      await settled();
+      const args = modelRunArgs();
+      expect(args).toContain("src/fresh.ts +5 -0");
+      expect(args).not.toContain("src/first.ts");
+      expect(args).not.toContain("[file list");
+    });
+
+    it("keeps the first read's list when the re-read after a move fails", async () => {
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce(viewListing("src/first.ts"))
+        .mockRejectedValueOnce(new Error("offline"));
+      vi.mocked(forgePrDiffAt).mockResolvedValueOnce({
+        diff: "",
+        headProof: "moved",
+      });
+      triggerAutomations(
+        openEvent("/r-list-moved-unread", { type: "remote", number: 12 }),
+      );
+      await settled();
+      expect(modelRunArgs()).toContain("src/first.ts +5 -0");
+    });
+
+    it("keeps the first read's list, as partial, when the re-read after a move names another head and base", async () => {
+      const baseA = "a".repeat(40);
+      const baseB = "b".repeat(40);
+      vi.mocked(forgePrView)
+        .mockResolvedValueOnce({
+          ...viewListing("src/first.ts"),
+          baseSha: baseA,
+        })
+        .mockResolvedValue({
+          ...viewListing("src/fresh.ts"),
+          headSha: HEAD_TWO.slice(0, 12),
+          baseSha: baseB,
+        });
+      vi.mocked(forgePrDiffAt)
+        .mockResolvedValueOnce({ diff: "", headProof: "moved" })
+        .mockResolvedValueOnce({
+          diff: `${ONE_FILE_DIFF}diff --git a/src/extra.ts b/src/extra.ts\n--- a/src/extra.ts\n+++ b/src/extra.ts\n@@ -1 +1,2 @@\n-a\n+b\n+c\n`,
+          headProof: "proven",
+        });
+      triggerAutomations(
+        openEvent("/r-list-other-head", { type: "remote", number: 12 }),
+      );
+      await settled();
+      expect(
+        vi.mocked(forgePrDiffAt).mock.calls.map(([, , , pin]) => pin.baseSha),
+      ).toEqual([baseA, baseB]);
+      const args = modelRunArgs();
+      // The re-read's base was diffed against, so the first read's list can't
+      // vouch for it: the text's other sections join it, and it says so.
+      expect(args).toContain(
+        `f +1 -0\\nsrc/first.ts +5 -0\\nsrc/extra.ts +2 -1\\n${FILES_PARTIAL_LINE}`,
+      );
+      expect(args).not.toContain("src/fresh.ts");
+    });
+
+    it("takes a pull request read that named no full head beside a text read by number, as partial", async () => {
+      vi.mocked(forgePrView).mockResolvedValue({
+        ...viewListing("src/listed.ts"),
+        headSha: null,
+        commits: [],
+      });
+      triggerAutomations(
+        openEvent("/r-list-unpinned-answered", {
+          type: "remote",
+          number: 12,
+        }),
+      );
+      await settled();
+      const args = modelRunArgs();
+      expect(args).toContain(
+        `f +1 -0\\nsrc/listed.ts +5 -0\\n${FILES_PARTIAL_LINE}`,
+      );
+    });
+
+    it("read off a cut diff by number says it may be incomplete", async () => {
+      vi.mocked(forgePrView).mockRejectedValue(new Error("offline"));
+      vi.mocked(forgePrDiff).mockResolvedValueOnce(CUT_DIFF);
+      h.filteredText = ONE_FILE_DIFF;
+      triggerAutomations(
+        openEvent("/r-list-unpinned-cut", { type: "remote", number: 12 }),
+      );
+      await settled();
+      const args = modelRunArgs();
+      expect(args).toContain(`f +1 -0\\n${FILES_CUT_PARTIAL_LINE}`);
+      expect(args).not.toContain("the diff is authoritative");
+    });
+
+    it("read off an uncut diff by number carries no disclosure", async () => {
+      vi.mocked(forgePrView).mockRejectedValue(new Error("offline"));
+      triggerAutomations(
+        openEvent("/r-list-unpinned", { type: "remote", number: 12 }),
+      );
+      await settled();
+      const args = modelRunArgs();
+      expect(args).toContain("f +1 -0");
+      expect(args).not.toContain("[file list");
+    });
   });
 
   describe("on a pr-sync event", () => {

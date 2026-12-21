@@ -110,8 +110,8 @@ export interface ReviewContext {
   loadDiff: (at?: ReviewAt, signal?: AbortSignal) => Promise<ReviewDiff>;
 }
 
-/** A review's diff and its file rows. `filesUnknown`, from a pinned remote
- *  read, says the forge's files list that read returned may be partial. */
+/** A review's diff and its file rows. `filesUnknown`, from a remote read, says
+ *  the forge's files list read beside the diff may be partial. */
 export interface ReviewDiff {
   text: string;
   truncated: boolean;

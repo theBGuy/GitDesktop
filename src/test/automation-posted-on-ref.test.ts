@@ -39,6 +39,9 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
     headSha: "abc1234567abc1234567abc1234567abc1234567",
     commits: [],
     commitsUnknown: false,
+    files: [],
+    filesUnknown: false,
+    filesTruncated: false,
   }),
   forgePrPoll: async () => [],
   forgePrDiff: async () =>

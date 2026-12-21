@@ -13949,6 +13949,10 @@ const COMMITS_PARTIAL_LINE =
   "[commit list may be incomplete — the diff is authoritative]";
 const COMMITS_UNAVAILABLE_LINE =
   "[commit list unavailable — the diff is authoritative]";
+const COMMITS_CUT_PARTIAL_LINE =
+  "[commit list may be incomplete, and the diff below was cut short]";
+const COMMITS_CUT_UNAVAILABLE_LINE =
+  "[commit list unavailable, and the diff below was cut short]";
 
 test("the PR prompt's commits section matches generate.rs for a complete list", async () => {
   const rust = promptSource("src-tauri/src/mcp_server/generate.rs");
@@ -14006,6 +14010,33 @@ test("the PR prompt's commits section matches generate.rs for a complete list", 
         "## Commits",
       ),
     );
+    // A cut diff can't stand in for a partial list, so the line says it was cut.
+    const cutPartial = buildPrPrompt({
+      ...base,
+      diffTruncated: true,
+      commitsUnknown: true,
+    }).prompt;
+    assert.ok(
+      cutPartial.includes(
+        `${rustRendered}\n${COMMITS_CUT_PARTIAL_LINE}\n\n## Files changed`,
+      ),
+    );
+    assert.ok(!cutPartial.includes(COMMITS_PARTIAL_LINE));
+    const cutFailed = buildPrPrompt({
+      ...base,
+      diffTruncated: true,
+      commitSubjects: [],
+      commitsUnknown: true,
+    }).prompt;
+    assert.ok(
+      cutFailed.includes(
+        `## Commits in this PR\n${COMMITS_CUT_UNAVAILABLE_LINE}`,
+      ),
+    );
+    assert.ok(!cutFailed.includes(COMMITS_UNAVAILABLE_LINE));
+    const cutKnown = buildPrPrompt({ ...base, diffTruncated: true }).prompt;
+    assert.ok(cutKnown.includes(`${rustRendered}\n\n## Files changed`));
+    assert.ok(!cutKnown.includes("[commit list"));
   } finally {
     hooks.deregister();
   }

@@ -168,7 +168,7 @@ const FORGE_DIFF_READ_LIMIT_BYTES: usize = 2_000_000;
 const PR_DIFF_PATH_REFUSAL: &str = "path must name a file in this pull request's diff";
 
 /// No section names `path` (`{path}` is replaced).
-const PR_DIFF_PATH_MISSING: &str = "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path as get_pull_request lists it (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the only form for a file whose own name is a fully quoted string or blank.";
+const PR_DIFF_PATH_MISSING: &str = "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path as get_pull_request lists it (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the form to use for a file whose own name is a fully quoted string or blank.";
 
 /// No section names `path`, in a diff long enough that the read limit may have cut it.
 const PR_DIFF_PATH_MISSING_CUT: &str = "No section of the diff GitDesktop read for this pull request names {path}, but that diff reached GitDesktop's 2,000,000-byte read limit, so the file's changes may lie past where it was cut. get_pull_request lists the changed files.";
@@ -240,7 +240,7 @@ fn first_line_rest<'a>(part: &'a str, prefixes: &[&str]) -> Option<&'a str> {
 
 /// Port of `unescapeCQuoted` in src/lib/git/diff-split.ts. KEEP IN SYNC.
 /// Decodes a git C-quoted body to BYTES, then UTF-8, so `\303\251` reads as one char.
-pub(super) fn unescape_c_quoted(body: &str) -> String {
+fn unescape_c_quoted(body: &str) -> String {
     let b = body.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0usize;
@@ -318,32 +318,80 @@ fn moved_file_path(value: &str, header_rest: Option<&str>) -> Option<String> {
     non_empty(Some(unescape_c_quoted(&value[1..value.len() - 1])))
 }
 
-/// Port of `movedSourcePath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
-/// A rename/copy source, decoded only when the header's a-side opens with it quoted.
-fn moved_source_path(value: &str, header_rest: Option<&str>) -> Option<String> {
-    let quoted = value.len() >= 2
+/// Port of `sourceIsQuoted` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// Whether a rename/copy source is C-quoted: the header's a-side opens with it quoted.
+fn source_is_quoted(value: &str, header_rest: Option<&str>) -> bool {
+    value.len() >= 2
         && value.starts_with('"')
         && value.ends_with('"')
-        && header_rest.is_some_and(|h| h.starts_with(&format!("\"a/{}", &value[1..])));
-    if !quoted {
+        && header_rest.is_some_and(|h| h.starts_with(&format!("\"a/{}", &value[1..])))
+}
+
+/// Port of `movedSourcePath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// A rename/copy source, decoded when [`source_is_quoted`].
+fn moved_source_path(value: &str, header_rest: Option<&str>) -> Option<String> {
+    if !source_is_quoted(value, header_rest) {
         return non_empty(Some(value.to_string()));
     }
     non_empty(Some(unescape_c_quoted(&value[1..value.len() - 1])))
 }
 
-/// Port of `headerFilePath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
-/// The new path from a `diff --git` header's names. The equal-name midpoint test
+/// Port of `equalNameSplit` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// A bare header's name when both sides spell the same one. The midpoint test
 /// compares bytes: a passing split sits on the ASCII ` b/`, so it agrees with the
 /// UTF-16 one, and no `&str` is sliced off a char boundary.
-fn header_file_path(rest: &str) -> Option<String> {
-    if let Some(names) = rest.strip_prefix("a/") {
-        let n = names.as_bytes();
-        if n.len() >= 5 && (n.len() - 3) % 2 == 0 {
-            let half = (n.len() - 3) / 2;
-            if &n[half..half + 3] == b" b/" && n[..half] == n[half + 3..] {
-                return Some(names[..half].to_string());
-            }
+fn equal_name_split(rest: &str) -> Option<String> {
+    let names = rest.strip_prefix("a/")?;
+    let n = names.as_bytes();
+    if n.len() < 5 || (n.len() - 3) % 2 != 0 {
+        return None;
+    }
+    let half = (n.len() - 3) / 2;
+    (&n[half..half + 3] == b" b/" && n[..half] == n[half + 3..]).then(|| names[..half].to_string())
+}
+
+/// Port of `moveHeaderPath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// The header's new path when no complete line names the destination. A complete
+/// `rename from` / `copy from` line fixes where the a-side field ends; without that
+/// split, a rename or copy whose bare header holds several ` b/` candidates and no
+/// equal-name split names no file, since any separator would be a guess.
+fn move_header_path(complete: &str, header: &str) -> Option<String> {
+    let source = first_line_rest(complete, &["rename from ", "copy from "]);
+    if let Some(source) = source.filter(|s| !s.is_empty()) {
+        let field = if source_is_quoted(source, Some(header)) {
+            format!("\"a/{}", &source[1..])
+        } else {
+            format!("a/{source}")
+        };
+        let named = header
+            .strip_prefix(field.as_str())
+            .and_then(|rest| rest.strip_prefix(' '))
+            .and_then(|rest| non_empty(side_file_path(rest, "b/")));
+        if named.is_some() {
+            return named;
         }
+    }
+    let moving = complete.split('\n').any(|line| {
+        line.starts_with("similarity index ")
+            || ["rename from ", "rename to ", "copy from ", "copy to "]
+                .iter()
+                .any(|p| line.strip_prefix(p).is_some_and(|v| !v.is_empty()))
+    });
+    let ambiguous = !header.starts_with('"')
+        && !header.contains(" \"b/")
+        && header.matches(" b/").count() > 1
+        && equal_name_split(header).is_none();
+    if moving && ambiguous {
+        return None;
+    }
+    header_file_path(header)
+}
+
+/// Port of `headerFilePath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// The new path from a `diff --git` header's names.
+fn header_file_path(rest: &str) -> Option<String> {
+    if let Some(name) = equal_name_split(rest) {
+        return Some(name);
     }
     if let Some(q) = rest.rfind(" \"b/") {
         return side_file_path(&rest[q + 1..], "b/");
@@ -363,22 +411,34 @@ fn header_file_path(rest: &str) -> Option<String> {
     side_file_path(&rest[at + 1..], "b/")
 }
 
+/// The part through its last `\n`, the only lines a name is read from. Git ends every
+/// line with `\n`, so a final line without one is a fragment a byte cap cut (the forge
+/// read limit), possibly inside a name. Port of `completeLines` in
+/// src/lib/git/diff-split.ts. KEEP IN SYNC.
+fn complete_lines(part: &str) -> &str {
+    part.rfind('\n').map_or("", |at| &part[..=at])
+}
+
 /// Port of `sectionFilePath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
-/// A usable `+++` name wins, then a rename/copy destination, then the header.
-/// generate.rs's `split_into_file_sections` labels a section with it too.
+/// A usable `+++` name wins, then a rename/copy destination, then the header
+/// ([`move_header_path`]), each from a complete line ([`complete_lines`]), so a cut
+/// header leaves no name. generate.rs's `split_into_file_sections` labels a section
+/// with it too.
 pub(super) fn section_file_path(part: &str) -> Option<String> {
+    let part = complete_lines(part);
     let plus = first_line_rest(part, &["+++ "]);
     let moved = first_line_rest(part, &["rename to ", "copy to "]);
     let header = first_line_rest(part, &["diff --git "]);
     non_empty(plus.and_then(|p| side_file_path(p, "b/")))
         .or_else(|| moved.and_then(|m| moved_file_path(m, header)))
-        .or_else(|| non_empty(header.and_then(header_file_path)))
+        .or_else(|| non_empty(header.and_then(|h| move_header_path(part, h))))
 }
 
 /// Port of `sectionOldPath` in src/lib/git/diff-split.ts. KEEP IN SYNC.
 /// A `rename from` / `copy from` name from the section's own header, else a `--- a/`
-/// name that differs from the new path.
+/// name that differs from the new path, each from a complete line ([`complete_lines`]).
 fn section_old_path(part: &str) -> Option<String> {
+    let part = complete_lines(part);
     let mut lines = part.split('\n');
     let first = strip_one_cr(lines.next().unwrap_or_default());
     let header = first.strip_prefix("diff --git ")?;
@@ -436,17 +496,28 @@ pub(super) fn c_quote(name: &str) -> String {
 }
 
 /// The label the truncation markers print for a section: its file, else its old
-/// name, raw; quoted by [`c_quote`] when the name begins with `"`, holds a C0
-/// control or DEL, or is blank under [`is_refused_pr_diff_path`], so a raw label
-/// never reads as a quoted request or a refused one and a quoted one decodes back to
-/// the name. Mirrors `markerLabel` in src/lib/git/diff-split.ts. KEEP IN SYNC.
+/// name, through [`name_label`]. Mirrors `markerLabel` in src/lib/git/diff-split.ts.
+/// KEEP IN SYNC.
+#[cfg(test)]
 pub(super) fn marker_label(part: &str) -> Option<String> {
     let (file, old) = section_names(part);
-    let name = file.or(old)?;
+    file.or(old).as_deref().map(name_label)
+}
+
+/// A section name as the truncation markers print it: raw, or quoted by [`c_quote`]
+/// when it begins with `"`, holds a C0 control or DEL, or is blank under
+/// [`is_refused_pr_diff_path`], so a raw label never reads as a quoted request or a
+/// refused one and a quoted one decodes back to the name. Mirrors `nameLabel` in
+/// src/lib/git/diff-split.ts. KEEP IN SYNC.
+pub(super) fn name_label(name: &str) -> String {
     let quoted = name.starts_with('"')
         || name.chars().any(|c| c < ' ' || c == '\x7f')
-        || is_refused_pr_diff_path(&name);
-    Some(if quoted { c_quote(&name) } else { name })
+        || is_refused_pr_diff_path(name);
+    if quoted {
+        c_quote(name)
+    } else {
+        name.to_string()
+    }
 }
 
 /// A fully quoted request decoded under git's `unquote_c_style` escape set (quote.c,
@@ -678,7 +749,7 @@ impl GitDesktopMcp {
                        the diff from its start, truncated at a size cap. With `path` (a changed \
                        file's repo-relative path, either side of a rename; git's quoted form of \
                        the path works, quotes kept and the a/ or b/ prefix dropped, and is the \
-                       only form for a file whose own name is a fully quoted string or blank) \
+                       form to use for a file whose own name is a fully quoted string or blank) \
                        it returns only that file's part of the diff, truncated at the same cap."
     )]
     async fn pull_request_diff(
@@ -1550,6 +1621,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The case file's `cuts` texts, each joined with no final LF, as the read limit
+    /// leaves one, beside its row.
+    fn cut_diffs(cases: &serde_json::Value) -> Vec<(String, &serde_json::Value)> {
+        cases["cuts"]
+            .as_array()
+            .expect("cuts")
+            .iter()
+            .map(|cut| {
+                let lines: Vec<&str> = cut["diff"]
+                    .as_array()
+                    .expect("cut diff")
+                    .iter()
+                    .map(|l| l.as_str().expect("cut line"))
+                    .collect();
+                (lines.join("\n"), cut)
+            })
+            .collect()
+    }
+
+    /// Every `cuts` row, cut and with its final LF restored, each mismatch listed
+    /// with what the twin returned.
+    #[test]
+    fn a_cut_final_line_names_no_part() {
+        let cases = pr_diff_cases();
+        let cuts = cut_diffs(&cases);
+        assert_eq!(cuts.len(), 8);
+        let mut misses = Vec::new();
+        for (diff, cut) in &cuts {
+            let parts = diff_parts(diff);
+            let rows = cut["sections"].as_array().expect("sections");
+            assert_eq!(parts.len(), rows.len(), "{diff:?}");
+            for (part, row) in parts.iter().zip(rows) {
+                let (file, old) = section_names(part);
+                let label = marker_label(part);
+                let want = (row["file"].as_str(), row["old"].as_str());
+                if (file.as_deref(), old.as_deref()) != want
+                    || label.as_deref() != row["label"].as_str()
+                {
+                    misses.push(format!("cut {part:?}: {file:?} {old:?} {label:?}"));
+                }
+            }
+            let whole = format!("{diff}\n");
+            let parts = diff_parts(&whole);
+            let rows = cut["restored"].as_array().expect("restored");
+            assert_eq!(parts.len(), rows.len(), "{whole:?}");
+            for (part, row) in parts.iter().zip(rows) {
+                let (file, old) = section_names(part);
+                if (file.as_deref(), old.as_deref()) != (row["file"].as_str(), row["old"].as_str())
+                {
+                    misses.push(format!("restored {part:?}: {file:?} {old:?}"));
+                }
+            }
+            for lookup in cut["lookups"].as_array().expect("lookups") {
+                let request = lookup["request"].as_str().expect("request");
+                let expected: Vec<&str> = lookup["sections"]
+                    .as_array()
+                    .expect("lookup sections")
+                    .iter()
+                    .map(|s| s.as_str().expect("section"))
+                    .collect();
+                let found = pr_diff_file_sections(diff, request);
+                let firsts: Vec<&str> = found.iter().map(|s| first_line(s)).collect();
+                if firsts != expected {
+                    misses.push(format!("lookup {request:?} in {diff:?}: {firsts:?}"));
+                }
+            }
+        }
+        assert_eq!(misses, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_cut_text_at_the_limit_matches_only_complete_names() {
+        let cases = pr_diff_cases();
+        let (tail, _) = cut_diffs(&cases).swap_remove(0);
+        let cut_at = cut_at_bytes(&cases);
+        let mut diff = "diff --git a/fill.txt b/fill.txt\n".to_string();
+        diff.push_str(&"x".repeat(cut_at - tail.len() - 1 - diff.len()));
+        diff.push('\n');
+        diff.push_str(&tail);
+        assert_eq!(diff.len(), cut_at);
+        assert_eq!(
+            pr_diff_for_path(&diff, "src/pay"),
+            missing(&cases, "missingCut", "src/pay")
+        );
+        let PrDiffPart::Sections(named) = pr_diff_for_path(&diff, "src/payment.ts") else {
+            panic!("src/payment.ts matched nothing");
+        };
+        assert!(named.starts_with("diff --git a/src/payment.ts"), "{named}");
+        let tail_end = format!("+++ b/src/pay{}", case_str(&cases, "cutTail"));
+        assert!(named.ends_with(&tail_end), "{named}");
     }
 
     /// The case file's `oversized` recipe: the false part (its header, then

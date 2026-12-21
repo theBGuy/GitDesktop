@@ -148,6 +148,80 @@ describe("a remote review's diff", () => {
     expect(diff.files.map((f) => f.path)).toEqual(["f"]);
   });
 
+  it("carries the view's files flag on the unpinned arm", async () => {
+    vi.spyOn(queryClient, "ensureQueryData").mockResolvedValue({
+      proof: "proven",
+      text: DIFF,
+    } as never);
+    const unknown = await remoteReviewDiff(
+      "/r",
+      7,
+      "origin",
+      prAt(VIEW_HEAD, true),
+      undefined,
+    );
+    expect(unknown.filesUnknown).toBe(true);
+    expect(unknown.files.map((f) => f.path)).toEqual(["f"]);
+    const known = await remoteReviewDiff(
+      "/r",
+      7,
+      "origin",
+      prAt(VIEW_HEAD),
+      undefined,
+    );
+    expect(known.filesUnknown).toBe(false);
+  });
+
+  describe("with sections its pull request read doesn't list", () => {
+    const EXTRA =
+      "diff --git a/src/extra.ts b/src/extra.ts\n--- a/src/extra.ts\n+++ b/src/extra.ts\n@@ -1 +1,2 @@\n-a\n+b\n+c\n";
+    const BINARY =
+      "diff --git a/img/logo.png b/img/logo.png\nindex 1111111..2222222 100644\nBinary files a/img/logo.png and b/img/logo.png differ\n";
+    const TEXT = DIFF + EXTRA + BINARY;
+    const ROWS = [
+      { path: "f", added: 1, deleted: 0, isBinary: false },
+      { path: "src/extra.ts", added: 2, deleted: 1, isBinary: false },
+      { path: "img/logo.png", added: 0, deleted: 0, isBinary: true },
+    ];
+
+    it("adds a row for each on the pinned arm when the list is partial", async () => {
+      vi.mocked(forgePrDiffAt).mockResolvedValue({
+        diff: TEXT,
+        headProof: "proven",
+      });
+      const diff = await remoteReviewDiff("/r", 7, "origin", prAt(HEAD), {
+        kind: "remote",
+        head: HEAD,
+        pr: prAt(HEAD, true),
+      });
+      expect(diff.files).toEqual(ROWS);
+    });
+
+    it("adds a row for each on the view's arm when the list is partial", async () => {
+      vi.spyOn(queryClient, "ensureQueryData").mockResolvedValue({
+        proof: "proven",
+        text: TEXT,
+      } as never);
+      const diff = await remoteReviewDiff(
+        "/r",
+        7,
+        "origin",
+        prAt(VIEW_HEAD, true),
+        undefined,
+      );
+      expect(diff.files).toEqual(ROWS);
+    });
+
+    it("takes a complete list as it is", async () => {
+      vi.mocked(forgePrDiffAt).mockResolvedValue({
+        diff: TEXT,
+        headProof: "proven",
+      });
+      const diff = await remoteReviewDiff("/r", 7, "origin", prAt(HEAD), at);
+      expect(diff.files).toEqual([ROWS[0]]);
+    });
+  });
+
   it.each([
     ["at the forge's read limit", FORGE_DIFF_READ_LIMIT_BYTES, true],
     ["one byte under where a cut ends", FORGE_DIFF_READ_LIMIT_BYTES - 4, false],

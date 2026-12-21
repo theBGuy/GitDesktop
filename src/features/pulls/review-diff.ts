@@ -1,6 +1,6 @@
 import { reachedForgeReadLimit } from "@/lib/ai/forge-diff-limit";
 import { gitBranchDiff } from "@/lib/git/api";
-import { binaryRowPaths, splitUnifiedDiff } from "@/lib/git/diff-split";
+import { forgeFileRows } from "@/lib/git/forge-file-rows";
 import {
   PrDiffMovedError,
   type PrDiffRead,
@@ -34,20 +34,15 @@ export async function localReviewDiff(
   return { text: d.text, truncated: d.truncated, files: d.files };
 }
 
-/** A diff's file rows from the pull request read beside it, with the Files
- *  tab's own binary verdict read from that diff. `text` is the raw forge text,
- *  so its byte length tells whether the forge cut it at its read limit. */
+/** A diff's file rows from the pull request read beside it
+ *  ({@link forgeFileRows}). `text` is the raw forge text, so its byte length
+ *  tells whether the forge cut it at its read limit. */
 function withFiles(text: string, pr: PrDetails): ReviewDiff {
-  const bins = binaryRowPaths(pr.files, splitUnifiedDiff(text));
   return {
     text,
     truncated: reachedForgeReadLimit(text),
-    files: pr.files.map((f) => ({
-      path: f.path,
-      added: f.additions,
-      deleted: f.deletions,
-      isBinary: bins.has(f.path),
-    })),
+    files: forgeFileRows(text, pr.files, pr.filesUnknown),
+    filesUnknown: pr.filesUnknown,
   };
 }
 
@@ -88,5 +83,5 @@ export async function remoteReviewDiff(
     if (read === "moved") throw new PrDiffMovedError();
     text = read.text;
   }
-  return { ...withFiles(text, at.pr), filesUnknown: at.pr.filesUnknown };
+  return withFiles(text, at.pr);
 }

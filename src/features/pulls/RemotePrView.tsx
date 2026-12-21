@@ -165,6 +165,7 @@ import {
   sectionIsBinary,
   splitUnifiedDiff,
 } from "@/lib/git/diff-split";
+import { forgeFileRows } from "@/lib/git/forge-file-rows";
 import { useForgeGhHost } from "@/lib/git/host";
 import {
   forgeFeatureReady,
@@ -4167,14 +4168,12 @@ export function RemotePrView({
             .then(prDiffText),
           aiExcludePatterns(repoPath, settings.aiIgnorePatterns),
         ]);
-        // The Files tab's own binary verdict, read from the diff just awaited.
-        const bins = binaryRowPaths(prForGen.files, splitUnifiedDiff(text));
-        const files = prForGen.files.map((f) => ({
-          path: f.path,
-          added: f.additions,
-          deleted: f.deletions,
-          isBinary: bins.has(f.path),
-        }));
+        // The rows the review panel builds, read from the diff just awaited.
+        const files = forgeFileRows(
+          text,
+          prForGen.files,
+          prForGen.filesUnknown,
+        );
         // A forge diff arrives unfiltered and may be cut at the read limit, so
         // it is filtered here and its flag read from the raw text. NEVER write
         // the result back into the query cache: the Files tab, the review

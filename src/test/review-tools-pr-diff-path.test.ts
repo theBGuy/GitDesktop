@@ -8,6 +8,7 @@ import {
   isRefusedPrDiffPath,
   prDiffFileSections,
   prDiffForPath,
+  refusedBackslashName,
   refusedDiffRefsPath,
 } from "@/lib/ai/review-tools";
 import { budgetDiff } from "@/lib/ai/truncate";
@@ -27,6 +28,14 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitDiffBetweenRefs: vi.fn(),
 }));
 
+const platform = vi.hoisted(() => ({ windows: false }));
+vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
+  get isWindows() {
+    return platform.windows;
+  },
+}));
+
 /** The case file the MCP tool's Rust tests read too. */
 interface CaseFile {
   diff: string[];
@@ -43,10 +52,16 @@ interface CaseFile {
   diffRefs: {
     refusal: string;
     gitRefusal: string;
+    backslashRefusal: string;
     missing: string;
     refused: { path: string; message: string }[];
     accepted: string[];
-    requests: { path: string; resolved: string; refusal: string | null }[];
+    requests: {
+      path: string;
+      resolved: string;
+      refusal: string | null;
+      windowsRefusal: string | null;
+    }[];
   };
   refusals: string[];
   refusal: string;
@@ -54,6 +69,16 @@ interface CaseFile {
   missingCut: string;
   cutTail: string;
   cutAtBytes: number;
+  cuts: {
+    diff: string[];
+    sections: {
+      file: string | null;
+      old: string | null;
+      label: string | null;
+    }[];
+    restored: { file: string | null; old: string | null }[];
+    lookups: { request: string; sections: string[] }[];
+  }[];
   generated: {
     rows: { status: string; old: string | null; path: string }[];
     diff: string[];
@@ -118,8 +143,9 @@ describe("the shared pull_request_diff path cases", () => {
     expect(CASES.sections).toHaveLength(28);
     expect(CASES.lookups).toHaveLength(56);
     expect(CASES.requests).toHaveLength(24);
-    expect(CASES.diffRefs.requests).toHaveLength(11);
-    expect(CASES.generated.rows).toHaveLength(20);
+    expect(CASES.diffRefs.requests).toHaveLength(19);
+    expect(CASES.generated.rows).toHaveLength(23);
+    expect(CASES.cuts).toHaveLength(8);
   });
 
   it("names and labels every part as its sections row", () => {
@@ -263,6 +289,53 @@ describe("pull_request_diff near the forge read limit", () => {
   });
 });
 
+describe("a diff cut inside its final part's line", () => {
+  /** A `cuts` text, joined with no final LF, as the read limit leaves one. */
+  const cutText = (lines: string[]) => lines.join("\n");
+
+  it.each(CASES.cuts.map((c) => [firstLine(c.diff.at(-1) ?? ""), c] as const))(
+    "names, labels and matches the parts of a text ending %s",
+    (_, c) => {
+      const diff = cutText(c.diff);
+      const parts = diff.split(DIFF_SECTION_BOUNDARY);
+      expect(
+        parts.map((part) => {
+          const { file, old } = sectionNames(part);
+          return {
+            file: file ?? null,
+            old: old ?? null,
+            label: markerLabel(part) ?? null,
+          };
+        }),
+      ).toEqual(c.sections);
+      expect(budgetDiff(diff, 10).omittedFiles).toEqual(
+        parts.map((part, i) => c.sections[i].label ?? firstLine(part)),
+      );
+      for (const lookup of c.lookups)
+        expect(
+          prDiffFileSections(diff, lookup.request).map(firstLine),
+          lookup.request,
+        ).toEqual(lookup.sections);
+    },
+  );
+
+  it("matches only complete names once the cut text reaches the limit", () => {
+    const [cut] = CASES.cuts;
+    const tail = cutText(cut.diff);
+    const fill = "diff --git a/fill.txt b/fill.txt\n";
+    const bytes = (s: string) => new TextEncoder().encode(s).length;
+    const head = fill.padEnd(CASES.cutAtBytes - bytes(tail) - 1, "x");
+    const diff = `${head}\n${tail}`;
+    expect(bytes(diff)).toBe(CASES.cutAtBytes);
+    expect(prDiffForPath(diff, "src/pay")).toBe(missingCut("src/pay"));
+    const named = prDiffForPath(diff, "src/payment.ts");
+    expect(named.startsWith(`${UNTRUSTED}diff --git a/src/payment.ts`)).toBe(
+      true,
+    );
+    expect(named.endsWith(`+++ b/src/pay${CASES.cutTail}`)).toBe(true);
+  });
+});
+
 describe("a matched section over the tool's cap", () => {
   it("comes back head-capped with the tool's marker", () => {
     const diff = `diff --git a/huge.txt b/huge.txt\n${"+\n".repeat(150_000)}`;
@@ -391,6 +464,20 @@ describe("the diff_refs path predicate", () => {
       expect(refusedDiffRefsPath(path)).toBeNull();
     },
   );
+
+  it("spells the Windows backslash refusal as the case file", () => {
+    expect(refusedBackslashName("old\\name", true)).toBe(refs.backslashRefusal);
+  });
+
+  it.each(refs.requests.map((r) => [JSON.stringify(r.path), r] as const))(
+    "refuses %s on Windows as its row says, and never elsewhere",
+    (_, row) => {
+      expect(row.refusal ?? refusedBackslashName(row.resolved, true)).toBe(
+        row.windowsRefusal,
+      );
+      expect(refusedBackslashName(row.resolved, false)).toBeNull();
+    },
+  );
 });
 
 const delta = (text: string, over: Partial<DeltaDiff> = {}): DeltaDiff => ({
@@ -434,6 +521,7 @@ const SECTION = "diff --git a/café.txt b/café.txt\n+x\n";
 describe("the HTTP diff_refs tool", () => {
   beforeEach(() => {
     vi.mocked(gitDiffBetweenRefs).mockReset();
+    platform.windows = false;
   });
 
   it("answers the whole diff without a path, as before", async () => {
@@ -477,6 +565,21 @@ describe("the HTTP diff_refs tool", () => {
     const answer = await runRefs({ path: row.path });
     if (row.refusal !== null) {
       expect(answer).toBe(`Error: ${row.refusal}`);
+      expect(gitDiffBetweenRefs).not.toHaveBeenCalled();
+    } else {
+      expect(answer).toBe(refsMissing(row.path));
+      expect(pathArgs()).toEqual([row.resolved]);
+    }
+  });
+
+  it.each(
+    CASES.diffRefs.requests.map((r) => [JSON.stringify(r.path), r] as const),
+  )("on Windows, refuses or reads %s as its row says", async (_, row) => {
+    platform.windows = true;
+    vi.mocked(gitDiffBetweenRefs).mockResolvedValue(delta(""));
+    const answer = await runRefs({ path: row.path });
+    if (row.windowsRefusal !== null) {
+      expect(answer).toBe(`Error: ${row.windowsRefusal}`);
       expect(gitDiffBetweenRefs).not.toHaveBeenCalled();
     } else {
       expect(answer).toBe(refsMissing(row.path));
