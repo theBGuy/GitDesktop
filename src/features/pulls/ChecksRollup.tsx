@@ -20,6 +20,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { landFocus } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { RunDuration } from "@/components/elapsed-time";
 import { LogBlock } from "@/components/LogBlock";
@@ -1264,7 +1265,7 @@ export function ChecksRollup({
     const unclaimed =
       focusIsLost() || document.activeElement === rerunButtonRef.current;
     if (fromButton && startedIds.length === firableRuns.length && unclaimed)
-      summaryRef.current?.focus();
+      landFocus(summaryRef.current);
   }
 
   async function rerunOneJob(
@@ -1305,7 +1306,7 @@ export function ChecksRollup({
     // activation would otherwise lose, never override a move the user made
     // during the await.
     const unclaimed = focusIsLost() || document.activeElement === buttonEl;
-    if (fromButton && unclaimed) summaryRef.current?.focus();
+    if (fromButton && unclaimed) landFocus(summaryRef.current);
   }
 
   // The write probe only starts once the offer renders, so its first render has

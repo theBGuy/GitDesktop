@@ -23,6 +23,9 @@ import { cn } from "@/lib/utils";
 export interface ConversationScrollHandle {
   jumpToTop(): void;
   jumpToBottom(): void;
+  /** The thread at offset zero at once, for a host that shows another record in
+   *  it. Moves no focus and no scroller around the thread. */
+  showTop(): void;
 }
 
 // Within this many px of an extreme counts as being there — the same slack as
@@ -163,9 +166,25 @@ export function ConversationScrollArea({
     else keepFocusInView(column, el);
   }
 
+  function showTop() {
+    const el = viewportOf(areaRef.current);
+    if (!el) return;
+    if (cancelJump.current !== null) {
+      cancelJump.current();
+      // Only an instant scroll stops the engine's own animation.
+      el.scrollTo({ top: 0, behavior: "instant" });
+    } else {
+      el.scrollTop = 0;
+    }
+    const edges = edgesOf(el);
+    setAtTop(edges.atTop);
+    setAtBottom(edges.atBottom);
+  }
+
   useImperativeHandle(ref, () => ({
     jumpToTop: () => jump("top"),
     jumpToBottom: () => jump("bottom"),
+    showTop,
   }));
 
   // overflow-hidden on both layers contains the thread's natural height (the

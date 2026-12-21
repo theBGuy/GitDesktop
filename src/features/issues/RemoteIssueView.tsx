@@ -1280,6 +1280,9 @@ export function RemoteIssueView({
   }
 
   async function confirmDelete() {
+    // A press on a dialog still animating out after a switch to another issue
+    // would delete that issue: only an open dialog deletes.
+    if (!deleteOpen) return;
     // As in submitTransfer: `number` is the selection, while the dialog's hold
     // reads the issue on screen, so the two must agree before it fires.
     if (detailsStale || refuseWhileOffline()) return;
@@ -1779,7 +1782,7 @@ export function RemoteIssueView({
             stacks under the thread instead (see IssueRail). */}
         <div
           className={cn(
-            "flex @max-2xl/issue-detail:flex-col @max-2xl/issue-detail:contents",
+            "flex @max-2xl/issue-detail:contents",
             DETAIL_BODY_MIN_CLASS,
           )}
         >

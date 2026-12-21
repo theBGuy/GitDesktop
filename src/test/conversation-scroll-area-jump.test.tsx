@@ -2,7 +2,7 @@
 // that shows the edge it jumped to. jsdom lays nothing out, so the outer column
 // and the thread's viewport carry stubbed metrics whose rects follow the
 // outer column's scrollTop.
-import { act, render } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { createRef, type ReactNode } from "react";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
@@ -242,6 +242,45 @@ describe("a jump that replaces a smooth one still under way", () => {
     expect(viewport.scrollTop).toBe(900);
     act(animate);
     expect(viewport.scrollTop).toBe(0);
+  });
+});
+
+describe("showing another record's thread at its top", () => {
+  it("moves the thread to offset zero, and neither focus nor the outer column", () => {
+    const { handle, column, viewport, scrollable } = renderThread({
+      header: <button type="button">Edit</button>,
+    });
+    scrollable(column, 400, 1000, 350);
+    scrollable(viewport, 300, 2000, 900);
+    act(() => viewport.dispatchEvent(new Event("scroll")));
+    screen.getByRole("button", { name: "Jump to top" });
+    const edit = screen.getByRole("button", { name: "Edit" });
+    act(() => edit.focus());
+    act(() => handle.current?.showTop());
+    expect(viewport.scrollTop).toBe(0);
+    expect(column.scrollTop).toBe(350);
+    expect(edit).toHaveFocus();
+    return waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Jump to top" })).toBeNull(),
+    );
+  });
+
+  // Control: drop the cancel; red: the thread lands at its bottom, and a later
+  // scroll offers no way back to the top.
+  it("cancels a jump still under way", () => {
+    const animate = engineScroll();
+    const { handle, column, viewport, scrollable } = renderThread();
+    scrollable(column, 400, 1000, 0);
+    scrollable(viewport, 300, 2000, 500);
+    act(() => handle.current?.jumpToBottom());
+    act(() => handle.current?.showTop());
+    expect(viewport.scrollTop).toBe(0);
+    act(animate);
+    expect(viewport.scrollTop).toBe(0);
+    // The cancelled jump no longer holds the edges' measure back.
+    viewport.scrollTop = 600;
+    act(() => viewport.dispatchEvent(new Event("scroll")));
+    screen.getByRole("button", { name: "Jump to top" });
   });
 });
 

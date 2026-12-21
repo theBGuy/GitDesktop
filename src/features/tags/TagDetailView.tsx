@@ -527,6 +527,9 @@ export function TagDetailView({
   }
 
   async function onDeleteTag() {
+    // A press on a dialog still animating out after a switch to another tag
+    // would delete that tag: only an open dialog deletes.
+    if (!deleteTagOpen) return;
     // Only the remote arm is held: the local-only delete runs offline.
     if (deleteTagRemote && refuseWhileOffline()) return;
     if (deleteTagRemote && refuseWhilePublishing(queryClient, repoPath)) return;
@@ -583,6 +586,9 @@ export function TagDetailView({
     };
 
     const saveEdit = async () => {
+      // A press on a dialog still animating out after a switch to another tag
+      // would write the reset fields to that release: only an open dialog saves.
+      if (!editOpen) return;
       // `draft`/`latest` below are read off the rendered release at submit
       // time, so an older answer behind the open dialog holds the save. Enter in
       // a read-only field still submits the form past a held Save.
@@ -681,6 +687,9 @@ export function TagDetailView({
     };
 
     const onDeleteRelease = async () => {
+      // A press on a dialog still animating out after a switch to another tag
+      // would delete that tag's release: only an open dialog deletes.
+      if (!deleteOpen) return;
       if (refuseWhileOffline()) return;
       const startedFor = tagKey;
       try {

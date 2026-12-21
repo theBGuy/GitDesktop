@@ -2700,10 +2700,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   chord from that pane too. A diff pane names a `landing`, since its root is
   never focusable. Under `revealInScrollHost` the reveal walks every vertical
   scroll host above the pane, up to the outermost (`outermostScrollHostOrPane`),
-  so a pane nested in two columns moves both. Escape and the close button give
-  focus, unscrolled, to the first in view (`inView`, `find-dom.ts`) that takes
-  it: the opener, the landing (the pane by default), then under
-  `revealInScrollHost` each scrolling host above the pane, nearest first
+  so a pane nested in two columns moves both; while the bar opens or is in use
+  it then keeps the bar's row beside the match wherever both can show whole
+  (`revealRangeBeside`, `find-dom.ts`), else the match keeps its place. Escape
+  and the close button give focus, unscrolled, to the first in view (`inView`,
+  same file) that takes it: the opener, the landing (the pane by default), then
+  under `revealInScrollHost` each scrolling host above the pane, nearest first
   (`scrollHostsOf`; `tabIndex={-1}` on the one meant to take focus), else the
   landing; a forced close skips the opener, and moves focus at all only when
   the bar held it or it was lost. Whether a list filter is live for a press is
@@ -2742,20 +2744,31 @@ one grep away on the named symbol. Grows via Conventions-sync.
   content) and its descendants take `short-pane:` utilities, a variant defined
   once in `src/App.css` that applies while that `pane` container is under
   40rem tall. The landings these columns add (a confirm-swap successor, the
-  diff Retry, a commit row, a comment's file jump, the Trim box, a drill-in
-  that opens with focus lost) go through `landFocus` in
-  `src/components/confirm-swap-focus.tsx`. It focuses with `preventScroll`,
-  reveals the target through every scroll host above it (`revealFocusLanding`)
-  and ignores an Enter still held from the press that caused the landing until
-  a fresh key. A rescue that lands a non-activating focus host after an arm
-  swap or record switch keeps a plain `focus({ preventScroll: true })`;
-  `ignoreHeldEnter` guards a control that focus reaches without a landing of
-  ours, such as a dialog opener Base UI returns focus to or a dialog's own
-  buttons. Back from a PR commit drill-in lands on the commit's row through
-  `useCommitRowLanding` (`src/features/conversations/CommitsList.tsx`). Each
-  detail view keys the resets, handoffs and landings above on ONE painted
-  identity (repository, lens and item as painted, not merely selected). Its
-  `tabIndex={-1}` focus host carries `data-focus-rescue`
+  diff Retry, a commit row, a comment's file jump, the Trim box, a run's or a
+  check's re-run handoff, a drill-in that opens with focus lost) go through
+  `landFocus` in `src/components/confirm-swap-focus.tsx`. It focuses with
+  `preventScroll`, reveals the target through every scroll host above it
+  (`revealFocusLanding`) and ignores an Enter still held from the press that
+  caused the landing until a fresh key. A rescue that lands a non-activating
+  focus host after an arm swap or record switch keeps a plain `focus({
+  preventScroll: true })`; `ignoreHeldEnter` guards a control that focus
+  reaches without a landing of ours, such as a dialog opener Base UI returns
+  focus to or a dialog's own buttons. Back from a PR commit drill-in lands on
+  the commit's row through `useCommitRowLanding`
+  (`src/features/conversations/CommitsList.tsx`). Each detail view keys the
+  resets, handoffs and landings above on ONE painted identity (repository,
+  lens and item as painted, not merely selected). A thread or commits list
+  inside the column keeps its own offset, so it is keyed on that identity too,
+  unless the remount would drop an open edit (the local views' threads, whose
+  comment editor holds its text): there the column's reset effect puts it at
+  its top through the scroll area's `showTop`. While the painted item is not
+  the selected one, a control that shows the painted item's data but writes to
+  the selected one is held with a reason, not left live. A dialog the view
+  keeps mounted across a switch still takes a press while it fades out, so a
+  handler that writes to the selected item returns first unless its dialog is
+  open (`confirmMerge` in RemotePrView); `useEditTitleBody` refuses for its
+  hosts by the item the dialog was opened on (`attach`, else `item`). The
+  view's `tabIndex={-1}` focus host carries `data-focus-rescue`
   (`src/lib/focus-rescue.ts`, installed once at the app root): when the
   control holding focus inside it leaves the DOM and nothing has landed focus
   by the next frame, focus lands on the nearest owner still shown. That

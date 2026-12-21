@@ -15,6 +15,7 @@ import {
 } from "@tanstack/react-query";
 import { type ReactNode, type Ref, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { landFocus } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { RunDuration } from "@/components/elapsed-time";
 import { LogBlock } from "@/components/LogBlock";
@@ -830,7 +831,7 @@ export function RunDetailView({
    *  overrides a move made during the await. */
   function handOffJobFocus(buttonEl: HTMLElement, fromButton: boolean) {
     const unclaimed = focusIsLost() || document.activeElement === buttonEl;
-    if (fromButton && unclaimed) viewOnRemoteRef.current?.focus();
+    if (fromButton && unclaimed) landFocus(viewOnRemoteRef.current);
   }
 
   // One pending repair — this view holds exactly one run, so a second start

@@ -22,7 +22,7 @@ import {
   onTestFinished,
   vi,
 } from "vitest";
-import { revealRange } from "@/features/find/find-dom";
+import { revealRange, searchProse } from "@/features/find/find-dom";
 import {
   getSnapshot,
   resetFindStoreForTests,
@@ -281,6 +281,16 @@ function press(target: EventTarget, key: string, init: KeyboardEventInit = {}) {
     target.dispatchEvent(event);
   });
   return event;
+}
+
+/** Every match reveal since the last clear showed a Range, bounded by `stop`. */
+function expectReveals(stop: Element) {
+  const { calls } = vi.mocked(revealRange).mock;
+  expect(calls.length).toBeGreaterThan(0);
+  for (const [range, bound] of calls) {
+    expect(range).toBeInstanceOf(Range);
+    expect(bound).toBe(stop);
+  }
 }
 
 const field = () => screen.getByRole("textbox", { name: "Find" });
@@ -662,16 +672,17 @@ describe("find bar", () => {
       expect(container.scrollTop).toBe(200);
     });
     press(document.body, "F3");
-    expect(revealRange).toHaveBeenLastCalledWith(expect.any(Range), container);
+    expectReveals(container);
     Object.defineProperty(container, "scrollHeight", {
       value: container.clientHeight,
     });
     vi.mocked(revealRange).mockClear();
     press(field(), "F3");
-    expect(revealRange).toHaveBeenLastCalledWith(expect.any(Range), container);
+    expectReveals(container);
     container.style.overflowY = "hidden";
+    vi.mocked(revealRange).mockClear();
     press(field(), "F3");
-    expect(revealRange).toHaveBeenLastCalledWith(expect.any(Range), host);
+    expectReveals(host);
     press(field(), "Escape");
   });
 
@@ -730,6 +741,326 @@ describe("find bar", () => {
     press(field(), "Escape");
   });
 
+  /** Real reveals over one stubbed scrolling column, `height` px tall: the
+   *  bar's row 300-332 px down its content, every match 460-480. */
+  async function stubColumn(height: number) {
+    const actual = await vi.importActual<
+      typeof import("@/features/find/find-dom")
+    >("@/features/find/find-dom");
+    vi.mocked(revealRange).mockImplementation(actual.revealRange);
+    const { container } = renderPane({ revealInScrollHost: true });
+    container.style.overflowY = "auto";
+    let scrolled = 0;
+    Object.defineProperties(container, {
+      clientHeight: { value: height },
+      scrollHeight: { value: 1000 },
+      scrollTop: {
+        get: () => scrolled,
+        set: (v: number) => {
+          scrolled = Math.max(0, Math.min(1000 - height, v));
+        },
+      },
+    });
+    const rowRect = () => new DOMRect(0, 300 - scrolled, 100, 32);
+    const matchRect = () => new DOMRect(0, 460 - scrolled, 30, 20);
+    const rect = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this === container) return new DOMRect(0, 0, 100, height);
+        return this.firstElementChild?.hasAttribute("data-find-bar")
+          ? rowRect()
+          : new DOMRect();
+      });
+    // jsdom has no layout for ranges.
+    Range.prototype.getBoundingClientRect = matchRect;
+    onTestFinished(() => {
+      rect.mockRestore();
+      Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+      vi.mocked(revealRange).mockReset();
+    });
+    const whole = (box: DOMRect) => box.top >= 0 && box.bottom <= height;
+    return {
+      container,
+      shown: () => ({ row: whole(rowRect()), match: whole(matchRect()) }),
+    };
+  }
+
+  // 190 px holds the row's top to the match's bottom (180) but not the margin
+  // too. Control: drop the try that shows both; red: both cases' row.
+  it("typing keeps the row beside a match when both fit without the margin", async () => {
+    const { shown } = await stubColumn(190);
+    await openWith("foo");
+    expect(field()).toHaveFocus();
+    expect(shown()).toEqual({ row: true, match: true });
+    press(field(), "Escape");
+  });
+
+  it("opening shows the row beside a match when both fit without the margin", async () => {
+    const { container, shown } = await stubColumn(190);
+    await openWith("foo");
+    press(field(), "Escape");
+    container.scrollTop = 0;
+    act(() => {
+      dispatchAction("find-in-page");
+    });
+    expect(status()).toHaveTextContent("1 of 3");
+    expect(shown()).toEqual({ row: true, match: true });
+    press(field(), "Escape");
+  });
+
+  it("a column too short for the row and the match shows the match", async () => {
+    const { container, shown } = await stubColumn(100);
+    await openWith("foo");
+    expect(shown()).toEqual({ row: false, match: true });
+    press(field(), "Escape");
+    container.scrollTop = 0;
+    act(() => {
+      dispatchAction("find-in-page");
+    });
+    expect(shown()).toEqual({ row: false, match: true });
+    press(field(), "Escape");
+  });
+
+  // Control: drop the focus condition of the try; red: the 314.
+  it("stepping with focus outside the bar keeps the match's margin", async () => {
+    const { container, shown } = await stubColumn(190);
+    const user = await openWith("foo");
+    await user.click(screen.getByRole("button", { name: "outside" }));
+    container.scrollTop = 0;
+    press(screen.getByRole("button", { name: "outside" }), "F3");
+    expect(status()).toHaveTextContent("2 of 3");
+    // The match's bottom, 24 px of margin, less the column's height.
+    expect(container.scrollTop).toBe(480 + 24 - 190);
+    expect(shown()).toEqual({ row: false, match: true });
+    press(field(), "Escape");
+  });
+
+  describe("over an inner scroller below the row, as the views have it", () => {
+    const THREAD = 256;
+    const MATCH = 20;
+
+    /** Real reveals over stubbed geometry (jsdom has no layout): a column
+     *  `height` px tall scrolls a 110 px header, the bar's 37 px row, a 45 px
+     *  strip and a 256 px thread, which itself scrolls `content` px holding
+     *  the paragraphs' matches at `tops`. Offsets read [column, thread]. */
+    async function stubThread(height: number, tops: number[], content = 2000) {
+      const actual = await vi.importActual<
+        typeof import("@/features/find/find-dom")
+      >("@/features/find/find-dom");
+      vi.mocked(revealRange).mockImplementation(actual.revealRange);
+      const { container } = renderPane({ revealInScrollHost: true });
+      const thread = container.querySelector(".markdown-body")
+        ?.parentElement as HTMLElement;
+      for (const [el, client, full] of [
+        [container, height, 110 + 37 + 45 + THREAD],
+        [thread, THREAD, content],
+      ] as const) {
+        let scrolled = 0;
+        el.style.overflowY = "auto";
+        Object.defineProperties(el, {
+          clientHeight: { value: client },
+          scrollHeight: { value: full },
+          scrollTop: {
+            get: () => scrolled,
+            set: (v: number) => {
+              scrolled = Math.max(0, Math.min(full - client, v));
+            },
+          },
+        });
+      }
+      const rowRect = () => new DOMRect(0, 110 - container.scrollTop, 100, 37);
+      const threadTop = () => 192 - container.scrollTop;
+      const rect = vi
+        .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+        .mockImplementation(function (this: HTMLElement) {
+          if (this === container) return new DOMRect(0, 0, 100, height);
+          if (this === thread) return new DOMRect(0, threadTop(), 100, THREAD);
+          return this.firstElementChild?.hasAttribute("data-find-bar")
+            ? rowRect()
+            : new DOMRect();
+        });
+      const matchRect = (range: Range) => {
+        const p = range.startContainer.parentElement as Element;
+        const at = Array.from(p.parentElement?.children ?? []).indexOf(p);
+        return new DOMRect(
+          0,
+          threadTop() + tops[at] - thread.scrollTop,
+          30,
+          MATCH,
+        );
+      };
+      Range.prototype.getBoundingClientRect = function (this: Range) {
+        return matchRect(this);
+      };
+      onTestFinished(() => {
+        rect.mockRestore();
+        Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+        vi.mocked(revealRange).mockReset();
+      });
+      const offsets = () => [container.scrollTop, thread.scrollTop];
+      const scrollTo = ([column, inner]: number[]) => {
+        container.scrollTop = column;
+        thread.scrollTop = inner;
+      };
+      const matches = () =>
+        searchProse(thread, getSnapshot().query, {
+          matchCase: false,
+          wholeWord: false,
+        });
+      return {
+        offsets,
+        scrollTo,
+        /** Whether the row and the current match show whole. */
+        shown() {
+          const m = matchRect(matches()[getSnapshot().current]);
+          const row = rowRect();
+          const top = Math.max(0, threadTop());
+          const bottom = Math.min(height, threadTop() + THREAD);
+          return {
+            row: row.top >= 0 && row.bottom <= height,
+            match: m.top >= top && m.bottom <= bottom,
+          };
+        },
+        /** The offsets the first pass alone (the match with its margin, no
+         *  row) leaves after revealing each match of `order` from `from`. */
+        firstPass(from: number[], order: number[]) {
+          const back = offsets();
+          scrollTo(from);
+          const after = order.map((i) => {
+            actual.revealRange(matches()[i], container);
+            return offsets();
+          });
+          scrollTo(back);
+          return after;
+        },
+      };
+    }
+
+    const FAR = [1000, 1400, 600];
+    const next = () => screen.getByRole("button", { name: "Next match" });
+
+    // Control: remove the try, or fit the match to each scroller's own box;
+    // red: every case's row. Drop the bar's origin; red: the two mouse cases.
+    it.each<[string, () => void]>([
+      ["Enter in the field", () => press(field(), "Enter")],
+      ["F3 in the field", () => press(field(), "F3")],
+      [
+        "a mouse press of Next that leaves focus elsewhere",
+        () => {
+          screen.getByRole("button", { name: "outside" }).focus();
+          fireEvent.click(next());
+        },
+      ],
+      [
+        "a mouse press of Match case that leaves focus elsewhere",
+        () => {
+          screen.getByRole("button", { name: "outside" }).focus();
+          fireEvent.click(screen.getByRole("button", { name: "Match case" }));
+        },
+      ],
+    ])("%s to a far match shows the row and the match", async (_name, go) => {
+      const { scrollTo, shown } = await stubThread(298, FAR);
+      await openWith("foo");
+      scrollTo([0, 0]);
+      go();
+      expect(shown()).toEqual({ row: true, match: true });
+      press(field(), "Escape");
+    });
+
+    it("typing and opening to a far match show the row and the match", async () => {
+      const { scrollTo, shown } = await stubThread(298, FAR);
+      await openWith("foo");
+      expect(shown()).toEqual({ row: true, match: true });
+      press(field(), "Escape");
+      scrollTo([0, 0]);
+      act(() => {
+        dispatchAction("find-in-page");
+      });
+      expect(status()).toHaveTextContent("1 of 3");
+      expect(shown()).toEqual({ row: true, match: true });
+      press(field(), "Escape");
+    });
+
+    it("F3 with focus outside the bar moves exactly as the first pass alone", async () => {
+      const { offsets, scrollTo, firstPass } = await stubThread(298, FAR);
+      await openWith("foo");
+      const outside = screen.getByRole("button", { name: "outside" });
+      outside.focus();
+      scrollTo([0, 0]);
+      const expected = firstPass([0, 0], [1, 2, 0]);
+      const seen = [0, 1, 2].map(() => {
+        press(outside, "F3");
+        return offsets();
+      });
+      expect(seen).toEqual(expected);
+      press(field(), "Escape");
+    });
+
+    // The thread is at its end, so it can't bring these matches to the row.
+    // Control: keep the try without the restore; red: every offset.
+    it("stepping through matches on screen that can't show beside the row moves nothing", async () => {
+      const start = [198, 544];
+      const { offsets, scrollTo, shown, firstPass } = await stubThread(
+        250,
+        [720, 744, 774],
+        800,
+      );
+      await openWith("foo");
+      scrollTo(start);
+      const expected = firstPass(start, [1, 2, 0]);
+      expect(expected).toEqual([start, start, start]);
+      const seen = [0, 1, 2].map(() => {
+        press(field(), "Enter");
+        expect(shown()).toEqual({ row: false, match: true });
+        return offsets();
+      });
+      expect(seen).toEqual(expected);
+      press(field(), "Escape");
+    });
+
+    it("in the same column, matches the thread can bring to the row show with it", async () => {
+      const { scrollTo, shown } = await stubThread(250, FAR);
+      await openWith("foo");
+      scrollTo([198, 1200]);
+      for (let i = 0; i < 3; i++) {
+        press(field(), "Enter");
+        expect(shown()).toEqual({ row: true, match: true });
+      }
+      press(field(), "Escape");
+    });
+
+    // Control: keep the try without the restore; red: the offsets.
+    it("a match at the thread's end moves exactly as the first pass alone", async () => {
+      const { offsets, scrollTo, shown, firstPass } = await stubThread(
+        298,
+        [1000, 1972, 600],
+      );
+      await openWith("foo");
+      scrollTo([0, 0]);
+      const [expected] = firstPass([0, 0], [1]);
+      press(field(), "Enter");
+      expect(offsets()).toEqual(expected);
+      expect(shown()).toEqual({ row: false, match: true });
+      press(field(), "Escape");
+    });
+
+    it.each([
+      { where: "beside the row", top: 1000, row: true },
+      { where: "at the thread's end", top: 1972, row: false },
+    ])("repeating a match $where moves nothing", async ({ top, row }) => {
+      const { offsets, shown } = await stubThread(298, [0, top, 0]);
+      await openWith("two");
+      expect(status()).toHaveTextContent("1 of 1");
+      expect(shown()).toEqual({ row, match: true });
+      const settled = offsets();
+      for (let i = 0; i < 3; i++) {
+        press(field(), "Enter");
+        expect(offsets()).toEqual(settled);
+      }
+      press(field(), "Escape");
+    });
+  });
+
   it("reveals the row before refocusing an open field", async () => {
     const { container } = renderPane({ revealInScrollHost: true });
     makeScrollable(container);
@@ -764,10 +1095,7 @@ describe("find bar", () => {
     makeScrollable(container);
     container.style.overflowY = "hidden";
     await openWith("foo");
-    expect(revealRange).toHaveBeenLastCalledWith(
-      expect.any(Range),
-      screen.getByTestId("pane"),
-    );
+    expectReveals(screen.getByTestId("pane"));
     press(field(), "Escape");
   });
 

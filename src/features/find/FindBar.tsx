@@ -197,7 +197,7 @@ export function FindBar({ scopeId }: { scopeId: string }) {
           title="Previous match"
           disabled={stepReason !== null}
           reason={stepReason}
-          onClick={() => step(-1)}
+          onClick={() => step(-1, "bar")}
         >
           <CaretUpIcon />
         </DisabledReasonButton>
@@ -208,7 +208,7 @@ export function FindBar({ scopeId }: { scopeId: string }) {
           title="Next match"
           disabled={stepReason !== null}
           reason={stepReason}
-          onClick={() => step(1)}
+          onClick={() => step(1, "bar")}
         >
           <CaretDownIcon />
         </DisabledReasonButton>

@@ -198,21 +198,34 @@ const PICK_PROP_CHILDREN = {
     prop: "onSelectPath",
     calls: [/^\s*if \(filter\.rail\.settled\) onSelectPath\(path\);$/],
   },
+  // The click is held while another commit loads, which the jsdom suite
+  // src/test/commit-detail-short-window.test.tsx pins.
   "src/features/pulls/CommitComments.tsx": {
     prop: "onSelectFile",
-    calls: [/^\s*onClick=\{\(\) => onSelectFile\(path\)\}$/],
+    calls: [
+      /^\s*onClick=\{\n\s*jumpHold\.blockedReason\n\s*\? undefined\n\s*: \(\) => onSelectFile\(path\)$/,
+    ],
   },
 };
 
+// How many lines above a call a route that spans lines may start.
+const ROUTE_LINES_ABOVE = 3;
+
 /** Problems with a child's calls through its pick prop: each must be one of
- *  the listed user routes, each route present exactly once. */
+ *  the listed user routes, each route present exactly once. Routes stay
+ *  anchored at both ends with no `m` flag, so a match ends on the judged call's
+ *  own line and an unlisted call right under a listed one is still reported. */
 function auditChild(source, { prop, calls }) {
   const text = source.replace(/\r\n/g, "\n");
   const problems = [];
   const seen = calls.map(() => 0);
-  for (const [i, line] of text.split("\n").entries()) {
+  const lines = text.split("\n");
+  for (const [i, line] of lines.entries()) {
     if (!line.includes(`${prop}(`)) continue;
-    const at = calls.findIndex((re) => re.test(line));
+    const span = lines
+      .slice(Math.max(0, i - ROUTE_LINES_ABOVE), i + 1)
+      .join("\n");
+    const at = calls.findIndex((re) => re.test(line) || re.test(span));
     if (at === -1) problems.push(`unlisted ${prop} call at line ${i + 1}`);
     else seen[at] += 1;
   }
@@ -283,4 +296,27 @@ test("mutation control: an automatic call through a child's pick prop fails the 
   );
   assert.notEqual(auto, source, "mutation target not found");
   assert.notDeepEqual(auditChild(auto, PICK_PROP_CHILDREN[file]), []);
+});
+
+// CommitComments' held file click, whole; the group is the prop's value.
+const HELD_CLICK =
+  /onClick=\{(\n\s*jumpHold\.blockedReason\n\s*\? undefined\n\s*: \(\) => onSelectFile\(path\)\n\s*)\}/;
+
+test("mutation control: the held file click on another prop fails the pin", () => {
+  const file = "src/features/pulls/CommitComments.tsx";
+  const source = read(file).replace(/\r\n/g, "\n");
+  const moved = source.replace(HELD_CLICK, "onFocus={$1}");
+  assert.notEqual(moved, source, "mutation target not found");
+  assert.notDeepEqual(auditChild(moved, PICK_PROP_CHILDREN[file]), []);
+});
+
+test("mutation control: a file click that drops its hold fails the pin", () => {
+  const file = "src/features/pulls/CommitComments.tsx";
+  const source = read(file).replace(/\r\n/g, "\n");
+  const unheld = source.replace(
+    HELD_CLICK,
+    "onClick={() => onSelectFile(path)}",
+  );
+  assert.notEqual(unheld, source, "mutation target not found");
+  assert.notDeepEqual(auditChild(unheld, PICK_PROP_CHILDREN[file]), []);
 });

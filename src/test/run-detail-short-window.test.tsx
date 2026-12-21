@@ -1,5 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import {
   afterAll,
   afterEach,
@@ -19,6 +27,7 @@ import {
 import { forgeRepoWriteAccess, forgeStatus } from "@/lib/git/api";
 import type { ForgeStatus } from "@/lib/git/types";
 import type { RunDetail } from "@/lib/github/actions";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
 import { unmockedCommands } from "./setup";
 
@@ -36,10 +45,18 @@ vi.mock("@/lib/github/actions", async (importOriginal) => ({
     isFetching: false,
     refetch: () => Promise.resolve(),
   }),
+  useRerunJob: () => ({
+    mutateAsync: async () => undefined,
+    isPending: false,
+  }),
   useCancelRun: () => ({
     mutateAsync: async () => undefined,
     isPending: false,
   }),
+}));
+
+vi.mock("@/lib/open-external-url", () => ({
+  openExternalUrl: vi.fn(async () => true),
 }));
 
 // The debug dialog's own content is out of scope; the stub marks where the view
@@ -249,5 +266,35 @@ describe("the run detail view at a short window height", () => {
     const second = columnOf(screen.getByText("Second run"));
     expect(second).not.toBe(first);
     expect(second.scrollTop).toBe(0);
+  });
+
+  // Control: focus the header button without the landing's guard; red: the
+  // repeated Enter isn't prevented, so the browser would press the button.
+  it("a held Enter that re-ran a job doesn't open the run in the browser", async () => {
+    vi.mocked(openExternalUrl).mockClear();
+    fake.details.set(
+      1,
+      loaded({ ...waitingRun(1, "Broken build"), conclusion: "failure" }),
+    );
+    render(
+      <QueryClientProvider client={newClient()}>
+        <RunDetailView repoPath="C:/a" runId={1} active />
+      </QueryClientProvider>,
+    );
+    const rerun = await screen.findByRole("button", {
+      name: /^Re-run.*Build/,
+    });
+    act(() => rerun.focus());
+    await userEvent.keyboard("{Enter}");
+    const viewOn = screen.getByRole("button", { name: "View on GitHub" });
+    await waitFor(() => expect(viewOn).toHaveFocus());
+    // A prevented keydown is what cancels the browser's own Enter press.
+    expect(fireEvent.keyDown(viewOn, { key: "Enter", repeat: true })).toBe(
+      false,
+    );
+    expect(openExternalUrl).not.toHaveBeenCalled();
+    fireEvent.keyUp(viewOn, { key: "Enter" });
+    await userEvent.keyboard("{Enter}");
+    expect(openExternalUrl).toHaveBeenCalledTimes(1);
   });
 });

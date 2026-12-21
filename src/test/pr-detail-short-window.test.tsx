@@ -13,6 +13,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
+import { toast } from "sonner";
 import {
   afterEach,
   beforeEach,
@@ -23,9 +24,10 @@ import {
   vi,
 } from "vitest";
 import { landFocus } from "@/components/confirm-swap-focus";
-import { checksRerunOffer } from "@/features/actions/status";
+import { checksRerunOffer, jobRerunOffer } from "@/features/actions/status";
 import { BranchDiffView } from "@/features/compare/BranchDiffView";
 import { LocalPrView } from "@/features/pulls/LocalPrView";
+import { PR_SWITCH_LOADING_REASON } from "@/features/pulls/PrMergeabilityBanner";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
 import { PrDiffFailedNotice } from "@/features/pulls/RemotePrViewParts";
 import { TabPanel } from "@/features/repository/TabPanel";
@@ -64,6 +66,7 @@ import type {
   PrTask,
   RepoStatus,
 } from "@/lib/git/types";
+import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { type LocalPr, listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -1108,6 +1111,488 @@ describe("the remote pull request view on a short window", () => {
       act(() => onlineManager.setOnline(true));
     }
   }, 30_000);
+});
+
+// Offline, the selection moves to #8 while #7 stays painted. #8 then paints
+// from an answer written into the cache, with no loading frame in between.
+describe("a pull request painted for another one selected offline", () => {
+  const listed = (number: number, oids: string[]) => {
+    const pr = remotePr(number);
+    return {
+      ...pr,
+      commits: oids.map((oid) => ({
+        ...pr.commits[0],
+        oid,
+        headline: oid === SECOND ? "Fix a typo" : pr.commits[0].headline,
+      })),
+    };
+  };
+  const paintEight = (c: QueryClient, oids: string[]) =>
+    act(async () => {
+      c.setQueryData(
+        prDetailsOptions(REPO, 8, "origin").queryKey,
+        listed(8, oids),
+      );
+    });
+  /** The numbers the commit-diff reads of `oid` were asked under. */
+  const diffNumbers = (c: QueryClient, oid: string) =>
+    c
+      .getQueryCache()
+      .findAll({ queryKey: ["repo", REPO, "pr", "origin"] })
+      .map((q) => q.queryKey as unknown[])
+      .filter((key) => key[5] === "commit-diff" && key[6] === oid)
+      .map((key) => key[4]);
+  const frames = () =>
+    act(async () => {
+      for (let i = 0; i < 3; i++)
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+  const hostOf = async (number: number) =>
+    (await remoteHeader(number)).closest("[data-focus-rescue]") as HTMLElement;
+  const backButton = () =>
+    screen.findByRole("button", { name: "Back to commits" });
+
+  async function openCommits(
+    user: ReturnType<typeof userEvent.setup>,
+    c: QueryClient,
+  ) {
+    vi.mocked(forgePrView).mockImplementation(async (_repo, number) =>
+      listed(number, [HEAD, SECOND]),
+    );
+    selectRemote(7);
+    const view = render(remoteView(c, 7));
+    const header = await remoteHeader(7);
+    const commits = sectionButtons(header).find((l) => /^Commits/.test(l));
+    await user.click(sectionButton(header, commits as string));
+    await screen.findByRole("button", { name: /Fix a typo/ });
+    return (number: number) => {
+      selectRemote(number);
+      view.rerender(remoteView(c, number));
+    };
+  }
+
+  /** #7 painted under a selected #8, its second commit drilled into. */
+  async function drillOffline(c: QueryClient) {
+    const user = userEvent.setup();
+    const select = await openCommits(user, c);
+    act(() => onlineManager.setOnline(false));
+    select(8);
+    await act(async () => undefined);
+    expect(
+      screen.getByRole("heading", { name: /Merge request 7/ }),
+    ).toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: /Fix a typo/ }));
+    const back = await backButton();
+    act(() => back.focus());
+    return back;
+  }
+
+  // Controls: hand the drill-in shownNumber; red: the read's number. Arm the
+  // return without the painted-key compare; red: focus on #8's first row.
+  it("reads the drilled commit under its own number, and lands the host when the next one lacks it", async () => {
+    const c = client();
+    const back = await drillOffline(c);
+    expect(diffNumbers(c, SECOND)).toEqual([7]);
+    await paintEight(c, [HEAD]);
+    const host = await hostOf(8);
+    expect(back.isConnected).toBe(false);
+    await frames();
+    expect(document.querySelector(`[data-row="${HEAD}"]`)).not.toBeNull();
+    expect(host).toHaveFocus();
+  }, 30_000);
+
+  it("keeps the drill-in and its focus when the next one has the commit too, read under that one's number", async () => {
+    const c = client();
+    const back = await drillOffline(c);
+    await paintEight(c, [HEAD, SECOND]);
+    await hostOf(8);
+    await frames();
+    expect(await backButton()).toBe(back);
+    expect(back).toHaveFocus();
+    expect(diffNumbers(c, SECOND).sort()).toEqual([7, 8]);
+  }, 30_000);
+
+  // Control: unkey the commits list; red: the row stays connected.
+  it("lands a focused commit row's focus on the host when the next list paints, though both list the commit", async () => {
+    const user = userEvent.setup();
+    const c = client();
+    const select = await openCommits(user, c);
+    act(() => onlineManager.setOnline(false));
+    select(8);
+    await act(async () => undefined);
+    const row = document.querySelector<HTMLElement>(`[data-row="${HEAD}"]`);
+    act(() => row?.focus());
+    expect(row).toHaveFocus();
+    await paintEight(c, [HEAD, SECOND]);
+    const host = await hostOf(8);
+    await frames();
+    expect(row?.isConnected).toBe(false);
+    expect(host).toHaveFocus();
+  }, 30_000);
+
+  // Control: unkey the commits list; red: 120.
+  // jsdom scrolls nothing: the offset is the viewport node's own property, so
+  // this pins that the next list opens on a fresh viewport.
+  it("opens the next pull request's commits list at its top", async () => {
+    const user = userEvent.setup();
+    const c = client();
+    const select = await openCommits(user, c);
+    const viewport = () =>
+      document
+        .querySelector(`[data-row="${HEAD}"]`)
+        ?.closest('[data-slot="scroll-area-viewport"]') as HTMLElement;
+    scrollTo(viewport(), 120);
+    expect(viewport().scrollTop).toBe(120);
+    select(8);
+    await remoteHeader(8);
+    await waitFor(() => expect(viewport()).not.toBeNull());
+    expect(viewport().scrollTop).toBe(0);
+  }, 30_000);
+
+  describe("a control that writes to the one selected", () => {
+    const seedDrafts = (c: QueryClient, number: number, bodies: string[]) =>
+      c.setQueryData(
+        ["repo", REPO, "pr", "origin", number, "review-drafts"],
+        bodies.map((body, i) => ({
+          id: `d${number}-${i}`,
+          path: "src/a.ts",
+          line: 1,
+          side: "new",
+          body,
+          createdAt: "2026-11-01T10:00:00Z",
+        })),
+      );
+    /** Every write asked for so far, parked ones included. */
+    const writes = (c: QueryClient) =>
+      c
+        .getMutationCache()
+        .getAll()
+        .map((m) => m.state.variables);
+    const bar = () => screen.queryByText("Review in progress");
+
+    /** #7 painted online with `label` open; the call selects #8 offline. */
+    async function openSection(c: QueryClient, label: string) {
+      const user = userEvent.setup();
+      selectRemote(7);
+      const view = render(remoteView(c, 7));
+      const header = await remoteHeader(7);
+      const button = [
+        ...header.querySelectorAll<HTMLButtonElement>("button[aria-pressed]"),
+      ].find((b) => (b.textContent ?? "").startsWith(label));
+      await user.click(button as HTMLButtonElement);
+      const select = async () => {
+        act(() => onlineManager.setOnline(false));
+        selectRemote(8);
+        view.rerender(remoteView(c, 8));
+        await act(async () => undefined);
+        expect(
+          screen.getByRole("heading", { name: /Merge request 7/ }),
+        ).toBeInTheDocument();
+      };
+      return { user, view, select };
+    }
+    /** The palette's discard, once the painted drafts have enabled it. */
+    const openDiscard = async () => {
+      await frames();
+      act(() => dispatchAction("discard-pending-review"));
+    };
+    const land = async (c: QueryClient) => {
+      await paintEight(c, [HEAD]);
+      act(() => onlineManager.setOnline(true));
+      await remoteHeader(8);
+    };
+
+    // Controls: hand MrTimeTracking triageReason; red: the disabled field. Test
+    // only `held` in either write callback; red: the writes.
+    it("holds the time fields with the reason, and tracks time again once it paints", async () => {
+      const c = client();
+      const { user, select } = await openSection(c, "Conversation");
+      c.setQueryData(["repo", REPO, "pr", "origin", 8, "time-stats"], {
+        timeEstimate: 10_800,
+        totalTimeSpent: 3_600,
+        humanTimeEstimate: "3h",
+        humanTotalTimeSpent: "1h",
+      });
+      await select();
+      await user.click(screen.getByRole("button", { name: "Time tracking" }));
+      const spent = await screen.findByLabelText("Add spent time");
+      expect(spent).toBeDisabled();
+      expect(screen.getByLabelText("Set time estimate")).toBeDisabled();
+      expect(spent.closest("[title]")).toHaveAttribute(
+        "title",
+        PR_SWITCH_LOADING_REASON,
+      );
+      await user.click(spent);
+      await user.keyboard("45m{Enter}");
+      for (const name of ["Clear", "Reset"])
+        await user.click(screen.getByRole("button", { name }));
+      // Events sent straight to the disabled fields reach the write callbacks.
+      const estimate = screen.getByLabelText("Set time estimate");
+      fireEvent.change(estimate, { target: { value: "5h" } });
+      fireEvent.blur(estimate);
+      fireEvent.change(spent, { target: { value: "45m" } });
+      fireEvent.keyDown(spent, { key: "Enter" });
+      expect(writes(c)).toEqual([]);
+
+      await land(c);
+      await waitFor(() =>
+        expect(screen.getByLabelText("Add spent time")).toBeEnabled(),
+      );
+      await user.type(screen.getByLabelText("Add spent time"), "45m{Enter}");
+      expect(writes(c)).toEqual([{ number: 8, duration: "45m" }]);
+    }, 30_000);
+
+    // Control: pass drafts.data unconditionally AND let the file slot place
+    // drafts over a placeholder diff; red: the card's absence. Either gate alone
+    // keeps it green.
+    it("keeps its pending comments off the painted diff, and shows them once it paints", async () => {
+      const c = client();
+      const { user, select } = await openSection(c, "Files");
+      await screen.findByText("new");
+      seedDrafts(c, 8, ["Draft for eight"]);
+      await select();
+      await frames();
+      expect(screen.getByText("new")).toBeInTheDocument();
+      expect(screen.queryByText("Draft for eight")).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: "Delete pending comment" }),
+      ).toBeNull();
+
+      await land(c);
+      expect(await screen.findByText("Draft for eight")).toBeInTheDocument();
+      await user.click(
+        screen.getByRole("button", { name: "Delete pending comment" }),
+      );
+      await user.click(await screen.findByRole("button", { name: "Delete" }));
+      await waitFor(() => expect(writes(c)).toEqual(["d8-0"]));
+    }, 30_000);
+
+    // Control: render the bar unconditionally; red: its absence, and focus.
+    it("shows no pending-review bar for it, and lands focus that was in the painted one's on the host", async () => {
+      const c = client();
+      const { user, select } = await openSection(c, "Files");
+      act(() => {
+        seedDrafts(c, 7, ["Draft for seven"]);
+        seedDrafts(c, 8, ["One for eight", "Two for eight"]);
+      });
+      expect(await screen.findByText(/1 pending comment/)).toBeInTheDocument();
+      act(() => screen.getByRole("button", { name: "Discard" }).focus());
+      await select();
+      expect(bar()).toBeNull();
+      expect(screen.queryByRole("button", { name: "Discard" })).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: /Submit review/ }),
+      ).toBeNull();
+      expect(await hostOf(7)).toHaveFocus();
+
+      await land(c);
+      expect(await screen.findByText(/2 pending comments/)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Discard" }));
+      await user.click(
+        await screen.findByRole("button", { name: "Discard review" }),
+      );
+      await waitFor(() =>
+        expect(writes(c)).toEqual([expect.objectContaining({ number: 8 })]),
+      );
+    }, 30_000);
+
+    // Control: drop discardPendingReview's refusal; red: a clear for #8.
+    it("a discard confirm pressed while it animates out clears nothing", async () => {
+      const c = client();
+      const { user, select } = await openSection(c, "Conversation");
+      act(() => {
+        seedDrafts(c, 7, ["Draft for seven"]);
+        seedDrafts(c, 8, ["Draft for eight"]);
+      });
+      await openDiscard();
+      const confirm = await screen.findByRole("button", {
+        name: "Discard review",
+      });
+      await select();
+      expect(confirm.isConnected, "the closing confirm is still up").toBe(true);
+      await act(async () => {
+        fireEvent.click(confirm);
+      });
+      expect(writes(c)).toEqual([]);
+
+      await land(c);
+      await openDiscard();
+      await user.click(
+        await screen.findByRole("button", { name: "Discard review" }),
+      );
+      await waitFor(() =>
+        expect(writes(c)).toEqual([expect.objectContaining({ number: 8 })]),
+      );
+    }, 30_000);
+
+    // Online with both pull requests read, the switch paints #8 at once under
+    // the bar's own confirm. Control: drop the bar's refusal; red: a clear for #8.
+    it("the bar's discard confirm pressed while it animates out clears nothing", async () => {
+      const c = client();
+      const user = userEvent.setup();
+      selectRemote(7);
+      const view = render(remoteView(c, 7));
+      await remoteHeader(7);
+      const show = async (number: number) => {
+        selectRemote(number);
+        view.rerender(remoteView(c, number));
+        await act(async () => undefined);
+      };
+      const openFiles = async (number: number) => {
+        const header = await remoteHeader(number);
+        const files = sectionButtons(header).find((l) => /^Files/.test(l));
+        await user.click(sectionButton(header, files as string));
+        await screen.findByText("new");
+      };
+      const pressDiscard = async () => {
+        await user.click(
+          await screen.findByRole("button", { name: "Discard" }),
+        );
+        return screen.findByRole("button", { name: "Discard review" });
+      };
+      await openFiles(7);
+      await show(8);
+      await openFiles(8);
+      await show(7);
+      await openFiles(7);
+      act(() => {
+        seedDrafts(c, 7, ["Draft for seven"]);
+        seedDrafts(c, 8, ["Draft for eight"]);
+      });
+      const confirm = await pressDiscard();
+      await show(8);
+      expect(
+        screen.getByRole("heading", { hidden: true, name: /Merge request 8/ }),
+      ).toBeInTheDocument();
+      expect(confirm.isConnected, "the closing confirm is still up").toBe(true);
+      await act(async () => {
+        fireEvent.click(confirm);
+      });
+      expect(writes(c)).toEqual([]);
+
+      // No store answers here, so each clear fails and leaves its confirm open.
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      const fresh = await pressDiscard();
+      await user.click(fresh);
+      await waitFor(() => expect(writes(c)).toHaveLength(1));
+      await waitFor(() =>
+        expect(fresh).not.toHaveAttribute("aria-disabled", "true"),
+      );
+      await user.click(fresh);
+      await waitFor(() =>
+        expect(writes(c)).toEqual([{ number: 8 }, { number: 8 }]),
+      );
+    }, 30_000);
+
+    // Control: drop the shared edit hook's owner check; red: an edit of #8 carrying
+    // #7's title.
+    it("an edit saved while its dialog animates out writes nothing and says so", async () => {
+      const error = vi.spyOn(toast, "error");
+      onTestFinished(() => error.mockRestore());
+      const c = client();
+      const { user, select } = await openSection(c, "Conversation");
+      await user.click(screen.getByRole("button", { name: "Edit" }));
+      const form = (
+        await screen.findByRole("button", { name: /^Save/ })
+      ).closest("form") as HTMLFormElement;
+      await select();
+      expect(form.isConnected, "the closing dialog is still up").toBe(true);
+      await act(async () => {
+        fireEvent.submit(form);
+      });
+      await waitFor(() => expect(error).toHaveBeenCalled());
+      expect(JSON.stringify(error.mock.calls[0])).toContain(
+        "Your edit wasn't saved because another merge request was opened meanwhile.",
+      );
+      expect(writes(c)).toEqual([]);
+
+      await land(c);
+      await user.click(await screen.findByRole("button", { name: "Edit" }));
+      await user.click(await screen.findByRole("button", { name: /^Save/ }));
+      await waitFor(() =>
+        expect(writes(c)).toEqual([
+          expect.objectContaining({ number: 8, title: "Merge request 8" }),
+        ]),
+      );
+    }, 30_000);
+  });
+});
+
+describe("a re-run that hands focus to the checks summary", () => {
+  const failing: PrCheckOut = {
+    name: "build",
+    status: "FAILURE",
+    runId: "101",
+    jobId: "202",
+    startedAt: "2026-11-01T10:00:00Z",
+    completedAt: "2026-11-01T10:05:00Z",
+  };
+  const COMMANDS = { batch: "forge_ci_run_rerun", job: "forge_ci_job_rerun" };
+
+  // Control: focus the summary with .focus(); red: toggles, for each handoff.
+  it.each(["batch", "job"] as const)(
+    "the Enter held from the %s press doesn't toggle it; a fresh Enter does",
+    async (kind) => {
+      vi.mocked(forgePrView).mockImplementation(
+        async (_repo, number) =>
+          ({ ...remotePr(number), checks: [failing] }) as PrDetails,
+      );
+      const prior = vi.mocked(invoke).getMockImplementation();
+      onTestFinished(() => {
+        vi.mocked(invoke).mockImplementation(prior as typeof invoke);
+      });
+      const reruns: string[] = [];
+      vi.mocked(invoke).mockImplementation((async (cmd: string) => {
+        if (cmd !== COMMANDS[kind]) throw new Error(`unanswered read: ${cmd}`);
+        reruns.push(cmd);
+      }) as typeof invoke);
+      const user = userEvent.setup({ delay: 20 });
+      selectRemote(7);
+      render(remoteView(client(), 7));
+      const batch = (
+        await screen.findByText(
+          checksRerunOffer("gitlab", true)?.label as string,
+        )
+      ).closest("button") as HTMLButtonElement;
+      const summary = batch
+        .closest(".justify-between")
+        ?.querySelector("button[aria-expanded]") as HTMLButtonElement;
+      // A failed check opens the rows, so the job's own button is up already.
+      const button =
+        kind === "batch"
+          ? batch
+          : await screen.findByRole("button", {
+              name: `${jobRerunOffer("gitlab")?.label} build`,
+            });
+      await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled"));
+      const expanded = summary.getAttribute("aria-expanded");
+      // Counted, not read from aria-expanded: an even number of toggles would
+      // leave it as it was.
+      let toggles = 0;
+      let repeats = 0;
+      const onClick = () => {
+        toggles += 1;
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.repeat && e.target === summary) repeats += 1;
+      };
+      summary.addEventListener("click", onClick);
+      document.addEventListener("keydown", onKey, true);
+      onTestFinished(() =>
+        document.removeEventListener("keydown", onKey, true),
+      );
+      act(() => button.focus());
+      await user.keyboard("{Enter>30/}");
+      expect(reruns).toHaveLength(1);
+      expect(summary).toHaveFocus();
+      expect(repeats).toBeGreaterThan(0);
+      expect(toggles).toBe(0);
+      expect(summary).toHaveAttribute("aria-expanded", expanded as string);
+      await user.keyboard("{Enter}");
+      expect(toggles).toBe(1);
+    },
+    30_000,
+  );
 });
 
 const SECOND = "fedcba9876543210fedcba9876543210fedcba98";

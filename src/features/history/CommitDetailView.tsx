@@ -10,7 +10,11 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { CommitAuthorAvatar } from "@/components/commit-author-avatar";
-import { keepFocusInView, landFocus } from "@/components/confirm-swap-focus";
+import {
+  ignoreHeldEnter,
+  keepFocusInView,
+  landFocus,
+} from "@/components/confirm-swap-focus";
 import {
   DetailRail,
   DetailRailFilterStatus,
@@ -498,7 +502,7 @@ export function CommitDetailView({
       return;
     }
     landOnActions.current = null;
-    node.focus();
+    landFocus(node);
   };
   const onError = (e: unknown) => toastError(e);
 
@@ -818,13 +822,15 @@ export function CommitDetailView({
   // would silently no-op and snap the diff to the first file. Only honor the jump
   // when the local diff actually has that path; otherwise say so instead.
   const selectFileFromComments = (path: string) => {
+    // The comments, or the list the check below reads, are another commit's.
+    if (stale) return;
     if (!fileList.some((f) => f.path === path)) {
       toast.info(`${path} isn't in this commit's local diff`);
       return;
     }
-    // The jump carries its comment's commit, which can be the one still painted
-    // while the selected one loads. The open file commits nothing, so it lands
-    // now, under the same check.
+    // The jump carries its comment's commit, since another can be selected
+    // before it lands. The open file commits nothing, so it lands now, under the
+    // same check.
     const owed = { repo: repoPath, hash: renderedHash, path };
     if (path === effectivePath) {
       if (commentJumpShows(owed, liveJump.current))
@@ -960,6 +966,7 @@ export function CommitDetailView({
                 <DropdownMenu onOpenChange={setActionsOpen}>
                   <DropdownMenuTrigger
                     ref={actionsTriggerRef}
+                    onKeyDown={ignoreHeldEnter}
                     render={
                       <Button
                         variant="ghost"

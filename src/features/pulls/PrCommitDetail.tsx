@@ -539,7 +539,7 @@ export function PrCommitDetail({
                   <DegradedListNotice
                     noun="this commit's changes"
                     degraded={pane === "content-degraded"}
-                    // The diff is keyed on this commit alone and serves no
+                    // The diff's key names this commit and it serves no
                     // placeholder, so the retained patch is always its own.
                     message={detailNoticeMessage({
                       noun: "commit's changes",

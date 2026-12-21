@@ -1,5 +1,8 @@
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
-import { DueDateRow } from "@/features/issues/RemoteIssueViewParts";
+import {
+  DueDateRow,
+  ISSUE_SWITCH_LOADING_REASON,
+} from "@/features/issues/RemoteIssueViewParts";
 import { pendingWriteMatching } from "@/lib/git/queries";
 import {
   type JiraWriteVars,
@@ -66,9 +69,9 @@ export function JiraIssueSidebar({
   canDeleteOwnWorklogs: boolean;
   canEditAllWorklogs: boolean;
   canDeleteAllWorklogs: boolean;
-  /** `issue` is a previously selected one the caller is still rendering, so rows
-   *  carrying ITS ids (the worklog entries) hold their write actions; everything
-   *  addressed by `issueKey` alone stays live. */
+  /** `issue` is a previously selected one the caller is still rendering while
+   *  writes address `issueKey`, so every write control holds until they agree:
+   *  an edit only lands on the issue on screen. Links and read-only rows stay live. */
   stale?: boolean;
   /** Merged into the rail's own classes — the caller owns the placeholder fade,
    *  since it holds the query whose data these rows render. */
@@ -118,6 +121,7 @@ export function JiraIssueSidebar({
                 link={link}
                 issueKey={issueKey}
                 priorityName={issue.priorityName}
+                stale={stale}
               />
             </div>
           ) : (
@@ -138,6 +142,7 @@ export function JiraIssueSidebar({
               link={link}
               issueKey={issueKey}
               assignee={issue.assignee}
+              stale={stale}
             />
           ) : (
             issue.assignee && (
@@ -177,9 +182,13 @@ export function JiraIssueSidebar({
                 )
               : undefined
           }
-          onChange={(dueDate) =>
-            void setDueDate.mutateAsync({ issueKey, dueDate }).catch(toastError)
-          }
+          disabledReason={stale ? ISSUE_SWITCH_LOADING_REASON : undefined}
+          onChange={(dueDate) => {
+            if (stale) return;
+            void setDueDate
+              .mutateAsync({ issueKey, dueDate })
+              .catch(toastError);
+          }}
         />
       ) : (
         issue.dueDate && (
@@ -263,6 +272,7 @@ export function JiraIssueSidebar({
           link={link}
           issueKey={issueKey}
           labels={issue.labels}
+          stale={stale}
         />
       ) : (
         issue.labels.length > 0 && (

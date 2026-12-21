@@ -1574,7 +1574,7 @@ export function RemotePrView({
       details.data?.state === "OPEN" &&
       !detailsStale,
   );
-  // `draftCount` is the RENDERED PR's, while the confirm clears `number`'s.
+  // Offline, `draftCount` can be the selected PR's while another is painted.
   useHotkeyAction(
     "discard-pending-review",
     () => setDiscardConfirmOpen(true),
@@ -3427,13 +3427,13 @@ export function RemotePrView({
     (pr?.commits.some((c) => c.oid === selectedCommitOid) ?? false);
   const commitListShown = section === "commits" && !commitDrilled;
   // A drill-in that leaves without Back (a refetch dropped its commit) lands as
-  // Back does, but only when it took focus with it: a background refresh never
-  // moves focus the user placed. Declared before the landing hook, whose effect
-  // in the same commit takes the arm.
-  const wasDrilled = useRef(commitDrilled);
+  // Back does, only when it took focus with it and under the PR it was drilled
+  // in: when another PR painted instead, the `viewFrame` effect lands the host.
+  // Declared before the landing hook, whose effect in this commit takes the arm.
+  const drilledUnder = useRef(commitDrilled ? paintedKey : null);
   useLayoutEffect(() => {
-    const left = wasDrilled.current && !commitDrilled;
-    wasDrilled.current = commitDrilled;
+    const left = !commitDrilled && drilledUnder.current === paintedKey;
+    drilledUnder.current = commitDrilled ? paintedKey : null;
     if (left && commitListShown && selectedCommitOid !== null && focusIsLost())
       commitLanding.leave(selectedCommitOid);
   });
@@ -4600,9 +4600,9 @@ export function RemotePrView({
     // Closes only while its PR is on screen: another PR's discard confirm may be
     // open by the settle.
     const startedFor = entityKey;
-    // The PR the confirm counts drafts for and holds on; it only opens outside a
-    // hold, where that is also the selection.
-    if (hold.holding) return;
+    // A press on a confirm still animating out after a switch would clear the
+    // drafts of the PR that replaced the one it counted.
+    if (!discardConfirmOpen || detailsStale) return;
     try {
       await clearDrafts.mutateAsync({ number: shownNumber });
       if (startedFor === entityKeyRef.current) setDiscardConfirmOpen(false);
@@ -5087,11 +5087,11 @@ export function RemotePrView({
             repoPath={repoPath}
             number={shownNumber}
             open={isOpen}
-            // The stats carry no placeholder and the writes address the shown
-            // number; a hold shuts the portaled popover (out of `inert`'s reach)
-            // and refuses its writes, so a held MR is never written mid-switch.
+            // The stats and the writes are the shown number's: a hold shuts the
+            // portaled popover (out of `inert`'s reach) and refuses its writes,
+            // and over another MR's details the reason holds its controls.
             held={hold.holding}
-            disabledReason={triageReason}
+            disabledReason={pickerReason}
           />
         )}
         {/* Bitbucket-only PR-tasks chip — quiet until there are unresolved tasks;
@@ -5316,8 +5316,8 @@ export function RemotePrView({
           posting={commentPending}
           // The context above is seeded from the rendered PR, so through a switch
           // (the selection hold included, which still paints the PR it left)
-          // `stale` holds both the run and the post — without the spinner that
-          // `posting` shows for a real one.
+          // `stale` holds the run, dismissing a queued one, and every post and
+          // saved-review write, without the spinner `posting` shows for a post.
           stale={detailsStale}
           conversationHoldReason={conversationHold.composer}
           // The panel posts its AI review as a comment and passes `asBot: true`,
@@ -5860,7 +5860,8 @@ export function RemotePrView({
               return (
                 <PrCommitDetail
                   repoPath={repoPath}
-                  number={shownNumber}
+                  // The painted PR's, whose commit this is.
+                  number={pr.number}
                   commit={selectedCommit}
                   onBack={() => {
                     commitLanding.leave(selectedCommit.oid);
@@ -5890,6 +5891,9 @@ export function RemotePrView({
                   className="shrink-0 border-b px-4 py-1.5"
                 />
                 <CommitsList
+                  // A newly painted PR's list opens at its top; focus its
+                  // remount drops lands through the `viewFrame` effect.
+                  key={paintedKey}
                   commits={pr.commits.map((c) => ({
                     id: c.oid,
                     subject: c.headline,
@@ -5913,13 +5917,17 @@ export function RemotePrView({
           tabIndex={-1}
           className={cn("flex flex-col", DETAIL_BODY_MIN_CLASS)}
         >
-          {/* Pending-review status bar — hidden until a draft exists. */}
-          <PendingReviewBar
-            repoPath={repoPath}
-            lens={lens}
-            number={shownNumber}
-            onSubmit={() => setSubmitOpen(true)}
-          />
+          {/* Pending-review status bar — hidden until a draft exists, and while
+              another PR's details are painted: its count, Submit and Discard are
+              the shown number's. */}
+          {!detailsPlaceholder && (
+            <PendingReviewBar
+              repoPath={repoPath}
+              lens={lens}
+              number={shownNumber}
+              onSubmit={() => setSubmitOpen(true)}
+            />
+          )}
           {/* The files ride a sub-fetch of the details read that can fail or come
               back capped. With none loaded the notice takes the pane's place, so
               an empty rail never reads as a PR without changes; it stays mounted
@@ -5992,7 +6000,9 @@ export function RemotePrView({
                 // arrive separately below, badged. Quoting from a diff card feeds the
                 // view-level composer (persists to Conversation).
                 threads={threadClaims.visibleThreads}
-                drafts={drafts.data}
+                // Withheld with the threads: the shown number's drafts, whose
+                // cards edit and delete, never anchor on another PR's diff.
+                drafts={detailsPlaceholder ? undefined : drafts.data}
                 repoPath={repoPath}
                 lens={lens}
                 number={shownNumber}

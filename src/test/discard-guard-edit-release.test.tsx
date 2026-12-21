@@ -1,6 +1,7 @@
 // Edit release: every user close asks before dropping a changed title or
 // notes, the text is read-only while this session's save runs, and the
-// prompt's body says only what is true in the state it is asked in.
+// prompt's body says only what is true in the state it is asked in. After a tag
+// switch, the closing edit and delete dialogs write nothing onto the next tag.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -16,11 +17,13 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { TagDetailView } from "@/features/tags/TagDetailView";
 import {
+  forgeReleaseDelete,
   forgeReleaseEdit,
   forgeReleaseList,
   forgeReleaseSyncUpdaterNotes,
   forgeReleaseView,
   forgeStatus,
+  gitDeleteLocalTag,
 } from "@/lib/git/api";
 import type { ForgeStatus, ReleaseDetails } from "@/lib/git/types";
 import { loadSettings } from "@/lib/settings/api";
@@ -28,6 +31,10 @@ import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
+
+// The origin tag delete is reached only through its spy: publish-hold-routes
+// lets no file outside the api package import a push callee by name.
+const deleteTagOnOriginSpy = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -44,6 +51,9 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeReleaseView: vi.fn(),
   forgeReleaseList: vi.fn(),
   forgeReleaseEdit: vi.fn(),
+  forgeReleaseDelete: vi.fn(),
+  gitDeleteLocalTag: vi.fn(),
+  gitDeleteTagOnOrigin: deleteTagOnOriginSpy,
   forgeReleaseSyncUpdaterNotes: vi.fn(),
 }));
 vi.mock("sonner", async (importOriginal) => ({
@@ -150,6 +160,15 @@ beforeEach(() => {
   vi.mocked(forgeReleaseEdit).mockReset();
   vi.mocked(forgeReleaseEdit).mockResolvedValue(undefined);
   vi.mocked(forgeReleaseSyncUpdaterNotes).mockReset();
+  // A delete stays in flight unless a case settles it.
+  for (const del of [
+    forgeReleaseDelete,
+    gitDeleteLocalTag,
+    deleteTagOnOriginSpy,
+  ])
+    vi.mocked(del)
+      .mockReset()
+      .mockImplementation(() => new Promise(() => undefined));
   useUiStore.setState({ repoPath: REPO, selectedTag: { tag: TAG } });
 });
 
@@ -498,5 +517,146 @@ describe("Edit release discard guard", () => {
     switchTag("v2.0.0");
     await waitFor(() => expect(prompts()).toHaveLength(0));
     expect(editDialog()).toBeNull();
+  });
+});
+
+describe("a tag switch under an open dialog", () => {
+  const heading = (name: string) => screen.findByRole("heading", { name });
+  const closed = () =>
+    waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  /** Both tags read already, so a switch paints the next one at once. */
+  async function mountRead(first: string, other: string) {
+    const view = mount();
+    await heading(first);
+    view.switchTag(OTHER_TAG);
+    await heading(other);
+    view.switchTag(TAG);
+    await heading(first);
+    return view;
+  }
+  async function openConfirm(
+    user: ReturnType<typeof userEvent.setup>,
+    opener: string,
+  ) {
+    const button = await screen.findByRole("button", { name: opener });
+    await waitFor(() =>
+      expect(button).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(button);
+    const dialog = await screen.findByRole("dialog");
+    return within(dialog).getByRole("button", { name: "Delete" });
+  }
+
+  it("a Save pressed while the edit dialog animates out writes nothing", async () => {
+    const { user, switchTag } = await mountRead("First", "Other");
+    const dialog = await openEdit(user);
+    await setNotes(user, "New notes");
+    const form = dialog.querySelector("form") as HTMLFormElement;
+    switchTag(OTHER_TAG);
+    expect(form.isConnected, "the closing dialog is still up").toBe(true);
+    fireEvent.submit(form);
+    await flush();
+    expect(forgeReleaseEdit).not.toHaveBeenCalled();
+  });
+
+  it("a Save pressed again after a failed one still writes", async () => {
+    vi.mocked(forgeReleaseEdit).mockRejectedValueOnce(new Error("boom"));
+    const { user } = mount();
+    await openEdit(user);
+    await setNotes(user, "New notes");
+    await save(user);
+    await save(user, 2);
+    expect(vi.mocked(forgeReleaseEdit).mock.calls.map((c) => c[1])).toEqual([
+      TAG,
+      TAG,
+    ]);
+  });
+
+  it("a Delete pressed while the release's confirm animates out deletes nothing", async () => {
+    const { user, switchTag } = await mountRead("First", "Other");
+    const confirm = await openConfirm(user, "Delete");
+    switchTag(OTHER_TAG);
+    expect(confirm.isConnected, "the closing dialog is still up").toBe(true);
+    fireEvent.click(confirm);
+    await flush();
+    expect(forgeReleaseDelete).not.toHaveBeenCalled();
+  });
+
+  it("the release's confirm deletes the release it was opened on, a failed first try included", async () => {
+    vi.mocked(forgeReleaseDelete).mockRejectedValueOnce(new Error("boom"));
+    const { user, switchTag } = mount();
+    await user.click(await openConfirm(user, "Delete"));
+    await closed();
+    await user.click(await openConfirm(user, "Delete"));
+    await waitFor(() =>
+      expect(vi.mocked(forgeReleaseDelete).mock.calls).toEqual([
+        [REPO, TAG, false],
+        [REPO, TAG, false],
+      ]),
+    );
+    switchTag(OTHER_TAG);
+    await heading("Other");
+    await closed();
+    await user.click(await openConfirm(user, "Delete"));
+    await waitFor(() =>
+      expect(forgeReleaseDelete).toHaveBeenLastCalledWith(
+        REPO,
+        OTHER_TAG,
+        false,
+      ),
+    );
+  });
+
+  describe("on tags with no release", () => {
+    /** Neither tag has a release, so both show the plain tag view. */
+    function noReleases() {
+      vi.mocked(forgeReleaseView).mockRejectedValue(new Error("not found"));
+      vi.mocked(forgeReleaseList).mockResolvedValue([]);
+    }
+
+    it("a Delete pressed while the tag's confirm animates out deletes nothing", async () => {
+      const view = mount();
+      noReleases();
+      const { user, switchTag } = view;
+      await heading(TAG);
+      switchTag(OTHER_TAG);
+      await heading(OTHER_TAG);
+      switchTag(TAG);
+      await heading(TAG);
+      const confirm = await openConfirm(user, "Delete tag");
+      switchTag(OTHER_TAG);
+      expect(confirm.isConnected, "the closing dialog is still up").toBe(true);
+      fireEvent.click(confirm);
+      await flush();
+      expect(gitDeleteLocalTag).not.toHaveBeenCalled();
+      expect(deleteTagOnOriginSpy).not.toHaveBeenCalled();
+    });
+
+    it("the tag's confirm deletes the tag it was opened on, a failed first try included", async () => {
+      vi.mocked(gitDeleteLocalTag).mockRejectedValueOnce(new Error("boom"));
+      const { user, switchTag } = mount();
+      noReleases();
+      await user.click(await openConfirm(user, "Delete tag"));
+      await closed();
+      await user.click(await openConfirm(user, "Delete tag"));
+      await waitFor(() =>
+        expect(vi.mocked(gitDeleteLocalTag).mock.calls).toEqual([
+          [REPO, TAG],
+          [REPO, TAG],
+        ]),
+      );
+      switchTag(OTHER_TAG);
+      await heading(OTHER_TAG);
+      await closed();
+      const confirm = await openConfirm(user, "Delete tag");
+      await user.click(
+        screen.getByRole("checkbox", { name: /Also delete it from/ }),
+      );
+      await user.click(confirm);
+      await waitFor(() =>
+        expect(deleteTagOnOriginSpy).toHaveBeenCalledWith(REPO, OTHER_TAG),
+      );
+    });
   });
 });

@@ -2,6 +2,7 @@
 // discarded, the trim holds from the press of its save to the settle, and a
 // Cancel close lands focus on the row's "Trim before re-running". Deleting a
 // row asks first, and a confirmed delete lands focus as the instant one did.
+// While the view still paints another pull request, no write goes through.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -21,9 +22,11 @@ import {
   vi,
 } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
+import { PR_SWITCH_LOADING_REASON } from "@/features/pulls/PrMergeabilityBanner";
 import { ReviewHistory } from "@/features/pulls/ReviewHistory";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import {
+  clearReviewsFor,
   deleteReview,
   type PersistedReview,
   updateReviewText,
@@ -712,5 +715,224 @@ describe("delete", () => {
     await waitFor(() => expect(nothingDeleted()).toBe(false));
     expect(screen.queryByRole("dialog")).toBeNull();
     await waitFor(() => expect(document.activeElement).toBe(header("p1")));
+  });
+});
+
+describe("while the view still paints another pull request", () => {
+  const LABELS = {
+    r1: "Delete this review from history",
+    p1: "Delete this kept partial output from history",
+  };
+  type User = ReturnType<typeof userEvent.setup>;
+
+  beforeEach(() => {
+    vi.mocked(clearReviewsFor).mockReset();
+    vi.mocked(clearReviewsFor).mockResolvedValue(undefined);
+    state.partials = [{ ...rec("p1", 1_700_000_150_000), phase: "error" }];
+  });
+
+  /** Mounts the open list; `setStale` moves the hold on and off. */
+  async function open(user: User, stale: boolean) {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const tree = (held: boolean) => (
+      <QueryClientProvider client={client}>
+        <ReviewHistory
+          repoPath={REPO}
+          lens="origin"
+          prKind="remote"
+          prRef="7"
+          stale={held}
+        />
+        <ConfirmDialogHost />
+      </QueryClientProvider>
+    );
+    const view = render(tree(stale));
+    await user.click(
+      await screen.findByRole("button", { name: /Previous reviews/ }),
+    );
+    return { client, setStale: (held: boolean) => view.rerender(tree(held)) };
+  }
+
+  const trashOf = (id: keyof typeof LABELS) => {
+    const button = header(id)
+      .closest('[role="listitem"]')
+      ?.querySelector<HTMLButtonElement>(`[aria-label="${LABELS[id]}"]`);
+    if (!button) throw new Error(`no delete button on ${id}`);
+    return button;
+  };
+  const clearOpener = () =>
+    screen.getByRole("button", { name: "Clear history" });
+  const saveButton = () => screen.getByRole("button", { name: "Save" });
+
+  function expectHeld(el: HTMLElement, reason = PR_SWITCH_LOADING_REASON) {
+    expect(el).toHaveAttribute("aria-disabled", "true");
+    expect(el).toHaveAccessibleDescription(reason);
+    // Hover reads the wrapper: the held button takes no pointer events.
+    expect(el.parentElement).toHaveAttribute("title", reason);
+  }
+
+  /** Tabs to `el` from the top, then presses it by key and by pointer. */
+  async function reachAndPress(user: User, el: HTMLElement) {
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    for (let i = 0; i < 30 && document.activeElement !== el; i++)
+      await user.tab();
+    expect(document.activeElement).toBe(el);
+    await user.keyboard("{Enter}");
+    await user.keyboard(" ");
+    await user.click(el);
+    expect(document.activeElement).toBe(el);
+  }
+
+  // Controls: drop deleteRecord's first stale check; red: asks.count. Drop the
+  // trash's hold; red: expectHeld.
+  it.each(["r1", "p1"] as const)(
+    "the trash of %s is held with the reason and deletes nothing",
+    async (id) => {
+      const user = userEvent.setup();
+      const { setStale } = await open(user, true);
+      const asks = countAsks();
+      const trash = trashOf(id);
+      expectHeld(trash);
+      await reachAndPress(user, trash);
+      expect(asks.count).toBe(0);
+      expect(deleteReview).not.toHaveBeenCalled();
+      // The same node goes live again, focus kept.
+      setStale(false);
+      expect(trash).not.toHaveAttribute("aria-disabled");
+      expect(document.activeElement).toBe(trash);
+      await user.keyboard("{Enter}");
+      expect(asks.count).toBe(1);
+    },
+  );
+
+  // Control: drop deleteRecord's stale check after the prompt; red: the delete.
+  it.each(["r1", "p1"] as const)(
+    "a delete of %s confirmed after the view fell behind deletes nothing",
+    async (id) => {
+      const user = userEvent.setup();
+      const { setStale } = await open(user, false);
+      await user.click(trashOf(id));
+      await screen.findByRole("dialog", { name: `${LABELS[id]}?` });
+      setStale(true);
+      await user.click(screen.getByRole("button", { name: "Delete" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+      expect(deleteReview).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(trashOf(id));
+    },
+  );
+
+  // Control: check `stale` before the dropped row's landing; red: focus.
+  it.each(["Delete", "Cancel"])(
+    "a row a refetch drops under the prompt still hands focus to the next row on %s",
+    async (label) => {
+      const user = userEvent.setup();
+      const { client, setStale } = await open(user, false);
+      await user.click(trashOf("r1"));
+      await screen.findByRole("dialog", { name: `${LABELS.r1}?` });
+      setStale(true);
+      state.done = state.done.filter((r) => r.id !== "r1");
+      await act(() => client.invalidateQueries());
+      await waitFor(() => expect(header("r1")).toBeNull());
+      await user.click(screen.getByRole("button", { name: label }));
+      await waitFor(() => expect(document.activeElement).toBe(header("p1")));
+      expect(deleteReview).not.toHaveBeenCalled();
+    },
+  );
+
+  // Control: drop the opener's hold; red: expectHeld.
+  it("Clear history is held with the reason and opens no confirm", async () => {
+    const user = userEvent.setup();
+    const { setStale } = await open(user, true);
+    const opener = clearOpener();
+    expectHeld(opener);
+    expect(opener).toHaveAttribute("data-confirm-fallback");
+    await reachAndPress(user, opener);
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
+    expect(clearReviewsFor).not.toHaveBeenCalled();
+    setStale(false);
+    expect(document.activeElement).toBe(opener);
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(document.activeElement).toBe(cancelButton()));
+  });
+
+  // Control: drop the confirm's heldReason; red: expectHeld. clearHistory's own
+  // check is a pin: a held button never reaches it.
+  it("a clear confirm already open holds Clear with the reason, and Cancel closes it", async () => {
+    const user = userEvent.setup();
+    const { setStale } = await open(user, false);
+    await user.click(clearOpener());
+    const clear = screen.getByRole("button", { name: "Clear" });
+    act(() => clear.focus());
+    setStale(true);
+    expect(document.activeElement).toBe(clear);
+    expectHeld(clear);
+    await reachAndPress(user, clear);
+    expect(clearReviewsFor).not.toHaveBeenCalled();
+    expect(cancelButton()).not.toHaveAttribute("aria-disabled");
+    await user.click(cancelButton());
+    await waitFor(() => expect(document.activeElement).toBe(clearOpener()));
+    expectHeld(clearOpener());
+  });
+
+  it("a clear already running names itself over the loading reason", async () => {
+    const user = userEvent.setup();
+    const write = deferred();
+    vi.mocked(clearReviewsFor).mockReturnValue(write.promise);
+    const { setStale } = await open(user, false);
+    await user.click(clearOpener());
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+    await waitFor(() => expect(clearReviewsFor).toHaveBeenCalledTimes(1));
+    setStale(true);
+    expectHeld(
+      screen.getByRole("button", { name: /Clear$/ }),
+      ACT_PENDING_REASON,
+    );
+    await act(async () => write.resolve());
+    await waitFor(() => expectHeld(clearOpener()));
+  });
+
+  // Control: drop Save's hold; red: expectHeld. saveEdit's own check is a pin: a
+  // held button never reaches it.
+  it("a trim opens and keeps its draft, and Save is held with the reason", async () => {
+    const user = userEvent.setup();
+    const { setStale } = await open(user, true);
+    await user.click(header("r1"));
+    await user.click(trimButton());
+    await user.type(box() as HTMLElement, " extra");
+    const save = saveButton();
+    expectHeld(save);
+    await reachAndPress(user, save);
+    expect(updateReviewText).not.toHaveBeenCalled();
+    expect(box()).toHaveValue("Findings of r1. extra");
+    expect(box()).not.toHaveAttribute("readonly");
+    expect(cancelButton()).not.toHaveAttribute("aria-disabled");
+    setStale(false);
+    expect(box()).toHaveValue("Findings of r1. extra");
+    await user.click(save);
+    await waitFor(() =>
+      expect(updateReviewText).toHaveBeenCalledWith(
+        REPO,
+        "r1",
+        "Findings of r1. extra",
+      ),
+    );
+  });
+
+  it("a trim save already running names itself over the loading reason", async () => {
+    const user = userEvent.setup();
+    const write = deferred();
+    vi.mocked(updateReviewText).mockReturnValue(write.promise);
+    const { setStale } = await open(user, false);
+    await user.click(header("r1"));
+    await user.click(trimButton());
+    await user.type(box() as HTMLElement, " extra");
+    await user.click(saveButton());
+    setStale(true);
+    expectHeld(saveButton(), ACT_PENDING_REASON);
+    await act(async () => write.resolve());
+    await waitFor(() => expect(box()).toBeNull());
   });
 });

@@ -131,7 +131,9 @@ export function ReviewHistory({
   onPost?: (body: string, opts?: { asBot?: boolean }) => void | Promise<void>;
   /** The PR view's comment write is in flight (shared with the live Post). */
   posting?: boolean;
-  /** The PR view still renders a previously selected PR — holds Post. */
+  /** The PR view still renders a previously selected PR, so `prRef` may name
+   *  another one's records: holds Post and every write of the history (delete,
+   *  clear, saving a trim). Reading, copying and opening a trim stay live. */
   stale?: boolean;
   /** Why the conversation won't take a comment (locked or archived): holds Post
    *  with it. A post in flight outranks it; it outranks `stale`. */
@@ -274,6 +276,11 @@ export function ReviewHistory({
     disabled: trimSending,
     reason: ACT_PENDING_REASON,
   });
+  // One reason node for every row's trash button, held while `stale`.
+  const trashHold = useDisabledReason({
+    disabled: stale,
+    reason: PR_SWITCH_LOADING_REASON,
+  });
   // `find`, not the id alone: the id survives a PR switch, and another PR's list
   // must not count it.
   const expandedRecord =
@@ -333,6 +340,7 @@ export function ReviewHistory({
   // the confirm would stay armed. The catches do nothing: neither this surface nor
   // the shared review-history mutation has a failure surface.
   async function saveEdit(id: string) {
+    if (stale) return;
     const session = editSessionRef.current;
     const mine = { scope: scopeKey, id };
     setOwnSave(mine);
@@ -347,6 +355,7 @@ export function ReviewHistory({
   }
 
   async function clearHistory() {
+    if (stale) return;
     const startedFor = scopeKey;
     try {
       await clear.mutateAsync(undefined);
@@ -360,9 +369,10 @@ export function ReviewHistory({
   // Asks first, then deletes once the prompt has closed, so a confirmed delete
   // leaves from the trash button and its focus lands as the swap ref places it.
   // Only while the panel is mounted under the review scope the ask started in
-  // (repository, lens and PR) and its list still holds the record: the record id
-  // belongs to that scope, and a refetch may drop it under the prompt.
+  // (repository, lens and PR), its list still holds the record (a refetch may
+  // drop it under the prompt) and the view paints the selected PR.
   async function deleteRecord(r: PersistedReview) {
+    if (stale) return;
     const startedFor = scopeKey;
     // A refetch that drops the row under the prompt takes its trash along, so
     // the dialog's focus return lands on nothing or on an earlier opener still
@@ -386,11 +396,12 @@ export function ReviewHistory({
     const confirmed = await asking;
     if (prompted) await promptClosed(before);
     if (!mountedRef.current || scopeKeyRef.current !== startedFor) return;
+    // Before the stale check: the dropped row's focus is owed either way.
     if (!recordsRef.current.some((x) => x.id === r.id)) {
       landSuccessor?.();
       return;
     }
-    if (!confirmed) return;
+    if (!confirmed || staleRef.current) return;
     await del.mutateAsync(r.id).catch(toastError);
   }
 
@@ -508,28 +519,40 @@ export function ReviewHistory({
                     : "Clear this PR's history?"
                 }
                 pending={clearing}
+                // Unset while a clear runs, so its pending reason shows.
+                heldReason={
+                  stale && !clearing ? PR_SWITCH_LOADING_REASON : undefined
+                }
                 swapFocusRef={swapFocus("clear")}
                 onCancel={() => setConfirmingClear(false)}
                 onAct={() => void clearHistory()}
               />
             </span>
           ) : (
-            <Button
+            <DisabledReasonButton
               ref={swapFocus("clear")}
               data-confirm-fallback
               variant="ghost"
               size="xs"
-              className="ml-auto text-muted-foreground"
+              wrapperClassName="ml-auto"
+              className="text-muted-foreground"
+              disabled={stale}
+              reason={PR_SWITCH_LOADING_REASON}
               onClick={() => setConfirmingClear(true)}
             >
               Clear history
-            </Button>
+            </DisabledReasonButton>
           ))}
       </div>
 
       {headerHold.blockedReason !== null && (
         <span id={headerHold.reasonId} hidden>
           {headerHold.blockedReason}
+        </span>
+      )}
+      {trashHold.blockedReason !== null && (
+        <span id={trashHold.reasonId} hidden>
+          {trashHold.blockedReason}
         </span>
       )}
       {open && (
@@ -620,16 +643,31 @@ export function ReviewHistory({
                       )}
                     </span>
                   </button>
-                  <button
-                    ref={swapFocus(r.id)}
-                    type="button"
-                    aria-label={DELETE_LABEL[partial ? "partial" : "review"]}
-                    className="shrink-0 text-muted-foreground hover:text-destructive"
-                    onKeyDown={ignoreHeldEnter}
-                    onClick={() => void deleteRecord(r)}
+                  {/* The wrapper carries the held hover text: the held button
+                      takes no pointer events. */}
+                  <span
+                    className={cn(
+                      "inline-flex shrink-0",
+                      trashHold.blockedReason !== null && "cursor-not-allowed",
+                    )}
+                    title={trashHold.wrapperTitle}
                   >
-                    <TrashIcon className="size-3.5" />
-                  </button>
+                    <button
+                      ref={swapFocus(r.id)}
+                      type="button"
+                      aria-label={DELETE_LABEL[partial ? "partial" : "review"]}
+                      aria-disabled={trashHold.nativeProps["aria-disabled"]}
+                      aria-describedby={trashHold.describedBy}
+                      className={cn(
+                        "text-muted-foreground hover:text-destructive",
+                        ARIA_DISABLED_CLASS,
+                      )}
+                      onKeyDown={ignoreHeldEnter}
+                      onClick={() => void deleteRecord(r)}
+                    >
+                      <TrashIcon className="size-3.5" />
+                    </button>
+                  </span>
                 </div>
 
                 {expanded && (
@@ -666,8 +704,12 @@ export function ReviewHistory({
                         <div className="flex items-center gap-2">
                           <DisabledReasonButton
                             size="xs"
-                            disabled={trimSending}
-                            reason={ACT_PENDING_REASON}
+                            disabled={trimSending || stale}
+                            reason={
+                              trimSending
+                                ? ACT_PENDING_REASON
+                                : PR_SWITCH_LOADING_REASON
+                            }
                             onClick={() => void saveEdit(r.id)}
                           >
                             Save

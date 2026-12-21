@@ -501,11 +501,11 @@ export function inView(element: Element): boolean {
   );
 }
 
-/** Whether all of the element's box is on screen, through the same clips as
+/** Whether all of the target's box is on screen, through the same clips as
  *  {@link inView}, allowing a pixel per edge for rounding. A box with no
  *  layout (all rectangles zero) answers true. */
-export function wholeInView(element: Element): boolean {
-  const shown = shownPart(element);
+export function wholeInView(target: Element | Range): boolean {
+  const shown = shownPart(target);
   if (!shown) return true;
   const { box, top, bottom, left, right } = shown;
   return (
@@ -516,20 +516,44 @@ export function wholeInView(element: Element): boolean {
   );
 }
 
-/** The element's box cut by every ancestor's visible box on each axis that
- *  ancestor clips, then by the viewport; inverted edges mean nothing shows.
- *  Null without a window. */
-function shownPart(element: Element) {
-  const view = element.ownerDocument.defaultView;
+/** The target's box cut by {@link clippedFrom} the element around it; inverted
+ *  edges mean nothing shows. Null without a window. */
+function shownPart(target: Element | Range) {
+  const start =
+    target instanceof Range ? elementAround(target) : target.parentElement;
+  const doc = target instanceof Range ? target.startContainer : target;
+  const view = doc.ownerDocument?.defaultView;
   if (!view) return null;
-  const box = element.getBoundingClientRect();
-  let { top, bottom, left, right } = box;
-  const root = element.ownerDocument.documentElement;
-  for (
-    let el = element.parentElement;
-    el && el !== root;
-    el = el.parentElement
-  ) {
+  const box = target.getBoundingClientRect();
+  return { box, ...clippedFrom(start, box, view) };
+}
+
+/** The innermost element holding all of the range. */
+function elementAround(range: Range): Element | null {
+  const node = range.commonAncestorContainer;
+  return node instanceof Element ? node : node.parentElement;
+}
+
+interface Edges {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+const UNBOUNDED: Edges = {
+  top: Number.NEGATIVE_INFINITY,
+  bottom: Number.POSITIVE_INFINITY,
+  left: Number.NEGATIVE_INFINITY,
+  right: Number.POSITIVE_INFINITY,
+};
+
+/** `edges` cut by the visible box of `start` and every element above it, on
+ *  each axis that element clips, then by the viewport. */
+function clippedFrom(start: Element | null, edges: Edges, view: Window): Edges {
+  let { top, bottom, left, right } = edges;
+  const root = view.document.documentElement;
+  for (let el = start; el && el !== root; el = el.parentElement) {
     const style = view.getComputedStyle(el);
     const clipY = CLIPS.test(style.overflowY);
     const clipX = CLIPS.test(style.overflowX);
@@ -547,7 +571,6 @@ function shownPart(element: Element) {
     }
   }
   return {
-    box,
     top: Math.max(top, 0),
     bottom: Math.min(bottom, view.innerHeight),
     left: Math.max(left, 0),
@@ -560,20 +583,51 @@ function shownPart(element: Element) {
  *  A no-op without layout APIs (jsdom lacks `Range.getBoundingClientRect`). */
 export function revealRange(range: Range, stop: Element, margin = 24) {
   if (typeof range.getBoundingClientRect !== "function") return;
-  const node = range.commonAncestorContainer;
-  const start =
-    node.nodeType === Node.ELEMENT_NODE
-      ? (node as Element)
-      : node.parentElement;
-  revealWithin(range, start, stop, margin);
+  revealWithin(range, elementAround(range), stop, margin);
 }
 
+/** Shows `beside`, then `range` in what each scroller's ancestors still show
+ *  of it, so an inner scroller brings the range to `beside` before an outer one
+ *  moves. Unless both end wholly in view, every scroller goes back. */
+export function revealRangeBeside(
+  range: Range,
+  beside: Element,
+  stop: Element,
+) {
+  if (typeof range.getBoundingClientRect !== "function") return;
+  const start = elementAround(range);
+  const before = [
+    ...scrollOffsets(beside.parentElement, stop),
+    ...scrollOffsets(start, stop),
+  ];
+  revealElement(beside, stop, 0);
+  revealWithin(range, start, stop, 0, "shown");
+  if (wholeInView(beside) && wholeInView(range)) return;
+  for (const { el, top, left } of before) {
+    if (el.scrollTop !== top) el.scrollTop = top;
+    if (el.scrollLeft !== left) el.scrollLeft = left;
+  }
+}
+
+/** Where every element from `start` up to `stop`, both included, is scrolled. */
+function scrollOffsets(start: Element | null, stop: Element) {
+  const offsets: { el: Element; top: number; left: number }[] = [];
+  for (let el = start; el; el = el.parentElement) {
+    offsets.push({ el, top: el.scrollTop, left: el.scrollLeft });
+    if (el === stop) break;
+  }
+  return offsets;
+}
+
+/** `fit` "start" / "end" picks the edge a target taller than a host lines up
+ *  on; "shown" fits the target to what the host's ancestors show of the host,
+ *  not to the host's whole box. */
 function revealWithin(
   target: Range | Element,
   start: Element | null,
   stop: Element,
   margin: number,
-  edge?: "start" | "end",
+  fit?: "start" | "end" | "shown",
 ) {
   const view = stop.ownerDocument.defaultView;
   if (!view || !start || !stop.contains(start)) return;
@@ -581,24 +635,37 @@ function revealWithin(
     if (el instanceof view.HTMLElement) {
       const style = view.getComputedStyle(el);
       const box = el.getBoundingClientRect();
-      if (el.scrollHeight > el.clientHeight && SCROLLS.test(style.overflowY)) {
+      const scrollsY =
+        el.scrollHeight > el.clientHeight && SCROLLS.test(style.overflowY);
+      const scrollsX =
+        el.scrollWidth > el.clientWidth && SCROLLS.test(style.overflowX);
+      const shown =
+        fit === "shown" && (scrollsY || scrollsX)
+          ? clippedFrom(el, UNBOUNDED, view)
+          : undefined;
+      if (scrollsY) {
         const rect = target.getBoundingClientRect();
-        const top = box.top + el.clientTop;
-        const bottom = top + el.clientHeight;
+        const top = shown?.top ?? box.top + el.clientTop;
+        const bottom = shown
+          ? Math.max(top, shown.bottom)
+          : top + el.clientHeight;
         // revealDelta already lines a taller target's start up at margin 0.
         el.scrollTop +=
-          edge === "end" && rect.bottom - rect.top > el.clientHeight
+          fit === "end" && rect.bottom - rect.top > el.clientHeight
             ? rect.bottom - bottom
             : revealDelta(rect.top, rect.bottom, top, bottom, margin);
       }
-      if (el.scrollWidth > el.clientWidth && SCROLLS.test(style.overflowX)) {
+      if (scrollsX) {
         const rect = target.getBoundingClientRect();
-        const left = box.left + el.clientLeft;
+        const left = shown?.left ?? box.left + el.clientLeft;
+        const right = shown
+          ? Math.max(left, shown.right)
+          : left + el.clientWidth;
         el.scrollLeft += revealDelta(
           rect.left,
           rect.right,
           left,
-          left + el.clientWidth,
+          right,
           margin,
         );
       }

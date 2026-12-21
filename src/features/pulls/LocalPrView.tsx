@@ -21,6 +21,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { keepFocusInView } from "@/components/confirm-swap-focus";
 import { DetailTitleRow } from "@/components/detail-title-row";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
@@ -520,6 +521,7 @@ export function LocalPrView({
         mutate: (cur) => ({ ...cur, title, body: finalBody }),
       });
     },
+    item: { key: id, noun: "pull request" },
   });
   // The edit's own save already sent its text: Generate would rewrite it.
   const editSaveRunning = useOwnEditSaveRunning(edit.form);
@@ -914,23 +916,23 @@ export function LocalPrView({
   // its own view in place of this bar.
   const actionBarRef = useRef<HTMLDivElement>(null);
   useToastClearance(actionBarRef, !!pr && !takeover);
-  // The column opens another local PR at its top, and never resets on a mount, a
-  // section switch or an `<Activity>` show (which replays effect setups), hence a
-  // ref compare. A child's landing ran first and the reset keeps it in view;
-  // this stays above every layout effect here that can scroll the column. The
-  // thread is keyed per PR, so focus inside it falls to <body> on a switch: land
-  // it on the view's sink, which sits outside the column and moves no scroller.
-  // Keyed on the repository too: worktrees of one repository share local
-  // records, so one id can show under two repository paths.
+  // Another local PR opens the column and its thread at the top. Change-only,
+  // so a mount, a section switch or an `<Activity>` show keeps its place; keyed
+  // on the repository too, since worktrees share local records and their ids.
   const columnRef = useRef<HTMLDivElement>(null);
   const columnIdentity = `${repoPath}\n${id}`;
   const columnIdRef = useRef(columnIdentity);
+  // Stays above every layout effect here that can scroll the column.
   useLayoutEffect(() => {
     if (columnIdRef.current === columnIdentity) return;
     columnIdRef.current = columnIdentity;
+    jumpRef.current?.showTop();
     resetDetailColumn(columnRef.current);
+    keepFocusInView(columnRef.current);
+    // The thread and the commits list remount for another PR, dropping focus held
+    // in them; the sink sits outside the column, so landing there scrolls nothing.
     if (focusIsLost()) viewSinkRef.current?.focus({ preventScroll: true });
-  }, [columnIdentity]);
+  }, [columnIdentity, jumpRef]);
   // The committed render's availability, for a generation's chunks that outlive
   // their render: chips nobody can see would be written on Save. Written in an
   // effect so a discarded render never lands.
@@ -1778,6 +1780,8 @@ export function LocalPrView({
 
       {section === "conversation" && (
         <>
+          {/* Keyed on the id alone: a remount on a repository switch would drop
+              an open comment edit of the same pull request. */}
           <ConversationScrollArea
             key={id}
             ref={jumpRef}
@@ -1991,7 +1995,9 @@ export function LocalPrView({
           </div>
         ) : (
           <div className={cn("flex flex-col", DETAIL_BODY_MIN_CLASS)}>
+            {/* Holds no state, so the remount drops only its scroll offset. */}
             <CommitsList
+              key={columnIdentity}
               commits={ahead.map((c) => ({
                 id: c.hash,
                 subject: c.subject,

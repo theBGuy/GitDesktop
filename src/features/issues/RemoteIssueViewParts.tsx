@@ -688,11 +688,10 @@ export function TimeTrackingControls({
   onAddSpent: (duration: string | null) => void;
   /** Disambiguates the input ids when two instances mount (issue rail + MR). */
   idPrefix: string;
-  /** Set when these edits can't be used right now — the viewer lacks the tier they
-   *  need, and on the issue rail also while that issue is still loading (the MR
-   *  popover passes the permission axis alone). The inputs and their Clear/Reset
-   *  buttons disable, with this text as the group's hint. The summary above them
-   *  is a read and stays live. */
+  /** Set when these edits can't be used right now: the viewer lacks the tier they
+   *  need, or the selected issue or MR is still loading. The inputs and their
+   *  Clear/Reset buttons disable, with this text as the group's hint. The summary
+   *  above them is a read and stays live. */
   disabledReason?: string;
 }) {
   const estimate = stats?.timeEstimate ?? 0;
@@ -1205,7 +1204,7 @@ export function IssueLoadingFrame({
         </header>
         <div
           className={cn(
-            "flex @max-2xl/issue-detail:flex-col @max-2xl/issue-detail:contents",
+            "flex @max-2xl/issue-detail:contents",
             DETAIL_BODY_MIN_CLASS,
           )}
         >

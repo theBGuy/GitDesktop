@@ -109,6 +109,10 @@ import {
 } from "@/lib/stores/reviews";
 import { useUiStore } from "@/lib/stores/ui";
 import { formatDuration, validEpochMs } from "@/lib/time";
+import {
+  ARIA_DISABLED_CLASS,
+  useDisabledReason,
+} from "@/lib/use-disabled-reason";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
 import { PR_SWITCH_LOADING_REASON } from "./PrMergeabilityBanner";
@@ -158,7 +162,9 @@ export function PrReviewPanel({
   onPost?: (body: string, opts?: { asBot?: boolean }) => void | Promise<void>;
   posting?: boolean;
   /** The caller is still rendering a previously selected PR, so `context` describes
-   *  that one while the run would persist under this `prRef` — holds the run. */
+   *  that one while `prRef` may name the next: holds the run, both Posts, and every
+   *  write of the saved reviews (delete, clear, saving a trim). Dismissing a
+   *  queued run holds too; Cancel stays live. */
   stale?: boolean;
   /** Why the conversation won't take a comment (locked or archived): holds both
    *  Posts (live and history) with it. A post in flight outranks it; it outranks
@@ -533,6 +539,15 @@ export function PrReviewPanel({
   const postPendingReason =
     prKind === "local" ? ACT_PENDING_REASON : COMMENT_POST_PENDING_REASON;
 
+  // The queued run is `prRef`'s, which under `stale` may not be the PR painted.
+  const dismissHold = useDisabledReason({
+    disabled: stale,
+    reason: PR_SWITCH_LOADING_REASON,
+    onClick: () => {
+      if (!stale) dismissQueued();
+    },
+  });
+
   async function post() {
     if (
       !onPost ||
@@ -820,6 +835,8 @@ export function PrReviewPanel({
                   exit={{ opacity: 0, scale: 0.96 }}
                   transition={quickTransition}
                 >
+                  {/* Live under `stale` too, so a running review can be
+                      stopped while another pull request's details load. */}
                   <Button variant="outline" size="sm" onClick={cancel}>
                     <XIcon data-icon="inline-start" />
                     Cancel
@@ -931,13 +948,29 @@ export function PrReviewPanel({
                 — runs when the{" "}
                 {mode === "security" ? "security audit" : "review"} finishes.
               </span>
-              <button
-                type="button"
-                className="cursor-pointer underline-offset-2 hover:underline"
-                onClick={dismissQueued}
+              <span
+                className={cn(
+                  dismissHold.blockedReason !== null && "cursor-not-allowed",
+                )}
+                title={dismissHold.wrapperTitle}
               >
-                Dismiss
-              </button>
+                <button
+                  type="button"
+                  className={cn(
+                    "cursor-pointer underline-offset-2 hover:underline",
+                    ARIA_DISABLED_CLASS,
+                  )}
+                  aria-describedby={dismissHold.describedBy}
+                  {...dismissHold.nativeProps}
+                >
+                  Dismiss
+                </button>
+                {dismissHold.blockedReason !== null && (
+                  <span id={dismissHold.reasonId} hidden>
+                    {dismissHold.blockedReason}
+                  </span>
+                )}
+              </span>
             </div>
           )}
           {REVIEW_MODES.map((m) => {

@@ -13,6 +13,7 @@ import {
   XIcon,
 } from "@phosphor-icons/react";
 import { useLayoutEffect, useRef, useState } from "react";
+import { keepFocusInView } from "@/components/confirm-swap-focus";
 import { DetailTitleRow } from "@/components/detail-title-row";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
@@ -148,6 +149,7 @@ export function LocalIssueView({
         mutate: (cur) => ({ ...cur, title, body }),
       });
     },
+    item: { key: id, noun: "issue" },
   });
   // A different issue must never inherit this one's half-typed label or open
   // confirm/promote/edit dialogs — a render-time state adjustment, not an effect.
@@ -181,11 +183,9 @@ export function LocalIssueView({
 
   const actionBarRef = useRef<HTMLDivElement>(null);
   useToastClearance(actionBarRef, issue !== undefined);
-  // A newly shown issue opens the detail column at its header, and focus the
-  // keyed thread's remount dropped lands on the view's root. Change-only, so a
-  // mount or an `<Activity>` show (which replays this setup) keeps its place.
-  // Keyed on the repository too: worktrees of one repository share local
-  // records, so one id can show under two repository paths.
+  // A newly shown issue opens the column and its thread at the top.
+  // Change-only, so a mount or an `<Activity>` show keeps its place; keyed on
+  // the repository too, since worktrees share local records and their ids.
   const detailColumnRef = useRef<HTMLDivElement>(null);
   const focusHost = useRef<HTMLDivElement | null>(null);
   const columnIdentity = `${repoPath}\n${id}`;
@@ -193,9 +193,12 @@ export function LocalIssueView({
   useLayoutEffect(() => {
     if (lastColumnId.current === columnIdentity) return;
     lastColumnId.current = columnIdentity;
+    jumpRef.current?.showTop();
     resetDetailColumn(detailColumnRef.current);
+    keepFocusInView(detailColumnRef.current);
+    // Another id remounts the thread, which drops focus held in it.
     if (focusIsLost()) focusHost.current?.focus({ preventScroll: true });
-  }, [columnIdentity]);
+  }, [columnIdentity, jumpRef]);
 
   if (!issue) {
     return <DiffPlaceholder message="This local issue no longer exists" />;
@@ -273,6 +276,9 @@ export function LocalIssueView({
   }
 
   async function deleteIssue(issueId: string) {
+    // A press on a dialog still animating out after a switch to another issue
+    // would delete that issue: only an open dialog deletes.
+    if (!confirmDelete) return;
     try {
       await del.mutateAsync(issueId);
     } catch (e) {
@@ -423,7 +429,8 @@ export function LocalIssueView({
         <div className={cn("flex flex-col", DETAIL_BODY_MIN_CLASS)}>
           {find.bar}
 
-          {/* Keyed so a newly shown issue opens at its top. */}
+          {/* Keyed on the id alone: a remount on a repository switch would drop
+              an open comment edit of the same issue. */}
           <ConversationScrollArea key={id} ref={jumpRef} className="flex-1">
             <div ref={find.rootRef} className="space-y-4 p-4">
               <div className="group flex items-start justify-between gap-2 border-b pb-3">

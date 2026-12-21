@@ -2,6 +2,7 @@ import type { UseQueryResult } from "@tanstack/react-query";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
+import { toast } from "sonner";
 import {
   afterEach,
   beforeEach,
@@ -36,7 +37,6 @@ import {
   gitStatus,
   readRepoBranchRules,
 } from "@/lib/git/api";
-import { repoKeys } from "@/lib/git/queries";
 import type {
   CommitCommentOut,
   CommitDetails,
@@ -646,8 +646,17 @@ describe("the commit detail column at a short window height", () => {
     client.clear();
   });
 
-  // Control: arm the jump with the selected commit; red: the reveals.
-  it("a comment's file link of the commit still painted doesn't land on the commit loading under it", async () => {
+  /** The paths the diff pane was handed since the last clear. */
+  const openedPaths = () =>
+    new Set(seen.surfaceProps.map((props) => props.filePath));
+  const HELD = "Loading this commit…";
+
+  // Control: drop the button's hold; red: the reason and disabled state. Either
+  // that hold or the handler's guard keeps src/b.ts closed; both dropped opens it.
+  it("holds a comment's file link while the painted commit's details are the previous commit's", async () => {
+    const info = vi.spyOn(toast, "info");
+    onTestFinished(() => info.mockRestore());
+    // Both commits contain the linked file, and both open on src/a.ts.
     vi.mocked(gitCommitFiles).mockResolvedValue([
       FILE,
       { ...FILE, path: "src/b.ts" },
@@ -655,9 +664,13 @@ describe("the commit detail column at a short window height", () => {
     vi.mocked(forgeCommitComments).mockResolvedValue([
       { ...WHOLE, id: "line", body: "a line note", path: "src/b.ts", line: 1 },
     ]);
-    // B's read never answers: its details reach the cache only below.
+    let answerB: () => void = () => undefined;
     vi.mocked(gitCommitDetails).mockImplementation((_r, h) =>
-      h === B ? new Promise(() => undefined) : Promise.resolve(details(h)),
+      h === B
+        ? new Promise((resolve) => {
+            answerB = () => resolve(details(h));
+          })
+        : Promise.resolve(details(h)),
     );
     const client = newClient();
     const view = (hash: string) => (
@@ -666,27 +679,89 @@ describe("the commit detail column at a short window height", () => {
       </QueryClientProvider>
     );
     const { rerender } = render(view(A));
-    await screen.findByRole("heading", { name: "subject abcd" });
-    await screen.findByTitle(/^Open src.b[.]ts.* in the diff$/);
+    const link = await screen.findByRole("button", { name: "src/b.ts:1" });
+    expect(link).not.toHaveAttribute("aria-disabled");
+    expect(link).not.toHaveAccessibleDescription(HELD);
+    act(() => link.focus());
     // B is selected while A's details and comments still paint.
     rerender(view(B));
     await act(async () => undefined);
     screen.getByRole("heading", { name: "subject abcd" });
-    const link = await screen.findByTitle(/^Open src.b[.]ts.* in the diff$/);
-    const column = columnOf(link);
+    expect(screen.getByRole("button", { name: "src/b.ts:1" })).toBe(link);
+    expect(link).toHaveFocus();
+    expect(link).toHaveAttribute("aria-disabled", "true");
+    expect(link).toHaveAccessibleDescription(HELD);
+    expect(link.parentElement).toHaveAttribute("title", HELD);
     reveals.length = 0;
-    act(() => link.focus());
-    // B's details land in the cache before the click and the cache's notice
-    // waits a task, so the pick's own commit is the first to paint B: a jump
-    // armed with the selected commit would match it and land.
-    act(() => {
-      client.setQueryData(repoKeys.commitDetails(REPO, B), details(B));
-      link.click();
-    });
-    screen.getByRole("heading", { name: "subject bbcd" });
+    seen.surfaceProps.length = 0;
+    act(() => link.click());
+    expect(link).toHaveFocus();
+    await act(async () => answerB());
+    await screen.findByRole("heading", { name: "subject bbcd" });
     await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
+    expect(openedPaths()).toEqual(new Set(["src/a.ts"]));
     expect(reveals).toEqual([]);
-    expect(document.activeElement).not.toBe(column);
+    expect(info).not.toHaveBeenCalled();
+    // B's own link works.
+    const own = await screen.findByRole("button", { name: "src/b.ts:1" });
+    expect(own).not.toHaveAttribute("aria-disabled");
+    act(() => own.click());
+    await waitFor(() => expect(openedPaths()).toContain("src/b.ts"));
+    client.clear();
+  });
+
+  // Controls: as above.
+  it("holds a comment's file link while the file list is the previous commit's", async () => {
+    const info = vi.spyOn(toast, "info");
+    onTestFinished(() => info.mockRestore());
+    const shared = [FILE, { ...FILE, path: "src/b.ts" }];
+    let answerB: () => void = () => undefined;
+    vi.mocked(gitCommitFiles).mockImplementation((_r, h) =>
+      h === B
+        ? new Promise((resolve) => {
+            answerB = () => resolve([...shared, { ...FILE, path: "src/c.ts" }]);
+          })
+        : Promise.resolve(shared),
+    );
+    const line = { ...WHOLE, body: "a line note", line: 1 };
+    vi.mocked(forgeCommitComments).mockResolvedValue([
+      { ...line, id: "in-both", path: "src/b.ts" },
+      { ...line, id: "in-b-alone", path: "src/c.ts" },
+    ]);
+    const client = newClient();
+    const view = (hash: string) => (
+      <QueryClientProvider client={client}>
+        <CommitDetailView repoPath={REPO} hash={hash} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(A));
+    await screen.findByRole("button", { name: "src/b.ts:1" });
+    // B's details and comments paint over A's file list.
+    rerender(view(B));
+    await screen.findByRole("heading", { name: "subject bbcd" });
+    const both = await screen.findByRole("button", { name: "src/b.ts:1" });
+    const alone = screen.getByRole("button", { name: "src/c.ts:1" });
+    for (const link of [both, alone]) {
+      expect(link).toHaveAttribute("aria-disabled", "true");
+      expect(link).toHaveAccessibleDescription(HELD);
+    }
+    reveals.length = 0;
+    seen.surfaceProps.length = 0;
+    act(() => alone.click());
+    act(() => both.focus());
+    act(() => both.click());
+    expect(both).toHaveFocus();
+    await act(async () => answerB());
+    await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
+    expect(openedPaths()).toEqual(new Set(["src/a.ts"]));
+    expect(reveals).toEqual([]);
+    expect(info).not.toHaveBeenCalled();
+    // The same button, focus kept, once B's list is its own.
+    expect(both).toHaveFocus();
+    expect(both).not.toHaveAttribute("aria-disabled");
+    expect(both).not.toHaveAccessibleDescription(HELD);
+    act(() => both.click());
+    await waitFor(() => expect(openedPaths()).toContain("src/b.ts"));
     client.clear();
   });
 

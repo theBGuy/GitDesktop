@@ -948,6 +948,9 @@ export function DiscussionView({
   }
 
   async function doDelete() {
+    // A press on a dialog still animating out after a switch to another discussion
+    // would delete that one: only an open dialog deletes.
+    if (!deletingDiscussion) return;
     if (!d || detailsStale || refuseWhileOffline()) return;
     const startedFor = discussionIdentity;
     const closeIfStillHere = () => {

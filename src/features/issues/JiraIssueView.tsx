@@ -140,6 +140,12 @@ import { useDebouncedValue } from "@/lib/use-debounced-value";
 import { useKeyedEntityState } from "@/lib/use-keyed-entity-state";
 import { cn, PLACEHOLDER_FADE } from "@/lib/utils";
 
+/** Shown under a duration field, and as the reason its submit holds. */
+const DURATION_FORMAT_REASON = "Enter a Jira duration like 3h 30m or 1d.";
+/** The same pair of uses, for a worklog note emptied after it was set. */
+const NOTE_REMOVED_REASON =
+  "A note can't be removed once set — replace it, or delete this entry and log again.";
+
 /** The `kind` write pending on `issueKey` (narrowed by `match`), read from the
  *  cache: the view and its keyed rows outlive or remount across an issue switch,
  *  so an observer would hold the wrong issue or release a write still running. */
@@ -202,6 +208,7 @@ function StatusMenu({
   category,
   name,
   heldReason,
+  stale,
   transitionTo,
 }: {
   repoPath: string;
@@ -212,9 +219,13 @@ function StatusMenu({
   /** Why the picker is held (a write in flight or parked, offline, or the issue
    *  still loading); the trigger stays focusable and says so. */
   heldReason: string | undefined;
+  /** `name` and `category` are a previously selected issue's: an open menu
+   *  closes, and a pick while it animates out writes nothing. */
+  stale: boolean;
   transitionTo: ReturnType<typeof useJiraTransitionTo>;
 }) {
   const [open, setOpen] = useState(false);
+  if (stale && open) setOpen(false);
   const transitions = useJiraTransitions(repoPath, link, issueKey, open);
 
   async function apply(t: {
@@ -222,6 +233,8 @@ function StatusMenu({
     toStatusName: string;
     toStatusCategory: JiraStatusCategory;
   }) {
+    // The items stay pressable while the menu animates out.
+    if (stale) return;
     // A transition held rather than parked, like a forge close: a parked one
     // would move the issue whenever the connection returns.
     if (refuseWhileOffline()) return;
@@ -353,11 +366,14 @@ export function JiraAssigneePicker({
   link,
   issueKey,
   assignee,
+  stale,
 }: {
   repoPath: string;
   link: JiraLink;
   issueKey: string;
   assignee: ForgeUserRef | null;
+  /** `assignee` belongs to a previously selected issue: the picker holds. */
+  stale: boolean;
 }) {
   const assign = useJiraAssign(repoPath, link);
   const [open, setOpen] = useState(false);
@@ -377,6 +393,7 @@ export function JiraAssigneePicker({
   async function apply(next: ForgeUserRef | null) {
     setOpen(false);
     setQuery("");
+    if (stale) return;
     // Skip a no-op assign (re-picking the current assignee, or clearing an
     // already-empty one) so we never fire a redundant PUT.
     if ((next?.id ?? null) === (assignee?.id ?? null)) return;
@@ -403,11 +420,18 @@ export function JiraAssigneePicker({
       onInputValueChange={setQuery}
       openOnInputClick
     >
-      <ComboboxInput
-        className="w-48"
-        placeholder={assignee ? assignee.label : "Assign…"}
-        showTrigger
-      />
+      {/* A disabled input swallows its own `title`, so the wrapper carries it. */}
+      <div
+        title={stale ? ISSUE_SWITCH_LOADING_REASON : undefined}
+        className={cn("w-fit", stale && "cursor-not-allowed")}
+      >
+        <ComboboxInput
+          className="w-48"
+          placeholder={assignee ? assignee.label : "Assign…"}
+          showTrigger
+          disabled={stale}
+        />
+      </div>
       <ComboboxContent>
         <ComboboxEmpty>
           {/* A new search keeps the previous key's results as placeholder, which
@@ -466,11 +490,14 @@ export function JiraPriorityMenu({
   link,
   issueKey,
   priorityName,
+  stale,
 }: {
   repoPath: string;
   link: JiraLink;
   issueKey: string;
   priorityName: string;
+  /** `priorityName` belongs to a previously selected issue: the menu holds. */
+  stale: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const priorities = useJiraPriorities(link, open);
@@ -482,6 +509,7 @@ export function JiraPriorityMenu({
   );
 
   async function apply(p: { id: string; name: string }) {
+    if (stale) return;
     // Skip a no-op re-pick of the current priority.
     if (p.name === priorityName || settingPriority) return;
     try {
@@ -508,12 +536,20 @@ export function JiraPriorityMenu({
         render={
           <DisabledReasonButton
             variant="ghost"
-            disabled={settingPriority !== undefined}
-            reason={
-              settingPriority
-                ? pendingWriteReason(settingPriority.paused, ACT_PENDING_REASON)
-                : undefined
-            }
+            disabled={stale || settingPriority !== undefined}
+            reason={(() => {
+              switch (true) {
+                case stale:
+                  return ISSUE_SWITCH_LOADING_REASON;
+                case settingPriority !== undefined:
+                  return pendingWriteReason(
+                    settingPriority.paused,
+                    ACT_PENDING_REASON,
+                  );
+                default:
+                  return undefined;
+              }
+            })()}
             // Strips the button chrome to a bare inline label: no border box,
             // and the meta row's own text weight, wrapping and color.
             className="h-auto cursor-pointer gap-1 border-0 p-0 font-normal whitespace-normal hover:bg-transparent hover:text-inherit aria-expanded:bg-transparent aria-expanded:text-inherit dark:hover:bg-transparent"
@@ -586,11 +622,15 @@ export function JiraLabelsPopover({
   link,
   issueKey,
   labels,
+  stale,
 }: {
   repoPath: string;
   link: JiraLink;
   issueKey: string;
   labels: string[];
+  /** `labels` belong to a previously selected issue. The draft seeds from them
+   *  and a close saves the whole set, so the editor holds until they agree. */
+  stale: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const known = useJiraLabels(link, open);
@@ -653,6 +693,10 @@ export function JiraLabelsPopover({
   // deliberately NOT the explicit Save/Discard grammar used elsewhere. If that
   // idiom ever changes, both editors change together.
   function handleOpenChange(o: boolean) {
+    if (stale) {
+      setOpen(false);
+      return;
+    }
     if (o) {
       setDraft(new Set(labels));
       setQuery("");
@@ -702,7 +746,15 @@ export function JiraLabelsPopover({
     <div className="flex flex-wrap items-center gap-1.5">
       <Popover.Root open={open} onOpenChange={handleOpenChange}>
         <Popover.Trigger
-          render={<Button variant="ghost" size="xs" aria-label="Edit labels" />}
+          render={
+            <DisabledReasonButton
+              variant="ghost"
+              size="xs"
+              aria-label="Edit labels"
+              disabled={stale}
+              reason={ISSUE_SWITCH_LOADING_REASON}
+            />
+          }
         >
           <TagIcon data-icon="inline-start" />
           Labels
@@ -1037,10 +1089,9 @@ export function JiraCommentItem({
           onSubmit={saveEdit}
           onCancel={closeEditor}
           canSubmit={
-            draft.trim().length > 0 &&
-            draft.trim() !== comment.bodyMd.trim() &&
-            !stale
+            draft.trim().length > 0 && draft.trim() !== comment.bodyMd.trim()
           }
+          heldReason={stale ? ISSUE_SWITCH_LOADING_REASON : undefined}
           pending={editHold !== undefined}
           pendingReason={pendingWriteReason(
             editHold?.paused ?? false,
@@ -1066,6 +1117,7 @@ export function JiraCommentItem({
         confirmVariant="destructive"
         pending={deleteHold !== undefined}
         paused={deleteHold?.paused ?? false}
+        heldReason={stale ? ISSUE_SWITCH_LOADING_REASON : undefined}
         onConfirm={() => void doDelete()}
       />
     </div>
@@ -1186,6 +1238,23 @@ function JiraWorklogItem({
   // The own save holds the text read-only, never natively disabled: a disabled
   // field drops the focus it holds to <body>.
   const editHeld = saving || ownSaving;
+  // Which hold Save names, ranked like the log-work button's.
+  const saveReason = (() => {
+    switch (true) {
+      case stale:
+        return ISSUE_SWITCH_LOADING_REASON;
+      case savingReason !== undefined:
+        return savingReason;
+      case ownSaving:
+        return ACT_PENDING_REASON;
+      case !durationValid:
+        return DURATION_FORMAT_REASON;
+      case noteRemoved:
+        return NOTE_REMOVED_REASON;
+      default:
+        return undefined;
+    }
+  })();
 
   function beginEdit() {
     setDurationDraft(worklog.timeSpent);
@@ -1325,13 +1394,12 @@ function JiraWorklogItem({
           />
           {durationTrimmed.length > 0 && !durationValid && (
             <p className="text-[11px] text-destructive">
-              Enter a Jira duration like 3h 30m or 1d.
+              {DURATION_FORMAT_REASON}
             </p>
           )}
           {noteRemoved && (
             <p className="text-[11px] text-destructive">
-              A note can't be removed once set — replace it, or delete this
-              entry and log again.
+              {NOTE_REMOVED_REASON}
             </p>
           )}
           <div className="flex items-center gap-2">
@@ -1340,7 +1408,7 @@ function JiraWorklogItem({
               size="xs"
               variant="outline"
               disabled={!canSaveEdit}
-              reason={savingReason ?? (ownSaving ? ACT_PENDING_REASON : null)}
+              reason={saveReason}
               onClick={() => void saveEdit()}
             >
               Save
@@ -1373,6 +1441,7 @@ function JiraWorklogItem({
         confirmVariant="destructive"
         pending={deleteHold !== undefined}
         paused={deleteHold?.paused ?? false}
+        heldReason={stale ? ISSUE_SWITCH_LOADING_REASON : undefined}
         onConfirm={() => void doDelete()}
       />
     </div>
@@ -1419,9 +1488,9 @@ export function JiraTimeTrackingSection({
   canDeleteOwnWorklogs: boolean;
   canEditAllWorklogs: boolean;
   canDeleteAllWorklogs: boolean;
-  /** The caller is rendering a previously selected issue: its worklog ids don't
-   *  belong to `issueKey`, so the per-entry edit/delete actions hold. Logging new
-   *  work and the estimate editors address `issueKey` alone and stay live. */
+  /** The caller is rendering a previously selected issue while writes address
+   *  `issueKey`, so every write here holds until they agree. The log-work draft
+   *  stays typeable: the caller keys this section per issue, so it is the new one's. */
   stale?: boolean;
 }) {
   const logWork = useJiraLogWork(repoPath, link);
@@ -1432,9 +1501,6 @@ export function JiraTimeTrackingSection({
   const jiraWrites = usePendingJiraWrites(repoPath, link?.siteHost);
   const logHold = jiraHold(jiraWrites, "log-work", issueKey);
   const logging = logHold !== undefined;
-  const loggingReason = logHold
-    ? pendingWriteReason(logHold.paused, ACT_PENDING_REASON)
-    : undefined;
   const originalHold = jiraHold(jiraWrites, "set-original-estimate", issueKey);
   const remainingHold = jiraHold(
     jiraWrites,
@@ -1466,9 +1532,23 @@ export function JiraTimeTrackingSection({
 
   const logTrimmed = logDuration.trim();
   const logValid = isValidJiraDuration(logTrimmed);
+  const logReason = (() => {
+    switch (true) {
+      case stale:
+        return ISSUE_SWITCH_LOADING_REASON;
+      case logHold !== undefined:
+        return pendingWriteReason(logHold.paused, ACT_PENDING_REASON);
+      // Set for an empty field too: with no reason the button would turn
+      // natively disabled under focus, which drops it to <body>.
+      case !logValid:
+        return DURATION_FORMAT_REASON;
+      default:
+        return undefined;
+    }
+  })();
 
   async function submitLog() {
-    if (!logValid || logging) return;
+    if (stale || !logValid || logging) return;
     const note = logNote.trim();
     try {
       await logWork.mutateAsync({
@@ -1548,7 +1628,7 @@ export function JiraTimeTrackingSection({
             placeholder="Log work (e.g. 3h 30m)"
             aria-label="Log work"
             aria-invalid={logTrimmed.length > 0 && !logValid}
-            disabled={logging}
+            readOnly={logging}
           />
           <Input
             className="h-7"
@@ -1562,18 +1642,18 @@ export function JiraTimeTrackingSection({
             }}
             placeholder="Note (optional)"
             aria-label="Worklog note"
-            disabled={logging}
+            readOnly={logging}
           />
           {logTrimmed.length > 0 && !logValid && (
             <p className="text-[11px] text-destructive">
-              Enter a Jira duration like 3h 30m or 1d.
+              {DURATION_FORMAT_REASON}
             </p>
           )}
           <DisabledReasonButton
             size="xs"
             variant="outline"
-            disabled={!logValid || logging}
-            reason={loggingReason}
+            disabled={stale || !logValid || logging}
+            reason={logReason}
             onClick={() => void submitLog()}
           >
             Log
@@ -1592,6 +1672,7 @@ export function JiraTimeTrackingSection({
             hasValue={originalSeconds > 0}
             pending={originalHold !== undefined}
             paused={originalHold?.paused ?? false}
+            stale={stale}
             onSet={(estimate) =>
               void setOriginal
                 .mutateAsync({ issueKey, estimate })
@@ -1605,6 +1686,7 @@ export function JiraTimeTrackingSection({
             hasValue={(tracking.remainingEstimateSeconds ?? 0) > 0}
             pending={remainingHold !== undefined}
             paused={remainingHold?.paused ?? false}
+            stale={stale}
             onSet={(estimate) =>
               void setRemaining
                 .mutateAsync({ issueKey, estimate })
@@ -1665,6 +1747,7 @@ function JiraEstimateInput({
   hasValue,
   pending,
   paused,
+  stale,
   onSet,
 }: {
   label: string;
@@ -1674,6 +1757,8 @@ function JiraEstimateInput({
   pending: boolean;
   /** The pending write is parked offline, from the same cache entry as `pending`. */
   paused: boolean;
+  /** `currentDisplay` belongs to a previously selected issue: the editor holds. */
+  stale: boolean;
   onSet: (estimate: string | null) => void;
 }) {
   // Local invalid flag so the warning renders while the field is focused (the
@@ -1687,7 +1772,13 @@ function JiraEstimateInput({
     setInvalid(false);
   }
 
+  const held = stale || pending;
+  const heldReason = stale
+    ? ISSUE_SWITCH_LOADING_REASON
+    : pendingWriteReason(paused, ACT_PENDING_REASON);
+
   function commit(raw: string) {
+    if (stale) return;
     const next = raw.trim();
     // No-op: unchanged from the current display — never fire a redundant PUT.
     if (next === currentDisplay.trim()) {
@@ -1705,31 +1796,38 @@ function JiraEstimateInput({
   return (
     <div className="space-y-1">
       <div className="flex items-center gap-1.5">
-        <Input
-          key={currentDisplay}
-          defaultValue={currentDisplay}
-          className="h-7"
-          placeholder={placeholder}
-          aria-label={label}
-          aria-invalid={invalid}
-          disabled={pending}
-          onChange={() => {
-            if (invalid) setInvalid(false);
-          }}
-          onBlur={(e) => commit(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") e.currentTarget.blur();
-          }}
-        />
+        {/* A disabled input swallows its own `title`, so the wrapper carries it. */}
+        <span
+          title={held ? heldReason : undefined}
+          className={cn("min-w-0 flex-1", held && "cursor-not-allowed")}
+        >
+          <Input
+            key={currentDisplay}
+            defaultValue={currentDisplay}
+            className="h-7"
+            placeholder={placeholder}
+            aria-label={label}
+            aria-invalid={invalid}
+            disabled={held}
+            onChange={() => {
+              if (invalid) setInvalid(false);
+            }}
+            onBlur={(e) => commit(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.currentTarget.blur();
+            }}
+          />
+        </span>
         {hasValue && (
           <DisabledReasonButton
             type="button"
             variant="ghost"
             size="xs"
             className="text-muted-foreground"
-            disabled={pending}
-            reason={pendingWriteReason(paused, ACT_PENDING_REASON)}
+            disabled={held}
+            reason={heldReason}
             onClick={() => {
+              if (stale) return;
               setInvalid(false);
               onSet(null);
             }}
@@ -1739,9 +1837,7 @@ function JiraEstimateInput({
         )}
       </div>
       {invalid && (
-        <p className="text-[11px] text-destructive">
-          Enter a Jira duration like 3h 30m or 1d.
-        </p>
+        <p className="text-[11px] text-destructive">{DURATION_FORMAT_REASON}</p>
       )}
     </div>
   );
@@ -2015,7 +2111,7 @@ export function JiraIssueView({
   }
 
   async function doTransition(direction: "close" | "reopen") {
-    if (refuseWhileOffline()) return;
+    if (detailsStale || refuseWhileOffline()) return;
     let result: JiraTransitionResult;
     try {
       result = await transition.mutateAsync({ issueKey, direction });
@@ -2120,6 +2216,7 @@ export function JiraIssueView({
                 // which mid-switch is the previous issue's — hold it shut until the
                 // selected issue is on screen. Its targets are already key-addressed.
                 heldReason={transitionReason}
+                stale={detailsStale}
                 transitionTo={transitionTo}
               />
             ) : (
@@ -2140,7 +2237,7 @@ export function JiraIssueView({
             stacks under the thread instead (see JiraIssueSidebar). */}
         <div
           className={cn(
-            "flex @max-2xl/jira-detail:flex-col @max-2xl/jira-detail:contents",
+            "flex @max-2xl/jira-detail:contents",
             DETAIL_BODY_MIN_CLASS,
           )}
         >
