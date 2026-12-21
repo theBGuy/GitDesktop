@@ -35,6 +35,7 @@ import {
   repoStatusOptions,
   useRewriteCommits,
 } from "@/lib/git/queries";
+import { commitRev } from "@/lib/git/ref-name";
 import type { RepoStatus, RewriteStep } from "@/lib/git/types";
 import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
 import { loadSettings } from "@/lib/settings/api";
@@ -146,7 +147,14 @@ export function useGenerateSquashMessage(
       // the batch run them alongside the commits and instructions reads.
       const [diff, commits, repoInstructions] = await Promise.all([
         aiExcludePatterns(repoPath, settings.aiIgnorePatterns).then((exclude) =>
-          gitBranchDiff(repoPath, base, head, 200_000, exclude),
+          // Both ends come from the log as commit ids (or `<id>^`), never names.
+          gitBranchDiff(
+            repoPath,
+            commitRev(base),
+            commitRev(head),
+            200_000,
+            exclude,
+          ),
         ),
         gitRecentCommits(repoPath, 10),
         readRepoInstructions(repoPath),

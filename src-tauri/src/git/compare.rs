@@ -31,14 +31,15 @@ fn validate_ref(name: &str) -> AppResult<()> {
 }
 
 /// `base`/`compare` for the surfaces whose callers name LOCAL BRANCHES (the Compare
-/// tab, local PRs, the changes panel's count) or pinned commit ids (review diffs):
-/// each local branch is read by its full ref, never a same-named tag, and a full id
-/// stays the object; remote-tracking refs and shas pass through. Not used by
-/// `git_branch_ahead`, which release notes also hand TAGS.
+/// tab, local PRs, the changes panel's count): each local branch is read by its full
+/// ref, never a same-named tag; remote-tracking refs and shas pass through. A caller
+/// holding a full commit id passes `<id>^{commit}`, which no ref name can match, so
+/// it passes through too. Not used by `git_branch_ahead`, which release notes also hand
+/// TAGS.
 async fn local_branch_revs(repo_path: &str, base: &str, compare: &str) -> (String, String) {
     (
-        crate::git::branches::pinned_or_branch_rev(repo_path, base).await,
-        crate::git::branches::pinned_or_branch_rev(repo_path, compare).await,
+        crate::git::branches::branch_first_rev(repo_path, base).await,
+        crate::git::branches::branch_first_rev(repo_path, compare).await,
     )
 }
 
@@ -399,7 +400,7 @@ pub(crate) fn refused_backslash_name(name: &str, windows: bool) -> Option<&'stat
     (windows && name.contains('\\')).then_some(REFS_DIFF_BACKSLASH_REFUSAL)
 }
 
-/// The most bytes [`refs_path_diff`]'s content read may pass as arguments, each
+/// The most bytes [`pinned_path_diff`]'s content read may pass as arguments, each
 /// counted by [`quoted_arg_bytes`]: CreateProcess caps a whole command line at 32,767
 /// UTF-16 units, which a UTF-8 byte count never undercounts, and the margin holds the
 /// program path and the runner's own `-c` pairs.
@@ -412,28 +413,29 @@ fn quoted_arg_bytes(arg: &str) -> usize {
     arg.len() + arg.bytes().filter(|&b| b == b'"' || b == b'\\').count() + 3
 }
 
+/// The one object id `rev` names, unpeeled, or `None` when it names none (an unknown
+/// name), several, or an excluded one (`^main`). git echoes a full id of its own width
+/// whether or not the object exists.
+async fn object_id(repo: &str, rev: &str) -> AppResult<Option<String>> {
+    let out = run_git_raw(
+        Some(repo),
+        &["rev-parse", "--verify", "--quiet", "--end-of-options", rev],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    let id = out.stdout_lossy().trim().to_string();
+    let one_id = out.code == 0 && !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit());
+    Ok(one_id.then_some(id))
+}
+
 /// Each of `revs` peeled to its commit id, one read each, or `None` when any names
 /// no commit (an unknown name, a tree).
 async fn commit_ids(repo: &str, revs: &[&str]) -> AppResult<Option<Vec<String>>> {
     let mut ids = Vec::with_capacity(revs.len());
     for rev in revs {
-        let peeled = format!("{rev}^{{commit}}");
-        let out = run_git_raw(
-            Some(repo),
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-                &peeled,
-            ],
-            DEFAULT_TIMEOUT,
-        )
-        .await?;
-        let id = out.stdout_lossy().trim().to_string();
-        if out.code != 0 || id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let Some(id) = object_id(repo, &format!("{rev}^{{commit}}")).await? else {
             return Ok(None);
-        }
+        };
         ids.push(id);
     }
     Ok(Some(ids))
@@ -441,7 +443,7 @@ async fn commit_ids(repo: &str, revs: &[&str]) -> AppResult<Option<Vec<String>>>
 
 #[cfg(test)]
 thread_local! {
-    /// Run once after [`refs_path_diff`]'s selection read on this thread, so a test
+    /// Run once after [`pinned_path_diff`]'s selection read on this thread, so a test
     /// can move a ref between its reads.
     static AFTER_SELECTION_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -465,32 +467,39 @@ fn run_after_endpoints_pinned() {
     }
 }
 
-/// The diff between `revs` of every changed path git selects for `path` (an already
-/// resolved request, taken as a literal pathspec), each rename paired with its other
-/// side; empty when git selects nothing. `revs` are single revisions, each peeled to
-/// its commit id first so the three reads see the same commits however a ref moves
-/// meanwhile; when one names no commit all are passed as given and git answers or
-/// fails as it would. A pathspec limits the diff before rename detection, so the
-/// selection and the pairs come from two listings, and the content read names the
-/// request plus each partner. `-M` pairs renames whatever `diff.renames` says. When
-/// [`path_diff_specs`] leaves any partner out, the content read takes `--no-renames`
-/// instead, so every rename in the answer renders unpaired rather than git pairing
-/// names over the narrowed set that the full listing did not pair. Callers refuse
+/// [`pinned_path_diff`] for `revs` as a caller spells them: single revisions, each
+/// pinned to the object id it names (a commit, tag or tree, unpeeled), so its reads see
+/// one snapshot however a ref moves meanwhile. A side that names no one id passes as
+/// given, alone, and git answers or fails in the caller's spelling. Callers refuse
 /// through [`refused_refs_diff_path`] first; on Windows a `path` holding a backslash
 /// returns [`REFS_DIFF_BACKSLASH_REFUSAL`] as an invalid argument before any read.
 pub(crate) async fn refs_path_diff(repo: &str, revs: &[&str], path: &str) -> AppResult<Vec<u8>> {
     if let Some(reason) = refused_backslash_name(path, cfg!(windows)) {
         return Err(AppError::InvalidArgument(reason.to_string()));
     }
-    let ids = commit_ids(repo, revs).await?;
-    let revs: Vec<&str> = match &ids {
-        Some(ids) => ids.iter().map(String::as_str).collect(),
-        None => revs.to_vec(),
-    };
+    let mut pinned = Vec::with_capacity(revs.len());
+    for &rev in revs {
+        let id = object_id(repo, rev).await?;
+        pinned.push(id.unwrap_or_else(|| rev.to_string()));
+    }
+    let pinned: Vec<&str> = pinned.iter().map(String::as_str).collect();
+    pinned_path_diff(repo, &pinned, path).await
+}
+
+/// The diff between `revs` (already pinned: three reads name them) of every changed
+/// path git selects for `path` (an already resolved request, taken as a literal
+/// pathspec), each rename paired with its other side; empty when git selects nothing. A
+/// pathspec limits the diff before rename detection, so the selection and the pairs
+/// come from two listings, and the content read names the request plus each partner.
+/// `-M` pairs renames whatever `diff.renames` says. When [`path_diff_specs`] leaves any
+/// partner out, the content read takes `--no-renames` instead, so every rename in the
+/// answer renders unpaired rather than git pairing names over the narrowed set that the
+/// full listing did not pair.
+async fn pinned_path_diff(repo: &str, revs: &[&str], path: &str) -> AppResult<Vec<u8>> {
     let spec = crate::git::pathspec::literal(path);
     // On Windows git reads a backslash in a pathspec as a separator and would select
-    // another path, so a backslash request is refused above and `path_diff_specs`
-    // leaves out a backslash-named partner or exclusion for the same reason.
+    // another path, so callers refuse a backslash request and `path_diff_specs` leaves
+    // out a backslash-named partner or exclusion for the same reason.
     let mut select = vec![
         "diff",
         "--no-ext-diff",
@@ -499,7 +508,7 @@ pub(crate) async fn refs_path_diff(repo: &str, revs: &[&str], path: &str) -> App
         "--name-only",
         "-z",
     ];
-    select.extend_from_slice(&revs);
+    select.extend_from_slice(revs);
     select.extend(["--", spec.as_str()]);
     let selection = run_git(Some(repo), &select, DEFAULT_TIMEOUT).await?.stdout;
     #[cfg(test)]
@@ -509,7 +518,7 @@ pub(crate) async fn refs_path_diff(repo: &str, revs: &[&str], path: &str) -> App
     }
     let mut listing_args = vec!["diff", "--no-ext-diff", "--relative", "--name-status"];
     listing_args.extend(["-z", "-M"]);
-    listing_args.extend_from_slice(&revs);
+    listing_args.extend_from_slice(revs);
     listing_args.push("--");
     let listing = run_git(Some(repo), &listing_args, DEFAULT_TIMEOUT)
         .await?
@@ -523,7 +532,7 @@ pub(crate) async fn refs_path_diff(repo: &str, revs: &[&str], path: &str) -> App
         "--no-renames",
         "--no-relative",
     ];
-    content.extend_from_slice(&revs);
+    content.extend_from_slice(revs);
     content.push("--");
     let fixed: usize = content.iter().map(|arg| quoted_arg_bytes(arg)).sum();
     let budget = CONTENT_ARGV_BUDGET_BYTES.saturating_sub(fixed);
@@ -574,7 +583,7 @@ fn names_under<'a, 'n>(sorted: &'a [&'n [u8]], folder: &[u8]) -> &'a [&'n [u8]] 
     &sorted[start..start + run]
 }
 
-/// The pathspecs of [`refs_path_diff`]'s content read, and whether every partner
+/// The pathspecs of [`pinned_path_diff`]'s content read, and whether every partner
 /// joined: `path`'s own literal spec, then for each rename with one side in
 /// `selection` (`--name-only -z` bytes) and the other not, that other side's literal
 /// spec (its partner), with an exclusion for every changed path of `listing` that
@@ -660,7 +669,7 @@ fn path_diff_specs(
 }
 
 /// With `path`, the delta is the answer for that file or folder, its renames paired
-/// with their other sides when [`refs_path_diff`] can include every partner (else
+/// with their other sides when [`pinned_path_diff`] can include every partner (else
 /// all come back unpaired), and `files` stays empty: no caller reads it on that route.
 #[tauri::command]
 pub async fn git_diff_between_refs(
@@ -723,7 +732,7 @@ pub async fn git_diff_between_refs(
     let cap = max_bytes.unwrap_or(1_000_000);
     if let Some(path) = path.as_deref() {
         // `diff A..B` is `diff A B`; the path reads take single revisions.
-        let stdout = refs_path_diff(&repo_path, &[from_id, to_id], path).await?;
+        let stdout = pinned_path_diff(&repo_path, &[from_id, to_id], path).await?;
         let (text, truncated) =
             truncate_at_char_boundary(String::from_utf8_lossy(&stdout).into_owned(), cap);
         return Ok(DeltaDiff {
@@ -1697,6 +1706,74 @@ mod tests {
         assert!(tips.is_empty(), "{tips:?}");
     }
 
+    /// What every surface behind `local_branch_revs` answers for one pair, read whole
+    /// before any assertion so a failure shows each surface's verdict.
+    #[derive(Debug, PartialEq)]
+    struct Surfaces {
+        ahead: Vec<String>,
+        behind: Vec<String>,
+        count: u32,
+        files: Vec<String>,
+        diff_files: usize,
+        /// The branch diff's count with an exclude pattern, which pins the range first.
+        filtered_diff_files: usize,
+        /// The added line of `f.txt` in the file diff.
+        added: String,
+        merge_base: String,
+        compare_rev: String,
+        /// `f.txt` read whole at `compare_rev`.
+        new_side: String,
+    }
+
+    async fn compare_surfaces(repo: &str, base: &str, compare: &str) -> Surfaces {
+        let args = || (repo.to_string(), base.to_string(), compare.to_string());
+        let subjects = |commits: Vec<CommitSummary>| commits.into_iter().map(|c| c.subject);
+        let (r, b, c) = args();
+        let cmp = git_compare_branches(r, b, c).await.unwrap();
+        let (r, b, c) = args();
+        let count = git_branch_ahead_count(r, b, c).await.unwrap();
+        let (r, b, c) = args();
+        let files = git_branch_diff_files(r, b, c).await.unwrap();
+        let (r, b, c) = args();
+        let diff = git_branch_diff(r, b, c, None, None).await.unwrap();
+        let (r, b, c) = args();
+        let exclude = Some(vec!["*.none".to_string()]);
+        let filtered = git_branch_diff(r, b, c, None, exclude).await.unwrap();
+        let (r, b, c) = args();
+        let file = git_branch_file_diff(r, b, c, "f.txt".into(), None)
+            .await
+            .unwrap();
+        let (r, b, c) = args();
+        let sides = git_merge_base(r, b, c).await.unwrap();
+        let new_side = run(repo, &["show", &format!("{}:f.txt", sides.compare_rev)]).await;
+        let added = file
+            .text
+            .lines()
+            .find(|l| l.starts_with('+') && !l.starts_with("+++"));
+        Surfaces {
+            ahead: subjects(cmp.ahead).collect(),
+            behind: subjects(cmp.behind).collect(),
+            count,
+            files: files.into_iter().map(|e| e.path).collect(),
+            diff_files: diff.files.len(),
+            filtered_diff_files: filtered.files.len(),
+            added: added.unwrap_or_default().to_string(),
+            merge_base: sides.merge_base,
+            compare_rev: sides.compare_rev,
+            new_side: new_side.trim().to_string(),
+        }
+    }
+
+    /// Commits `file` holding `text` on HEAD, answering the commit's id.
+    async fn commit_file(repo: &str, file: &str, text: &str, subject: &str) -> String {
+        let path = std::path::Path::new(repo).join(file);
+        std::fs::write(path, format!("{text}\n")).unwrap();
+        run(repo, &["add", "-A"]).await;
+        run(repo, &["commit", "-qm", subject]).await;
+        let id = run(repo, &["rev-parse", "HEAD"]).await;
+        id.trim().to_string()
+    }
+
     /// The Compare surfaces read the BRANCH a row names, never a same-named tag: the
     /// fixture's `feature` forks off `base` with one commit, while a TAG `feature`
     /// sits on base's own tip, so a bare name compares base against itself.
@@ -1721,58 +1798,85 @@ mod tests {
         run(&repo, &["add", "-A"]).await;
         run(&repo, &["commit", "-qm", "base work"]).await;
         run(&repo, &["tag", "feature"]).await;
-        let (b, f) = (base.clone(), "feature".to_string());
 
-        // Every surface is read before any assertion, so one run shows each verdict.
-        let cmp = git_compare_branches(repo.clone(), b.clone(), f.clone())
-            .await
-            .unwrap();
-        let count = git_branch_ahead_count(repo.clone(), b.clone(), f.clone())
-            .await
-            .unwrap();
-        let files: Vec<String> = git_branch_diff_files(repo.clone(), b.clone(), f.clone())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|e| e.path)
-            .collect();
-        let diff = git_branch_diff(repo.clone(), b.clone(), f.clone(), None, None)
-            .await
-            .unwrap();
-        let file = git_branch_file_diff(repo.clone(), b.clone(), f.clone(), "f.txt".into(), None)
-            .await
-            .unwrap();
-        let sides = git_merge_base(repo.clone(), b.clone(), f.clone())
-            .await
-            .unwrap();
         assert_eq!(
-            (
-                (cmp.ahead.len(), cmp.behind.len()),
-                count,
-                files,
-                diff.files.len(),
-                file.text.contains("+feature"),
-                sides.merge_base == fork,
-            ),
-            ((1, 1), 1, vec!["f.txt".to_string()], 1, true, true)
-        );
-
-        // The new side's whole-file reads go through `compare_rev`: it reaches the
-        // branch's file, where git reading the bare name finds the tag (no f.txt).
-        assert_eq!(sides.compare_rev, "refs/heads/feature");
-        let show = |rev: &str| {
-            let (repo, spec) = (repo.clone(), format!("{rev}:f.txt"));
-            async move {
-                run_git_raw(Some(&repo), &["show", &spec], TEST_GIT_HANG_GUARD)
-                    .await
-                    .unwrap()
-                    .code
+            compare_surfaces(&repo, &base, "feature").await,
+            Surfaces {
+                ahead: vec!["feature work".into()],
+                behind: vec!["base work".into()],
+                count: 1,
+                files: vec!["f.txt".into()],
+                diff_files: 1,
+                filtered_diff_files: 1,
+                added: "+feature".into(),
+                merge_base: fork,
+                compare_rev: "refs/heads/feature".into(),
+                new_side: "feature".into(),
             }
-        };
-        assert_eq!(
-            (show(&sides.compare_rev).await, show("feature").await == 0),
-            (0, false)
         );
+        // The new side is read at `compare_rev` because git reading the bare name finds
+        // the tag, which holds no f.txt.
+        let bare = run_git_raw(Some(&repo), &["show", "feature:f.txt"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(bare.code, 0);
+    }
+
+    /// A branch and a tag named with another commit's full id: the bare name is the
+    /// branch on every surface, and `<id>^{commit}` is the commit the id belongs to.
+    /// The branch forks off `main` one commit later than that commit's line does and
+    /// the tag sits on `main`'s tip, so every value differs between the readings.
+    #[tokio::test]
+    async fn compare_surfaces_read_a_full_id_named_branch_or_the_commit_it_spells() {
+        let (_base, repo) = seed_repo("compare-full-id").await;
+        run(&repo, &["checkout", "-qb", "main"]).await;
+        let seed = commit_file(&repo, "m.txt", "m1", "seed").await;
+        let second = commit_file(&repo, "m.txt", "m2", "second").await;
+        commit_file(&repo, "m.txt", "m3", "third").await;
+        run(&repo, &["checkout", "-qb", "line", &seed]).await;
+        commit_file(&repo, "f.txt", "pinned", "pinned f").await;
+        let id = commit_file(&repo, "p.txt", "p", "pinned p").await;
+        run(&repo, &["checkout", "-qb", &id, &second]).await;
+        let full_ref = run(&repo, &["symbolic-ref", "HEAD"]).await;
+        commit_file(&repo, "f.txt", "branch", "branch f").await;
+        run(&repo, &["tag", &id, "main"]).await;
+
+        assert_eq!(
+            compare_surfaces(&repo, "main", &id).await,
+            Surfaces {
+                ahead: vec!["branch f".into()],
+                behind: vec!["third".into()],
+                count: 1,
+                files: vec!["f.txt".into()],
+                diff_files: 1,
+                filtered_diff_files: 1,
+                added: "+branch".into(),
+                merge_base: second,
+                compare_rev: full_ref.trim().into(),
+                new_side: "branch".into(),
+            }
+        );
+        let pinned = format!("{id}^{{commit}}");
+        assert_eq!(
+            compare_surfaces(&repo, "main", &pinned).await,
+            Surfaces {
+                ahead: vec!["pinned p".into(), "pinned f".into()],
+                behind: vec!["third".into(), "second".into()],
+                count: 2,
+                files: vec!["f.txt".into(), "p.txt".into()],
+                diff_files: 2,
+                filtered_diff_files: 2,
+                added: "+pinned".into(),
+                merge_base: seed,
+                compare_rev: pinned.clone(),
+                new_side: "pinned".into(),
+            }
+        );
+        // The base side reads the same way: what `main` holds beyond each.
+        for (base, count) in [(&id, 1), (&pinned, 2)] {
+            let ahead = branch_ahead_count_core(&repo, base, "main").await.unwrap();
+            assert_eq!(ahead, count, "{base}");
+        }
     }
 
     /// The wire shape the TS `CompareSides` mirror reads.
@@ -3381,37 +3485,87 @@ mod tests {
         }
     }
 
-    /// The three reads take the commit ids the revisions named at the start: a ref
-    /// moved after the selection read leaves the answer at the old commit. Control:
-    /// passing the revisions as given reads the moved ref's content.
-    #[tokio::test]
-    async fn refs_path_diff_reads_one_pair_of_commits() {
-        let (tmp, repo) = range_repo("gd-refs-pinned-").await;
+    /// [`range_repo`] with a commit on top of `feat` whose `a.txt` reads `moved`: the
+    /// loose `feat` ref a hook can move, and that commit's id.
+    async fn movable_feat(prefix: &str) -> (tempfile::TempDir, String, std::path::PathBuf, String) {
+        let (tmp, repo) = range_repo(prefix).await;
         run(&repo, &["checkout", "-q", "feat"]).await;
         std::fs::write(tmp.path().join("a.txt"), "moved\n").unwrap();
         run(&repo, &["commit", "-qam", "next"]).await;
         let next = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
         run(&repo, &["reset", "-q", "--hard", "HEAD~1"]).await;
         run(&repo, &["checkout", "-q", "main"]).await;
-        let feat_ref = tmp
-            .path()
-            .join(".git")
-            .join("refs")
-            .join("heads")
-            .join("feat");
+        let feat_ref = tmp.path().join(".git/refs/heads/feat");
         assert!(feat_ref.is_file(), "a loose ref to move");
-        let moved_to = format!("{next}\n");
+        (tmp, repo, feat_ref, next)
+    }
+
+    /// Points the loose ref file at `id` right after the next selection read.
+    fn move_after_selection(ref_file: &std::path::Path, id: &str) {
+        let (file, id) = (ref_file.to_path_buf(), format!("{id}\n"));
         AFTER_SELECTION_READ.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move || {
-                std::fs::write(&feat_ref, moved_to).unwrap();
-            }));
+            *slot.borrow_mut() = Some(Box::new(move || std::fs::write(&file, id).unwrap()));
         });
+    }
+
+    /// The three reads take the ids the revisions named at the start: a ref moved after
+    /// the selection read leaves the answer at the old commit.
+    #[tokio::test]
+    async fn refs_path_diff_reads_one_pair_of_commits() {
+        let (_tmp, repo, feat_ref, next) = movable_feat("gd-refs-pinned-").await;
+        move_after_selection(&feat_ref, &next);
         let out = refs_path_diff(&repo, &[MAIN, FEAT], "a.txt").await.unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("+a2\n"), "{text}");
         assert!(!text.contains("+moved\n"), "{text}");
         let moved = run(&repo, &["rev-parse", FEAT]).await;
         assert_eq!(moved.trim(), next, "the hook moved the ref");
+    }
+
+    /// Each side is pinned on its own: `feat` stays at its first commit beside a tree
+    /// id, an annotated tag (pinned unpeeled) and `^main`, which git's diff takes though
+    /// it names no one id, whichever side it is.
+    #[tokio::test]
+    async fn refs_path_diff_pins_each_side_on_its_own() {
+        let (_tmp, repo, feat_ref, next) = movable_feat("gd-refs-tree-").await;
+        let feat_tip = run(&repo, &["rev-parse", FEAT]).await;
+        let tree = run(&repo, &["rev-parse", &format!("{MAIN}^{{tree}}")]).await;
+        run(&repo, &["tag", "-a", "ann", "-m", "ann", MAIN]).await;
+        let excluded = format!("^{MAIN}");
+        let (to_feat, from_feat) = (["-a1\n", "+a2\n"], ["-a2\n", "+a1\n"]);
+        for (revs, want) in [
+            ([tree.trim(), FEAT], to_feat),
+            ([FEAT, tree.trim()], from_feat),
+            (["ann", FEAT], to_feat),
+            ([FEAT, "ann"], from_feat),
+            ([excluded.as_str(), FEAT], to_feat),
+            ([FEAT, excluded.as_str()], to_feat),
+        ] {
+            move_after_selection(&feat_ref, &next);
+            let out = refs_path_diff(&repo, &revs, "a.txt").await.unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(!text.contains("moved\n"), "{revs:?}: {text}");
+            for line in want {
+                assert!(text.contains(line), "{revs:?}: {line:?} in {text}");
+            }
+            let moved = run(&repo, &["rev-parse", FEAT]).await;
+            assert_eq!(moved.trim(), next, "{revs:?}: the hook moved the ref");
+            std::fs::write(&feat_ref, &feat_tip).unwrap();
+        }
+    }
+
+    /// A side that names nothing answers git's own refusal of the caller's spelling.
+    #[tokio::test]
+    async fn refs_path_diff_fails_as_git_does_on_an_unknown_side() {
+        let (_tmp, repo) = range_repo("gd-refs-unknown-").await;
+        for revs in [["no-such-rev", FEAT], [FEAT, "no-such-rev"]] {
+            let answer = refs_path_diff(&repo, &revs, "a.txt").await;
+            assert!(
+                matches!(&answer, Err(AppError::Git { code: 128, stderr })
+                    if stderr.contains("bad revision 'no-such-rev'")),
+                "{revs:?}: {answer:?}"
+            );
+        }
     }
 
     /// When a partner is left out (here past the budget), the content read pairs no
@@ -3886,10 +4040,14 @@ mod tests {
         assert_eq!(files.len(), 3);
     }
 
+    /// The reads name the endpoints' commit ids, so the file sits at that range.
     #[tokio::test]
     async fn diff_between_refs_reads_a_range_named_like_a_file() {
-        let (_tmp, repo) = range_repo("gd-sep-between-").await;
-        let range = format!("{MAIN}..{FEAT}");
+        let (tmp, repo) = range_repo("gd-sep-between-").await;
+        let main_id = run(&repo, &["rev-parse", MAIN]).await;
+        let feat_id = run(&repo, &["rev-parse", FEAT]).await;
+        let range = format!("{}..{}", main_id.trim(), feat_id.trim());
+        std::fs::write(tmp.path().join(&range), "planted\n").unwrap();
         assert_ambiguous(&repo, &["diff", "--no-ext-diff", "--no-color", &range]).await;
         assert_ambiguous(&repo, &["diff", "--numstat", "-z", &range]).await;
         let d = git_diff_between_refs(repo.clone(), MAIN.into(), FEAT.into(), None, None)
@@ -3943,18 +4101,6 @@ mod tests {
             assert_eq!(d.files.len(), want_files, "{path:?}");
             std::fs::write(&feat_ref, &feat_tip).unwrap();
         }
-    }
-
-    /// A full commit id that also names a branch and a tag elsewhere is the commit for
-    /// the pinned reads review diffs send. Control: the branch-first read counts the
-    /// branch, which holds nothing `main` lacks.
-    #[tokio::test]
-    async fn ahead_count_keeps_a_full_id_named_like_a_branch() {
-        let (_tmp, repo) = range_repo("gd-between-full-id-").await;
-        let id = run(&repo, &["rev-parse", FEAT]).await.trim().to_string();
-        run(&repo, &["branch", &id, MAIN]).await;
-        run(&repo, &["tag", &id, MAIN]).await;
-        assert_eq!(branch_ahead_count_core(&repo, MAIN, &id).await.unwrap(), 1);
     }
 
     /// `git log` reads a range that is also a path without a separator (measured, git

@@ -114,6 +114,14 @@ async function startGenerate(user: ReturnType<typeof userEvent.setup>) {
   await waitFor(() => expect(generate).toBeEnabled());
   await user.click(generate);
   await waitFor(() => expect(feeds).toHaveLength(1));
+  // The commit against its parent, both pinned as commits.
+  expect(gitBranchDiff).toHaveBeenLastCalledWith(
+    "/repo",
+    `${SECOND.hash}^^{commit}`,
+    `${SECOND.hash}^{commit}`,
+    200_000,
+    [],
+  );
 }
 
 const messageOf = (subject: string) =>

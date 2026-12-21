@@ -2221,16 +2221,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   call, the tool layer refuses its resolved name again when resolving changed
   it, then always asks the Windows backslash rule of the resolved name
   (below), and reads once.
-  `refs_path_diff` (in the same file, behind the MCP tool and the
-  `git_diff_between_refs` command) takes the resolved path and single
-  revisions, peels each revision to its commit id first (`commit_ids`, one
-  `rev-parse` each; when one names no commit, all pass as given), so its reads
-  see the same commits however a ref moves, and then runs up to three reads,
-  each ending its revisions with `--`: a selection listing that asks git which
-  changed paths the literal pathspec selects (an empty one ends the call
-  there, after the id reads and this read), a full `--name-status -z -M`
-  listing for the rename pairs (a pathspec limits the diff before rename
-  detection, so one read can't do both), and the content read over
+  Both routes read through `pinned_path_diff` (same file) with the resolved
+  path and revisions already pinned, so its reads see one snapshot of each
+  side however a ref moves meanwhile. `refs_path_diff`, the MCP tool's entry,
+  pins each side to the object id it names (one `rev-parse` each; a side that
+  names none passes as given); the `git_diff_between_refs` command hands over
+  the commit ids it peeled, and answers `missing` when a side names no
+  commit. It runs up to three reads, each ending its revisions with `--`: a
+  selection listing that asks git which changed paths the literal pathspec
+  selects (an empty one ends the call there, after the pinning reads and this
+  one), a full `--name-status -z -M` listing for the rename pairs (a pathspec
+  limits the diff before rename detection, so one read can't do both), and
+  the content read over
   `path_diff_specs`: the request's own pathspec, the out-of-selection side of
   each rename it touches (its partner), and an `:(exclude,literal)` spec for
   every other changed path under a partner, one neither selected nor a
@@ -2502,10 +2504,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   range, a `^{commit}` peel, a rev-taking argv, a `fetch` refspec source) bare:
   gitrevisions resolves a same-named tag first. Resolve it via
   `git::branches::branch_first_rev` (once per side for a pair; inside
-  compare.rs, `local_branch_revs`, whose `pinned_or_branch_rev` keeps a full
-  commit id the object for review diffs' pinned ids) or read the tip sha via
-  `git::branches::branch_tip_sha`; frontend composes pass `refs/heads/…` /
-  `refs/remotes/…` as the rev and keep the short name for display.
+  compare.rs, `local_branch_revs`) or read the tip sha via
+  `git::branches::branch_tip_sha`. A caller holding a FULL commit id passes
+  `<id>^{commit}` (on the frontend, `commitRev` in
+  `src/lib/git/ref-name.ts`): no ref name can match it, so it passes through
+  as that commit, while a short id can still read a same-named tag. Frontend
+  composes pass `refs/heads/…` / `refs/remotes/…` as the rev and keep the
+  short name for display.
   `<branch>@{upstream}` stays bare — git looks that name up as a branch and
   refuses the `refs/heads/` spelling (measured, git 2.51.1)
   (guard: check-rust-invariants check G).
