@@ -67,7 +67,10 @@ import {
   useFoldHidden,
 } from "@/components/use-file-list-tree";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
-import { CommitsList } from "@/features/conversations/CommitsList";
+import {
+  CommitsList,
+  useCommitRowLanding,
+} from "@/features/conversations/CommitsList";
 import {
   DegradedListNotice,
   useRetryFocusRescue,
@@ -3410,6 +3413,14 @@ export function RemotePrView({
     setSelectedCommitOid(null);
     closePerPrDialogs();
   }
+  // A stale oid (a refetch dropped the commit) shows the list, as below.
+  const commitDrilled =
+    selectedCommitOid !== null &&
+    (pr?.commits.some((c) => c.oid === selectedCommitOid) ?? false);
+  const commitLanding = useCommitRowLanding(
+    hold.shownKey,
+    section === "commits" && !commitDrilled,
+  );
   const openPathRef = useRef<string | null>(null);
   const orderedPrFiles = useFileListOrder(pr?.files ?? []);
   const prFoldHidden = useFoldHidden(
@@ -5818,7 +5829,10 @@ export function RemotePrView({
                   repoPath={repoPath}
                   number={shownNumber}
                   commit={selectedCommit}
-                  onBack={() => setSelectedCommitOid(null)}
+                  onBack={() => {
+                    commitLanding.leave(selectedCommit.oid);
+                    setSelectedCommitOid(null);
+                  }}
                   canCommentCommits={canCommentCommits}
                   remoteLabel={remoteLabel}
                   provider={providerKey}
@@ -5852,6 +5866,7 @@ export function RemotePrView({
                   }))}
                   onSelect={setSelectedCommitOid}
                   selectedId={selectedCommitOid}
+                  listRef={commitLanding.listRef}
                 />
               </>
             );

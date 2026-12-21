@@ -1,6 +1,7 @@
 // Previous reviews, trim: Cancel and any row header ask before an edited trim is
 // discarded, the trim holds from the press of its save to the settle, and a
-// Cancel close lands focus on the row's "Trim before re-running".
+// Cancel close lands focus on the row's "Trim before re-running". Deleting a
+// row asks first, and a confirmed delete lands focus as the instant one did.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -10,23 +11,35 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { ReviewHistory } from "@/features/pulls/ReviewHistory";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import {
+  deleteReview,
   type PersistedReview,
   updateReviewText,
 } from "@/lib/pulls/reviews-history";
 import { useConfirm } from "@/lib/stores/confirm";
 import { unmockedCommands } from "./setup";
 
-const state = vi.hoisted(() => ({ done: [] as PersistedReview[] }));
+const state = vi.hoisted(() => ({
+  done: [] as PersistedReview[],
+  partials: [] as PersistedReview[],
+}));
 
 vi.mock("@/lib/pulls/reviews-history", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/reviews-history")>()),
   listReviews: vi.fn(async () => state.done),
-  listPartialReviews: vi.fn(async () => []),
+  listPartialReviews: vi.fn(async () => state.partials),
   updateReviewText: vi.fn(),
   deleteReview: vi.fn(async () => undefined),
   clearReviewsFor: vi.fn(async () => undefined),
@@ -90,6 +103,12 @@ const realAsk = useConfirm.getState().ask;
 beforeEach(() => {
   useConfirm.setState({ request: null, requestHold: null, ask: realAsk });
   state.done = [rec("r1", 1_700_000_200_000), rec("r2", 1_700_000_100_000)];
+  state.partials = [];
+  vi.mocked(deleteReview).mockReset();
+  vi.mocked(deleteReview).mockImplementation(async (_repo, id) => {
+    state.done = state.done.filter((r) => r.id !== id);
+    state.partials = state.partials.filter((r) => r.id !== id);
+  });
   vi.mocked(updateReviewText).mockReset();
   vi.mocked(updateReviewText).mockImplementation(async (_repo, id, text) => {
     state.done = state.done.map((r) => (r.id === id ? { ...r, text } : r));
@@ -298,5 +317,175 @@ describe("trim", () => {
     expect(box()).toHaveValue("Findings of r1. extra");
     await user.click(cancelButton());
     expect(await promptTakesFocus()).toHaveTextContent(BODY);
+  });
+});
+
+// jsdom lays nothing out: the panel's scroller is a 256 px box over 3000 px of
+// content, the edit block sits at content offset 400 and is 212 px tall, and
+// its box, 160 px of it, at the block's top.
+describe("trim reveal", () => {
+  const VIEW = 256;
+  const FORM = { at: 400, height: 212 };
+  const BOX = { at: 400, height: 160 };
+  let scroller: HTMLElement | null = null;
+
+  beforeEach(() => {
+    const real = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        if (this === scroller)
+          return DOMRect.fromRect({ x: 0, y: 0, width: 400, height: VIEW });
+        let shape: { at: number; height: number } | null = null;
+        if (this.matches("[data-trim-form]")) shape = FORM;
+        if (this.matches("[data-trim-form] textarea")) shape = BOX;
+        if (shape === null || scroller === null) return real.call(this);
+        return DOMRect.fromRect({
+          x: 0,
+          y: shape.at - scroller.scrollTop,
+          width: 300,
+          height: shape.height,
+        });
+      },
+    );
+  });
+  afterEach(() => {
+    scroller = null;
+    vi.restoreAllMocks();
+  });
+
+  async function mountInScroller(user: ReturnType<typeof userEvent.setup>) {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <div data-testid="scroller" style={{ overflowY: "auto" }}>
+          <ReviewHistory
+            repoPath={REPO}
+            lens="origin"
+            prKind="remote"
+            prRef="7"
+          />
+        </div>
+        <ConfirmDialogHost />
+      </QueryClientProvider>,
+    );
+    const el = screen.getByTestId("scroller");
+    for (const [key, value] of Object.entries({
+      clientHeight: VIEW,
+      scrollHeight: 3000,
+      clientTop: 0,
+    }))
+      Object.defineProperty(el, key, { value, configurable: true });
+    Object.defineProperty(el, "scrollTop", {
+      value: 0,
+      writable: true,
+      configurable: true,
+    });
+    scroller = el;
+    await user.click(
+      await screen.findByRole("button", { name: /Previous reviews/ }),
+    );
+    return el;
+  }
+
+  /** The edit block's bottom inside the scroller's visible box. */
+  const formBottom = (el: HTMLElement) => FORM.at + FORM.height - el.scrollTop;
+
+  it("opening Trim shows the whole edit block, Save row included", async () => {
+    const user = userEvent.setup();
+    const el = await mountInScroller(user);
+    await user.click(header("r1"));
+    await user.click(trimButton());
+    await waitFor(() => expect(document.activeElement).toBe(box()));
+    expect(formBottom(el)).toBeLessThanOrEqual(VIEW);
+    expect(FORM.at - el.scrollTop).toBeGreaterThanOrEqual(0);
+  });
+
+  it("typing in the box never scrolls the block back after the user moved", async () => {
+    const user = userEvent.setup();
+    const el = await mountInScroller(user);
+    await user.click(header("r1"));
+    await user.click(trimButton());
+    await waitFor(() => expect(formBottom(el)).toBeLessThanOrEqual(VIEW));
+    el.scrollTop = 100;
+    await user.type(box() as HTMLElement, "x");
+    expect(box()).toHaveValue("Findings of r1.x");
+    expect(el.scrollTop).toBe(100);
+  });
+});
+
+describe("delete", () => {
+  const PARTIAL_LABEL = "Delete this kept partial output from history";
+  const REVIEW_LABEL = "Delete this review from history";
+  const ROWS = {
+    review: { id: "r1", label: REVIEW_LABEL },
+    partial: { id: "p1", label: PARTIAL_LABEL },
+  };
+
+  beforeEach(() => {
+    // Listed between the two reviews, so either delete has a next row.
+    state.partials = [{ ...rec("p1", 1_700_000_150_000), phase: "error" }];
+  });
+
+  const trashOf = (id: string, label: string) => {
+    const button = document
+      .querySelector(`[data-row="${id}"]`)
+      ?.closest('[role="listitem"]')
+      ?.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
+    if (!button) throw new Error(`no delete button on ${id}`);
+    return button;
+  };
+  /** The control's assertion: nothing is deleted while the prompt is up. */
+  const nothingDeleted = () => vi.mocked(deleteReview).mock.calls.length === 0;
+
+  it.each(Object.entries(ROWS))(
+    "a %s row asks first; Cancel deletes nothing and returns focus to its trash",
+    async (_kind, { id, label }) => {
+      const user = userEvent.setup();
+      await mount(user);
+      await user.click(trashOf(id, label));
+      const dialog = await screen.findByRole("dialog", { name: `${label}?` });
+      expect(dialog).toHaveTextContent("This can't be undone.");
+      expect(nothingDeleted()).toBe(true);
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: `${label}?` })).toBeNull(),
+      );
+      await waitFor(() =>
+        expect(document.activeElement).toBe(trashOf(id, label)),
+      );
+      expect(nothingDeleted()).toBe(true);
+      expect(document.querySelector(`[data-row="${id}"]`)).not.toBeNull();
+    },
+  );
+
+  it.each(Object.entries(ROWS))(
+    "a %s row is deleted only on Delete, and focus lands on the next row",
+    async (_kind, { id, label }) => {
+      const user = userEvent.setup();
+      await mount(user);
+      await user.click(trashOf(id, label));
+      await screen.findByRole("dialog", { name: `${label}?` });
+      expect(nothingDeleted()).toBe(true);
+      await user.click(screen.getByRole("button", { name: "Delete" }));
+      await waitFor(() =>
+        expect(document.querySelector(`[data-row="${id}"]`)).toBeNull(),
+      );
+      expect(deleteReview).toHaveBeenCalledWith(REPO, id);
+      // r1 sits above p1, and p1 above r2: the row below takes focus.
+      const next = id === "r1" ? "p1" : "r2";
+      await waitFor(() => expect(document.activeElement).toBe(header(next)));
+    },
+  );
+
+  it("control: with the prompt bypassed, the press deletes at once", async () => {
+    useConfirm.setState({ ask: async () => true });
+    const user = userEvent.setup();
+    await mount(user);
+    await user.click(trashOf("r1", REVIEW_LABEL));
+    await waitFor(() => expect(nothingDeleted()).toBe(false));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(header("p1")));
   });
 });

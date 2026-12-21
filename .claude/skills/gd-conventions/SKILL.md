@@ -2725,7 +2725,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   column per shown entity through `resetDetailColumn`
   (`src/lib/detail-column.ts`), never a bare `scrollTop = 0`: a child's
   landing runs before the parent's reset, and the helper keeps the focused
-  descendant it placed in view by moving the column alone.
+  descendant it placed in view by moving the column alone. A short pane drops
+  an inner scroller's cap so the pane scrolls as one (the AI review panel's
+  header, saved review and output; it never hides content), keyed on the
+  pane's own height, whatever the window size or zoom: the pane's body carries
+  `SHORT_PANE_HOST_CLASS` (same module; its height comes from flex, never its
+  content) and its descendants take `short-pane:` utilities, a variant defined
+  once in `src/App.css` that applies while that `pane` container is under
+  40rem tall. A focus landing focuses with `preventScroll` and then reveals
+  itself through every scroll host above it with `revealFocusLanding`
+  (`src/components/confirm-swap-focus.tsx`), so it never lands out of view;
+  Back from a PR commit drill-in lands on the commit's row through
+  `useCommitRowLanding` (`src/features/conversations/CommitsList.tsx`).
 
 ## Rust / Tauri conventions
 

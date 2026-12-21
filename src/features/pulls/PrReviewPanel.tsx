@@ -56,7 +56,10 @@ import {
 } from "@/lib/ai/types";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
-import { DETAIL_BODY_MIN_CLASS } from "@/lib/detail-column";
+import {
+  DETAIL_BODY_MIN_CLASS,
+  SHORT_PANE_HOST_CLASS,
+} from "@/lib/detail-column";
 import { useForgeStatus } from "@/lib/git/queries";
 import { quickTransition } from "@/lib/motion";
 import {
@@ -560,30 +563,36 @@ export function PrReviewPanel({
       ref={find.paneRef}
       tabIndex={-1}
       onKeyDown={find.onPaneKeyDown}
-      className={cn("flex flex-col outline-none", DETAIL_BODY_MIN_CLASS)}
+      className={cn(
+        "flex flex-col outline-none",
+        DETAIL_BODY_MIN_CLASS,
+        SHORT_PANE_HOST_CLASS,
+      )}
     >
       {find.bar}
 
       {/* One find root over the header and the output, so an expanded saved review
           is searched before the live one; the bar's row stays outside it, so its own
-          count text never queues a re-count. It scrolls only when the column is shorter
-          than the header's and the output's min-h-24 floors together; pb-2 is the 8px
-          bottom slack every scroller holding a Switch keeps. */}
+          count text never queues a re-count. It scrolls when the column is shorter than
+          the header's and the output's min-h-24 floors together, and in a short pane
+          it is the panel's only scroller; pb-2 is the 8px bottom slack every scroller
+          holding a Switch keeps. */}
       <div
         ref={find.rootRef}
         className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-2"
       >
         {/* The header shrinks and scrolls down to its min-h-24 floor before the output
             gives up its own, so growable content (banners, an expanded saved review)
-            never pushes past the panel. Also ReviewHistory's confirm-swap
-            host: a clear or last delete takes the whole disclosure along, so
-            focus lands on the provider picker (its Enter only opens a menu,
-            never a run), else here. */}
+            never pushes past the panel; a short pane keeps it whole and the find root
+            scrolls instead, since nested scrollers leave too little to read. Also
+            ReviewHistory's confirm-swap host: a clear or last delete takes the whole
+            disclosure along, so focus lands on the provider picker (its Enter only
+            opens a menu, never a run), else here. */}
         <div
           ref={hostRef}
           data-confirm-host
           tabIndex={-1}
-          className="min-h-24 space-y-2 overflow-y-auto border-b p-3 outline-none"
+          className="min-h-24 space-y-2 overflow-y-auto border-b p-3 outline-none short-pane:shrink-0 short-pane:overflow-visible"
         >
           {/* DOM capture, not Base UI event props. Pointer-down is load-bearing:
               WebKit doesn't focus buttons on click, and the Select moves focus into
@@ -1026,8 +1035,9 @@ export function PrReviewPanel({
         {/* ph-no-capture: AI review output quotes the user's code — block from replay.
             overflow-hidden contains the content's natural height (vendored Root is
             `relative`-only) so long review output can't leak a window scrollbar. The
-            min-h-24 floor keeps a few lines of output in view however tall the header. */}
-        <ScrollArea className="ph-no-capture min-h-24 flex-1 overflow-hidden">
+            min-h-24 floor keeps a few lines of output in view however tall the header;
+            a short pane gives it its natural height, so the find root scrolls it. */}
+        <ScrollArea className="ph-no-capture min-h-24 flex-1 overflow-hidden short-pane:flex-none">
           <div className="p-4">
             {deltaState &&
               DELTA_NOTE[deltaState] &&

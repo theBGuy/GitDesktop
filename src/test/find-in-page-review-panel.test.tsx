@@ -40,6 +40,7 @@ import {
 } from "@/lib/pulls/reviews-history";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useConfirm } from "@/lib/stores/confirm";
 import {
   type ReviewContext,
   type ReviewPhase,
@@ -668,7 +669,14 @@ describe("find over saved reviews in the review panel", () => {
       '[aria-label="Delete this review from history"]',
     );
     if (!trash) throw new Error("no delete button");
-    await userEvent.setup().click(trash);
+    // The delete asks first; no prompt host here, so the answer is Delete.
+    const ask = useConfirm.getState().ask;
+    useConfirm.setState({ ask: async () => true });
+    try {
+      await userEvent.setup().click(trash);
+    } finally {
+      useConfirm.setState({ ask });
+    }
     await waitFor(() => expect(bar()).toBeNull());
     expect(available()).toBe(false);
     await waitFor(() => {

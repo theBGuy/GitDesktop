@@ -8,6 +8,12 @@ export const DETAIL_SCROLL_CLASS =
  *  header, on a zero basis so a long body never sizes itself to its content. */
 export const DETAIL_BODY_MIN_CLASS = "min-h-64 flex-1";
 
+/** Makes a body the `pane` size container its `short-pane:` utilities query, so
+ *  they apply while it is under 40rem tall. Its height must come from its parent
+ *  (flex, a fixed size), never its content: size containment zeroes that. */
+export const SHORT_PANE_HOST_CLASS =
+  "[container-type:size] [container-name:pane]";
+
 /** Overflow values that clip a box on an axis: find-dom's `inView` clip set,
  *  restated because lib can't import from a feature. */
 const CLIPS = /^(hidden|clip|auto|scroll|overlay)$/;

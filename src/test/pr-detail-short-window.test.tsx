@@ -720,7 +720,35 @@ describe("the remote pull request view on a short window", () => {
       act(() => onlineManager.setOnline(true));
     }
   }, 30_000);
+
+  it("lands Back from a commit on that commit's row in the list", async () => {
+    vi.mocked(forgePrView).mockImplementation(async (_repo, number) => {
+      const pr = remotePr(number);
+      return {
+        ...pr,
+        commits: [
+          ...pr.commits,
+          { ...pr.commits[0], oid: SECOND, headline: "Fix a typo" },
+        ],
+      };
+    });
+    const user = userEvent.setup();
+    selectRemote(7);
+    render(remoteView(client(), 7));
+    const header = await remoteHeader(7);
+    const commits = sectionButtons(header).find((l) => /^Commits/.test(l));
+    await user.click(sectionButton(header, commits as string));
+    await user.click(await screen.findByRole("button", { name: /Fix a typo/ }));
+    await user.click(
+      await screen.findByRole("button", { name: "Back to commits" }),
+    );
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute("data-row")).toBe(SECOND),
+    );
+  }, 30_000);
 });
+
+const SECOND = "fedcba9876543210fedcba9876543210fedcba98";
 
 function localView(c: QueryClient, id: string, shown = true): ReactNode {
   return (
@@ -1063,6 +1091,52 @@ describe("the local pull request view on a short window", () => {
     expect(next.scrollTop).toBe(0);
     expect(document.activeElement).toBe(
       screen.getByRole("group", { name: "Pull request" }),
+    );
+  }, 30_000);
+
+  it("lands Back from a local commit on its row, or the first row once it left the list", async () => {
+    const ahead = (subjects: [string, string][]) => ({
+      ahead: subjects.map(([hash, subject]) => ({
+        hash,
+        subject,
+        author: "Ada",
+        authorEmail: "",
+        date: "2026-11-01T10:00:00Z",
+        committerDate: "2026-11-01T10:00:00Z",
+        tags: [],
+      })),
+      behind: [],
+    });
+    vi.mocked(gitCompareBranches).mockResolvedValue(
+      ahead([
+        [HEAD, "Add a local line"],
+        [SECOND, "Fix a local typo"],
+      ]) as never,
+    );
+    const user = userEvent.setup();
+    const c = client();
+    selectLocal("a");
+    render(localView(c, "a"));
+    const header = await localHeader("a");
+    const commits = sectionButtons(header).find((l) => /^Commits/.test(l));
+    await user.click(sectionButton(header, commits as string));
+    const open = async (subject: RegExp) => {
+      await user.click(await screen.findByRole("button", { name: subject }));
+      return screen.findByRole("button", { name: "Back to commits" });
+    };
+    await user.click(await open(/Fix a local typo/));
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute("data-row")).toBe(SECOND),
+    );
+    // The opened commit drops out of the list while its detail shows.
+    const back = await open(/Fix a local typo/);
+    vi.mocked(gitCompareBranches).mockResolvedValue(
+      ahead([[HEAD, "Add a local line"]]) as never,
+    );
+    await act(() => c.invalidateQueries());
+    await user.click(back);
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute("data-row")).toBe(HEAD),
     );
   }, 30_000);
 });

@@ -13,6 +13,7 @@ import { toast } from "sonner";
 import {
   InlineConfirm,
   ignoreHeldEnter,
+  revealFocusLanding,
   rowFormSwapKey,
   useConfirmSwapFocus,
 } from "@/components/confirm-swap-focus";
@@ -73,6 +74,31 @@ import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
 import { PR_SWITCH_LOADING_REASON } from "./PrMergeabilityBanner";
 import { ThoughtsDisclosure } from "./ThoughtsDisclosure";
+
+/** A row's trash button name, and with a "?" its delete prompt's title. */
+const DELETE_LABEL: Record<"partial" | "review", string> = {
+  partial: "Delete this kept partial output from history",
+  review: "Delete this review from history",
+};
+
+/** Resolves a task after the prompt asked while `closesCompleted` read `before`
+ *  finished closing (or another prompt took its place): Base UI has then given
+ *  focus back to the control that opened it, where a swap-focus landing starts. */
+function promptClosed(before: number): Promise<void> {
+  const closed = (s: ReturnType<typeof useConfirm.getState>) =>
+    s.closesCompleted !== before || s.request !== null;
+  return new Promise((resolve) => {
+    if (closed(useConfirm.getState())) {
+      setTimeout(resolve, 0);
+      return;
+    }
+    const unsubscribe = useConfirm.subscribe((s) => {
+      if (!closed(s)) return;
+      unsubscribe();
+      setTimeout(resolve, 0);
+    });
+  });
+}
 
 /**
  * The "Previous reviews" disclosure — past AI reviews for this PR (both modes) plus
@@ -263,6 +289,20 @@ export function ReviewHistory({
     onShowsProse?.(showsProse);
     return () => onShowsProse?.(false);
   }, [onShowsProse, showsProse]);
+  // Once per trim session, after the box's own focus landing (refs attach
+  // before layout effects): shows the whole edit block, Save row included. The
+  // latch keeps a re-render or an `<Activity>` show from scrolling it back.
+  const sectionRef = useRef<HTMLDivElement>(null);
+  const revealedTrim = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    const session = editSessionRef.current;
+    if (editingId === null || session === revealedTrim.current) return;
+    const form =
+      sectionRef.current?.querySelector<HTMLElement>("[data-trim-form]");
+    if (!form) return;
+    revealedTrim.current = session;
+    revealFocusLanding(form);
+  }, [editingId]);
   if (records.length === 0) return null;
 
   function requestEditClose(then: (() => void) | null) {
@@ -313,6 +353,25 @@ export function ReviewHistory({
     } finally {
       if (startedFor === scopeKeyRef.current) setConfirmingClear(false);
     }
+  }
+
+  // Asks first, then deletes once the prompt has closed, so a confirmed delete
+  // leaves from the trash button and its focus lands as the swap ref places it.
+  // Only for the PR still shown here: the record id belongs to its scope.
+  async function deleteRecord(r: PersistedReview) {
+    const startedFor = scopeKey;
+    const before = useConfirm.getState().closesCompleted;
+    const asking = useConfirm.getState().ask({
+      title: `${DELETE_LABEL[isPartialReview(r) ? "partial" : "review"]}?`,
+      body: "This can't be undone.",
+      confirmLabel: "Delete",
+      confirmVariant: "destructive",
+    });
+    const prompted = useConfirm.getState().request !== null;
+    if (!(await asking)) return;
+    if (prompted) await promptClosed(before);
+    if (!mountedRef.current || scopeKeyRef.current !== startedFor) return;
+    await del.mutateAsync(r.id).catch(toastError);
   }
 
   // Posts a stored record as a PR comment. Never touches the live run: no reset, no
@@ -400,7 +459,7 @@ export function ReviewHistory({
   });
 
   return (
-    <div data-confirm-section className="text-xs">
+    <div ref={sectionRef} data-confirm-section className="text-xs">
       <div className="flex items-center gap-2">
         <button
           type="button"
@@ -544,13 +603,9 @@ export function ReviewHistory({
                   <button
                     ref={swapFocus(r.id)}
                     type="button"
-                    aria-label={
-                      partial
-                        ? "Delete this kept partial output from history"
-                        : "Delete this review from history"
-                    }
+                    aria-label={DELETE_LABEL[partial ? "partial" : "review"]}
                     className="shrink-0 text-muted-foreground hover:text-destructive"
-                    onClick={() => void del.mutateAsync(r.id).catch(toastError)}
+                    onClick={() => void deleteRecord(r)}
                   >
                     <TrashIcon className="size-3.5" />
                   </button>
@@ -565,11 +620,14 @@ export function ReviewHistory({
                       <div
                         key="trim"
                         ref={swapFocus(rowFormSwapKey("edit", r.id))}
+                        data-trim-form
                         className="space-y-2"
                       >
                         {/* A fixed cap, not the long-form one: the box grows
                             with its text, so uncapped it would put Save a
-                            whole review below the caret in the header. */}
+                            whole review below the caret in the header. A short
+                            pane caps it lower, so the box and its Save row
+                            fit the pane together. */}
                         {/* Shares the swap ref and attaches before the
                             container, so the box takes focus from the Trim
                             press that opened it. */}
@@ -579,7 +637,7 @@ export function ReviewHistory({
                           readOnly={trimSending}
                           onChange={(e) => setDraft(e.target.value)}
                           rows={8}
-                          className="max-h-72 min-h-24 resize-y font-mono text-xs"
+                          className="max-h-72 min-h-24 resize-y font-mono text-xs short-pane:max-h-40"
                           aria-label="Edit the previous review's findings"
                         />
                         <div className="flex items-center gap-2">
@@ -609,8 +667,9 @@ export function ReviewHistory({
                       <>
                         {/* Capped + self-scrolling: an expanded review is arbitrarily long,
                             and this disclosure sits in the panel's header, which shares
-                            the panel's height with the review output. */}
-                        <div className="max-h-64 overflow-y-auto">
+                            the panel's height with the review output. A short pane
+                            drops the cap: the whole panel scrolls as one there. */}
+                        <div className="max-h-64 overflow-y-auto short-pane:max-h-none short-pane:overflow-visible">
                           <Markdown refs={refs}>{reviewText(r)}</Markdown>
                           {r.thoughts?.trim() && (
                             <ThoughtsDisclosure thoughts={r.thoughts} />

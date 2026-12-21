@@ -325,16 +325,28 @@ describe("the PR commit view on a short window", () => {
       { timeout: 10_000 },
     );
     const root = container.firstElementChild as HTMLElement;
-    // The rail's filter status stays first in the drill-in's own host.
-    expect(root.children).toHaveLength(2);
+    // The rail's filter status stays first in the drill-in's own host, then the
+    // pinned back row, then the scrolling column.
+    expect(root.children).toHaveLength(3);
     expect(root.children[0]).toHaveAttribute("data-file-filter-status");
-    const column = root.children[1] as HTMLElement;
+    const column = root.children[2] as HTMLElement;
     expect(classes(column).sort()).toEqual(
       DETAIL_SCROLL_CLASS.split(" ").sort(),
     );
     const heading = screen.getByRole("heading", { level: 2 });
     const back = screen.getByRole("button", { name: "Back to commits" });
-    for (const el of [heading, back, rail]) expect(column).toContainElement(el);
+    for (const el of [heading, rail]) expect(column).toContainElement(el);
+    // The way back never scrolls away: its row sits outside every scroll column
+    // and never gives up height.
+    const row = root.children[1] as HTMLElement;
+    expect(row).toContainElement(back);
+    expect(classes(row)).toEqual(
+      expect.arrayContaining(["shrink-0", "border-b", "px-4", "py-2"]),
+    );
+    expect(back.closest(`.${DETAIL_SCROLL_CLASS.split(" ").join(".")}`)).toBe(
+      null,
+    );
+    expect(back.closest("header")).toBeNull();
     // The rail's row sits in the column's floored body, the header above it.
     let body: HTMLElement = rail;
     while (body.parentElement && body.parentElement !== column)

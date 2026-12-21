@@ -388,19 +388,22 @@ export function PrCommitDetail({
       className="flex min-h-0 flex-1 flex-col outline-none"
     >
       <DetailRailFilterStatus filter={filter.rail} blank={pane === "error"} />
+      {/* Pinned above the scrolling column, so the way back never scrolls away. */}
+      <div className="shrink-0 border-b px-4 py-2">
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={onBack}
+          aria-label="Back to commits"
+          className="-ml-2 h-7 text-muted-foreground hover:text-foreground"
+        >
+          ‹ Commits
+        </Button>
+      </div>
       {/* Header and arms scroll as one column, so a tall header never takes
           the rail and diff's floor below it. */}
       <div className={DETAIL_SCROLL_CLASS}>
         <header className="space-y-1 border-b px-4 py-3">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={onBack}
-            aria-label="Back to commits"
-            className="-ml-2 h-7 text-muted-foreground hover:text-foreground"
-          >
-            ‹ Commits
-          </Button>
           {/* Two lines at most, scrolling past that like the message body below,
             so a long subject never squeezes out the diff; a tab stop, so a
             keyboard can scroll it too. */}

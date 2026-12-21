@@ -7,6 +7,10 @@ import {
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import {
+  outermostScrollHostOrPane,
+  revealElement,
+} from "@/features/find/find-dom";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import { cn } from "@/lib/utils";
 
@@ -82,11 +86,24 @@ function successorsOf(node: HTMLElement): Successors {
   };
 }
 
+/** Room past a revealed landing's edge for the vendored Button's 1px focus
+ *  ring; a landing already whole in view moves nothing at any margin. */
+const LANDING_MARGIN = 2;
+
+/** Shows a focus landing through every scroll host above it, each moving only
+ *  as far as needed. Landings focus with `preventScroll`: native focus
+ *  scrolling also moves overflow-hidden clip boxes and the window. */
+export function revealFocusLanding(el: HTMLElement) {
+  revealElement(el, outermostScrollHostOrPane(el), LANDING_MARGIN);
+}
+
 /** Focuses `el` if it can take focus now: connected, rendered, not disabled. */
 function focusLanded(el: Element | null | undefined): boolean {
   if (!(el instanceof HTMLElement) || !el.isConnected) return false;
-  el.focus();
-  return document.activeElement === el;
+  el.focus({ preventScroll: true });
+  if (document.activeElement !== el) return false;
+  revealFocusLanding(el);
+  return true;
 }
 
 function focusSuccessor({ row, before, section, host }: Successors) {
@@ -136,7 +153,10 @@ function createConfirmSwapFocus() {
         if (marked) node.setAttribute(SWAP_NODE_ATTR, "");
         if (armed === key) {
           armed = null;
-          if (onBody()) node.focus({ preventScroll: true });
+          if (onBody()) {
+            node.focus({ preventScroll: true });
+            if (document.activeElement === node) revealFocusLanding(node);
+          }
         }
         const onFocusOut = (e: FocusEvent) => {
           if (e.relatedTarget === null) stranded = node;

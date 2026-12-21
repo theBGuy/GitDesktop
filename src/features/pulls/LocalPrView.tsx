@@ -38,7 +38,10 @@ import {
 import { Input } from "@/components/ui/input";
 import { BranchDiffView } from "@/features/compare/BranchDiffView";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
-import { CommitsList } from "@/features/conversations/CommitsList";
+import {
+  CommitsList,
+  useCommitRowLanding,
+} from "@/features/conversations/CommitsList";
 import { ConversationScrollArea } from "@/features/conversations/ConversationScrollArea";
 import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialog";
 import {
@@ -377,6 +380,10 @@ export function LocalPrView({
   // Reset when the viewed PR changes (below).
   const [selectedCommitHash, setSelectedCommitHash] = useState<string | null>(
     null,
+  );
+  const commitLanding = useCommitRowLanding(
+    `${repoPath}\n${id}`,
+    section === "commits" && selectedCommitHash === null,
   );
   const aiEnabled = useAiEnabled();
   const portalContainer = usePanelPortalContainer();
@@ -1958,7 +1965,10 @@ export function LocalPrView({
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => setSelectedCommitHash(null)}
+                onClick={() => {
+                  commitLanding.leave(selectedCommitHash);
+                  setSelectedCommitHash(null);
+                }}
                 aria-label="Back to commits"
                 className="-ml-2 h-7 text-muted-foreground hover:text-foreground"
               >
@@ -1988,6 +1998,7 @@ export function LocalPrView({
               emptyMessage="No commits to merge."
               onSelect={setSelectedCommitHash}
               selectedId={selectedCommitHash}
+              listRef={commitLanding.listRef}
             />
           </div>
         ))}
