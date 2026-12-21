@@ -94,9 +94,12 @@ Changes to be committed:
 ```
 
 That list is what your first commit will hold, and the push sends it to the
-server. If one of the files holds a password or a key, as a `.env` often does,
-take it out before you commit: run `git rm --cached .env`, with that file's
-name, add the name to a `.gitignore`, and run `git add .gitignore`.
+server. `git diff --cached` shows what's inside the files (press `q` to leave
+it). If one of them holds a password or a key, as a `.env` often does, take
+it out before you commit: run `git rm --cached .env`, with that file's name,
+add the name to a `.gitignore`, and run `git add .gitignore`. If the password
+is inside a file that has to go to the server, such as your code, delete it
+from that file instead, and run `git add` on the file again.
 
 If your commit stopped for a different reason, its own message says which:
 
@@ -114,8 +117,10 @@ If your commit stopped for a different reason, its own message says which:
 Some answers suggest `git commit --allow-empty`. That lets Git commit with
 nothing staged, and then the push goes through without any of your files.
 
-For the missing identity, put your own name and email address in place of
-these, then commit and push again:
+Once the cause is fixed, commit and push again. If the server already has
+branches, check [which name it uses](#main-or-master) before that push. For
+the missing identity, it looks like this, with your own name and email address
+in place of these:
 
 ```sh
 $ git config --global user.name "Your Name"
@@ -250,12 +255,13 @@ set `fetch-depth: 0` on GitHub, or `GIT_DEPTH: 0` under `variables:` on GitLab.
 `dev`, that's `git push -u origin dev`. Capitals count, so `Main` and `main`
 are different names.
 
-A teammate's branch isn't one of yours until you make a local branch from it.
-If you cloned with `--depth 1`, your copy only follows one branch, so first run
-`git remote set-branches --add origin teammate`. Then run `git fetch origin`,
-and the branch shows up in `git branch -a` as `remotes/origin/teammate`.
-`git switch --track origin/teammate` makes the local branch from it. It starts
-with your teammate's commits, and any you made on another branch stay there.
+A teammate's branch isn't one of yours until you make a local branch from
+it. If you cloned with `--depth` or `--single-branch`, your copy only follows
+one branch, so first run `git remote set-branches origin "*"` to follow them
+all. Then run `git fetch origin`, and the branch shows up in `git branch -a`
+as `remotes/origin/teammate`. `git switch --track origin/teammate` makes the
+local branch from it. It starts with your teammate's commits, and any you made
+on another branch stay there.
 
 If you're pushing a tag you haven't made yet, make it first: `git tag v1.2.0`
 puts it on the commit you're on.
@@ -285,9 +291,9 @@ repositories start with:
 git config --global init.defaultBranch main
 ```
 
-After the first commit, `git push -u origin HEAD` pushes the branch you're
-on under its own name, so there's nothing to mistype. `HEAD` is Git's word
-for where you are now. That push doesn't check which names the server has,
+After the first commit, `git push -u origin HEAD` pushes the branch you're on
+under its own name, so there's nothing to mistype. `HEAD` is Git's word for
+where you are now. That push won't warn you if the server uses another name,
 so if you're on `master` and the server uses `main`, or the other way around,
 [fix that first](#main-or-master).
 
