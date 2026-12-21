@@ -31,7 +31,7 @@ first row that fits:
 | --- | --- | --- |
 | No commits yet | The first commit failed or was never made | [Make the commit](#no-commit-yet) |
 | On branch master, and you pushed `main` | Your branch has the older default name | [Rename it, or push `master`](#main-or-master) |
-| On branch main, and you pushed `master` | The instructions use the older default name | Run `git push -u origin main` |
+| On branch main, and you pushed `master` | The instructions use the older default name | [Push `main`, or rename it](#main-or-master) |
 | HEAD detached, and you pushed a branch | You're on a commit with no branch | [Give it a branch](/blog/detached-head/), then push that |
 | Anything else | The name you typed isn't one of yours | [Compare the names](#a-name-you-dont-have) |
 
@@ -130,7 +130,7 @@ This commit worked, and the push still fails.
 The commit's own output names the branch it landed on:
 `[master (root-commit) 3d53d2c]`. The instructions push `main`, and the only
 branch in this repository is `master`. If the repository on the server is
-empty, or its branch is already called `main`, rename yours and push again:
+empty, or already has a `main`, rename yours and push again:
 
 ```sh
 $ git branch -m main
@@ -142,16 +142,22 @@ branch 'main' set up to track 'origin/main'.
 
 `[new branch]` means the push worked.
 
-If the server already has a `master`, keep your branch's name and
+If the server has a `master` and no `main`, keep your branch's name and
 push that: `git push -u origin master`.
 
+It also happens the other way round: you're on `main`, and the instructions push
+`master`. If the server has a `master` and no `main`, run `git branch -m master`
+and push again. Otherwise, push the name you have with `git push -u origin main`.
+
 A push that now comes back `[rejected]` with "fetch first" is a different
-problem. The server has a commit you don't, often a README the host added when
-you created the repository. `git pull --rebase origin main` (or `master`, if
-that's what you pushed) puts your commit on top of it, and then the push works.
-If both sides have a `README.md`, the pull stops on a conflict. Edit the file
-down to one version, run `git add README.md` and `git rebase --continue`, save
-the commit message it opens, and push.
+problem. The server has a commit you don't, often a README the host added
+when you created the repository. `git pull --rebase origin main` (or `master`,
+if that's what you pushed) puts your commits on top of it, and then the same
+push works. If both sides have a `README.md`, the pull stops on a conflict.
+Edit the file down to one version and run `git add README.md`, and do the same
+for any other file Git lists. Then run `git rebase --continue` and save the
+commit message it opens. If it stops again at a later commit, repeat those
+steps. Once Git says "Successfully rebased", run that push again.
 
 You'll also see `git push -u origin master:main` suggested. In a push, the name
 before the colon is yours and the one after it is the server's (in a fetch,
@@ -189,7 +195,8 @@ request has none, and one started by a push to `feature` has `feature` but
 no `main`. Setting `fetch-depth: 0` downloads `origin/main` and still doesn't
 give you a `main` of your own.
 
-Check out the branch the job is going to push:
+Check out the branch the job is going to push (if yours is called `master`,
+use that name here and below):
 
 ```yaml
 - uses: actions/checkout@v7
@@ -211,15 +218,20 @@ the project's settings][gitlab].
 `HEAD:main` is common advice for GitHub too. On either host, keep it out of
 jobs started by a pull request, a merge request or another branch. With enough
 history in the checkout (`fetch-depth: 0` on GitHub, the default on GitLab),
-that push can put the whole unreviewed branch on `main`, unless a rule there
-[requires a pull request](/blog/github-declined-your-push/). From a tag, it
-works only while the tag is the latest commit on `main`.
+that push can put the whole unreviewed branch on `main`, unless `main` is
+protected from direct pushes, for example by a rule that [requires a pull
+request](/blog/github-declined-your-push/). In a job started by a tag, begin
+with `git fetch origin main` and `git switch -C main FETCH_HEAD` instead.
+After that, `git push origin main` works even if `main` has moved past the
+tag. The job then has `main`'s files, so build the release itself in a job
+that stays on the tag.
 
 A deploy server that has no `main` yet needs the full name, as in
 `git push deploy HEAD:refs/heads/main`, because from a detached HEAD Git
-can't tell whether `main` should be a branch or a tag. On GitHub, that job
-also needs `fetch-depth: 0`, because an empty server refuses a push from the
-default checkout, which holds only the latest commit.
+can't tell whether `main` should be a branch or a tag. An empty server also
+refuses a push from a shallow checkout, and both hosts make one by default,
+at a depth of 1 on GitHub and 20 in new GitLab projects. For the full history,
+set `fetch-depth: 0` on GitHub, or `GIT_DEPTH: 0` under `variables:` on GitLab.
 
 ## A name you don't have
 
@@ -228,10 +240,11 @@ default checkout, which holds only the latest commit.
 `dev`, that's `git push -u origin dev`. Capitals count, so `Main` and `main`
 are different names.
 
-A teammate's branch that you've only fetched isn't yours yet. It shows up
-in `git branch -a` as `remotes/origin/teammate`, and `git switch teammate`
-makes a local branch from it. If you're pushing a tag you haven't made yet,
-`git tag v1.2.0` puts it on the commit you're on first.
+A teammate's branch isn't in your list until you make a local branch
+from it. Run `git fetch origin`, and it shows up in `git branch -a` as
+`remotes/origin/teammate`. Then `git switch --track origin/teammate` makes
+the local branch. If you're pushing a tag you haven't made yet, make it first:
+`git tag v1.2.0` puts it on the commit you're on.
 
 ## When the name matches more than one
 
