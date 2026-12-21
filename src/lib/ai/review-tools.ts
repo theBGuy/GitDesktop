@@ -10,8 +10,15 @@ import {
   gitGrepAtRef,
   gitLog,
 } from "@/lib/git/api";
+import {
+  DIFF_SECTION_BOUNDARY,
+  resolveRequestedPath,
+  sectionNames,
+} from "@/lib/git/diff-split";
 import type { CommitSummary } from "@/lib/git/types";
+import { isWindows } from "@/lib/hotkeys/binding";
 import { errorMessage } from "@/lib/tauri/invoke";
+import { reachedForgeReadLimit } from "./forge-diff-limit";
 import { safeSlice } from "./truncate";
 import type { PromptProvider } from "./types";
 
@@ -116,6 +123,120 @@ const FORGE_DIFF_CAP = 100_000;
 // applies, so cap the raw base64 first (git_file_base64 allows up to 20 MB).
 // Base64 ≈ 4/3 × bytes ⇒ ~1.4M chars ≈ a 1 MB file.
 const READ_FILE_BASE64_MAX = 1_400_000;
+
+// The `pull_request_diff` path texts, byte-identical to read_forge.rs's
+// consts; both suites assert them against the shared case file beside it.
+const PR_DIFF_PATH_REFUSAL =
+  "path must name a file in this pull request's diff";
+const PR_DIFF_PATH_MISSING =
+  "No section of the diff GitDesktop read for this pull request names {path}. Pass a changed file's path as get_pull_request lists it (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the form to use for a file whose own name is a fully quoted string or blank.";
+const PR_DIFF_PATH_MISSING_CUT =
+  "No section of the diff GitDesktop read for this pull request names {path}, but that diff reached GitDesktop's 2,000,000-byte read limit, so the file's changes may lie past where it was cut. get_pull_request lists the changed files.";
+const PR_DIFF_PATH_CUT_TAIL =
+  "\n\nThis file's part ends the diff GitDesktop read, which reached its 2,000,000-byte read limit, so it may be cut short.";
+
+/** An empty `path`, or one of only space, TAB, LF, CR, VT and FF. Spelled out,
+ *  never `trim()`: each language's trim strips a different set, and
+ *  `is_refused_pr_diff_path` (read_forge.rs) refuses exactly this one. */
+export function isRefusedPrDiffPath(path: string): boolean {
+  return /^[ \t\n\r\v\f]*$/.test(path);
+}
+
+/** The indices of the parts whose file or old name is the resolved `path`, in
+ *  diff order; an empty resolved name matches nothing. KEEP IN SYNC with
+ *  `matching_parts` in read_forge.rs. */
+function matchingParts(parts: string[], path: string): number[] {
+  const name = resolveRequestedPath(path);
+  if (name === "") return [];
+  const indices = parts.map((_, i) => i);
+  return indices.filter((i) => {
+    const { file, old } = sectionNames(parts[i]);
+    return file === name || old === name;
+  });
+}
+
+/** The parts of `diff` that name `path`, in diff order, each exactly as split
+ *  (text before the first header is a part too). */
+export function prDiffFileSections(diff: string, path: string): string[] {
+  const parts = diff.split(DIFF_SECTION_BOUNDARY);
+  return matchingParts(parts, path).map((i) => parts[i]);
+}
+
+/** `pull_request_diff`'s answer for a non-refused `path`. A diff that reached
+ *  the read limit hedges: a miss may lie past the cut, and a matched final part
+ *  may be cut short (the backends drop their cut flag). KEEP IN SYNC with
+ *  `pr_diff_for_path` in read_forge.rs. */
+export function prDiffForPath(diff: string, path: string): string {
+  const reachedLimit = reachedForgeReadLimit(diff);
+  const parts = diff.split(DIFF_SECTION_BOUNDARY);
+  const selection = matchingParts(parts, path);
+  const last = selection.at(-1);
+  if (last === undefined) {
+    const template = reachedLimit
+      ? PR_DIFF_PATH_MISSING_CUT
+      : PR_DIFF_PATH_MISSING;
+    // A replacer function, so a `$` in the model's path stays literal.
+    return template.replace("{path}", () => path);
+  }
+  const sections = selection.map((i) => parts[i]);
+  const text = UNTRUSTED_PREFIX + capHead(sections.join(""), FORGE_DIFF_CAP);
+  return reachedLimit && last === parts.length - 1
+    ? text + PR_DIFF_PATH_CUT_TAIL
+    : text;
+}
+
+const REFS_DIFF_PATH_REFUSAL = "path must be repo-relative";
+const REFS_DIFF_GIT_REFUSAL = "path must not reach into .git";
+const REFS_DIFF_BACKSLASH_REFUSAL =
+  "path must not hold a backslash on Windows; use / between folders";
+// Byte-identical to read_git.rs's `REFS_DIFF_PATH_MISSING`; both suites assert
+// it against the shared case file.
+const REFS_DIFF_PATH_MISSING =
+  "No changes to {path} between these two revisions. Pass a changed file's path (either side of a rename); git's quoted form of that path also works, with its quotes and without the a/ or b/ prefix, and is the form to use for a file whose own name is a fully quoted string.";
+
+/** Why `diff_refs` refuses `path`, or null when git may read it. The blank set
+ *  is spelled out, never `trim()`, so it matches `refused_refs_diff_path`
+ *  (git/compare.rs) exactly; `unsafePath` is not reused for that reason. */
+export function refusedDiffRefsPath(path: string): string | null {
+  if (/^[ \t\n\r\v\f]*$/.test(path)) return REFS_DIFF_PATH_REFUSAL;
+  if (path.startsWith("/") || path.startsWith("\\"))
+    return REFS_DIFF_PATH_REFUSAL;
+  if (/^[A-Za-z]:/.test(path)) return REFS_DIFF_PATH_REFUSAL;
+  const segments = path.split(/[\\/]/);
+  if (segments.includes("..")) return REFS_DIFF_PATH_REFUSAL;
+  if (segments.includes(".git")) return REFS_DIFF_GIT_REFUSAL;
+  return null;
+}
+
+/** Why a resolved `diff_refs` name is refused on `windows`: git there reads a
+ *  backslash in a pathspec as a separator, so `old\name` would select
+ *  `old/name`. Asked of the RESOLVED name, so a quoted request whose decoding
+ *  holds no backslash passes. Kept apart from {@link refusedDiffRefsPath} so
+ *  that one stays the same on every platform. Mirrors `refused_backslash_name`
+ *  in git/compare.rs. KEEP IN SYNC. */
+export function refusedBackslashName(
+  name: string,
+  windows: boolean,
+): string | null {
+  return windows && name.includes("\\") ? REFS_DIFF_BACKSLASH_REFUSAL : null;
+}
+
+/** The name `diff_refs` reads for `path`, or why it refuses: the request as
+ *  sent is refused first, then its resolved name when resolving changed it, since
+ *  the decoded text is new model-derived argv input, and the resolved name always
+ *  passes the Windows backslash rule. Mirrors `resolved_refs_diff_path` in
+ *  read_git.rs. KEEP IN SYNC. */
+function resolvedDiffRefsPath(
+  path: string,
+): { path: string } | { refusal: string } {
+  const refused = refusedDiffRefsPath(path);
+  if (refused) return { refusal: refused };
+  const resolved = resolveRequestedPath(path);
+  const refusedResolved =
+    (resolved === path ? null : refusedDiffRefsPath(resolved)) ??
+    refusedBackslashName(resolved, isWindows);
+  return refusedResolved ? { refusal: refusedResolved } : { path: resolved };
+}
 
 /**
  * Builds the read-only tool registry for an HTTP-provider agentic review. Every
@@ -256,21 +377,52 @@ export function buildReviewTools(ctx: ReviewToolContext): ToolSet {
 
     diff_refs: tool({
       description:
-        "The unified diff between two revisions (`from`..`to`) — commit SHAs, " +
-        "branches, or tags. Useful for reading changes beyond a truncated diff.",
+        "The unified diff between two revisions (`from`..`to`): commit SHAs, " +
+        "branches, or tags, up to this tool's size cap. Pass `path` (a changed " +
+        "file's repo-relative path, either side of a rename; git's quoted form " +
+        "of the path works, quotes kept and the a/ or b/ prefix dropped, and is " +
+        "the form to use for a file whose own name is a fully quoted string; a " +
+        "directory returns every changed file under it) to get only that " +
+        "file's diff, up to the same cap: use it for a file the review prompt " +
+        'cut or left out. It answers "No diff available (<reason>)." instead ' +
+        "when a revision isn't held locally (missing), `from` isn't an " +
+        "ancestor of `to` (rewritten), or their ancestry can't be read " +
+        "(indeterminate).",
       inputSchema: z.object({
         from: z.string().describe("Base revision."),
         to: z.string().describe("Target revision."),
+        path: z
+          .string()
+          .optional()
+          .describe(
+            "A changed file's repo-relative path (either side of a rename); " +
+              "git's quoted form of that path also works, with its quotes and " +
+              "without the a/ or b/ prefix, and is the form to use for a file " +
+              "whose own name is a fully quoted string. A directory returns " +
+              "every changed file under it, up to the cap. Omit it for the " +
+              "whole diff from its start.",
+          ),
       }),
-      execute: async ({ from, to }, { abortSignal }) => {
+      execute: async ({ from, to, path }, { abortSignal }) => {
         try {
           if (abortSignal?.aborted) return "Error: cancelled";
+          let readPath: string | undefined;
+          if (path !== undefined) {
+            const resolved = resolvedDiffRefsPath(path);
+            if ("refusal" in resolved) return `Error: ${resolved.refusal}`;
+            readPath = resolved.path;
+          }
           const delta = await gitDiffBetweenRefs(
             ctx.repoPath,
             from,
             to,
             FORGE_DIFF_CAP,
+            readPath,
           );
+          if (path !== undefined && delta.reason === "ok" && !delta.text)
+            // The path as sent; a replacer function, so a `$` in it stays
+            // literal.
+            return REFS_DIFF_PATH_MISSING.replace("{path}", () => path);
           if (delta.reason !== "ok" && !delta.text.trim())
             return `No diff available (${delta.reason}).`;
           let out = delta.text || "(no textual changes)";
@@ -289,13 +441,34 @@ export function buildReviewTools(ctx: ReviewToolContext): ToolSet {
     const prNumber = ctx.prNumber;
     tools.pull_request_diff = tool({
       description:
-        "The FULL unified diff of this pull request from the forge — beyond any " +
-        "truncation in the review prompt.",
-      inputSchema: z.object({}),
-      execute: async (_input, { abortSignal }) => {
+        "The unified diff of this pull request from the forge, from its start " +
+        "up to this tool's size cap. Pass `path` (a changed file's " +
+        "repo-relative path, either side of a rename; git's quoted form of " +
+        "the path works, quotes kept and the a/ or b/ prefix dropped, and is " +
+        "the form to use for a file whose own name is a fully quoted string or " +
+        "blank) to " +
+        "get only that file's part, up to the same cap: use it for a file the " +
+        "review prompt cut or left out.",
+      inputSchema: z.object({
+        path: z
+          .string()
+          .optional()
+          .describe(
+            "A changed file's repo-relative path (either side of a rename), " +
+              "plain or in git's quoted form of the path itself, with its quotes " +
+              "and without the a/ or b/ prefix; a file whose own name is a fully " +
+              "quoted string, or blank, takes the quoted form, as the diff's " +
+              "markers spell it. Omit it for the whole diff from its start.",
+          ),
+      }),
+      execute: async ({ path }, { abortSignal }) => {
         try {
           if (abortSignal?.aborted) return "Error: cancelled";
+          // An empty path would match nothing, so it never costs a forge read.
+          if (path !== undefined && isRefusedPrDiffPath(path))
+            return `Error: ${PR_DIFF_PATH_REFUSAL}.`;
           const diff = await forgePrDiff(ctx.repoPath, prNumber, "origin");
+          if (path !== undefined) return prDiffForPath(diff, path);
           return UNTRUSTED_PREFIX + capHead(diff, FORGE_DIFF_CAP);
         } catch (e) {
           return `Error: ${errorMessage(e)}`;
@@ -444,7 +617,7 @@ export function httpToolStatusLine(toolName: string, input: unknown): string {
   const to = typeof arg.to === "string" ? arg.to : null;
   switch (toolName) {
     case "pull_request_diff":
-      return "Pulling the full PR diff…";
+      return path ? `Pulling the diff of ${path}…` : "Pulling the diff…";
     case "read_file":
       return path ? `Reading ${path}…` : "Reading a file…";
     case "grep":
@@ -453,10 +626,11 @@ export function httpToolStatusLine(toolName: string, input: unknown): string {
     case "file_history":
       return "Listing history…";
     case "diff_refs":
+      if (path) return `Diffing ${path}…`;
       return from && to ? `Diffing ${from}..${to}…` : "Diffing revisions…";
     case "get_pull_request":
     case "list_pull_request_comments":
-      return "Reading the PR conversation…";
+      return "Reading the conversation…";
     default:
       return "Working…";
   }

@@ -1,4 +1,8 @@
-import { DIFF_SECTION_BOUNDARY } from "@/lib/git/diff-split";
+import {
+  DIFF_SECTION_BOUNDARY,
+  nameLabel,
+  sectionNames,
+} from "@/lib/git/diff-split";
 import type { ContextBudgetProfile } from "./context-budget";
 
 /** Character budget for the staged diff inside the AI prompt. */
@@ -164,7 +168,11 @@ const LOW_VALUE_PATH =
   /(^|\/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock|Cargo\.lock|bun\.lockb?|composer\.lock|Gemfile\.lock|go\.sum)$|\.min\.(js|css)$|\.(map|snap)$/;
 
 interface FileSection {
+  /** What the truncation markers print: the section's marker label, else its
+   *  header line. */
   path: string;
+  /** The section's decoded file, else its old name. */
+  name: string | undefined;
   text: string;
 }
 
@@ -174,39 +182,25 @@ export interface BudgetedDiff {
   omittedFiles: string[];
 }
 
-/**
- * The b-side path of a `diff --git` header. git quotes each side independently
- * when one needs escaping (`diff --git a/x "b/caf\303\251.txt"`), so both
- * spellings have to be accepted or a quoted header yields the whole header line
- * as the "path".
- *
- * Inner escapes are deliberately left encoded: this value is only regex-matched
- * against low-value paths and shown in the omitted-files list, never used as a
- * lookup key — unlike `splitUnifiedDiff`, which must decode because its keys are
- * matched against a forge's file list.
- */
-function headerNewPath(header: string): string | undefined {
-  const at = Math.max(header.lastIndexOf(' "b/'), header.lastIndexOf(" b/"));
-  if (at < 0) return undefined;
-  let token = header.slice(at + 1);
-  if (token.startsWith('"')) {
-    const close = token.lastIndexOf('"');
-    token = close > 0 ? token.slice(1, close) : token.slice(1);
-  } else if (token.endsWith("\r")) {
-    // A CRLF-terminated diff leaves the CR on the bare token, and it would then
-    // defeat the `$`-anchored low-value patterns — the lockfile ships whole.
-    // The quoted branch can't carry one: git escapes a CR as `\r` inside quotes.
-    token = token.slice(0, -1);
-  }
-  return token.startsWith("b/") ? token.slice(2) : undefined;
-}
-
+/** Splits a diff into `diff --git` file sections, each labelled by its
+ *  marker label (the spelling the `pull_request_diff` lookup finds), else its
+ *  whole header line. Text before the first header is no section and is
+ *  dropped. Mirrors `split_into_file_sections` in generate.rs. KEEP IN SYNC. */
 function splitIntoFileSections(diffText: string): FileSection[] {
   const sections: FileSection[] = [];
-  const parts = diffText.split(DIFF_SECTION_BOUNDARY).filter((p) => p.trim());
+  const parts = diffText
+    .split(DIFF_SECTION_BOUNDARY)
+    .filter((p) => p.startsWith("diff --git "));
   for (const part of parts) {
-    const header = part.slice(0, part.indexOf("\n"));
-    sections.push({ path: headerNewPath(header) ?? header, text: part });
+    const end = part.indexOf("\n");
+    const header = end < 0 ? part : part.slice(0, end);
+    const { file, old } = sectionNames(part);
+    const name = file ?? old;
+    sections.push({
+      path: name === undefined ? header : nameLabel(name),
+      name,
+      text: part,
+    });
   }
   return sections;
 }
@@ -216,8 +210,8 @@ function splitIntoFileSections(diffText: string): FileSection[] {
  * first, then cap oversized per-file sections, then hard-cap the total.
  *
  * KEEP IN SYNC: src-tauri/src/mcp_server/generate.rs (`budget_diff`,
- * `is_low_value_path`, `split_into_file_sections`, `header_new_path`,
- * `DIFF_CHAR_BUDGET`, `PER_FILE_CAP`) mirrors this for the MCP recipe tools —
+ * `is_low_value_path`, `split_into_file_sections`, `DIFF_CHAR_BUDGET`,
+ * `PER_FILE_CAP`) mirrors this for the MCP recipe tools —
  * with the DEFAULT `budget`/`perFileCap`; the review path scales them per model
  * (see context-budget.ts) while the recipe tools keep the constants.
  */
@@ -234,7 +228,8 @@ export function budgetDiff(
   const omittedFiles: string[] = [];
 
   let kept = sections.filter((s) => {
-    if (LOW_VALUE_PATH.test(s.path)) {
+    // The decoded name, so a quoted label is judged by its real file.
+    if (LOW_VALUE_PATH.test(s.name ?? s.path)) {
       omittedFiles.push(s.path);
       return false;
     }
