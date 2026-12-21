@@ -625,7 +625,13 @@ export function PrTasksSection({
   });
 
   return (
-    <div id="pr-tasks-section" className="space-y-2 border-y py-3">
+    // Focusable but not tabbable: the header's Tasks chip hands focus here when
+    // its jump scrolls the chip out of view.
+    <div
+      id="pr-tasks-section"
+      tabIndex={-1}
+      className="space-y-2 border-y py-3 outline-none"
+    >
       <div className="flex items-center gap-2">
         <span className="text-xs font-medium">Tasks</span>
         {total > 0 && (

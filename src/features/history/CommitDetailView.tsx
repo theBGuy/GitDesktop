@@ -10,6 +10,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { CommitAuthorAvatar } from "@/components/commit-author-avatar";
+import { keepFocusInView, landFocus } from "@/components/confirm-swap-focus";
 import {
   DetailRail,
   DetailRailFilterStatus,
@@ -84,6 +85,7 @@ import {
 } from "@/lib/detail-column";
 import { presentError } from "@/lib/error-summary";
 import { useFocusHandoff } from "@/lib/focus-handoff";
+import { focusIsLost } from "@/lib/focus-lost";
 import { type CommitParent, headBranchPin } from "@/lib/git/api";
 import { sameDiffContent } from "@/lib/git/diff-content";
 import { splitUnifiedDiff } from "@/lib/git/diff-split";
@@ -190,6 +192,40 @@ const HISTORY_DATES_HOLD_TOAST: Record<HistoryDatesHold, string> = {
   search: "Clear History's search to edit this commit's dates.",
 };
 
+/** A painted commit's identity: its repository and its hash. */
+function paintedCommitKey(
+  repo: string,
+  hash: string | undefined,
+): string | undefined {
+  return hash === undefined ? undefined : JSON.stringify([repo, hash]);
+}
+
+/** A comment's file jump: the repository and commit its comment showed under. */
+interface CommentJump {
+  repo: string;
+  hash: string;
+  path: string;
+}
+
+/** What the view shows: the selected commit, the one painted, the open file. */
+interface JumpView {
+  repo: string;
+  hash: string;
+  rendered: string;
+  path: string | null;
+}
+
+/** A jump lands only while its comment's commit is both painted and selected
+ *  in its repository, on the file it named. */
+function commentJumpShows(owed: CommentJump, now: JumpView): boolean {
+  return (
+    owed.repo === now.repo &&
+    owed.hash === now.hash &&
+    owed.hash === now.rendered &&
+    owed.path === now.path
+  );
+}
+
 /** Unmerged entries with no operation stopped: Edit dates refuses. */
 const selectUnresolved = (s: RepoStatus) => s.entries.some(isConflictedEntry);
 
@@ -205,11 +241,14 @@ export function CommitDetailView({
   repoPath,
   hash,
   filterSurface = "history",
+  landsOnMount = false,
 }: {
   repoPath: string;
   hash: string;
   /** The host pane whose file-filter text this view shares. */
   filterSurface?: FileFilterSurface;
+  /** A drill-in that replaced a list: a mount with focus lost lands it here. */
+  landsOnMount?: boolean;
 }) {
   const details = useCommitDetails(repoPath, hash);
   const files = useCommitFiles(repoPath, hash);
@@ -528,6 +567,15 @@ export function CommitDetailView({
     if (document.activeElement === document.body)
       focusHost.current?.focus({ preventScroll: true });
   }, [viewFrame]);
+  // A drill-in (`landsOnMount`) lands lost focus on the host once per mount:
+  // opening it unmounts the row that held focus. The ref, not the deps, keeps
+  // an <Activity> re-show from landing again.
+  const mountLanded = useRef(false);
+  useLayoutEffect(() => {
+    if (mountLanded.current) return;
+    mountLanded.current = true;
+    if (landsOnMount && focusIsLost()) landFocus(focusHost.current);
+  }, [landsOnMount]);
   // True exactly when the early returns below fall through to the content; they
   // keep their own pane comparisons, which the detail-pane retention scan reads.
   const commit = details.data;
@@ -538,24 +586,54 @@ export function CommitDetailView({
   const columnRef = useRef<HTMLDivElement | null>(null);
   const subjectRef = useRef<HTMLHeadingElement | null>(null);
   const bodyRef = useRef<HTMLParagraphElement | null>(null);
-  const shownHash = commit?.hash;
-  const resetFor = useRef(shownHash);
+  // The painted commit, repository-qualified: the view outlives a repository
+  // switch, and two worktrees can show one SHA. A placeholder never crosses
+  // repositories, so painted details are always this repository's.
+  const paintedCommit = paintedCommitKey(repoPath, commit?.hash);
+  const resetFor = useRef(paintedCommit);
   useLayoutEffect(() => {
-    if (shownHash === undefined || shownHash === resetFor.current) return;
-    resetFor.current = shownHash;
+    if (paintedCommit === undefined || paintedCommit === resetFor.current)
+      return;
+    resetFor.current = paintedCommit;
     for (const el of [subjectRef.current, bodyRef.current])
       if (el) el.scrollTop = 0;
     resetDetailColumn(columnRef.current);
-  }, [shownHash]);
-  // A comment's file jump lands once its pick commits (`landCommentFileJump`).
-  const fileJump = useFocusHandoff<string>();
+    keepFocusInView(columnRef.current);
+  }, [paintedCommit]);
+  // A comment's file jump lands once its pick commits (`landCommentFileJump`),
+  // and only while the commit its comment belongs to is both painted and
+  // selected, in the repository it was armed in, on the file it named.
+  const fileJump = useFocusHandoff<CommentJump>();
+  const jumpNow: JumpView = {
+    repo: repoPath,
+    hash,
+    rendered: renderedHash,
+    path: effectivePath,
+  };
+  const liveJump = useRef(jumpNow);
   useLayoutEffect(() => {
+    liveJump.current = jumpNow;
+  });
+  useLayoutEffect(() => {
+    const view = {
+      repo: repoPath,
+      hash,
+      rendered: renderedHash,
+      path: effectivePath,
+    };
     fileJump.commit(
-      (path) => path === effectivePath,
-      (path, claim) =>
-        landCommentFileJump(columnRef.current, diffRegion.current, path, claim),
+      (owed) => commentJumpShows(owed, view),
+      (owed, claim) => {
+        if (!commentJumpShows(owed, liveJump.current)) return;
+        landCommentFileJump(
+          columnRef.current,
+          diffRegion.current,
+          owed.path,
+          claim,
+        );
+      },
     );
-  }, [effectivePath, fileJump]);
+  }, [repoPath, hash, renderedHash, effectivePath, fileJump]);
   const fileList = files.data;
   const contentArm =
     pane !== "skeleton" &&
@@ -577,6 +655,7 @@ export function CommitDetailView({
         focusHost.current = node;
       }}
       tabIndex={-1}
+      data-focus-rescue=""
       // History's rewritten-row landing treats focus here as an app move.
       data-commit-detail-focus-host=""
       className="flex h-full flex-col outline-none"
@@ -743,12 +822,16 @@ export function CommitDetailView({
       toast.info(`${path} isn't in this commit's local diff`);
       return;
     }
-    // The open file commits nothing, so it lands now.
+    // The jump carries its comment's commit, which can be the one still painted
+    // while the selected one loads. The open file commits nothing, so it lands
+    // now, under the same check.
+    const owed = { repo: repoPath, hash: renderedHash, path };
     if (path === effectivePath) {
-      landCommentFileJump(columnRef.current, diffRegion.current, path, true);
+      if (commentJumpShows(owed, liveJump.current))
+        landCommentFileJump(columnRef.current, diffRegion.current, path, true);
       return;
     }
-    fileJump.arm(path);
+    fileJump.arm(owed);
     setSelectedPath(path);
   };
   // Arrow keys walk the file list; the diff loads off a deferred path (above),

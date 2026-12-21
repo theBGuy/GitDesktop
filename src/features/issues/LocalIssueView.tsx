@@ -184,15 +184,18 @@ export function LocalIssueView({
   // A newly shown issue opens the detail column at its header, and focus the
   // keyed thread's remount dropped lands on the view's root. Change-only, so a
   // mount or an `<Activity>` show (which replays this setup) keeps its place.
+  // Keyed on the repository too: worktrees of one repository share local
+  // records, so one id can show under two repository paths.
   const detailColumnRef = useRef<HTMLDivElement>(null);
   const focusHost = useRef<HTMLDivElement | null>(null);
-  const lastColumnId = useRef(id);
+  const columnIdentity = `${repoPath}\n${id}`;
+  const lastColumnId = useRef(columnIdentity);
   useLayoutEffect(() => {
-    if (lastColumnId.current === id) return;
-    lastColumnId.current = id;
+    if (lastColumnId.current === columnIdentity) return;
+    lastColumnId.current = columnIdentity;
     resetDetailColumn(detailColumnRef.current);
     if (focusIsLost()) focusHost.current?.focus({ preventScroll: true });
-  }, [id]);
+  }, [columnIdentity]);
 
   if (!issue) {
     return <DiffPlaceholder message="This local issue no longer exists" />;
@@ -302,6 +305,7 @@ export function LocalIssueView({
         find.paneRef(node);
       }}
       tabIndex={-1}
+      data-focus-rescue=""
       className="flex h-full flex-col outline-none"
       onKeyDown={find.onPaneKeyDown}
     >

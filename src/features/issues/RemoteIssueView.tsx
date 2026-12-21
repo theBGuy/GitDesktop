@@ -743,6 +743,7 @@ export function RemoteIssueView({
         find.paneRef(node);
       }}
       tabIndex={-1}
+      data-focus-rescue=""
       className="@container/issue-detail h-full outline-none"
       onKeyDown={find.onPaneKeyDown}
       {...heldParentProps(hold.holding)}

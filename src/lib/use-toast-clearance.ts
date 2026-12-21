@@ -123,7 +123,8 @@ export function useToastClearance(
     // A scroll of an ancestor moves the bar while the move watch's box still
     // hugs its old rect, and a clipped bar's ratio can cross no threshold.
     // Scroll doesn't bubble, so the document hears it in the capture phase;
-    // one rect read per frame, and a measure only when the bar really moved.
+    // at most one check per frame: one rect read, then a measure (its own
+    // read) only when the bar really moved.
     let scrollFrame = 0;
     const onScroll = (event: Event) => {
       const target = event.target;

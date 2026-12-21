@@ -450,17 +450,6 @@ export function searchProse(
 
 const SCROLLS = /^(auto|scroll|overlay)$/;
 
-/** The nearest vertical scroll host bounds the reveal even when the pane fits. */
-export function scrollingHostOrPane(pane: HTMLElement): HTMLElement {
-  const view = pane.ownerDocument.defaultView;
-  if (!view) return pane;
-  for (let el = pane.parentElement; el; el = el.parentElement) {
-    // Non-visible overflow-x can make overflow-y auto even if y never scrolls.
-    if (SCROLLS.test(view.getComputedStyle(el).overflowY)) return el;
-  }
-  return pane;
-}
-
 /** Every vertical scroll host above `pane`, nearest first. */
 export function scrollHostsOf(pane: HTMLElement): HTMLElement[] {
   const view = pane.ownerDocument.defaultView;
@@ -503,14 +492,38 @@ const CLIPS = /^(hidden|clip|auto|scroll|overlay)$/;
  *  an axis where the box has no extent, touching is enough: a zero-size box
  *  with no layout (all rectangles zero) answers true. */
 export function inView(element: Element): boolean {
+  const shown = shownPart(element);
+  if (!shown) return true;
+  const { box, top, bottom, left, right } = shown;
+  return (
+    (box.height > 0 ? bottom - top >= 1 : top <= bottom) &&
+    (box.width > 0 ? right - left >= 1 : left <= right)
+  );
+}
+
+/** Whether all of the element's box is on screen, through the same clips as
+ *  {@link inView}, allowing a pixel per edge for rounding. A box with no
+ *  layout (all rectangles zero) answers true. */
+export function wholeInView(element: Element): boolean {
+  const shown = shownPart(element);
+  if (!shown) return true;
+  const { box, top, bottom, left, right } = shown;
+  return (
+    top - box.top <= 1 &&
+    box.bottom - bottom <= 1 &&
+    left - box.left <= 1 &&
+    box.right - right <= 1
+  );
+}
+
+/** The element's box cut by every ancestor's visible box on each axis that
+ *  ancestor clips, then by the viewport; inverted edges mean nothing shows.
+ *  Null without a window. */
+function shownPart(element: Element) {
   const view = element.ownerDocument.defaultView;
-  if (!view) return true;
+  if (!view) return null;
   const box = element.getBoundingClientRect();
   let { top, bottom, left, right } = box;
-  const overlapY = (lo: number, hi: number) =>
-    box.height > 0 ? hi - lo >= 1 : lo <= hi;
-  const overlapX = (lo: number, hi: number) =>
-    box.width > 0 ? hi - lo >= 1 : lo <= hi;
   const root = element.ownerDocument.documentElement;
   for (
     let el = element.parentElement;
@@ -532,12 +545,14 @@ export function inView(element: Element): boolean {
       left = Math.max(left, hostLeft);
       right = Math.min(right, hostLeft + el.clientWidth);
     }
-    if (!overlapY(top, bottom) || !overlapX(left, right)) return false;
   }
-  return (
-    overlapY(Math.max(top, 0), Math.min(bottom, view.innerHeight)) &&
-    overlapX(Math.max(left, 0), Math.min(right, view.innerWidth))
-  );
+  return {
+    box,
+    top: Math.max(top, 0),
+    bottom: Math.min(bottom, view.innerHeight),
+    left: Math.max(left, 0),
+    right: Math.min(right, view.innerWidth),
+  };
 }
 
 /** Scrolls instantly from the innermost scroller through `stop` (pane or host)

@@ -10,8 +10,16 @@ import {
 } from "@phosphor-icons/react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, m } from "motion/react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
+import { keepFocusInView } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ElapsedTime } from "@/components/elapsed-time";
 import { Markdown } from "@/components/markdown/markdown";
@@ -58,6 +66,7 @@ import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
 import {
   DETAIL_BODY_MIN_CLASS,
+  resetDetailColumn,
   SHORT_PANE_HOST_CLASS,
 } from "@/lib/detail-column";
 import { useForgeStatus } from "@/lib/git/queries";
@@ -89,6 +98,7 @@ import {
 } from "@/lib/pulls/reviews-history";
 import { useSecretPreview, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
+import { scrollAreaViewport } from "@/lib/stores/list-scroll";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import {
   type ReviewContext,
@@ -438,6 +448,61 @@ export function PrReviewPanel({
     // column's fold reveals through the column, not just within the panel.
     revealInScrollHost: true,
   });
+  // The panel stays mounted across pull requests, so each of its scrollers (the
+  // find root, plus at full height the header and the output) opens another
+  // review at its top. Change-only, so a mount or an `<Activity>` show (which
+  // replays this setup) keeps its place.
+  const scrollRoot = useRef<HTMLDivElement | null>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const outputRef = useRef<HTMLDivElement | null>(null);
+  const findRootRef = find.rootRef;
+  const rootRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      findRootRef(node);
+      scrollRoot.current = node;
+    },
+    [findRootRef],
+  );
+  const scrolledFor = useRef(scopeKey);
+  useLayoutEffect(() => {
+    if (scrolledFor.current === scopeKey) return;
+    scrolledFor.current = scopeKey;
+    for (const el of [hostRef.current, scrollAreaViewport(outputRef.current)])
+      if (el) el.scrollTop = 0;
+    resetDetailColumn(scrollRoot.current);
+    // The column reset keeps only what the inner scrollers left showing, so a
+    // focused control kept across reviews is revealed through them.
+    keepFocusInView(scrollRoot.current);
+  }, [scopeKey]);
+  // Crossing the pane's short threshold hands scrolling between the header and
+  // output and the find root, which can leave a focused control out of view.
+  // The container query decides the mode, so it is read from the header's
+  // computed overflow, never recomputed; a resize within one mode does nothing.
+  const paneEl = useRef<HTMLDivElement | null>(null);
+  const findPaneRef = find.paneRef;
+  const paneRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      findPaneRef(node);
+      paneEl.current = node;
+    },
+    [findPaneRef],
+  );
+  useEffect(() => {
+    const pane = paneEl.current;
+    const host = hostRef.current;
+    const view = pane?.ownerDocument.defaultView;
+    if (!pane || !host || !view) return;
+    const modeOf = () => view.getComputedStyle(host).overflowY;
+    let mode = modeOf();
+    const observer = new ResizeObserver(() => {
+      const next = modeOf();
+      if (next === mode) return;
+      mode = next;
+      keepFocusInView(scrollRoot.current);
+    });
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, []);
   const scopeKeyRef = useLatestRef(scopeKey);
   const holdRef = useLatestRef(conversationHoldReason);
   const staleRef = useLatestRef(stale);
@@ -453,7 +518,6 @@ export function PrReviewPanel({
   const [focusArmedFor, setFocusArmedFor] = useState<string | null>(null);
   if (focusArmedFor !== null && focusArmedFor !== scopeKey)
     setFocusArmedFor(null);
-  const hostRef = useRef<HTMLDivElement>(null);
   const pickerRef = useRef<HTMLButtonElement>(null);
   const showPost = Boolean(onPost) && text.trim() !== "" && !generating;
   useLayoutEffect(() => {
@@ -560,7 +624,7 @@ export function PrReviewPanel({
 
   return (
     <div
-      ref={find.paneRef}
+      ref={paneRef}
       tabIndex={-1}
       onKeyDown={find.onPaneKeyDown}
       className={cn(
@@ -578,7 +642,7 @@ export function PrReviewPanel({
           it is the panel's only scroller; pb-2 is the 8px bottom slack every scroller
           holding a Switch keeps. */}
       <div
-        ref={find.rootRef}
+        ref={rootRef}
         className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-2"
       >
         {/* The header shrinks and scrolls down to its min-h-24 floor before the output
@@ -1037,7 +1101,10 @@ export function PrReviewPanel({
             `relative`-only) so long review output can't leak a window scrollbar. The
             min-h-24 floor keeps a few lines of output in view however tall the header;
             a short pane gives it its natural height, so the find root scrolls it. */}
-        <ScrollArea className="ph-no-capture min-h-24 flex-1 overflow-hidden short-pane:flex-none">
+        <ScrollArea
+          ref={outputRef}
+          className="ph-no-capture min-h-24 flex-1 overflow-hidden short-pane:flex-none"
+        >
           <div className="p-4">
             {deltaState &&
               DELTA_NOTE[deltaState] &&

@@ -1223,7 +1223,9 @@ the ratchet is `scripts/popup-scroller-containment.test.mjs`.
   (the one the pane renders from, never a deferral of the list's own). A
   frame rescue that runs while its view stays mounted may keep the body-only
   test. A landing still only TAKES lost focus, never moves it off a visible
-  element.
+  element; the one visible element that counts as lost is the shared focus
+  rescue's landing on a detail view's host (Detail column reset, below),
+  which a later landing may take over.
 
 ## Seam idioms (the spec template's "Idioms at this seam" field reads this list)
 
@@ -1955,10 +1957,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   element carries a literal `data-confirm-swap`, and a leave that takes the
   section itself tries the `data-confirm-host` ancestor's fallbacks before the
   host. A successor never runs, sends or deletes on Enter, since a held Enter
-  repeats. One whose fresh Enter still acts ignores a repeat: a button takes
+  repeats. The swap lands it through `landFocus` (same module), which ignores
+  a repeated Enter on it until it sees a fresh key, so one whose fresh Enter
+  still acts needs no guard of its own. A dialog opener that Base UI returns
+  focus to on close is no landing of ours: it takes
   `onKeyDown={ignoreHeldEnter}` from the same module (preventing the keydown
   cancels its click), while an editor-opening row or an add input checks
-  `!e.repeat` in its own Enter handler. A row whose safe control is a
+  `!e.repeat` in its own Enter handler. A row that a refetch can drop while
+  a prompt holds focus captures `captureSuccessorLanding(node)` before it
+  asks and calls the result once the prompt closed on a row that is gone,
+  wherever the close put focus (Base UI can return it to an earlier opener),
+  so it lands where a confirmed delete would. A row whose safe control is a
   component that takes no DOM props marks it with `markSwapStop(selector)` on
   the row ref. The act button holds by reason while pending, so it keeps
   focus through the write. A swap between two host elements of the same type
@@ -2732,11 +2741,33 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `SHORT_PANE_HOST_CLASS` (same module; its height comes from flex, never its
   content) and its descendants take `short-pane:` utilities, a variant defined
   once in `src/App.css` that applies while that `pane` container is under
-  40rem tall. A focus landing focuses with `preventScroll` and then reveals
-  itself through every scroll host above it with `revealFocusLanding`
-  (`src/components/confirm-swap-focus.tsx`), so it never lands out of view;
-  Back from a PR commit drill-in lands on the commit's row through
-  `useCommitRowLanding` (`src/features/conversations/CommitsList.tsx`).
+  40rem tall. The landings these columns add (a confirm-swap successor, the
+  diff Retry, a commit row, a comment's file jump, the Trim box, a drill-in
+  that opens with focus lost) go through `landFocus` in
+  `src/components/confirm-swap-focus.tsx`. It focuses with `preventScroll`,
+  reveals the target through every scroll host above it (`revealFocusLanding`)
+  and ignores an Enter still held from the press that caused the landing until
+  a fresh key. A rescue that lands a non-activating focus host after an arm
+  swap or record switch keeps a plain `focus({ preventScroll: true })`;
+  `ignoreHeldEnter` guards a control that focus reaches without a landing of
+  ours, such as a dialog opener Base UI returns focus to or a dialog's own
+  buttons. Back from a PR commit drill-in lands on the commit's row through
+  `useCommitRowLanding` (`src/features/conversations/CommitsList.tsx`). Each
+  detail view keys the resets, handoffs and landings above on ONE painted
+  identity (repository, lens and item as painted, not merely selected). Its
+  `tabIndex={-1}` focus host carries `data-focus-rescue`
+  (`src/lib/focus-rescue.ts`, installed once at the app root): when the
+  control holding focus inside it leaves the DOM and nothing has landed focus
+  by the next frame, focus lands on the nearest owner still shown. That
+  landing counts as lost in `focusIsLost`, so a landing that runs after an
+  await tests `focusIsLost()` rather than comparing `document.activeElement`
+  with `document.body`, or the rescue pre-empts it. A scroll of ours that is
+  not a landing (a jump, a reset that zeroes inner scrollers, a short-pane
+  mode switch on resize) ends with `keepFocusInView` from the same module:
+  when it left the focused element inside the column or pane it is given not
+  wholly in view, focus moves to the target the scroll showed, or, without
+  one, the element is revealed through every scroll host above it, as a
+  landing is.
 
 ## Rust / Tauri conventions
 

@@ -19,13 +19,26 @@ export const CLAIM_HOLD_SELECTOR =
  *  (frame rates vary), well past the confirm's 100 ms exit animation. */
 export const DIALOG_CLAIM_MS = 500;
 
+// The element a focus rescue landed on, until focus next moves. Kept here, not
+// in the rescue module, so this module imports nothing of it.
+let rescueLanding: Element | null = null;
+
+/** Marks `el` as a focus rescue's landing, or clears the mark (null). The
+ *  rescue clears it on any other focus move and when it stops. */
+export function markRescueLanding(el: Element | null): void {
+  rescueLanding = el;
+}
+
 // Whether keyboard focus is somewhere the user can't continue from: nowhere,
 // on <body>, on a detached node, or on an element that isn't rendered. The last
 // is the `<Activity>` reveal case: the commit that hides the old tab sets
 // `display: none` on it while focus still sits there, and the browser drops it
-// to <body> only later. Callers only ever TAKE lost focus with it.
+// to <body> only later. Callers only ever TAKE lost focus with it, so a rescue's
+// landing still counts as lost: a taker that runs after the rescue's frame
+// lands its own target, as it did when focus sat on <body>.
 export function focusIsLost(): boolean {
   const el = document.activeElement;
   if (el === null || el === document.body || !el.isConnected) return true;
+  if (el === rescueLanding) return true;
   return !isRendered(el);
 }

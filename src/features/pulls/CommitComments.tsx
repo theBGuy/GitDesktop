@@ -10,6 +10,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
+import { landFocus } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
@@ -451,27 +452,27 @@ function toThread(c: CommitCommentOut): PrThreadOut {
 }
 
 /** Lands a comment's file jump (`onSelectFile`) like a rail pick, on the
- *  file's `data-path` row under `root` when `claim` holds (on `root` itself
- *  while a collapsed rail draws no rows), and shows the top of `diff` through
- *  every column above it: the link sits below the diff, and its comment can
- *  move inline (unmounting the link) once the diff loads. The row is revealed
- *  last with the least move, so focus never lands out of sight and the diff's
- *  top stays in view as far as the row leaves room. */
+ *  file's `data-path` row under `root` (on `root` itself while a collapsed
+ *  rail draws no rows), and shows the top of `diff` through every column above
+ *  it: the link sits below the diff, and its comment can move inline
+ *  (unmounting the link) once the diff loads. The row is revealed last with the
+ *  least move, so the diff's top stays in view as far as the row leaves room.
+ *  Without `claim` (the user moved focus since the press) it moves nothing, so
+ *  the control they focused stays where they see it. */
 export function landCommentFileJump(
   root: HTMLElement | null,
   diff: HTMLElement | null,
   path: string,
   claim: boolean,
 ): void {
-  if (!diff) return;
+  if (!diff || !claim) return;
   const stop = outermostScrollHostOrPane(diff);
   const row = root?.querySelector<HTMLElement>(
     `[data-path="${CSS.escape(path)}"]`,
   );
-  if (claim && row) row.focus({ preventScroll: true });
-  else if (claim) root?.focus({ preventScroll: true });
+  landFocus(row ?? root);
   revealElementEdge(diff, stop, "start");
-  if (claim && row) revealElementEdge(row, stop, "start");
+  if (row) revealElementEdge(row, stop, "start");
 }
 
 /**

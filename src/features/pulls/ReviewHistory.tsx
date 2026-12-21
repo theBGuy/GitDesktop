@@ -11,6 +11,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
+  captureSuccessorLanding,
   InlineConfirm,
   ignoreHeldEnter,
   revealFocusLanding,
@@ -82,8 +83,8 @@ const DELETE_LABEL: Record<"partial" | "review", string> = {
 };
 
 /** Resolves a task after the prompt asked while `closesCompleted` read `before`
- *  finished closing (or another prompt took its place): Base UI has then given
- *  focus back to the control that opened it, where a swap-focus landing starts. */
+ *  finished closing, or another prompt took its place. Who holds focus then is
+ *  the caller's to decide; this promises no focus return. */
 function promptClosed(before: number): Promise<void> {
   const closed = (s: ReturnType<typeof useConfirm.getState>) =>
     s.closesCompleted !== before || s.request !== null;
@@ -227,6 +228,7 @@ export function ReviewHistory({
   const records = [...(history.data ?? []), ...partialRecords].sort(
     (a, b) => b.finishedAt - a.finishedAt,
   );
+  const recordsRef = useLatestRef(records);
 
   function closeEdit() {
     editSessionRef.current = null;
@@ -357,9 +359,22 @@ export function ReviewHistory({
 
   // Asks first, then deletes once the prompt has closed, so a confirmed delete
   // leaves from the trash button and its focus lands as the swap ref places it.
-  // Only for the PR still shown here: the record id belongs to its scope.
+  // Only while the panel is mounted under the review scope the ask started in
+  // (repository, lens and PR) and its list still holds the record: the record id
+  // belongs to that scope, and a refetch may drop it under the prompt.
   async function deleteRecord(r: PersistedReview) {
     const startedFor = scopeKey;
+    // A refetch that drops the row under the prompt takes its trash along, so
+    // the dialog's focus return lands on nothing or on an earlier opener still
+    // mounted; its successors are read now, while the row is still there.
+    const section = sectionRef.current;
+    const landSuccessor =
+      section === null
+        ? null
+        : captureSuccessorLanding(
+            section.querySelector(`[data-row="${CSS.escape(r.id)}"]`) ??
+              section,
+          );
     const before = useConfirm.getState().closesCompleted;
     const asking = useConfirm.getState().ask({
       title: `${DELETE_LABEL[isPartialReview(r) ? "partial" : "review"]}?`,
@@ -368,9 +383,14 @@ export function ReviewHistory({
       confirmVariant: "destructive",
     });
     const prompted = useConfirm.getState().request !== null;
-    if (!(await asking)) return;
+    const confirmed = await asking;
     if (prompted) await promptClosed(before);
     if (!mountedRef.current || scopeKeyRef.current !== startedFor) return;
+    if (!recordsRef.current.some((x) => x.id === r.id)) {
+      landSuccessor?.();
+      return;
+    }
+    if (!confirmed) return;
     await del.mutateAsync(r.id).catch(toastError);
   }
 
@@ -605,6 +625,7 @@ export function ReviewHistory({
                     type="button"
                     aria-label={DELETE_LABEL[partial ? "partial" : "review"]}
                     className="shrink-0 text-muted-foreground hover:text-destructive"
+                    onKeyDown={ignoreHeldEnter}
                     onClick={() => void deleteRecord(r)}
                   >
                     <TrashIcon className="size-3.5" />
@@ -626,8 +647,10 @@ export function ReviewHistory({
                         {/* A fixed cap, not the long-form one: the box grows
                             with its text, so uncapped it would put Save a
                             whole review below the caret in the header. A short
-                            pane caps it lower, so the box and its Save row
-                            fit the pane together. */}
+                            pane caps it lower, so the box and its Save row fit
+                            a pane whose scrollport has room for both; a smaller
+                            one (an open Find bar) shows the box from its top
+                            and Save scrolls in when Tab reaches it. */}
                         {/* Shares the swap ref and attaches before the
                             container, so the box takes focus from the Trim
                             press that opened it. */}

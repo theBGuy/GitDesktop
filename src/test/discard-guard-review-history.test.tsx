@@ -96,9 +96,40 @@ async function mount(user: ReturnType<typeof userEvent.setup>) {
   await user.click(
     await screen.findByRole("button", { name: /Previous reviews/ }),
   );
+  return client;
 }
 
 const realAsk = useConfirm.getState().ask;
+
+/** Counts every prompt asked from here on. */
+function countAsks() {
+  const asks = { count: 0 };
+  useConfirm.setState({
+    ask: (...args: Parameters<typeof realAsk>) => {
+      asks.count += 1;
+      return realAsk(...args);
+    },
+  });
+  return asks;
+}
+
+/** Counts the auto-repeated keydowns `target()` receives while `run` runs. */
+async function repeatsOn(
+  target: () => Element | null,
+  run: () => Promise<void>,
+) {
+  let count = 0;
+  const onKey = (e: KeyboardEvent) => {
+    if (e.repeat && e.target === target()) count += 1;
+  };
+  document.addEventListener("keydown", onKey, true);
+  try {
+    await run();
+  } finally {
+    document.removeEventListener("keydown", onKey, true);
+  }
+  return count;
+}
 
 beforeEach(() => {
   useConfirm.setState({ request: null, requestHold: null, ask: realAsk });
@@ -274,6 +305,23 @@ describe("trim", () => {
     expect(box()).toHaveValue("Findings of r1.");
   });
 
+  // Control: drop the box's held-Enter guard; red: the unchanged value.
+  it("the Enter held from the Trim press types nothing in the box; a fresh Enter does", async () => {
+    const user = userEvent.setup({ delay: 10 });
+    await mount(user);
+    await user.click(header("r1"));
+    act(() => trimButton().focus());
+    const repeats = await repeatsOn(box, () => user.keyboard("{Enter>8/}"));
+    await waitFor(() => expect(document.activeElement).toBe(box()));
+    // The press opened the trim, and its held repeats reached the box.
+    expect(repeats).toBeGreaterThan(0);
+    expect(box()).toHaveValue("Findings of r1.");
+    await user.keyboard("{Enter}");
+    const value = (box() as HTMLTextAreaElement).value;
+    expect(value.replace("\n", "")).toBe("Findings of r1.");
+    expect(value).toHaveLength("Findings of r1.".length + 1);
+  });
+
   // Control: drop the box's swap ref; red: the focus-in-the-box assertion.
   it("opening the trim puts focus in its box", async () => {
     const user = userEvent.setup();
@@ -392,6 +440,8 @@ describe("trim reveal", () => {
   /** The edit block's bottom inside the scroller's visible box. */
   const formBottom = (el: HTMLElement) => FORM.at + FORM.height - el.scrollTop;
 
+  // Control: mark only the box's own wrapper as the trim form; red: Save's
+  // containment.
   it("opening Trim shows the whole edit block, Save row included", async () => {
     const user = userEvent.setup();
     const el = await mountInScroller(user);
@@ -400,6 +450,10 @@ describe("trim reveal", () => {
     await waitFor(() => expect(document.activeElement).toBe(box()));
     expect(formBottom(el)).toBeLessThanOrEqual(VIEW);
     expect(FORM.at - el.scrollTop).toBeGreaterThanOrEqual(0);
+    // The measured block is the one that holds Save.
+    expect(
+      screen.getByRole("button", { name: "Save" }).closest("[data-trim-form]"),
+    ).not.toBeNull();
   });
 
   it("typing in the box never scrolls the block back after the user moved", async () => {
@@ -478,6 +532,177 @@ describe("delete", () => {
       await waitFor(() => expect(document.activeElement).toBe(header(next)));
     },
   );
+
+  // Control: drop deleteRecord's listed check; red: nothingDeleted.
+  it("a row a refetch drops under the prompt is not deleted on Delete", async () => {
+    const user = userEvent.setup();
+    const client = await mount(user);
+    await user.click(trashOf("r1", REVIEW_LABEL));
+    await screen.findByRole("dialog", { name: `${REVIEW_LABEL}?` });
+    const before = useConfirm.getState().closesCompleted;
+    state.done = state.done.filter((r) => r.id !== "r1");
+    await act(() => client.invalidateQueries());
+    await waitFor(() =>
+      expect(document.querySelector('[data-row="r1"]')).toBeNull(),
+    );
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() =>
+      expect(useConfirm.getState().closesCompleted).toBeGreaterThan(before),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(nothingDeleted()).toBe(true);
+  });
+
+  // Control: drop deleteRecord's dropped-row landing; red: focus on <body>.
+  it.each(["Delete", "Cancel"])(
+    "a row a refetch drops under the prompt hands focus to the next row on %s",
+    async (label) => {
+      const user = userEvent.setup();
+      const client = await mount(user);
+      await user.click(trashOf("r1", REVIEW_LABEL));
+      await screen.findByRole("dialog", { name: `${REVIEW_LABEL}?` });
+      state.done = state.done.filter((r) => r.id !== "r1");
+      await act(() => client.invalidateQueries());
+      await waitFor(() =>
+        expect(document.querySelector('[data-row="r1"]')).toBeNull(),
+      );
+      await user.click(screen.getByRole("button", { name: label }));
+      await waitFor(() => expect(document.activeElement).toBe(header("p1")));
+      expect(nothingDeleted()).toBe(true);
+    },
+  );
+
+  // Control: land only while focus is lost; red: focus stays on r2's trash.
+  // With the prompted trash gone, the close gives focus back to an earlier
+  // opener that is still mounted.
+  it("a row a refetch drops under the prompt hands focus to the next row when the close lands on an earlier opener", async () => {
+    const user = userEvent.setup();
+    const client = await mount(user);
+    await user.click(trashOf("r2", REVIEW_LABEL));
+    await screen.findByRole("dialog", { name: `${REVIEW_LABEL}?` });
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(trashOf("r2", REVIEW_LABEL)),
+    );
+    await user.click(trashOf("r1", REVIEW_LABEL));
+    await screen.findByRole("dialog", { name: `${REVIEW_LABEL}?` });
+    state.done = state.done.filter((r) => r.id !== "r1");
+    await act(() => client.invalidateQueries());
+    await waitFor(() =>
+      expect(document.querySelector('[data-row="r1"]')).toBeNull(),
+    );
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(document.activeElement).toBe(header("p1")));
+    expect(nothingDeleted()).toBe(true);
+  });
+
+  // Control: land through the section's fallbacks only (the host arms
+  // dropped); red: focus on <body>.
+  it.each([
+    ["the host's fallback", true],
+    ["the host", false],
+  ] as const)(
+    "the only row a refetch drops under the prompt hands focus to %s",
+    async (_where, withFallback) => {
+      state.done = [rec("r1", 1_700_000_200_000)];
+      state.partials = [];
+      const user = userEvent.setup();
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={client}>
+          <div data-testid="host" data-confirm-host tabIndex={-1}>
+            {withFallback && (
+              <button type="button" data-confirm-fallback>
+                Provider
+              </button>
+            )}
+            <ReviewHistory
+              repoPath={REPO}
+              lens="origin"
+              prKind="remote"
+              prRef="7"
+            />
+          </div>
+          <ConfirmDialogHost />
+        </QueryClientProvider>,
+      );
+      await user.click(
+        await screen.findByRole("button", { name: /Previous reviews/ }),
+      );
+      await user.click(trashOf("r1", REVIEW_LABEL));
+      await screen.findByRole("dialog", { name: `${REVIEW_LABEL}?` });
+      state.done = [];
+      await act(() => client.invalidateQueries());
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: /Previous reviews/ }),
+        ).toBeNull(),
+      );
+      await user.click(screen.getByRole("button", { name: "Delete" }));
+      const landing = withFallback
+        ? screen.getByRole("button", { name: "Provider" })
+        : screen.getByTestId("host");
+      await waitFor(() => expect(document.activeElement).toBe(landing));
+      expect(nothingDeleted()).toBe(true);
+    },
+  );
+
+  // Control: drop the trash button's ignoreHeldEnter; red: asks.count.
+  it("the Enter held from the prompt's Cancel doesn't reopen it from the trash; a fresh Enter does", async () => {
+    const user = userEvent.setup({ delay: 20 });
+    await mount(user);
+    const asks = countAsks();
+    const trash = trashOf("r1", REVIEW_LABEL);
+    act(() => trash.focus());
+    await user.keyboard("{Enter}");
+    await screen.findByRole("dialog", { name: `${REVIEW_LABEL}?` });
+    expect(asks.count).toBe(1);
+    act(() => screen.getByRole("button", { name: "Cancel" }).focus());
+    const repeats = await repeatsOn(
+      () => trash,
+      () => user.keyboard("{Enter>20/}"),
+    );
+    // The held press cancelled, and its repeats reached the trash.
+    expect(repeats).toBeGreaterThan(0);
+    expect(asks.count).toBe(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(trash);
+    await user.keyboard("{Enter}");
+    await screen.findByRole("dialog", { name: `${REVIEW_LABEL}?` });
+    expect(asks.count).toBe(2);
+  });
+
+  // Control: drop landFocus's held-Enter guard; red: the header toggles.
+  it("the Enter held from the prompt's Delete doesn't toggle the next row's header; a fresh Enter does", async () => {
+    const user = userEvent.setup({ delay: 20 });
+    await mount(user);
+    await user.click(trashOf("r1", REVIEW_LABEL));
+    await screen.findByRole("dialog", { name: `${REVIEW_LABEL}?` });
+    act(() => screen.getByRole("button", { name: "Delete" }).focus());
+    // Counted, not read from aria-expanded: an even number of toggles would
+    // leave it as it was.
+    let toggles = 0;
+    const onClick = (e: MouseEvent) => {
+      if (e.target === header("p1")) toggles += 1;
+    };
+    document.addEventListener("click", onClick, true);
+    const repeats = await repeatsOn(
+      () => header("p1"),
+      () => user.keyboard("{Enter>20/}"),
+    ).finally(() => document.removeEventListener("click", onClick, true));
+    expect(deleteReview).toHaveBeenCalledWith(REPO, "r1");
+    // The held press deleted, and its repeats reached the successor.
+    expect(repeats).toBeGreaterThan(0);
+    expect(document.activeElement).toBe(header("p1"));
+    expect(toggles).toBe(0);
+    expect(header("p1")).toHaveAttribute("aria-expanded", "false");
+    await user.keyboard("{Enter}");
+    expect(header("p1")).toHaveAttribute("aria-expanded", "true");
+  });
 
   it("control: with the prompt bypassed, the press deletes at once", async () => {
     useConfirm.setState({ ask: async () => true });

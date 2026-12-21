@@ -117,8 +117,9 @@ test("mutation control: a helper that skips the note fails the pin", () => {
 const FILE_PICKS = {
   "src/features/pulls/PrCommitDetail.tsx": {
     // The file row's keyboard activation and click, and the commit comments'
-    // path chip through `pickFromComments`, which arms its landing first.
-    userCalls: 3,
+    // path chip through `pickFromComments`: once when it arms its landing, and
+    // once on the open file, which lands at once but still notes the pick.
+    userCalls: 4,
     userProps: 0,
     automatic: [],
   },
@@ -177,6 +178,17 @@ function auditPaths(source, expected) {
     problems.push(`pickPath props: ${props}, expected ${expected.userProps}`);
   return problems;
 }
+
+test("mutation control: an open-file comment jump that skips the pick fails the pin", () => {
+  const file = "src/features/pulls/PrCommitDetail.tsx";
+  const source = read(file).replace(/\r\n/g, "\n");
+  const silent = source.replace(
+    "      pickPath(path);\n      landCommentFileJump(",
+    "      landCommentFileJump(",
+  );
+  assert.notEqual(silent, source, "mutation target not found");
+  assert.notDeepEqual(auditPaths(silent, FILE_PICKS[file]), []);
+});
 
 // Every call a child makes through the prop it is handed `pickPath` on.
 const PICK_PROP_CHILDREN = {

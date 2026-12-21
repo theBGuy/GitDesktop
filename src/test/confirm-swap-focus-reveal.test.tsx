@@ -128,6 +128,22 @@ function RowsHost({ rows }: { rows: { id: string; at: number }[] }) {
   );
 }
 
+const spyOnFocus = () => vi.spyOn(HTMLElement.prototype, "focus");
+
+/** Every focus call the landing made on `landed` asked for no native scroll:
+ *  that also moves overflow-hidden clip boxes and the window. */
+function expectLandedWithoutScroll(
+  focus: ReturnType<typeof spyOnFocus>,
+  landed: HTMLElement,
+) {
+  const calls = focus.mock.contexts.flatMap((el, i) =>
+    el === landed ? [focus.mock.calls[i]] : [],
+  );
+  expect(calls.length, "the landing focused it").toBeGreaterThan(0);
+  for (const args of calls) expect(args).toEqual([{ preventScroll: true }]);
+  focus.mockRestore();
+}
+
 describe("a confirm swap's focus landing", () => {
   it("scrolls a landing below its scroller's box into it, the least that shows it", async () => {
     const user = userEvent.setup();
@@ -135,9 +151,11 @@ describe("a confirm swap's focus landing", () => {
     const box = screen.getByTestId("scroller");
     await user.click(screen.getByRole("button", { name: "Trim" }));
     stubScroller(box, 255);
+    const focus = spyOnFocus();
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     const trim = screen.getByRole("button", { name: "Trim" });
     expect(document.activeElement).toBe(trim);
+    expectLandedWithoutScroll(focus, trim);
     // Its bottom edge lines up 2 px inside the box's bottom edge.
     expect(box.scrollTop).toBe(2588 + HEIGHT + 2 - VIEW);
     expect(inScroller(2588)).toBe(true);
@@ -169,10 +187,12 @@ describe("a confirm swap's focus landing", () => {
     const box = screen.getByTestId("scroller");
     await user.click(screen.getByRole("button", { name: "Remove a" }));
     stubScroller(box, 255);
+    const focus = spyOnFocus();
     await user.click(screen.getByRole("button", { name: "Delete a" }));
     await act(async () => undefined);
     const next = screen.getByRole("button", { name: "Remove b" });
     expect(document.activeElement).toBe(next);
+    expectLandedWithoutScroll(focus, next);
     expect(box.scrollTop).toBe(1200 + HEIGHT + 2 - VIEW);
     expect(inScroller(1200)).toBe(true);
   });

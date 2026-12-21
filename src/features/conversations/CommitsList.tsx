@@ -1,5 +1,5 @@
-import { type Ref, useLayoutEffect, useRef } from "react";
-import { revealFocusLanding } from "@/components/confirm-swap-focus";
+import { type KeyboardEvent, type Ref, useLayoutEffect, useRef } from "react";
+import { landFocus } from "@/components/confirm-swap-focus";
 import { RelativeTime } from "@/components/relative-time";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { clipTitle } from "@/lib/clip-title";
@@ -47,9 +47,7 @@ export function useCommitRowLanding(identity: string, listShown: boolean) {
           rows.find((row) => row.dataset.row === owed.id) ??
           rows[0] ??
           list.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]');
-        if (!target) return;
-        target.focus({ preventScroll: true });
-        if (document.activeElement === target) revealFocusLanding(target);
+        landFocus(target);
       },
     );
   }, [handoff, identity, listShown]);
@@ -87,14 +85,24 @@ export function CommitsList({
   listRef?: Ref<HTMLDivElement>;
 }) {
   // Arrow keys walk the list, mirroring the app's other selectable lists; only
-  // wired when the list is interactive (onSelect present).
+  // wired when the list is interactive (onSelect present). They step from the
+  // focused row when focus sits on one (the Back landing clears the selection
+  // and opens nothing), else from the selection.
   const onKeyDown = onSelect
-    ? listKeyboardNav({
-        items: commits,
-        activeIndex: commits.findIndex((c) => c.id === selectedId),
-        onActivate: (c) => onSelect(c.id),
-        rowKey: (c) => c.id,
-      })
+    ? (e: KeyboardEvent<HTMLDivElement>) => {
+        const focused =
+          e.target instanceof HTMLElement
+            ? e.target.closest<HTMLElement>("[data-row]")?.dataset.row
+            : undefined;
+        const at = commits.findIndex((c) => c.id === focused);
+        listKeyboardNav({
+          items: commits,
+          activeIndex:
+            at === -1 ? commits.findIndex((c) => c.id === selectedId) : at,
+          onActivate: (c) => onSelect(c.id),
+          rowKey: (c) => c.id,
+        })(e);
+      }
     : undefined;
 
   return (

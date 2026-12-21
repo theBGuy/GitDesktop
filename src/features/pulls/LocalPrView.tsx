@@ -920,14 +920,17 @@ export function LocalPrView({
   // this stays above every layout effect here that can scroll the column. The
   // thread is keyed per PR, so focus inside it falls to <body> on a switch: land
   // it on the view's sink, which sits outside the column and moves no scroller.
+  // Keyed on the repository too: worktrees of one repository share local
+  // records, so one id can show under two repository paths.
   const columnRef = useRef<HTMLDivElement>(null);
-  const columnIdRef = useRef(id);
+  const columnIdentity = `${repoPath}\n${id}`;
+  const columnIdRef = useRef(columnIdentity);
   useLayoutEffect(() => {
-    if (columnIdRef.current === id) return;
-    columnIdRef.current = id;
+    if (columnIdRef.current === columnIdentity) return;
+    columnIdRef.current = columnIdentity;
     resetDetailColumn(columnRef.current);
     if (focusIsLost()) viewSinkRef.current?.focus({ preventScroll: true });
-  }, [id]);
+  }, [columnIdentity]);
   // The committed render's availability, for a generation's chunks that outlive
   // their render: chips nobody can see would be written on Save. Written in an
   // effect so a discarded render never lands.
@@ -1982,6 +1985,7 @@ export function LocalPrView({
                 repoPath={repoPath}
                 hash={selectedCommitHash}
                 filterSurface="local-pr-commits"
+                landsOnMount
               />
             </div>
           </div>
@@ -2020,6 +2024,7 @@ export function LocalPrView({
     <div
       ref={find.paneRef}
       tabIndex={-1}
+      data-focus-rescue=""
       className="flex h-full flex-col outline-none"
       onKeyDown={find.onPaneKeyDown}
     >

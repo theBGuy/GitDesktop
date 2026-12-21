@@ -1,7 +1,8 @@
 // Pins how far toasts lift above a docked action bar: the bar's distance from
 // the viewport bottom plus a gap, capped so the tallest toast stays inside the
-// window, nothing for a bar off-screen or a measurement that isn't a number,
-// the move watch's root box around the bar, and the shared
+// window, nothing for a bar at or below the viewport's bottom edge or a
+// measurement that isn't a number (a bar above the viewport can still get the
+// full capped lift), the move watch's root box around the bar, and the shared
 // store's max-of-entries aggregate that notifies only when the lift actually
 // changes.
 //
@@ -133,6 +134,10 @@ test("a fractional measurement rounds before the gap is added", () => {
 
 test("a bar near the window top lifts no further than keeps the tallest toast inside", () => {
   const room = 500 - TOAST_MAX_HEIGHT - 12;
+  // Read from the stylesheets, not the constant: App.css caps a toast's content
+  // at 160 px and sonner adds 32 px of padding and a 2 px border, so a 500 px
+  // window leaves 294.
+  assert.equal(room, 294);
   assert.equal(
     barClearance({ viewportHeight: 500, barTop: 17, gap: 12 }),
     room,

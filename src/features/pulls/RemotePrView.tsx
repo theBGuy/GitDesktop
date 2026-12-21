@@ -30,6 +30,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { keepFocusInView, landFocus } from "@/components/confirm-swap-focus";
 import { DetailRailFilterStatus } from "@/components/detail-rail";
 import { DetailTitleRow } from "@/components/detail-title-row";
 import { DiffStat } from "@/components/diff-stat";
@@ -158,6 +159,7 @@ import {
   isPrArchivedRefusal,
   presentError,
 } from "@/lib/error-summary";
+import { useFocusHandoff } from "@/lib/focus-handoff";
 import { focusIsLost } from "@/lib/focus-lost";
 import {
   gitFetch,
@@ -465,10 +467,13 @@ function useDiffRetryOwner(shown: boolean) {
     const target = node.current;
     if (target === null) return;
     const left = lastIn.current;
-    if (handed && document.activeElement === document.body)
-      target.focus({ preventScroll: true });
-    else if (mounted && left !== null && !left.isConnected && focusIsLost())
-      target.focus({ preventScroll: true });
+    const lands =
+      (handed && document.activeElement === document.body) ||
+      (mounted && left !== null && !left.isConnected && focusIsLost());
+    if (!lands) return;
+    // Both placements sit in the scrolling PR column, so a landing can fall
+    // below its fold.
+    landFocus(target);
   });
   return { hostRef, retryRef };
 }
@@ -1429,8 +1434,11 @@ export function RemotePrView({
   if (feedLatch !== feedOpenFor) setFeedOpenFor(feedLatch);
   const feedReady = feedLatch !== null;
   // The header chip's "View" asks for the tasks section, which mounts with the
-  // feed: armed per shown PR and consumed once the section is in the DOM.
+  // feed: armed per shown PR and consumed once the section is in the DOM. The
+  // wait can last seconds, so a press or a fresh non-modifier key after the
+  // chip's press retires the jump, unless focus is lost by then.
   const [tasksScrollFor, setTasksScrollFor] = useState<string | null>(null);
+  const tasksJump = useFocusHandoff<string>();
   const pendingPrSection = useUiStore((s) => s.pendingPrSection);
   const setPendingPrSection = useUiStore((s) => s.setPendingPrSection);
   const pendingReviewId = useUiStore((s) => s.pendingReviewId);
@@ -3417,10 +3425,20 @@ export function RemotePrView({
   const commitDrilled =
     selectedCommitOid !== null &&
     (pr?.commits.some((c) => c.oid === selectedCommitOid) ?? false);
-  const commitLanding = useCommitRowLanding(
-    hold.shownKey,
-    section === "commits" && !commitDrilled,
-  );
+  const commitListShown = section === "commits" && !commitDrilled;
+  // A drill-in that leaves without Back (a refetch dropped its commit) lands as
+  // Back does, but only when it took focus with it: a background refresh never
+  // moves focus the user placed. Declared before the landing hook, whose effect
+  // in the same commit takes the arm.
+  const wasDrilled = useRef(commitDrilled);
+  useLayoutEffect(() => {
+    const left = wasDrilled.current && !commitDrilled;
+    wasDrilled.current = commitDrilled;
+    if (left && commitListShown && selectedCommitOid !== null && focusIsLost())
+      commitLanding.leave(selectedCommitOid);
+  });
+  // Keyed on the painted PR, whose commits the list renders.
+  const commitLanding = useCommitRowLanding(paintedKey, commitListShown);
   const openPathRef = useRef<string | null>(null);
   const orderedPrFiles = useFileListOrder(pr?.files ?? []);
   const prFoldHidden = useFoldHidden(
@@ -3763,23 +3781,35 @@ export function RemotePrView({
     reveal.revealing ||
     detailPane === "skeleton" ||
     (hold.phase === "loading" && detailsPlaceholder);
-  // The chip's pending scroll, consumed in the commit that mounts the tasks
-  // section (it lands with the feed, so a bare frame after the click can miss
-  // it). A request armed for another PR retires at the swap.
+  // The chip's pending scroll, taken in the commit that mounts the tasks section
+  // (it lands with the feed, so a bare frame after the click can miss it) and
+  // run a frame later unless the user pressed or keyed since the chip's press
+  // and focus isn't lost. A request armed for another PR retires at the swap,
+  // and one left behind by a move off the Conversation section retires there.
   const tasksSectionShown =
     section === "conversation" && canTasks && feedReady && !showsLoadingFrame;
   useLayoutEffect(() => {
     if (tasksScrollFor === null) return;
-    if (tasksScrollFor !== hold.shownKey) {
+    if (tasksScrollFor !== hold.shownKey || section !== "conversation") {
       setTasksScrollFor(null);
+      tasksJump.disarm();
       return;
     }
     if (!tasksSectionShown) return;
     const tasksEl = document.getElementById("pr-tasks-section");
     if (!tasksEl) return;
     setTasksScrollFor(null);
-    tasksEl.scrollIntoView({ block: "nearest", behavior: "auto" });
-  }, [tasksScrollFor, hold.shownKey, tasksSectionShown]);
+    tasksJump.commit(
+      (owed) => owed === tasksScrollFor,
+      (_owed, claim) => {
+        if (!claim || !tasksEl.isConnected) return;
+        tasksEl.scrollIntoView({ block: "nearest", behavior: "auto" });
+        // The chip sits in the header the column scrolls, so a jump that hid
+        // it hands focus to the section it showed.
+        keepFocusInView(columnRef.current, tasksEl);
+      },
+    );
+  }, [tasksScrollFor, hold.shownKey, section, tasksSectionShown, tasksJump]);
   // The frame stands in for the LIVE selection, never the lagging `number` (a
   // reveal frame paints before it catches up). Whether a cached list row lays
   // its header out is decided once per selection and latched: a row landing
@@ -3886,6 +3916,7 @@ export function RemotePrView({
     <div
       ref={setFramedNode}
       tabIndex={-1}
+      data-focus-rescue=""
       className="flex h-full flex-col outline-none"
       onKeyDown={find.onPaneKeyDown}
       {...heldParentProps(hold.holding)}
@@ -4590,6 +4621,7 @@ export function RemotePrView({
       <div
         ref={setHostNode}
         tabIndex={-1}
+        data-focus-rescue=""
         className="flex h-full flex-col outline-none"
       >
         {/* The framed arms' first child too, so leaving this view keeps the
@@ -5070,6 +5102,7 @@ export function RemotePrView({
             number={shownNumber}
             onView={() => {
               pickSection("conversation");
+              tasksJump.arm(hold.shownKey);
               setTasksScrollFor(hold.shownKey);
             }}
           />

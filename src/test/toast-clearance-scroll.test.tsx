@@ -1,15 +1,25 @@
 // Toast clearance follows a docked bar that a scroll of an ancestor moves.
 // jsdom has no layout and no IntersectionObserver, so the bar's rect follows
-// its scroller's scrollTop and a counting stand-in replaces the observer.
+// its scroller's scrollTop and a counting stand-in replaces the observer. The
+// publish path is wrapped in a spy, since listeners hear only a changed value.
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { useRef } from "react";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
+  publishToastClearance,
   TOAST_BAR_GAP,
   TOAST_MAX_HEIGHT,
   toastClearance,
 } from "@/lib/toast-clearance";
 import { useToastClearance } from "@/lib/use-toast-clearance";
+
+vi.mock("@/lib/toast-clearance", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/toast-clearance")>();
+  return {
+    ...actual,
+    publishToastClearance: vi.fn(actual.publishToastClearance),
+  };
+});
 
 function DockedBar() {
   const ref = useRef<HTMLDivElement>(null);
@@ -117,12 +127,14 @@ describe("toast clearance under a scrolling ancestor", () => {
     const { reads, observers, scroller } = renderBar();
     const built = observers.mock.calls.length;
     const before = reads.count;
+    const publishes = vi.mocked(publishToastClearance).mock.calls.length;
     const published = toastClearance();
     fireEvent.scroll(scroller);
     fireEvent.scroll(scroller);
     await nextFrame();
     expect(reads.count).toBe(before + 1);
     expect(observers).toHaveBeenCalledTimes(built);
+    expect(publishToastClearance).toHaveBeenCalledTimes(publishes);
     expect(toastClearance()).toBe(published);
   });
 });

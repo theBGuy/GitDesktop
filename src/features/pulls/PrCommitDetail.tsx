@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { landFocus } from "@/components/confirm-swap-focus";
 import {
   DetailRail,
   DetailRailFilterStatus,
@@ -67,6 +68,7 @@ import {
 } from "@/lib/detail-column";
 import { presentError } from "@/lib/error-summary";
 import { useFocusHandoff } from "@/lib/focus-handoff";
+import { focusIsLost } from "@/lib/focus-lost";
 import {
   sectionIsBinary,
   sectionOldPath,
@@ -358,23 +360,57 @@ export function PrCommitDetail({
     if (document.activeElement === document.body)
       focusHost.current?.focus({ preventScroll: true });
   }, [viewFrame]);
+  // The drill-in lands lost focus on the host once per mount: opening it
+  // unmounts the row that held focus. The ref keeps an <Activity> re-show from
+  // landing again.
+  const mountLanded = useRef(false);
+  useLayoutEffect(() => {
+    if (mountLanded.current) return;
+    mountLanded.current = true;
+    if (focusIsLost()) landFocus(focusHost.current);
+  }, []);
   // A comment's file jump lands once its pick commits (`landCommentFileJump`).
   const diffBoxRef = useRef<HTMLDivElement | null>(null);
+  // It lands only while the commit and file it was armed for still show, in
+  // the repository, lens and pull request it was armed under: the comments
+  // list renders this same commit, so its identity is the painted one.
+  const jumpKey = (path: string | null) =>
+    JSON.stringify([repoPath, lens, number, commit.oid, path]);
   const fileJump = useFocusHandoff<string>();
+  const liveJump = useRef(jumpKey(effectivePath));
   useLayoutEffect(() => {
+    liveJump.current = jumpKey(effectivePath);
+  });
+  useLayoutEffect(() => {
+    const now = JSON.stringify([
+      repoPath,
+      lens,
+      number,
+      commit.oid,
+      effectivePath,
+    ]);
     fileJump.commit(
-      (path) => path === effectivePath,
-      (path, claim) =>
-        landCommentFileJump(focusHost.current, diffBoxRef.current, path, claim),
+      (owed) => owed === now,
+      (owed, claim) => {
+        if (liveJump.current !== owed || effectivePath === null) return;
+        landCommentFileJump(
+          focusHost.current,
+          diffBoxRef.current,
+          effectivePath,
+          claim,
+        );
+      },
     );
-  }, [effectivePath, fileJump]);
+  }, [repoPath, lens, number, commit.oid, effectivePath, fileJump]);
   const pickFromComments = (path: string) => {
-    // The open file commits nothing, so it lands now.
+    // The open file commits no new path, so it lands now; the pick still notes
+    // the interaction, as a press on the open file's row does.
     if (path === effectivePath) {
+      pickPath(path);
       landCommentFileJump(focusHost.current, diffBoxRef.current, path, true);
       return;
     }
-    fileJump.arm(path);
+    fileJump.arm(jumpKey(path));
     pickPath(path);
   };
 
@@ -385,6 +421,7 @@ export function PrCommitDetail({
         focusHost.current = node;
       }}
       tabIndex={-1}
+      data-focus-rescue=""
       className="flex min-h-0 flex-1 flex-col outline-none"
     >
       <DetailRailFilterStatus filter={filter.rail} blank={pane === "error"} />
@@ -455,35 +492,45 @@ export function PrCommitDetail({
                   <Skeleton className="h-32 w-full" />
                 </div>
               );
+            // The placeholder arms keep the content arm's minimum: a centered
+            // placeholder shrunk below its content would paint over the header.
             case "offline":
               return (
-                <DiffPlaceholder
-                  message={offlinePendingMessage("this commit's changes")}
-                />
+                <div
+                  className={cn("flex min-w-0 flex-col", DETAIL_BODY_MIN_CLASS)}
+                >
+                  <DiffPlaceholder
+                    message={offlinePendingMessage("this commit's changes")}
+                  />
+                </div>
               );
             case "error":
               return (
-                <DiffPlaceholder
-                  message="Could not load this commit's changes"
-                  action={
-                    diff.isError ? (
-                      <div className="flex flex-col items-center gap-2">
-                        <p className="max-w-md text-center text-xs">
-                          {presentError(diff.error).summary}
-                        </p>
-                        <Button
-                          ref={retryRef}
-                          variant="outline"
-                          size="sm"
-                          className="cursor-pointer"
-                          onClick={() => void diff.refetch()}
-                        >
-                          Retry
-                        </Button>
-                      </div>
-                    ) : undefined
-                  }
-                />
+                <div
+                  className={cn("flex min-w-0 flex-col", DETAIL_BODY_MIN_CLASS)}
+                >
+                  <DiffPlaceholder
+                    message="Could not load this commit's changes"
+                    action={
+                      diff.isError ? (
+                        <div className="flex flex-col items-center gap-2">
+                          <p className="max-w-md text-center text-xs">
+                            {presentError(diff.error).summary}
+                          </p>
+                          <Button
+                            ref={retryRef}
+                            variant="outline"
+                            size="sm"
+                            className="cursor-pointer"
+                            onClick={() => void diff.refetch()}
+                          >
+                            Retry
+                          </Button>
+                        </div>
+                      ) : undefined
+                    }
+                  />
+                </div>
               );
             case "content":
             case "content-degraded":

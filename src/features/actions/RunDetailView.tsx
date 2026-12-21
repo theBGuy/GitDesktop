@@ -41,6 +41,7 @@ import {
   DETAIL_SCROLL_CLASS,
 } from "@/lib/detail-column";
 import { presentError } from "@/lib/error-summary";
+import { focusIsLost } from "@/lib/focus-lost";
 import {
   forgeFeatureReady,
   pendingJobState,
@@ -828,9 +829,7 @@ export function RunDetailView({
    *  mints a new job id, and the row's button unmounts under the user. Never
    *  overrides a move made during the await. */
   function handOffJobFocus(buttonEl: HTMLElement, fromButton: boolean) {
-    const unclaimed =
-      document.activeElement === document.body ||
-      document.activeElement === buttonEl;
+    const unclaimed = focusIsLost() || document.activeElement === buttonEl;
     if (fromButton && unclaimed) viewOnRemoteRef.current?.focus();
   }
 
@@ -1120,6 +1119,7 @@ export function RunDetailView({
         <div
           ref={hostRef}
           tabIndex={-1}
+          data-focus-rescue=""
           className="p-6 text-center text-sm text-muted-foreground outline-none"
         >
           {offlineMessage}
@@ -1131,6 +1131,7 @@ export function RunDetailView({
         <div
           ref={hostRef}
           tabIndex={-1}
+          data-focus-rescue=""
           className="flex flex-col items-center gap-2 p-6 text-center text-sm text-muted-foreground outline-none"
         >
           {loadFailedMessage}
@@ -1171,6 +1172,7 @@ export function RunDetailView({
       <div
         ref={hostRef}
         tabIndex={-1}
+        data-focus-rescue=""
         className="flex h-full min-h-0 flex-col outline-none"
       >
         <div className={DETAIL_SCROLL_CLASS}>
@@ -1215,6 +1217,7 @@ export function RunDetailView({
     <div
       ref={hostRef}
       tabIndex={-1}
+      data-focus-rescue=""
       className="flex h-full min-h-0 flex-col outline-none"
     >
       <div className={DETAIL_SCROLL_CLASS}>

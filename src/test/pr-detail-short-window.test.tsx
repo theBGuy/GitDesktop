@@ -3,7 +3,14 @@ import {
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import {
@@ -15,9 +22,12 @@ import {
   onTestFinished,
   vi,
 } from "vitest";
+import { landFocus } from "@/components/confirm-swap-focus";
+import { checksRerunOffer } from "@/features/actions/status";
 import { BranchDiffView } from "@/features/compare/BranchDiffView";
 import { LocalPrView } from "@/features/pulls/LocalPrView";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
+import { PrDiffFailedNotice } from "@/features/pulls/RemotePrViewParts";
 import { TabPanel } from "@/features/repository/TabPanel";
 import {
   loadBranchRules,
@@ -28,12 +38,15 @@ import {
   DETAIL_BODY_MIN_CLASS,
   DETAIL_SCROLL_CLASS,
 } from "@/lib/detail-column";
+import { installFocusRescue } from "@/lib/focus-rescue";
 import {
+  forgeBbPrTasks,
   forgeCommitComments,
   forgeGlMrMergeState,
   forgePrApprovals,
   forgePrDiff,
   forgePrReviewThreads,
+  forgePrTimeline,
   forgePrView,
   forgeStatus,
   gitBranchDiffFiles,
@@ -43,11 +56,19 @@ import {
   gitFindRemotePrResolve,
   gitStatus,
 } from "@/lib/git/api";
-import type { ForgeStatus, PrDetails, RepoStatus } from "@/lib/git/types";
+import { prDetailsOptions } from "@/lib/git/queries";
+import type {
+  ForgeStatus,
+  PrCheckOut,
+  PrDetails,
+  PrTask,
+  RepoStatus,
+} from "@/lib/git/types";
 import { type LocalPr, listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { invoke } from "@/lib/tauri/invoke";
 import { stubCanvas } from "./canvas-stub";
 
 // A pull request's detail view at a short window: the header, its strips and
@@ -102,6 +123,9 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   forgeStatus: vi.fn(),
   forgePrView: vi.fn(),
+  forgeBbPrTasks: vi.fn(async () => {
+    throw new Error("not read");
+  }),
   forgePrApprovals: vi.fn(),
   forgePrReviewThreads: vi.fn(),
   forgeGlMrMergeState: vi.fn(),
@@ -501,6 +525,8 @@ describe("the remote pull request view on a short window", () => {
     expect(tokens(DETAIL_BODY_MIN_CLASS)).toEqual(["min-h-64", "flex-1"]);
   }, 30_000);
 
+  // Control: render a Merge in the column, the footer's renamed; red: the
+  // footer containment.
   it("keeps the review panel inside the column and the footer's controls outside both", async () => {
     const user = userEvent.setup();
     selectRemote(7);
@@ -519,7 +545,14 @@ describe("the remote pull request view on a short window", () => {
     });
     expect(panel.parentElement).toBe(column);
     const footer = column.nextElementSibling as HTMLElement;
-    for (const button of footer.querySelectorAll("button")) {
+    expect(classes(footer)).toContain("border-t");
+    // Found on the page, not in the footer, so one moved into the column fails.
+    const actions = [
+      screen.getByRole("button", { name: /^Close/ }),
+      screen.getByRole("button", { name: /^Merge$/ }),
+    ];
+    for (const button of actions) {
+      expect(footer).toContainElement(button);
       expect(column.contains(button)).toBe(false);
       expect(panel.contains(button)).toBe(false);
     }
@@ -721,6 +754,82 @@ describe("the remote pull request view on a short window", () => {
     }
   }, 30_000);
 
+  it("lands a focused diff Retry that moves to the Files line in view, focused without a native scroll", async () => {
+    vi.mocked(forgePrDiff).mockRejectedValue(new Error("diff failed"));
+    // The moved Retry is 500 px down the column, below its fold.
+    const realRect = HTMLElement.prototype.getBoundingClientRect;
+    let column: HTMLElement | null = null;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        if (column === null || !isDiffRetry(this)) return realRect.call(this);
+        return DOMRect.fromRect({
+          x: 0,
+          y: 500 - column.scrollTop,
+          width: 80,
+          height: 24,
+        });
+      },
+    );
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+    });
+    const user = userEvent.setup();
+    const c = client();
+    selectRemote(7);
+    render(remoteView(c, 7));
+    const header = await remoteHeader(7);
+    const files = sectionButtons(header).find((l) => /^Files/.test(l));
+    await user.click(sectionButton(header, files as string));
+    const retry = await diffRetry();
+    column = columnOf(header);
+    stubColumn(column);
+    // jsdom applies no stylesheet: the column scrolls 3000 px of content.
+    column.style.overflowY = "auto";
+    Object.defineProperty(column, "scrollHeight", {
+      value: 3000,
+      configurable: true,
+    });
+    act(() => retry.focus());
+    expect(retry).toHaveFocus();
+    // A details-only refresh loses the file list; the diff stays failed, so
+    // its Retry moves to the Files tab's own line.
+    vi.mocked(forgePrView).mockImplementation(
+      async (_repo, number) =>
+        ({ ...remotePr(number), files: [], filesUnknown: true }) as PrDetails,
+    );
+    focus.mockClear();
+    await act(() =>
+      c.refetchQueries({
+        queryKey: prDetailsOptions(REPO, 7, "origin").queryKey,
+        exact: true,
+      }),
+    );
+    await waitFor(() => expect(retry.isConnected).toBe(false));
+    const moved = await diffRetry();
+    expect(moved).not.toBe(retry);
+    await waitFor(() => expect(moved).toHaveFocus());
+    const landings = focus.mock.contexts
+      .map((el, i) => [el, focus.mock.calls[i][0]] as const)
+      .filter(([el]) => el === moved);
+    expect(landings).toEqual([[moved, { preventScroll: true }]]);
+    // Revealed through the column: both edges inside the 300 px box.
+    expect(column.scrollTop).toBeGreaterThan(0);
+    expect(500 - column.scrollTop).toBeGreaterThanOrEqual(0);
+    expect(500 + 24 - column.scrollTop).toBeLessThanOrEqual(300);
+    // The landing went through landFocus: a repeat of an Enter held from
+    // before it is prevented on the moved Retry, and a fresh Enter retries.
+    expect(
+      fireEvent.keyDown(moved, { key: "Enter", repeat: true }),
+      "a held Enter's repeat on the moved Retry is prevented",
+    ).toBe(false);
+    const reads = vi.mocked(forgePrDiff).mock.calls.length;
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(vi.mocked(forgePrDiff).mock.calls.length).toBeGreaterThan(reads),
+    );
+  }, 30_000);
+
   it("lands Back from a commit on that commit's row in the list", async () => {
     vi.mocked(forgePrView).mockImplementation(async (_repo, number) => {
       const pr = remotePr(number);
@@ -746,9 +855,311 @@ describe("the remote pull request view on a short window", () => {
       expect(document.activeElement?.getAttribute("data-row")).toBe(SECOND),
     );
   }, 30_000);
+
+  describe("a refresh that drops a focused commit", () => {
+    const withCommits = (oids: string[]) =>
+      vi.mocked(forgePrView).mockImplementation(async (_repo, number) => {
+        const pr = remotePr(number);
+        return {
+          ...pr,
+          commits: oids.map((oid) => ({
+            ...pr.commits[0],
+            oid,
+            headline: oid === SECOND ? "Fix a typo" : pr.commits[0].headline,
+          })),
+        };
+      });
+    const refetch = (c: QueryClient) =>
+      act(() =>
+        c.refetchQueries({
+          queryKey: prDetailsOptions(REPO, 7, "origin").queryKey,
+          exact: true,
+        }),
+      );
+    const frame = () =>
+      act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+    async function openCommits(c: QueryClient, outside = false) {
+      const user = userEvent.setup();
+      selectRemote(7);
+      render(
+        <>
+          {outside && <button type="button">Outside</button>}
+          {remoteView(c, 7)}
+        </>,
+      );
+      const header = await remoteHeader(7);
+      const commits = sectionButtons(header).find((l) => /^Commits/.test(l));
+      await user.click(sectionButton(header, commits as string));
+      return user;
+    }
+
+    // Control: drop the drill-in's leave arm; red: focus stays on <body>.
+    it("lands on the list's first row when it was the drilled commit", async () => {
+      withCommits([HEAD, SECOND]);
+      const c = client();
+      const user = await openCommits(c);
+      await user.click(
+        await screen.findByRole("button", { name: /Fix a typo/ }),
+      );
+      const back = await screen.findByRole("button", {
+        name: "Back to commits",
+      });
+      act(() => back.focus());
+      withCommits([HEAD]);
+      await refetch(c);
+      await waitFor(() => expect(back.isConnected).toBe(false));
+      await waitFor(() =>
+        expect(document.activeElement?.getAttribute("data-row")).toBe(HEAD),
+      );
+    }, 30_000);
+
+    // Control: arm without the lost-focus check; red: the landing takes focus
+    // from Outside.
+    it("leaves focus placed outside the view where it is", async () => {
+      withCommits([HEAD, SECOND]);
+      const c = client();
+      const user = await openCommits(c, true);
+      await user.click(
+        await screen.findByRole("button", { name: /Fix a typo/ }),
+      );
+      const outside = screen.getByRole("button", { name: "Outside" });
+      act(() => outside.focus());
+      withCommits([HEAD]);
+      await refetch(c);
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: "Back to commits" }),
+        ).toBeNull(),
+      );
+      await frame();
+      await frame();
+      expect(outside).toHaveFocus();
+    }, 30_000);
+
+    // Control: drop the framed host's data-focus-rescue; red: focus stays on
+    // <body>.
+    it("lands a dropped list row's focus on the view's host", async () => {
+      onTestFinished(installFocusRescue());
+      withCommits([HEAD, SECOND]);
+      const c = client();
+      await openCommits(c);
+      const row = (
+        await screen.findByRole("button", { name: /Fix a typo/ })
+      ).closest("[data-row]") as HTMLElement;
+      act(() => row.focus());
+      withCommits([HEAD]);
+      await refetch(c);
+      await waitFor(() => expect(row.isConnected).toBe(false));
+      const host = (await remoteHeader(7)).closest(
+        "[data-focus-rescue]",
+      ) as HTMLElement;
+      expect(host).not.toBeNull();
+      await waitFor(() => expect(host).toHaveFocus());
+    }, 30_000);
+  });
+
+  // Control: the batch handoff tests `<body>` instead of focusIsLost(); red:
+  // focus stays on the view's host, where the rescue landed it.
+  it("hands a re-run's focus to the checks summary after the rescue landed", async () => {
+    onTestFinished(installFocusRescue());
+    const failing: PrCheckOut = {
+      name: "build",
+      status: "FAILURE",
+      runId: "101",
+      startedAt: "2026-11-01T10:00:00Z",
+      completedAt: "2026-11-01T10:05:00Z",
+    };
+    const withChecks = (checks: PrCheckOut[]) =>
+      vi
+        .mocked(forgePrView)
+        .mockImplementation(
+          async (_repo, number) =>
+            ({ ...remotePr(number), checks }) as PrDetails,
+        );
+    withChecks([failing]);
+    const prior = vi.mocked(invoke).getMockImplementation();
+    onTestFinished(() => {
+      vi.mocked(invoke).mockImplementation(prior as typeof invoke);
+    });
+    let started: () => void = () => undefined;
+    const reruns: string[] = [];
+    vi.mocked(invoke).mockImplementation((async (cmd: string) => {
+      if (cmd !== "forge_ci_run_rerun")
+        throw new Error(`unanswered read: ${cmd}`);
+      reruns.push(cmd);
+      await new Promise<void>((resolve) => {
+        started = resolve;
+      });
+    }) as typeof invoke);
+    const c = client();
+    selectRemote(7);
+    render(remoteView(c, 7));
+    const rerun = (
+      await screen.findByText(checksRerunOffer("gitlab", true)?.label as string)
+    ).closest("button") as HTMLButtonElement;
+    const summary = rerun
+      .closest(".justify-between")
+      ?.querySelector("button[aria-expanded]") as HTMLButtonElement;
+    expect(summary).not.toBeNull();
+    await userEvent.setup().click(rerun);
+    await waitFor(() => expect(reruns).toHaveLength(1));
+    // The run turns running during the await, so the offer leaves under focus.
+    withChecks([
+      {
+        name: "build",
+        status: "IN_PROGRESS",
+        runId: "101",
+        startedAt: "2026-11-01T10:06:00Z",
+      },
+    ]);
+    await act(() =>
+      c.refetchQueries({
+        queryKey: prDetailsOptions(REPO, 7, "origin").queryKey,
+        exact: true,
+      }),
+    );
+    await waitFor(() => expect(rerun.isConnected).toBe(false));
+    const host = (await remoteHeader(7)).closest(
+      "[data-focus-rescue]",
+    ) as HTMLElement;
+    await waitFor(() => expect(host).toHaveFocus());
+    await act(async () => started());
+    await waitFor(() => expect(summary).toHaveFocus());
+  }, 30_000);
+
+  // Control: key useCommitRowLanding on hold.shownKey; red: the landing that
+  // #8's paint should retire focuses #8's row.
+  it("keys the Back landing on the painted pull request, not the selected one", async () => {
+    const eights: (() => void)[] = [];
+    const paintEight = () => {
+      for (const resolve of eights.splice(0)) resolve();
+    };
+    const withSecond = (number: number) => {
+      const pr = remotePr(number);
+      return {
+        ...pr,
+        commits: [
+          ...pr.commits,
+          { ...pr.commits[0], oid: SECOND, headline: "Fix a typo" },
+        ],
+      };
+    };
+    vi.mocked(forgePrView).mockImplementation((_repo, number) =>
+      number === 8
+        ? new Promise((resolve) => {
+            eights.push(() => resolve(withSecond(8)));
+          })
+        : Promise.resolve(withSecond(number)),
+    );
+    const user = userEvent.setup();
+    const c = client();
+    selectRemote(7);
+    const { rerender } = render(remoteView(c, 7));
+    const header = await remoteHeader(7);
+    const commits = sectionButtons(header).find((l) => /^Commits/.test(l));
+    await user.click(sectionButton(header, commits as string));
+    const back = () => screen.findByRole("button", { name: "Back to commits" });
+    try {
+      act(() => onlineManager.setOnline(false));
+      // #8 is selected but never read: #7 stays painted, its commits listed.
+      selectRemote(8);
+      rerender(remoteView(c, 8));
+      await act(async () => undefined);
+      expect(
+        screen.getByRole("heading", { name: /Merge request 7/ }),
+      ).toBeInTheDocument();
+      await user.click(
+        await screen.findByRole("button", { name: /Fix a typo/ }),
+      );
+      await user.click(await back());
+      await waitFor(() =>
+        expect(document.activeElement?.getAttribute("data-row")).toBe(SECOND),
+      );
+      // Again, with #8 painting between the Back and its landing frame.
+      await user.click(
+        await screen.findByRole("button", { name: /Fix a typo/ }),
+      );
+      const backButton = await back();
+      // The Back's commit schedules the landing frame, held until #8 has
+      // come online and painted.
+      const frames: FrameRequestCallback[] = [];
+      const raf = vi
+        .spyOn(window, "requestAnimationFrame")
+        .mockImplementation((cb) => frames.push(cb));
+      try {
+        act(() => {
+          fireEvent.click(backButton);
+        });
+      } finally {
+        raf.mockRestore();
+      }
+      expect(frames.length).toBeGreaterThan(0);
+      act(() => onlineManager.setOnline(true));
+      await waitFor(() => expect(eights).toHaveLength(1));
+      await act(async () => paintEight());
+      await screen.findByRole("heading", { name: /Merge request 8/ });
+      // #8 lists the same commit, so a landing that kept going would find it.
+      expect(document.querySelector(`[data-row="${SECOND}"]`)).not.toBeNull();
+      act(() => {
+        for (const cb of frames.splice(0)) cb(performance.now());
+      });
+      expect(document.activeElement?.closest("[data-row]") ?? null).toBeNull();
+    } finally {
+      act(() => onlineManager.setOnline(true));
+    }
+  }, 30_000);
 });
 
 const SECOND = "fedcba9876543210fedcba9876543210fedcba98";
+
+// landFocus's held-Enter guard on the Retry, from a press that lands it; the
+// production landing's own pin is the moved-Retry test above. Control: drop
+// landFocus's held-Enter guard; red: onRetry's call count.
+describe("the diff Retry", () => {
+  it("ignores the repeats of an Enter held from the press that put focus on it; a fresh Enter retries", async () => {
+    const onRetry = vi.fn();
+    const user = userEvent.setup();
+    let retry: HTMLButtonElement | null = null;
+    render(
+      <>
+        <button type="button" onClick={() => landFocus(retry)}>
+          Before
+        </button>
+        <PrDiffFailedNotice
+          onRetry={onRetry}
+          retryRef={(el) => {
+            retry = el;
+          }}
+        />
+      </>,
+    );
+    act(() => screen.getByRole("button", { name: "Before" }).focus());
+    let repeats = 0;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat && e.target === retry) repeats += 1;
+    };
+    document.addEventListener("keydown", onKey, true);
+    await user.keyboard("{Enter>4/}");
+    document.removeEventListener("keydown", onKey, true);
+    expect(retry).toHaveFocus();
+    expect(repeats).toBe(3);
+    expect(onRetry).not.toHaveBeenCalled();
+    await user.keyboard("{Enter}");
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+});
+
+/** The diff read's own Retry, in either placement. */
+const diffRetry = async () =>
+  (
+    await screen.findByText("Could not load this diff", undefined, {
+      timeout: 10_000,
+    })
+  ).parentElement?.querySelector("button") as HTMLButtonElement;
+const isDiffRetry = (el: HTMLElement) =>
+  el.tagName === "BUTTON" &&
+  el.textContent === "Retry" &&
+  (el.parentElement?.textContent ?? "").includes("Could not load this diff");
 
 function localView(c: QueryClient, id: string, shown = true): ReactNode {
   return (
@@ -918,6 +1329,48 @@ describe("the local pull request view on a short window", () => {
     expect(classes(detail)).toEqual(
       expect.arrayContaining(tokens(DETAIL_SCROLL_CLASS)),
     );
+  }, 30_000);
+
+  // The local drill-in reads its commit from the repository, so a comparison
+  // that no longer lists it keeps the drill-in and its focus: nothing leaves
+  // without Back. Control: fall back to the list on a hash `ahead` lacks; red:
+  // Back is gone.
+  it("keeps a local drill-in and its focus when the comparison drops the commit", async () => {
+    const commit = {
+      hash: HEAD,
+      subject: "Add a local line",
+      author: "Ada",
+      authorEmail: "",
+      date: "2026-11-01T10:00:00Z",
+      committerDate: "2026-11-01T10:00:00Z",
+      tags: [],
+    };
+    vi.mocked(gitCompareBranches).mockResolvedValue({
+      ahead: [commit],
+      behind: [],
+    } as never);
+    const user = userEvent.setup();
+    const c = client();
+    selectLocal("a");
+    render(localView(c, "a"));
+    const header = await localHeader("a");
+    const commits = sectionButtons(header).find((l) => /^Commits/.test(l));
+    await user.click(sectionButton(header, commits as string));
+    await user.click(
+      await screen.findByRole("button", { name: /Add a local line/ }),
+    );
+    const back = await screen.findByRole("button", { name: "Back to commits" });
+    act(() => back.focus());
+    vi.mocked(gitCompareBranches).mockClear();
+    vi.mocked(gitCompareBranches).mockResolvedValue({
+      ahead: [],
+      behind: [],
+    } as never);
+    await act(() => c.invalidateQueries());
+    expect(gitCompareBranches).toHaveBeenCalled();
+    await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+    expect(back.isConnected).toBe(true);
+    expect(back).toHaveFocus();
   }, 30_000);
 
   it("a comment's file link in a local commit keeps the focused row inside both columns", async () => {
@@ -1139,4 +1592,162 @@ describe("the local pull request view on a short window", () => {
       expect(document.activeElement?.getAttribute("data-row")).toBe(HEAD),
     );
   }, 30_000);
+});
+
+// Bitbucket's open-tasks chip sits in the header the column scrolls, so its
+// jump to the Tasks section can scroll the chip itself out of view.
+describe("the open-tasks chip's jump", () => {
+  /** Renders a pull request with one open task, its column stubbed, the chip
+   *  100 px down the column's content and the jump moving the column by
+   *  `move` px. */
+  async function chipReady(move: number) {
+    vi.mocked(forgeBbPrTasks).mockResolvedValue([
+      {
+        id: "t1",
+        state: "UNRESOLVED",
+        text: "Rename the helper",
+        creator: "Ada",
+        createdOn: "2026-11-01T10:00:00Z",
+        resolvedBy: null,
+      } as unknown as PrTask,
+    ]);
+    const user = userEvent.setup();
+    selectRemote(7);
+    render(remoteView(client(), 7));
+    const column = columnOf(await remoteHeader(7));
+    stubColumn(column);
+    const chip = await screen.findByRole("button", {
+      name: /1 open task/,
+    });
+    chip.getBoundingClientRect = () =>
+      DOMRect.fromRect({
+        x: 0,
+        y: 100 - column.scrollTop,
+        width: 80,
+        height: 20,
+      });
+    vi.mocked(Element.prototype.scrollIntoView).mockImplementation(function (
+      this: Element,
+    ) {
+      if (this.id === "pr-tasks-section") column.scrollTop += move;
+    });
+    onTestFinished(() => {
+      vi.mocked(Element.prototype.scrollIntoView).mockReset();
+    });
+    const header = await remoteHeader(7);
+    return { user, chip, column, header };
+  }
+
+  /** {@link chipReady}, then the chip pressed and its jump landed. */
+  async function chipWithJump(move: number) {
+    const { user, chip, column } = await chipReady(move);
+    await user.click(chip);
+    const section = await waitFor(() => {
+      const el = document.getElementById("pr-tasks-section");
+      expect(el).not.toBeNull();
+      expect(column.scrollTop).toBe(move);
+      return el as HTMLElement;
+    });
+    return { chip, section, column };
+  }
+
+  /** The section button whose label starts with `name` (counts follow it). */
+  function sectionStarting(header: HTMLElement, name: string) {
+    const label = sectionButtons(header).find((l) => l.startsWith(name));
+    expect(label, name).toBeDefined();
+    return sectionButton(header, label as string);
+  }
+
+  /** Holds the conversation feed's timeline read unanswered until `release`,
+   *  so the Tasks section the chip asks for hasn't mounted yet. */
+  function holdFeed() {
+    const held = { release: () => undefined as void };
+    vi.mocked(forgePrTimeline).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          held.release = () => resolve([]);
+        }),
+    );
+    onTestFinished(() => {
+      vi.mocked(forgePrTimeline).mockImplementation(async () => []);
+    });
+    return held;
+  }
+
+  /** Answers the held feed and waits until the Tasks section mounted and two
+   *  frames passed, past the frame a jump would run in. */
+  async function releaseFeed(held: { release: () => void }) {
+    await act(async () => held.release());
+    await waitFor(() =>
+      expect(document.getElementById("pr-tasks-section")).not.toBeNull(),
+    );
+    for (let i = 0; i < 2; i++)
+      await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+  }
+
+  // Control: drop the chip jump's keep-in-view step; red: focus stays on the
+  // hidden chip.
+  it("hands focus to the Tasks section when the jump hid the chip", async () => {
+    const { chip, section } = await chipWithJump(400);
+    expect(chip.getBoundingClientRect().bottom).toBeLessThan(0);
+    expect(section).toHaveFocus();
+    // Focusable, never a tab stop.
+    expect(section.getAttribute("tabindex")).toBe("-1");
+  });
+
+  it("leaves focus on the chip when the jump kept it in view", async () => {
+    const { chip } = await chipWithJump(50);
+    expect(chip).toHaveFocus();
+  });
+
+  // The feed can take seconds, so the jump must not move the user's place once
+  // they moved on. Control: drop the gesture check; red: the 400 and the focus.
+  it("drops a pending jump once the user presses another control", async () => {
+    const held = holdFeed();
+    const { user, chip, column, header } = await chipReady(400);
+    await user.click(chip);
+    expect(document.getElementById("pr-tasks-section")).toBeNull();
+    const conversation = sectionStarting(header, "Conversation");
+    await user.click(conversation);
+    await releaseFeed(held);
+    expect(column.scrollTop).toBe(0);
+    expect(conversation).toHaveFocus();
+  });
+
+  it("drops a pending jump once the user presses a key", async () => {
+    const held = holdFeed();
+    const { user, chip, column } = await chipReady(400);
+    await user.click(chip);
+    await user.tab({ shift: true });
+    const where = document.activeElement;
+    expect(where).not.toBe(chip);
+    expect(where).not.toBe(document.body);
+    await releaseFeed(held);
+    expect(column.scrollTop).toBe(0);
+    expect(document.activeElement).toBe(where);
+  });
+
+  // Control: drop the section check; red: the 400 once back on Conversation.
+  it("drops a pending jump once the view leaves the Conversation section", async () => {
+    const held = holdFeed();
+    const { user, chip, column, header } = await chipReady(400);
+    await user.click(chip);
+    // Clicks without a press, so no gesture is counted: only the departure
+    // can retire the jump.
+    fireEvent.click(sectionStarting(header, "Commits"));
+    fireEvent.click(sectionStarting(header, "Conversation"));
+    await releaseFeed(held);
+    expect(column.scrollTop).toBe(0);
+    expect(chip).toHaveFocus();
+  });
+
+  it("still jumps when the user waited for the feed without acting", async () => {
+    const held = holdFeed();
+    const { user, chip, column } = await chipReady(400);
+    await user.click(chip);
+    expect(document.getElementById("pr-tasks-section")).toBeNull();
+    await releaseFeed(held);
+    expect(column.scrollTop).toBe(400);
+    expect(document.getElementById("pr-tasks-section")).toHaveFocus();
+  });
 });

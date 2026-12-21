@@ -460,6 +460,7 @@ export function DiscussionView({
         find.paneRef(node);
       }}
       tabIndex={-1}
+      data-focus-rescue=""
       className="flex h-full flex-col outline-none"
       onKeyDown={find.onPaneKeyDown}
     >

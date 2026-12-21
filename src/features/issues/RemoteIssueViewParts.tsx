@@ -1139,11 +1139,10 @@ export function IssueLoadingFrame({
   // The composer's collapse is one global preference, read as it reads it.
   const composerCollapsed =
     useSettings().data?.commentComposerCollapsed ?? false;
-  // CommentComposer's boxes: border-t p-3, then (expanded) the editor in an
-  // mb-2 wrapper (space-y-1.5: the Write/Preview row and the toolbar row of xs
-  // buttons, 24 each, and the textarea's min-h-12), then the h-7 actions row:
-  // 169px expanded, 53 collapsed. The state bar alone is the same p-3 around
-  // one h-7 row.
+  // Mirrors CommentComposer's boxes class for class (its border-t p-3 frame,
+  // the expanded editor block, the h-7 actions row), so the stub holds the
+  // composer's height in either collapse state. The state bar alone is the
+  // same p-3 around one h-7 row.
   const stub = composer !== null && (
     <div aria-hidden className="border-t p-3">
       {composer === "comment" && !composerCollapsed && (

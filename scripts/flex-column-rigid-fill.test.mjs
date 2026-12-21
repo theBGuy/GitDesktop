@@ -3676,7 +3676,7 @@ const PR_MOUNT_SIBLING = [
 ];
 const PLACEHOLDER_ROOT = [
   PLACEHOLDER,
-  "flex h-full min-h-0 flex-col",
+  "flex h-full min-h-0 flex-col overflow-y-auto",
   "flex h-full flex-col",
 ];
 /** The real corpus with each `[rel, from, to]` swapped once. */
@@ -3720,7 +3720,7 @@ test("NC1: PrCommitDetail's root back on h-full flags its RemotePrView mount", {
   ]);
 });
 
-test("NC2: DiffPlaceholder's root without min-h-0 flags its BranchDiffView mount", {
+test("NC2: DiffPlaceholder's root without min-h-0 or its scroll flags its BranchDiffView mount", {
   skip: scanSkip,
 }, () => {
   assert.deepEqual(findingsOf(swapped(PLACEHOLDER_ROOT)), MOUNTS.placeholder);

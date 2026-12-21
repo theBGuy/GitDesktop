@@ -37,6 +37,7 @@ import { useRepoDrop } from "@/features/welcome/useRepoDrop";
 import { WelcomeScreen } from "@/features/welcome/WelcomeScreen";
 import { syncAnalytics, track } from "@/lib/analytics";
 import { useBackgroundPrSync } from "@/lib/automations/useBackgroundPrSync";
+import { useFocusRescue } from "@/lib/focus-rescue";
 import {
   refreshRepoOnFocus,
   useGitInstalled,
@@ -91,6 +92,8 @@ function App() {
   const applyTheme = useApplyTheme();
   // Every window renders App, so each one applies the theme its cache holds.
   useThemeFollowsSettings();
+  // Every window: focus a detail view's control took with it lands on the view.
+  useFocusRescue();
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const paletteOpenerRef = useRef<PaletteOpener | null>(null);

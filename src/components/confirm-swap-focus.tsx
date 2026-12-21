@@ -10,6 +10,7 @@ import { Spinner } from "@/components/ui/spinner";
 import {
   outermostScrollHostOrPane,
   revealElement,
+  wholeInView,
 } from "@/features/find/find-dom";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import { cn } from "@/lib/utils";
@@ -69,7 +70,7 @@ interface Successors {
   host: Element | null;
 }
 
-function successorsOf(node: HTMLElement): Successors {
+function successorsOf(node: Element): Successors {
   const row = node.closest("[data-confirm-row]");
   const section =
     node.closest("[data-confirm-section]") ?? row?.parentElement ?? null;
@@ -97,13 +98,71 @@ export function revealFocusLanding(el: HTMLElement) {
   revealElement(el, outermostScrollHostOrPane(el), LANDING_MARGIN);
 }
 
-/** Focuses `el` if it can take focus now: connected, rendered, not disabled. */
-function focusLanded(el: Element | null | undefined): boolean {
+/** Each landed element's live held-Enter guard, removed by its release. */
+const heldEnterGuards = new WeakMap<HTMLElement, () => void>();
+
+/** Until `el` sees a fresh key or loses focus, an auto-repeated Enter on it is
+ *  one still held from the press that moved focus here, so it is prevented:
+ *  that cancels a button's click and a textarea's newline. Bubbling React
+ *  handlers see it prevented; capture ones run first, from the root. */
+function guardHeldEnter(el: HTMLElement) {
+  heldEnterGuards.get(el)?.();
+  const onKeyDown = (e: globalThis.KeyboardEvent) => {
+    if (!e.repeat) release();
+    else if (e.key === "Enter") e.preventDefault();
+  };
+  const release = () => {
+    el.removeEventListener("keydown", onKeyDown, true);
+    el.removeEventListener("focusout", release);
+    if (heldEnterGuards.get(el) === release) heldEnterGuards.delete(el);
+  };
+  el.addEventListener("keydown", onKeyDown, true);
+  el.addEventListener("focusout", release);
+  heldEnterGuards.set(el, release);
+}
+
+/**
+ * THE way a programmatic landing focuses: focuses `el` without native scroll
+ * (which also moves overflow-hidden clip boxes and the window), reveals it
+ * through every scroll host above it, and ignores an Enter still held from the
+ * press that caused the landing until `el` sees a fresh key. Returns whether
+ * focus is on `el`: false when it is detached or can't take focus now.
+ */
+export function landFocus(el: Element | null | undefined): boolean {
+  if (!focusGuarded(el)) return false;
+  revealFocusLanding(el);
+  return true;
+}
+
+/** landFocus without the reveal: focuses `el` with `preventScroll` and guards
+ *  it against a held Enter. Returns whether focus is on `el`. */
+function focusGuarded(el: Element | null | undefined): el is HTMLElement {
   if (!(el instanceof HTMLElement) || !el.isConnected) return false;
   el.focus({ preventScroll: true });
   if (document.activeElement !== el) return false;
-  revealFocusLanding(el);
+  guardHeldEnter(el);
   return true;
+}
+
+/**
+ * The step after a scroll this app makes in a view: when it left the focused
+ * element inside `scope` (scope included) not wholly in view, focus moves to
+ * `destination`, which the scroll just showed, so it is focused like
+ * {@link landFocus} but not revealed (revealing a destination taller than the
+ * column would undo the scroll). Without one, or when it can't take focus, the
+ * focused element is revealed like a landing, through every scroll host above
+ * it, since a column above `scope` can clip it too. `scope` only decides whose
+ * focus this is: focus outside it, or wholly in view, is left alone.
+ */
+export function keepFocusInView(
+  scope: Element | null | undefined,
+  destination?: Element | null,
+) {
+  const active = scope?.ownerDocument.activeElement;
+  if (!scope || !active || !scope.contains(active) || wholeInView(active))
+    return;
+  if (destination && focusGuarded(destination)) return;
+  if (active instanceof HTMLElement) revealFocusLanding(active);
 }
 
 function focusSuccessor({ row, before, section, host }: Successors) {
@@ -128,12 +187,24 @@ function focusSuccessor({ row, before, section, host }: Successors) {
         ? []
         : Array.from(host.querySelectorAll(FALLBACK_SELECTOR)),
     host,
-  }).some(focusLanded);
+  }).some(landFocus);
 }
 
-/** A landing control's `onKeyDown`: an auto-repeated Enter is one still held
- *  from the press that removed the previous focus, so it must not activate
- *  this control (preventing the keydown cancels a button's Enter click). */
+/**
+ * The successor landing for a row that may leave while focus is away from it
+ * (a prompt holds it): captures from `node` now, as a swap ref's cleanup does,
+ * and the returned call lands in the same order, so a row a refetch drops lands
+ * where a confirmed delete of it would, the host included once its section left.
+ */
+export function captureSuccessorLanding(node: Element): () => void {
+  const successors = successorsOf(node);
+  return () => focusSuccessor(successors);
+}
+
+/** The `onKeyDown` of a dialog opener that Base UI returns focus to on close:
+ *  an auto-repeated Enter is one still held from the press that closed the
+ *  dialog, so it must not reopen it (preventing the keydown cancels a button's
+ *  Enter click). A landing this app makes goes through {@link landFocus}. */
 export function ignoreHeldEnter(e: KeyboardEvent) {
   if (e.key === "Enter" && e.repeat) e.preventDefault();
 }
@@ -153,10 +224,7 @@ function createConfirmSwapFocus() {
         if (marked) node.setAttribute(SWAP_NODE_ATTR, "");
         if (armed === key) {
           armed = null;
-          if (onBody()) {
-            node.focus({ preventScroll: true });
-            if (document.activeElement === node) revealFocusLanding(node);
-          }
+          if (onBody()) landFocus(node);
         }
         const onFocusOut = (e: FocusEvent) => {
           if (e.relatedTarget === null) stranded = node;

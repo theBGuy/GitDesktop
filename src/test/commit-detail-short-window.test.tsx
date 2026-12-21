@@ -36,6 +36,7 @@ import {
   gitStatus,
   readRepoBranchRules,
 } from "@/lib/git/api";
+import { repoKeys } from "@/lib/git/queries";
 import type {
   CommitCommentOut,
   CommitDetails,
@@ -338,6 +339,8 @@ describe("the commit detail column at a short window height", () => {
   });
 
   it("local-pr-commits: find reveals through the commit column and the PR column", async () => {
+    // One file, so the view hands its diff the find options it opts into.
+    vi.mocked(gitCommitFiles).mockResolvedValue([FILE]);
     const client = newClient();
     render(
       <QueryClientProvider client={client}>
@@ -398,7 +401,12 @@ describe("the commit detail column at a short window height", () => {
       el.getBoundingClientRect = () => rect(el);
     // The stop is the PR column, past the commit column nearest the pane.
     expect(outermostScrollHostOrPane(rail)).toBe(prColumn);
-    revealElement(rail, outermostScrollHostOrPane(rail), 0);
+    // The diff's find scope reveals up to the outermost host only when the view
+    // opts in (find-store's reveal stop), so the stop comes from what the view
+    // hands its diff; without the opt-in it is the pane itself.
+    await waitFor(() => expect(seen.surfaceProps.length).toBeGreaterThan(0));
+    const optIn = seen.surfaceProps.at(-1)?.revealInScrollHost === true;
+    revealElement(rail, optIn ? outermostScrollHostOrPane(rail) : rail, 0);
     expect(column.scrollTop).toBeGreaterThan(0);
     expect(prColumn.scrollTop).toBeGreaterThan(0);
     for (const host of hosts) {
@@ -531,6 +539,157 @@ describe("the commit detail column at a short window height", () => {
     client.clear();
   });
 
+  // Control: drop the land callback's live commit check; red: the reveals.
+  it("a comment's file link armed on one commit doesn't land once another commit shows", async () => {
+    // B opens on the linked file by default, so only the commit tells the two
+    // apart.
+    vi.mocked(gitCommitFiles).mockImplementation(async (_r, h) =>
+      h === B
+        ? [{ ...FILE, path: "src/b.ts" }]
+        : [FILE, { ...FILE, path: "src/b.ts" }],
+    );
+    vi.mocked(forgeCommitComments).mockResolvedValue([
+      { ...WHOLE, id: "line", body: "a line note", path: "src/b.ts", line: 1 },
+    ]);
+    const client = newClient();
+    const view = (hash: string) => (
+      <QueryClientProvider client={client}>
+        <CommitDetailView repoPath={REPO} hash={hash} />
+      </QueryClientProvider>
+    );
+    // B answered first, so the switch below paints at once.
+    const { rerender } = render(view(B));
+    await screen.findByRole("heading", { name: "subject bbcd" });
+    await screen.findByTitle(/^Open src.b[.]ts.* in the diff$/);
+    rerender(view(A));
+    await screen.findByRole("heading", { name: "subject abcd" });
+    const link = await screen.findByTitle(/^Open src.b[.]ts.* in the diff$/);
+    const column = columnOf(link);
+    reveals.length = 0;
+    act(() => link.focus());
+    act(() => link.click());
+    // The pick committed and its frame is owed; B shows before that frame.
+    rerender(view(B));
+    await screen.findByRole("heading", { name: "subject bbcd" });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
+    expect(reveals).toEqual([]);
+    expect(document.activeElement).not.toBe(column);
+    client.clear();
+  });
+
+  // Control: key the reset on the hash alone; red: the offset.
+  it("opens one SHA at the column's top when another repository shows it", async () => {
+    const OTHER = "/repo-worktree";
+    const client = newClient();
+    const view = (repo: string) => (
+      <QueryClientProvider client={client}>
+        <CommitDetailView repoPath={repo} hash={A} />
+      </QueryClientProvider>
+    );
+    // The other repository answered first, so the switch below paints at once.
+    const { rerender } = render(view(OTHER));
+    await screen.findByRole("heading", { name: "subject abcd" });
+    rerender(view(REPO));
+    await waitFor(() => expect(gitCommitDetails).toHaveBeenCalledWith(REPO, A));
+    const column = columnOf(
+      await screen.findByRole("heading", { name: "subject abcd" }),
+    );
+    Object.defineProperty(column, "scrollTop", { value: 30, writable: true });
+    rerender(view(OTHER));
+    await act(async () => undefined);
+    expect(
+      columnOf(screen.getByRole("heading", { name: "subject abcd" })),
+    ).toBe(column);
+    expect(column.scrollTop).toBe(0);
+    client.clear();
+  });
+
+  // Controls: drop the mount arm of the focus-host landing; red: the drill-in
+  // case stays on <body>. Land on every mount; red: History's case.
+  it.each([
+    ["a drill-in lands focus the opening took on its focus host", true, true],
+    ["History takes no focus on mount", false, true],
+    ["a drill-in leaves focus that stayed elsewhere alone", true, false],
+  ] as const)("%s", async (_name, landsOnMount, rowHeldFocus) => {
+    const client = newClient();
+    // The opening row unmounts in the commit that mounts the view, as a
+    // keyboard open from the commits list does.
+    const view = (open: boolean) => (
+      <QueryClientProvider client={client}>
+        <button type="button">elsewhere</button>
+        {open ? (
+          <CommitDetailView
+            repoPath={REPO}
+            hash={A}
+            landsOnMount={landsOnMount || undefined}
+          />
+        ) : (
+          <button type="button">commit row</button>
+        )}
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(false));
+    const start = screen.getByRole("button", {
+      name: rowHeldFocus ? "commit row" : "elsewhere",
+    });
+    act(() => start.focus());
+    rerender(view(true));
+    // Read in the mount's own commit: the loading arm's later swap to the
+    // content has a focus rescue of its own.
+    const host = document.querySelector("[data-commit-detail-focus-host]");
+    expect(host).not.toBeNull();
+    if (!rowHeldFocus) expect(document.activeElement).toBe(start);
+    else if (landsOnMount) expect(document.activeElement).toBe(host);
+    else expect(document.activeElement).toBe(document.body);
+    await screen.findByRole("heading", { name: "subject abcd" });
+    if (!rowHeldFocus) expect(document.activeElement).toBe(start);
+    client.clear();
+  });
+
+  // Control: arm the jump with the selected commit; red: the reveals.
+  it("a comment's file link of the commit still painted doesn't land on the commit loading under it", async () => {
+    vi.mocked(gitCommitFiles).mockResolvedValue([
+      FILE,
+      { ...FILE, path: "src/b.ts" },
+    ]);
+    vi.mocked(forgeCommitComments).mockResolvedValue([
+      { ...WHOLE, id: "line", body: "a line note", path: "src/b.ts", line: 1 },
+    ]);
+    // B's read never answers: its details reach the cache only below.
+    vi.mocked(gitCommitDetails).mockImplementation((_r, h) =>
+      h === B ? new Promise(() => undefined) : Promise.resolve(details(h)),
+    );
+    const client = newClient();
+    const view = (hash: string) => (
+      <QueryClientProvider client={client}>
+        <CommitDetailView repoPath={REPO} hash={hash} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(A));
+    await screen.findByRole("heading", { name: "subject abcd" });
+    await screen.findByTitle(/^Open src.b[.]ts.* in the diff$/);
+    // B is selected while A's details and comments still paint.
+    rerender(view(B));
+    await act(async () => undefined);
+    screen.getByRole("heading", { name: "subject abcd" });
+    const link = await screen.findByTitle(/^Open src.b[.]ts.* in the diff$/);
+    const column = columnOf(link);
+    reveals.length = 0;
+    act(() => link.focus());
+    // B's details land in the cache before the click and the cache's notice
+    // waits a task, so the pick's own commit is the first to paint B: a jump
+    // armed with the selected commit would match it and land.
+    act(() => {
+      client.setQueryData(repoKeys.commitDetails(REPO, B), details(B));
+      link.click();
+    });
+    screen.getByRole("heading", { name: "subject bbcd" });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
+    expect(reveals).toEqual([]);
+    expect(document.activeElement).not.toBe(column);
+    client.clear();
+  });
+
   it("History's diff reveals through the scrolling column", async () => {
     vi.mocked(gitCommitFiles).mockResolvedValue([FILE]);
     const client = newClient();
@@ -576,4 +735,59 @@ describe("the DiffSurface wrapper", () => {
       client.clear();
     },
   );
+});
+
+// No real layout hides the focused subject at a commit switch (the subject is
+// the scroller its reset zeroes), so a scroller stubbed between it and the
+// column stands in for one, to show the reset's keep-in-view step runs.
+describe("a focused subject across a commit switch", () => {
+  // Control: drop the commit reset's keep-in-view step; red: the header's 0.
+  it("keeps focus on the subject and reveals it through the scrollers inside the column", async () => {
+    const client = newClient();
+    const view = (h: string) => (
+      <QueryClientProvider client={client}>
+        <CommitDetailView repoPath={REPO} hash={h} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(A));
+    const subject = await screen.findByRole("heading", {
+      name: "subject abcd",
+    });
+    const column = columnOf(subject);
+    const header = subject.parentElement as HTMLElement;
+    expect(header).not.toBe(column);
+    header.style.overflowY = "auto";
+    for (const [el, height] of [
+      [column, 300],
+      [header, 100],
+    ] as const)
+      Object.defineProperties(el, {
+        clientHeight: { value: height, configurable: true },
+        scrollHeight: { value: 1000, configurable: true },
+        clientTop: { value: 0, configurable: true },
+        scrollTop: { value: 0, writable: true, configurable: true },
+      });
+    // The subject sits 200 px down the header's content, below its fold.
+    const rect = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this === column) return DOMRect.fromRect({ y: 0, height: 300 });
+        if (this === header)
+          return DOMRect.fromRect({ y: -column.scrollTop, height: 100 });
+        if (this === subject)
+          return DOMRect.fromRect({
+            y: 200 - column.scrollTop - header.scrollTop,
+            height: 20,
+          });
+        return DOMRect.fromRect();
+      });
+    onTestFinished(() => rect.mockRestore());
+    act(() => subject.focus());
+    rerender(view(B));
+    await screen.findByRole("heading", { name: "subject bbcd" });
+    expect(subject).toHaveFocus();
+    expect(column.scrollTop).toBe(0);
+    expect(header.scrollTop).toBe(200 + 20 + 2 - 100);
+    client.clear();
+  });
 });
