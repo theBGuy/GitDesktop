@@ -346,7 +346,7 @@ const REFSPEC_ALLOWLIST = [
   },
   {
     file: "git/branches/refs.rs",
-    fn: "full_id_branch_names_read_branch_first_or_pinned",
+    fn: "full_id_branch_names_read_branch_first",
     rationale:
       "#[cfg(test)] fixture — update-ref targets in a temp repo, named with the commit id that repo's rev-parse printed and that id with its last digit changed",
   },

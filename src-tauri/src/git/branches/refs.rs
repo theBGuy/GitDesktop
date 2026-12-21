@@ -61,9 +61,11 @@ pub(crate) async fn head_is_unborn(repo_path: &str) -> AppResult<bool> {
 /// Anything that names no local branch (a remote-tracking ref, sha, rev expression)
 /// passes through, as does a failed read, leaving each command's own error to surface.
 /// An input already spelled as a full ref (`refs/...`) is returned untouched, so a
-/// branch literally named `refs/heads/x` can never capture it. Callers validate `name`
-/// first. Not for inputs that may legitimately be TAGS: a tag sharing a branch's name
-/// would lose to the branch.
+/// branch literally named `refs/heads/x` can never capture it. A caller holding a FULL
+/// commit id passes `<id>^{commit}`, always that commit: no ref name can hold a `^`, and
+/// git reads a full id before any ref.
+/// Callers validate `name` first. Not for inputs that may legitimately be TAGS: a tag
+/// sharing a branch's name would lose to the branch.
 pub(crate) async fn branch_first_rev(repo_path: &str, name: &str) -> String {
     if name.starts_with("refs/") {
         return name.to_string();
@@ -96,31 +98,6 @@ pub(crate) async fn branch_first_rev(repo_path: &str, name: &str) -> String {
         .lines()
         .find(|full| full.strip_prefix("refs/heads/") == Some(name))
         .map_or_else(|| name.to_string(), str::to_string)
-}
-
-/// [`branch_first_rev`] for a REV position that receives PINNED commit ids as well as
-/// branch names: a full-length object id in the repository's own format (40 hex for
-/// SHA-1, 64 for SHA-256) stays the object, existing or not, whatever branch or tag
-/// shares its name, since a pin names the commit it was read at. The other format's
-/// width is a ref name in that repository and takes the branch-first read. Callers
-/// that name only branches keep [`branch_first_rev`].
-pub(crate) async fn pinned_or_branch_rev(repo_path: &str, name: &str) -> String {
-    // All hex, so it cannot read as an option. git echoes a full id of its own width
-    // (lowercased, existing or not) and resolves any other name to the ref's target.
-    if matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let verified = run_git_raw(
-            Some(repo_path),
-            &["rev-parse", "--verify", "--quiet", name],
-            DEFAULT_TIMEOUT,
-        )
-        .await;
-        if let Ok(out) = verified {
-            if out.code == 0 && out.stdout_lossy().trim() == name.to_ascii_lowercase() {
-                return name.to_string();
-            }
-        }
-    }
-    branch_first_rev(repo_path, name).await
 }
 
 /// The refusal for an operation that needs a commit on HEAD's branch.
@@ -413,12 +390,11 @@ mod tests {
     }
 
     /// Branches named exactly with a full id, the seed commit's and one of its width
-    /// that names no object, pointing elsewhere. The branch-first read answers as git
-    /// resolves the name alone (the bare name, which git reads as an object id), and the
-    /// branch's full ref once a same-named tag makes it ambiguous; the pinned read keeps
-    /// the name in both cases, an uppercase spelling included.
+    /// that names no object, pointing elsewhere. The read answers as git resolves the
+    /// name alone (the bare name, which git reads as an object id), and the branch's
+    /// full ref once a same-named tag makes it ambiguous.
     #[tokio::test]
-    async fn full_id_branch_names_read_branch_first_or_pinned() {
+    async fn full_id_branch_names_read_branch_first() {
         let (_g, repo, id, elsewhere) = seed_and_moved("full-id-names").await;
         let last = if id.ends_with('0') { "1" } else { "0" };
         let absent = format!("{}{last}", &id[..id.len() - 1]);
@@ -440,7 +416,6 @@ mod tests {
 
         for name in [&id, &absent] {
             assert_eq!(&super::branch_first_rev(&repo, name).await, name);
-            assert_eq!(&super::pinned_or_branch_rev(&repo, name).await, name);
         }
 
         for name in [&id, &absent] {
@@ -450,12 +425,7 @@ mod tests {
             let rev = super::branch_first_rev(&repo, name).await;
             assert_eq!(rev, format!("refs/heads/{name}"));
             assert_eq!(run(&repo, &["rev-parse", &rev]).await.trim(), elsewhere);
-            assert_eq!(&super::pinned_or_branch_rev(&repo, name).await, name);
         }
-        let upper = id.to_ascii_uppercase();
-        let rev = super::pinned_or_branch_rev(&repo, &upper).await;
-        assert_eq!(rev, upper);
-        assert_eq!(run(&repo, &["rev-parse", &rev]).await.trim(), id);
     }
 
     /// Merging the branch named with HEAD's own full id, which a same-named tag
@@ -483,10 +453,10 @@ mod tests {
         assert_eq!(merged.replace('\r', ""), "moved\n");
     }
 
-    /// In a repository of `format`, its own-width full id with a branch and a tag of
-    /// its name stays the object for the pinned read and is the branch for the
-    /// branch-first read, while a name of the other format's width (a ref name there)
-    /// with a branch and a tag on different commits takes the branch in both.
+    /// In a repository of `format`, branches named with its own-width full id and with
+    /// a name of the other format's width (a ref name there) keep the bare name while
+    /// alone and are taken by their full refs once tags share the names. The id spelled
+    /// `<id>^{commit}` passes through as the commit in both states.
     async fn full_width_names_follow_the_format(format: &str, other_width: usize) {
         let (_base, base_dir) = temp_base(&format!("branch-first-rev-{format}"));
         let repo = base_dir.join("repo");
@@ -520,28 +490,28 @@ mod tests {
             .trim()
             .to_string();
         let other = "0123456789abcdef".repeat(4)[..other_width].to_string();
-        for (full, at) in [
-            (format!("refs/heads/{id}"), &elsewhere),
-            (format!("refs/tags/{id}"), &elsewhere),
-            (format!("refs/heads/{other}"), &elsewhere),
-            (format!("refs/tags/{other}"), &id),
-        ] {
-            run(&repo_s, &["update-ref", &full, at]).await;
+        let pinned = format!("{id}^{{commit}}");
+        for name in [&id, &other] {
+            let full = format!("refs/heads/{name}");
+            run(&repo_s, &["update-ref", &full, &elsewhere]).await;
         }
+        for name in [&id, &other] {
+            let rev = super::branch_first_rev(&repo_s, name).await;
+            assert_eq!(&rev, name, "{format}");
+        }
+        assert_eq!(super::branch_first_rev(&repo_s, &pinned).await, pinned);
+        assert_eq!(run(&repo_s, &["rev-parse", &pinned]).await.trim(), id);
 
-        let rev = super::pinned_or_branch_rev(&repo_s, &id).await;
-        assert_eq!(rev, id, "{format}");
-        assert_eq!(run(&repo_s, &["rev-parse", &rev]).await.trim(), id);
-        let rev = super::branch_first_rev(&repo_s, &id).await;
-        assert_eq!(rev, format!("refs/heads/{id}"), "{format}");
-        assert_eq!(run(&repo_s, &["rev-parse", &rev]).await.trim(), elsewhere);
-        for rev in [
-            super::pinned_or_branch_rev(&repo_s, &other).await,
-            super::branch_first_rev(&repo_s, &other).await,
-        ] {
-            assert_eq!(rev, format!("refs/heads/{other}"), "{format}");
+        for (name, at) in [(&id, &elsewhere), (&other, &id)] {
+            run(&repo_s, &["update-ref", &format!("refs/tags/{name}"), at]).await;
+        }
+        for name in [&id, &other] {
+            let rev = super::branch_first_rev(&repo_s, name).await;
+            assert_eq!(rev, format!("refs/heads/{name}"), "{format}");
             assert_eq!(run(&repo_s, &["rev-parse", &rev]).await.trim(), elsewhere);
         }
+        assert_eq!(super::branch_first_rev(&repo_s, &pinned).await, pinned);
+        assert_eq!(run(&repo_s, &["rev-parse", &pinned]).await.trim(), id);
     }
 
     #[tokio::test]
