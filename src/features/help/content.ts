@@ -4925,10 +4925,11 @@ shell in its worktree, or inside its container. It keeps running, with its outpu
 hide it or switch to another session, tab or repository, so a dev server you start stays up.
 It ends when you keep, discard or delete the session (or stop a container session's
 terminal), and when you quit GitDesktop or install an update. Discarding a session
-stops what runs in its worktree first. Keeping one does too, unless Keep won't
-squash (**Squash** unchecked, or no commits yet) and git is certain to refuse
-removing the worktree. If something there can't be stopped, the worktree and its
-branch stay as they are and the app says why.
+stops what runs in its worktree first. Keeping one does too, once it has checked that
+nothing would be lost: when it would lose edits, when the worktree is on another
+branch, or when (with no squash) git is certain to refuse, Keep says so and leaves
+everything running. If something there can't be stopped, the worktree and its branch
+stay as they are and the app says why.
 
 **A container that's still running.** A session's container can keep running after its
 shell exits. When you open the terminal and one is still up, the **Terminal** button
@@ -4966,10 +4967,28 @@ sessions then run in.
 
 ## Finishing up
 
-A session shows its **cost** per turn. When you're happy, **Keep** it (squashes the
-checkpoints onto its branch and frees the worktree); **Resume** later to keep going;
+A session shows its **cost** per turn. When you're happy, **Keep** it: that frees the
+worktree and leaves the work on the session's branch, as one commit when **Squash** is
+checked, otherwise as the commits it has. **Resume** later to keep going;
 **Discard** to throw it away; or turn a kept session into a **local PR**. Sessions persist
 across restarts, split into **Active** and **Kept** tabs with search.
+
+When a turn fails, or you stop it, GitDesktop commits the edits it made as it does for
+any other turn, so you can review, keep or discard them. If Git refuses that commit, or a
+merge still has conflicts, the edits stay uncommitted in the session's worktree, and
+**Changes** still shows them. When the session has commits too, **Show them** there
+switches to the uncommitted edits.
+
+GitDesktop commits only on the session's own branch. If the agent left the worktree
+somewhere else, first finish or abort any rebase, merge, cherry-pick or revert there, in
+a terminal. If the worktree isn't on a branch at all, create one for the commits made
+there, because switching away leaves them on none. Then switch back to the session's
+branch and send a message to have the edits committed.
+
+**Keep** removes the worktree, so it won't run while it would lose edits there: send the
+agent another message to commit them, or commit them yourself. If a program held the
+folder open while Git removed the worktree, files can stay behind in it. **Keep** then
+names the folder: move out what you need, delete it, and keep the session again.
 
 > Provider and model are chosen per session. Switching providers mid-session isn't
 > supported (each CLI keeps its own conversation), but you can change the model within a
@@ -5284,8 +5303,10 @@ tab menu (its place by default), or from the command palette ({{kbd:command-pale
   app can't tell, it stops the task first. A forced remove, where the dialog offers one,
   stops it first too.{{ai}}
   Keeping or discarding an agent session stops a task running in its worktree first,
-  except that a **Keep** that won't squash (**Squash** unchecked, or no commits yet)
-  leaves it running when git is certain to refuse removing the worktree.{{/ai}}
+  except that a **Keep** leaves the task running when it would lose edits or when the
+  worktree is on another branch. One that won't squash (**Squash** unchecked, or not
+  offered because there are fewer than two commits) also leaves it running when git is
+  certain to refuse removing the worktree.{{/ai}}
 - **Which file it runs.** A task pointed at a script in the repo names the **exact file**
   it resolved in this repository, in the confirmation and again in the running task's
   header, and says so when that file isn't there.

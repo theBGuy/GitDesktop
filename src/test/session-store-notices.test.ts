@@ -6,6 +6,7 @@ import {
   type ReviewEvent,
   runAgentSession,
 } from "@/lib/ai/agent";
+import { commitWorktreeAll } from "@/lib/git/worktree";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
@@ -18,6 +19,11 @@ vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
   appendTurn: vi.fn(async () => undefined),
   appendResult: vi.fn(async () => undefined),
   appendNativeSession: vi.fn(async () => undefined),
+}));
+// A clean tree still at the session's base.
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitStatus: vi.fn(async () => ({ branch: { oid: "base" }, entries: [] })),
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
@@ -174,6 +180,8 @@ describe("sessions store: notices and the stored conversation id", () => {
     useSessionsStore.setState({ sessions: [session("a", "oc2:w:ses_old")] });
     const first = startTurn("a");
     first.emit(notice("nativeSessionReset", RESET));
+    // Committed, so the next send starts its agent at once.
+    vi.mocked(commitWorktreeAll).mockResolvedValueOnce("h1");
     await first.fail("bad model");
 
     const second = startTurn("a");
@@ -189,6 +197,8 @@ describe("sessions store: notices and the stored conversation id", () => {
     useSessionsStore.setState({ sessions: [session("a", "oc2:w:ses_old")] });
     const first = startTurn("a");
     first.emit(notice("nativeSessionReset", RESET));
+    // Committed, so the next send starts its agent at once.
+    vi.mocked(commitWorktreeAll).mockResolvedValueOnce("h1");
     await first.fail("bad model");
 
     const second = startTurn("a");

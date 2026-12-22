@@ -72,6 +72,14 @@ vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
     }),
   };
 });
+// Keep's own read: a clean tree on the session's branch.
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitStatus: vi.fn(async () => ({
+    branch: { oid: "base", name: "gd/session/wt-1" },
+    entries: [],
+  })),
+}));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
   pruneWorktrees: vi.fn(async () => undefined),

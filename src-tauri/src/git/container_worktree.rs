@@ -1512,7 +1512,7 @@ mod tests {
             s.ran_nothing(&format!("{args:?}"));
         }
         assert_eq!(ok(&s.wt, &["show", "HEAD:b.txt"]).await, "b2");
-        let turn = worktree_commit_all(&state, &s.wt, "nothing").await;
+        let turn = worktree_commit_all(&state, &s.wt, "nothing", None).await;
         assert_eq!(turn.unwrap(), None, "only a nested file changed");
 
         // A second one, then both move on in one turn.
@@ -1520,14 +1520,18 @@ mod tests {
         let head = move_nested(&nested).await;
         let odd_head = move_nested(&odd).await;
         s.took();
-        let commit = worktree_commit_all(&state, &s.wt, "moved").await.unwrap();
+        let commit = worktree_commit_all(&state, &s.wt, "moved", None)
+            .await
+            .unwrap();
         assert!(commit.is_some());
         s.ran_nothing("a turn whose links moved");
         let recorded = ok(&s.wt, &["rev-parse", "HEAD:vendor/x"]).await;
         assert_eq!(recorded, head);
         let odd_rev = format!("HEAD:{ODD_LINK}");
         assert_eq!(ok(&s.wt, &["rev-parse", &odd_rev]).await, odd_head);
-        let again = worktree_commit_all(&state, &s.wt, "again").await.unwrap();
+        let again = worktree_commit_all(&state, &s.wt, "again", None)
+            .await
+            .unwrap();
         assert_eq!(again, None);
         s.ran_nothing("a turn with nothing to save");
 
@@ -2243,7 +2247,9 @@ mod tests {
             known_container(&s.wt, &s.repo);
             std::fs::write(s.file("b.txt"), format!("b{n}\n")).unwrap();
             let state = AppState::default();
-            let commit = worktree_commit_all(&state, &s.wt, "turn").await.unwrap();
+            let commit = worktree_commit_all(&state, &s.wt, "turn", None)
+                .await
+                .unwrap();
             s.ran_nothing(target);
             assert_eq!(commit, Some(ok(&s.repo, &["rev-parse", "s"]).await));
             // git may take the network form for another owner's, and a computer may not share
@@ -2332,7 +2338,7 @@ mod tests {
         println!("a repository on a share, git's own pointer: {pointer}");
         assert!(prepare_workspace(&made.path).is_ok(), "{pointer}");
         std::fs::write(Path::new(&made.path).join("b.txt"), "b2\n").unwrap();
-        let commit = worktree_commit_all(&state, &made.path, "turn").await;
+        let commit = worktree_commit_all(&state, &made.path, "turn", None).await;
         let tip = ok(&s.repo, &["rev-parse", &made.branch]).await;
         assert_eq!(commit.unwrap(), Some(tip));
         remove_worktree(&state, &repo, &made.path, None, true, None)
@@ -2488,7 +2494,9 @@ mod tests {
                     // The turns the agent committed there reach the branch as files.
                     std::fs::write(s.file("later.txt"), "x\n").unwrap();
                     let state = AppState::default();
-                    let commit = worktree_commit_all(&state, &s.wt, "turn").await.unwrap();
+                    let commit = worktree_commit_all(&state, &s.wt, "turn", None)
+                        .await
+                        .unwrap();
                     assert!(commit.is_some());
                     let files = ok(&s.repo, &["ls-tree", "--name-only", "s"]).await;
                     assert!(files.contains("later.txt"), "{files}");
@@ -2985,7 +2993,9 @@ mod tests {
         assert_eq!(listed.unwrap().stdout_lossy(), "", "control: dropped");
 
         let state = AppState::default();
-        let commit = worktree_commit_all(&state, &s.wt, "turn").await.unwrap();
+        let commit = worktree_commit_all(&state, &s.wt, "turn", None)
+            .await
+            .unwrap();
         assert!(commit.is_some());
         assert_eq!(ok(&s.wt, &["rev-parse", "HEAD:vendor/x"]).await, before);
         assert_eq!(ok(&s.wt, &["show", "HEAD:b.txt"]).await, "b2");
@@ -3017,7 +3027,9 @@ mod tests {
         assert_eq!(refused.code, 1);
         assert!(named_only_ignored_paths(&refused));
         s.took();
-        let commit = worktree_commit_all(&state, &s.wt, "turn").await.unwrap();
+        let commit = worktree_commit_all(&state, &s.wt, "turn", None)
+            .await
+            .unwrap();
         assert!(commit.is_some());
         s.ran_nothing("a save beside an ignored link");
         assert_eq!(ok(&s.wt, &["rev-parse", "HEAD:vendor/x"]).await, head);
@@ -3318,7 +3330,9 @@ mod tests {
         assert_eq!(refused.code, 128);
         s.took();
 
-        let commit = worktree_commit_all(&state, &s.wt, "moved").await.unwrap();
+        let commit = worktree_commit_all(&state, &s.wt, "moved", None)
+            .await
+            .unwrap();
         assert!(commit.is_some());
         s.ran_nothing("a save with a link behind a symlink");
         let tree = ok(&s.wt, &["ls-tree", "-r", "HEAD"]).await;
@@ -3332,7 +3346,9 @@ mod tests {
             "{tree}"
         );
         std::fs::write(s.file("b.txt"), "b2\n").unwrap();
-        let next = worktree_commit_all(&state, &s.wt, "next").await.unwrap();
+        let next = worktree_commit_all(&state, &s.wt, "next", None)
+            .await
+            .unwrap();
         assert!(next.is_some(), "the next save works too");
     }
 

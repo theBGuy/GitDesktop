@@ -2984,7 +2984,9 @@ mod tests {
                 "control: the swap reached this computer: {said}"
             );
 
-            let commit = worktree_commit_all(&state, &wt, "turn").await.unwrap();
+            let commit = worktree_commit_all(&state, &wt, "turn", None)
+                .await
+                .unwrap();
             assert!(!marker.exists(), "the commit ran the folder's filter");
             let tip = git(&repo, &["rev-parse", "refs/heads/s"]).await;
             assert_eq!(commit.as_deref(), Some(tip.as_str()));
