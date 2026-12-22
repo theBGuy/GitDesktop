@@ -12,8 +12,10 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
+  captureSuccessorLanding,
   InlineConfirm,
   ignoreHeldEnter,
+  revealFocusLanding,
   rowFormSwapKey,
   useConfirmSwapFocus,
 } from "@/components/confirm-swap-focus";
@@ -76,6 +78,31 @@ import { cn } from "@/lib/utils";
 import { PR_SWITCH_LOADING_REASON } from "./PrMergeabilityBanner";
 import { ThoughtsDisclosure } from "./ThoughtsDisclosure";
 
+/** A row's trash button name, and with a "?" its delete prompt's title. */
+const DELETE_LABEL: Record<"partial" | "review", string> = {
+  partial: "Delete this kept partial output from history",
+  review: "Delete this review from history",
+};
+
+/** Resolves a task after the prompt asked while `closesCompleted` read `before`
+ *  finished closing, or another prompt took its place. Who holds focus then is
+ *  the caller's to decide; this promises no focus return. */
+function promptClosed(before: number): Promise<void> {
+  const closed = (s: ReturnType<typeof useConfirm.getState>) =>
+    s.closesCompleted !== before || s.request !== null;
+  return new Promise((resolve) => {
+    if (closed(useConfirm.getState())) {
+      setTimeout(resolve, 0);
+      return;
+    }
+    const unsubscribe = useConfirm.subscribe((s) => {
+      if (!closed(s)) return;
+      unsubscribe();
+      setTimeout(resolve, 0);
+    });
+  });
+}
+
 /**
  * A review's warning sentences (steps the run skipped or was refused), one row per
  * distinct sentence, rendered as received. Shared by the live panel, the history
@@ -137,7 +164,9 @@ export function ReviewHistory({
   onPost?: (body: string, opts?: { asBot?: boolean }) => void | Promise<void>;
   /** The PR view's comment write is in flight (shared with the live Post). */
   posting?: boolean;
-  /** The PR view still renders a previously selected PR — holds Post. */
+  /** The PR view still renders a previously selected PR, so `prRef` may name
+   *  another one's records: holds Post and every write of the history (delete,
+   *  clear, saving a trim). Reading, copying and opening a trim stay live. */
   stale?: boolean;
   /** Why the conversation won't take a comment (locked or archived): holds Post
    *  with it. A post in flight outranks it; it outranks `stale`. */
@@ -234,6 +263,7 @@ export function ReviewHistory({
   const records = [...(history.data ?? []), ...partialRecords].sort(
     (a, b) => b.finishedAt - a.finishedAt,
   );
+  const recordsRef = useLatestRef(records);
 
   function closeEdit() {
     editSessionRef.current = null;
@@ -279,6 +309,11 @@ export function ReviewHistory({
     disabled: trimSending,
     reason: ACT_PENDING_REASON,
   });
+  // One reason node for every row's trash button, held while `stale`.
+  const trashHold = useDisabledReason({
+    disabled: stale,
+    reason: PR_SWITCH_LOADING_REASON,
+  });
   // `find`, not the id alone: the id survives a PR switch, and another PR's list
   // must not count it.
   const expandedRecord =
@@ -296,6 +331,20 @@ export function ReviewHistory({
     onShowsProse?.(showsProse);
     return () => onShowsProse?.(false);
   }, [onShowsProse, showsProse]);
+  // Once per trim session, after the box's own focus landing (refs attach
+  // before layout effects): shows the whole edit block, Save row included. The
+  // latch keeps a re-render or an `<Activity>` show from scrolling it back.
+  const sectionRef = useRef<HTMLDivElement>(null);
+  const revealedTrim = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    const session = editSessionRef.current;
+    if (editingId === null || session === revealedTrim.current) return;
+    const form =
+      sectionRef.current?.querySelector<HTMLElement>("[data-trim-form]");
+    if (!form) return;
+    revealedTrim.current = session;
+    revealFocusLanding(form);
+  }, [editingId]);
   if (records.length === 0) return null;
 
   function requestEditClose(then: (() => void) | null) {
@@ -324,6 +373,7 @@ export function ReviewHistory({
   // the confirm would stay armed. The catches do nothing: neither this surface nor
   // the shared review-history mutation has a failure surface.
   async function saveEdit(id: string) {
+    if (stale) return;
     const session = editSessionRef.current;
     const mine = { scope: scopeKey, id };
     setOwnSave(mine);
@@ -338,6 +388,7 @@ export function ReviewHistory({
   }
 
   async function clearHistory() {
+    if (stale) return;
     const startedFor = scopeKey;
     try {
       await clear.mutateAsync(undefined);
@@ -346,6 +397,46 @@ export function ReviewHistory({
     } finally {
       if (startedFor === scopeKeyRef.current) setConfirmingClear(false);
     }
+  }
+
+  // Asks first, then deletes once the prompt has closed, so a confirmed delete
+  // leaves from the trash button and its focus lands as the swap ref places it.
+  // Only while the panel is mounted under the review scope the ask started in
+  // (repository, lens and PR), its list still holds the record (a refetch may
+  // drop it under the prompt) and the view paints the selected PR.
+  async function deleteRecord(r: PersistedReview) {
+    if (stale) return;
+    const startedFor = scopeKey;
+    // A refetch that drops the row under the prompt takes its trash along, so
+    // the dialog's focus return lands on nothing or on an earlier opener still
+    // mounted; its successors are read now, while the row is still there.
+    const section = sectionRef.current;
+    const landSuccessor =
+      section === null
+        ? null
+        : captureSuccessorLanding(
+            section.querySelector(`[data-row="${CSS.escape(r.id)}"]`) ??
+              section,
+          );
+    const before = useConfirm.getState().closesCompleted;
+    const asking = useConfirm.getState().ask({
+      title: `${DELETE_LABEL[isPartialReview(r) ? "partial" : "review"]}?`,
+      body: "This can't be undone.",
+      confirmLabel: "Delete",
+      confirmVariant: "destructive",
+    });
+    const prompted = useConfirm.getState().request !== null;
+    const confirmed = await asking;
+    if (prompted) await promptClosed(before);
+    if (!mountedRef.current || scopeKeyRef.current !== startedFor) return;
+    // Before the stale check: the dropped row's focus is owed either way,
+    // except under a newer prompt, which owns focus.
+    if (!recordsRef.current.some((x) => x.id === r.id)) {
+      if (useConfirm.getState().request === null) landSuccessor?.();
+      return;
+    }
+    if (!confirmed || staleRef.current) return;
+    await del.mutateAsync(r.id).catch(toastError);
   }
 
   // Posts a stored record as a PR comment. Never touches the live run: no reset, no
@@ -433,7 +524,7 @@ export function ReviewHistory({
   });
 
   return (
-    <div data-confirm-section className="text-xs">
+    <div ref={sectionRef} data-confirm-section className="text-xs">
       <div className="flex items-center gap-2">
         <button
           type="button"
@@ -462,28 +553,40 @@ export function ReviewHistory({
                     : "Clear this PR's history?"
                 }
                 pending={clearing}
+                // Unset while a clear runs, so its pending reason shows.
+                heldReason={
+                  stale && !clearing ? PR_SWITCH_LOADING_REASON : undefined
+                }
                 swapFocusRef={swapFocus("clear")}
                 onCancel={() => setConfirmingClear(false)}
                 onAct={() => void clearHistory()}
               />
             </span>
           ) : (
-            <Button
+            <DisabledReasonButton
               ref={swapFocus("clear")}
               data-confirm-fallback
               variant="ghost"
               size="xs"
-              className="ml-auto text-muted-foreground"
+              wrapperClassName="ml-auto"
+              className="text-muted-foreground"
+              disabled={stale}
+              reason={PR_SWITCH_LOADING_REASON}
               onClick={() => setConfirmingClear(true)}
             >
               Clear history
-            </Button>
+            </DisabledReasonButton>
           ))}
       </div>
 
       {headerHold.blockedReason !== null && (
         <span id={headerHold.reasonId} hidden>
           {headerHold.blockedReason}
+        </span>
+      )}
+      {trashHold.blockedReason !== null && (
+        <span id={trashHold.reasonId} hidden>
+          {trashHold.blockedReason}
         </span>
       )}
       {open && (
@@ -574,19 +677,31 @@ export function ReviewHistory({
                       )}
                     </span>
                   </button>
-                  <button
-                    ref={swapFocus(r.id)}
-                    type="button"
-                    aria-label={
-                      partial
-                        ? "Delete this kept partial output from history"
-                        : "Delete this review from history"
-                    }
-                    className="shrink-0 text-muted-foreground hover:text-destructive"
-                    onClick={() => void del.mutateAsync(r.id).catch(toastError)}
+                  {/* The wrapper carries the held hover text: the held button
+                      takes no pointer events. */}
+                  <span
+                    className={cn(
+                      "inline-flex shrink-0",
+                      trashHold.blockedReason !== null && "cursor-not-allowed",
+                    )}
+                    title={trashHold.wrapperTitle}
                   >
-                    <TrashIcon className="size-3.5" />
-                  </button>
+                    <button
+                      ref={swapFocus(r.id)}
+                      type="button"
+                      aria-label={DELETE_LABEL[partial ? "partial" : "review"]}
+                      aria-disabled={trashHold.nativeProps["aria-disabled"]}
+                      aria-describedby={trashHold.describedBy}
+                      className={cn(
+                        "text-muted-foreground hover:text-destructive",
+                        ARIA_DISABLED_CLASS,
+                      )}
+                      onKeyDown={ignoreHeldEnter}
+                      onClick={() => void deleteRecord(r)}
+                    >
+                      <TrashIcon className="size-3.5" />
+                    </button>
+                  </span>
                 </div>
 
                 {expanded && (
@@ -598,11 +713,16 @@ export function ReviewHistory({
                       <div
                         key="trim"
                         ref={swapFocus(rowFormSwapKey("edit", r.id))}
+                        data-trim-form
                         className="space-y-2"
                       >
                         {/* A fixed cap, not the long-form one: the box grows
                             with its text, so uncapped it would put Save a
-                            whole review below the caret in the header. */}
+                            whole review below the caret in the header. A short
+                            pane caps it lower, so the box and its Save row fit
+                            a pane whose scrollport has room for both; a smaller
+                            one (an open Find bar) shows the box from its top
+                            and Save scrolls in when Tab reaches it. */}
                         {/* Shares the swap ref and attaches before the
                             container, so the box takes focus from the Trim
                             press that opened it. */}
@@ -612,14 +732,18 @@ export function ReviewHistory({
                           readOnly={trimSending}
                           onChange={(e) => setDraft(e.target.value)}
                           rows={8}
-                          className="max-h-72 min-h-24 resize-y font-mono text-xs"
+                          className="max-h-72 min-h-24 resize-y font-mono text-xs short-pane:max-h-40"
                           aria-label="Edit the previous review's findings"
                         />
                         <div className="flex items-center gap-2">
                           <DisabledReasonButton
                             size="xs"
-                            disabled={trimSending}
-                            reason={ACT_PENDING_REASON}
+                            disabled={trimSending || stale}
+                            reason={
+                              trimSending
+                                ? ACT_PENDING_REASON
+                                : PR_SWITCH_LOADING_REASON
+                            }
                             onClick={() => void saveEdit(r.id)}
                           >
                             Save
@@ -646,8 +770,9 @@ export function ReviewHistory({
                         />
                         {/* Capped + self-scrolling: an expanded review is arbitrarily long,
                             and this disclosure sits in the panel's header, which shares
-                            the panel's height with the review output. */}
-                        <div className="max-h-64 overflow-y-auto">
+                            the panel's height with the review output. A short pane
+                            drops the cap: the whole panel scrolls as one there. */}
+                        <div className="max-h-64 overflow-y-auto short-pane:max-h-none short-pane:overflow-visible">
                           <Markdown refs={refs}>{reviewText(r)}</Markdown>
                           {r.thoughts?.trim() && (
                             <ThoughtsDisclosure thoughts={r.thoughts} />

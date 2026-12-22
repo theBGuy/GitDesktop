@@ -31,6 +31,7 @@ export function CommentEditor({
   canSubmit,
   pending,
   pendingReason = COMMENT_EDIT_PENDING_REASON,
+  heldReason,
   ariaLabel,
   textareaClassName,
   mentions,
@@ -56,6 +57,11 @@ export function CommentEditor({
   /** Save's and Cancel's hold reason while `pending`; a host whose save can
    *  park offline passes its queued wording. */
   pendingReason?: string;
+  /** Why saving waits on something other than this editor's own write. While
+   *  set, Save holds with this text and stays focusable, and the submit chord
+   *  does nothing; the field and Cancel stay live. A pending save's own reason
+   *  wins. */
+  heldReason?: string;
   ariaLabel?: string;
   textareaClassName?: string;
   /** Opt in to `@`/`#`/`!` autocomplete — only surfaces whose forge autolinks the
@@ -141,7 +147,7 @@ export function CommentEditor({
             // fires inside editable targets, so a chord this handler declines to
             // submit would otherwise reach the global action.
             e.preventDefault();
-            if (canSubmit && !pending) submit();
+            if (canSubmit && !pending && heldReason === undefined) submit();
           }
         }}
         rows={3}
@@ -155,9 +161,9 @@ export function CommentEditor({
           ref={saveRef}
           size="xs"
           variant="outline"
-          disabled={!canSubmit || pending}
+          disabled={!canSubmit || pending || heldReason !== undefined}
           // An unsavable draft alone stays a native disable: no write runs.
-          reason={pending ? pendingReason : null}
+          reason={pending ? pendingReason : heldReason}
           onClick={submit}
           title={SUBMIT_HINT}
         >

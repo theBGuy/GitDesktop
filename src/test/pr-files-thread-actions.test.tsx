@@ -19,6 +19,11 @@ import {
   lineComposerOpen,
   whitespaceComposerOpen,
 } from "@/features/diff/whitespace-mode";
+import {
+  resetFindStoreForTests,
+  setPainterForTests,
+} from "@/features/find/find-store";
+import { highlightsSupported } from "@/features/find/highlight-registry";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
 import {
   forgeGlMrMergeState,
@@ -37,6 +42,7 @@ import {
   type PrDetails,
   type ReviewThreadOut,
 } from "@/lib/git/types";
+import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
@@ -50,6 +56,14 @@ import { stubCanvas } from "./canvas-stub";
 vi.mock("@/lib/pulls/review-drafts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/review-drafts")>()),
   useReviewDrafts: () => ({ data: undefined }),
+}));
+
+// Find opens only where the highlight API exists; the column case turns it on.
+vi.mock("@/features/find/highlight-registry", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/find/highlight-registry")
+  >()),
+  highlightsSupported: vi.fn(() => false),
 }));
 
 const wire = vi.hoisted(() => ({
@@ -605,5 +619,105 @@ describe("a Files-tab comment edit over the real diff", () => {
     await waitFor(() => expect(editor()).toBeNull());
     expect(lineComposerOpen()).toBe(false);
     expect(whitespaceComposerOpen()).toBe(false);
+  }, 30_000);
+});
+
+// The Files pane sits inside the view's scrolling detail column with no scroller
+// between them, so find reveals a match through the column. jsdom resolves no
+// Tailwind class and lays nothing out: the column's overflow and geometry are
+// stubbed, the inline overflow being what find's scroll-host lookup reads.
+describe("find in the Files pane inside the detail column", () => {
+  const bytes = (text: string) => ({
+    base64: Buffer.from(text).toString("base64"),
+    mime: null,
+    tooLarge: false,
+    size: text.length,
+  });
+  const rangeRect = Range.prototype.getBoundingClientRect;
+
+  beforeEach(() => {
+    stubCanvas();
+    wire.realPane = true;
+    wire.answer = (cmd, args) => {
+      if (cmd === "forge_pr_content_revs")
+        return { oldSha: BASE, newSha: args.headSha };
+      if (cmd === "forge_file_at_sha")
+        return bytes(args.sha === BASE ? OLD : NEW);
+      return undefined;
+    };
+    vi.mocked(highlightsSupported).mockReturnValue(true);
+    setPainterForTests(() => ({ paint: vi.fn(), clear: vi.fn() }));
+  });
+
+  afterEach(() => {
+    Range.prototype.getBoundingClientRect = rangeRect;
+    vi.mocked(highlightsSupported).mockReturnValue(false);
+    resetFindStoreForTests();
+    setPainterForTests(null);
+  });
+
+  it("scrolls the column to a match below its fold", async () => {
+    const user = userEvent.setup();
+    mount();
+    await openFilesTab(user);
+    await screen.findByText("My note", undefined, { timeout: 10_000 });
+    const column = document.querySelector("header")?.parentElement;
+    if (!column) throw new Error("no column");
+    expect(column.className).toContain("overflow-y-auto");
+    column.style.overflowY = "auto";
+    let columnScrolled = 0;
+    Object.defineProperties(column, {
+      clientHeight: { value: 100, configurable: true },
+      scrollHeight: { value: 2_000, configurable: true },
+      scrollTop: {
+        get: () => columnScrolled,
+        set: (v: number) => {
+          columnScrolled = v;
+        },
+        configurable: true,
+      },
+    });
+    column.getBoundingClientRect = () => new DOMRect(0, 0, 800, 100);
+    const scrolled = () => columnScrolled;
+    // The scroller inside the column that holds the match: 200 px tall, its
+    // top 50 px down the column's content. Each box's top is its base offset
+    // less the scroll of every stubbed scroller above it.
+    const inner = screen
+      .getByText("My note")
+      .closest<HTMLElement>(".overflow-y-auto, .overflow-auto");
+    if (!inner || inner === column) throw new Error("no inner scroller");
+    inner.style.overflowY = "auto";
+    let innerScrolled = 0;
+    Object.defineProperties(inner, {
+      clientHeight: { value: 200, configurable: true },
+      scrollHeight: { value: 2_000, configurable: true },
+      scrollTop: {
+        get: () => innerScrolled,
+        set: (v: number) => {
+          innerScrolled = v;
+        },
+        configurable: true,
+      },
+    });
+    inner.getBoundingClientRect = () =>
+      new DOMRect(0, 50 - scrolled(), 800, 200);
+    // Every match draws 500 px down the column's content, below both folds.
+    Range.prototype.getBoundingClientRect = function (this: Range) {
+      const inside = inner.contains(this.startContainer) ? innerScrolled : 0;
+      return new DOMRect(0, 500 - scrolled() - inside, 40, 16);
+    };
+    act(() => {
+      dispatchAction("find-in-page");
+    });
+    const bar = await screen.findByRole("search", { name: "Find in page" });
+    await user.type(within(bar).getByRole("textbox"), "lone note");
+    await waitFor(() => expect(innerScrolled).toBeGreaterThan(0));
+    await waitFor(() => expect(scrolled()).toBeGreaterThan(0));
+    // The match ends inside both client boxes.
+    const at = 500 - scrolled() - innerScrolled;
+    expect(at).toBeGreaterThanOrEqual(50 - scrolled());
+    expect(at + 16).toBeLessThanOrEqual(250 - scrolled());
+    expect(at).toBeGreaterThanOrEqual(0);
+    expect(at + 16).toBeLessThanOrEqual(100);
   }, 30_000);
 });

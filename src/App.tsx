@@ -37,6 +37,7 @@ import { useRepoDrop } from "@/features/welcome/useRepoDrop";
 import { WelcomeScreen } from "@/features/welcome/WelcomeScreen";
 import { syncAnalytics, track } from "@/lib/analytics";
 import { useBackgroundPrSync } from "@/lib/automations/useBackgroundPrSync";
+import { useFocusRescue } from "@/lib/focus-rescue";
 import {
   refreshRepoOnFocus,
   useGitInstalled,
@@ -91,6 +92,8 @@ function App() {
   const applyTheme = useApplyTheme();
   // Every window renders App, so each one applies the theme its cache holds.
   useThemeFollowsSettings();
+  // Every window: focus a detail view's control took with it lands on the view.
+  useFocusRescue();
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const paletteOpenerRef = useRef<PaletteOpener | null>(null);
@@ -375,8 +378,11 @@ function App() {
     <>
       {/* `overflow-clip`, not hidden: a leaking panel never grows a window
           scrollbar, and the root never becomes a scroll container that a focus
-          or scrollIntoView could shift with no scrollbar to undo it. */}
-      <div className="flex h-screen flex-col overflow-clip">
+          or scrollIntoView could shift with no scrollbar to undo it. The root
+          is the containing block of absolutely positioned descendants that
+          have no positioned ancestor (`sr-only` copies), so its clip
+          contains them. */}
+      <div className="relative flex h-screen flex-col overflow-clip">
         <RepoTabStrip />
         {view === "welcome" && <WelcomeScreen />}
         {view === "repo" && <RepositoryView />}

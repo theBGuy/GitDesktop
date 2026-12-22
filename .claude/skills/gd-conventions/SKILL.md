@@ -1223,7 +1223,9 @@ the ratchet is `scripts/popup-scroller-containment.test.mjs`.
   (the one the pane renders from, never a deferral of the list's own). A
   frame rescue that runs while its view stays mounted may keep the body-only
   test. A landing still only TAKES lost focus, never moves it off a visible
-  element.
+  element; the one visible element that counts as lost is the shared focus
+  rescue's landing on a detail view's host (Detail column reset, below),
+  which a later landing may take over.
 
 ## Seam idioms (the spec template's "Idioms at this seam" field reads this list)
 
@@ -1955,10 +1957,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   element carries a literal `data-confirm-swap`, and a leave that takes the
   section itself tries the `data-confirm-host` ancestor's fallbacks before the
   host. A successor never runs, sends or deletes on Enter, since a held Enter
-  repeats. One whose fresh Enter still acts ignores a repeat: a button takes
+  repeats. The swap lands it through `landFocus` (same module), which ignores
+  a repeated Enter on it until it sees a fresh key, so one whose fresh Enter
+  still acts needs no guard of its own. A dialog opener that Base UI returns
+  focus to on close is no landing of ours: it takes
   `onKeyDown={ignoreHeldEnter}` from the same module (preventing the keydown
   cancels its click), while an editor-opening row or an add input checks
-  `!e.repeat` in its own Enter handler. A row whose safe control is a
+  `!e.repeat` in its own Enter handler. A row that a refetch can drop while
+  a prompt holds focus captures `captureSuccessorLanding(node)` before it
+  asks and calls the result once the prompt closed on a row that is gone,
+  wherever the close put focus (Base UI can return it to an earlier opener),
+  so it lands where a confirmed delete would, unless a newer prompt is open:
+  that prompt owns focus, so nothing lands (`deleteRecord` in
+  `src/features/pulls/ReviewHistory.tsx`). A row whose safe control is a
   component that takes no DOM props marks it with `markSwapStop(selector)` on
   the row ref. The act button holds by reason while pending, so it keeps
   focus through the write. A swap between two host elements of the same type
@@ -2872,11 +2883,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `filterChord` false, the innermost holding it, to its other owner
   (`chordLeftToPane`), so a diff nested in another reading pane keeps the
   chord from that pane too. A diff pane names a `landing`, since its root is
-  never focusable. Escape and the close button give focus, unscrolled, to the
-  first in view (`inView`, `find-dom.ts`) that takes it: the opener, the
-  landing (the pane by default), then under `revealInScrollHost` the scrolling
-  host the reveal uses (`tabIndex={-1}` on it), else the landing; a
-  forced close skips the opener, and moves focus at all only when
+  never focusable. Under `revealInScrollHost` the reveal walks every vertical
+  scroll host above the pane, up to the outermost (`outermostScrollHostOrPane`),
+  so a pane nested in two columns moves both; while the bar opens or is in use
+  it then keeps the bar's row beside the match wherever both can show whole
+  (`revealRangeBeside`, `find-dom.ts`), else the match keeps its place. Escape
+  and the close button give focus, unscrolled, to the first in view (`inView`,
+  same file) that takes it: the opener, the landing (the pane by default), then
+  under `revealInScrollHost` each scrolling host above the pane, nearest first
+  (`scrollHostsOf`; `tabIndex={-1}` on the one meant to take focus), else the
+  landing; a forced close skips the opener, and moves focus at all only when
   the bar held it or it was lost. Whether a list filter is live for a press is
   `hasShortcutHandler` (`src/lib/hotkeys/dispatch-shortcut.ts`), the
   modal-aware read beside `dispatchShortcut`: a filter registered below an
@@ -2901,6 +2917,55 @@ one grep away on the named symbol. Grows via Conventions-sync.
   conversation's own composer sits outside its root; a thread Reply's
   Preview and a pending review comment draw inside anchor rows and stay
   searched (find never reads a textarea).
+- **Detail column reset** — a detail view resets its `DETAIL_SCROLL_CLASS`
+  column per shown entity through `resetDetailColumn`
+  (`src/lib/detail-column.ts`), never a bare `scrollTop = 0`: a child's
+  landing runs before the parent's reset, and the helper keeps the focused
+  descendant it placed in view by moving the column alone. A short pane drops
+  an inner scroller's cap so the pane scrolls as one (the AI review panel's
+  header, saved review and output; it never hides content), keyed on the
+  pane's own height, whatever the window size or zoom: the pane's body carries
+  `SHORT_PANE_HOST_CLASS` (same module; its height comes from flex, never its
+  content) and its descendants take `short-pane:` utilities, a variant defined
+  once in `src/App.css` that applies while that `pane` container is under
+  40rem tall. The landings these columns add (a confirm-swap successor, the
+  diff Retry, a commit row, a comment's file jump, the Trim box, a run's or a
+  check's re-run handoff, a drill-in that opens with focus lost) go through
+  `landFocus` in `src/components/confirm-swap-focus.tsx`. It focuses with
+  `preventScroll`, reveals the target through every scroll host above it
+  (`revealFocusLanding`) and ignores an Enter still held from the press that
+  caused the landing until a fresh key. A rescue that lands a non-activating
+  focus host after an arm swap or record switch keeps a plain `focus({
+  preventScroll: true })`; `ignoreHeldEnter` guards a control that focus
+  reaches without a landing of ours, such as a dialog opener Base UI returns
+  focus to or a dialog's own buttons. Back from a PR commit drill-in lands on
+  the commit's row through `useCommitRowLanding`
+  (`src/features/conversations/CommitsList.tsx`). Each detail view keys the
+  resets, handoffs and landings above on ONE painted identity (repository,
+  lens and item as painted, not merely selected). A thread or commits list
+  inside the column keeps its own offset, so it is keyed on that identity too,
+  unless the remount would drop an open edit (the local views' threads, whose
+  comment editor holds its text): there the column's reset effect puts it at
+  its top through the scroll area's `showTop`. While the painted item is not
+  the selected one, a control that shows the painted item's data but writes to
+  the selected one is held with a reason, not left live. A dialog the view
+  keeps mounted across a switch still takes a press while it fades out, so a
+  handler that writes to the selected item returns first unless its dialog is
+  open (`confirmMerge` in RemotePrView); `useEditTitleBody` refuses for its
+  hosts by the item the dialog was opened on (`attach`, else `item`). The
+  view's `tabIndex={-1}` focus host carries `data-focus-rescue`
+  (`src/lib/focus-rescue.ts`, installed once at the app root): when the
+  control holding focus inside it leaves the DOM and nothing has landed focus
+  by the next frame, focus lands on the nearest owner still shown. That
+  landing counts as lost in `focusIsLost`, so a landing that runs after an
+  await tests `focusIsLost()` rather than comparing `document.activeElement`
+  with `document.body`, or the rescue pre-empts it. A scroll of ours that is
+  not a landing (a jump, a reset that zeroes inner scrollers, a short-pane
+  mode switch on resize) ends with `keepFocusInView` from the same module:
+  when it left the focused element inside the column or pane it is given not
+  wholly in view, focus moves to the target the scroll showed, or, without
+  one, the element is revealed through every scroll host above it, as a
+  landing is.
 
 ## Rust / Tauri conventions
 

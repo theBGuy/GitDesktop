@@ -6,9 +6,16 @@
 /** Space kept between a docked bar's top edge and the lowest toast. */
 export const TOAST_BAR_GAP = 12;
 
+/** The tallest toast: sonner's 16px padding and 1px border around App.css's
+ *  10rem `.cn-toast [data-content]` cap. Sonner bottom-aligns the front toast
+ *  on the offset, so this much room must stay above it. */
+export const TOAST_MAX_HEIGHT = 194;
+
 /** The bottom offset that puts toasts `gap` px above a bar whose top edge sits
  *  at `barTop` (viewport px); 0 when the bar sits at or below the viewport
- *  bottom (or a measurement isn't finite). */
+ *  bottom (or a measurement isn't finite). Capped so the tallest toast still
+ *  ends `gap` px inside the window's top: a bar too near the top is overlapped
+ *  at its top edge rather than pushing the toast's message off-screen. */
 export function barClearance({
   viewportHeight,
   barTop,
@@ -25,7 +32,8 @@ export function barClearance({
     barTop >= viewportHeight
   )
     return 0;
-  return Math.round(viewportHeight - barTop) + gap;
+  const room = Math.round(viewportHeight) - TOAST_MAX_HEIGHT - gap;
+  return Math.max(0, Math.min(Math.round(viewportHeight - barTop) + gap, room));
 }
 
 /** IntersectionObserver options whose root box hugs a bar's rect (insets

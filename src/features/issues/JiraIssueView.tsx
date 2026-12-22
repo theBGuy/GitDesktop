@@ -77,7 +77,13 @@ import { useFindScope } from "@/features/find/use-find-scope";
 import { JiraIssueSidebar } from "@/features/issues/JiraIssueSidebar";
 import { ISSUE_SWITCH_LOADING_REASON } from "@/features/issues/RemoteIssueViewParts";
 import { clipTitleFromText } from "@/lib/clip-title";
+import {
+  DETAIL_BODY_MIN_CLASS,
+  DETAIL_SCROLL_CLASS,
+  resetDetailColumn,
+} from "@/lib/detail-column";
 import { presentError } from "@/lib/error-summary";
+import { focusIsLost } from "@/lib/focus-lost";
 import { type PendingRepoWrite, pendingWriteMatching } from "@/lib/git/queries";
 import type { ForgeUserRef } from "@/lib/git/types";
 import { hasChordModifier } from "@/lib/hotkeys/binding";
@@ -133,6 +139,12 @@ import { toastError } from "@/lib/toast";
 import { useDebouncedValue } from "@/lib/use-debounced-value";
 import { useKeyedEntityState } from "@/lib/use-keyed-entity-state";
 import { cn, PLACEHOLDER_FADE } from "@/lib/utils";
+
+/** Shown under a duration field, and as the reason its submit holds. */
+const DURATION_FORMAT_REASON = "Enter a Jira duration like 3h 30m or 1d.";
+/** The same pair of uses, for a worklog note emptied after it was set. */
+const NOTE_REMOVED_REASON =
+  "A note can't be removed once set — replace it, or delete this entry and log again.";
 
 /** The `kind` write pending on `issueKey` (narrowed by `match`), read from the
  *  cache: the view and its keyed rows outlive or remount across an issue switch,
@@ -193,22 +205,34 @@ function StatusMenu({
   repoPath,
   link,
   issueKey,
+  identity,
   category,
   name,
   heldReason,
+  stale,
   transitionTo,
 }: {
   repoPath: string;
   link: JiraLink;
   issueKey: string;
+  /** The issue across repositories and Jira sites. The menu acts only for the
+   *  one it opened on: a switch closes it. */
+  identity: string;
   category: JiraStatusCategory;
   name: string;
   /** Why the picker is held (a write in flight or parked, offline, or the issue
    *  still loading); the trigger stays focusable and says so. */
   heldReason: string | undefined;
+  /** `name` and `category` are a previously selected issue's: an open menu
+   *  closes, and a pick while it animates out writes nothing. */
+  stale: boolean;
   transitionTo: ReturnType<typeof useJiraTransitionTo>;
 }) {
-  const [open, setOpen] = useState(false);
+  // No `key` per issue instead: a remount would drop the trigger's focus. The
+  // reset keeps a switch away and back from reopening the menu.
+  const [openFor, setOpenFor] = useState<string | null>(null);
+  const open = openFor === identity && !stale;
+  if (openFor !== null && !open) setOpenFor(null);
   const transitions = useJiraTransitions(repoPath, link, issueKey, open);
 
   async function apply(t: {
@@ -216,6 +240,8 @@ function StatusMenu({
     toStatusName: string;
     toStatusCategory: JiraStatusCategory;
   }) {
+    // The items stay pressable while the menu animates out.
+    if (!open) return;
     // A transition held rather than parked, like a forge close: a parked one
     // would move the issue whenever the connection returns.
     if (refuseWhileOffline()) return;
@@ -235,7 +261,10 @@ function StatusMenu({
   }
 
   return (
-    <DropdownMenu open={open} onOpenChange={setOpen}>
+    <DropdownMenu
+      open={open}
+      onOpenChange={(next) => setOpenFor(next ? identity : null)}
+    >
       <DropdownMenuTrigger
         aria-label={`Status: ${name}. Change status`}
         render={
@@ -347,11 +376,14 @@ export function JiraAssigneePicker({
   link,
   issueKey,
   assignee,
+  stale,
 }: {
   repoPath: string;
   link: JiraLink;
   issueKey: string;
   assignee: ForgeUserRef | null;
+  /** `assignee` belongs to a previously selected issue: the picker holds. */
+  stale: boolean;
 }) {
   const assign = useJiraAssign(repoPath, link);
   const [open, setOpen] = useState(false);
@@ -371,6 +403,7 @@ export function JiraAssigneePicker({
   async function apply(next: ForgeUserRef | null) {
     setOpen(false);
     setQuery("");
+    if (stale) return;
     // Skip a no-op assign (re-picking the current assignee, or clearing an
     // already-empty one) so we never fire a redundant PUT.
     if ((next?.id ?? null) === (assignee?.id ?? null)) return;
@@ -397,11 +430,18 @@ export function JiraAssigneePicker({
       onInputValueChange={setQuery}
       openOnInputClick
     >
-      <ComboboxInput
-        className="w-48"
-        placeholder={assignee ? assignee.label : "Assign…"}
-        showTrigger
-      />
+      {/* A disabled input swallows its own `title`, so the wrapper carries it. */}
+      <div
+        title={stale ? ISSUE_SWITCH_LOADING_REASON : undefined}
+        className={cn("w-fit", stale && "cursor-not-allowed")}
+      >
+        <ComboboxInput
+          className="w-48"
+          placeholder={assignee ? assignee.label : "Assign…"}
+          showTrigger
+          disabled={stale}
+        />
+      </div>
       <ComboboxContent>
         <ComboboxEmpty>
           {/* A new search keeps the previous key's results as placeholder, which
@@ -460,11 +500,14 @@ export function JiraPriorityMenu({
   link,
   issueKey,
   priorityName,
+  stale,
 }: {
   repoPath: string;
   link: JiraLink;
   issueKey: string;
   priorityName: string;
+  /** `priorityName` belongs to a previously selected issue: the menu holds. */
+  stale: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const priorities = useJiraPriorities(link, open);
@@ -476,6 +519,7 @@ export function JiraPriorityMenu({
   );
 
   async function apply(p: { id: string; name: string }) {
+    if (stale) return;
     // Skip a no-op re-pick of the current priority.
     if (p.name === priorityName || settingPriority) return;
     try {
@@ -502,12 +546,20 @@ export function JiraPriorityMenu({
         render={
           <DisabledReasonButton
             variant="ghost"
-            disabled={settingPriority !== undefined}
-            reason={
-              settingPriority
-                ? pendingWriteReason(settingPriority.paused, ACT_PENDING_REASON)
-                : undefined
-            }
+            disabled={stale || settingPriority !== undefined}
+            reason={(() => {
+              switch (true) {
+                case stale:
+                  return ISSUE_SWITCH_LOADING_REASON;
+                case settingPriority !== undefined:
+                  return pendingWriteReason(
+                    settingPriority.paused,
+                    ACT_PENDING_REASON,
+                  );
+                default:
+                  return undefined;
+              }
+            })()}
             // Strips the button chrome to a bare inline label: no border box,
             // and the meta row's own text weight, wrapping and color.
             className="h-auto cursor-pointer gap-1 border-0 p-0 font-normal whitespace-normal hover:bg-transparent hover:text-inherit aria-expanded:bg-transparent aria-expanded:text-inherit dark:hover:bg-transparent"
@@ -580,11 +632,15 @@ export function JiraLabelsPopover({
   link,
   issueKey,
   labels,
+  stale,
 }: {
   repoPath: string;
   link: JiraLink;
   issueKey: string;
   labels: string[];
+  /** `labels` belong to a previously selected issue. The draft seeds from them
+   *  and a close saves the whole set, so the editor holds until they agree. */
+  stale: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const known = useJiraLabels(link, open);
@@ -647,6 +703,10 @@ export function JiraLabelsPopover({
   // deliberately NOT the explicit Save/Discard grammar used elsewhere. If that
   // idiom ever changes, both editors change together.
   function handleOpenChange(o: boolean) {
+    if (stale) {
+      setOpen(false);
+      return;
+    }
     if (o) {
       setDraft(new Set(labels));
       setQuery("");
@@ -696,7 +756,15 @@ export function JiraLabelsPopover({
     <div className="flex flex-wrap items-center gap-1.5">
       <Popover.Root open={open} onOpenChange={handleOpenChange}>
         <Popover.Trigger
-          render={<Button variant="ghost" size="xs" aria-label="Edit labels" />}
+          render={
+            <DisabledReasonButton
+              variant="ghost"
+              size="xs"
+              aria-label="Edit labels"
+              disabled={stale}
+              reason={ISSUE_SWITCH_LOADING_REASON}
+            />
+          }
         >
           <TagIcon data-icon="inline-start" />
           Labels
@@ -1031,10 +1099,9 @@ export function JiraCommentItem({
           onSubmit={saveEdit}
           onCancel={closeEditor}
           canSubmit={
-            draft.trim().length > 0 &&
-            draft.trim() !== comment.bodyMd.trim() &&
-            !stale
+            draft.trim().length > 0 && draft.trim() !== comment.bodyMd.trim()
           }
+          heldReason={stale ? ISSUE_SWITCH_LOADING_REASON : undefined}
           pending={editHold !== undefined}
           pendingReason={pendingWriteReason(
             editHold?.paused ?? false,
@@ -1060,6 +1127,7 @@ export function JiraCommentItem({
         confirmVariant="destructive"
         pending={deleteHold !== undefined}
         paused={deleteHold?.paused ?? false}
+        heldReason={stale ? ISSUE_SWITCH_LOADING_REASON : undefined}
         onConfirm={() => void doDelete()}
       />
     </div>
@@ -1180,6 +1248,23 @@ function JiraWorklogItem({
   // The own save holds the text read-only, never natively disabled: a disabled
   // field drops the focus it holds to <body>.
   const editHeld = saving || ownSaving;
+  // Which hold Save names, ranked like the log-work button's.
+  const saveReason = (() => {
+    switch (true) {
+      case stale:
+        return ISSUE_SWITCH_LOADING_REASON;
+      case savingReason !== undefined:
+        return savingReason;
+      case ownSaving:
+        return ACT_PENDING_REASON;
+      case !durationValid:
+        return DURATION_FORMAT_REASON;
+      case noteRemoved:
+        return NOTE_REMOVED_REASON;
+      default:
+        return undefined;
+    }
+  })();
 
   function beginEdit() {
     setDurationDraft(worklog.timeSpent);
@@ -1319,13 +1404,12 @@ function JiraWorklogItem({
           />
           {durationTrimmed.length > 0 && !durationValid && (
             <p className="text-[11px] text-destructive">
-              Enter a Jira duration like 3h 30m or 1d.
+              {DURATION_FORMAT_REASON}
             </p>
           )}
           {noteRemoved && (
             <p className="text-[11px] text-destructive">
-              A note can't be removed once set — replace it, or delete this
-              entry and log again.
+              {NOTE_REMOVED_REASON}
             </p>
           )}
           <div className="flex items-center gap-2">
@@ -1334,7 +1418,7 @@ function JiraWorklogItem({
               size="xs"
               variant="outline"
               disabled={!canSaveEdit}
-              reason={savingReason ?? (ownSaving ? ACT_PENDING_REASON : null)}
+              reason={saveReason}
               onClick={() => void saveEdit()}
             >
               Save
@@ -1367,6 +1451,7 @@ function JiraWorklogItem({
         confirmVariant="destructive"
         pending={deleteHold !== undefined}
         paused={deleteHold?.paused ?? false}
+        heldReason={stale ? ISSUE_SWITCH_LOADING_REASON : undefined}
         onConfirm={() => void doDelete()}
       />
     </div>
@@ -1413,9 +1498,9 @@ export function JiraTimeTrackingSection({
   canDeleteOwnWorklogs: boolean;
   canEditAllWorklogs: boolean;
   canDeleteAllWorklogs: boolean;
-  /** The caller is rendering a previously selected issue: its worklog ids don't
-   *  belong to `issueKey`, so the per-entry edit/delete actions hold. Logging new
-   *  work and the estimate editors address `issueKey` alone and stay live. */
+  /** The caller is rendering a previously selected issue while writes address
+   *  `issueKey`, so every write here holds until they agree. The log-work draft
+   *  stays typeable: the caller keys this section per issue, so it is the new one's. */
   stale?: boolean;
 }) {
   const logWork = useJiraLogWork(repoPath, link);
@@ -1426,9 +1511,6 @@ export function JiraTimeTrackingSection({
   const jiraWrites = usePendingJiraWrites(repoPath, link?.siteHost);
   const logHold = jiraHold(jiraWrites, "log-work", issueKey);
   const logging = logHold !== undefined;
-  const loggingReason = logHold
-    ? pendingWriteReason(logHold.paused, ACT_PENDING_REASON)
-    : undefined;
   const originalHold = jiraHold(jiraWrites, "set-original-estimate", issueKey);
   const remainingHold = jiraHold(
     jiraWrites,
@@ -1460,9 +1542,23 @@ export function JiraTimeTrackingSection({
 
   const logTrimmed = logDuration.trim();
   const logValid = isValidJiraDuration(logTrimmed);
+  const logReason = (() => {
+    switch (true) {
+      case stale:
+        return ISSUE_SWITCH_LOADING_REASON;
+      case logHold !== undefined:
+        return pendingWriteReason(logHold.paused, ACT_PENDING_REASON);
+      // Set for an empty field too: with no reason the button would turn
+      // natively disabled under focus, which drops it to <body>.
+      case !logValid:
+        return DURATION_FORMAT_REASON;
+      default:
+        return undefined;
+    }
+  })();
 
   async function submitLog() {
-    if (!logValid || logging) return;
+    if (stale || !logValid || logging) return;
     const note = logNote.trim();
     try {
       await logWork.mutateAsync({
@@ -1542,7 +1638,7 @@ export function JiraTimeTrackingSection({
             placeholder="Log work (e.g. 3h 30m)"
             aria-label="Log work"
             aria-invalid={logTrimmed.length > 0 && !logValid}
-            disabled={logging}
+            readOnly={logging}
           />
           <Input
             className="h-7"
@@ -1556,18 +1652,18 @@ export function JiraTimeTrackingSection({
             }}
             placeholder="Note (optional)"
             aria-label="Worklog note"
-            disabled={logging}
+            readOnly={logging}
           />
           {logTrimmed.length > 0 && !logValid && (
             <p className="text-[11px] text-destructive">
-              Enter a Jira duration like 3h 30m or 1d.
+              {DURATION_FORMAT_REASON}
             </p>
           )}
           <DisabledReasonButton
             size="xs"
             variant="outline"
-            disabled={!logValid || logging}
-            reason={loggingReason}
+            disabled={stale || !logValid || logging}
+            reason={logReason}
             onClick={() => void submitLog()}
           >
             Log
@@ -1586,6 +1682,7 @@ export function JiraTimeTrackingSection({
             hasValue={originalSeconds > 0}
             pending={originalHold !== undefined}
             paused={originalHold?.paused ?? false}
+            stale={stale}
             onSet={(estimate) =>
               void setOriginal
                 .mutateAsync({ issueKey, estimate })
@@ -1599,6 +1696,7 @@ export function JiraTimeTrackingSection({
             hasValue={(tracking.remainingEstimateSeconds ?? 0) > 0}
             pending={remainingHold !== undefined}
             paused={remainingHold?.paused ?? false}
+            stale={stale}
             onSet={(estimate) =>
               void setRemaining
                 .mutateAsync({ issueKey, estimate })
@@ -1659,6 +1757,7 @@ function JiraEstimateInput({
   hasValue,
   pending,
   paused,
+  stale,
   onSet,
 }: {
   label: string;
@@ -1668,6 +1767,8 @@ function JiraEstimateInput({
   pending: boolean;
   /** The pending write is parked offline, from the same cache entry as `pending`. */
   paused: boolean;
+  /** `currentDisplay` belongs to a previously selected issue: the editor holds. */
+  stale: boolean;
   onSet: (estimate: string | null) => void;
 }) {
   // Local invalid flag so the warning renders while the field is focused (the
@@ -1681,7 +1782,13 @@ function JiraEstimateInput({
     setInvalid(false);
   }
 
+  const held = stale || pending;
+  const heldReason = stale
+    ? ISSUE_SWITCH_LOADING_REASON
+    : pendingWriteReason(paused, ACT_PENDING_REASON);
+
   function commit(raw: string) {
+    if (stale) return;
     const next = raw.trim();
     // No-op: unchanged from the current display — never fire a redundant PUT.
     if (next === currentDisplay.trim()) {
@@ -1699,31 +1806,38 @@ function JiraEstimateInput({
   return (
     <div className="space-y-1">
       <div className="flex items-center gap-1.5">
-        <Input
-          key={currentDisplay}
-          defaultValue={currentDisplay}
-          className="h-7"
-          placeholder={placeholder}
-          aria-label={label}
-          aria-invalid={invalid}
-          disabled={pending}
-          onChange={() => {
-            if (invalid) setInvalid(false);
-          }}
-          onBlur={(e) => commit(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") e.currentTarget.blur();
-          }}
-        />
+        {/* A disabled input swallows its own `title`, so the wrapper carries it. */}
+        <span
+          title={held ? heldReason : undefined}
+          className={cn("min-w-0 flex-1", held && "cursor-not-allowed")}
+        >
+          <Input
+            key={currentDisplay}
+            defaultValue={currentDisplay}
+            className="h-7"
+            placeholder={placeholder}
+            aria-label={label}
+            aria-invalid={invalid}
+            disabled={held}
+            onChange={() => {
+              if (invalid) setInvalid(false);
+            }}
+            onBlur={(e) => commit(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.currentTarget.blur();
+            }}
+          />
+        </span>
         {hasValue && (
           <DisabledReasonButton
             type="button"
             variant="ghost"
             size="xs"
             className="text-muted-foreground"
-            disabled={pending}
-            reason={pendingWriteReason(paused, ACT_PENDING_REASON)}
+            disabled={held}
+            reason={heldReason}
             onClick={() => {
+              if (stale) return;
               setInvalid(false);
               onSet(null);
             }}
@@ -1733,9 +1847,7 @@ function JiraEstimateInput({
         )}
       </div>
       {invalid && (
-        <p className="text-[11px] text-destructive">
-          Enter a Jira duration like 3h 30m or 1d.
-        </p>
+        <p className="text-[11px] text-destructive">{DURATION_FORMAT_REASON}</p>
       )}
     </div>
   );
@@ -1809,6 +1921,7 @@ export function JiraIssueView({
     scopeKey: `${visitKey}:${issueIdentity}`,
     available: threadActive,
     rowPad: "px-4",
+    revealInScrollHost: true,
   });
   // The composer sits below the thread AND the sidebar, so reaching it by Tab
   // means crossing the whole rail — this is the keyboard route past it. Enabled
@@ -1850,6 +1963,20 @@ export function JiraIssueView({
     if (document.activeElement === document.body)
       focusHost.current?.focus({ preventScroll: true });
   }, [viewFrame]);
+  // A newly shown issue opens the detail column at its header, and focus the
+  // keyed thread's remount dropped lands on the host. Keyed on the issue
+  // painted, which a placeholder holds at the previous one until the next one's
+  // details land, after the selection's frame landing already ran. Change-only,
+  // so a mount or an `<Activity>` show (which replays this setup) keeps its place.
+  const detailColumnRef = useRef<HTMLDivElement>(null);
+  const shownIdentity = `${repoPath}#${details.data?.key ?? issueKey}`;
+  const lastColumnIdentity = useRef(shownIdentity);
+  useLayoutEffect(() => {
+    if (lastColumnIdentity.current === shownIdentity) return;
+    lastColumnIdentity.current = shownIdentity;
+    resetDetailColumn(detailColumnRef.current);
+    if (focusIsLost()) focusHost.current?.focus({ preventScroll: true });
+  }, [shownIdentity]);
   const shell = (content: ReactNode) => (
     <div
       ref={(node) => {
@@ -1858,6 +1985,7 @@ export function JiraIssueView({
         find.paneRef(node);
       }}
       tabIndex={-1}
+      data-focus-rescue=""
       className="flex h-full flex-col outline-none"
       onKeyDown={find.onPaneKeyDown}
     >
@@ -1993,7 +2121,7 @@ export function JiraIssueView({
   }
 
   async function doTransition(direction: "close" | "reopen") {
-    if (refuseWhileOffline()) return;
+    if (detailsStale || refuseWhileOffline()) return;
     let result: JiraTransitionResult;
     try {
       result = await transition.mutateAsync({ issueKey, direction });
@@ -2013,202 +2141,216 @@ export function JiraIssueView({
       className="@container/jira-detail flex h-full flex-col"
       aria-busy={Boolean(staleDim)}
     >
-      <DegradedListNotice
-        noun="this Jira issue"
-        degraded={pane === "content-degraded"}
-        message={detailNotice}
-        onRetry={detailFailed ? () => void details.refetch() : undefined}
-        className="shrink-0 border-b px-4 py-1.5"
-      />
-      <header className="space-y-2 border-b px-4 py-3">
-        <DetailTitleRow
-          // The key is the PROP (always the issue you selected); the summary
-          // is fetched, so it fades rather than disappearing — hiding it
-          // would collapse the header's height mid-transition.
-          headingClassName={cn(PLACEHOLDER_FADE, staleDim)}
-          heading={
-            <>
-              <span className="font-mono font-normal text-muted-foreground">
-                {issueKey}
-              </span>{" "}
-              {issue.summary}
-            </>
-          }
-        >
-          {/* Absent while a placeholder is served: the verb comes from the
-              LOADED issue's status, so a click during that window would fire the
-              wrong transition against the issue you actually selected. */}
-          {canTransition &&
-            !detailsStale &&
-            (isDone ? (
-              <DisabledReasonButton
-                variant="outline"
-                size="xs"
-                disabled={transitionReason !== undefined}
-                reason={transitionReason}
-                onClick={() => void doTransition("reopen")}
-                title="Reopen this issue"
-              >
-                <ArrowCounterClockwiseIcon data-icon="inline-start" />
-                Reopen
-              </DisabledReasonButton>
-            ) : (
-              <DisabledReasonButton
-                variant="outline"
-                size="xs"
-                disabled={transitionReason !== undefined}
-                reason={transitionReason}
-                onClick={() => void doTransition("close")}
-                title="Close this issue"
-              >
-                <CheckCircleIcon data-icon="inline-start" />
-                Close
-              </DisabledReasonButton>
-            ))}
-          <Button
-            variant="outline"
-            size="xs"
-            className="cursor-pointer"
-            onClick={() => openExternalUrl(browseUrl)}
-            title="Open this issue in Jira"
+      <div ref={detailColumnRef} className={DETAIL_SCROLL_CLASS}>
+        <DegradedListNotice
+          noun="this Jira issue"
+          degraded={pane === "content-degraded"}
+          message={detailNotice}
+          onRetry={detailFailed ? () => void details.refetch() : undefined}
+          className="shrink-0 border-b px-4 py-1.5"
+        />
+        <header className="space-y-2 border-b px-4 py-3">
+          <DetailTitleRow
+            // The key is the PROP (always the issue you selected); the summary
+            // is fetched, so it fades rather than disappearing — hiding it
+            // would collapse the header's height mid-transition.
+            headingClassName={cn(PLACEHOLDER_FADE, staleDim)}
+            heading={
+              <>
+                <span className="font-mono font-normal text-muted-foreground">
+                  {issueKey}
+                </span>{" "}
+                {issue.summary}
+              </>
+            }
           >
-            <ArrowSquareOutIcon data-icon="inline-start" />
-            Jira
-          </Button>
-        </DetailTitleRow>
-        {/* Status stays in the header as a chip/dropdown next to the title
-            (like the PR view's state pill); the rest of the metadata lives in
-            the right-hand rail below. */}
+            {/* Absent while a placeholder is served: the verb comes from the
+                LOADED issue's status, so a click during that window would fire the
+                wrong transition against the issue you actually selected. */}
+            {canTransition &&
+              !detailsStale &&
+              (isDone ? (
+                <DisabledReasonButton
+                  variant="outline"
+                  size="xs"
+                  disabled={transitionReason !== undefined}
+                  reason={transitionReason}
+                  onClick={() => void doTransition("reopen")}
+                  title="Reopen this issue"
+                >
+                  <ArrowCounterClockwiseIcon data-icon="inline-start" />
+                  Reopen
+                </DisabledReasonButton>
+              ) : (
+                <DisabledReasonButton
+                  variant="outline"
+                  size="xs"
+                  disabled={transitionReason !== undefined}
+                  reason={transitionReason}
+                  onClick={() => void doTransition("close")}
+                  title="Close this issue"
+                >
+                  <CheckCircleIcon data-icon="inline-start" />
+                  Close
+                </DisabledReasonButton>
+              ))}
+            <Button
+              variant="outline"
+              size="xs"
+              className="cursor-pointer"
+              onClick={() => openExternalUrl(browseUrl)}
+              title="Open this issue in Jira"
+            >
+              <ArrowSquareOutIcon data-icon="inline-start" />
+              Jira
+            </Button>
+          </DetailTitleRow>
+          {/* Status stays in the header as a chip/dropdown next to the title
+              (like the PR view's state pill); the rest of the metadata lives in
+              the right-hand rail below. */}
+          <div
+            className={cn(
+              "flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
+              PLACEHOLDER_FADE,
+              staleDim,
+            )}
+          >
+            {canTransition && link.data ? (
+              <StatusMenu
+                repoPath={repoPath}
+                link={link.data}
+                issueKey={issueKey}
+                identity={`${link.data.siteHost}:${issueIdentity}`}
+                category={issue.statusCategory}
+                name={issue.statusName}
+                // The menu marks its current row by matching the rendered status,
+                // which mid-switch is the previous issue's — hold it shut until the
+                // selected issue is on screen. Its targets are already key-addressed.
+                heldReason={transitionReason}
+                stale={detailsStale}
+                transitionTo={transitionTo}
+              />
+            ) : (
+              <StatusChip
+                category={issue.statusCategory}
+                name={issue.statusName}
+              />
+            )}
+            {parseableDate(issue.createdAt) && (
+              <span>
+                · opened <RelativeTime date={issue.createdAt} />
+              </span>
+            )}
+          </div>
+        </header>
+
+        {/* Below ~672px of pane the 256px rail leaves under ~57ch of body, so it
+            stacks under the thread instead (see JiraIssueSidebar). */}
         <div
           className={cn(
-            "flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
-            PLACEHOLDER_FADE,
-            staleDim,
+            "flex @max-2xl/jira-detail:contents",
+            DETAIL_BODY_MIN_CLASS,
           )}
         >
-          {canTransition && link.data ? (
-            <StatusMenu
-              repoPath={repoPath}
-              link={link.data}
-              issueKey={issueKey}
-              category={issue.statusCategory}
-              name={issue.statusName}
-              // The menu marks its current row by matching the rendered status,
-              // which mid-switch is the previous issue's — hold it shut until the
-              // selected issue is on screen. Its targets are already key-addressed.
-              heldReason={transitionReason}
-              transitionTo={transitionTo}
-            />
-          ) : (
-            <StatusChip
-              category={issue.statusCategory}
-              name={issue.statusName}
-            />
-          )}
-          {parseableDate(issue.createdAt) && (
-            <span>
-              · opened <RelativeTime date={issue.createdAt} />
-            </span>
-          )}
-        </div>
-      </header>
-
-      {/* Below ~672px of pane the 256px rail leaves under ~57ch of body, so it
-          stacks under the thread instead (see JiraIssueSidebar). */}
-      <div className="flex min-h-0 flex-1 @max-2xl/jira-detail:flex-col">
-        {/* `min-h-0` only bites once stacked: the auto minimum size applies to the
-            flex MAIN axis, so in the column the body would otherwise floor at its
-            thread's full height and push a scrollbar onto the document. */}
-        <div className="flex min-w-0 flex-1 flex-col @max-2xl/jira-detail:min-h-0">
-          {find.bar}
-          <ConversationScrollArea ref={jumpRef} className="flex-1">
-            <div
-              ref={find.rootRef}
-              className={cn("space-y-4 p-4", PLACEHOLDER_FADE, staleDim)}
+          {/* Stacked, the body yields its box and the thread carries the floor
+              itself: an explicit minimum, which also drops the thread's content
+              floor, so the thread scrolls alone above the rail. */}
+          <div className="flex min-w-0 flex-1 flex-col @max-2xl/jira-detail:min-h-64">
+            {find.bar}
+            {/* Keyed so a newly shown issue opens at its top. */}
+            <ConversationScrollArea
+              key={shownIdentity}
+              ref={jumpRef}
+              className="flex-1"
             >
-              <div className="border-b pb-3">
-                {issue.descriptionMd.trim() ? (
-                  <Markdown>{issue.descriptionMd}</Markdown>
-                ) : (
-                  <p className="text-xs text-muted-foreground italic">
-                    No description provided.
+              <div
+                ref={find.rootRef}
+                className={cn("space-y-4 p-4", PLACEHOLDER_FADE, staleDim)}
+              >
+                <div className="border-b pb-3">
+                  {issue.descriptionMd.trim() ? (
+                    <Markdown>{issue.descriptionMd}</Markdown>
+                  ) : (
+                    <p className="text-xs text-muted-foreground italic">
+                      No description provided.
+                    </p>
+                  )}
+                </div>
+                {issue.comments.map((c) => (
+                  <JiraCommentItem
+                    key={c.id}
+                    repoPath={repoPath}
+                    // `?? null`: render read-only even during the link-pending
+                    // window (a cached detail can show before the link query
+                    // settles) — the early unlinked return only fires once the
+                    // link settles null.
+                    link={link.data ?? null}
+                    issueKey={issueKey}
+                    comment={c}
+                    isOwn={
+                      issue.viewerAccountId != null &&
+                      c.author?.id === issue.viewerAccountId
+                    }
+                    canEditOwn={canEditOwnComments}
+                    canDeleteOwn={canDeleteOwnComments}
+                    canEditAll={canEditAllComments}
+                    canDeleteAll={canDeleteAllComments}
+                    stale={detailsStale}
+                  />
+                ))}
+                {issue.comments.length === 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    No comments yet.
                   </p>
                 )}
               </div>
-              {issue.comments.map((c) => (
-                <JiraCommentItem
-                  key={c.id}
-                  repoPath={repoPath}
-                  // `?? null`: render read-only even during the link-pending
-                  // window (a cached detail can show before the link query
-                  // settles) — the early unlinked return only fires once the
-                  // link settles null.
-                  link={link.data ?? null}
-                  issueKey={issueKey}
-                  comment={c}
-                  isOwn={
-                    issue.viewerAccountId != null &&
-                    c.author?.id === issue.viewerAccountId
-                  }
-                  canEditOwn={canEditOwnComments}
-                  canDeleteOwn={canDeleteOwnComments}
-                  canEditAll={canEditAllComments}
-                  canDeleteAll={canDeleteAllComments}
-                  stale={detailsStale}
-                />
-              ))}
-              {issue.comments.length === 0 && (
-                <p className="text-xs text-muted-foreground">
-                  No comments yet.
-                </p>
-              )}
-            </div>
-          </ConversationScrollArea>
+            </ConversationScrollArea>
+          </div>
+
+          <JiraIssueSidebar
+            // Remounts the rail per issue so its sections' drafts (log-work
+            // duration/note, the labels popover) can't commit against a new key.
+            key={issueIdentity}
+            className={cn(PLACEHOLDER_FADE, staleDim)}
+            repoPath={repoPath}
+            issueKey={issueKey}
+            // `?? null`: render read-only during the link-pending window; the
+            // write affordances are gated on `link` inside the rail.
+            link={link.data ?? null}
+            issue={issue}
+            canAssign={canAssign}
+            canSchedule={canSchedule}
+            canEditIssue={canEditIssue}
+            canLogWork={canLogWork}
+            canEditOwnWorklogs={canEditOwnWorklogs}
+            canDeleteOwnWorklogs={canDeleteOwnWorklogs}
+            canEditAllWorklogs={canEditAllWorklogs}
+            canDeleteAllWorklogs={canDeleteAllWorklogs}
+            stale={detailsStale}
+          />
         </div>
 
-        <JiraIssueSidebar
-          // Remounts the rail per issue so its sections' drafts (log-work
-          // duration/note, the labels popover) can't commit against a new key.
-          key={issueIdentity}
-          className={cn(PLACEHOLDER_FADE, staleDim)}
-          repoPath={repoPath}
-          issueKey={issueKey}
-          // `?? null`: render read-only during the link-pending window; the
-          // write affordances are gated on `link` inside the rail.
-          link={link.data ?? null}
-          issue={issue}
-          canAssign={canAssign}
-          canSchedule={canSchedule}
-          canEditIssue={canEditIssue}
-          canLogWork={canLogWork}
-          canEditOwnWorklogs={canEditOwnWorklogs}
-          canDeleteOwnWorklogs={canDeleteOwnWorklogs}
-          canEditAllWorklogs={canEditAllWorklogs}
-          canDeleteAllWorklogs={canDeleteAllWorklogs}
-          stale={detailsStale}
-        />
+        {/* Below the thread AND the rail: the conversation is the widest thing on
+            this surface, so the box you write in spans the same width. */}
+        {canComment && (
+          <CommentComposer
+            toastClearance
+            ref={composerRef}
+            ariaLabel="Leave a comment"
+            placeholder="Leave a comment…"
+            value={compose.value}
+            onChange={compose.set}
+            onSubmit={submitComment}
+            onClear={() => compose.set("")}
+            submitLabel="Comment"
+            // A placeholder issue is the previously selected one, so submitting
+            // would comment on it; typing stays live through the window.
+            busy={commenting !== undefined || detailsStale}
+            reason={composerReason}
+            disabled={commenting !== undefined}
+          />
+        )}
       </div>
-
-      {/* Below the thread AND the rail: the conversation is the widest thing on
-          this surface, so the box you write in spans the same width. */}
-      {canComment && (
-        <CommentComposer
-          toastClearance
-          ref={composerRef}
-          ariaLabel="Leave a comment"
-          placeholder="Leave a comment…"
-          value={compose.value}
-          onChange={compose.set}
-          onSubmit={submitComment}
-          onClear={() => compose.set("")}
-          submitLabel="Comment"
-          // A placeholder issue is the previously selected one, so submitting
-          // would comment on it; typing stays live through the window.
-          busy={commenting !== undefined || detailsStale}
-          reason={composerReason}
-          disabled={commenting !== undefined}
-        />
-      )}
     </div>,
   );
 }

@@ -86,8 +86,9 @@ export const editTitleBodyFormOpts = formOptions({
   defaultValues: { title: "", body: "" },
 });
 
-/** One open of the dialog, with the item (draft key) it edits. */
-type EditSession = { draftKey: string | null };
+/** One open of the dialog, with the item it edits: its draft key, and the key
+ *  the save's owner check compares (the draft key again where there is one). */
+type EditSession = { draftKey: string | null; itemKey: string | null };
 
 /** An open form's follow state: per field, the value it was last seeded with
  *  and the last `fresh` value the session saw. */
@@ -162,6 +163,11 @@ const dirtyChecks = new WeakMap<object, () => boolean>();
 const sendingChecks = new WeakMap<object, () => boolean>();
 
 type EditNoun = "issue" | PrNoun;
+
+const KIND_NOUN: Record<ItemKind, EditNoun> = {
+  issue: "issue",
+  pr: "pull request",
+};
 
 // A local issue or pull request takes the issue or pull request line.
 const EDIT_DISCARD_PROMPTS: Record<EditNoun, DiscardPrompt> = {
@@ -297,6 +303,10 @@ export function useEditTitleBody(opts: {
     value: { title: string; body: string },
     begin?: (finalBody: string) => AttachmentRefs | undefined,
   ) => Promise<unknown>;
+  /** The item the dialog edits, for a host without `attach` (the local views)
+   *  that keeps the dialog mounted across a switch: a Save pressed while it
+   *  animates out after one is refused. `attach` names the item itself. */
+  item?: { key: string; noun: EditNoun };
   /** Shown after a successful save (remote views); omitted for local views. */
   successToast?: string;
   /** The item's current values in the form's shape, or null while the host
@@ -356,10 +366,24 @@ export function useEditTitleBody(opts: {
     if (gen !== undefined && draftEntry(draftKey)?.gen === gen)
       endDraftAttachments(draftKey);
   }
+  const itemKey = opts.attach?.draftKey ?? opts.item?.key ?? null;
   const form = useAppForm({
     ...editTitleBodyFormOpts,
     onSubmit: async ({ value }) => {
       const savedFrom = sessionRef.current;
+      // `onSave` addresses the item on screen, the form's text the one it was
+      // opened on: a Save pressed on a dialog still animating out after a switch
+      // would write one onto the other. The form's session outlives the close.
+      const owner = formSessionRef.current;
+      if (owner !== null && owner.itemKey !== itemKey) {
+        const noun = opts.attach
+          ? (opts.attach.noun ?? KIND_NOUN[opts.attach.kind])
+          : (opts.item?.noun ?? "item");
+        toast.error(
+          `Your edit wasn't saved because another ${noun} was opened meanwhile.`,
+        );
+        return;
+      }
       // One save per item at a time. submit() refuses a second submit before
       // form-core; this backstops a submit whose render-time session differs
       // from the one last committed.
@@ -635,7 +659,7 @@ export function useEditTitleBody(opts: {
     form.reset(seed, { keepDefaultValues: true });
     markedRef.current = { title: seed.title, body: seed.body };
     baseline.mark(markedRef.current);
-    const next = { draftKey };
+    const next = { draftKey, itemKey };
     formSessionRef.current = next;
     followRef.current = {
       session: next,

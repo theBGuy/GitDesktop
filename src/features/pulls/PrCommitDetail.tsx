@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { landFocus } from "@/components/confirm-swap-focus";
 import {
   DetailRail,
   DetailRailFilterStatus,
@@ -61,7 +62,13 @@ import {
 } from "@/features/diff/use-forge-whitespace-diff";
 import { FileRowActions } from "@/features/history/FileRowActions";
 import { copyText } from "@/lib/clipboard";
+import {
+  DETAIL_BODY_MIN_CLASS,
+  DETAIL_SCROLL_CLASS,
+} from "@/lib/detail-column";
 import { presentError } from "@/lib/error-summary";
+import { useFocusHandoff } from "@/lib/focus-handoff";
+import { focusIsLost } from "@/lib/focus-lost";
 import {
   sectionIsBinary,
   sectionOldPath,
@@ -89,6 +96,7 @@ import {
   CommitComments,
   CommitLineComposer,
   type DiffSections,
+  landCommentFileJump,
   useCommentPins,
   useCommitLineAnchors,
 } from "./CommitComments";
@@ -352,6 +360,59 @@ export function PrCommitDetail({
     if (document.activeElement === document.body)
       focusHost.current?.focus({ preventScroll: true });
   }, [viewFrame]);
+  // The drill-in lands lost focus on the host once per mount: opening it
+  // unmounts the row that held focus. The ref keeps an <Activity> re-show from
+  // landing again.
+  const mountLanded = useRef(false);
+  useLayoutEffect(() => {
+    if (mountLanded.current) return;
+    mountLanded.current = true;
+    if (focusIsLost()) landFocus(focusHost.current);
+  }, []);
+  // A comment's file jump lands once its pick commits (`landCommentFileJump`).
+  const diffBoxRef = useRef<HTMLDivElement | null>(null);
+  // It lands only while the commit and file it was armed for still show, in
+  // the repository, lens and pull request it was armed under: the comments
+  // list renders this same commit, so its identity is the painted one.
+  const jumpKey = (path: string | null) =>
+    JSON.stringify([repoPath, lens, number, commit.oid, path]);
+  const fileJump = useFocusHandoff<string>();
+  const liveJump = useRef(jumpKey(effectivePath));
+  useLayoutEffect(() => {
+    liveJump.current = jumpKey(effectivePath);
+  });
+  useLayoutEffect(() => {
+    const now = JSON.stringify([
+      repoPath,
+      lens,
+      number,
+      commit.oid,
+      effectivePath,
+    ]);
+    fileJump.commit(
+      (owed) => owed === now,
+      (owed, claim) => {
+        if (liveJump.current !== owed || effectivePath === null) return;
+        landCommentFileJump(
+          focusHost.current,
+          diffBoxRef.current,
+          effectivePath,
+          claim,
+        );
+      },
+    );
+  }, [repoPath, lens, number, commit.oid, effectivePath, fileJump]);
+  const pickFromComments = (path: string) => {
+    // The open file commits no new path, so it lands now; the pick still notes
+    // the interaction, as a press on the open file's row does.
+    if (path === effectivePath) {
+      pickPath(path);
+      landCommentFileJump(focusHost.current, diffBoxRef.current, path, true);
+      return;
+    }
+    fileJump.arm(jumpKey(path));
+    pickPath(path);
+  };
 
   return (
     <div
@@ -360,10 +421,12 @@ export function PrCommitDetail({
         focusHost.current = node;
       }}
       tabIndex={-1}
+      data-focus-rescue=""
       className="flex min-h-0 flex-1 flex-col outline-none"
     >
       <DetailRailFilterStatus filter={filter.rail} blank={pane === "error"} />
-      <header className="space-y-1 border-b px-4 py-3">
+      {/* Pinned above the scrolling column, so the way back never scrolls away. */}
+      <div className="shrink-0 border-b px-4 py-2">
         <Button
           variant="ghost"
           size="sm"
@@ -373,214 +436,237 @@ export function PrCommitDetail({
         >
           ‹ Commits
         </Button>
-        {/* Two lines at most, scrolling past that like the message body below,
+      </div>
+      {/* Header and arms scroll as one column, so a tall header never takes
+          the rail and diff's floor below it. */}
+      <div className={DETAIL_SCROLL_CLASS}>
+        <header className="space-y-1 border-b px-4 py-3">
+          {/* Two lines at most, scrolling past that like the message body below,
             so a long subject never squeezes out the diff; a tab stop, so a
             keyboard can scroll it too. */}
-        <h2
-          tabIndex={0}
-          className="max-h-10 overflow-y-auto text-sm font-medium break-words outline-none focus-visible:ring-1 focus-visible:ring-ring/50"
-        >
-          {commit.headline}
-        </h2>
-        {commit.messageBody && (
-          <pre className="max-h-24 overflow-y-auto font-mono text-xs whitespace-pre-wrap text-muted-foreground">
-            {commit.messageBody}
-          </pre>
-        )}
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <span className="flex size-4 items-center justify-center rounded-full bg-muted text-[9px] uppercase">
-            {commit.author.slice(0, 1)}
-          </span>
-          <span>{commit.author}</span>
-          {/* Separator and date are one unit: an unparseable date renders
-              nothing, and a lone bullet would dangle beside it. */}
-          {parseableDate(commit.date) && (
-            <>
-              <span>•</span>
-              <span>
-                <RelativeTime date={commit.date} />
-              </span>
-            </>
-          )}
-          <span>•</span>
-          <button
-            type="button"
-            className="inline-flex items-center gap-1 font-mono hover:text-foreground"
-            onClick={() => copyText(commit.oid, "SHA copied")}
-            title="Copy full SHA"
+          <h2
+            tabIndex={0}
+            className="max-h-10 overflow-y-auto text-sm font-medium break-words outline-none focus-visible:ring-1 focus-visible:ring-ring/50"
           >
-            {commit.oid.slice(0, 7)}
-            <CopyIcon className="size-3" />
-          </button>
-        </div>
-      </header>
-
-      {(() => {
-        switch (pane) {
-          case "skeleton":
-            return (
-              <div className="space-y-3 p-4">
-                <Skeleton className="h-4 w-1/3" />
-                <Skeleton className="h-32 w-full" />
-              </div>
-            );
-          case "offline":
-            return (
-              <DiffPlaceholder
-                message={offlinePendingMessage("this commit's changes")}
-              />
-            );
-          case "error":
-            return (
-              <DiffPlaceholder
-                message="Could not load this commit's changes"
-                action={
-                  diff.isError ? (
-                    <div className="flex flex-col items-center gap-2">
-                      <p className="max-w-md text-center text-xs">
-                        {presentError(diff.error).summary}
-                      </p>
-                      <Button
-                        ref={retryRef}
-                        variant="outline"
-                        size="sm"
-                        className="cursor-pointer"
-                        onClick={() => void diff.refetch()}
-                      >
-                        Retry
-                      </Button>
-                    </div>
-                  ) : undefined
-                }
-              />
-            );
-          case "content":
-          case "content-degraded":
-            return (
+            {commit.headline}
+          </h2>
+          {commit.messageBody && (
+            <pre className="max-h-24 overflow-y-auto font-mono text-xs whitespace-pre-wrap text-muted-foreground">
+              {commit.messageBody}
+            </pre>
+          )}
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <span className="flex size-4 items-center justify-center rounded-full bg-muted text-[9px] uppercase">
+              {commit.author.slice(0, 1)}
+            </span>
+            <span>{commit.author}</span>
+            {/* Separator and date are one unit: an unparseable date renders
+              nothing, and a lone bullet would dangle beside it. */}
+            {parseableDate(commit.date) && (
               <>
-                <DegradedListNotice
-                  noun="this commit's changes"
-                  degraded={pane === "content-degraded"}
-                  // The diff is keyed on this commit alone and serves no
-                  // placeholder, so the retained patch is always its own.
-                  message={detailNoticeMessage({
-                    noun: "commit's changes",
-                    isError: failed,
-                    stale: false,
-                  })}
-                  onRetry={failed ? () => void diff.refetch() : undefined}
-                  className="shrink-0 border-b px-4 py-1.5"
-                />
-                <DetailRailRow>
-                  <DetailRail ariaLabel="Changed files" filter={tree.rail}>
-                    {/* overflow-hidden contains the list's natural height (vendored Root
+                <span>•</span>
+                <span>
+                  <RelativeTime date={commit.date} />
+                </span>
+              </>
+            )}
+            <span>•</span>
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 font-mono hover:text-foreground"
+              onClick={() => copyText(commit.oid, "SHA copied")}
+              title="Copy full SHA"
+            >
+              {commit.oid.slice(0, 7)}
+              <CopyIcon className="size-3" />
+            </button>
+          </div>
+        </header>
+
+        {(() => {
+          switch (pane) {
+            case "skeleton":
+              return (
+                <div className="space-y-3 p-4">
+                  <Skeleton className="h-4 w-1/3" />
+                  <Skeleton className="h-32 w-full" />
+                </div>
+              );
+            // The placeholder arms keep the content arm's minimum, so the
+            // message has readable space before it starts to scroll.
+            case "offline":
+              return (
+                <div
+                  className={cn("flex min-w-0 flex-col", DETAIL_BODY_MIN_CLASS)}
+                >
+                  <DiffPlaceholder
+                    message={offlinePendingMessage("this commit's changes")}
+                  />
+                </div>
+              );
+            case "error":
+              return (
+                <div
+                  className={cn("flex min-w-0 flex-col", DETAIL_BODY_MIN_CLASS)}
+                >
+                  <DiffPlaceholder
+                    message="Could not load this commit's changes"
+                    action={
+                      diff.isError ? (
+                        <div className="flex flex-col items-center gap-2">
+                          <p className="max-w-md text-center text-xs">
+                            {presentError(diff.error).summary}
+                          </p>
+                          <Button
+                            ref={retryRef}
+                            variant="outline"
+                            size="sm"
+                            className="cursor-pointer"
+                            onClick={() => void diff.refetch()}
+                          >
+                            Retry
+                          </Button>
+                        </div>
+                      ) : undefined
+                    }
+                  />
+                </div>
+              );
+            case "content":
+            case "content-degraded":
+              return (
+                <>
+                  <DegradedListNotice
+                    noun="this commit's changes"
+                    degraded={pane === "content-degraded"}
+                    // The diff's key names this commit and it serves no
+                    // placeholder, so the retained patch is always its own.
+                    message={detailNoticeMessage({
+                      noun: "commit's changes",
+                      isError: failed,
+                      stale: false,
+                    })}
+                    onRetry={failed ? () => void diff.refetch() : undefined}
+                    className="shrink-0 border-b px-4 py-1.5"
+                  />
+                  <div
+                    className={cn(
+                      "flex min-w-0 flex-col",
+                      DETAIL_BODY_MIN_CLASS,
+                    )}
+                  >
+                    <DetailRailRow>
+                      <DetailRail ariaLabel="Changed files" filter={tree.rail}>
+                        {/* overflow-hidden contains the list's natural height (vendored Root
                         is `relative`-only) so a long file list can't leak a window scrollbar. */}
-                    <ScrollArea className="min-h-0 flex-1 overflow-hidden">
-                      <FileRowActions
-                        repoPath={repoPath}
-                        blameRev={commit.oid}
-                        onKeyDown={onFilesKeyDown}
-                      >
-                        <FileTreeRows
-                          tree={tree}
-                          renderFile={(file, slot) => (
-                            <button
-                              type="button"
-                              data-path={file.path}
-                              aria-current={
-                                effectivePath === file.path || undefined
-                              }
-                              className={cn(
-                                "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
-                                effectivePath === file.path
-                                  ? "bg-accent text-accent-foreground"
-                                  : "hover:bg-muted/60",
+                        <ScrollArea className="min-h-0 flex-1 overflow-hidden">
+                          <FileRowActions
+                            repoPath={repoPath}
+                            blameRev={commit.oid}
+                            onKeyDown={onFilesKeyDown}
+                          >
+                            <FileTreeRows
+                              tree={tree}
+                              renderFile={(file, slot) => (
+                                <button
+                                  type="button"
+                                  data-path={file.path}
+                                  aria-current={
+                                    effectivePath === file.path || undefined
+                                  }
+                                  className={cn(
+                                    "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
+                                    effectivePath === file.path
+                                      ? "bg-accent text-accent-foreground"
+                                      : "hover:bg-muted/60",
+                                  )}
+                                  style={slot.style}
+                                  onClick={() => pickPath(file.path)}
+                                >
+                                  <FileRowPath
+                                    path={file.path}
+                                    tree={slot.tree}
+                                    className="flex-1 font-mono"
+                                  />
+                                  <DiffStat
+                                    added={file.added}
+                                    deleted={file.deleted}
+                                    isBinary={file.isBinary}
+                                  />
+                                </button>
                               )}
-                              style={slot.style}
-                              onClick={() => pickPath(file.path)}
-                            >
-                              <FileRowPath
-                                path={file.path}
-                                tree={slot.tree}
-                                className="flex-1 font-mono"
-                              />
-                              <DiffStat
-                                added={file.added}
-                                deleted={file.deleted}
-                                isBinary={file.isBinary}
-                              />
-                            </button>
-                          )}
-                        />
-                      </FileRowActions>
-                    </ScrollArea>
-                  </DetailRail>
-                  {/* Scrolls only when the window is too short for the diff's
+                            />
+                          </FileRowActions>
+                        </ScrollArea>
+                      </DetailRail>
+                      {/* Scrolls only when the window is too short for the diff's
                       floor plus the comments: the comments' composer never
                       shrinks, so without it the composer spills under the
                       PR footer and the diff collapses to a sliver. Find's
                       close lands here when its reveal scrolled both the
                       opener and the pane's landing out of this column. */}
-                  <main
-                    tabIndex={-1}
-                    className="flex min-w-0 flex-1 flex-col overflow-y-auto outline-none"
-                  >
-                    <div className="min-h-40 flex-1">
-                      <FileSlots
-                        slots={diffSlots}
-                        target={diffTarget}
-                        busy={diffSlots.holding || diffSlots.read.loading}
+                      <main
+                        tabIndex={-1}
+                        className="flex min-w-0 flex-1 flex-col overflow-y-auto outline-none"
                       >
-                        {(view) =>
-                          view.kind === "file" ? (
-                            <PrCommitFileDiffSlot
-                              repoPath={repoPath}
-                              sha={commit.oid}
-                              path={view.file}
-                              sections={sections}
-                              comments={comments.data}
-                              canComment={canCommentCommits}
-                              provider={provider}
-                              lens={lens}
-                              previewRev={
-                                commitPresent.data === true
-                                  ? commit.oid
-                                  : undefined
-                              }
-                              content={content}
-                              contentUnavailable={contentUnavailable}
-                              contentPaused={contentPaused}
-                              pinned={pins.pinned}
-                              reportRead={diffSlots.reportRead}
-                            />
-                          ) : (
-                            <DiffPlaceholder message="No file changes in this commit" />
-                          )
-                        }
-                      </FileSlots>
-                    </div>
-                    <CommitComments
-                      repoPath={repoPath}
-                      sha={commit.oid}
-                      canComment={canCommentCommits}
-                      remoteLabel={remoteLabel}
-                      diffSections={sections}
-                      // A failed refresh keeps this commit's own patch, which
-                      // still resolves.
-                      diffReady={diff.data !== undefined}
-                      painted={painted}
-                      pins={pins}
-                      onSelectFile={pickPath}
-                      lens={lens}
-                      whitespaceShownDiff={selectedPlain}
-                      hostScrolls
-                    />
-                  </main>
-                </DetailRailRow>
-              </>
-            );
-        }
-      })()}
+                        <div ref={diffBoxRef} className="min-h-40 flex-1">
+                          <FileSlots
+                            slots={diffSlots}
+                            target={diffTarget}
+                            busy={diffSlots.holding || diffSlots.read.loading}
+                          >
+                            {(view) =>
+                              view.kind === "file" ? (
+                                <PrCommitFileDiffSlot
+                                  repoPath={repoPath}
+                                  sha={commit.oid}
+                                  path={view.file}
+                                  sections={sections}
+                                  comments={comments.data}
+                                  canComment={canCommentCommits}
+                                  provider={provider}
+                                  lens={lens}
+                                  previewRev={
+                                    commitPresent.data === true
+                                      ? commit.oid
+                                      : undefined
+                                  }
+                                  content={content}
+                                  contentUnavailable={contentUnavailable}
+                                  contentPaused={contentPaused}
+                                  pinned={pins.pinned}
+                                  reportRead={diffSlots.reportRead}
+                                />
+                              ) : (
+                                <DiffPlaceholder message="No file changes in this commit" />
+                              )
+                            }
+                          </FileSlots>
+                        </div>
+                        <CommitComments
+                          repoPath={repoPath}
+                          sha={commit.oid}
+                          canComment={canCommentCommits}
+                          remoteLabel={remoteLabel}
+                          diffSections={sections}
+                          // A failed refresh keeps this commit's own patch, which
+                          // still resolves.
+                          diffReady={diff.data !== undefined}
+                          painted={painted}
+                          pins={pins}
+                          onSelectFile={pickFromComments}
+                          lens={lens}
+                          whitespaceShownDiff={selectedPlain}
+                          hostScrolls
+                        />
+                      </main>
+                    </DetailRailRow>
+                  </div>
+                </>
+              );
+          }
+        })()}
+      </div>
     </div>
   );
 }

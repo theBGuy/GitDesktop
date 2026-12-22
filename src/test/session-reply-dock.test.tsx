@@ -45,7 +45,11 @@ import { ptyOpen } from "@/lib/pty";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
-import { TOAST_BAR_GAP, toastClearance } from "@/lib/toast-clearance";
+import {
+  TOAST_BAR_GAP,
+  TOAST_MAX_HEIGHT,
+  toastClearance,
+} from "@/lib/toast-clearance";
 import { RecordingResizeObserver } from "./narrow-layout";
 import { unmockedCommands } from "./setup";
 
@@ -1659,9 +1663,19 @@ describe("toasts over the reply bar", () => {
     l.bar.getClientRects = () => [rect()] as unknown as DOMRectList;
   }
   const remeasure = () => act(() => window.dispatchEvent(new Event("resize")));
-  /** The clearance that puts toasts the gap above the bar. */
+  /** The highest clearance that still leaves the tallest toast the gap inside
+   *  the window top. */
+  const cap = () =>
+    Math.round(window.innerHeight) - TOAST_MAX_HEIGHT - TOAST_BAR_GAP;
+  /** The clearance that puts toasts the gap above the bar, held under the cap. */
   const clearsBar = (l: Canvas) =>
-    Math.round(window.innerHeight - barTop(l)) + TOAST_BAR_GAP;
+    Math.max(
+      0,
+      Math.min(
+        Math.round(window.innerHeight - barTop(l)) + TOAST_BAR_GAP,
+        cap(),
+      ),
+    );
 
   it("clear the bar with the terminal open tall, open at the strip, and closed", () => {
     const { l } = openCanvas();
@@ -1670,12 +1684,16 @@ describe("toasts over the reply bar", () => {
     remeasure();
     expect(shown(l)).toBe("400px");
     expect(toastClearance()).toBe(clearsBar(l));
+    // A bar this tall would push the tallest toast past the window top: capped.
+    expect(toastClearance()).toBe(cap());
 
     geo.area = FLOOR + STRIP;
     fire(l.area);
     remeasure();
     expect(shown(l)).toBe(`${STRIP}px`);
     expect(toastClearance()).toBe(clearsBar(l));
+    // The strip sits low enough that toasts track the bar itself.
+    expect(toastClearance()).toBeLessThan(cap());
 
     fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
     remeasure();

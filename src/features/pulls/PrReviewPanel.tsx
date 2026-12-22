@@ -10,8 +10,16 @@ import {
 } from "@phosphor-icons/react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, m } from "motion/react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
+import { keepFocusInView } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ElapsedTime } from "@/components/elapsed-time";
 import { Markdown } from "@/components/markdown/markdown";
@@ -61,6 +69,11 @@ import {
 } from "@/lib/ai/types";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
+import {
+  DETAIL_BODY_MIN_CLASS,
+  resetDetailColumn,
+  SHORT_PANE_HOST_CLASS,
+} from "@/lib/detail-column";
 import { useForgeStatus } from "@/lib/git/queries";
 import { quickTransition } from "@/lib/motion";
 import {
@@ -90,6 +103,7 @@ import {
 } from "@/lib/pulls/reviews-history";
 import { useSecretPreview, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
+import { scrollAreaViewport } from "@/lib/stores/list-scroll";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import {
   type ReviewContext,
@@ -100,7 +114,12 @@ import {
 } from "@/lib/stores/reviews";
 import { useUiStore } from "@/lib/stores/ui";
 import { formatDuration, validEpochMs } from "@/lib/time";
+import {
+  ARIA_DISABLED_CLASS,
+  useDisabledReason,
+} from "@/lib/use-disabled-reason";
 import { useLatestRef } from "@/lib/use-latest-ref";
+import { cn } from "@/lib/utils";
 import { PR_SWITCH_LOADING_REASON } from "./PrMergeabilityBanner";
 import { ReviewHistory, ReviewNotices } from "./ReviewHistory";
 import { ThoughtsDisclosure } from "./ThoughtsDisclosure";
@@ -157,7 +176,9 @@ export function PrReviewPanel({
   onPost?: (body: string, opts?: { asBot?: boolean }) => void | Promise<void>;
   posting?: boolean;
   /** The caller is still rendering a previously selected PR, so `context` describes
-   *  that one while the run would persist under this `prRef` — holds the run. */
+   *  that one while `prRef` may name the next: holds the run, both Posts, and every
+   *  write of the saved reviews (delete, clear, saving a trim). Dismissing a
+   *  queued run holds too; Cancel stays live. */
   stale?: boolean;
   /** Why the conversation won't take a comment (locked or archived): holds both
    *  Posts (live and history) with it. A post in flight outranks it; it outranks
@@ -446,7 +467,65 @@ export function PrReviewPanel({
     available: !stale && (showsProse || savedProse),
     rowPad: "px-3",
     watchProse: true,
+    // The panel sits inside its PR view's scrolling column, so a match below the
+    // column's fold reveals through the column, not just within the panel.
+    revealInScrollHost: true,
   });
+  // The panel stays mounted across pull requests, so each of its scrollers (the
+  // find root, plus at full height the header and the output) opens another
+  // review at its top. Change-only, so a mount or an `<Activity>` show (which
+  // replays this setup) keeps its place.
+  const scrollRoot = useRef<HTMLDivElement | null>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const outputRef = useRef<HTMLDivElement | null>(null);
+  const findRootRef = find.rootRef;
+  const rootRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      findRootRef(node);
+      scrollRoot.current = node;
+    },
+    [findRootRef],
+  );
+  const scrolledFor = useRef(scopeKey);
+  useLayoutEffect(() => {
+    if (scrolledFor.current === scopeKey) return;
+    scrolledFor.current = scopeKey;
+    for (const el of [hostRef.current, scrollAreaViewport(outputRef.current)])
+      if (el) el.scrollTop = 0;
+    resetDetailColumn(scrollRoot.current);
+    // The column reset keeps only what the inner scrollers left showing, so a
+    // focused control kept across reviews is revealed through them.
+    keepFocusInView(scrollRoot.current);
+  }, [scopeKey]);
+  // Crossing the pane's short threshold hands scrolling between the header and
+  // output and the find root, which can leave a focused control out of view.
+  // The container query decides the mode, so it is read from the header's
+  // computed overflow, never recomputed; a resize within one mode does nothing.
+  const paneEl = useRef<HTMLDivElement | null>(null);
+  const findPaneRef = find.paneRef;
+  const paneRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      findPaneRef(node);
+      paneEl.current = node;
+    },
+    [findPaneRef],
+  );
+  useEffect(() => {
+    const pane = paneEl.current;
+    const host = hostRef.current;
+    const view = pane?.ownerDocument.defaultView;
+    if (!pane || !host || !view) return;
+    const modeOf = () => view.getComputedStyle(host).overflowY;
+    let mode = modeOf();
+    const observer = new ResizeObserver(() => {
+      const next = modeOf();
+      if (next === mode) return;
+      mode = next;
+      keepFocusInView(scrollRoot.current);
+    });
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, []);
   const scopeKeyRef = useLatestRef(scopeKey);
   const holdRef = useLatestRef(conversationHoldReason);
   const staleRef = useLatestRef(stale);
@@ -462,7 +541,6 @@ export function PrReviewPanel({
   const [focusArmedFor, setFocusArmedFor] = useState<string | null>(null);
   if (focusArmedFor !== null && focusArmedFor !== scopeKey)
     setFocusArmedFor(null);
-  const hostRef = useRef<HTMLDivElement>(null);
   const pickerRef = useRef<HTMLButtonElement>(null);
   const showPost = Boolean(onPost) && text.trim() !== "" && !generating;
   useLayoutEffect(() => {
@@ -477,6 +555,15 @@ export function PrReviewPanel({
   // LocalPrView's `posting` covers every update write on the PR, not only comments.
   const postPendingReason =
     prKind === "local" ? ACT_PENDING_REASON : COMMENT_POST_PENDING_REASON;
+
+  // The queued run is `prRef`'s, which under `stale` may not be the PR painted.
+  const dismissHold = useDisabledReason({
+    disabled: stale,
+    reason: PR_SWITCH_LOADING_REASON,
+    onClick: () => {
+      if (!stale) dismissQueued();
+    },
+  });
 
   async function post() {
     if (
@@ -569,33 +656,39 @@ export function PrReviewPanel({
 
   return (
     <div
-      ref={find.paneRef}
+      ref={paneRef}
       tabIndex={-1}
       onKeyDown={find.onPaneKeyDown}
-      className="flex min-h-0 flex-1 flex-col outline-none"
+      className={cn(
+        "flex flex-col outline-none",
+        DETAIL_BODY_MIN_CLASS,
+        SHORT_PANE_HOST_CLASS,
+      )}
     >
       {find.bar}
 
       {/* One find root over the header and the output, so an expanded saved review
           is searched before the live one; the bar's row stays outside it, so its own
-          count text never queues a re-count. It scrolls only when the column is shorter
-          than the header's and the output's min-h-24 floors together; pb-2 is the 8px
-          bottom slack every scroller holding a Switch keeps. */}
+          count text never queues a re-count. It scrolls when the column is shorter than
+          the header's and the output's min-h-24 floors together, and in a short pane
+          it is the panel's only scroller; pb-2 is the 8px bottom slack every scroller
+          holding a Switch keeps. */}
       <div
-        ref={find.rootRef}
+        ref={rootRef}
         className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-2"
       >
         {/* The header shrinks and scrolls down to its min-h-24 floor before the output
             gives up its own, so growable content (banners, an expanded saved review)
-            never pushes past the panel. Also ReviewHistory's confirm-swap
-            host: a clear or last delete takes the whole disclosure along, so
-            focus lands on the provider picker (its Enter only opens a menu,
-            never a run), else here. */}
+            never pushes past the panel; a short pane keeps it whole and the find root
+            scrolls instead, since nested scrollers leave too little to read. Also
+            ReviewHistory's confirm-swap host: a clear or last delete takes the whole
+            disclosure along, so focus lands on the provider picker (its Enter only
+            opens a menu, never a run), else here. */}
         <div
           ref={hostRef}
           data-confirm-host
           tabIndex={-1}
-          className="min-h-24 space-y-2 overflow-y-auto border-b p-3 outline-none"
+          className="min-h-24 space-y-2 overflow-y-auto border-b p-3 outline-none short-pane:shrink-0 short-pane:overflow-visible"
         >
           {/* DOM capture, not Base UI event props. Pointer-down is load-bearing:
               WebKit doesn't focus buttons on click, and the Select moves focus into
@@ -765,6 +858,8 @@ export function PrReviewPanel({
                   exit={{ opacity: 0, scale: 0.96 }}
                   transition={quickTransition}
                 >
+                  {/* Live under `stale` too, so a running review can be
+                      stopped while another pull request's details load. */}
                   <Button variant="outline" size="sm" onClick={cancel}>
                     <XIcon data-icon="inline-start" />
                     Cancel
@@ -876,13 +971,29 @@ export function PrReviewPanel({
                 — runs when the{" "}
                 {mode === "security" ? "security audit" : "review"} finishes.
               </span>
-              <button
-                type="button"
-                className="cursor-pointer underline-offset-2 hover:underline"
-                onClick={dismissQueued}
+              <span
+                className={cn(
+                  dismissHold.blockedReason !== null && "cursor-not-allowed",
+                )}
+                title={dismissHold.wrapperTitle}
               >
-                Dismiss
-              </button>
+                <button
+                  type="button"
+                  className={cn(
+                    "cursor-pointer underline-offset-2 hover:underline",
+                    ARIA_DISABLED_CLASS,
+                  )}
+                  aria-describedby={dismissHold.describedBy}
+                  {...dismissHold.nativeProps}
+                >
+                  Dismiss
+                </button>
+                {dismissHold.blockedReason !== null && (
+                  <span id={dismissHold.reasonId} hidden>
+                    {dismissHold.blockedReason}
+                  </span>
+                )}
+              </span>
             </div>
           )}
           {REVIEW_MODES.map((m) => {
@@ -1042,8 +1153,12 @@ export function PrReviewPanel({
         {/* ph-no-capture: AI review output quotes the user's code — block from replay.
             overflow-hidden contains the content's natural height (vendored Root is
             `relative`-only) so long review output can't leak a window scrollbar. The
-            min-h-24 floor keeps a few lines of output in view however tall the header. */}
-        <ScrollArea className="ph-no-capture min-h-24 flex-1 overflow-hidden">
+            min-h-24 floor keeps a few lines of output in view however tall the header;
+            a short pane gives it its natural height, so the find root scrolls it. */}
+        <ScrollArea
+          ref={outputRef}
+          className="ph-no-capture min-h-24 flex-1 overflow-hidden short-pane:flex-none"
+        >
           <div className="p-4">
             {deltaState &&
               DELTA_NOTE[deltaState] &&

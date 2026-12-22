@@ -367,11 +367,12 @@ test("the notice is degraded exactly on content-degraded", () => {
   const m = /<DegradedListNotice\b/.exec(masked);
   assert.ok(m, `${FILE}: no <DegradedListNotice mount`);
   // Mounted in every content render: its live region announces only text that
-  // arrives after it is in the DOM.
+  // arrives after it is in the DOM. It scrolls with the header, so it is the
+  // detail column's first child, the column first in the content fragment.
   assert.match(
     masked.slice(0, m.index),
-    /\breturn\s+shell\s*\(\s*<>\s*$/,
-    "<DegradedListNotice must be the content fragment's direct first child",
+    /\breturn\s+shell\s*\(\s*<>\s*<div\s+ref=\{\s*detailColumnRef\s*\}\s+className=\{\s*DETAIL_SCROLL_CLASS\s*\}\s*>\s*$/,
+    "<DegradedListNotice must be the detail column's direct first child, and the column the content fragment's first child",
   );
   const end = tagEnd(masked, m.index);
   assert.ok(end > m.index, "the <DegradedListNotice tag never closes");

@@ -10,6 +10,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
+import { landFocus } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
@@ -43,6 +44,10 @@ import {
   WHITESPACE_COMPOSER_HELD,
   whitespaceComposerOpen,
 } from "@/features/diff/whitespace-mode";
+import {
+  outermostScrollHostOrPane,
+  revealElementEdge,
+} from "@/features/find/find-dom";
 import { useFindScope } from "@/features/find/use-find-scope";
 import { usePrCapabilities } from "@/features/pulls/usePrCapabilities";
 import { clipTitleFromText } from "@/lib/clip-title";
@@ -79,6 +84,10 @@ import { useSetHideWhitespace } from "@/lib/settings/hide-whitespace";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
+import {
+  ARIA_DISABLED_CLASS,
+  useDisabledReason,
+} from "@/lib/use-disabled-reason";
 import { useKeyedEntityState } from "@/lib/use-keyed-entity-state";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
@@ -446,6 +455,30 @@ function toThread(c: CommitCommentOut): PrThreadOut {
   };
 }
 
+/** Lands a comment's file jump (`onSelectFile`) like a rail pick, on the
+ *  file's `data-path` row under `root` (on `root` itself while a collapsed
+ *  rail draws no rows), and shows the top of `diff` through every column above
+ *  it: the link sits below the diff, and its comment can move inline
+ *  (unmounting the link) once the diff loads. The row is revealed last with the
+ *  least move, so the diff's top stays in view as far as the row leaves room.
+ *  Without `claim` (the user moved focus since the press) it moves nothing, so
+ *  the control they focused stays where they see it. */
+export function landCommentFileJump(
+  root: HTMLElement | null,
+  diff: HTMLElement | null,
+  path: string,
+  claim: boolean,
+): void {
+  if (!diff || !claim) return;
+  const stop = outermostScrollHostOrPane(diff);
+  const row = root?.querySelector<HTMLElement>(
+    `[data-path="${CSS.escape(path)}"]`,
+  );
+  landFocus(row ?? root);
+  revealElementEdge(diff, stop, "start");
+  if (row) revealElementEdge(row, stop, "start");
+}
+
 /**
  * The comment surface for a single commit: whole-commit comments as a flat thread
  * list, line-anchored comments grouped by `path:line`, and a whole-commit composer.
@@ -496,7 +529,8 @@ export function CommitComments({
    *  a non-fork) or the parent under the upstream lens (PR-commit context). */
   lens: RemoteLens;
   /** The parent is mid-switch, showing placeholder data while another commit
-   *  loads — pass it so writes hold until the shown commit settles. */
+   *  loads — pass it so writes and file jumps hold until the shown commit
+   *  settles. */
   stale?: boolean;
   /** `enabled` is the PREVIOUS commit's held verdict, not yet confirmed for `sha`:
    *  the pane stays mounted, but the read and every write hold until it settles. */
@@ -837,6 +871,13 @@ export function CommitComments({
     }
   })();
 
+  // While stale the rows are another commit's than the one a pick would change.
+  // One hold, and one reason node, for every row's file button.
+  const jumpHold = useDisabledReason({
+    disabled: stale,
+    reason: COMMIT_LOADING_REASON,
+  });
+
   // These continuations ride the awaited promise, never per-call mutate
   // callbacks: an `<Activity>` tab hide tears this observer's subscription down
   // mid-write, and react-query drops per-call callbacks once an observer has no
@@ -907,6 +948,11 @@ export function CommitComments({
       }
     >
       {find.bar}
+      {jumpHold.blockedReason !== null && (
+        <span id={jumpHold.reasonId} className="sr-only">
+          {jumpHold.blockedReason}
+        </span>
+      )}
       <div
         ref={listRef}
         tabIndex={-1}
@@ -1025,14 +1071,33 @@ export function CommitComments({
                           );
                         case onSelectFile !== undefined:
                           return (
-                            <button
-                              type="button"
-                              onClick={() => onSelectFile(path)}
-                              className="block max-w-full cursor-pointer truncate text-left font-mono text-[11px] text-muted-foreground hover:text-foreground hover:underline"
-                              title={`Open ${label} in the diff`}
+                            // The held button takes no pointer events, so the
+                            // hover reason sits on this wrapper.
+                            <span
+                              className={cn(
+                                "block w-fit max-w-full",
+                                jumpHold.blockedReason && "cursor-not-allowed",
+                              )}
+                              title={jumpHold.wrapperTitle}
                             >
-                              {label}
-                            </button>
+                              <button
+                                {...jumpHold.nativeProps}
+                                type="button"
+                                onClick={
+                                  jumpHold.blockedReason
+                                    ? undefined
+                                    : () => onSelectFile(path)
+                                }
+                                aria-describedby={jumpHold.describedBy}
+                                className={cn(
+                                  ARIA_DISABLED_CLASS,
+                                  "block max-w-full cursor-pointer truncate text-left font-mono text-[11px] text-muted-foreground hover:text-foreground hover:underline",
+                                )}
+                                title={`Open ${label} in the diff`}
+                              >
+                                {label}
+                              </button>
+                            </span>
                           );
                         default:
                           return (

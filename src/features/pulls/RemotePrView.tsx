@@ -30,6 +30,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { keepFocusInView, landFocus } from "@/components/confirm-swap-focus";
 import { DetailRailFilterStatus } from "@/components/detail-rail";
 import { DetailTitleRow } from "@/components/detail-title-row";
 import { DiffStat } from "@/components/diff-stat";
@@ -67,7 +68,10 @@ import {
   useFoldHidden,
 } from "@/components/use-file-list-tree";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
-import { CommitsList } from "@/features/conversations/CommitsList";
+import {
+  CommitsList,
+  useCommitRowLanding,
+} from "@/features/conversations/CommitsList";
 import {
   DegradedListNotice,
   useRetryFocusRescue,
@@ -145,12 +149,18 @@ import {
   useEffectiveBranchRulesSettling,
 } from "@/lib/branch-rules/queries";
 import { copyText } from "@/lib/clipboard";
+import {
+  DETAIL_BODY_MIN_CLASS,
+  DETAIL_SCROLL_CLASS,
+  resetDetailColumn,
+} from "@/lib/detail-column";
 import { entityKeyNumber, entityKeyScope } from "@/lib/entity-hold";
 import {
   appErrorDetail,
   isPrArchivedRefusal,
   presentError,
 } from "@/lib/error-summary";
+import { useFocusHandoff } from "@/lib/focus-handoff";
 import { focusIsLost } from "@/lib/focus-lost";
 import {
   gitFetch,
@@ -460,10 +470,13 @@ function useDiffRetryOwner(shown: boolean) {
     const target = node.current;
     if (target === null) return;
     const left = lastIn.current;
-    if (handed && document.activeElement === document.body)
-      target.focus({ preventScroll: true });
-    else if (mounted && left !== null && !left.isConnected && focusIsLost())
-      target.focus({ preventScroll: true });
+    const lands =
+      (handed && document.activeElement === document.body) ||
+      (mounted && left !== null && !left.isConnected && focusIsLost());
+    if (!lands) return;
+    // Both placements sit in the scrolling PR column, so a landing can fall
+    // below its fold.
+    landFocus(target);
   });
   return { hostRef, retryRef };
 }
@@ -631,11 +644,8 @@ function PrLoadingFrame({
   composer: ReactNode;
   footer: boolean;
 }) {
-  return (
+  const column = (
     <>
-      <span role="status" className="sr-only">
-        {`Loading this ${noun}…`}
-      </span>
       <header className="@container/pr-header space-y-2 border-b px-4 py-3">
         {/* A heading holding only the hidden skeleton is announced empty. */}
         <DetailTitleRow
@@ -692,7 +702,10 @@ function PrLoadingFrame({
           </div>
         </div>
       )}
-      <div aria-hidden className="min-h-0 flex-1 space-y-4 overflow-hidden p-4">
+      <div
+        aria-hidden
+        className={cn(DETAIL_BODY_MIN_CLASS, "space-y-4 overflow-hidden p-4")}
+      >
         <div className="space-y-2 border-b pb-3">
           <Skeleton className="h-4 w-full" />
           <Skeleton className="h-4 w-5/6" />
@@ -706,6 +719,15 @@ function PrLoadingFrame({
         />
       </div>
       {composer}
+    </>
+  );
+  return (
+    <>
+      <span role="status" className="sr-only">
+        {`Loading this ${noun}…`}
+      </span>
+      {/* The loaded view's column, so the answer fills the frame in place. */}
+      <div className={DETAIL_SCROLL_CLASS}>{column}</div>
       {footer && (
         <div
           aria-hidden
@@ -1137,6 +1159,22 @@ export function RemotePrView({
   // into the held one; writes keep addressing `number`, and hold through `detailsStale`.
   const shownNumber = entityKeyNumber(hold.shownKey);
   const details = usePrDetails(repoPath, shownNumber, lens);
+  // The PR whose details are painted. Offline, `hold.shownKey` moves to the
+  // selection while its placeholder still paints the previous PR, so the column
+  // reset and the thread key follow this instead (a placeholder never crosses
+  // the repo or lens, hence the shown key's scope).
+  const paintedKey = `${entityKeyScope(hold.shownKey)}${details.data?.number ?? shownNumber}`;
+  // The loaded arm's column opens a newly painted PR at its top, and never resets
+  // on a mount, a section switch or an `<Activity>` show (which replays effect
+  // setups), hence a ref compare. A child's landing ran first and the reset keeps
+  // it in view; this stays above every layout effect here that can scroll the column.
+  const columnRef = useRef<HTMLDivElement>(null);
+  const columnShownRef = useRef(paintedKey);
+  useLayoutEffect(() => {
+    if (columnShownRef.current === paintedKey) return;
+    columnShownRef.current = paintedKey;
+    resetDetailColumn(columnRef.current);
+  }, [paintedKey]);
   // The rendered details are another PR's placeholder: the loading and offline
   // arms, never a hold (the held PR's details are its own).
   const detailsPlaceholder = details.isPlaceholderData;
@@ -1399,8 +1437,11 @@ export function RemotePrView({
   if (feedLatch !== feedOpenFor) setFeedOpenFor(feedLatch);
   const feedReady = feedLatch !== null;
   // The header chip's "View" asks for the tasks section, which mounts with the
-  // feed: armed per shown PR and consumed once the section is in the DOM.
+  // feed: armed per shown PR and consumed once the section is in the DOM. The
+  // wait can last seconds, so a press or a fresh non-modifier key after the
+  // chip's press retires the jump, unless focus is lost by then.
   const [tasksScrollFor, setTasksScrollFor] = useState<string | null>(null);
+  const tasksJump = useFocusHandoff<string>();
   const pendingPrSection = useUiStore((s) => s.pendingPrSection);
   const setPendingPrSection = useUiStore((s) => s.setPendingPrSection);
   const pendingReviewId = useUiStore((s) => s.pendingReviewId);
@@ -1536,7 +1577,7 @@ export function RemotePrView({
       details.data?.state === "OPEN" &&
       !detailsStale,
   );
-  // `draftCount` is the RENDERED PR's, while the confirm clears `number`'s.
+  // Offline, `draftCount` can be the selected PR's while another is painted.
   useHotkeyAction(
     "discard-pending-review",
     () => setDiscardConfirmOpen(true),
@@ -3383,6 +3424,24 @@ export function RemotePrView({
     setSelectedCommitOid(null);
     closePerPrDialogs();
   }
+  // A stale oid (a refetch dropped the commit) shows the list, as below.
+  const commitDrilled =
+    selectedCommitOid !== null &&
+    (pr?.commits.some((c) => c.oid === selectedCommitOid) ?? false);
+  const commitListShown = section === "commits" && !commitDrilled;
+  // A drill-in that leaves without Back (a refetch dropped its commit) lands as
+  // Back does, only when it took focus with it and under the PR it was drilled
+  // in: when another PR painted instead, the `viewFrame` effect lands the host.
+  // Declared before the landing hook, whose effect in this commit takes the arm.
+  const drilledUnder = useRef(commitDrilled ? paintedKey : null);
+  useLayoutEffect(() => {
+    const left = !commitDrilled && drilledUnder.current === paintedKey;
+    drilledUnder.current = commitDrilled ? paintedKey : null;
+    if (left && commitListShown && selectedCommitOid !== null && focusIsLost())
+      commitLanding.leave(selectedCommitOid);
+  });
+  // Keyed on the painted PR, whose commits the list renders.
+  const commitLanding = useCommitRowLanding(paintedKey, commitListShown);
   const openPathRef = useRef<string | null>(null);
   const orderedPrFiles = useFileListOrder(pr?.files ?? []);
   const prFoldHidden = useFoldHidden(
@@ -3672,6 +3731,7 @@ export function RemotePrView({
     scopeKey: `${visitKey}:${hold.shownKey}`,
     available: threadActive,
     rowPad: "px-4",
+    revealInScrollHost: true,
   });
   // Every term the composer itself is gated on rides here too.
   useFocusCommentAction(() => composerRef.current?.focus(), {
@@ -3724,23 +3784,35 @@ export function RemotePrView({
     reveal.revealing ||
     detailPane === "skeleton" ||
     (hold.phase === "loading" && detailsPlaceholder);
-  // The chip's pending scroll, consumed in the commit that mounts the tasks
-  // section (it lands with the feed, so a bare frame after the click can miss
-  // it). A request armed for another PR retires at the swap.
+  // The chip's pending scroll, taken in the commit that mounts the tasks section
+  // (it lands with the feed, so a bare frame after the click can miss it) and
+  // run a frame later unless the user pressed or keyed since the chip's press
+  // and focus isn't lost. A request armed for another PR retires at the swap,
+  // and one left behind by a move off the Conversation section retires there.
   const tasksSectionShown =
     section === "conversation" && canTasks && feedReady && !showsLoadingFrame;
   useLayoutEffect(() => {
     if (tasksScrollFor === null) return;
-    if (tasksScrollFor !== hold.shownKey) {
+    if (tasksScrollFor !== hold.shownKey || section !== "conversation") {
       setTasksScrollFor(null);
+      tasksJump.disarm();
       return;
     }
     if (!tasksSectionShown) return;
     const tasksEl = document.getElementById("pr-tasks-section");
     if (!tasksEl) return;
     setTasksScrollFor(null);
-    tasksEl.scrollIntoView({ block: "nearest", behavior: "auto" });
-  }, [tasksScrollFor, hold.shownKey, tasksSectionShown]);
+    tasksJump.commit(
+      (owed) => owed === tasksScrollFor,
+      (_owed, claim) => {
+        if (!claim || !tasksEl.isConnected) return;
+        tasksEl.scrollIntoView({ block: "nearest", behavior: "auto" });
+        // The chip sits in the header the column scrolls, so a jump that hid
+        // it hands focus to the section it showed.
+        keepFocusInView(columnRef.current, tasksEl);
+      },
+    );
+  }, [tasksScrollFor, hold.shownKey, section, tasksSectionShown, tasksJump]);
   // The frame stands in for the LIVE selection, never the lagging `number` (a
   // reveal frame paints before it catches up). Whether a cached list row lays
   // its header out is decided once per selection and latched: a row landing
@@ -3793,7 +3865,8 @@ export function RemotePrView({
         return "content";
     }
   })();
-  const viewFrame = `${viewArm}:${hold.shownKey}`;
+  // The painted PR too: the thread remounts on it, after the shown key moved.
+  const viewFrame = `${viewArm}:${hold.shownKey}:${paintedKey}`;
   const lastViewFrame = useRef(viewFrame);
   useLayoutEffect(() => {
     if (lastViewFrame.current === viewFrame) return;
@@ -3846,6 +3919,7 @@ export function RemotePrView({
     <div
       ref={setFramedNode}
       tabIndex={-1}
+      data-focus-rescue=""
       className="flex h-full flex-col outline-none"
       onKeyDown={find.onPaneKeyDown}
       {...heldParentProps(hold.holding)}
@@ -4527,9 +4601,9 @@ export function RemotePrView({
     // Closes only while its PR is on screen: another PR's discard confirm may be
     // open by the settle.
     const startedFor = entityKey;
-    // The PR the confirm counts drafts for and holds on; it only opens outside a
-    // hold, where that is also the selection.
-    if (hold.holding) return;
+    // A press on a confirm still animating out after a switch would clear the
+    // drafts of the PR that replaced the one it counted.
+    if (!discardConfirmOpen || detailsStale) return;
     try {
       await clearDrafts.mutateAsync({ number: shownNumber });
       if (startedFor === entityKeyRef.current) setDiscardConfirmOpen(false);
@@ -4548,6 +4622,7 @@ export function RemotePrView({
       <div
         ref={setHostNode}
         tabIndex={-1}
+        data-focus-rescue=""
         className="flex h-full flex-col outline-none"
       >
         {/* The framed arms' first child too, so leaving this view keeps the
@@ -4833,7 +4908,10 @@ export function RemotePrView({
     );
   }
 
-  return framed(
+  // The header, its strips and the active section's body scroll as one column;
+  // only the footer rows below it stay pinned. Every section shares the column,
+  // so a section switch never remounts the header.
+  const columnContent = (
     <>
       <DegradedListNotice
         noun={`this ${prNoun}`}
@@ -5010,11 +5088,11 @@ export function RemotePrView({
             repoPath={repoPath}
             number={shownNumber}
             open={isOpen}
-            // The stats carry no placeholder and the writes address the shown
-            // number; a hold shuts the portaled popover (out of `inert`'s reach)
-            // and refuses its writes, so a held MR is never written mid-switch.
+            // The stats and the writes are the shown number's: a hold shuts the
+            // portaled popover (out of `inert`'s reach) and refuses its writes,
+            // and over another MR's details the reason holds its controls.
             held={hold.holding}
-            disabledReason={triageReason}
+            disabledReason={pickerReason}
           />
         )}
         {/* Bitbucket-only PR-tasks chip — quiet until there are unresolved tasks;
@@ -5025,6 +5103,7 @@ export function RemotePrView({
             number={shownNumber}
             onView={() => {
               pickSection("conversation");
+              tasksJump.arm(hold.shownKey);
               setTasksScrollFor(hold.shownKey);
             }}
           />
@@ -5217,8 +5296,8 @@ export function RemotePrView({
           posting={commentPending}
           // The context above is seeded from the rendered PR, so through a switch
           // (the selection hold included, which still paints the PR it left)
-          // `stale` holds both the run and the post — without the spinner that
-          // `posting` shows for a real one.
+          // `stale` holds the run, dismissing a queued one, and every post and
+          // saved-review write, without the spinner `posting` shows for a post.
           stale={detailsStale}
           conversationHoldReason={conversationHold.composer}
           // The panel posts its AI review as a comment and passes `asBot: true`,
@@ -5247,12 +5326,12 @@ export function RemotePrView({
 
       {section === "conversation" && (
         <>
-          {/* Keyed on the PR on screen: a new one opens at the top, never at the
+          {/* Keyed on the painted PR: a new one opens at the top, never at the
               scroll offset the last one was read to. */}
           <ConversationScrollArea
-            key={hold.shownKey}
+            key={paintedKey}
             ref={jumpRef}
-            className="flex-1"
+            className={DETAIL_BODY_MIN_CLASS}
           >
             <div ref={find.rootRef} className="space-y-4 p-4">
               <div className="group space-y-1 border-b pb-3">
@@ -5747,71 +5826,88 @@ export function RemotePrView({
         </>
       )}
 
-      {section === "commits" &&
-        (() => {
-          // Drill-in: render the selected commit's detail, or the list. A stale
-          // oid (e.g. after a refetch dropped the commit) falls back to the list.
-          const selectedCommit = selectedCommitOid
-            ? pr.commits.find((c) => c.oid === selectedCommitOid)
-            : undefined;
-          if (selectedCommit) {
+      {section === "commits" && (
+        // One box for both arms: the drill-in's root fills a flex parent, and
+        // the column gives it nothing to fill without this minimum.
+        <div className={cn("flex flex-col", DETAIL_BODY_MIN_CLASS)}>
+          {(() => {
+            // Drill-in: render the selected commit's detail, or the list. A stale
+            // oid (e.g. after a refetch dropped the commit) falls back to the list.
+            const selectedCommit = selectedCommitOid
+              ? pr.commits.find((c) => c.oid === selectedCommitOid)
+              : undefined;
+            if (selectedCommit) {
+              return (
+                <PrCommitDetail
+                  repoPath={repoPath}
+                  // The painted PR's, whose commit this is.
+                  number={pr.number}
+                  commit={selectedCommit}
+                  onBack={() => {
+                    commitLanding.leave(selectedCommit.oid);
+                    setSelectedCommitOid(null);
+                  }}
+                  canCommentCommits={canCommentCommits}
+                  remoteLabel={remoteLabel}
+                  provider={providerKey}
+                  lens={lens}
+                />
+              );
+            }
+            // The commits ride a sub-fetch that can fail or come back capped; the
+            // notice stays mounted so a Retry that lands hands focus to its wrapper.
             return (
-              <PrCommitDetail
-                repoPath={repoPath}
-                number={shownNumber}
-                commit={selectedCommit}
-                onBack={() => setSelectedCommitOid(null)}
-                canCommentCommits={canCommentCommits}
-                remoteLabel={remoteLabel}
-                provider={providerKey}
-                lens={lens}
-              />
+              <>
+                <DegradedListNotice
+                  noun="commits"
+                  degraded={pr.commitsUnknown}
+                  {...unknownListNotice({
+                    prNoun,
+                    list: "commits",
+                    truncated: pr.commitsTruncated,
+                    paused: details.isPaused,
+                    onRetry: () => void details.refetch(),
+                  })}
+                  className="shrink-0 border-b px-4 py-1.5"
+                />
+                <CommitsList
+                  // A newly painted PR's list opens at its top; focus its
+                  // remount drops lands through the `viewFrame` effect.
+                  key={paintedKey}
+                  commits={pr.commits.map((c) => ({
+                    id: c.oid,
+                    subject: c.headline,
+                    shortSha: c.oid.slice(0, 7),
+                    author: c.author,
+                    date: c.date,
+                  }))}
+                  onSelect={setSelectedCommitOid}
+                  selectedId={selectedCommitOid}
+                  listRef={commitLanding.listRef}
+                />
+              </>
             );
-          }
-          // The commits ride a sub-fetch that can fail or come back capped; the
-          // notice stays mounted so a Retry that lands hands focus to its wrapper.
-          return (
-            <>
-              <DegradedListNotice
-                noun="commits"
-                degraded={pr.commitsUnknown}
-                {...unknownListNotice({
-                  prNoun,
-                  list: "commits",
-                  truncated: pr.commitsTruncated,
-                  paused: details.isPaused,
-                  onRetry: () => void details.refetch(),
-                })}
-                className="shrink-0 border-b px-4 py-1.5"
-              />
-              <CommitsList
-                commits={pr.commits.map((c) => ({
-                  id: c.oid,
-                  subject: c.headline,
-                  shortSha: c.oid.slice(0, 7),
-                  author: c.author,
-                  date: c.date,
-                }))}
-                onSelect={setSelectedCommitOid}
-                selectedId={selectedCommitOid}
-              />
-            </>
-          );
-        })()}
+          })()}
+        </div>
+      )}
 
       {section === "files" && (
         <div
           ref={diffRetry.hostRef}
           tabIndex={-1}
-          className="flex min-h-0 flex-1 flex-col"
+          className={cn("flex flex-col", DETAIL_BODY_MIN_CLASS)}
         >
-          {/* Pending-review status bar — hidden until a draft exists. */}
-          <PendingReviewBar
-            repoPath={repoPath}
-            lens={lens}
-            number={shownNumber}
-            onSubmit={() => setSubmitOpen(true)}
-          />
+          {/* Pending-review status bar — hidden until a draft exists, and while
+              another PR's details are painted: its count, Submit and Discard are
+              the shown number's. */}
+          {!detailsPlaceholder && (
+            <PendingReviewBar
+              repoPath={repoPath}
+              lens={lens}
+              number={shownNumber}
+              onSubmit={() => setSubmitOpen(true)}
+            />
+          )}
           {/* The files ride a sub-fetch of the details read that can fail or come
               back capped. With none loaded the notice takes the pane's place, so
               an empty rail never reads as a PR without changes; it stays mounted
@@ -5884,7 +5980,9 @@ export function RemotePrView({
                 // arrive separately below, badged. Quoting from a diff card feeds the
                 // view-level composer (persists to Conversation).
                 threads={threadClaims.visibleThreads}
-                drafts={drafts.data}
+                // Withheld with the threads: the shown number's drafts, whose
+                // cards edit and delete, never anchor on another PR's diff.
+                drafts={detailsPlaceholder ? undefined : drafts.data}
                 repoPath={repoPath}
                 lens={lens}
                 number={shownNumber}
@@ -5937,6 +6035,17 @@ export function RemotePrView({
           )}
         </div>
       )}
+    </>
+  );
+  return framed(
+    <>
+      <div
+        ref={columnRef}
+        tabIndex={-1}
+        className={cn(DETAIL_SCROLL_CLASS, "outline-none")}
+      >
+        {columnContent}
+      </div>
 
       {/* The open-MR footer hosts Close + Merge alongside the shared Ready /
           Convert-to-draft pair — shown when any is available, each control gated

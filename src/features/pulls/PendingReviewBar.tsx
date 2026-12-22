@@ -236,6 +236,9 @@ export function PendingReviewBar({
   }
 
   async function discard() {
+    // A press on a confirm still animating out after a switch would clear the
+    // drafts of the PR that replaced the one it counted: only an open one clears.
+    if (!confirmDiscard) return;
     const startedFor = prKey;
     try {
       await clearDrafts.mutateAsync({ number });

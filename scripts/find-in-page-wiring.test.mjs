@@ -267,22 +267,29 @@ function pinPaneHost(text, file) {
   );
   const find = decl.name.text;
   const decls = constDecls(all);
-  const isPaneRef = memberReader(decls, find, "paneRef");
   const isPaneKeyDown = memberReader(decls, find, "onPaneKeyDown");
-  const wiresPaneRef = (e) => {
-    const x = bare(e);
-    if (!x) return false;
-    if (isPaneRef(x) || callsWithOwnParam(x, isPaneRef)) return true;
-    return (
-      ts.isIdentifier(x) &&
-      decls.some(
-        (d) =>
-          d.name.text === x.text &&
-          isCallOf(d.initializer, "useCallback") &&
-          callsWithOwnParam(bare(d.initializer.arguments[0]), isPaneRef),
-      )
-    );
+  // A ref attaches a member when it is the member (or a const alias), an
+  // inline callback calling it with its own parameter, or a useCallback const
+  // doing the same; a callback that only reads the member attaches nothing.
+  const wiresMember = (member) => {
+    const isMember = memberReader(decls, find, member);
+    return (e) => {
+      const x = bare(e);
+      if (!x) return false;
+      if (isMember(x) || callsWithOwnParam(x, isMember)) return true;
+      return (
+        ts.isIdentifier(x) &&
+        decls.some(
+          (d) =>
+            d.name.text === x.text &&
+            isCallOf(d.initializer, "useCallback") &&
+            callsWithOwnParam(bare(d.initializer.arguments[0]), isMember),
+        )
+      );
+    };
   };
+  const wiresPaneRef = wiresMember("paneRef");
+  const wiresRootRef = wiresMember("rootRef");
   const keyDowns = jsxAttrs(all, "onKeyDown").filter((a) =>
     isPaneKeyDown(attrValue(a)),
   );
@@ -306,9 +313,7 @@ function pinPaneHost(text, file) {
     assertKept(sf, file, [keyDown]);
     assertKept(sf, file, refs);
   }
-  const roots = jsxAttrs(all, "ref").filter((a) =>
-    isMemberOf(attrValue(a), find, "rootRef"),
-  );
+  const roots = jsxAttrs(all, "ref").filter((a) => wiresRootRef(attrValue(a)));
   assert.ok(roots.length > 0, `${file}: no element's ref is .rootRef`);
   assertKept(sf, file, roots);
   assert.ok(
@@ -406,6 +411,7 @@ const REMOTE_ISSUE = "src/features/issues/RemoteIssueView.tsx";
 const TAG_DETAIL = "src/features/tags/TagDetailView.tsx";
 const FINDING = "src/features/security-findings/FindingDetailView.tsx";
 const TAGS_PANEL = "src/features/tags/TagsPanel.tsx";
+const REVIEW_PANEL = "src/features/pulls/PrReviewPanel.tsx";
 
 test("each reading-pane host wires its pane, search root and bar in JSX", {
   skip,
@@ -550,6 +556,11 @@ test("control: a look-alike attribute, a comment or a standalone call does not w
     ),
     M.ref,
   );
+  // A composed search root that names the member but never calls it with its
+  // own parameter.
+  const review = readSource(REVIEW_PANEL);
+  for (const to of ["void findRootRef;", "findRootRef(null);"])
+    fails(REVIEW_PANEL, replaceCount(review, "findRootRef(node);", to), M.root);
   // The hook's call renamed, or left only in a comment.
   const tags = readSource(TAG_DETAIL);
   fails(
@@ -699,7 +710,10 @@ test("control: each member unwired but still read fails, in every host", {
       [/\bref=\{(\s*(?:find\.paneRef|findPaneRef)\s*)\}/g, "data-x={$1}"],
       [/\b(find\.paneRef|findPaneRef)\(/g, "void $1; ("],
     ],
-    rootRef: [[/\bref=\{(\s*find\.rootRef\s*)\}/g, "data-x={$1}"]],
+    rootRef: [
+      [/\bref=\{(\s*(?:find\.rootRef|findRootRef)\s*)\}/g, "data-x={$1}"],
+      [/\b(find\.rootRef|findRootRef)\(/g, "void $1; ("],
+    ],
     onPaneKeyDown: [
       [/\bonKeyDown=\{(\s*find\.onPaneKeyDown\s*)\}/g, "onKeyUp={$1}"],
     ],
@@ -761,6 +775,19 @@ test("positive: other spellings of the same wiring still pin", { skip }, () => {
     ),
   ])
     pinPaneHost(replaceCount(help, tag, to), HELP);
+  // A search root composed through a useCallback const, an inline callback,
+  // or an alias const.
+  const review = readSource(REVIEW_PANEL);
+  pinPaneHost(review, REVIEW_PANEL);
+  for (const to of [
+    "ref={(node) => {\n          findRootRef(node);\n        }}",
+    "ref={findRootRef}",
+  ])
+    pinPaneHost(replaceCount(review, "ref={rootRef}", to), REVIEW_PANEL);
+  pinPaneHost(
+    replaceCount(help, "ref={find.rootRef}", "ref={(n) => find.rootRef(n)}"),
+    HELP,
+  );
 });
 
 test("control: an unwired or renamed filter input fails", { skip }, () => {

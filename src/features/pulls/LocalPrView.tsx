@@ -21,6 +21,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { keepFocusInView } from "@/components/confirm-swap-focus";
 import { DetailTitleRow } from "@/components/detail-title-row";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
@@ -38,7 +39,10 @@ import {
 import { Input } from "@/components/ui/input";
 import { BranchDiffView } from "@/features/compare/BranchDiffView";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
-import { CommitsList } from "@/features/conversations/CommitsList";
+import {
+  CommitsList,
+  useCommitRowLanding,
+} from "@/features/conversations/CommitsList";
 import { ConversationScrollArea } from "@/features/conversations/ConversationScrollArea";
 import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialog";
 import {
@@ -67,7 +71,13 @@ import {
   useEffectiveBranchRulesSettling,
 } from "@/lib/branch-rules/queries";
 import { copyText } from "@/lib/clipboard";
+import {
+  DETAIL_BODY_MIN_CLASS,
+  DETAIL_SCROLL_CLASS,
+  resetDetailColumn,
+} from "@/lib/detail-column";
 import { presentError } from "@/lib/error-summary";
+import { focusIsLost } from "@/lib/focus-lost";
 import type { MergeStrategy } from "@/lib/git/api";
 import {
   AUTOSTASH_WRITES_FAMILY,
@@ -122,6 +132,7 @@ import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
+import { cn } from "@/lib/utils";
 import { LinkedIssuesField } from "./LinkedIssuesField";
 import { LocalPrLifecycleRow } from "./LocalPrTimeline";
 import { MergePrDialog } from "./MergePrDialog";
@@ -372,6 +383,10 @@ export function LocalPrView({
   const [selectedCommitHash, setSelectedCommitHash] = useState<string | null>(
     null,
   );
+  const commitLanding = useCommitRowLanding(
+    `${repoPath}\n${id}`,
+    section === "commits" && selectedCommitHash === null,
+  );
   const aiEnabled = useAiEnabled();
   const portalContainer = usePanelPortalContainer();
   // The sub-tabs the strip renders — every writer of `section` gates on this, so
@@ -507,6 +522,7 @@ export function LocalPrView({
         mutate: (cur) => ({ ...cur, title, body: finalBody }),
       });
     },
+    item: { key: id, noun: "pull request" },
   });
   // The edit's own save already sent its text: Generate would rewrite it.
   const editSaveRunning = useOwnEditSaveRunning(edit.form);
@@ -865,6 +881,7 @@ export function LocalPrView({
     scopeKey: `${visitKey}:local-pr:${id}`,
     available: threadActive,
     rowPad: "px-4",
+    revealInScrollHost: true,
   });
   // The palette's route to the comment box. Every term the composer itself is
   // gated on rides here too: a paused merge takes the whole view over, and the
@@ -900,6 +917,23 @@ export function LocalPrView({
   // its own view in place of this bar.
   const actionBarRef = useRef<HTMLDivElement>(null);
   useToastClearance(actionBarRef, !!pr && !takeover);
+  // Another local PR opens the column and its thread at the top. Change-only,
+  // so a mount, a section switch or an `<Activity>` show keeps its place; keyed
+  // on the repository too, since worktrees share local records and their ids.
+  const columnRef = useRef<HTMLDivElement>(null);
+  const columnIdentity = `${repoPath}\n${id}`;
+  const columnIdRef = useRef(columnIdentity);
+  // Stays above every layout effect here that can scroll the column.
+  useLayoutEffect(() => {
+    if (columnIdRef.current === columnIdentity) return;
+    columnIdRef.current = columnIdentity;
+    jumpRef.current?.showTop();
+    resetDetailColumn(columnRef.current);
+    keepFocusInView(columnRef.current);
+    // The thread and the commits list remount for another PR, dropping focus held
+    // in them; the sink sits outside the column, so landing there scrolls nothing.
+    if (focusIsLost()) viewSinkRef.current?.focus({ preventScroll: true });
+  }, [columnIdentity, jumpRef]);
   // The committed render's availability, for a generation's chunks that outlive
   // their render: chips nobody can see would be written on Save. Written in an
   // effect so a discarded render never lands.
@@ -1539,14 +1573,11 @@ export function LocalPrView({
     }
   })();
 
-  return (
-    <div
-      ref={find.paneRef}
-      tabIndex={-1}
-      className="flex h-full flex-col outline-none"
-      onKeyDown={find.onPaneKeyDown}
-    >
-      {viewSink}
+  // The header, the merge strip and the active section's body scroll as one
+  // column; only the action bar below it stays pinned. Every section shares the
+  // column, so a section switch never remounts the header.
+  const columnContent = (
+    <>
       <header className="space-y-2 border-b px-4 py-3">
         <DetailTitleRow heading={pr.title}>
           {pr.status === "open" && (
@@ -1750,7 +1781,13 @@ export function LocalPrView({
 
       {section === "conversation" && (
         <>
-          <ConversationScrollArea ref={jumpRef} className="flex-1">
+          {/* Keyed on the id alone: a remount on a repository switch would drop
+              an open comment edit of the same pull request. */}
+          <ConversationScrollArea
+            key={id}
+            ref={jumpRef}
+            className={DETAIL_BODY_MIN_CLASS}
+          >
             <div ref={find.rootRef} className="space-y-4 p-4">
               <div className="group flex items-start justify-between gap-2 border-b pb-3">
                 <div className="min-w-0 flex-1">
@@ -1931,12 +1968,15 @@ export function LocalPrView({
 
       {section === "commits" &&
         (selectedCommitHash ? (
-          <div className="flex min-h-0 flex-1 flex-col">
+          <div className={cn("flex flex-col", DETAIL_BODY_MIN_CLASS)}>
             <div className="border-b px-4 py-2">
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => setSelectedCommitHash(null)}
+                onClick={() => {
+                  commitLanding.leave(selectedCommitHash);
+                  setSelectedCommitHash(null);
+                }}
                 aria-label="Back to commits"
                 className="-ml-2 h-7 text-muted-foreground hover:text-foreground"
               >
@@ -1950,35 +1990,59 @@ export function LocalPrView({
                 repoPath={repoPath}
                 hash={selectedCommitHash}
                 filterSurface="local-pr-commits"
+                landsOnMount
               />
             </div>
           </div>
         ) : (
-          <CommitsList
-            commits={ahead.map((c) => ({
-              id: c.hash,
-              subject: c.subject,
-              shortSha: c.hash.slice(0, 7),
-              author: c.author,
-              date: c.date,
-            }))}
-            emptyMessage="No commits to merge."
-            onSelect={setSelectedCommitHash}
-            selectedId={selectedCommitHash}
-          />
+          <div className={cn("flex flex-col", DETAIL_BODY_MIN_CLASS)}>
+            {/* Holds no state, so the remount drops only its scroll offset. */}
+            <CommitsList
+              key={columnIdentity}
+              commits={ahead.map((c) => ({
+                id: c.hash,
+                subject: c.subject,
+                shortSha: c.hash.slice(0, 7),
+                author: c.author,
+                date: c.date,
+              }))}
+              emptyMessage="No commits to merge."
+              onSelect={setSelectedCommitHash}
+              selectedId={selectedCommitHash}
+              listRef={commitLanding.listRef}
+            />
+          </div>
         ))}
 
       {section === "files" && (
-        <div className="min-h-0 flex-1">
+        <div className={cn("flex flex-col", DETAIL_BODY_MIN_CLASS)}>
           <BranchDiffView
             repoPath={repoPath}
             base={pr.base}
             compare={pr.head}
             filterSurface="local-pr-files"
+            revealInScrollHost
           />
         </div>
       )}
-
+    </>
+  );
+  return (
+    <div
+      ref={find.paneRef}
+      tabIndex={-1}
+      data-focus-rescue=""
+      className="flex h-full flex-col outline-none"
+      onKeyDown={find.onPaneKeyDown}
+    >
+      {viewSink}
+      <div
+        ref={columnRef}
+        tabIndex={-1}
+        className={cn(DETAIL_SCROLL_CLASS, "outline-none")}
+      >
+        {columnContent}
+      </div>
       <div
         ref={actionBarRef}
         className="flex flex-wrap items-center gap-2 border-t p-3"

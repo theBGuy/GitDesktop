@@ -129,12 +129,12 @@ afterEach(() => {
   expect(unmockedCommands).toEqual([]);
 });
 
-// History's column beside the file rail doesn't scroll, so the comments pane
-// keeps the plain 45% cap there: a 16rem floor would squeeze the diff above
-// it toward nothing on a short window. The PR commit view's scrolling column
-// takes the floor (pr-commit-detail-short-window.test.tsx).
+// History's column scrolls its header, file rail and comments as one, so the
+// comments pane takes the 16rem floor: on a short window the column reaches a
+// list line and the composer instead of squeezing them, as the PR commit view
+// does (pr-commit-detail-short-window.test.tsx).
 describe("the commit comments pane in History", () => {
-  it("caps at 45% with no floor, in its class and its loading hold", async () => {
+  it("caps at 45% with a 16rem floor, in its class and its loading hold", async () => {
     vi.mocked(forgeCommitComments).mockImplementation(async (_r, sha) =>
       sha === A ? [WHOLE] : new Promise<CommitCommentOut[]>(() => undefined),
     );
@@ -162,9 +162,8 @@ describe("the commit comments pane in History", () => {
     const list = screen.getByRole("group", { name: "Commit comments" });
     const pane = list.parentElement as HTMLElement;
     expect(classes(pane)).toEqual(
-      expect.arrayContaining(["max-h-[45%]", "shrink-0"]),
+      expect.arrayContaining(["max-h-[max(45%,16rem)]", "shrink-0"]),
     );
-    expect(pane.className).not.toContain("16rem");
     // Another commit's list loading holds the pane at its answered height,
     // capped the same way.
     result.rerender(view(B));
@@ -172,7 +171,7 @@ describe("the commit comments pane in History", () => {
       screen.getByRole("group", { name: "Commit comments" })
         .parentElement as HTMLElement;
     await waitFor(() => expect(held().style.minHeight).not.toBe(""));
-    expect(held().style.minHeight).toBe("min(180px, 45%)");
+    expect(held().style.minHeight).toBe("min(180px, max(45%, 16rem))");
     await act(async () => undefined);
     client.clear();
   });

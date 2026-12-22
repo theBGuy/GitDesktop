@@ -3659,9 +3659,24 @@ const PR_ROOT = [
   'className="flex min-h-0 flex-1 flex-col outline-none"',
   'className="flex h-full flex-col outline-none"',
 ];
+// RemotePrView mounts PrCommitDetail alone in its Commits box, where a root on
+// h-full is sound, so the controls give the mount an in-flow sibling: the shape
+// the scan must still catch.
+const PR_MOUNT_SIBLING = [
+  [
+    "src/features/pulls/RemotePrView.tsx",
+    "              return (\n                <PrCommitDetail\n",
+    "              return (\n                <>\n                <span>x</span>\n                <PrCommitDetail\n",
+  ],
+  [
+    "src/features/pulls/RemotePrView.tsx",
+    "                  lens={lens}\n                />\n              );\n            }\n",
+    "                  lens={lens}\n                />\n                </>\n              );\n            }\n",
+  ],
+];
 const PLACEHOLDER_ROOT = [
   PLACEHOLDER,
-  "flex h-full min-h-0 flex-col",
+  "flex h-full min-h-0 flex-col overflow-y-auto",
   "flex h-full flex-col",
 ];
 /** The real corpus with each `[rel, from, to]` swapped once. */
@@ -3683,29 +3698,29 @@ const findingsOf = (files, opts) =>
     .sort();
 const MOUNTS = {
   prCommit: "src/features/pulls/RemotePrView.tsx <PrCommitDetail>",
-  placeholder: [
-    "src/features/compare/BranchDiffView.tsx <DiffPlaceholder>",
-    `${PR_COMMIT} <DiffPlaceholder>`,
-    `${PR_COMMIT} <DiffPlaceholder>`,
-  ],
+  // PrCommitDetail's placeholders sit in its scrolling column, which a rigid
+  // fill can overflow without being cut off, so they never flag.
+  placeholder: ["src/features/compare/BranchDiffView.tsx <DiffPlaceholder>"],
 };
 
-test("NC0: with both roots unfixed the scan names exactly the four mounts", {
+test("NC0: with both roots unfixed the scan names exactly the two mounts", {
   skip: scanSkip,
 }, () => {
   assert.deepEqual(
-    findingsOf(swapped(PR_ROOT, PLACEHOLDER_ROOT)),
+    findingsOf(swapped(PR_ROOT, ...PR_MOUNT_SIBLING, PLACEHOLDER_ROOT)),
     [...MOUNTS.placeholder, MOUNTS.prCommit].sort(),
   );
 });
 
-test("NC1: PrCommitDetail's root back on h-full flags its RemotePrView mount", {
+test("NC1: PrCommitDetail's root back on h-full beside an in-flow sibling flags its RemotePrView mount", {
   skip: scanSkip,
 }, () => {
-  assert.deepEqual(findingsOf(swapped(PR_ROOT)), [MOUNTS.prCommit]);
+  assert.deepEqual(findingsOf(swapped(PR_ROOT, ...PR_MOUNT_SIBLING)), [
+    MOUNTS.prCommit,
+  ]);
 });
 
-test("NC2: DiffPlaceholder's root without min-h-0 flags its three mounts", {
+test("NC2: DiffPlaceholder's root without min-h-0 or its scroll flags its BranchDiffView mount", {
   skip: scanSkip,
 }, () => {
   assert.deepEqual(findingsOf(swapped(PLACEHOLDER_ROOT)), MOUNTS.placeholder);

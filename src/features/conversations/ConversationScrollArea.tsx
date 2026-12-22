@@ -8,15 +8,24 @@ import {
   useRef,
   useState,
 } from "react";
+import { keepFocusInView } from "@/components/confirm-swap-focus";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  outermostScrollHostOrPane,
+  revealElementEdge,
+} from "@/features/find/find-dom";
 import { quickTransition } from "@/lib/motion";
 import { cn } from "@/lib/utils";
 
-/** The palette's route to a thread's extremes. Both jumps hand focus to the
- *  scroller afterwards, so Home/End/arrows keep scrolling natively. */
+/** The palette's route to a thread's extremes. While the thread overflows,
+ *  both jumps hand focus to the scroller afterwards, so Home/End/arrows keep
+ *  scrolling natively; otherwise focus moves only when the jump hid it. */
 export interface ConversationScrollHandle {
   jumpToTop(): void;
   jumpToBottom(): void;
+  /** The thread at offset zero at once, for a host that shows another record in
+   *  it. Moves no focus and no scroller around the thread. */
+  showTop(): void;
 }
 
 // Within this many px of an extreme counts as being there — the same slack as
@@ -103,6 +112,7 @@ export function ConversationScrollArea({
   function jump(to: "top" | "bottom") {
     const el = viewportOf(areaRef.current);
     if (!el) return;
+    const pending = cancelJump.current !== null;
     cancelJump.current?.();
     // The destination's edges up front, so the activated button leaves now
     // rather than once the animation lands.
@@ -110,14 +120,18 @@ export function ConversationScrollArea({
     setAtTop(to === "top" || fits);
     setAtBottom(to === "bottom" || fits);
     const top = to === "top" ? 0 : el.scrollHeight - el.clientHeight;
-    // A jump already at its target never fires `scrollend`, so it scrolls
-    // nothing and arms no guard (the edges set above already describe it);
-    // arming one would suppress measures until the fallback.
+    // A jump already at its target never fires `scrollend`, so it arms no guard
+    // (one would suppress measures until the fallback): it scrolls nothing, or
+    // only an instant stop to where it is when it replaces one under way.
     const moves = Math.abs(el.scrollTop - top) >= 1;
     const reduceMotion = window.matchMedia(
       "(prefers-reduced-motion: reduce)",
     ).matches;
-    if (moves && reduceMotion) {
+    if (!moves && pending) {
+      // The engine keeps animating a cancelled smooth jump; an instant scroll
+      // to where the replacement already is stops it there.
+      el.scrollTo({ top, behavior: "instant" });
+    } else if (moves && reduceMotion) {
       el.scrollTop = top;
     } else if (moves) {
       jumping.current = true;
@@ -139,15 +153,38 @@ export function ConversationScrollArea({
       cancelJump.current = cleanup;
       el.scrollTo({ top, behavior: "smooth" });
     }
-    // The activated button may unmount at its extreme; parking focus on the
-    // scroller keeps it useful. Only while it overflows: Base UI makes it
-    // tabbable then, and Tab-unreachable otherwise.
+    // A column scrolling around the thread moves the least that shows the
+    // edge jumped to; the viewport's box stays put while it scrolls itself,
+    // so this needs no wait for the smooth scroll to land.
+    const area = areaRef.current;
+    const column = area ? outermostScrollHostOrPane(area) : el;
+    if (area) revealElementEdge(el, column, to === "top" ? "start" : "end");
+    // Focus follows the jump onto the scroller while it overflows (Base UI
+    // makes it tabbable then, and the activated button may unmount). Otherwise
+    // only focus in the column that the column's move hid goes to it.
     if (el.scrollHeight > el.clientHeight) el.focus({ preventScroll: true });
+    else keepFocusInView(column, el);
+  }
+
+  function showTop() {
+    const el = viewportOf(areaRef.current);
+    if (!el) return;
+    if (cancelJump.current !== null) {
+      cancelJump.current();
+      // Only an instant scroll stops the engine's own animation.
+      el.scrollTo({ top: 0, behavior: "instant" });
+    } else {
+      el.scrollTop = 0;
+    }
+    const edges = edgesOf(el);
+    setAtTop(edges.atTop);
+    setAtBottom(edges.atBottom);
   }
 
   useImperativeHandle(ref, () => ({
     jumpToTop: () => jump("top"),
     jumpToBottom: () => jump("bottom"),
+    showTop,
   }));
 
   // overflow-hidden on both layers contains the thread's natural height (the

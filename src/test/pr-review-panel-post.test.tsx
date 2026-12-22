@@ -58,6 +58,7 @@ const run = vi.hoisted(() => ({
   phase: undefined as ReviewPhase | undefined,
   mode: "general" as ReviewMode,
   notices: [] as string[],
+  queuedMode: undefined as ReviewMode | undefined,
 }));
 const stored = vi.hoisted(() => ({
   done: [] as PersistedReview[],
@@ -70,6 +71,8 @@ const settingsMock = vi.hoisted(() => ({ value: null as AppSettings | null }));
 const detectByPath = vi.hoisted(() => new Map<string, Partial<AgentInfo>>());
 const reset = vi.hoisted(() => vi.fn());
 const generate = vi.hoisted(() => vi.fn());
+const cancel = vi.hoisted(() => vi.fn());
+const dismissQueued = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/stores/reviews", () => ({
   useReviewRun: vi.fn(),
@@ -200,6 +203,9 @@ beforeEach(() => {
   run.recordId = "rec-1";
   run.timedOut = false;
   run.generating = false;
+  run.queuedMode = undefined;
+  cancel.mockReset();
+  dismissQueued.mockReset();
   run.phase = undefined;
   run.mode = "general";
   run.notices = [];
@@ -219,10 +225,10 @@ beforeEach(() => {
   );
   vi.mocked(useReviewRun).mockImplementation(() => ({
     generate,
-    cancel: vi.fn(),
+    cancel,
     reset,
-    dismissQueued: vi.fn(),
-    queuedMode: undefined,
+    dismissQueued,
+    queuedMode: run.queuedMode,
     generating: run.generating,
     text: live((s) => s.text),
     status: "",
@@ -427,6 +433,29 @@ describe("held controls", () => {
     expectHeld(queue, PR_SWITCH_LOADING_REASON);
     await user.click(queue);
     expect(generate).not.toHaveBeenCalled();
+  });
+
+  // Control: drop the Dismiss hold and its handler guard; red: expectHeld.
+  it("holds the queued review's Dismiss while stale, and leaves Cancel live", async () => {
+    run.generating = true;
+    run.queuedMode = "security";
+    const user = renderPanel({ stale: true });
+    const dismiss = screen.getByRole("button", { name: "Dismiss" });
+    expectHeld(dismiss, PR_SWITCH_LOADING_REASON);
+    dismiss.focus();
+    expect(document.activeElement).toBe(dismiss);
+    await user.keyboard("{Enter}");
+    await user.click(dismiss);
+    expect(dismissQueued).not.toHaveBeenCalled();
+    const stop = screen.getByRole("button", { name: "Cancel" });
+    expect(stop).not.toHaveAttribute("aria-disabled");
+    await user.click(stop);
+    expect(cancel).toHaveBeenCalledTimes(1);
+
+    user.rerenderWith({ stale: false });
+    expect(dismiss).not.toHaveAttribute("aria-disabled");
+    await user.click(dismiss);
+    expect(dismissQueued).toHaveBeenCalledTimes(1);
   });
 
   it("names the post in flight over the loading reason", () => {

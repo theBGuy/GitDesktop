@@ -7,10 +7,13 @@ import {
   FIND_PROSE_SELECTOR,
   hasSearchableProse,
   inView,
+  outermostScrollHostOrPane,
   revealElement,
   revealRange,
-  scrollingHostOrPane,
+  revealRangeBeside,
+  scrollHostsOf,
   searchProse,
+  wholeInView,
 } from "./find-dom";
 import { carryIndex, type FindOptions, stepIndex } from "./find-text";
 import {
@@ -329,18 +332,26 @@ function paint(current: number) {
   painter()?.paint(ranges, current >= 0 ? ranges[current] : null);
 }
 
-function reveal(id: string, current: number, focusing = false) {
+/** `from`: the bar is opening, or the user pressed one of its own controls
+ *  (WebKit doesn't focus a clicked button, so focus alone can't tell). */
+function reveal(id: string, current: number, from?: "opening" | "bar") {
   if (pendingReveal?.session === snapshot.session) return;
   const scope = scopes.get(id);
   if (!scope?.pane) return;
   const { pane, revealInScrollHost } = scope;
-  const stop = revealInScrollHost ? scrollingHostOrPane(pane) : pane;
-  if (focusing && revealInScrollHost) {
-    // The match takes precedence when the row and match cannot both fit.
-    const row = pane.querySelector(`[${FIND_BAR_ATTR}]`)?.parentElement;
-    if (row) revealElement(row, stop);
-  }
-  if (current >= 0) revealRange(ranges[current], stop);
+  const stop = revealInScrollHost ? outermostScrollHostOrPane(pane) : pane;
+  // While the bar is opening or in use its row stays wholly visible beside the
+  // match wherever the hosts can show both, at the cost of the match's margin;
+  // where they can't, the match keeps the place it has without the row.
+  const row = revealInScrollHost
+    ? pane.querySelector(`[${FIND_BAR_ATTR}]`)?.parentElement
+    : null;
+  const inUse = row && (from || row.contains(document.activeElement));
+  // With no match to give way to, a row in use comes back into view too.
+  if (inUse && (from === "opening" || current < 0)) revealElement(row, stop);
+  if (current < 0) return;
+  revealRange(ranges[current], stop);
+  if (inUse && !wholeInView(row)) revealRangeBeside(ranges[current], row, stop);
 }
 
 /** The host reveals a new row and its current match from the commit that
@@ -352,18 +363,18 @@ export function revealPending(id: string, refocus = false) {
   if (refocus && pending) return;
   if (!refocus && pending?.session !== snapshot.session) return;
   pendingReveal = null;
-  reveal(id, refocus ? -1 : snapshot.current, true);
+  reveal(id, refocus ? -1 : snapshot.current, "opening");
   const focusSeq = pending?.focusSeq ?? snapshot.focusSeq + 1;
   if (focusSeq !== snapshot.focusSeq) set({ focusSeq });
 }
 
 /** Search again and make the first (or, for -1, the last) match current. */
-function rerun(id: string, dir: 1 | -1) {
+function rerun(id: string, dir: 1 | -1, from?: "bar") {
   ranges = search(scopes.get(id));
   const current = ranges.length === 0 ? -1 : dir === 1 ? 0 : ranges.length - 1;
   paint(current);
   set({ count: ranges.length, current });
-  reveal(id, current);
+  reveal(id, current, from);
 }
 
 /** The attributes the collector's skip rules read (find-dom.ts). */
@@ -493,7 +504,8 @@ function queueRecount() {
 /**
  * Opens the bar on `id` (or re-focuses it when already open there) on the last
  * query: the first match (the last, for `dir` -1) is current and, once the row
- * has mounted, revealed as Next reveals one, so a match in view never scrolls.
+ * has mounted, revealed as the bar's Next reveals one: a match in view moves
+ * only where showing the row moves it.
  */
 export function open(id: string, dir?: 1 | -1) {
   if (!scopeAnswers(id)) return;
@@ -570,19 +582,19 @@ function focusTaken(el: HTMLElement): boolean {
   return document.activeElement === el;
 }
 
-/** The landing while in view, else a scrolling host the reveal may have moved
- *  (the same `scrollingHostOrPane` stop) while that is in view, else the
- *  landing anyway: closing never scrolls, so focus goes to what is on screen. */
+/** The landing while in view, else the first in view that takes focus among
+ *  the scrolling hosts the reveal may have moved, nearest first (so a nested
+ *  pane's own host wins over the column around it), else the landing anyway:
+ *  closing never scrolls, so focus goes to what is on screen. */
 function landInView(
   landing: HTMLElement,
   revealInScrollHost: boolean | undefined,
   pane: HTMLElement,
 ) {
   if (inView(landing) && focusTaken(landing)) return;
-  if (revealInScrollHost) {
-    const host = scrollingHostOrPane(pane);
-    if (host !== pane && inView(host) && focusTaken(host)) return;
-  }
+  if (revealInScrollHost)
+    for (const host of scrollHostsOf(pane))
+      if (inView(host) && focusTaken(host)) return;
   focusTaken(landing);
 }
 
@@ -607,16 +619,22 @@ export function setQuery(query: string) {
 export function setOption(key: keyof FindOptions, value: boolean) {
   set({ options: { ...snapshot.options, [key]: value } });
   const id = snapshot.openOn;
-  if (id !== null) rerun(id, 1);
+  if (id !== null) rerun(id, 1, "bar");
 }
 
-export function step(dir: 1 | -1) {
+/** `from` "bar": the press was on the bar's own button, wherever focus is.
+ *  With no match there is nothing to step to, but a row in use still shows. */
+export function step(dir: 1 | -1, from?: "bar") {
   const id = snapshot.openOn;
-  if (id === null || ranges.length === 0 || !scopeAnswers(id)) return;
+  if (id === null || !scopeAnswers(id)) return;
+  if (ranges.length === 0) {
+    reveal(id, -1, from);
+    return;
+  }
   const current = stepIndex(snapshot.current, ranges.length, dir);
   paint(current);
   set({ current });
-  reveal(id, current);
+  reveal(id, current, from);
 }
 
 /** Re-runs the search over changed content: keeps the ordinal, never scrolls.

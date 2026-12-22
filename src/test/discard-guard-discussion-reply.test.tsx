@@ -1,5 +1,6 @@
 // Discussion reply box: Cancel and the Reply toggles ask before dropping typed
 // text, the own post holds every close, and focus lands on the comment's Reply.
+// The Delete confirm deletes only the discussion it was opened on.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -15,6 +16,7 @@ import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { DiscussionView } from "@/features/discussions/DiscussionView";
 import {
   ghDiscussionAddComment,
+  ghDiscussionDelete,
   ghDiscussionReactions,
   ghDiscussionView,
 } from "@/lib/git/api";
@@ -33,6 +35,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ghDiscussionView: vi.fn(),
   ghDiscussionReactions: vi.fn(),
   ghDiscussionAddComment: vi.fn(),
+  ghDiscussionDelete: vi.fn(),
 }));
 vi.mock("sonner", async (importOriginal) => ({
   ...(await importOriginal<typeof import("sonner")>()),
@@ -117,6 +120,10 @@ beforeEach(() => {
     () => new Promise(() => undefined),
   );
   vi.mocked(ghDiscussionAddComment).mockReset();
+  // A delete stays in flight unless a case settles it.
+  vi.mocked(ghDiscussionDelete)
+    .mockReset()
+    .mockImplementation(() => new Promise(() => undefined));
 });
 
 /** Each comment's Reply toggle, read before any box opens (its own submit is
@@ -370,5 +377,62 @@ describe("double submit", () => {
     });
     await flush();
     expect(ghDiscussionAddComment).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the Delete confirm", () => {
+  async function openDelete(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(
+      await screen.findByRole("button", { name: "More actions" }),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Delete discussion" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete this discussion?",
+    });
+    return within(dialog).getByRole("button", { name: "Delete" });
+  }
+  const closed = () =>
+    waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  it("deletes nothing when pressed while it animates out after a switch", async () => {
+    const { user, show } = mount();
+    // Read already, so the switch back to it paints it at once.
+    await toggles(7);
+    show(8);
+    await toggles(8);
+    show(7);
+    await toggles(7);
+    const confirm = await openDelete(user);
+    show(8);
+    expect(
+      screen.getByRole("heading", { hidden: true, name: /Discussion 8/ }),
+    ).toBeInTheDocument();
+    expect(confirm.isConnected, "the closing dialog is still up").toBe(true);
+    fireEvent.click(confirm);
+    await flush();
+    expect(ghDiscussionDelete).not.toHaveBeenCalled();
+  });
+
+  it("deletes the discussion it was opened on, a failed first try included", async () => {
+    vi.mocked(ghDiscussionDelete).mockRejectedValueOnce(new Error("boom"));
+    const { user, show } = mount();
+    await user.click(await openDelete(user));
+    await closed();
+    await user.click(await openDelete(user));
+    await waitFor(() =>
+      expect(vi.mocked(ghDiscussionDelete).mock.calls).toEqual([
+        ["C:/repo", "D_7"],
+        ["C:/repo", "D_7"],
+      ]),
+    );
+    show(8);
+    await toggles(8);
+    await closed();
+    await user.click(await openDelete(user));
+    await waitFor(() =>
+      expect(ghDiscussionDelete).toHaveBeenLastCalledWith("C:/repo", "D_8"),
+    );
   });
 });

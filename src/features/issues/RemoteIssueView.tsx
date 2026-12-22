@@ -84,6 +84,11 @@ import {
   useDraftAttachments,
 } from "@/lib/attachments/use-draft-attachments";
 import { copyText } from "@/lib/clipboard";
+import {
+  DETAIL_BODY_MIN_CLASS,
+  DETAIL_SCROLL_CLASS,
+  resetDetailColumn,
+} from "@/lib/detail-column";
 import { entityKeyNumber, entityKeyScope } from "@/lib/entity-hold";
 import { presentError } from "@/lib/error-summary";
 import { focusIsLost } from "@/lib/focus-lost";
@@ -160,6 +165,7 @@ import { useEntityHold, useRevealGuard } from "@/lib/use-entity-hold";
 import { useKeyedEntityState } from "@/lib/use-keyed-entity-state";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
+import { cn } from "@/lib/utils";
 import { PlanIssueButton } from "../plan/PlanIssueButton";
 import { readAnswered } from "../pulls/pr-section-answered";
 import { SolveIssueButton } from "../sessions/SolveIssueButton";
@@ -501,6 +507,11 @@ export function RemoteIssueView({
   // Handlers and in-menu items refuse on this; controls visible at rest read
   // `detailsPlaceholder` (see `staleReason`).
   const detailsStale = hold.holding || detailsPlaceholder;
+  // The issue whose details are painted. Offline, the shown key moves to the
+  // selection while its placeholder still paints the previous issue, so the
+  // column reset and the thread key follow this instead (a placeholder never
+  // crosses the repo or lens, hence the shown key's scope).
+  const paintedIdentity = `${entityKeyScope(shownIdentity)}${details.data?.number ?? shownNumber}`;
   const reactions = useIssueReactions(
     repoPath,
     canReact ? shownNumber : null,
@@ -631,6 +642,7 @@ export function RemoteIssueView({
     scopeKey: `${visitKey}:${shownIdentity}`,
     available: threadActive,
     rowPad: "px-4",
+    revealInScrollHost: true,
   });
   // The composer sits below the thread AND the sidebar, so reaching it by Tab
   // means crossing the whole rail — this is the keyboard route past it. Enabled
@@ -669,10 +681,11 @@ export function RemoteIssueView({
     key: string;
     row: IssueInfo | null;
   } | null>(null);
-  // Which arm draws. A placeholder the hold isn't holding is never drawn: past
-  // the bound, or with no settled issue to hold, it is the previous issue under
-  // this one's number, so the loading frame stands in, as it does through a
-  // reveal that lags the selection.
+  // Which arm draws. While loading, a placeholder the hold isn't holding is
+  // never drawn: past the bound, or with no settled issue to hold, it is the
+  // previous issue under this one's number, so the loading frame stands in, as
+  // it does through a reveal that lags the selection. Offline keeps it painted
+  // under the offline notice (see `paintedIdentity`).
   const arm =
     reveal.revealing ||
     detailPane === "skeleton" ||
@@ -696,7 +709,8 @@ export function RemoteIssueView({
   // lands without a hold, or an arm change) would drop focus to <body>; land it
   // on the host. Change-only, so a mount never takes focus from elsewhere.
   const focusHost = useRef<HTMLDivElement | null>(null);
-  const viewFrame = `${arm}:${shownIdentity}`;
+  // The painted issue too: the thread remounts on it, after the shown key moved.
+  const viewFrame = `${arm}:${shownIdentity}:${paintedIdentity}`;
   const lastViewFrame = useRef(viewFrame);
   useLayoutEffect(() => {
     if (lastViewFrame.current === viewFrame) return;
@@ -709,6 +723,15 @@ export function RemoteIssueView({
   useLayoutEffect(() => {
     if (focusIsLost()) focusHost.current?.focus({ preventScroll: true });
   }, []);
+  // A newly painted issue opens the detail column at its header. Change-only, so
+  // a mount or an `<Activity>` show (which replays this setup) keeps its place.
+  const detailColumnRef = useRef<HTMLDivElement>(null);
+  const lastColumnIdentity = useRef(paintedIdentity);
+  useLayoutEffect(() => {
+    if (lastColumnIdentity.current === paintedIdentity) return;
+    lastColumnIdentity.current = paintedIdentity;
+    resetDetailColumn(detailColumnRef.current);
+  }, [paintedIdentity]);
   // Every arm draws inside the same host and frame, so React keeps both nodes
   // (and the frame's focus sink) through each swap, and a Retry's focus lands
   // on the host.
@@ -720,6 +743,7 @@ export function RemoteIssueView({
         find.paneRef(node);
       }}
       tabIndex={-1}
+      data-focus-rescue=""
       className="@container/issue-detail h-full outline-none"
       onKeyDown={find.onPaneKeyDown}
       {...heldParentProps(hold.holding)}
@@ -1256,6 +1280,9 @@ export function RemoteIssueView({
   }
 
   async function confirmDelete() {
+    // A press on a dialog still animating out after a switch to another issue
+    // would delete that issue: only an open dialog deletes.
+    if (!deleteOpen) return;
     // As in submitTransfer: `number` is the selection, while the dialog's hold
     // reads the issue on screen, so the two must agree before it fires.
     if (detailsStale || refuseWhileOffline()) return;
@@ -1511,477 +1538,487 @@ export function RemoteIssueView({
 
   return shell(
     <>
-      <DegradedListNotice
-        noun="this issue"
-        degraded={detailPane === "content-degraded"}
-        message={detailNotice}
-        onRetry={detailFailed ? () => details.refetch() : undefined}
-        className="shrink-0 border-b px-4 py-1.5"
-      />
-      <header className="space-y-2 border-b px-4 py-3">
-        <DetailTitleRow
-          heading={
-            <>
-              {issue.title}{" "}
-              <span className="font-normal text-muted-foreground">
-                #{issue.number}
-              </span>
-            </>
-          }
-        >
-          {/* Both seed an AI run from the rendered issue, so they hold while
-              that issue isn't the one you selected. */}
-          <PlanIssueButton
-            title={issue.title}
-            body={issue.body}
-            disabledReason={staleReason}
-          />
-          {isOpen && (
-            <SolveIssueButton
-              repoPath={repoPath}
+      <div ref={detailColumnRef} className={DETAIL_SCROLL_CLASS}>
+        <DegradedListNotice
+          noun="this issue"
+          degraded={detailPane === "content-degraded"}
+          message={detailNotice}
+          onRetry={detailFailed ? () => details.refetch() : undefined}
+          className="shrink-0 border-b px-4 py-1.5"
+        />
+        <header className="space-y-2 border-b px-4 py-3">
+          <DetailTitleRow
+            heading={
+              <>
+                {issue.title}{" "}
+                <span className="font-normal text-muted-foreground">
+                  #{issue.number}
+                </span>
+              </>
+            }
+          >
+            {/* Both seed an AI run from the rendered issue, so they hold while
+                that issue isn't the one you selected. */}
+            <PlanIssueButton
               title={issue.title}
               body={issue.body}
               disabledReason={staleReason}
             />
-          )}
-          {isOpen && canEdit && (
-            // A natively-disabled Button swallows its own `title`, so the wait
-            // needs the reason prop to reach the viewer at all.
+            {isOpen && (
+              <SolveIssueButton
+                repoPath={repoPath}
+                title={issue.title}
+                body={issue.body}
+                disabledReason={staleReason}
+              />
+            )}
+            {isOpen && canEdit && (
+              // A natively-disabled Button swallows its own `title`, so the wait
+              // needs the reason prop to reach the viewer at all.
+              <DisabledReasonButton
+                variant="outline"
+                size="xs"
+                disabled={detailsPlaceholder}
+                reason={staleReason}
+                onClick={openIssueEdit}
+                title="Edit the title and description"
+              >
+                <PencilSimpleIcon data-icon="inline-start" />
+                Edit
+              </DisabledReasonButton>
+            )}
+            {/* The URL is the rendered issue's, the previous one mid-switch. */}
             <DisabledReasonButton
               variant="outline"
               size="xs"
               disabled={detailsPlaceholder}
               reason={staleReason}
-              onClick={openIssueEdit}
-              title="Edit the title and description"
+              onClick={() => openExternalUrl(issue.url)}
+              title={
+                hostName
+                  ? `Open this issue on ${hostName}`
+                  : "Open this issue in your browser"
+              }
+              className="cursor-pointer"
             >
-              <PencilSimpleIcon data-icon="inline-start" />
-              Edit
+              <ArrowSquareOutIcon data-icon="inline-start" />
+              {hostName ?? OPEN_IN_BROWSER}
             </DisabledReasonButton>
-          )}
-          {/* The URL is the rendered issue's, the previous one mid-switch. */}
-          <DisabledReasonButton
-            variant="outline"
-            size="xs"
-            disabled={detailsPlaceholder}
-            reason={staleReason}
-            onClick={() => openExternalUrl(issue.url)}
-            title={
-              hostName
-                ? `Open this issue on ${hostName}`
-                : "Open this issue in your browser"
-            }
-            className="cursor-pointer"
-          >
-            <ArrowSquareOutIcon data-icon="inline-start" />
-            {hostName ?? OPEN_IN_BROWSER}
-          </DisabledReasonButton>
-          {(canLock || canDuplicate || canTransfer || canDelete) && (
-            <DropdownMenu
-              onOpenChange={(open) => {
-                // Opening the menu is the held lock row's retry, as the
-                // Repository menu's is for its star row: a row has no room.
-                if (
-                  open &&
-                  canLock &&
-                  !detailsStale &&
-                  issue.lockUnknown &&
-                  !details.isFetching &&
-                  !details.isPaused &&
-                  !isOfflineNow()
-                ) {
-                  void details.refetch();
-                }
-              }}
-            >
-              {/* Every item but Transfer is withheld while the rendered issue is
-                  the previous one, so hold the menu shut rather than open a near-
-                  empty popup. */}
-              <DropdownMenuTrigger
-                render={
-                  <DisabledReasonButton
-                    variant="outline"
-                    size="xs"
-                    aria-label="More actions"
-                    disabled={detailsPlaceholder}
-                    reason={staleReason}
-                  />
-                }
+            {(canLock || canDuplicate || canTransfer || canDelete) && (
+              <DropdownMenu
+                onOpenChange={(open) => {
+                  // Opening the menu is the held lock row's retry, as the
+                  // Repository menu's is for its star row: a row has no room.
+                  if (
+                    open &&
+                    canLock &&
+                    !detailsStale &&
+                    issue.lockUnknown &&
+                    !details.isFetching &&
+                    !details.isPaused &&
+                    !isOfflineNow()
+                  ) {
+                    void details.refetch();
+                  }
+                }}
               >
-                <DotsThreeIcon className="size-4" weight="bold" />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-52">
-                {/* Absent while a placeholder is served: the verb comes from the
-                    rendered issue's pin state while the write addresses
-                    `number`, and a disabled item can't say why it's held. */}
-                {canWrite && !detailsStale && (
-                  <DropdownMenuItem
-                    className={MENU_HELD_ROW_CLASS}
-                    disabled={writeBlocked || pinHeld !== undefined}
-                    onClick={() => void togglePin(issue.isPinned)}
-                  >
-                    {issue.isPinned ? "Unpin issue" : "Pin issue"}
-                    {pinSuffix}
-                  </DropdownMenuItem>
-                )}
-                {/* Absent while a placeholder is served: which affordance renders
-                    comes from the LOADED issue's lock state, so a click during that
-                    window would lock or unlock the issue you actually selected. */}
-                {canLock && !detailsStale && issue.lockUnknown && (
-                  <DropdownMenuItem className={MENU_HELD_ROW_CLASS} disabled>
-                    Lock or unlock conversation{lockUnknownSuffix}
-                  </DropdownMenuItem>
-                )}
-                {canLock &&
-                  !detailsStale &&
-                  !issue.lockUnknown &&
-                  (issue.locked ? (
+                {/* Every item but Transfer is withheld while the rendered issue is
+                    the previous one, so hold the menu shut rather than open a near-
+                    empty popup. */}
+                <DropdownMenuTrigger
+                  render={
+                    <DisabledReasonButton
+                      variant="outline"
+                      size="xs"
+                      aria-label="More actions"
+                      disabled={detailsPlaceholder}
+                      reason={staleReason}
+                    />
+                  }
+                >
+                  <DotsThreeIcon className="size-4" weight="bold" />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-52">
+                  {/* Absent while a placeholder is served: the verb comes from the
+                      rendered issue's pin state while the write addresses
+                      `number`, and a disabled item can't say why it's held. */}
+                  {canWrite && !detailsStale && (
                     <DropdownMenuItem
                       className={MENU_HELD_ROW_CLASS}
-                      disabled={lockBlocked || lockHeld !== undefined}
-                      onClick={() => void doUnlock()}
+                      disabled={writeBlocked || pinHeld !== undefined}
+                      onClick={() => void togglePin(issue.isPinned)}
                     >
-                      Unlock conversation{lockHeldSuffix}
+                      {issue.isPinned ? "Unpin issue" : "Pin issue"}
+                      {pinSuffix}
                     </DropdownMenuItem>
-                  ) : isGitLab ? (
-                    // GitLab locks without a reason — a plain item, no submenu.
-                    <DropdownMenuItem
-                      className={MENU_HELD_ROW_CLASS}
-                      disabled={lockBlocked || lockHeld !== undefined}
-                      onClick={() => void doLock(null)}
-                    >
-                      Lock conversation{lockHeldSuffix}
-                    </DropdownMenuItem>
-                  ) : (
-                    <DropdownMenuSub>
-                      {/* The vendored sub-trigger carries no disabled styling
-                          of its own (unlike menu items), so the dim rides a
-                          call-site class. */}
-                      <DropdownMenuSubTrigger
-                        disabled={lockBlocked || lockHeld !== undefined}
-                        className="data-disabled:opacity-50"
-                      >
-                        Lock conversation…{lockHeldSuffix}
-                      </DropdownMenuSubTrigger>
-                      <DropdownMenuSubContent>
-                        {LOCK_REASONS.map(([label, reason]) => (
-                          <DropdownMenuItem
-                            key={reason ?? "none"}
-                            className={MENU_HELD_ROW_CLASS}
-                            disabled={lockBlocked || lockHeld !== undefined}
-                            onClick={() => void doLock(reason)}
-                          >
-                            {label}
-                          </DropdownMenuItem>
-                        ))}
-                      </DropdownMenuSubContent>
-                    </DropdownMenuSub>
-                  ))}
-                {/* Both items above it are absent while stale, so the rule would
-                    otherwise open the menu with nothing over it. */}
-                {(canWrite || canLock) && !detailsStale && (
-                  <DropdownMenuSeparator />
-                )}
-                {/* Absent while a placeholder is served: the draft it seeds is the
-                    rendered issue's, which isn't the one you selected. */}
-                {canDuplicate && !detailsStale && (
-                  <DropdownMenuItem onClick={duplicateIssue}>
-                    Duplicate issue
-                  </DropdownMenuItem>
-                )}
-                {/* Held, not absent, while stale: the menu can sit open across
-                    a switch, and the transfer addresses `number`, not the
-                    issue on screen. */}
-                {canTransfer && (
-                  <DropdownMenuItem
-                    className={MENU_HELD_ROW_CLASS}
-                    disabled={writeBlocked || detailsStale}
-                    onClick={() => {
-                      setTransferDest("");
-                      setTransferOpen(true);
-                    }}
-                  >
-                    {isGitLab ? "Move issue…" : "Transfer issue…"}
-                    {itemSuffix ||
-                      (heldItemReason ? ` — ${heldItemReason}` : "")}
-                  </DropdownMenuItem>
-                )}
-                {/* Absent while a placeholder is served: the confirm names the
-                    rendered issue's title while the delete addresses `number`,
-                    and a disabled item can't say why it's held. */}
-                {canDelete && !detailsStale && (
-                  <DropdownMenuItem
-                    variant="destructive"
-                    disabled={writeBlocked}
-                    onClick={() => setDeleteOpen(true)}
-                  >
-                    Delete issue…{itemSuffix}
-                  </DropdownMenuItem>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
-        </DetailTitleRow>
-        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <Badge variant={isOpen ? "default" : "secondary"}>
-            {issue.state.toLowerCase()}
-          </Badge>
-          {issue.isPinned && <Badge variant="secondary">pinned</Badge>}
-          {issue.locked && (
-            <Badge variant="secondary">
-              locked
-              {issue.activeLockReason
-                ? ` · ${issue.activeLockReason.replace(/_/g, "-")}`
-                : ""}
-            </Badge>
-          )}
-          <AuthorAvatar
-            login={issue.author}
-            avatarUrl={issue.authorAvatarUrl}
-          />
-          <span>{issue.author || "unknown"}</span>
-          {parseableDate(issue.createdAt) && (
-            <>
-              <span>•</span>
-              <span>
-                opened <RelativeTime date={issue.createdAt} />
-              </span>
-            </>
-          )}
-        </div>
-      </header>
-      {/* Below ~672px of pane the 256px rail leaves under ~57ch of body, so it
-          stacks under the thread instead (see IssueRail). */}
-      <div className="flex min-h-0 flex-1 @max-2xl/issue-detail:flex-col">
-        {/* `min-h-0` only bites once stacked: the auto minimum size applies to the
-            flex MAIN axis, so in the column the body would otherwise floor at its
-            thread's full height and push a scrollbar onto the document. */}
-        <div className="flex min-w-0 flex-1 flex-col @max-2xl/issue-detail:min-h-0">
-          {find.bar}
-          {/* Keyed so a newly shown issue opens at its top. */}
-          <ConversationScrollArea
-            key={shownIdentity}
-            ref={jumpRef}
-            className="flex-1"
-          >
-            <div ref={find.rootRef} className="space-y-4 p-4">
-              <div className="group space-y-1">
-                <p className="flex items-center gap-2 text-xs">
-                  <AuthorAvatar
-                    login={issue.author}
-                    avatarUrl={issue.authorAvatarUrl}
-                  />
-                  <span className="font-medium">
-                    {issue.author || "unknown"}
-                  </span>
-                  {parseableDate(issue.createdAt) && (
-                    <span className="text-muted-foreground">
-                      opened <RelativeTime date={issue.createdAt} />
-                    </span>
                   )}
-                  <span className="flex-1" />
-                  <DropdownMenu>
-                    <DropdownMenuTrigger
-                      render={
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label="Description actions"
-                          className="text-muted-foreground hover:text-foreground data-popup-open:text-foreground"
-                        />
-                      }
-                    >
-                      <DotsThreeIcon className="size-4" weight="bold" />
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end" className="min-w-44">
+                  {/* Absent while a placeholder is served: which affordance renders
+                      comes from the LOADED issue's lock state, so a click during that
+                      window would lock or unlock the issue you actually selected. */}
+                  {canLock && !detailsStale && issue.lockUnknown && (
+                    <DropdownMenuItem className={MENU_HELD_ROW_CLASS} disabled>
+                      Lock or unlock conversation{lockUnknownSuffix}
+                    </DropdownMenuItem>
+                  )}
+                  {canLock &&
+                    !detailsStale &&
+                    !issue.lockUnknown &&
+                    (issue.locked ? (
                       <DropdownMenuItem
-                        onClick={() => copyText(issue.url, "Link copied")}
+                        className={MENU_HELD_ROW_CLASS}
+                        disabled={lockBlocked || lockHeld !== undefined}
+                        onClick={() => void doUnlock()}
                       >
-                        Copy link
+                        Unlock conversation{lockHeldSuffix}
                       </DropdownMenuItem>
-                      {/* Absent, not disabled, while the body belongs to the
-                          previous issue — the same shape the comment menus take
-                          when their `onQuote` is withheld. */}
-                      {canWrite &&
-                        hasVisibleBody(issue.body) &&
-                        !detailsStale && (
-                          <DropdownMenuItem
-                            onClick={() => quoteReply(issue.body)}
-                          >
-                            Quote reply
+                    ) : isGitLab ? (
+                      // GitLab locks without a reason — a plain item, no submenu.
+                      <DropdownMenuItem
+                        className={MENU_HELD_ROW_CLASS}
+                        disabled={lockBlocked || lockHeld !== undefined}
+                        onClick={() => void doLock(null)}
+                      >
+                        Lock conversation{lockHeldSuffix}
+                      </DropdownMenuItem>
+                    ) : (
+                      <DropdownMenuSub>
+                        {/* The vendored sub-trigger carries no disabled styling
+                            of its own (unlike menu items), so the dim rides a
+                            call-site class. */}
+                        <DropdownMenuSubTrigger
+                          disabled={lockBlocked || lockHeld !== undefined}
+                          className="data-disabled:opacity-50"
+                        >
+                          Lock conversation…{lockHeldSuffix}
+                        </DropdownMenuSubTrigger>
+                        <DropdownMenuSubContent>
+                          {LOCK_REASONS.map(([label, reason]) => (
+                            <DropdownMenuItem
+                              key={reason ?? "none"}
+                              className={MENU_HELD_ROW_CLASS}
+                              disabled={lockBlocked || lockHeld !== undefined}
+                              onClick={() => void doLock(reason)}
+                            >
+                              {label}
+                            </DropdownMenuItem>
+                          ))}
+                        </DropdownMenuSubContent>
+                      </DropdownMenuSub>
+                    ))}
+                  {/* Both items above it are absent while stale, so the rule would
+                      otherwise open the menu with nothing over it. */}
+                  {(canWrite || canLock) && !detailsStale && (
+                    <DropdownMenuSeparator />
+                  )}
+                  {/* Absent while a placeholder is served: the draft it seeds is the
+                      rendered issue's, which isn't the one you selected. */}
+                  {canDuplicate && !detailsStale && (
+                    <DropdownMenuItem onClick={duplicateIssue}>
+                      Duplicate issue
+                    </DropdownMenuItem>
+                  )}
+                  {/* Held, not absent, while stale: the menu can sit open across
+                      a switch, and the transfer addresses `number`, not the
+                      issue on screen. */}
+                  {canTransfer && (
+                    <DropdownMenuItem
+                      className={MENU_HELD_ROW_CLASS}
+                      disabled={writeBlocked || detailsStale}
+                      onClick={() => {
+                        setTransferDest("");
+                        setTransferOpen(true);
+                      }}
+                    >
+                      {isGitLab ? "Move issue…" : "Transfer issue…"}
+                      {itemSuffix ||
+                        (heldItemReason ? ` — ${heldItemReason}` : "")}
+                    </DropdownMenuItem>
+                  )}
+                  {/* Absent while a placeholder is served: the confirm names the
+                      rendered issue's title while the delete addresses `number`,
+                      and a disabled item can't say why it's held. */}
+                  {canDelete && !detailsStale && (
+                    <DropdownMenuItem
+                      variant="destructive"
+                      disabled={writeBlocked}
+                      onClick={() => setDeleteOpen(true)}
+                    >
+                      Delete issue…{itemSuffix}
+                    </DropdownMenuItem>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+          </DetailTitleRow>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <Badge variant={isOpen ? "default" : "secondary"}>
+              {issue.state.toLowerCase()}
+            </Badge>
+            {issue.isPinned && <Badge variant="secondary">pinned</Badge>}
+            {issue.locked && (
+              <Badge variant="secondary">
+                locked
+                {issue.activeLockReason
+                  ? ` · ${issue.activeLockReason.replace(/_/g, "-")}`
+                  : ""}
+              </Badge>
+            )}
+            <AuthorAvatar
+              login={issue.author}
+              avatarUrl={issue.authorAvatarUrl}
+            />
+            <span>{issue.author || "unknown"}</span>
+            {parseableDate(issue.createdAt) && (
+              <>
+                <span>•</span>
+                <span>
+                  opened <RelativeTime date={issue.createdAt} />
+                </span>
+              </>
+            )}
+          </div>
+        </header>
+        {/* Below ~672px of pane the 256px rail leaves under ~57ch of body, so it
+            stacks under the thread instead (see IssueRail). */}
+        <div
+          className={cn(
+            "flex @max-2xl/issue-detail:contents",
+            DETAIL_BODY_MIN_CLASS,
+          )}
+        >
+          {/* Stacked, the body yields its box and the thread carries the floor
+              itself: an explicit minimum, which also drops the thread's content
+              floor, so the thread scrolls alone above the rail. */}
+          <div className="flex min-w-0 flex-1 flex-col @max-2xl/issue-detail:min-h-64">
+            {find.bar}
+            {/* Keyed so a newly painted issue opens at its top. */}
+            <ConversationScrollArea
+              key={paintedIdentity}
+              ref={jumpRef}
+              className="flex-1"
+            >
+              <div ref={find.rootRef} className="space-y-4 p-4">
+                <div className="group space-y-1">
+                  <p className="flex items-center gap-2 text-xs">
+                    <AuthorAvatar
+                      login={issue.author}
+                      avatarUrl={issue.authorAvatarUrl}
+                    />
+                    <span className="font-medium">
+                      {issue.author || "unknown"}
+                    </span>
+                    {parseableDate(issue.createdAt) && (
+                      <span className="text-muted-foreground">
+                        opened <RelativeTime date={issue.createdAt} />
+                      </span>
+                    )}
+                    <span className="flex-1" />
+                    <DropdownMenu>
+                      <DropdownMenuTrigger
+                        render={
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label="Description actions"
+                            className="text-muted-foreground hover:text-foreground data-popup-open:text-foreground"
+                          />
+                        }
+                      >
+                        <DotsThreeIcon className="size-4" weight="bold" />
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" className="min-w-44">
+                        <DropdownMenuItem
+                          onClick={() => copyText(issue.url, "Link copied")}
+                        >
+                          Copy link
+                        </DropdownMenuItem>
+                        {/* Absent, not disabled, while the body belongs to the
+                            previous issue — the same shape the comment menus take
+                            when their `onQuote` is withheld. */}
+                        {canWrite &&
+                          hasVisibleBody(issue.body) &&
+                          !detailsStale && (
+                            <DropdownMenuItem
+                              onClick={() => quoteReply(issue.body)}
+                            >
+                              Quote reply
+                            </DropdownMenuItem>
+                          )}
+                        <DropdownMenuItem
+                          onClick={() =>
+                            copyText(issue.body, "Markdown copied")
+                          }
+                        >
+                          Copy markdown
+                        </DropdownMenuItem>
+                        {/* Absent, not disabled, while the description belongs to
+                            the previous issue: the dialog seeds from it, and a
+                            disabled item drops pointer events so no hint could
+                            reach the viewer to explain it. */}
+                        {isOpen && canEdit && !detailsStale && (
+                          <DropdownMenuItem onClick={openIssueEdit}>
+                            Edit
                           </DropdownMenuItem>
                         )}
-                      <DropdownMenuItem
-                        onClick={() => copyText(issue.body, "Markdown copied")}
-                      >
-                        Copy markdown
-                      </DropdownMenuItem>
-                      {/* Absent, not disabled, while the description belongs to
-                          the previous issue: the dialog seeds from it, and a
-                          disabled item drops pointer events so no hint could
-                          reach the viewer to explain it. */}
-                      {isOpen && canEdit && !detailsStale && (
-                        <DropdownMenuItem onClick={openIssueEdit}>
-                          Edit
-                        </DropdownMenuItem>
-                      )}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                </p>
-                {hasVisibleBody(issue.body) ? (
-                  <Markdown
-                    refs={mentions.refs}
-                    hostedImages={hostedImagesFor(
-                      mentions.refs?.repoPath,
-                      mentions.ghHost,
-                    )}
-                  >
-                    {issue.body}
-                  </Markdown>
-                ) : (
-                  <p className="text-xs text-muted-foreground italic">
-                    No description provided.
+                      </DropdownMenuContent>
+                    </DropdownMenu>
                   </p>
+                  {hasVisibleBody(issue.body) ? (
+                    <Markdown
+                      refs={mentions.refs}
+                      hostedImages={hostedImagesFor(
+                        mentions.refs?.repoPath,
+                        mentions.ghHost,
+                      )}
+                    >
+                      {issue.body}
+                    </Markdown>
+                  ) : (
+                    <p className="text-xs text-muted-foreground italic">
+                      No description provided.
+                    </p>
+                  )}
+                  {canReact && !reactionsReady && (
+                    // The bar's 24px row, until its counts land.
+                    <div aria-hidden className="flex h-6 items-center">
+                      <Skeleton className="h-5 w-12" />
+                    </div>
+                  )}
+                  {canReact && reactionsReady && (
+                    // The counts are a read and stay; only the toggles hold.
+                    <ReactionBar
+                      reactions={reactions.data?.body ?? []}
+                      disabled={detailsPlaceholder}
+                      reason={staleReason}
+                      held={detailsStale}
+                      onToggle={(content, active) =>
+                        toggleReaction(issue.id, content, active)
+                      }
+                    />
+                  )}
+                </div>
+                {canWrite && (
+                  <IssueSubIssues
+                    // Remounts per shown issue like the sidebar: its add/create
+                    // state is local, and a dialog left open across a switch would
+                    // re-point its parent id as the placeholder resolves.
+                    key={shownIdentity}
+                    repoPath={repoPath}
+                    issueId={issue.id}
+                    number={shownNumber}
+                    lens={lens}
+                    reserve={githubRail}
+                    held={hold.holding}
+                    // The writes take the rendered issue's id while the list is
+                    // fetched for `number` — hold them until the two agree. A
+                    // viewer who can't write hears that first instead: their reason
+                    // is the one still true once the switch lands.
+                    disabledReason={writeReason ?? staleReason}
+                  />
                 )}
-                {canReact && !reactionsReady && (
-                  // The bar's 24px row, until its counts land.
-                  <div aria-hidden className="flex h-6 items-center">
-                    <Skeleton className="h-5 w-12" />
-                  </div>
-                )}
-                {canReact && reactionsReady && (
-                  // The counts are a read and stay; only the toggles hold.
-                  <ReactionBar
-                    reactions={reactions.data?.body ?? []}
-                    disabled={detailsPlaceholder}
-                    reason={staleReason}
-                    held={detailsStale}
-                    onToggle={(content, active) =>
-                      toggleReaction(issue.id, content, active)
-                    }
+                {feedReady ? (
+                  <>
+                    {feed.map((e) => e.node)}
+                    {feed.length === 0 && (
+                      <p className="text-xs text-muted-foreground">
+                        No comments yet.
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <ListRowSkeletons
+                    rows={3}
+                    lines={2}
+                    indent={false}
+                    name="the conversation"
                   />
                 )}
               </div>
-              {canWrite && (
-                <IssueSubIssues
-                  // Remounts per shown issue like the sidebar: its add/create
-                  // state is local, and a dialog left open across a switch would
-                  // re-point its parent id as the placeholder resolves.
-                  key={shownIdentity}
-                  repoPath={repoPath}
-                  issueId={issue.id}
-                  number={shownNumber}
-                  lens={lens}
-                  reserve={githubRail}
-                  held={hold.holding}
-                  // The writes take the rendered issue's id while the list is
-                  // fetched for `number` — hold them until the two agree. A
-                  // viewer who can't write hears that first instead: their reason
-                  // is the one still true once the switch lands.
-                  disabledReason={writeReason ?? staleReason}
-                />
-              )}
-              {feedReady ? (
-                <>
-                  {feed.map((e) => e.node)}
-                  {feed.length === 0 && (
-                    <p className="text-xs text-muted-foreground">
-                      No comments yet.
-                    </p>
-                  )}
-                </>
-              ) : (
-                <ListRowSkeletons
-                  rows={3}
-                  lines={2}
-                  indent={false}
-                  name="the conversation"
-                />
-              )}
-            </div>
-          </ConversationScrollArea>
+            </ConversationScrollArea>
+          </div>
+          <IssueSidebar
+            // Remounts the rail per shown issue so its sections' drafts (the
+            // uncontrolled "Add spent" input, the link picker) can't commit
+            // against a new number.
+            key={shownIdentity}
+            repoPath={repoPath}
+            number={shownNumber}
+            issue={issue}
+            canWrite={canWrite}
+            canEditLabels={canEditLabels}
+            canEditAssignees={canEditAssignees}
+            canSetMilestone={canSetMilestone}
+            canSetConfidential={canSetConfidential}
+            canSetDueDate={canSetDueDate}
+            canTrackTime={canTrackTime}
+            canLinkIssues={canLinkIssues}
+            remoteLabel={remoteLabel}
+            lens={lens}
+            // The remount clears the rail's drafts, but `issue` is still the
+            // placeholder through a switch and every picker seeds from it, so they
+            // hold until details are fresh — triage first, since it outlasts the wait.
+            pickerDisabledReason={triageReason ?? staleReason}
+            writeItemReason={writeItemReason}
+            loadingReason={staleReason}
+            reserve={githubRail}
+            held={hold.holding}
+            paletteEnabled={isSelectedIssue && hold.interactive}
+          />
         </div>
-        <IssueSidebar
-          // Remounts the rail per shown issue so its sections' drafts (the
-          // uncontrolled "Add spent" input, the link picker) can't commit
-          // against a new number.
-          key={shownIdentity}
-          repoPath={repoPath}
-          number={shownNumber}
-          issue={issue}
-          canWrite={canWrite}
-          canEditLabels={canEditLabels}
-          canEditAssignees={canEditAssignees}
-          canSetMilestone={canSetMilestone}
-          canSetConfidential={canSetConfidential}
-          canSetDueDate={canSetDueDate}
-          canTrackTime={canTrackTime}
-          canLinkIssues={canLinkIssues}
-          remoteLabel={remoteLabel}
-          lens={lens}
-          // The remount clears the rail's drafts, but `issue` is still the
-          // placeholder through a switch and every picker seeds from it, so they
-          // hold until details are fresh — triage first, since it outlasts the wait.
-          pickerDisabledReason={triageReason ?? staleReason}
-          writeItemReason={writeItemReason}
-          loadingReason={staleReason}
-          reserve={githubRail}
-          held={hold.holding}
-          paletteEnabled={isSelectedIssue && hold.interactive}
-        />
+        {/* Below the thread AND the rail: the conversation is the widest thing on
+            this surface, so the box you write in spans the same width the other
+            conversation surfaces (which have no rail) already get.
+            Comment is allowed after the issue closes too, matching GitHub. On
+            GitLab the composer + close/reopen show, but the GitHub-only
+            close-reason dropdown stays hidden (GitLab has no reasons);
+            Bitbucket has neither, so the whole bar hides. */}
+        {canComment ? (
+          <CommentComposer
+            toastClearance
+            ref={composerRef}
+            ariaLabel="Leave a comment"
+            placeholder="Leave a comment…"
+            value={compose.value}
+            onChange={compose.set}
+            onSubmit={submitComment}
+            mentions={mentions}
+            attachments={attachments}
+            hostedImages={hostedImagesFor(
+              mentions.refs?.repoPath,
+              mentions.ghHost,
+            )}
+            submitLabel="Comment"
+            busy={busy}
+            reason={composerReason}
+            // Close/reopen lead, Comment ends the row where a form's submit is
+            // looked for. Clear is site-rendered rather than the shared `onClear`
+            // one so it sits just left of Comment: the shared Clear is `ml-auto`,
+            // which would put it past the submit button.
+            leadingActions={
+              <>
+                {stateActions}
+                <span className="flex-1" />
+                {compose.value.trim() && (
+                  <DisabledReasonButton
+                    variant="ghost"
+                    size="sm"
+                    disabled={busy}
+                    reason={composerReason}
+                    onClick={() => {
+                      compose.set("");
+                      endDraftAttachments(attachments.draftKey);
+                    }}
+                    title="Discard this draft (e.g. a quote reply)"
+                  >
+                    Clear
+                  </DisabledReasonButton>
+                )}
+              </>
+            }
+          />
+        ) : null}
       </div>
-      {/* Below the thread AND the rail: the conversation is the widest thing on
-          this surface, so the box you write in spans the same width the other
-          conversation surfaces (which have no rail) already get.
-          Comment is allowed after the issue closes too, matching GitHub. On
-          GitLab the composer + close/reopen show, but the GitHub-only
-          close-reason dropdown stays hidden (GitLab has no reasons);
-          Bitbucket has neither, so the whole bar hides. */}
-      {canComment ? (
-        <CommentComposer
-          toastClearance
-          ref={composerRef}
-          ariaLabel="Leave a comment"
-          placeholder="Leave a comment…"
-          value={compose.value}
-          onChange={compose.set}
-          onSubmit={submitComment}
-          mentions={mentions}
-          attachments={attachments}
-          hostedImages={hostedImagesFor(
-            mentions.refs?.repoPath,
-            mentions.ghHost,
-          )}
-          submitLabel="Comment"
-          busy={busy}
-          reason={composerReason}
-          // Close/reopen lead, Comment ends the row where a form's submit is
-          // looked for. Clear is site-rendered rather than the shared `onClear`
-          // one so it sits just left of Comment: the shared Clear is `ml-auto`,
-          // which would put it past the submit button.
-          leadingActions={
-            <>
-              {stateActions}
-              <span className="flex-1" />
-              {compose.value.trim() && (
-                <DisabledReasonButton
-                  variant="ghost"
-                  size="sm"
-                  disabled={busy}
-                  reason={composerReason}
-                  onClick={() => {
-                    compose.set("");
-                    endDraftAttachments(attachments.draftKey);
-                  }}
-                  title="Discard this draft (e.g. a quote reply)"
-                >
-                  Clear
-                </DisabledReasonButton>
-              )}
-            </>
-          }
-        />
-      ) : canChangeState ? (
+      {!canComment && canChangeState ? (
         <div ref={stateBarRef} className="space-y-2 border-t p-3">
           <div className="flex items-center gap-2">{stateActions}</div>
         </div>

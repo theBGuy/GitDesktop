@@ -15,11 +15,17 @@ export function DiffPlaceholder({
   icon?: typeof FileIcon;
   action?: ReactNode;
 }) {
+  // Auto margins center the content while it fits and fall to zero when it
+  // doesn't, so a tall message grows downward instead of over what sits above
+  // (the `safe` alignment keyword would do this, but WKWebView drops it). The
+  // root scrolls what doesn't fit, so a long error keeps its Retry reachable.
   return (
-    <div className="flex h-full min-h-0 flex-col items-center justify-center gap-2 text-muted-foreground">
-      <Icon className="size-8" />
-      <p className="text-xs">{message}</p>
-      {action}
+    <div className="flex h-full min-h-0 flex-col overflow-y-auto text-muted-foreground">
+      <div className="m-auto flex flex-col items-center gap-2">
+        <Icon className="size-8" />
+        <p className="text-xs">{message}</p>
+        {action}
+      </div>
     </div>
   );
 }

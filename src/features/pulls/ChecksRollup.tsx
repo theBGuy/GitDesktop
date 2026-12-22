@@ -20,6 +20,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { landFocus } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { RunDuration } from "@/components/elapsed-time";
 import { LogBlock } from "@/components/LogBlock";
@@ -43,6 +44,7 @@ import {
 } from "@/features/conversations/remote-section-state";
 import { clipTitle } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
+import { focusIsLost } from "@/lib/focus-lost";
 import {
   forgeFeatureReady,
   pendingJobState,
@@ -1261,10 +1263,9 @@ export function ChecksRollup({
     // focus is still unclaimed: restore what the activation would otherwise lose,
     // never override a move made during the await.
     const unclaimed =
-      document.activeElement === document.body ||
-      document.activeElement === rerunButtonRef.current;
+      focusIsLost() || document.activeElement === rerunButtonRef.current;
     if (fromButton && startedIds.length === firableRuns.length && unclaimed)
-      summaryRef.current?.focus();
+      landFocus(summaryRef.current);
   }
 
   async function rerunOneJob(
@@ -1304,10 +1305,8 @@ export function ChecksRollup({
     // handler uses — and only while focus is still unclaimed: restore what the
     // activation would otherwise lose, never override a move the user made
     // during the await.
-    const unclaimed =
-      document.activeElement === document.body ||
-      document.activeElement === buttonEl;
-    if (fromButton && unclaimed) summaryRef.current?.focus();
+    const unclaimed = focusIsLost() || document.activeElement === buttonEl;
+    if (fromButton && unclaimed) landFocus(summaryRef.current);
   }
 
   // The write probe only starts once the offer renders, so its first render has

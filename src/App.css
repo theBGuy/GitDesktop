@@ -4,6 +4,13 @@
 @import "@fontsource-variable/jetbrains-mono";
 
 @custom-variant dark (&:is(.dark *));
+/* Short panes: under a SHORT_PANE_HOST_CLASS host below 40rem tall, drops an inner
+   scroller's cap so the pane scrolls as one, whatever the window size or zoom. */
+@custom-variant short-pane {
+  @container pane (height < 40rem) {
+    @slot;
+  }
+}
 
 @theme inline {
   --font-heading: var(--font-mono);

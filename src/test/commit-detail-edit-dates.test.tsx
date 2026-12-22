@@ -7,7 +7,15 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { CommitDetailView } from "@/features/history/CommitDetailView";
 import {
   AMEND_HOLD_HINT,
@@ -188,6 +196,13 @@ async function editDatesItem(
   return item;
 }
 
+/** Enter on `button`: jsdom never clicks for the keydown, as a browser does for
+ *  one nothing prevented. */
+function pressEnter(button: HTMLElement, repeat: boolean) {
+  if (fireEvent.keyDown(button, { key: "Enter", repeat }))
+    fireEvent.click(button);
+}
+
 describe("CommitDetailView Edit dates…", () => {
   it("on HEAD opens the Edit dates dialog prefilled from the commit", async () => {
     serveHead(HASH);
@@ -309,6 +324,40 @@ describe("CommitDetailView Edit dates…", () => {
     );
   });
 
+  // Control: drop the trigger's onKeyDown; the held Enter opens the menu.
+  it("focused as the dialog closes, Commit actions ignores a held Enter and opens on a fresh key", async () => {
+    serveHead(HASH);
+    useUiStore.setState({ selectedCommitHash: HASH });
+    vi.mocked(gitAmendCommitDates).mockResolvedValue("0123456789".repeat(4));
+    const item = await editDatesItem((i) =>
+      expect(i).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await userEvent.click(item);
+    const field = await screen.findByLabelText("Author date");
+    await userEvent.clear(field);
+    await userEvent.type(field, "2026-01-02 10:00:00 +00:00");
+    await userEvent.click(screen.getByRole("button", { name: /Change dates/ }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Commit actions" }),
+      ).toHaveFocus(),
+    );
+    const trigger = screen.getByRole("button", { name: "Commit actions" });
+    pressEnter(trigger, true);
+    expect(screen.queryByRole("menu")).toBeNull();
+    for (const open of [
+      () => pressEnter(trigger, false),
+      () => userEvent.keyboard(" "),
+      () => userEvent.keyboard("{ArrowDown}"),
+    ]) {
+      await open();
+      expect(await screen.findByRole("menu")).toBeVisible();
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      await waitFor(() => expect(trigger).toHaveFocus());
+    }
+  });
+
   describe("the deferred landing on Commit actions", () => {
     const NEW = "0123456789".repeat(4);
     /** A commit whose details fail: the error arm unmounts the trigger. */
@@ -421,6 +470,37 @@ describe("CommitDetailView Edit dates…", () => {
       expect(
         screen.getByRole("button", { name: "Commit actions" }),
       ).not.toHaveFocus();
+    });
+
+    // Controls: focus the trigger with a plain focus(); red: the preventScroll
+    // read. Do that and drop the trigger's own onKeyDown; red: the held Enter
+    // opens the menu, which either guard alone prevents.
+    it("ignores an Enter still held from the dialog, and opens on a fresh one", async () => {
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const { rerender } = await pendingChange(client);
+      rerender(view(client, GONE));
+      await screen.findByText("Could not load this commit");
+      settle(NEW);
+      await waitFor(() =>
+        expect(useUiStore.getState().selectedCommitHash).toBe(NEW),
+      );
+      (document.activeElement as HTMLElement).blur();
+      const focus = vi.spyOn(HTMLElement.prototype, "focus");
+      onTestFinished(() => focus.mockRestore());
+      rerender(view(client, HASH));
+      const trigger = await screen.findByRole("button", {
+        name: "Commit actions",
+      });
+      expect(trigger).toHaveFocus();
+      pressEnter(trigger, true);
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(
+        focus.mock.calls.filter((_, i) => focus.mock.contexts[i] === trigger),
+      ).toEqual([[{ preventScroll: true }]]);
+      pressEnter(trigger, false);
+      expect(await screen.findByRole("menu")).toBeVisible();
     });
 
     // Control: drop the ref callback's repo check; the other repo's trigger

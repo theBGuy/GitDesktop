@@ -11,6 +11,11 @@ import {
 import { toast } from "sonner";
 import { CommitAuthorAvatar } from "@/components/commit-author-avatar";
 import {
+  ignoreHeldEnter,
+  keepFocusInView,
+  landFocus,
+} from "@/components/confirm-swap-focus";
+import {
   DetailRail,
   DetailRailFilterStatus,
   DetailRailRow,
@@ -67,6 +72,7 @@ import {
   CommitComments,
   CommitLineComposer,
   type DiffSections,
+  landCommentFileJump,
   useCommentPins,
   useCommitCommentsGate,
   useCommitLineAnchors,
@@ -76,7 +82,14 @@ import { isConflictedEntry } from "@/features/repository/bulk-row-targets";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
+import {
+  DETAIL_BODY_MIN_CLASS,
+  DETAIL_SCROLL_CLASS,
+  resetDetailColumn,
+} from "@/lib/detail-column";
 import { presentError } from "@/lib/error-summary";
+import { useFocusHandoff } from "@/lib/focus-handoff";
+import { focusIsLost } from "@/lib/focus-lost";
 import { type CommitParent, headBranchPin } from "@/lib/git/api";
 import { sameDiffContent } from "@/lib/git/diff-content";
 import { splitUnifiedDiff } from "@/lib/git/diff-split";
@@ -183,6 +196,40 @@ const HISTORY_DATES_HOLD_TOAST: Record<HistoryDatesHold, string> = {
   search: "Clear History's search to edit this commit's dates.",
 };
 
+/** A painted commit's identity: its repository and its hash. */
+function paintedCommitKey(
+  repo: string,
+  hash: string | undefined,
+): string | undefined {
+  return hash === undefined ? undefined : JSON.stringify([repo, hash]);
+}
+
+/** A comment's file jump: the repository and commit its comment showed under. */
+interface CommentJump {
+  repo: string;
+  hash: string;
+  path: string;
+}
+
+/** What the view shows: the selected commit, the one painted, the open file. */
+interface JumpView {
+  repo: string;
+  hash: string;
+  rendered: string;
+  path: string | null;
+}
+
+/** A jump lands only while its comment's commit is both painted and selected
+ *  in its repository, on the file it named. */
+function commentJumpShows(owed: CommentJump, now: JumpView): boolean {
+  return (
+    owed.repo === now.repo &&
+    owed.hash === now.hash &&
+    owed.hash === now.rendered &&
+    owed.path === now.path
+  );
+}
+
 /** Unmerged entries with no operation stopped: Edit dates refuses. */
 const selectUnresolved = (s: RepoStatus) => s.entries.some(isConflictedEntry);
 
@@ -198,11 +245,14 @@ export function CommitDetailView({
   repoPath,
   hash,
   filterSurface = "history",
+  landsOnMount = false,
 }: {
   repoPath: string;
   hash: string;
   /** The host pane whose file-filter text this view shares. */
   filterSurface?: FileFilterSurface;
+  /** A drill-in that replaced a list: a mount with focus lost lands it here. */
+  landsOnMount?: boolean;
 }) {
   const details = useCommitDetails(repoPath, hash);
   const files = useCommitFiles(repoPath, hash);
@@ -452,7 +502,7 @@ export function CommitDetailView({
       return;
     }
     landOnActions.current = null;
-    node.focus();
+    landFocus(node);
   };
   const onError = (e: unknown) => toastError(e);
 
@@ -521,23 +571,73 @@ export function CommitDetailView({
     if (document.activeElement === document.body)
       focusHost.current?.focus({ preventScroll: true });
   }, [viewFrame]);
+  // A drill-in (`landsOnMount`) lands lost focus on the host once per mount:
+  // opening it unmounts the row that held focus. The ref, not the deps, keeps
+  // an <Activity> re-show from landing again.
+  const mountLanded = useRef(false);
+  useLayoutEffect(() => {
+    if (mountLanded.current) return;
+    mountLanded.current = true;
+    if (landsOnMount && focusIsLost()) landFocus(focusHost.current);
+  }, [landsOnMount]);
   // True exactly when the early returns below fall through to the content; they
   // keep their own pane comparisons, which the detail-pane retention scan reads.
   const commit = details.data;
-  // The header's subject and body scrollers open each commit at the top. Reset
-  // in place, never by a re-key, so a focused subject keeps focus; only for a
-  // commit other than the last one reset for, since an <Activity> re-show
-  // replays this effect over the same commit.
+  // The column and the header's subject and body scrollers open each commit at
+  // the top. Reset in place, never by a re-key, so a focused subject keeps focus;
+  // only for a commit other than the last one reset for, since an <Activity>
+  // re-show replays this effect over the same commit.
+  const columnRef = useRef<HTMLDivElement | null>(null);
   const subjectRef = useRef<HTMLHeadingElement | null>(null);
   const bodyRef = useRef<HTMLParagraphElement | null>(null);
-  const shownHash = commit?.hash;
-  const resetFor = useRef(shownHash);
+  // The painted commit, repository-qualified: the view outlives a repository
+  // switch, and two worktrees can show one SHA. A placeholder never crosses
+  // repositories, so painted details are always this repository's.
+  const paintedCommit = paintedCommitKey(repoPath, commit?.hash);
+  const resetFor = useRef(paintedCommit);
   useLayoutEffect(() => {
-    if (shownHash === undefined || shownHash === resetFor.current) return;
-    resetFor.current = shownHash;
+    if (paintedCommit === undefined || paintedCommit === resetFor.current)
+      return;
+    resetFor.current = paintedCommit;
     for (const el of [subjectRef.current, bodyRef.current])
       if (el) el.scrollTop = 0;
-  }, [shownHash]);
+    resetDetailColumn(columnRef.current);
+    keepFocusInView(columnRef.current);
+  }, [paintedCommit]);
+  // A comment's file jump lands once its pick commits (`landCommentFileJump`),
+  // and only while the commit its comment belongs to is both painted and
+  // selected, in the repository it was armed in, on the file it named.
+  const fileJump = useFocusHandoff<CommentJump>();
+  const jumpNow: JumpView = {
+    repo: repoPath,
+    hash,
+    rendered: renderedHash,
+    path: effectivePath,
+  };
+  const liveJump = useRef(jumpNow);
+  useLayoutEffect(() => {
+    liveJump.current = jumpNow;
+  });
+  useLayoutEffect(() => {
+    const view = {
+      repo: repoPath,
+      hash,
+      rendered: renderedHash,
+      path: effectivePath,
+    };
+    fileJump.commit(
+      (owed) => commentJumpShows(owed, view),
+      (owed, claim) => {
+        if (!commentJumpShows(owed, liveJump.current)) return;
+        landCommentFileJump(
+          columnRef.current,
+          diffRegion.current,
+          owed.path,
+          claim,
+        );
+      },
+    );
+  }, [repoPath, hash, renderedHash, effectivePath, fileJump]);
   const fileList = files.data;
   const contentArm =
     pane !== "skeleton" &&
@@ -559,6 +659,7 @@ export function CommitDetailView({
         focusHost.current = node;
       }}
       tabIndex={-1}
+      data-focus-rescue=""
       // History's rewritten-row landing treats focus here as an app move.
       data-commit-detail-focus-host=""
       className="flex h-full flex-col outline-none"
@@ -721,8 +822,23 @@ export function CommitDetailView({
   // would silently no-op and snap the diff to the first file. Only honor the jump
   // when the local diff actually has that path; otherwise say so instead.
   const selectFileFromComments = (path: string) => {
-    if (fileList.some((f) => f.path === path)) setSelectedPath(path);
-    else toast.info(`${path} isn't in this commit's local diff`);
+    // The comments, or the list the check below reads, are another commit's.
+    if (stale) return;
+    if (!fileList.some((f) => f.path === path)) {
+      toast.info(`${path} isn't in this commit's local diff`);
+      return;
+    }
+    // The jump carries its comment's commit, since another can be selected
+    // before it lands. The open file commits nothing, so it lands now, under the
+    // same check.
+    const owed = { repo: repoPath, hash: renderedHash, path };
+    if (path === effectivePath) {
+      if (commentJumpShows(owed, liveJump.current))
+        landCommentFileJump(columnRef.current, diffRegion.current, path, true);
+      return;
+    }
+    fileJump.arm(owed);
+    setSelectedPath(path);
   };
   // Arrow keys walk the file list; the diff loads off a deferred path (above),
   // so rapid arrowing never fetches a diff per file passed — only the one
@@ -733,7 +849,12 @@ export function CommitDetailView({
   return shell(
     <>
       <div
-        className="flex min-h-0 flex-1 flex-col"
+        ref={columnRef}
+        tabIndex={-1}
+        // A click on the header's plain text lands here, which History reads
+        // as the shell host's focus.
+        data-commit-detail-focus-host=""
+        className={cn(DETAIL_SCROLL_CLASS, "outline-none")}
         aria-busy={Boolean(staleDim)}
       >
         <header className="flex flex-col gap-1 border-b px-4 py-3">
@@ -845,6 +966,7 @@ export function CommitDetailView({
                 <DropdownMenu onOpenChange={setActionsOpen}>
                   <DropdownMenuTrigger
                     ref={actionsTriggerRef}
+                    onKeyDown={ignoreHeldEnter}
                     render={
                       <Button
                         variant="ghost"
@@ -970,92 +1092,94 @@ export function CommitDetailView({
           onRetry={failed ? retryErrored : undefined}
           className="shrink-0 border-b px-4 py-1.5"
         />
-        <DetailRailRow>
-          <DetailRail
-            ariaLabel="Changed files"
-            className={cn(PLACEHOLDER_FADE, staleDim)}
-            filter={tree.rail}
-          >
-            {/* overflow-hidden contains the list's natural height (vendored Root is
-              `relative`-only) so a long file list can't leak a window scrollbar. */}
-            <ScrollArea className="min-h-0 flex-1 overflow-hidden">
-              <FileRowActions
-                repoPath={repoPath}
-                blameRev={hash}
-                onKeyDown={onFilesKeyDown}
-              >
-                <FileTreeRows
-                  tree={tree}
-                  renderFile={(file, slot) => (
-                    <button
-                      type="button"
-                      data-path={file.path}
-                      aria-current={effectivePath === file.path || undefined}
-                      className={cn(
-                        "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
-                        effectivePath === file.path
-                          ? "bg-accent text-accent-foreground"
-                          : "hover:bg-muted/60",
-                      )}
-                      style={slot.style}
-                      onClick={() => setSelectedPath(file.path)}
-                      onMouseEnter={() =>
-                        hoverPrefetch(() => prefetchFileDiff(hash, file.path))
-                      }
-                    >
-                      <FileRowPath
-                        path={file.path}
-                        tree={slot.tree}
-                        className="flex-1 font-mono"
-                      />
-                      <DiffStat
-                        added={file.added}
-                        deleted={file.deleted}
-                        isBinary={file.isBinary}
-                        binaryKind={file.binaryKind}
-                      />
-                    </button>
-                  )}
-                />
-              </FileRowActions>
-            </ScrollArea>
-          </DetailRail>
-          <main
-            ref={diffRegion}
-            aria-busy={diffBusy}
-            className={cn("min-w-0 flex-1", PLACEHOLDER_FADE, diffDim)}
-            // Move as well as enter: a pointer resting here while the commit
-            // changes must still arm the new one before it reaches a line.
-            onPointerEnter={armDiff}
-            onPointerMove={armDiff}
-            onFocusCapture={armDiff}
-          >
-            <FileSlots slots={diffSlots} target={diffTarget}>
-              {(view) =>
-                view.kind === "file" ? (
-                  <CommitFileDiffSlot
-                    repoPath={repoPath}
-                    hash={hash}
-                    renderedHash={renderedHash}
-                    path={view.file}
-                    enabled={diffEnabledFor(view.file)}
-                    stale={stale}
-                    comments={comments.data}
-                    commentsReady={commentsReady}
-                    mayPaintRendered={anchorsMatchDiff}
-                    pinned={pins.pinned}
-                    commentRefs={commentRefs}
-                    providerKey={providerKey}
-                    commentPatch={commentPatch}
-                    reportRead={diffSlots.reportRead}
+        <div className={cn("flex min-w-0 flex-col", DETAIL_BODY_MIN_CLASS)}>
+          <DetailRailRow>
+            <DetailRail
+              ariaLabel="Changed files"
+              className={cn(PLACEHOLDER_FADE, staleDim)}
+              filter={tree.rail}
+            >
+              {/* overflow-hidden contains the list's natural height (vendored Root is
+                `relative`-only) so a long file list can't leak a window scrollbar. */}
+              <ScrollArea className="min-h-0 flex-1 overflow-hidden">
+                <FileRowActions
+                  repoPath={repoPath}
+                  blameRev={hash}
+                  onKeyDown={onFilesKeyDown}
+                >
+                  <FileTreeRows
+                    tree={tree}
+                    renderFile={(file, slot) => (
+                      <button
+                        type="button"
+                        data-path={file.path}
+                        aria-current={effectivePath === file.path || undefined}
+                        className={cn(
+                          "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
+                          effectivePath === file.path
+                            ? "bg-accent text-accent-foreground"
+                            : "hover:bg-muted/60",
+                        )}
+                        style={slot.style}
+                        onClick={() => setSelectedPath(file.path)}
+                        onMouseEnter={() =>
+                          hoverPrefetch(() => prefetchFileDiff(hash, file.path))
+                        }
+                      >
+                        <FileRowPath
+                          path={file.path}
+                          tree={slot.tree}
+                          className="flex-1 font-mono"
+                        />
+                        <DiffStat
+                          added={file.added}
+                          deleted={file.deleted}
+                          isBinary={file.isBinary}
+                          binaryKind={file.binaryKind}
+                        />
+                      </button>
+                    )}
                   />
-                ) : (
-                  <DiffPlaceholder message="Select a file to see its changes" />
-                )
-              }
-            </FileSlots>
-          </main>
-        </DetailRailRow>
+                </FileRowActions>
+              </ScrollArea>
+            </DetailRail>
+            <main
+              ref={diffRegion}
+              aria-busy={diffBusy}
+              className={cn("min-w-0 flex-1", PLACEHOLDER_FADE, diffDim)}
+              // Move as well as enter: a pointer resting here while the commit
+              // changes must still arm the new one before it reaches a line.
+              onPointerEnter={armDiff}
+              onPointerMove={armDiff}
+              onFocusCapture={armDiff}
+            >
+              <FileSlots slots={diffSlots} target={diffTarget}>
+                {(view) =>
+                  view.kind === "file" ? (
+                    <CommitFileDiffSlot
+                      repoPath={repoPath}
+                      hash={hash}
+                      renderedHash={renderedHash}
+                      path={view.file}
+                      enabled={diffEnabledFor(view.file)}
+                      stale={stale}
+                      comments={comments.data}
+                      commentsReady={commentsReady}
+                      mayPaintRendered={anchorsMatchDiff}
+                      pinned={pins.pinned}
+                      commentRefs={commentRefs}
+                      providerKey={providerKey}
+                      commentPatch={commentPatch}
+                      reportRead={diffSlots.reportRead}
+                    />
+                  ) : (
+                    <DiffPlaceholder message="Select a file to see its changes" />
+                  )
+                }
+              </FileSlots>
+            </main>
+          </DetailRailRow>
+        </div>
 
         {/* Mounted for every commit, rendering only where comments are supported:
           arrowing through history must not tear down its per-commit drafts. */}
@@ -1076,6 +1200,7 @@ export function CommitDetailView({
           onSelectFile={selectFileFromComments}
           lens="origin"
           stale={stale}
+          hostScrolls
         />
 
         <AmendForcePushDialog {...forcePushDialog} />
@@ -1253,6 +1378,7 @@ function CommitFileDiffSlot({
       renderAnchor={renderAnchor}
       lineWidget={lineWidget}
       paintsOtherCommit={!paintsRendered}
+      revealInScrollHost
     />
   );
 }

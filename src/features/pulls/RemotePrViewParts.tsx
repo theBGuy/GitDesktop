@@ -728,6 +728,9 @@ function PrFileDiffSlot({
   return (
     <div ref={setDiffRoot} className="contents">
       <DiffContent
+        // The view's detail column is the first scroller above this pane, so a
+        // find match below the column's fold reveals through it.
+        revealInScrollHost
         filePath={path}
         data={view.data}
         isPending={pending}
@@ -865,9 +868,9 @@ export function MrTimeTracking({
   number: number;
   /** Whether the MR is open — only then are the editing controls offered. */
   open: boolean;
-  /** Set when the viewer lacks the access these edits need: the estimate and
-   *  spent controls disable, with this text as their hint. The summary is a
-   *  read and stays live. */
+  /** Set when the viewer lacks the access these edits need, or while the view
+   *  still paints another MR: the estimate and spent controls disable, with this
+   *  text as their hint. The summary is a read and stays live. */
   disabledReason?: string;
   /** The view is holding this MR while another loads behind it. The view's
    *  `inert` can't reach the portaled popover, so this shuts it, and the writes
@@ -879,6 +882,9 @@ export function MrTimeTracking({
   const addSpent = useAddMrSpentTime(repoPath);
   const [popoverOpen, setPopoverOpen] = useState(false);
   if (held && popoverOpen) setPopoverOpen(false);
+  // The writes refuse on their own, never resting on the fields being disabled:
+  // over another MR's details only the reason is set, not `held`.
+  const writesHeld = held || !!disabledReason;
 
   const data = stats.data;
   const humanEstimate = data?.humanTimeEstimate ?? "";
@@ -941,10 +947,10 @@ export function MrTimeTracking({
             disabledReason={disabledReason}
             idPrefix="mr"
             onSetEstimate={(duration) => {
-              if (!held) setEstimate.mutate({ number, duration });
+              if (!writesHeld) setEstimate.mutate({ number, duration });
             }}
             onAddSpent={(duration) => {
-              if (!held) addSpent.mutate({ number, duration });
+              if (!writesHeld) addSpent.mutate({ number, duration });
             }}
           />
         )}

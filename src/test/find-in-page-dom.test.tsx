@@ -4,7 +4,11 @@ import {
   collectText,
   hasSearchableProse,
   inView,
+  outermostScrollHostOrPane,
+  revealRangeBeside,
+  scrollHostsOf,
   searchProse,
+  wholeInView,
 } from "@/features/find/find-dom";
 import { findMatches } from "@/features/find/find-text";
 
@@ -524,5 +528,119 @@ describe("inView", () => {
     document.body.append(host);
     onTestFinished(() => host.remove());
     expect(inView(target)).toBe(true);
+  });
+});
+
+/** jsdom has no layout for ranges: every one is drawn at `rect()`. */
+function drawRanges(rect: () => DOMRect) {
+  Range.prototype.getBoundingClientRect = rect;
+  onTestFinished(() => {
+    Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+  });
+}
+
+describe("wholeInView of a range", () => {
+  it("is cut by the element holding the range, allowing a pixel per edge", () => {
+    const root = rootWith("some text");
+    root.style.overflowY = "auto";
+    Object.defineProperty(root, "clientHeight", { value: 100 });
+    root.getBoundingClientRect = () => new DOMRect(0, 12, 200, 100);
+    const range = document.createRange();
+    range.selectNodeContents(root.firstChild as Text);
+    let top = 92;
+    drawRanges(() => new DOMRect(0, top, 30, 20));
+    expect(wholeInView(range)).toBe(true);
+    top = 93;
+    expect(wholeInView(range)).toBe(true);
+    top = 94;
+    expect(wholeInView(range)).toBe(false);
+  });
+});
+
+describe("revealRangeBeside", () => {
+  /** A 100 x 100 px column scrolling 1000 x 1000 px, a 20 px row at (0, 0) of
+   *  its content and a range at (`x`, `y`), started where only the range shows. */
+  function column(x: number, y: number) {
+    const host = rootWith("<div></div><p>match</p>");
+    const [row, p] = Array.from(host.children) as HTMLElement[];
+    host.style.overflowX = "auto";
+    host.style.overflowY = "auto";
+    Object.defineProperties(host, {
+      clientHeight: { value: 100 },
+      clientWidth: { value: 100 },
+      scrollHeight: { value: 1000 },
+      scrollWidth: { value: 1000 },
+    });
+    const at = (left: number, top: number, width: number) =>
+      new DOMRect(left - host.scrollLeft, top - host.scrollTop, width, 20);
+    host.getBoundingClientRect = () => new DOMRect(0, 0, 100, 100);
+    row.getBoundingClientRect = () => at(0, 0, 50);
+    drawRanges(() => at(x, y, 30));
+    host.scrollLeft = 150;
+    host.scrollTop = 60;
+    const range = document.createRange();
+    range.selectNodeContents(p);
+    revealRangeBeside(range, row, host);
+    return [host.scrollLeft, host.scrollTop];
+  }
+
+  it("keeps the move that shows both whole", () => {
+    expect(column(60, 70)).toEqual([0, 0]);
+  });
+
+  // Control: restore one axis only; red: the other's offset.
+  it("puts both axes back when the two can't show together", () => {
+    expect(column(200, 130)).toEqual([150, 60]);
+  });
+
+  it("moves nothing where ranges have no layout", () => {
+    const host = rootWith("<div></div><p>match</p>");
+    const range = document.createRange();
+    range.selectNodeContents(host.lastElementChild as Element);
+    host.style.overflowY = "auto";
+    Object.defineProperty(host, "scrollHeight", { value: 1000 });
+    const row = host.firstElementChild as HTMLElement;
+    row.getBoundingClientRect = () => new DOMRect(0, 300, 50, 20);
+    revealRangeBeside(range, row, host);
+    expect(host.scrollTop).toBe(0);
+  });
+});
+
+describe("the scroll hosts above a pane", () => {
+  /** Nested divs, outermost first, each with the given vertical overflow
+   *  (empty for none), and a pane inside the innermost. */
+  function nest(...overflows: string[]) {
+    const els = overflows.map((overflow) => {
+      const el = document.createElement("div");
+      if (overflow) el.style.overflowY = overflow;
+      return el;
+    });
+    els.reduce((outer, inner) => {
+      outer.append(inner);
+      return inner;
+    });
+    const pane = document.createElement("div");
+    els[els.length - 1].append(pane);
+    document.body.append(els[0]);
+    onTestFinished(() => els[0].remove());
+    return { els, pane };
+  }
+
+  it("resolves the outermost of two scrolling ancestors, listing them nearest first", () => {
+    const { els, pane } = nest("auto", "", "scroll");
+    expect(outermostScrollHostOrPane(pane)).toBe(els[0]);
+    expect(scrollHostsOf(pane)).toEqual([els[2], els[0]]);
+  });
+
+  it("falls back to the pane when nothing above it scrolls", () => {
+    const { pane } = nest("", "");
+    expect(outermostScrollHostOrPane(pane)).toBe(pane);
+    expect(scrollHostsOf(pane)).toEqual([]);
+  });
+
+  it("ignores a clipping ancestor that doesn't scroll, as the app root is", () => {
+    const { els, pane } = nest("clip", "hidden", "auto");
+    expect(outermostScrollHostOrPane(pane)).toBe(els[2]);
+    expect(scrollHostsOf(pane)).toEqual([els[2]]);
   });
 });
