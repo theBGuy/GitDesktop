@@ -81,14 +81,14 @@ export function LineStageHint({
     >
       {/* A silent landing spot for focus when More's trigger goes hidden.
           The strip follows the pane's width alone: a widen collapses the
-          condensed line (out of flow, zero size, invisible, never
-          display:none, so More still anchors its popup) and closes More at
-          that resize, never under a later press. */}
+          condensed line (zero size, invisible, never display:none, so More
+          still anchors its popup) and closes More at that resize, never under
+          a later press. */}
       <span ref={controlsRef} tabIndex={-1} className="block outline-none">
         <span className="@max-[28rem]/staging-pane:hidden">{full}</span>
         <span
           ref={wrapRef}
-          className="invisible absolute flex size-0 min-w-0 flex-1 items-center gap-2 overflow-hidden @max-[28rem]/staging-pane:visible @max-[28rem]/staging-pane:static @max-[28rem]/staging-pane:size-auto @max-[28rem]/staging-pane:overflow-visible"
+          className="invisible flex size-0 min-w-0 flex-1 items-center gap-2 overflow-hidden @max-[28rem]/staging-pane:visible @max-[28rem]/staging-pane:size-auto @max-[28rem]/staging-pane:overflow-visible"
         >
           <span className="min-w-0 flex-1 truncate">
             Drag line numbers to select lines to {verb}.

@@ -1,8 +1,19 @@
 import { act } from "@testing-library/react";
 import { expect } from "vitest";
 
-/** A hidden trigger wrapper's classes: out of flow, zero size, invisible. */
-export const COLLAPSED = ["invisible", "absolute", "size-0", "overflow-hidden"];
+/** A hidden trigger wrapper's classes: zero size and invisible, still in flow. */
+export const COLLAPSED = ["invisible", "size-0", "overflow-hidden"];
+
+/** Fails when `el` leaves the flow at any width: WebKit on macOS keeps the
+ *  parent's old width once a container query puts such an element back. */
+export function expectStaysInFlow(el: Element) {
+  const moves = Array.from(el.classList).filter((c) =>
+    /^(absolute|fixed|static|sr-only|not-sr-only)$/.test(
+      c.split(":").at(-1) ?? c,
+    ),
+  );
+  expect(moves).toEqual([]);
+}
 
 /** Transition utilities whose property list leaves out `visibility`. */
 const VISIBILITY_FREE_TRANSITIONS = new Set([

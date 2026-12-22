@@ -3653,15 +3653,18 @@ export function DiffContent({
             {/* The only variable-width control here (its label follows the
                 language name), so it's the one that goes under @md — leaving
                 the row a fixed floor. It follows the width alone: a narrowing
-                collapses it (out of flow, zero size, invisible) and closes its
-                popup at that resize. Never display:none: Base UI anchors to
-                the trigger, and a display:none one puts the popup at 0,0, as a
-                palette open below @md would.
+                collapses it (zero size, invisible, its margin taking back the
+                row's gap) and closes its popup at that resize. Never
+                display:none: Base UI anchors to the trigger, and a
+                display:none one puts the popup at 0,0, as a palette open below
+                @md would. Never `absolute` either: WebKit on macOS keeps the
+                cluster's old width when a container query puts it back in
+                flow.
                 `empty:hidden` keeps the row's gap off an extensionless file,
                 where the picker renders nothing. */}
             <span
               ref={langWrapRef}
-              className="invisible absolute flex size-0 overflow-hidden empty:hidden @md/diff-pane:visible @md/diff-pane:static @md/diff-pane:size-auto @md/diff-pane:overflow-visible"
+              className="invisible -me-1.5 flex size-0 overflow-hidden empty:hidden @md/diff-pane:visible @md/diff-pane:me-0 @md/diff-pane:size-auto @md/diff-pane:overflow-visible"
             >
               <DiffLanguagePicker
                 filePath={filePath}

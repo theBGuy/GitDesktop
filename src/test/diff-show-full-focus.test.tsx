@@ -29,6 +29,7 @@ import { settingsKeys } from "@/lib/settings/queries";
 import { stubCanvas } from "./canvas-stub";
 import {
   COLLAPSED,
+  expectStaysInFlow,
   FOCUSABLE,
   laidOutWrap,
   RecordingResizeObserver,
@@ -414,11 +415,14 @@ describe("the diff pane's language picker at a narrowing", () => {
     expect(wrap).toHaveClass(
       ...COLLAPSED,
       "@md/diff-pane:visible",
-      "@md/diff-pane:static",
       "@md/diff-pane:size-auto",
       "@md/diff-pane:overflow-visible",
     );
     expect(wrap).not.toHaveClass("hidden");
+    expectStaysInFlow(wrap);
+    // In flow, the collapsed wrapper takes back the cluster's gap-1.5.
+    expect(wrap.closest('[tabindex="-1"]')).toHaveClass("gap-1.5");
+    expect(wrap).toHaveClass("-me-1.5", "@md/diff-pane:me-0");
   });
 
   it("keeps the collapsed wrapper and its controls off any visibility transition", async () => {

@@ -27,7 +27,7 @@ function knownPopup(
   return seen.current;
 }
 
-/** Whether the query hides the wrapper: collapsed (out of flow, zero size,
+/** Whether the query hides the wrapper: collapsed (zero size,
  *  `visibility: hidden`, so its trigger still anchors a popup) or, for an
  *  ancestor's `display: none`, not laid out at all. */
 function isHidden(wrap: HTMLElement): boolean {
@@ -98,10 +98,12 @@ function landLostFocusNextFrame(
  * trigger, and keeps focus out of the hidden part.
  *
  * The query hides the wrapper by collapsing it, never with `display: none`:
- * out of flow, zero size and `visibility: hidden`, so its trigger leaves the
- * tab order and the accessibility tree but stays a valid anchor, and a popup
- * opened or closing against it stays at the wrapper's static position (a
- * display:none trigger would put it at the window's corner).
+ * zero size and `visibility: hidden`, so its trigger leaves the tab order and
+ * the accessibility tree but stays a valid anchor, and a popup opened or
+ * closing against it stays at the wrapper's place (a display:none trigger
+ * would put it at the window's corner). The wrapper stays in flow, a negative
+ * margin taking back any flex gap: a query that also moved it out of flow left
+ * WebKit on macOS laying its parent out at the old width once it returned.
  *
  * Attach `wrapRef` to that wrapper and `controlsRef` to a `tabIndex={-1}`
  * neighbour that survives; pass the popover's controlled `open` and a

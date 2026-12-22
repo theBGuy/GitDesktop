@@ -34,6 +34,7 @@ import { useUiStore } from "@/lib/stores/ui";
 import { stubCanvas } from "./canvas-stub";
 import {
   COLLAPSED,
+  expectStaysInFlow,
   FOCUSABLE,
   laidOutWrap,
   RecordingResizeObserver,
@@ -166,10 +167,10 @@ describe("line-staging hint in a narrow pane", () => {
     expect(condensed).toHaveClass(...COLLAPSED);
     expect(condensed).toHaveClass(
       "@max-[28rem]/staging-pane:visible",
-      "@max-[28rem]/staging-pane:static",
       "@max-[28rem]/staging-pane:size-auto",
     );
     expect(condensed).not.toHaveClass("hidden");
+    expectStaysInFlow(condensed);
     expect(
       screen.getByText("Drag line numbers to select lines to stage."),
     ).toBeTruthy();
@@ -463,11 +464,14 @@ describe("a resize that hides a popover's trigger", () => {
     expect(wrap).toHaveClass(
       ...COLLAPSED,
       "@md/staging-pane:visible",
-      "@md/staging-pane:static",
       "@md/staging-pane:size-auto",
       "@md/staging-pane:overflow-visible",
     );
     expect(wrap).not.toHaveClass("hidden");
+    expectStaysInFlow(wrap);
+    // In flow, the collapsed wrapper takes back the cluster's gap-1.5.
+    expect(landing).toHaveClass("gap-1.5");
+    expect(wrap).toHaveClass("-me-1.5", "@md/staging-pane:me-0");
     const narrow = laidOutWrap(wrap);
     const trigger = within(wrap).getByRole("button");
     await user.click(trigger);

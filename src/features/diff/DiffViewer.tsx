@@ -1532,15 +1532,18 @@ function WorkingTreeDiff({
                       picker is this row's only variable-width control (its
                       label follows the language name), so it goes under @md to
                       give the row a fixed floor. It follows the width alone: a
-                      narrowing collapses it (out of flow, zero size, invisible)
-                      and closes its popup at that resize. Never display:none:
-                      Base UI anchors to the trigger, and a display:none one
-                      puts the popup at 0,0, as a palette open below @md would.
+                      narrowing collapses it (zero size, invisible, its margin
+                      taking back the row's gap) and closes its popup at that
+                      resize. Never display:none: Base UI anchors to the
+                      trigger, and a display:none one puts the popup at 0,0, as
+                      a palette open below @md would. Never `absolute` either:
+                      WebKit on macOS keeps the cluster's old width when a
+                      container query puts it back in flow.
                       `empty:hidden` keeps the row's gap off an extensionless
                       file. */}
                   <span
                     ref={langWrapRef}
-                    className="invisible absolute flex size-0 overflow-hidden empty:hidden @md/staging-pane:visible @md/staging-pane:static @md/staging-pane:size-auto @md/staging-pane:overflow-visible"
+                    className="invisible -me-1.5 flex size-0 overflow-hidden empty:hidden @md/staging-pane:visible @md/staging-pane:me-0 @md/staging-pane:size-auto @md/staging-pane:overflow-visible"
                   >
                     <DiffLanguagePicker
                       filePath={file.path}
