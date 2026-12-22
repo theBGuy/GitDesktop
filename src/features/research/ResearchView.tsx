@@ -401,8 +401,8 @@ function UserMessage({
 }
 
 /** One completed earlier turn of the session: its follow-up prompt (turn 1 has
- *  none — its topic is the header) + the agent's transcript (live segments when
- *  in-memory, the saved prose after a reload). */
+ *  none — its topic is the header) + the agent's transcript, or its prose when the
+ *  turn was saved without segments. */
 function ResearchHistoryTurnView({
   turn,
   baseDir,
@@ -422,6 +422,7 @@ function ResearchHistoryTurnView({
           segments={turn.segments}
           baseDir={baseDir}
           fileLinks={false}
+          hideFolders
         />
       ) : turn.text ? (
         <Markdown>{turn.text}</Markdown>
@@ -625,10 +626,11 @@ function ResearchResult({ run }: { run: ResearchRun }) {
                 segments={run.segments}
                 baseDir={run.repoPath}
                 fileLinks={false}
+                hideFolders
                 streaming={generating}
               />
             ) : text ? (
-              // Reloaded run (segments are in-memory) — render the saved report.
+              // A run saved without segments has only its prose.
               <Markdown streaming={generating}>{text}</Markdown>
             ) : (
               <p className="text-xs text-muted-foreground">Starting…</p>

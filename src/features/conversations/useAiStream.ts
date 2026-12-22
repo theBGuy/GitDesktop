@@ -8,7 +8,8 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { createAiClient, MissingApiKeyError } from "@/lib/ai/client";
-import { withoutLocalFileLinks } from "@/lib/ai/local-file-links";
+import { createLocalLinkCleaner } from "@/lib/ai/local-file-links";
+import { ownFolders } from "@/lib/ai/own-folders";
 import { normPath } from "@/lib/git/path";
 import { loadSettings } from "@/lib/settings/api";
 import { repoNameFromPath } from "@/lib/stores/notifications";
@@ -26,7 +27,7 @@ export interface AiStreamRequest {
   system: string;
   prompt: string;
   /** The output is file content or data, so nothing in it is rewritten; omitted, it
-   *  is prose and loses its links to local files. */
+   *  is prose and loses its links to local files and the user's own folders. */
   verbatim?: boolean;
 }
 
@@ -73,8 +74,10 @@ export function useAiStream(repoPath: string) {
         const client = await createAiClient(settings.ai);
         let buffer = "";
         // The whole buffer each time: a link can be split across chunks.
-        const cleaned = () =>
-          request.verbatim ? buffer : withoutLocalFileLinks(buffer);
+        const clean = request.verbatim
+          ? null
+          : createLocalLinkCleaner(ownFolders(repoPath));
+        const cleaned = () => clean?.(buffer) ?? buffer;
         for await (const chunk of client.stream({
           system: request.system,
           prompt: request.prompt,

@@ -20,7 +20,11 @@ import {
   READS_REPO_BY_PATH,
   WEB_PAGE_READS,
 } from "@/lib/ai/agent-capabilities";
-import { withoutLocalFileLinks } from "@/lib/ai/local-file-links";
+import {
+  createLocalLinkCleaner,
+  withoutLocalFileLinks,
+} from "@/lib/ai/local-file-links";
+import { ownFolders } from "@/lib/ai/own-folders";
 import {
   buildResearchDistillPrompt,
   buildResearchFollowUp,
@@ -243,15 +247,19 @@ function slugify(title: string): string {
   );
 }
 
-/** Drop any pre-report narration and links to local files: the fallback for a turn
- *  with no parsed report (stopped, failed or reloaded), and the distilled brief. */
-function cleanReportText(text: string): string {
+/** Drop any pre-report narration, links to local files and the user's own folders:
+ *  the fallback for a turn with no parsed report (stopped, failed or reloaded), and
+ *  the distilled brief. `repoPath` is the run's. */
+function cleanReportText(text: string, repoPath: string): string {
   const t = text
     .replace(/^\s*```[a-z]*\n?/i, "")
     .replace(/```\s*$/g, "")
     .trim();
   const at = t.search(/^#{1,6}\s+\S/m);
-  return withoutLocalFileLinks(at > 0 ? t.slice(at).trim() : t);
+  return withoutLocalFileLinks(
+    at > 0 ? t.slice(at).trim() : t,
+    ownFolders(repoPath),
+  );
 }
 
 /**
@@ -261,7 +269,7 @@ function cleanReportText(text: string): string {
  */
 export function assembleSessionReport(run: ResearchRun): string {
   const reportOf = (text: string, report: ResearchReport | null) =>
-    report?.report ?? cleanReportText(text);
+    report?.report ?? cleanReportText(text, run.repoPath);
   const current = reportOf(run.text, run.report);
   const history = run.history ?? [];
   if (history.length === 0) return current;
@@ -410,6 +418,8 @@ export const useResearchStore = create<ResearchState>((set, get) => {
     };
     let finalText = "";
     let errored = false;
+    const folders = ownFolders(run0.repoPath);
+    const clean = createLocalLinkCleaner(folders);
     // Set by a reset/re-key notice: this run's next `nativeSession` replaces the
     // stored id. Run-local on purpose: a failed reset turn must not leave it armed
     // for the next run, and another run's notice must never arm this one.
@@ -481,7 +491,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
             finalText += ev.text;
             const cur = get().runs.find((r) => r.id === id);
             patch(id, {
-              text: withoutLocalFileLinks(finalText),
+              text: clean(finalText),
               segments: appendTranscriptText(cur?.segments ?? [], ev.text),
               status: "",
             });
@@ -532,7 +542,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
               finalText = ev.partialText;
               const cur = get().runs.find((r) => r.id === id);
               patch(id, {
-                text: withoutLocalFileLinks(finalText),
+                text: clean(finalText),
                 segments: ensureTranscriptText(cur?.segments ?? [], finalText),
               });
             }
@@ -555,8 +565,8 @@ export const useResearchStore = create<ResearchState>((set, get) => {
     const parsed = extractResearchReport(finalText);
     // Cleaned after the parse, which unwraps a fence around the whole answer: links
     // inside a fence are code, and left alone.
-    const title = withoutLocalFileLinks(parsed.title);
-    const report = withoutLocalFileLinks(parsed.report);
+    const title = withoutLocalFileLinks(parsed.title, folders);
+    const report = withoutLocalFileLinks(parsed.report, folders);
     if (!report.trim()) {
       patch(id, {
         generating: false,
@@ -827,7 +837,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       if (wasSuperseded || errored || result === null) return null;
       // Defensively strip a leading fence / pre-heading narration (cleanReportText
       // returns the text unchanged when there's no heading — the brief has no H1).
-      const brief = cleanReportText(finalText);
+      const brief = cleanReportText(finalText, run0.repoPath);
       return brief.trim() ? brief : null;
     },
 

@@ -235,9 +235,15 @@ const inTab = (shown: boolean, child: ReactNode) =>
     children: child,
   });
 
-function HostedHarness({ onText }: { onText: (message: string) => void }) {
+function HostedHarness({
+  onText,
+  repoPath = "/repo",
+}: {
+  onText: (message: string) => void;
+  repoPath?: string;
+}) {
   const { generate, generating, hostRef } = useGenerateSquashMessage(
-    "/repo",
+    repoPath,
     onText,
   );
   return (
@@ -274,6 +280,19 @@ describe("squash message generation through a tab hide", () => {
     );
     expect(signals[0].aborted).toBe(false);
     expect(toastErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it("shortens the repository's folder in the message", async () => {
+    const repoPath = "C:/work/app";
+    useUiStore.setState({ repoPath });
+    const onText = vi.fn();
+    render(inTab(true, <HostedHarness onText={onText} repoPath={repoPath} />));
+    await userEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(feeds).toHaveLength(1));
+    await act(async () => feeds[0].push("Fix C:/work/app/src/a.ts in `C:/wo"));
+    await act(async () => feeds[0].push("rk/app`"));
+    await act(async () => feeds[0].end());
+    expect(onText).toHaveBeenLastCalledWith("Fix src/a.ts in `app`");
   });
 
   it("stops when the shown host unmounts", async () => {

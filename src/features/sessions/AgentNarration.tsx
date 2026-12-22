@@ -96,6 +96,8 @@ function isFilePath(raw: string): boolean {
   if (!t || t.length > 200 || /\s/.test(t) || t.includes("://")) return false;
   const core = filePathOf(t);
   if (!core || core.startsWith("-")) return false;
+  // A click opens the path below `baseDir`, where a home path has no file.
+  if (/^~[\\/]/.test(core)) return false;
   if (core.includes("/")) return true;
   const dot = core.lastIndexOf(".");
   if (dot <= 0) return false;

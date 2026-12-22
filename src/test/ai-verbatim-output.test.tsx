@@ -14,7 +14,12 @@ import { useAnalyzeScript } from "@/features/scripts/useAnalyzeScript";
 import { useGenerateScript } from "@/features/scripts/useGenerateScript";
 import { type ReviewEvent, runAgentReview } from "@/lib/ai/agent";
 import { aiExcludePatterns } from "@/lib/ai/ignore";
-import { getSecret, readRepoInstructions } from "@/lib/git/api";
+import { runCliStream } from "@/lib/ai/stream";
+import {
+  getSecret,
+  gitReviewWorktree,
+  readRepoInstructions,
+} from "@/lib/git/api";
 import {
   type ConflictSides,
   conflictSides,
@@ -43,6 +48,9 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   getSecret: vi.fn(),
   readRepoInstructions: vi.fn(),
+  gitFetchObjects: vi.fn(async () => undefined),
+  gitReviewWorktree: vi.fn(),
+  gitRemoveWorktree: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/git/conflict", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/conflict")>()),
@@ -186,5 +194,72 @@ describe("a prose generation loses its links to local files", () => {
     );
     expect(onChunk).toHaveBeenLastCalledWith("Fix src/a.ts:5.");
     expect(text).toBe("Fix src/a.ts:5.");
+  });
+
+  it("and the path of the repository it runs for", async () => {
+    streamOf("Fix `C:/repos/de", "mo/src/a.ts` in C:/repos/demo.");
+    useUiStore.setState({ repoPath: "C:/repos/other" });
+    const { result } = renderHook(() => useAiStream(REPO));
+    const text = await act(() =>
+      result.current.run(async () => ({ system: "", prompt: "p" })),
+    );
+    expect(text).toBe("Fix `src/a.ts` in demo.");
+  });
+});
+
+describe("a CLI run's texts and thoughts", () => {
+  const LINK = "[a](C:/Users/me/a.ts#L5)";
+  it.each([
+    ["lose their local links", false, "a:5"],
+    ["stay raw when verbatim", true, LINK],
+  ])("%s", async (_, verbatim, shown) => {
+    vi.mocked(runAgentReview).mockImplementation(async (args) => {
+      args.onEvent({ kind: "delta", text: `Reading ${LINK}\n\n` });
+      args.onEvent({ kind: "delta", text: `See ${LINK}` });
+      const done: ReviewEvent = {
+        kind: "done",
+        text: `See ${LINK}`,
+        isError: false,
+        costUsd: null,
+      };
+      args.onEvent(done);
+      return done;
+    });
+    const setText = vi.fn();
+    const onThoughts = vi.fn();
+    await runCliStream({
+      ai: SETTINGS.reviewAi,
+      system: "",
+      prompt: "p",
+      repoPath: REPO,
+      setText,
+      setStatus: vi.fn(),
+      registerId: vi.fn(),
+      onThoughts,
+      verbatim,
+    });
+    expect(setText.mock.calls.map(([text]) => text)).toEqual([
+      `Reading ${shown}\n\n`,
+      `Reading ${shown}\n\nSee ${shown}`,
+      `See ${shown}`,
+    ]);
+    expect(onThoughts).toHaveBeenCalledExactlyOnceWith(`Reading ${shown}`);
+  });
+
+  it("lose the repository's folder and the review worktree's", async () => {
+    vi.mocked(gitReviewWorktree).mockResolvedValue("D:/reviews/wt-1");
+    answerWith("See D:/reviews/wt-1/src/a.ts:5 and C:\\repos\\demo\\b.ts.");
+    const setText = vi.fn();
+    await runCliStream({
+      ai: { ...SETTINGS.reviewAi, cliRepoAware: true },
+      system: "",
+      prompt: "p",
+      repoPath: REPO,
+      headSha: "0123456789abcdef0123456789abcdef01234567",
+      setText,
+      setStatus: vi.fn(),
+      registerId: vi.fn(),
+    });
+    expect(setText).toHaveBeenLastCalledWith("See src/a.ts:5 and b.ts.");
   });
 });

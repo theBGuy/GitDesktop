@@ -1,0 +1,254 @@
+import { homeDir } from "@tauri-apps/api/path";
+import { cleanup } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PlanView } from "@/features/plan/PlanView";
+import { type PlanRun, usePlanStore } from "@/features/plan/store";
+import { ResearchView } from "@/features/research/ResearchView";
+import { type ResearchRun, useResearchStore } from "@/features/research/store";
+import { AgentTranscript } from "@/features/sessions/AgentTranscript";
+import type { TranscriptSegment } from "@/lib/ai/agent";
+import { loadHomeFolder } from "@/lib/ai/own-folders";
+import { loadSettings } from "@/lib/settings/api";
+import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useUiStore } from "@/lib/stores/ui";
+import { renderWithClient } from "./markdown-mermaid-fixtures";
+
+vi.mock("@tauri-apps/api/path", () => ({ homeDir: vi.fn() }));
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: vi.fn(),
+}));
+vi.mock("@/lib/git/queries", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/queries")>()),
+  useForgeStatus: () => ({ data: undefined }),
+}));
+vi.mock("@/features/plan/persistence", () => ({
+  loadPersistedPlans: vi.fn(async () => []),
+  savePersistedPlans: vi.fn(async () => undefined),
+}));
+vi.mock("@/features/research/persistence", () => ({
+  loadPersistedResearch: vi.fn(async () => []),
+  savePersistedResearch: vi.fn(async () => undefined),
+}));
+vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/sessions/persistence")>()),
+  loadPersistedSessions: vi.fn(async () => []),
+}));
+
+const REPO = "C:/Work/shop";
+const HOME = "C:/Users/jo";
+const WEB = "https://en.wikipedia.org/wiki/Git_(software)";
+
+const RAW = [
+  `Edit [src/a.ts](file:///${REPO}/src/a.ts#L5) and \`${REPO}/src/b.ts:3\`.`,
+  `Run \`${HOME}/.venv/bin/python scripts/run.py --x\`.`,
+  `Read [Git](${WEB}).`,
+].join("\n\n");
+
+const segments = (): TranscriptSegment[] => [
+  { type: "text", text: RAW },
+  { type: "tool", tool: "run", target: "pnpm build" },
+  { type: "text", text: `After: ${REPO}/src/c.ts` },
+];
+
+const PLAN: PlanRun = {
+  id: "p1",
+  repoPath: REPO,
+  agent: "claude",
+  model: "",
+  effort: "",
+  sessionId: "sid-p1",
+  nativeSessionId: null,
+  origin: { goal: "Goal", issueTitle: null },
+  seed: null,
+  generating: false,
+  stopped: false,
+  text: "Saved prose.",
+  status: "",
+  segments: [],
+  draft: null,
+  costUsd: null,
+  implementedSessionId: null,
+  error: null,
+};
+
+const RESEARCH: ResearchRun = {
+  id: "r1",
+  repoPath: REPO,
+  agent: "claude",
+  model: "",
+  effort: "",
+  depth: "deep",
+  sessionId: "sid-r1",
+  nativeSessionId: null,
+  origin: { topic: "Topic", depth: "deep" },
+  seed: null,
+  generating: false,
+  stopped: false,
+  text: "Saved report.",
+  status: "",
+  segments: [],
+  currentPrompt: "Prompt",
+  report: null,
+  costUsd: null,
+  reportPath: null,
+  error: null,
+};
+
+/** Loads `folder` as the home folder, the way boot does. */
+async function homeIs(folder: string) {
+  vi.mocked(homeDir).mockResolvedValue(folder);
+  await loadHomeFolder();
+}
+
+/** The page's markup, so a folder in an attribute counts as shown too. */
+const html = () => document.body.innerHTML;
+const text = () => document.body.textContent ?? "";
+
+function expectClean() {
+  expect(html()).not.toContain(REPO);
+  expect(html()).not.toContain(HOME);
+  expect(html()).not.toContain("file:");
+  expect(text()).toContain("Edit src/a.ts:5 and src/b.ts:3.");
+  expect(text()).toContain("~/.venv/bin/python scripts/run.py --x");
+  expect(document.querySelector(`a[href="${WEB}"]`)?.textContent).toBe("Git");
+  const order = ["Edit", "pnpm build", "After: src/c.ts"].map((s) =>
+    text().indexOf(s),
+  );
+  expect(order[0]).toBeGreaterThanOrEqual(0);
+  expect(order[1]).toBeGreaterThan(order[0]);
+  expect(order[2]).toBeGreaterThan(order[1]);
+}
+
+beforeEach(async () => {
+  vi.stubGlobal("isTauri", true);
+  useUiStore.setState(useUiStore.getInitialState(), true);
+  vi.mocked(loadSettings).mockImplementation(async () =>
+    structuredClone(DEFAULT_SETTINGS),
+  );
+  await homeIs(HOME);
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe("AI prose on screen", () => {
+  it("a plan names no folder of the user's, and its run keeps the raw text", () => {
+    const run = { ...PLAN, segments: segments() };
+    usePlanStore.setState({ runs: [run], activePlanId: run.id });
+    renderWithClient(<PlanView repoPath={REPO} />);
+    expectClean();
+    expect(usePlanStore.getState().runs[0].segments).toEqual(segments());
+  });
+
+  it("an earlier research turn names none either", () => {
+    const run: ResearchRun = {
+      ...RESEARCH,
+      history: [
+        {
+          prompt: "",
+          segments: segments(),
+          text: "Saved report.",
+          report: null,
+          costUsd: null,
+        },
+      ],
+    };
+    useResearchStore.setState({ runs: [run], activeResearchId: run.id });
+    renderWithClient(<ResearchView />);
+    expectClean();
+    expect(useResearchStore.getState().runs[0].history?.[0].segments).toEqual(
+      segments(),
+    );
+  });
+
+  it("the current research turn names none either", () => {
+    const run = { ...RESEARCH, segments: segments() };
+    useResearchStore.setState({ runs: [run], activeResearchId: run.id });
+    renderWithClient(<ResearchView />);
+    expectClean();
+    expect(useResearchStore.getState().runs[0].segments).toEqual(segments());
+  });
+});
+
+describe("AgentTranscript with hideFolders", () => {
+  const show = (body: string, streaming = false) => (
+    <AgentTranscript
+      segments={[{ type: "text", text: body }]}
+      baseDir={REPO}
+      hideFolders
+      streaming={streaming}
+    />
+  );
+
+  it("keeps a fenced block as written", () => {
+    renderWithClient(
+      show(`See ${REPO}/a.ts\n\n\`\`\`sh\ncat ${REPO}/b.ts\n\`\`\`\n\nDone.`),
+    );
+    expect(text()).toContain("See a.ts");
+    expect(document.querySelector("pre")?.textContent).toContain(
+      `cat ${REPO}/b.ts`,
+    );
+  });
+
+  it("shows no part of a folder while a link to a file arrives", () => {
+    const link = `Edit [src/a.ts](file:///${REPO}/src/a.ts#L5)`;
+    const view = renderWithClient(show("", true));
+    for (let end = 1; end <= link.length; end++) {
+      view.rerender(show(link.slice(0, end), true));
+      expect(html()).not.toMatch(/C:|Work|shop/);
+    }
+    expect(text().trim()).toBe("Edit src/a.ts:5");
+  });
+
+  it("shows no whole folder at any point of a growing reply", () => {
+    const view = renderWithClient(show("", true));
+    for (let end = 1; end <= RAW.length; end++) {
+      view.rerender(show(RAW.slice(0, end), true));
+      expect(html()).not.toContain(REPO);
+      expect(html()).not.toContain(HOME);
+    }
+    expect(text()).toContain("Edit src/a.ts:5 and src/b.ts:3.");
+  });
+
+  it("applies a home folder that becomes known between two renders", async () => {
+    await homeIs("");
+    const body = `Open ${HOME}/x.ts`;
+    const view = renderWithClient(show(body));
+    expect(text()).toContain(body);
+    await homeIs(HOME);
+    view.rerender(show(body));
+    expect(text()).toContain("Open ~/x.ts");
+    expect(text()).not.toContain(HOME);
+  });
+
+  it("opens project files only, from the project down", () => {
+    renderWithClient(
+      show(`\`${REPO}/src/a.ts\` \`${HOME}/x/run.py\` \`~\\notes\\todo.md\``),
+    );
+    const spans = [...document.querySelectorAll("code")].map((el) => [
+      el.textContent,
+      el.getAttribute("data-gd-file"),
+    ]);
+    expect(spans).toEqual([
+      ["src/a.ts", "src/a.ts"],
+      ["~/x/run.py", null],
+      ["~\\notes\\todo.md", null],
+    ]);
+  });
+});
+
+describe("AgentTranscript without hideFolders", () => {
+  it.each([true, false])("shows the raw text (fileLinks %s)", (fileLinks) => {
+    const body = `At ${REPO}/src/a.ts and \`${HOME}/x.ts\``;
+    renderWithClient(
+      <AgentTranscript
+        segments={[{ type: "text", text: body }]}
+        baseDir={REPO}
+        fileLinks={fileLinks}
+      />,
+    );
+    expect(text()).toContain(body.replaceAll("`", ""));
+  });
+});

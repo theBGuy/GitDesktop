@@ -13,6 +13,7 @@ import {
 } from "@/lib/ai/agent";
 import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { readRepoInstructions } from "@/lib/git/api";
+import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
@@ -973,5 +974,22 @@ describe("research store: Antigravity's session folder", () => {
     runs[0].settle();
     await flush();
     expect(cleanups()).toEqual([]);
+  });
+});
+
+describe("research store: the run's own folders", () => {
+  it("are shortened after another repository was opened", async () => {
+    useResearchStore.setState({ runs: [research("a")] });
+    useUiStore.setState({ repoPath: "C:/repo" });
+    const turn = await startTurn("a");
+    useUiStore.setState({ repoPath: "C:/other" });
+    turn.emit({ kind: "delta", text: "# T C:/repo/t\n\nSee C:/repo/src/a.ts" });
+    expect(find("a")?.text).toBe("# T t\n\nSee src/a.ts");
+    turn.emit({ kind: "delta", text: " in `C:/repo`, not C:/other/b.ts." });
+    await turn.finish();
+    expect(find("a")?.report?.report).toContain(
+      "See src/a.ts in `repo`, not C:/other/b.ts.",
+    );
+    expect(JSON.stringify(find("a")?.report)).not.toContain("C:/repo");
   });
 });

@@ -15,6 +15,8 @@ import {
 } from "./agent";
 import { ALWAYS_READS_REPO } from "./agent-capabilities";
 import { createAiClient, ModelRefusalError, runAgenticStream } from "./client";
+import { createLocalLinkCleaner } from "./local-file-links";
+import { ownFolders } from "./own-folders";
 import { isCliProvider } from "./providers";
 import { type CliSettleOutcome, createCliSettle } from "./stream-settle";
 import type { AiSettings } from "./types";
@@ -73,7 +75,7 @@ export interface CliStreamOpts {
    *  (`noticeEffect(...).note`); silent notices never reach it. */
   onNotice?: (text: string) => void;
   /** The output is file content or data, so nothing in it is rewritten; omitted, it
-   *  is prose and loses its links to local files. */
+   *  is prose and loses its links to local files and the user's own folders. */
   verbatim?: boolean;
 }
 
@@ -180,7 +182,9 @@ export async function runCliStream({
       const run = createCliSettle({
         setText,
         setStatus,
-        verbatim,
+        clean: verbatim
+          ? undefined
+          : createLocalLinkCleaner(ownFolders(repoPath, cwd)),
         onNotice: onNotice
           ? (code, text) => {
               const { note } = noticeEffect({ code, text });

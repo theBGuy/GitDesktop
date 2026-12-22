@@ -401,10 +401,11 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
             <AgentTranscript
               segments={run.segments}
               baseDir={repoPath}
+              hideFolders
               streaming={generating}
             />
           ) : text ? (
-            // Reloaded plan (segments are in-memory) — render the saved prose.
+            // A plan saved without segments has only its prose.
             <div className="text-xs leading-relaxed">
               <AgentNarration
                 text={text}

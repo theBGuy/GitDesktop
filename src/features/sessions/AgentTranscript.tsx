@@ -17,8 +17,10 @@ import {
   type ReactNode,
   useCallback,
   useDeferredValue,
+  useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
 import { Markdown } from "@/components/markdown/markdown";
@@ -44,6 +46,11 @@ import {
   whitespaceComposerOpen,
 } from "@/features/diff/whitespace-mode";
 import type { AgentToolKind, TranscriptSegment } from "@/lib/ai/agent";
+import {
+  createLocalLinkCleaner,
+  type UserFolders,
+} from "@/lib/ai/local-file-links";
+import { ownFolders } from "@/lib/ai/own-folders";
 import { presentError } from "@/lib/error-summary";
 import {
   classifyHeaderOnlyDiff,
@@ -497,6 +504,41 @@ function EditDiffStep({
   );
 }
 
+const NO_SUBSCRIPTION = () => () => undefined;
+const homeFolder = () => ownFolders().home;
+
+/** Cleans a transcript's text segments, with one cleaner per segment so a growing
+ *  one is not cleaned from its start each time. The input stays as it is. */
+function createSegmentCleaner(folders: UserFolders) {
+  const cleaners = new Map<number, (text: string) => string>();
+  return (segments: TranscriptSegment[]) =>
+    segments.map((seg, i) => {
+      if (seg.type !== "text") return seg;
+      const clean = cleaners.get(i) ?? createLocalLinkCleaner(folders);
+      cleaners.set(i, clean);
+      return { ...seg, text: clean(seg.text) };
+    });
+}
+
+/** `segments` as they are shown: unchanged unless `hideFolders`. */
+function useShownSegments(
+  segments: TranscriptSegment[],
+  baseDir: string,
+  hideFolders: boolean,
+): TranscriptSegment[] {
+  // Boot fills the home folder in late and announces nothing. A snapshot is read
+  // on every render, where the React Compiler would cache a plain call.
+  const home = useSyncExternalStore(NO_SUBSCRIPTION, homeFolder, homeFolder);
+  const clean = useMemo(
+    () =>
+      hideFolders
+        ? createSegmentCleaner({ ...ownFolders(baseDir), home })
+        : null,
+    [hideFolders, baseDir, home],
+  );
+  return clean ? clean(segments) : segments;
+}
+
 /**
  * Renders an agent turn as one chronological transcript — streamed prose with the
  * tool steps interleaved exactly where they happened (text → tool → text), the
@@ -509,6 +551,7 @@ export function AgentTranscript({
   segments,
   baseDir,
   fileLinks = true,
+  hideFolders = false,
   editDiffBase,
   editDiffLive = false,
   streaming = false,
@@ -518,6 +561,9 @@ export function AgentTranscript({
   baseDir?: string;
   /** Render prose with clickable file paths (sessions/plans) vs plain markdown. */
   fileLinks?: boolean;
+  /** Show prose without links to local files and with `baseDir` and the home
+   *  folder shortened. The segments stay raw, and so do tool rows and notes. */
+  hideFolders?: boolean;
   /** The session's base commit. When set (a write session with a live worktree),
    *  edit/write steps expand to show the file's diff inline. Omitted for read-only
    *  plan/research surfaces and kept sessions (worktree freed). */
@@ -529,10 +575,11 @@ export function AgentTranscript({
    *  drawn from an unchanged fence stays drawn. */
   streaming?: boolean;
 }) {
-  if (segments.length === 0) return null;
+  const shown = useShownSegments(segments, baseDir ?? "", hideFolders);
+  if (shown.length === 0) return null;
   return (
     <div className="flex flex-col gap-2">
-      {segments.map((seg, i) => {
+      {shown.map((seg, i) => {
         if (seg.type === "text") {
           // Segments are append-only within a turn, so the index is a stable key.
           return fileLinks ? (

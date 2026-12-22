@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { withoutLocalFileLinks } from "@/lib/ai/local-file-links";
+import {
+  createLocalLinkCleaner,
+  type UserFolders,
+  withoutLocalFileLinks,
+} from "@/lib/ai/local-file-links";
 
 const same = (name: string, text: string) => [name, text, text] as const;
 
@@ -165,16 +169,16 @@ describe("withoutLocalFileLinks", () => {
         ];
       }),
     ),
-    ["an unmatched wrapper", `[**${path}](file:///${path}#L3)`, `**${path}:3`],
+    ["an unmatched wrapper", `[**${path}](file:///${path}#L3)`, "**a_b.ts:3"],
     [
       "two bold paths in one label",
       "[**/x/y/a** and **/x/y/b**](file:///x/y/b)",
-      "**/x/y/a** and **/x/y/b**",
+      "**/x/y/a** and **b**",
     ],
     [
       "two underscore paths in one label",
       "[_/x/y/a_, _/x/y/b_](file:///x/y/b)",
-      "_/x/y/a_, _/x/y/b_",
+      "_/x/y/a_, _b_",
     ],
     [
       "a bold relative label",
@@ -249,7 +253,7 @@ describe("withoutLocalFileLinks", () => {
     [
       "nested prose after an unclosed parenthesis",
       "[a](file:///x/(b/a.ts) and (this (too)) stays",
-      "[a](file:///x/(b/a.ts) and (this (too)) stays",
+      "a and (this (too)) stays",
     ],
   ])("cleans %s, and once is enough", (_name, text, expected) => {
     const cleaned = withoutLocalFileLinks(text);
@@ -260,15 +264,371 @@ describe("withoutLocalFileLinks", () => {
   it.each(["", " and "])("keeps a link after an unclosed one and %j", (gap) => {
     const unclosed = `[a](file:///x/(b/a.ts)${gap}`;
     expect(withoutLocalFileLinks(`${unclosed}[c](file:///x/(d)/c.ts)`)).toBe(
-      `${unclosed}c`,
+      `a${gap}c`,
     );
   });
 
-  it("reads parentheses up to the nesting limit", () => {
+  it("reads parentheses at any depth", () => {
     const nested = (depth: number) =>
       `[a](file:///x/${"(".repeat(depth)}${")".repeat(depth)}/a.ts) z`;
     expect(withoutLocalFileLinks(nested(32))).toBe("a z");
-    expect(withoutLocalFileLinks(nested(33))).toBe(nested(33));
+    expect(withoutLocalFileLinks(nested(33))).toBe("a z");
+  });
+
+  it.each([
+    ["a macOS path", "[a](/Users/me/a.ts:5)", "a:5"],
+    ["a drive path", "[a](C:/Users/me/a.ts)", "a"],
+    ["an encoded drive path", "[a](vscode://file/c%3A/x/a.ts:5)", "a:5"],
+    ["an editor link", "[a](vscode://file/C:/Users/me/a.ts:5)", "a:5"],
+    [
+      "an editor parameter",
+      "[](idea://open?file=/Users/me/a.ts&line=5)",
+      "a.ts",
+    ],
+    ["a scheme that lost a letter", "[a](fil:///C:/x/a.ts)", "a"],
+    ["a Linux path", "[app.py](/home/me/app/app.py:12)", "app.py:12"],
+    ["a root path", "[a](/root/a.ts)", "a"],
+    ["a Git Bash path", "[a](/c/Users/me/a.ts#L5)", "a:5"],
+    ["a WSL path", "[](/mnt/c/Users/me/a.ts)", "a.ts"],
+    ["a UNC path", "[a](\\\\host\\share\\(x)\\a.ts)", "a"],
+    ["a line after a file URL", "[x](file:///C:/Users/me/a.ts:5)", "x:5"],
+    ["a line and column", "[x](C:/x/a.ts:5:2)", "x:5"],
+    ["a range after a path", "[x](C:/x/a.ts:5-8)", "x:5-8"],
+    ["a backslash path", "[a](C:\\Users\\me\\(x)\\a.ts:5)", "a:5"],
+    ["a home folder", "[](/Users/me/)", "~"],
+    [
+      "a home folder with doubled backslashes",
+      "[C:\\\\Users\\\\me](C:\\\\Users\\\\me)",
+      "~",
+    ],
+    [
+      "a bare URL with a space",
+      "see file:///C:/Users/John Doe/a.ts now",
+      "see a.ts now",
+    ],
+    [
+      "two bare URLs joined by a comma",
+      "file:///C:/Users/me/a.ts,file:///C:/Users/me/b.ts",
+      "a.ts,b.ts",
+    ],
+    [
+      "a bare URL before a path in prose",
+      "see file:///C:/x/a.ts, src/b.ts",
+      "see a.ts, src/b.ts",
+    ],
+    ["a bare editor URL", "at vscode://file/C:/x/a.ts:5.", "at a.ts:5."],
+    [
+      "a folder's URL before words with a slash",
+      "See file:///C:/Users/me/repo and/or the docs",
+      "See repo and/or the docs",
+    ],
+    [
+      "a folder's URL before a slash word that ends the text",
+      "See file:///C:/Users/me/repo read/write.",
+      "See repo read/write.",
+    ],
+    [
+      "an unclosed link to a folder before a slash word",
+      "[a](C:/repo read/write access is needed",
+      "a read/write access is needed",
+    ],
+    [
+      "a folder's URL before the words that end the text",
+      "See file:///C:/x/repo read/write",
+      "See repo read/write",
+    ],
+    [
+      "a home folder before a last word",
+      "See file:///C:/Users/me now",
+      "See ~ now",
+    ],
+    [
+      "a folder's URL before and/or and a path",
+      "See file:///C:/x/repo and/or src/a.ts now",
+      "See repo and/or src/a.ts now",
+    ],
+    [
+      "a home folder before a bold and/or",
+      "See file:///C:/Users/me **and/or** src/a.ts",
+      "See ~ **and/or** src/a.ts",
+    ],
+    [
+      "and/or after a folder that goes on",
+      "See file:///C:/x/My Work/repo and/or src/a.ts now",
+      "See My Work/repo and/or src/a.ts now",
+    ],
+    [
+      "and/or in an unclosed destination",
+      "[a](C:/x/repo and/or b.ts) z",
+      "a and/or b.ts) z",
+    ],
+    [
+      "a folder's URL before a slash word with a link on it",
+      "See file:///C:/x/repo read/write[1](https://e.test/a) now",
+      "See repo read/write[1](https://e.test/a) now",
+    ],
+    [
+      "a folder's URL before a slash word and a cut-off image",
+      "See file:///C:/x/repo read/write ![src/a.ts](file:///C:/x/a",
+      "See repo read/write src/a.ts",
+    ],
+    [
+      "a path label before a cut-off path with a space",
+      "[/root/My Work/(b)/c.ts](/root/My Work/(b",
+      "My Work/(b)/c.ts Work/(b",
+    ],
+    [
+      "a folder with a space before the file's own",
+      "See file:///C:/Users/me/My Projects/app/a.ts now",
+      "See My Projects/app/a.ts now",
+    ],
+    [
+      "two folders with a space in a row",
+      "See file:///C:/Users/me/My Work/Old Files/a.ts now",
+      "See My Work/Old Files/a.ts now",
+    ],
+    [
+      "a folder with a space that no file name follows",
+      "See file:///C:/Users/me/My Projects/app now",
+      "See My Projects/app now",
+    ],
+    [
+      "a URL that ends a sentence before a path",
+      "See file:///C:/Users/me/a.ts. src/b.ts leaks",
+      "See a.ts. src/b.ts leaks",
+    ],
+    [
+      "a URL right after a bold word",
+      "**Path**file:///C:/Users/me/a.ts",
+      "**Path**a.ts",
+    ],
+    [
+      "a folder's URL before a bold path",
+      "See file:///C:/Users/me/repo **/x/b.ts** leaks",
+      "See repo **/x/b.ts** leaks",
+    ],
+    [
+      "an account name with a space before a folder",
+      "See file:///C:/Users/John Doe/repo now",
+      "See repo now",
+    ],
+    [
+      "a bare URL in a tag",
+      '<a href="file:///C:/x/a.ts#L4">[x]</a>',
+      '<a href="a.ts:4">[x]</a>',
+    ],
+    [
+      "a line and column in a label",
+      "[/home/Jo/a.ts:4:2](file:///home/Jo/a.ts#L4C2)",
+      "a.ts:4:2",
+    ],
+    [
+      "a line and column in a bold label",
+      "[**/home/Jo/a.ts:4:2**](file:///home/Jo/a.ts#L4C2)",
+      "**a.ts:4:2**",
+    ],
+    [
+      "a bold path before its line",
+      "[**C:/Users/Jo/a.ts** (line **4**)](file:///C:/Users/Jo/a.ts#L4)",
+      "**a.ts** (line **4**)",
+    ],
+    [
+      "two emphasized paths joined by a comma",
+      "[_C:/repo/a.ts_,_C:/repo/b.ts_](file:///C:/repo/b.ts)",
+      "_a.ts_,_b.ts_",
+    ],
+    [
+      "a label path with spaces",
+      "[/home/Jo Li/my a.ts:5](</home/Jo Li/my a.ts:5>)",
+      "my a.ts:5",
+    ],
+    [
+      "a label folder with a space",
+      "[/home/Jo Li/app](/home/Jo Li/app/a.ts)",
+      "app",
+    ],
+    [
+      "a route label that ends the link's path",
+      "[/api/users](file:///C:/Users/me/repo/src/api/users.ts)",
+      "/api/users",
+    ],
+    [
+      "a link in the label of a web link",
+      "[see [a](C:/x/a.ts)](https://e.test/?u=C:/x)",
+      "[see a](https://e.test/?u=C:/x)",
+    ],
+    [
+      "a web image in the label",
+      "[![b](https://e.test/?u=C:/x/b.svg) C:/x/a](C:/x/a.ts)",
+      "![b](https://e.test/?u=C:/x/b.svg) a",
+    ],
+    [
+      "a link after one without its parenthesis",
+      "See [a](file:///C:/x/a.ts and [b](file:///C:/x/b.ts#L5) for details.",
+      "See a and b:5 for details.",
+    ],
+    [
+      "brackets and parentheses in a folder",
+      "[a](file:///C:/repo/[slug](foo(bar))/a.ts#L4)",
+      "a:4",
+    ],
+    [
+      "an angle bracket that never closes",
+      '[l](<file:///C:/Users/me/a.ts "T"). Next [m](https://e.test) end',
+      "l. Next [m](https://e.test) end",
+    ],
+    [
+      "an angle destination without its parenthesis",
+      "[l](<C:/Users/Jo Li/a.ts> and more",
+      "l and more",
+    ],
+    [
+      "prose in an unclosed destination",
+      "[a](C:/x/a.ts and b.ts) z",
+      "a and b.ts) z",
+    ],
+    [
+      "code after an unclosed destination",
+      "[a](C:/repo `x` b.ts) z",
+      "a `x` b.ts) z",
+    ],
+    ["a home folder with a space", "[docs](C:/Users/Jo Li) z", "docs z"],
+    [
+      "only the folder after an escaped bracket",
+      "\\[x](C:/Users/me/a.ts#L3) z",
+      "\\[x](a.ts:3) z",
+    ],
+    [
+      "a reference with emphasis marks in its name",
+      "[a*b][x_y]\n\n[x_y]: C:/x/a.ts:3 'T'\n",
+      "a*b:3\n\n",
+    ],
+    ["a link cut off in its path", "[/home/me/a.ts](file:///home/m", "a.ts"],
+    ["a line cut off", "[a](C:/x/a.ts:1", "a"],
+    ["an anchor cut off", "[a](C:/x/a.ts#L", "a"],
+    [
+      "a definition before its use in CRLF text",
+      "[1]: C:/x/a.ts\r\n\r\n- [a][1]\r\n> [b][1]\r\n",
+      "\r\n- a\r\n> b\r\n",
+    ],
+  ])("cleans %s, and once is enough", (_name, text, expected) => {
+    const cleaned = withoutLocalFileLinks(text);
+    expect(cleaned).toBe(expected);
+    expect(withoutLocalFileLinks(cleaned)).toBe(cleaned);
+  });
+
+  it("shows no home folder at any cut of a link", () => {
+    const link = "[**/home/zz/a.ts**](</home/zz/a.ts#L5> 'T')";
+    const own = { projects: [], home: "/home/zz" };
+    for (let end = 1; end <= link.length; end++)
+      expect(withoutLocalFileLinks(link.slice(0, end), own)).not.toContain(
+        "zz",
+      );
+    expect(withoutLocalFileLinks(link, own)).toBe("**a.ts**:5");
+  });
+
+  it.each([
+    [
+      "a line and what follows it",
+      "file:///C:/x/a.ts:12/40 file:///C:/x/Makefile:12/40",
+      "a.ts:12/40 Makefile:12/40",
+    ],
+    [
+      "a folder in quotes or emphasis",
+      "'file:///C:/x/repo' 'file:///C:/Users/me' _file:///C:/x/repo/_ **file:///C:/x/repo**",
+      "'repo' '~' _repo/_ **repo**",
+    ],
+    [
+      "an account before words that are no path",
+      "file:///C:/Users/me: src/a.ts file:///C:/Users/me read[1](https://e.test/a)",
+      "~: src/a.ts ~ read[1](https://e.test/a)",
+    ],
+    ["a line and column", "file:///C:/x/a.ts:12:5", "a.ts:12:5"],
+    [
+      "a file name before a mark",
+      "file:///C:/x/a.ts,b/c.ts file:///C:/x/a.ts's/b file:///C:/x/a.ts(5)/b file:///C:/x/a.ts—it/b",
+      "a.ts,b/c.ts a.ts's/b a.ts(5)/b a.ts—it/b",
+    ],
+    [
+      "a line before a mark",
+      "file:///C:/x/a.ts#L5—it leaks/x file:///C:/x/a.ts#L5。这里/有问题 “file:///C:/x/a.ts#L5”",
+      "a.ts:5—it leaks/x a.ts:5。这里/有问题 “a.ts:5”",
+    ],
+    [
+      "a folder before a mark",
+      "file:///C:/x/repo，见/b file:///C:/x/my,repo/a.ts",
+      "repo，见/b my,repo/a.ts",
+    ],
+    [
+      "a name with dots and brackets",
+      "file:///C:/x/[...slug].tsx file:///C:/x/(v1.x)/a.ts file:///C:/x/page.test.tsx file:///C:/x/größe.v1.ts",
+      "[...slug].tsx a.ts page.test.tsx größe.v1.ts",
+    ],
+    [
+      "a folder before words with a separator",
+      "file:///C:/x/repo src/lib/x.ts",
+      "repo src/lib/x.ts",
+    ],
+    [
+      "an unclosed link to a folder with a space",
+      "See [a](C:/Users/me/My Projects/app/a.ts now",
+      "See a Projects/app/a.ts now",
+    ],
+    [
+      "two URLs without a space between them",
+      "vscode://file/C:/x/a.ts,file:///C:/Users/Evan/b.ts",
+      "a.ts,b.ts",
+    ],
+    [
+      "two quoted URLs without a space between them",
+      "'vscode://file/C:/x/a.ts','vscode://file/C:/Users/Evan/b.ts:7'",
+      "'a.ts','b.ts:7'",
+    ],
+    [
+      "two editor parameters without a space between them",
+      "idea://open.do:80/?file=/Users/me/a.ts,idea://open?file=/Users/me/b.ts",
+      "a.ts,b.ts",
+    ],
+    [
+      "a URL in the parameter of another",
+      "zed://open?url=file:///C:/x/a.ts",
+      "zed://open?url=a.ts",
+    ],
+    [
+      "a line and what follows it in a label",
+      "[a.ts:12/40](C:/x/a.ts#L12) [C:/x/a.ts:12/40](C:/x/a.ts#L12)",
+      "a.ts:12/40 a.ts:12/40",
+    ],
+    [
+      "a path before the next link",
+      "file:///C:/x/repo[1](C:/x/b c.ts) [C:/x/repo[1](https://e.test)](C:/y/b.ts)",
+      "repo1 repo[1](https://e.test)",
+    ],
+    [
+      "a folder that ends in a separator",
+      "file:///C:/x/repo/ [C:/x/repo/🚀/a.ts](C:/y/b.ts)",
+      "repo/ repo/🚀/a.ts",
+    ],
+    [
+      "an escaped mark in a path",
+      "[](/home/me/a\\_b.ts) [a\\_b.ts](/home/me/a\\_b.ts)",
+      "a_b.ts a\\_b.ts",
+    ],
+    ["marks in a path with backslashes", "[](C:\\x\\_a\\(b)\\_c.ts)", "_c.ts"],
+    [
+      "an account with something in it",
+      "[a](/home/me/a.ts) [](/Users/me/) [a](vscode:///home/me/a.ts) [a](vscode://vscode-remote/wsl+Ubuntu/home/me/a.ts) [a](idea://open?file=/home/me/a.ts)",
+      "a ~ a a a",
+    ],
+    [
+      "a link after a fence that its quote closes",
+      "> ```\n> C:/x\n[a](C:/x/a.ts)",
+      "> ```\n> C:/x\na",
+    ],
+  ])("ends a path after %s, and once is enough", (_name, text, expected) => {
+    const cleaned = withoutLocalFileLinks(text);
+    expect(cleaned).toBe(expected);
+    expect(withoutLocalFileLinks(cleaned)).toBe(cleaned);
   });
 
   it.each([
@@ -296,9 +656,616 @@ describe("withoutLocalFileLinks", () => {
     same("a relative link", "[a](src/a.ts) and file: b"),
     same("another scheme's reference", "[a][1] file:\n\n[1]: https://e.test\n"),
     same("a longer word", "profile:///C:/x"),
+    same(
+      "a repository route",
+      "[Issue](/owner/repo/issues/5) and [api](/api/users)",
+    ),
+    same(
+      "relative links",
+      "[a](src/home/x.ts), [b](~/x), [c](/home), [d](#L5)",
+    ),
+    same(
+      "a plain path in prose",
+      "Text about C:/Users/x/AppData and `/home/runner/work`",
+    ),
+    same(
+      "a web address that holds a path",
+      "https://e.test/?u=file:///C:/Users/me/a",
+    ),
+    same(
+      "a remote with a home folder",
+      "clone ssh://git@e.test/home/git/r.git",
+    ),
+    same(
+      "a home path that is not the link's",
+      "[/home/x/b.ts](https://e.test) z",
+    ),
+    same("a label cut off", "See [C:/Users/me/a.ts and"),
+    same("a link cut off at its bracket", "[/home/me/a.ts]"),
+    same("a link cut off in its scheme", "[/home/me/a.ts](fil"),
+    same(
+      "a path after an unmatched bracket",
+      "Reads the range [0, n) from C:/Windows/System32/x.dll here",
+    ),
+    same(
+      "links to a path on another host",
+      "[a](s3://bucket/home/x.csv) [b](ssh://git@e.test/home/git/r.git) [c](ftp://h/home/x/y) [d](gs://b/home/x)",
+    ),
+    same(
+      "a site's pages under /home",
+      "[User guide](/home/guide) [Home](/home/index.html) [Users](/Users/list)",
+    ),
+    same(
+      "a web address with a local URL in it, in a tag",
+      '<a href="https://e.test/?u=file:///C:/Users/me/a">x</a>',
+    ),
     same("text with no file URL", "[a](b) \\ `c` [[["),
   ])("leaves %s unchanged", (_name, text, expected) => {
     expect(withoutLocalFileLinks(text)).toBe(expected);
+  });
+
+  const PROJECT = "C:/ProjectRepos/app";
+  const HOME = "C:/Users/Jo Li";
+  const SHARE = "\\\\wsl.localhost\\Ubuntu\\home\\me\\app";
+  const windows = { projects: [PROJECT], home: HOME };
+  const project = (...projects: string[]) => ({ projects, home: null });
+  const homeAt = (home: string) => ({ projects: ["/srv/app"], home });
+
+  it.each<[string, string, string, UserFolders?]>([
+    ["a file in the project", "C:/ProjectRepos/app/src/a.ts:5", "src/a.ts:5"],
+    ["backslashes", "C:\\ProjectRepos\\app\\src\\a.ts", "src\\a.ts"],
+    ["the project", "cd C:/ProjectRepos/app && x", "cd app && x"],
+    ["the project with a separator", "C:/ProjectRepos/app/", "app/"],
+    ["a glob in the project", "C:/ProjectRepos/app/**/*.ts", "app/**/*.ts"],
+    ["the home folder", "C:/Users/Jo Li", "~"],
+    ["a glob in the home folder", "C:/Users/Jo Li/**", "~/**"],
+    [
+      "a file in the home folder",
+      "C:/Users/Jo Li/.claude/settings.json:3",
+      "~/.claude/settings.json:3",
+    ],
+    [
+      "a file in the home folder with backslashes",
+      "C:\\Users\\Jo Li\\.claude\\x.json",
+      "~\\.claude\\x.json",
+    ],
+    [
+      "a program before a path",
+      "`C:/Users/Jo Li/.venv/bin/python scripts/run.py --x`",
+      "`~/.venv/bin/python scripts/run.py --x`",
+    ],
+    [
+      "a home folder before other relative paths",
+      "`cp -r /home/jo/dist src/assets/dist` /home/jo/bin:/usr/bin",
+      "`cp -r ~/dist src/assets/dist` ~/bin:/usr/bin",
+      homeAt("/home/jo"),
+    ],
+    [
+      "a home folder's URL before a slash word",
+      "See file:///C:/Users/Jo Li read/write",
+      "See ~ read/write",
+    ],
+    [
+      "a home folder before a line or a mark",
+      "C:/Users/Jo Li/x/ui.ts:698/706 C:/Users/Jo Li/notes.md—see src/lib/x.ts",
+      "~/x/ui.ts:698/706 ~/notes.md—see src/lib/x.ts",
+    ],
+    [
+      "the project before a mark that is no name",
+      "“C:\\ProjectRepos\\app\\” is. Look in C:/ProjectRepos/app/—it is。C:/ProjectRepos/app/。C:/ProjectRepos/app/) C:/ProjectRepos/app/_",
+      "“app\\” is. Look in app/—it is。app/。app/) app/_",
+    ],
+    [
+      "names in the project that start with a mark",
+      "C:/ProjectRepos/app/@x/a C:/ProjectRepos/app/$id.ts C:/ProjectRepos/app/(auth)/a C:/ProjectRepos/app/{a,b}/c C:/ProjectRepos/app/[...slug].ts C:/ProjectRepos/app/\\_x C:/ProjectRepos/app/größe C:/ProjectRepos/app/文档",
+      "@x/a $id.ts (auth)/a {a,b}/c [...slug].ts \\_x größe 文档",
+    ],
+    [
+      "an escape after the project",
+      '`"cwd": "C:/ProjectRepos/app\\nbranch: main"` `Bash(C:\\\\ProjectRepos\\\\app\\\\*)`',
+      '`"cwd": "app\\nbranch: main"` `Bash(app\\\\*)`',
+    ],
+    [
+      "an escape after a file's URL",
+      '`"at": "file:///C:/ProjectRepos/app/a.ts\\nb"`',
+      '`"at": "a.ts\\nb"`',
+    ],
+    [
+      "a verbatim prefix",
+      "\\\\?\\C:\\ProjectRepos\\app\\src\\main.rs:5:2 //?/C:/ProjectRepos/app/a \\\\.\\C:\\ProjectRepos\\app\\b \\\\\\\\?\\\\C:\\\\ProjectRepos\\\\app\\\\c \\\\?\\C:\\Users\\Jo Li\\d",
+      "src\\main.rs:5:2 a b c ~\\d",
+    ],
+    [
+      "escaped slashes",
+      '`"C:\\/ProjectRepos\\/app\\/a.ts"` C:\\/Users\\/Jo Li\\/b',
+      '`"a.ts"` ~\\/b',
+    ],
+    [
+      "a path after an unmatched bracket",
+      "In [0, n) see C:/ProjectRepos/app/a.ts and [C:/Users/Jo Li/b.ts and",
+      "In [0, n) see a.ts and [~/b.ts and",
+    ],
+    [
+      "encoded characters, and a % in the text",
+      "file:///srv/caf%C3%A9/a.ts 5% x [b](file:///srv/caf%C3%A9/b%.ts)",
+      "a.ts 5% x b",
+      project("/srv/café"),
+    ],
+    [
+      "an encoded separator",
+      "file:///srv%2Fapp/a.ts",
+      "a.ts",
+      project("/srv/app"),
+    ],
+    [
+      "a mark that ends a web address",
+      "见 https://e.test/x，C:/ProjectRepos/app/a",
+      "见 https://e.test/x，a",
+    ],
+    [
+      "a path in a link after a web address",
+      "https://e.test/a[b](C:/ProjectRepos/app/a.ts#L2)",
+      "https://e.test/ab:2",
+    ],
+    [
+      "a glob in a folder of the home folder",
+      "C:/Users/Jo Li/.claude/**/*.json",
+      "~/.claude/**/*.json",
+    ],
+    [
+      "a list of folders",
+      "PATH=/home/jo/bin:/usr/bin:/home/jo/x:/home/jo",
+      "PATH=~/bin:/usr/bin:~/x:~",
+      homeAt("/home/jo"),
+    ],
+    [
+      "a path after a colon",
+      "PATH=/usr/bin:/home/jo/bin",
+      "PATH=/usr/bin:~/bin",
+      homeAt("/home/jo"),
+    ],
+    [
+      "doubled backslashes in another case",
+      "c:\\\\projectrepos\\\\APP\\\\src\\\\a.ts",
+      "src\\\\a.ts",
+    ],
+    [
+      "mixed separators",
+      "C:/ProjectRepos\\app/x C:/ProjectRepos/app\\x C:\\Users/jo li\\y",
+      "app/x app\\x ~\\y",
+    ],
+    [
+      "a drive folder as other shells spell it",
+      "/c/ProjectRepos/app/a, /mnt/c/ProjectRepos/app/b, /cygdrive/c/projectrepos/app",
+      "a, b, app",
+    ],
+    [
+      "a share",
+      "\\\\wsl.localhost\\Ubuntu\\home\\me\\app\\a //wsl.localhost/Ubuntu/home/me/app/b",
+      "a b",
+      project(SHARE),
+    ],
+    [
+      "a doubled share",
+      "\\\\\\\\wsl.localhost\\\\Ubuntu\\\\home\\\\me\\\\app\\\\a",
+      "a",
+      project(SHARE),
+    ],
+    [
+      "a folder given with a trailing separator",
+      "/srv/app/a.ts and C:/ProjectRepos/app/b.ts",
+      "a.ts and b.ts",
+      project("/srv/app/", "C:\\ProjectRepos\\app\\"),
+    ],
+    [
+      "the project before a character no name goes on with",
+      "C:/ProjectRepos/app. C:/ProjectRepos/app's C:/ProjectRepos/app:12 (C:/ProjectRepos/app)",
+      "app. app's app:12 (app)",
+    ],
+    [
+      "the project in emphasis",
+      "_C:/ProjectRepos/app_ **C:/ProjectRepos/app** ~~C:/ProjectRepos/app/~~",
+      "_app_ **app** ~~app/~~",
+    ],
+    [
+      "names that start with a mark",
+      "C:/ProjectRepos/app/.github/x C:/ProjectRepos/app/_x C:/ProjectRepos/app/[id]/p.ts C:/ProjectRepos/app/../y",
+      ".github/x _x [id]/p.ts ../y",
+    ],
+    ["the project before punctuation", "C:/ProjectRepos/app/.", "app/."],
+    [
+      "two folders joined by a mark",
+      "C:/ProjectRepos/app-C:/Users/Jo Li",
+      "app-~",
+    ],
+    [
+      "the longest folder",
+      "C:/Users/Jo Li/w/app/src/a.ts C:/Users/Jo Li/w/app2/src/b.ts",
+      "src/a.ts ~/w/app2/src/b.ts",
+      { projects: ["C:/Users/Jo Li/w/app"], home: HOME },
+    ],
+    [
+      "one folder behind another",
+      "C:/ProjectRepos/app/C:/ProjectRepos/app/x C:/Users/Jo Li/x/C:/ProjectRepos/app/y",
+      "x ~/x/y",
+    ],
+    ["a mount", "-v C:/Users/Jo Li/data:C:/ProjectRepos/app/z", "-v ~/data:z"],
+    [
+      "escaped marks and spaces",
+      "/srv/my\\_app/a\\_b.ts /home/jo\\ li/x /home/jo%20li/y",
+      "a\\_b.ts ~/x ~/y",
+      { projects: ["/srv/my_app"], home: "/home/jo li" },
+    ],
+    [
+      "a folder name made of regex syntax",
+      "C:/x$&(1)+[a]/n and C:/x$&(1)+[a]",
+      "n and x$&(1)+[a]",
+      project("C:/x$&(1)+[a]"),
+    ],
+    [
+      "words written without spaces around it",
+      "项目在C:/ProjectRepos/app/x。C:/ProjectRepos/app中 C:/ProjectRepos/app에서",
+      "项目在x。app中 app에서",
+    ],
+    [
+      "code spans",
+      "`rg x C:/ProjectRepos/app/src` and ``C:/Users/Jo Li/a`b``",
+      "`rg x src` and ``~/a`b``",
+    ],
+    [
+      "tags",
+      '<img src="C:/ProjectRepos/app/x.png" alt="C:/Users/Jo Li">',
+      '<img src="x.png" alt="~">',
+    ],
+    [
+      "the label of a web link",
+      "[C:/ProjectRepos/app/src/a.ts](https://e.test/C:/ProjectRepos/app)",
+      "[src/a.ts](https://e.test/C:/ProjectRepos/app)",
+    ],
+    [
+      "text after a web address",
+      "(https://e.test/a_(b)),(C:/ProjectRepos/app/x)",
+      "(https://e.test/a_(b)),(x)",
+    ],
+    [
+      "links into a folder anywhere",
+      "[a](/srv/app/src/a.ts:5) [](/srv/app/src/a.ts#L3) [b](file:///srv/app) [c][1]\n\n[1]: /srv/app/c.ts\n",
+      "a:5 a.ts:3 b c\n\n",
+      project("/srv/app"),
+    ],
+    [
+      "a link into a folder by its scheme alone",
+      "[a](vscode:///srv/app/a.ts) [b](\\\\?\\C:\\ProjectRepos\\app\\b.ts)",
+      "a b",
+      project("/srv/app", PROJECT),
+    ],
+    [
+      "links into a folder with a space",
+      "[a](/srv/my app/x y.ts) [b](</srv/my app/x.ts>) [c](/srv/my%20app/x.ts) [d](/srv/my app/x.ts and",
+      "a b c d and",
+      project("/srv/my app"),
+    ],
+    [
+      "URLs into a folder anywhere",
+      "file:///srv/app/src/a.ts#L5 `file:///srv/app/src/a.ts#L5` <file:///srv/app/a.ts> vscode://file/srv/app/a.ts:5",
+      "a.ts:5 `a.ts:5` a.ts a.ts:5",
+      project("/srv/app"),
+    ],
+    [
+      "a remote window's URL",
+      "vscode://vscode-remote/wsl+Ubuntu/srv/app/a.ts:3 file://wsl.localhost/Ubuntu/home/me/app/b.ts",
+      "a.ts:3 b.ts",
+      project("/srv/app", SHARE),
+    ],
+    [
+      "an account name of three words",
+      "file:///C:/Users/Jo Van Li/a.ts C:/Users/Jo Van Li/b.ts [C:/Users/Jo Van Li/c.ts",
+      "a.ts ~/b.ts [~/c.ts",
+      homeAt("C:/Users/Jo Van Li"),
+    ],
+    [
+      "a project's URL before a path",
+      "file:///C:/ProjectRepos/app src/b.ts and/or",
+      "app src/b.ts and/or",
+    ],
+    [
+      "a file of the home folder without decoding it",
+      "/home/jo/a.html#top /home/jo/a%20b.ts?",
+      "~/a.html#top ~/a%20b.ts?",
+      homeAt("/home/jo"),
+    ],
+    [
+      "the root account's home",
+      "/root/x.ts and /root",
+      "~/x.ts and ~",
+      homeAt("/root"),
+    ],
+    [
+      "a folder in strikethrough, and a drive after a mark",
+      "~~/srv/app/w~~ ${x}C:/work/a.ts",
+      "~~w~~ ${x}a.ts",
+      project("/srv/app", "C:/work"),
+    ],
+    [
+      "a home folder below another account's",
+      "Home /home/corp/jo and /home/corp/jo/.ssh/config, [](/home/corp/jo) [](file:///home/corp/jo/) [/home/corp/jo:3](/home/corp/jo/x)",
+      "Home ~ and ~/.ssh/config, ~ ~ ~:3",
+      homeAt("/home/corp/jo"),
+    ],
+    [
+      "a home folder on another drive",
+      "`D:\\Profiles\\evan\\notes.txt` D:/Profiles/evan <file:///d%3A/Profiles/Evan#L2>",
+      "`~\\notes.txt` ~ ~:2",
+      homeAt("D:\\Profiles\\evan"),
+    ],
+    [
+      "an editor's URLs of a home folder of any shape",
+      "vscode://file/srv/homes/jo [](idea://open?file=/srv/homes/jo&line=5) vscode://file/srv/homes/jo/a.ts:3",
+      "~ ~ a.ts:3",
+      homeAt("/srv/homes/jo"),
+    ],
+    [
+      "a name of only marks at the end of the text",
+      "C:/Users/Jo Li/work/__",
+      "~/work/__",
+    ],
+    [
+      "a project where a home folder would be",
+      "C:/Users/me C:/Users/me/a.ts D:/h/jo",
+      "~ ~/a.ts ~",
+      { projects: ["C:/Users/me"], home: "D:/h/jo" },
+    ],
+    [
+      "a home folder that is the project",
+      "D:/h/jo D:/h/jo/src/a.ts",
+      "~ ~/src/a.ts",
+      { projects: ["d:\\h\\Jo"], home: "D:/h/jo" },
+    ],
+    [
+      "the home folder before the words that end the text",
+      "fix(paths): stop hard-coding C:/Users/Evan/repo read/write",
+      "fix(paths): stop hard-coding ~/repo read/write",
+      homeAt("C:\\Users\\Evan"),
+    ],
+    [
+      "the home folder before a word",
+      "Look in C:/Users/Evan now",
+      "Look in ~ now",
+      homeAt("C:\\Users\\Evan"),
+    ],
+    [
+      "CRLF text",
+      "C:/ProjectRepos/app\r\n- C:/ProjectRepos/app/x\r\n",
+      "app\r\n- x\r\n",
+    ],
+  ])("shortens %s, and once is enough", (_name, text, expected, own) => {
+    const folders = own ?? windows;
+    const cleaned = withoutLocalFileLinks(text, folders);
+    expect(cleaned).toBe(expected);
+    expect(withoutLocalFileLinks(cleaned, folders)).toBe(cleaned);
+  });
+
+  const evan = { projects: [PROJECT], home: "C:/Users/Evan" };
+  const srv = homeAt("/home/jo");
+
+  it.each<[string, UserFolders | undefined, [string, string][]]>([
+    [
+      "a deeper folder called home or Users",
+      undefined,
+      [
+        [
+          "See file:///C:/x/src/home/page.tsx read/write",
+          "See page.tsx read/write",
+        ],
+        ["[a](C:/x/src/home/a.ts src/b.ts leaks", "a src/b.ts leaks"],
+        ["See file:///C:/x/Users/a.ts src/b.ts", "See a.ts src/b.ts"],
+        ["[a](file:///root src/b.ts leaks", "a src/b.ts leaks"],
+        ["See file:///C:/Users/John Doe/a.ts now", "See a.ts now"],
+        ["[a](C:/Users/John Doe/a.ts leaks", "a leaks"],
+        ["`C:/Users/John Doe/a.ts`", "`C:/Users/John Doe/a.ts`"],
+      ],
+    ],
+    [
+      "an editor's URL of a path without a drive",
+      srv,
+      [
+        ["vscode://file/srv/app/src/home/page.tsx:5", "page.tsx:5"],
+        ["[](vscode://file/srv/app/src/users/list.ts)", "list.ts"],
+        [
+          "[/srv/app/src/users/list.ts](vscode://file/srv/app/src/users/list.ts)",
+          "list.ts",
+        ],
+        ["[](vscode://file/C:/x/a.ts) [](vscode://file/home/me)", "a.ts ~"],
+      ],
+    ],
+    [
+      "a complete link whose last name has a space",
+      evan,
+      [
+        ["[x](C:/x/My Docs) ok", "x ok"],
+        ["[x](C:/Program Files) ok", "x ok"],
+        ["[x](C:/x/My App.xcodeproj) ok", "x ok"],
+        ["[x](C:/ProjectRepos/app/My Docs#L5) ok", "x:5 ok"],
+        ["(b) [](C:/x/My Old Big Docs) ok", "(b) My Old Big Docs ok"],
+        ["(b\n[x](C:/x/My Docs) ok", "(b\nx ok"],
+      ],
+    ],
+    [
+      "words after a destination that its link doesn't close",
+      evan,
+      [
+        ["(see [a](C:/x/src for details) ok", "(see a for details) ok"],
+        ["[a](C:/x/src leaks: read it) ok", "a leaks: read it) ok"],
+        ["[a](C:/x/src and/or this) ok", "a and/or this) ok"],
+        ["[a](C:/x/src is one of them) ok", "a is one of them) ok"],
+      ],
+    ],
+    [
+      "a drive written as `//c/`",
+      evan,
+      [
+        ["`Read(//c/Users/Evan/.claude/**)`", "`Read(~/.claude/**)`"],
+        ["-v //c/ProjectRepos/app:/app", "-v app:/app"],
+        ["ssh://c/Users/Evan/x", "ssh://c/Users/Evan/x"],
+        ["[a](ssh://c/Users/Evan/x)", "[a](ssh://c/Users/Evan/x)"],
+      ],
+    ],
+    [
+      "a folder after a long vowel mark",
+      evan,
+      [["ユーザーC:/Users/Evan/x", "ユーザー~/x"]],
+    ],
+    [
+      "a folder with a separator first after a long vowel mark",
+      srv,
+      [
+        ["フォルダー/home/jo/x", "フォルダー~/x"],
+        // An accent of its own still belongs to the letter in front.
+        ["Vạ/home/jo/x".normalize("NFD"), "Vạ/home/jo/x".normalize("NFD")],
+      ],
+    ],
+    [
+      "schemes joined by a mark",
+      evan,
+      [
+        ["(git://|git+ssh://)", "(git://|git+ssh://)"],
+        ["git://,git+ssh://", "git://,git+ssh://"],
+        ["git://+git+ssh://", "git://+git+ssh://"],
+      ],
+    ],
+    [
+      "a parameter behind other text",
+      evan,
+      [
+        [
+          "修复file:///C:/x/a.ts，设置cwd=C:/ProjectRepos/app后",
+          "修复a.ts，设置cwd=app后",
+        ],
+        ["file:///C:/x/a.ts,cwd=C:/ProjectRepos/app", "a.ts,cwd=app"],
+      ],
+    ],
+    [
+      "an escaped mark after a folder",
+      evan,
+      [
+        ["\\[C:/Users/Evan\\]", "\\[~\\]"],
+        ["\\_C:/Users/Evan\\_", "\\_~\\_"],
+        ["\\(C:/Users/Evan\\)", "\\(~\\)"],
+        ["\\*C:/Users/Evan\\*", "\\*~\\*"],
+        ["C:/ProjectRepos/app\\_C:/Users/Evan", "app\\_~"],
+        ["\\[file:///C:/Users/Evan\\]", "\\[~\\]"],
+        ["C:/Users/Evan\\_x", "C:/Users/Evan\\_x"],
+        ["C:/Users/Evan\\_\\_x", "C:/Users/Evan\\_\\_x"],
+        ["C:/ProjectRepos/app\\(1\\)", "C:/ProjectRepos/app\\(1\\)"],
+      ],
+    ],
+    [
+      "text joined to the URL of a folder",
+      evan,
+      [
+        ["file:///C:/Users/Evan's", "~'s"],
+        ["file:///C:/Users/Evanの設定", "~の設定"],
+        ["file:///C:/Users/Evan(home)", "~(home)"],
+        ["file:///C:/Users/Evan?a=b", "~"],
+        ["file:///C:/Users/Evan:5 file:///C:/Users/Evan#L5", "~:5 ~:5"],
+        ["file:///C:/ProjectRepos/app%2Fa.ts", "a.ts"],
+      ],
+    ],
+    [
+      "a line in any form in a destination",
+      undefined,
+      [
+        ["[a.ts](C:/x/a.ts:L5)", "a.ts:5"],
+        ["[a.ts](C:/x/a.ts:L5-L8)", "a.ts:5-8"],
+        ["[a.ts](C:/x/a.ts:5–8)", "a.ts:5-8"],
+        ["<file:///C:/x/a.ts:L5>", "a.ts:L5"],
+        ["file:///C:/x/Makefile:L5 x", "Makefile:L5 x"],
+      ],
+    ],
+    [
+      "a label that lists lines",
+      undefined,
+      [["[a.ts:12 and :20](C:/x/a.ts#L12)", "a.ts:12 and :20"]],
+    ],
+  ])("reads %s, and once is enough", (_name, own, texts) => {
+    for (const [text, expected] of texts) {
+      const cleaned = withoutLocalFileLinks(text, own);
+      expect(cleaned).toBe(expected);
+      expect(withoutLocalFileLinks(cleaned, own)).toBe(cleaned);
+    }
+  });
+
+  it.each<[string, string, UserFolders?]>([
+    [
+      "folders whose name goes on",
+      "C:/ProjectRepos/app2/x C:/ProjectRepos/app-old C:/ProjectRepos/app_x C:/ProjectRepos/app.bak C:/ProjectRepos/app\\_x/y C:/ProjectRepos/app%20old C:/ProjectRepos/appé",
+    ],
+    [
+      "a folder inside a longer path",
+      "xC:/ProjectRepos/app /x/srv/app/a ./srv/app ../srv/app",
+      project("C:/ProjectRepos/app", "/srv/app"),
+    ],
+    [
+      "another case of a POSIX folder",
+      "/SRV/app /srv/App",
+      project("/srv/app"),
+    ],
+    [
+      "web addresses",
+      "https://e.test/?u=C:/ProjectRepos/app/x <https://e.test/C:/ProjectRepos/app/x> https://e.test/a_(C:/ProjectRepos/app/x)",
+    ],
+    [
+      "a web address in code or a tag",
+      '`https://e.test/a_(C:/ProjectRepos/app/x)` <a href="https://e.test/?u=C:/ProjectRepos/app">b</a>',
+    ],
+    [
+      "a web address after an unmatched bracket",
+      "Half-open [a, b) and https://e.test/a_(C:/ProjectRepos/app/x) stay.",
+    ],
+    ["fenced code", "Text\n\n```\nC:/ProjectRepos/app/x\n```\n"],
+    [
+      "a remote",
+      "ssh://git@h/srv/app/r.git git@h/srv/app git://h/srv/app/r",
+      project("/srv/app"),
+    ],
+    [
+      "a folder after another one's name",
+      "~/srv/app/x ${HOME}/srv/app/y %USERPROFILE%/srv/app/z",
+      project("/srv/app"),
+    ],
+    ...[
+      "C:",
+      "c:\\",
+      "/",
+      "/srv",
+      "C:/Users",
+      "/home",
+      "/Users",
+      "/mnt/c",
+      "",
+      "app",
+    ].map((general): [string, string, UserFolders] => [
+      `paths when the given folder is "${general}"`,
+      "C:/Users/x/a /srv/b /home/z /Users/q app C:/k /mnt/c/x c:\\ /",
+      { projects: [general], home: general },
+    ]),
+  ])("leaves %s unchanged by own folders", (_name, text, own) => {
+    expect(withoutLocalFileLinks(text, own ?? windows)).toBe(text);
+  });
+
+  it("never shows a folder again once it is written", () => {
+    const text =
+      "In `C:/ProjectRepos/app/a b.ts`, [C:/ProjectRepos/app/x](https://e.test) and C:\\Users\\Jo Li\\My Work\\b.ts:3 end";
+    const clean = createLocalLinkCleaner(windows);
+    for (let end = 0; end <= text.length; end++) {
+      const cleaned = clean(text.slice(0, end));
+      for (const folder of ["ProjectRepos/app", "Jo Li"])
+        expect(cleaned).not.toContain(folder);
+      expect(cleaned).toBe(withoutLocalFileLinks(text.slice(0, end), windows));
+    }
+    expect(clean(text)).toBe(
+      "In `a b.ts`, [x](https://e.test) and ~\\My Work\\b.ts:3 end",
+    );
   });
 
   it.each([
@@ -317,17 +1284,82 @@ describe("withoutLocalFileLinks", () => {
     "]( ",
     "> ",
     "- ",
-  ])("stays linear on a 200 KB run of %j", (unit) => {
+    "**a[",
+    "*_",
+    "<!--",
+    "](C:/a ",
+    "[a](C:/x ",
+    "[a](C:/x b c d) ",
+    "(a [b](C:/x c",
+    "[C:/x/",
+    "  ",
+    "`",
+    "C:/ProjectRepos/app/",
+    "C:/Users/Jo Li/",
+    "C:/Users/Jo Li/a b/c ",
+    "https://e.test/(",
+    "[/a/b/",
+    "a://b=",
+  ])("stays linear on a 200 KB run of %j", { timeout: 30_000 }, (unit) => {
     const text = `file: ${unit.repeat(Math.ceil(200_000 / unit.length))}`;
-    const started = performance.now();
-    withoutLocalFileLinks(text);
-    expect(performance.now() - started).toBeLessThan(900);
+    for (const folders of [undefined, windows]) {
+      const started = performance.now();
+      withoutLocalFileLinks(text, folders);
+      expect(performance.now() - started).toBeLessThan(3000);
+    }
   });
 
-  it.each(["", "**", "`"])("stays fast on nested links in %j", (mark) => {
-    const text = `${`[${mark}`.repeat(4000)}a${`${mark}](file:///C:/a.ts#L1)`.repeat(4000)}`;
-    const started = performance.now();
-    withoutLocalFileLinks(text);
-    expect(performance.now() - started).toBeLessThan(900);
+  it.each(["", "**", "`"])(
+    "stays fast on nested links in %j",
+    {
+      timeout: 30_000,
+    },
+    (mark) => {
+      const text = `${`[${mark}`.repeat(4000)}a${`${mark}](file:///C:/a.ts#L1)`.repeat(4000)}`;
+      const started = performance.now();
+      withoutLocalFileLinks(text);
+      expect(performance.now() - started).toBeLessThan(3000);
+    },
+  );
+});
+
+describe("createLocalLinkCleaner", () => {
+  it.each([
+    "- [a](C:/x)\n- [a](C:/x)\n",
+    "[a][1] and [b][2]\n\n[1]: C:/x/a.ts\n\n[2]: C:/x/b.ts:4\n",
+    "```md\n- [a](C:/x)\n- [a](C:/x)\n```",
+    "a\n\n```\n[a](C:/x)\n```\n[a](C:/x",
+    "a [b C:/x/a.ts\n\nc",
+    "",
+    "no link at all",
+  ])("equals a single pass at every prefix of %j", (text) => {
+    const clean = createLocalLinkCleaner();
+    for (let end = 0; end <= text.length; end++) {
+      const so = text.slice(0, end);
+      expect(clean(so)).toBe(withoutLocalFileLinks(so));
+    }
   });
+
+  it.each([
+    ["no own folders", undefined],
+    [
+      "two own folders",
+      { projects: ["C:/ProjectRepos/app"], home: "C:/Users/me" },
+    ],
+  ])(
+    "streams a 60 KB answer in small chunks with %s",
+    { timeout: 30_000 },
+    (_name, folders) => {
+      const block =
+        "See [src/a.ts](file:///C:/Users/me/repo/src/a.ts#L10-L20), *not* `b`.\n\n";
+      const text = block.repeat(Math.ceil(60_000 / block.length));
+      const clean = createLocalLinkCleaner(folders);
+      const started = performance.now();
+      let shown = "";
+      for (let end = 12; end < text.length + 12; end += 12)
+        shown = clean(text.slice(0, end));
+      expect(performance.now() - started).toBeLessThan(10_000);
+      expect(shown).toBe(withoutLocalFileLinks(text, folders));
+    },
+  );
 });

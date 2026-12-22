@@ -12,6 +12,7 @@ import {
 } from "@/lib/ai/agent";
 import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { gitListTracked, readRepoInstructions } from "@/lib/git/api";
+import { useUiStore } from "@/lib/stores/ui";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
@@ -718,5 +719,22 @@ describe("plan store: Antigravity's session folder", () => {
     runs[0].settle();
     await flush();
     expect(cleanups()).toEqual([]);
+  });
+});
+
+describe("plan store: the run's own folders", () => {
+  it("are shortened after another repository was opened", async () => {
+    usePlanStore.setState({ runs: [plan("a")] });
+    useUiStore.setState({ repoPath: "C:/repo" });
+    const turn = await startTurn("a");
+    useUiStore.setState({ repoPath: "C:/other" });
+    turn.emit({ kind: "delta", text: "# T C:/repo/t\n\nSee C:/repo/src/a.ts" });
+    expect(find("a")?.text).toBe("# T t\n\nSee src/a.ts");
+    turn.emit({ kind: "delta", text: " in `C:/repo`, not C:/other/b.ts." });
+    await turn.finish();
+    expect(find("a")?.draft?.body).toContain(
+      "See src/a.ts in `repo`, not C:/other/b.ts.",
+    );
+    expect(JSON.stringify(find("a")?.draft)).not.toContain("C:/repo");
   });
 });
