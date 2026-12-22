@@ -34,11 +34,16 @@ import { TerminalDock } from "@/features/terminal/TerminalDock";
 import { formatUsd } from "@/lib/ai/cost";
 import { openContainerShell } from "@/lib/ai/sandbox";
 import { gitStatus } from "@/lib/git/api";
+import { repoKeys } from "@/lib/git/queries";
 import { commitRev } from "@/lib/git/ref-name";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { usePrAuditByBranch } from "@/lib/pulls/audit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
+import {
+  ARIA_DISABLED_CLASS,
+  heldButtonRender,
+} from "@/lib/use-disabled-reason";
 import { cn } from "@/lib/utils";
 import { DOCKED_CONTENT_MIN_PX } from "./AgentPickers";
 import { ContainerLaunchPanel } from "./ContainerLaunchPanel";
@@ -196,6 +201,8 @@ function SessionCanvas({
   ).length;
   // Actions are disabled while the agent runs or a keep/resume/discard is mid-flight.
   const blocked = session.running || busyId === session.id;
+  // Keep can answer with a refusal, so its button keeps focus while it checks.
+  const keepHeld = busyId === session.id && hasCommits;
   const title = session.turns[0]?.prompt.trim() || "Agent session";
 
   const doKeep = () => {
@@ -348,6 +355,9 @@ function SessionCanvas({
                 <Button
                   size="sm"
                   disabled={blocked || !hasCommits}
+                  focusableWhenDisabled={keepHeld}
+                  render={heldButtonRender(keepHeld)}
+                  className={ARIA_DISABLED_CLASS}
                   onClick={doKeep}
                 >
                   Keep
@@ -622,18 +632,19 @@ function IsolationChip({
 }
 
 export function SessionChanges({ session }: { session: AgentSession }) {
-  const hasCommits = session.kept || session.headHash !== session.base;
   const live = session.running && !session.kept;
-  // No status or diff read starts while an idle session is being discarded: Windows
-  // can't delete a folder a git child is using.
+  // No status read and no working-tree poll starts by itself while an idle session is
+  // being kept or discarded: Windows can't delete a folder a git child is using. The
+  // committed diff's reads and an error view's Retry still run.
   const discarding = useSessionsStore((s) => s.busyId === session.id) && !live;
+  const readsStatus = !live && !session.kept && !discarding;
   // An idle session can still hold edits (a refused checkpoint, a restart mid-turn)
   // or commits the agent made itself, so its worktree is read here;
   // WorktreeChangesView, once it shows, polls the same key.
   const read = useQuery({
     queryKey: ["session-worktree-status", session.worktreePath] as const,
     queryFn: () => gitStatus(session.worktreePath),
-    enabled: !live && !session.kept && !discarding,
+    enabled: readsStatus,
     // The key may hold a running turn's last poll, which proves nothing now.
     staleTime: 0,
     refetchOnWindowFocus: false,
@@ -646,22 +657,30 @@ export function SessionChanges({ session }: { session: AgentSession }) {
   const leftoversKey = `${session.id} ${session.turns.length} ${session.headHash}`;
   const [checkedKey, setCheckedKey] = useState<string | null>(null);
   const [uncommittedKey, setUncommittedKey] = useState<string | null>(null);
+  // After a restart mid-turn the agent's own commits show only in the read's head.
+  // Beside edits they count once the strip can offer those, or nothing would show them.
+  const readHead =
+    statusReadFailed(read) || read.isError ? null : read.data?.branch.oid;
+  const headMoved =
+    readHead != null &&
+    readHead !== session.base &&
+    (read.data?.entries.length === 0 || checkedKey === leftoversKey);
+  const hasCommits =
+    session.kept || session.headHash !== session.base || headMoved;
   const canHoldLeftovers = hasCommits && !session.kept && !live;
-  const checksLeftovers = canHoldLeftovers && !discarding;
   const { refetch } = read;
-  // The cached status, or a poll still in flight, may predate the turn's end, so only
-  // a read started after this commit counts: a poll is dropped here, before useQuery's
-  // own effect could join it, and the read below runs once useQuery is on this key.
-  // A checkpoint refused after a Stop changes nothing but the turns.
+  // Only a read started after the turn's end counts, for "No changes yet" as for the
+  // strip: one in flight is dropped here, before useQuery's own effect could join it.
+  // Keyed on the turns too, all a checkpoint refused after a Stop changes.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `session.turns` is a trigger, not read
   useLayoutEffect(() => {
-    if (!checksLeftovers) return;
+    if (!readsStatus) return;
     void queryClient.cancelQueries({
       queryKey: ["session-worktree-status", session.worktreePath],
       exact: true,
     });
   }, [
-    checksLeftovers,
+    readsStatus,
     leftoversKey,
     session.turns,
     session.worktreePath,
@@ -669,7 +688,7 @@ export function SessionChanges({ session }: { session: AgentSession }) {
   ]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `session.turns` and the path are triggers, not read
   useEffect(() => {
-    if (!checksLeftovers) return;
+    if (!readsStatus) return;
     let current = true;
     void refetch({ cancelRefetch: false }).then((r) => {
       if (current) setCheckedKey(r.isSuccess ? leftoversKey : null);
@@ -677,13 +696,7 @@ export function SessionChanges({ session }: { session: AgentSession }) {
     return () => {
       current = false;
     };
-  }, [
-    checksLeftovers,
-    leftoversKey,
-    session.turns,
-    session.worktreePath,
-    refetch,
-  ]);
+  }, [readsStatus, leftoversKey, session.turns, session.worktreePath, refetch]);
   // Counted as WorktreeChangesView counts its files.
   const leftovers =
     canHoldLeftovers && checkedKey === leftoversKey
@@ -701,13 +714,50 @@ export function SessionChanges({ session }: { session: AgentSession }) {
   let arm: "worktree" | "placeholder" | "diff" = "diff";
   if (live) arm = "worktree";
   else if (!hasCommits) {
-    const head = read.data?.branch.oid;
     if (statusReadFailed(read) || read.isError || read.data?.entries.length)
       arm = "worktree";
-    else if (!read.data || head === session.base) arm = "placeholder";
-    // A tree with no readable head is not provably unchanged.
-    else if (!head) arm = "worktree";
+    // A clean tree with no readable head, or off the session's branch, is not
+    // provably unchanged.
+    else
+      arm =
+        !read.data || (readHead && read.data.branch.name === session.branch)
+          ? "placeholder"
+          : "worktree";
   } else if (showUncommitted) arm = "worktree";
+  // Diff `base..branch` (not the cached headHash, which goes stale after a Keep
+  // squashes the checkpoints). A kept session has no worktree, but its branch +
+  // commits live in the shared object database, so read it from the main repo.
+  const diffRepo = session.kept ? session.repoPath : session.worktreePath;
+  const diffBase = commitRev(session.base);
+  // Those reads name the branch and never poll, so a checkpoint that lands late has to
+  // re-run them. One started before it is dropped here, ahead of useQuery's effects:
+  // a mount, and a refetch over no data, would otherwise join it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `headHash` is a trigger, not read
+  useLayoutEffect(() => {
+    void queryClient.cancelQueries({
+      queryKey: repoKeys.compare(diffRepo, diffBase, session.branch),
+    });
+  }, [diffRepo, diffBase, session.branch, session.headHash, queryClient]);
+  // Only a diff already on screen: one that mounts reads fresh by itself.
+  const diffShown = arm === "diff";
+  const shownHead = useRef<string | null>(null);
+  useEffect(() => {
+    const pair = `${diffRepo} ${diffBase} ${session.branch} `;
+    const shown = diffShown ? pair + session.headHash : null;
+    const before = shownHead.current;
+    shownHead.current = shown;
+    if (!shown || shown === before || !before?.startsWith(pair)) return;
+    void queryClient.invalidateQueries({
+      queryKey: repoKeys.compare(diffRepo, diffBase, session.branch),
+    });
+  }, [
+    diffShown,
+    diffRepo,
+    diffBase,
+    session.branch,
+    session.headHash,
+    queryClient,
+  ]);
   // The arms are different views in one slot: the landing span takes focus only
   // when focus sat inside the leaving arm's wrapper as that wrapper detached
   // and is now on <body>. Keyed per arm so the wrapper detaches with its view;
@@ -736,6 +786,9 @@ export function SessionChanges({ session }: { session: AgentSession }) {
     leftovers === 1
       ? "1 file has uncommitted edits."
       : `${leftovers} files have uncommitted edits.`;
+  const toggleUncommitted = () =>
+    setUncommittedKey(showUncommitted ? null : leftoversKey);
+  useHotkeyAction("agent-toggle-uncommitted", toggleUncommitted, stripShown);
   // Outside the keyed arms, so the button keeps focus across the swap it starts. The
   // status region is mounted before its text arrives, or it may never announce.
   const strip = (
@@ -747,13 +800,7 @@ export function SessionChanges({ session }: { session: AgentSession }) {
         <div ref={stripRescue.retryRef} className="shrink-0">
           <InfoNote
             action={
-              <Button
-                size="xs"
-                variant="outline"
-                onClick={() =>
-                  setUncommittedKey(showUncommitted ? null : leftoversKey)
-                }
-              >
+              <Button size="xs" variant="outline" onClick={toggleUncommitted}>
                 {showUncommitted ? "Show committed changes" : "Show them"}
               </Button>
             }
@@ -797,18 +844,15 @@ export function SessionChanges({ session }: { session: AgentSession }) {
       </>
     );
   }
-  // Diff `base..branch` (not the cached headHash, which goes stale after a Keep
-  // squashes the checkpoints). A kept session has no worktree, but its branch +
-  // commits live in the shared object database, so read it from the main repo.
   return (
     <>
       {landing}
       {strip}
       <div key={arm} ref={diffRescue.retryRef} className="min-h-0 flex-1">
         <BranchDiffView
-          repoPath={session.kept ? session.repoPath : session.worktreePath}
+          repoPath={diffRepo}
           base={session.base}
-          baseRev={commitRev(session.base)}
+          baseRev={diffBase}
           compare={session.branch}
           filterSurface="session"
         />

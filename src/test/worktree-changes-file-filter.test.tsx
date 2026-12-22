@@ -216,7 +216,16 @@ describe("WorktreeChangesView's diff read per entry shape", () => {
         false,
       );
       expect(gitDiffFile).not.toHaveBeenCalled();
-    } else expect(gitSessionFileDiff).not.toHaveBeenCalled();
+    } else {
+      expect(gitDiffFile).toHaveBeenCalledWith(
+        WT,
+        "a.ts",
+        false,
+        sides.unstaged === "untracked",
+        false,
+      );
+      expect(gitSessionFileDiff).not.toHaveBeenCalled();
+    }
   });
 });
 

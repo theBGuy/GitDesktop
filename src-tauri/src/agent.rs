@@ -2315,7 +2315,7 @@ fn opencode2_probe_answer(captured: AppResult<Captured>, timeout: Duration) -> P
     }
 }
 
-/// The longest stretch of opencode's own text a GitDesktop sentence quotes.
+/// The longest stretch of an agent's own text a GitDesktop sentence quotes.
 fn opencode2_clip(text: &str) -> String {
     text.chars().take(200).collect()
 }
@@ -2840,6 +2840,21 @@ fn opencode2_timeout_message(
             "{message} opencode was still retrying: {}",
             opencode2_clip(retry)
         ),
+        None => message,
+    }
+}
+
+/// The reason a Codex run's unresolved error gave; an error that gave none is kept as
+/// an empty string, so recovery still clears the status line it wrote.
+fn codex_reason(last_error: &Option<String>) -> Option<&str> {
+    last_error.as_deref().filter(|reason| !reason.is_empty())
+}
+
+/// A timeout's message for a Codex run: the deadline sentence, then the reason of an
+/// error no later item cleared.
+fn codex_timeout_message(message: String, last_error: &Option<String>) -> String {
+    match codex_reason(last_error) {
+        Some(reason) => format!("{message} Codex's last error: {}", opencode2_clip(reason)),
         None => message,
     }
 }
@@ -5459,8 +5474,8 @@ fn codex_command_kind(cmd: &str) -> &'static str {
 /// `agent_message` into `last_message` (the final one is the review) and emits
 /// `Done` at the terminal `turn.completed` or `Error` at `turn.failed`. Codex can
 /// recover after an `error` line, so report it as status and keep the last nonblank
-/// reason in case the failure message or terminal line is missing. The next non-error
-/// item clears both the status and the kept reason.
+/// reason (read through `codex_reason`) in case the failure message or terminal line is
+/// missing. The next non-error item clears both the status and the kept reason.
 fn parse_codex_line(
     line: &str,
     last_message: &mut String,
@@ -5478,7 +5493,7 @@ fn parse_codex_line(
             .get("thread_id")
             .and_then(|t| t.as_str())
             .map(|id| ReviewEvent::NativeSession { id: id.to_string() }),
-        "item.started" | "item.completed" => {
+        "item.started" | "item.updated" | "item.completed" => {
             let item = v.get("item")?;
             let item_type = item.get("type")?.as_str()?;
             if item_type == "error" {
@@ -5516,7 +5531,7 @@ fn parse_codex_line(
                 .and_then(|e| e.get("message"))
                 .and_then(|m| m.as_str())
                 .filter(|m| !m.trim().is_empty())
-                .or(last_error.as_deref())
+                .or(codex_reason(last_error))
                 .unwrap_or(GENERIC_ERROR),
         )),
         "error" => {
@@ -5524,11 +5539,12 @@ fn parse_codex_line(
                 .get("message")
                 .and_then(|m| m.as_str())
                 .filter(|m| !m.trim().is_empty());
-            let text = reason.unwrap_or(GENERIC_ERROR).to_string();
             if reason.is_some() || last_error.is_none() {
-                *last_error = Some(text.clone());
+                *last_error = Some(reason.unwrap_or_default().to_string());
             }
-            Some(ReviewEvent::Status { text })
+            Some(ReviewEvent::Status {
+                text: reason.unwrap_or(GENERIC_ERROR).to_string(),
+            })
         }
         _ => None,
     }
@@ -5752,13 +5768,14 @@ fn parse_opencode_line(
 ///
 /// `synthetic_error` carries the text of a synthetic API-error assistant message
 /// forward to the terminal line; see `claude_result_is_error` for why the CLI's
-/// own `is_error` flag can't be trusted alone.
+/// own `is_error` flag can't be trusted alone. `resumed`: see `claude_turn_cost`.
 fn parse_claude_line(
     line: &str,
     tool_inputs: &mut std::collections::HashMap<i64, (String, String)>,
     emitted_text: &mut bool,
     pending_sep: &mut bool,
     synthetic_error: &mut Option<String>,
+    resumed: bool,
 ) -> Option<ReviewEvent> {
     let line = line.trim();
     if line.is_empty() {
@@ -5876,16 +5893,17 @@ fn parse_claude_line(
             Some(ReviewEvent::Done {
                 text: claude_result_text(&v, text, is_error),
                 is_error,
-                cost_usd: claude_turn_cost(&v),
+                cost_usd: claude_turn_cost(&v, resumed),
             })
         }
         _ => None,
     }
 }
 
-/// Claude's total includes earlier turns on resume. Use it only when the CLI
-/// omits per-turn usage or a model's cost is missing or malformed.
-fn claude_turn_cost(v: &serde_json::Value) -> Option<f64> {
+/// What this turn cost: the sum of its per-model usage. Without a readable one, the
+/// result's total stands in on a fresh run only: on a resumed conversation it counts
+/// the earlier turns too, so the turn reports no cost.
+fn claude_turn_cost(v: &serde_json::Value, resumed: bool) -> Option<f64> {
     v.get("model_usage_since_last_result")
         .and_then(|usage| usage.as_object())
         .and_then(|models| {
@@ -5893,7 +5911,18 @@ fn claude_turn_cost(v: &serde_json::Value) -> Option<f64> {
                 Some(sum + model.get("costUSD")?.as_f64()?)
             })
         })
-        .or_else(|| v.get("total_cost_usd").and_then(|c| c.as_f64()))
+        .or_else(|| {
+            (!resumed)
+                .then(|| v.get("total_cost_usd"))
+                .flatten()
+                .and_then(|c| c.as_f64())
+        })
+}
+
+/// Whether `args`, a Claude run's own or the container command that ends with them,
+/// continue an earlier conversation; a fork does too.
+fn claude_args_resume(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--resume")
 }
 
 /// A failed `result` line with a blank `result` carries its reason in `errors`
@@ -6225,6 +6254,7 @@ async fn stream_agent(
     if turn_cancel_fired(&cancel) {
         return Ok(None);
     }
+    let claude_resumed = claude_args_resume(&args);
     let mut cmd = Command::new(binary);
     sanitize_child_env(&mut cmd);
     cmd.args(args)
@@ -6340,6 +6370,7 @@ async fn stream_agent(
                                 &mut emitted_text,
                                 &mut pending_sep,
                                 &mut claude_synthetic_error,
+                                claude_resumed,
                             ),
                             AgentKind::Codex => parse_codex_line(
                                 &l,
@@ -6499,9 +6530,12 @@ async fn stream_agent(
             on_event,
             &mut terminal,
             ReviewEvent::Error {
-                message: opencode2_timeout_message(
-                    timeout_message(noun, timeout, timeout_hint),
-                    opencode2.as_ref().map(|stream| &stream.parser),
+                message: codex_timeout_message(
+                    opencode2_timeout_message(
+                        timeout_message(noun, timeout, timeout_hint),
+                        opencode2.as_ref().map(|stream| &stream.parser),
+                    ),
+                    &codex_error,
                 ),
                 partial_text,
                 timed_out: true,
@@ -6547,8 +6581,8 @@ fn no_terminal_message(
     stderr: &str,
     noun: &str,
 ) -> String {
-    let msg = match (kind, codex_error) {
-        (AgentKind::Codex, Some(message)) => return message,
+    let msg = match (kind, codex_reason(&codex_error)) {
+        (AgentKind::Codex, Some(reason)) => return reason.to_string(),
         (AgentKind::Antigravity, _) => crate::agy::agy_stderr_detail(stderr),
         _ => stderr.trim().to_string(),
     };
@@ -12365,6 +12399,56 @@ opencode/x-preview-f-free
     }
 
     #[test]
+    fn codex_items_that_start_update_or_complete_clear_the_error() {
+        for event in ["item.started", "item.updated", "item.completed"] {
+            let mut error = None;
+            parse_codex_line(CODEX_DISCONNECT, &mut String::new(), &mut error);
+            let line = serde_json::json!({"type": event,
+                "item": {"id": "item_1", "type": "todo_list", "items": []}});
+            let cleared = parse_codex_line(&line.to_string(), &mut String::new(), &mut error);
+            assert!(
+                matches!(&cleared, Some(ReviewEvent::Status { text }) if text.is_empty()),
+                "{event} must clear the status, got {cleared:?}"
+            );
+            assert_eq!(error, None, "{event} must clear the reason");
+        }
+    }
+
+    #[test]
+    fn a_timeout_names_only_codexs_unresolved_error() {
+        let base = || timeout_message("session", Duration::from_secs(1800), false);
+        let message = |lines: &[&str]| {
+            let mut error = None;
+            for line in lines {
+                parse_codex_line(line, &mut String::new(), &mut error);
+            }
+            codex_timeout_message(base(), &error)
+        };
+        assert_eq!(
+            message(&[CODEX_DISCONNECT]),
+            format!("The session timed out after 30 minutes. Codex's last error: {DISCONNECT}")
+        );
+        let recovered = r#"{"type":"item.updated","item":{"type":"todo_list"}}"#;
+        assert_eq!(message(&[CODEX_DISCONNECT, recovered]), base());
+        assert_eq!(message(&[]), base());
+        assert_eq!(message(&[r#"{"type":"error"}"#]), base());
+        let long = format!(r#"{{"type":"error","message":"{}"}}"#, "x".repeat(300));
+        assert_eq!(
+            message(&[&long]),
+            format!("{} Codex's last error: {}", base(), "x".repeat(200))
+        );
+    }
+
+    #[test]
+    fn stream_agents_deadline_passes_codexs_kept_error() {
+        const WIRED: &str = "message:codex_timeout_message(opencode2_timeout_message(timeout_message(noun,timeout,timeout_hint),opencode2.as_ref().map(|stream|&stream.parser)),&codex_error),";
+        let body = stream_agent_body(include_str!("agent.rs")).expect("stream_agent's body");
+        assert_eq!(body.matches(WIRED).count(), 1);
+        let unwired = body.replacen("&codex_error)", "&None)", 1);
+        assert_eq!(unwired.matches(WIRED).count(), 0);
+    }
+
+    #[test]
     fn codex_warning_item_preserves_the_error_until_failure() {
         let failed = r#"{"type":"turn.failed"}"#;
         let events = codex_events(&[CODEX_DISCONNECT, CODEX_WARNING, failed]);
@@ -12426,7 +12510,7 @@ opencode/x-preview-f-free
     }
 
     #[test]
-    fn codex_unusable_error_message_keeps_an_earlier_reason_or_the_generic_text() {
+    fn codex_unusable_error_message_keeps_an_earlier_reason_or_none() {
         for line in [
             r#"{"type":"error"}"#,
             r#"{"type":"error","message":42}"#,
@@ -12440,7 +12524,25 @@ opencode/x-preview-f-free
                     event,
                     Some(ReviewEvent::Status { text }) if text == "Codex reported an error."
                 ));
-                assert_eq!(error.as_deref(), prior.or(Some("Codex reported an error.")));
+                assert_eq!(codex_reason(&error), prior);
+                // With no reason kept, stderr is not hidden behind the generic sentence.
+                assert_eq!(
+                    no_terminal_message(AgentKind::Codex, error.clone(), "auth failed", "review"),
+                    prior.unwrap_or("auth failed")
+                );
+                let failed = r#"{"type":"turn.failed"}"#;
+                let end = parse_codex_line(failed, &mut String::new(), &mut error.clone());
+                assert!(matches!(
+                    end,
+                    Some(ReviewEvent::Error { message, .. })
+                        if message == prior.unwrap_or("Codex reported an error.")
+                ));
+                // The status line the error wrote is still cleared on recovery.
+                let item = r#"{"type":"item.completed","item":{"type":"reasoning"}}"#;
+                assert!(matches!(
+                    parse_codex_line(item, &mut String::new(), &mut error),
+                    Some(ReviewEvent::Status { text }) if text.is_empty()
+                ));
             }
         }
     }
@@ -12478,10 +12580,18 @@ opencode/x-preview-f-free
         let d1 = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_pa"}}}"#;
         let d2 = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"th\":\"src/x.ts\"}"}}}"#;
         let stop = r#"{"type":"stream_event","event":{"type":"content_block_stop","index":1}}"#;
-        assert!(parse_claude_line(start, &mut acc, &mut emitted, &mut pending, &mut syn).is_none());
-        assert!(parse_claude_line(d1, &mut acc, &mut emitted, &mut pending, &mut syn).is_none());
-        assert!(parse_claude_line(d2, &mut acc, &mut emitted, &mut pending, &mut syn).is_none());
-        let ev = parse_claude_line(stop, &mut acc, &mut emitted, &mut pending, &mut syn).unwrap();
+        assert!(
+            parse_claude_line(start, &mut acc, &mut emitted, &mut pending, &mut syn, false)
+                .is_none()
+        );
+        assert!(
+            parse_claude_line(d1, &mut acc, &mut emitted, &mut pending, &mut syn, false).is_none()
+        );
+        assert!(
+            parse_claude_line(d2, &mut acc, &mut emitted, &mut pending, &mut syn, false).is_none()
+        );
+        let ev =
+            parse_claude_line(stop, &mut acc, &mut emitted, &mut pending, &mut syn, false).unwrap();
         match ev {
             ReviewEvent::Tool { tool, target } => {
                 assert_eq!(tool, "read");
@@ -12524,8 +12634,8 @@ opencode/x-preview-f-free
         let result = r#"{"type":"result","result":"The fix is X.","is_error":false}"#;
 
         for (line, expect) in [(t1a, Some("Looking at ")), (t1b, Some("the code."))] {
-            let ev =
-                parse_claude_line(line, &mut acc, &mut emitted, &mut pending, &mut syn).unwrap();
+            let ev = parse_claude_line(line, &mut acc, &mut emitted, &mut pending, &mut syn, false)
+                .unwrap();
             match ev {
                 ReviewEvent::Delta { text } => {
                     assert_eq!(text, expect.unwrap());
@@ -12535,17 +12645,25 @@ opencode/x-preview-f-free
             }
         }
         // Block-1 stop arms the separator; the tool block's stop leaves it armed.
-        parse_claude_line(stop1, &mut acc, &mut emitted, &mut pending, &mut syn);
+        parse_claude_line(stop1, &mut acc, &mut emitted, &mut pending, &mut syn, false);
         assert!(pending, "a text block's stop arms the separator");
-        parse_claude_line(tstart, &mut acc, &mut emitted, &mut pending, &mut syn);
-        parse_claude_line(tstop, &mut acc, &mut emitted, &mut pending, &mut syn);
+        parse_claude_line(
+            tstart,
+            &mut acc,
+            &mut emitted,
+            &mut pending,
+            &mut syn,
+            false,
+        );
+        parse_claude_line(tstop, &mut acc, &mut emitted, &mut pending, &mut syn, false);
         assert!(
             pending,
             "a tool block's stop leaves the pending separator intact"
         );
 
         // Block-2's first delta is prefixed `\n\n`.
-        let ev = parse_claude_line(t2, &mut acc, &mut emitted, &mut pending, &mut syn).unwrap();
+        let ev =
+            parse_claude_line(t2, &mut acc, &mut emitted, &mut pending, &mut syn, false).unwrap();
         match ev {
             ReviewEvent::Delta { text } => {
                 assert_eq!(text, "\n\nThe fix is X.");
@@ -12553,10 +12671,17 @@ opencode/x-preview-f-free
             }
             other => panic!("expected Delta, got {other:?}"),
         }
-        parse_claude_line(stop2, &mut acc, &mut emitted, &mut pending, &mut syn);
+        parse_claude_line(stop2, &mut acc, &mut emitted, &mut pending, &mut syn, false);
 
-        let done =
-            parse_claude_line(result, &mut acc, &mut emitted, &mut pending, &mut syn).unwrap();
+        let done = parse_claude_line(
+            result,
+            &mut acc,
+            &mut emitted,
+            &mut pending,
+            &mut syn,
+            false,
+        )
+        .unwrap();
         assert!(ends_turn(&done));
         match done {
             ReviewEvent::Done { text, .. } => {
@@ -12616,6 +12741,7 @@ opencode/x-preview-f-free
                 &mut false,
                 &mut false,
                 &mut None,
+                false,
             );
             let Some(ReviewEvent::Done {
                 cost_usd: Some(cost),
@@ -12628,6 +12754,97 @@ opencode/x-preview-f-free
         }
     }
 
+    #[test]
+    fn a_resumed_claude_turn_never_reports_the_running_total() {
+        for (line, expected) in [
+            (r#"{"type":"result","total_cost_usd":1}"#, None),
+            (
+                r#"{"type":"result","total_cost_usd":1,"model_usage_since_last_result":{"a":{}}}"#,
+                None,
+            ),
+            (
+                r#"{"type":"result","total_cost_usd":1,"model_usage_since_last_result":{"a":{"costUSD":0.1}}}"#,
+                Some(0.1),
+            ),
+        ] {
+            let v = serde_json::from_str(line).unwrap();
+            assert_eq!(claude_turn_cost(&v, true), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn claude_args_resume_reads_host_fork_and_container_runs() {
+        for (resume, fork) in [(true, false), (true, true), (false, false)] {
+            let inner = claude_session_args("", "sys", "sid", resume, fork, true, true, None, &[]);
+            let wrapped = crate::agent_sandbox::build_run_args(
+                "docker",
+                "claude",
+                "C:/wt",
+                Path::new("C:/home"),
+                "gd-session",
+                "gd-image",
+                None,
+                None,
+                &[],
+                &inner,
+            );
+            assert_eq!(claude_args_resume(&inner), resume, "host, fork {fork}");
+            assert_eq!(
+                claude_args_resume(&wrapped),
+                resume,
+                "container, fork {fork}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_agent_drops_the_total_of_a_resumed_claude_run_only() {
+        for (case, flag, expected) in [
+            ("fresh", "--session-id", Some(0.25)),
+            ("resumed", "--resume", None),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "gd-stream-claude-cost-{case}-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("fixture dir");
+            let line = r#"{"type":"result","is_error":false,"result":"ok","total_cost_usd":0.25}"#;
+            std::fs::write(dir.join("run.jsonl"), line).expect("fixture file");
+            // Prints the fixture; the flag rides along unread.
+            let (bin, args): (&str, Vec<String>) = if cfg!(windows) {
+                let argv = ["/C", "type", "run.jsonl", "&", "rem", flag];
+                ("cmd", argv.map(String::from).to_vec())
+            } else {
+                let argv = ["-c", "cat run.jsonl", flag];
+                ("sh", argv.map(String::from).to_vec())
+            };
+            let sink = collector();
+            let result = stream_agent(
+                Arc::new(Notify::new()),
+                AgentKind::Claude,
+                Path::new(bin),
+                args,
+                String::new(),
+                dir.to_str().expect("utf-8 temp dir"),
+                Duration::from_secs(60),
+                "session",
+                false,
+                None,
+                false,
+                &[],
+                &sink,
+                None,
+                None,
+            )
+            .await;
+            let _ = std::fs::remove_dir_all(&dir);
+            let Ok(Some(ReviewEvent::Done { cost_usd, .. })) = result else {
+                panic!("expected Done for the {case} run, got {result:?}");
+            };
+            assert_eq!(cost_usd, expected, "{case}");
+        }
+    }
+
     /// Feeds fixture lines through one parser state and returns the terminal `Done`.
     fn claude_done(lines: &[&str]) -> (String, bool) {
         let mut acc = std::collections::HashMap::new();
@@ -12635,7 +12852,7 @@ opencode/x-preview-f-free
         let mut syn = None;
         let mut last = None;
         for line in lines {
-            last = parse_claude_line(line, &mut acc, &mut emitted, &mut pending, &mut syn);
+            last = parse_claude_line(line, &mut acc, &mut emitted, &mut pending, &mut syn, false);
         }
         match last.expect("the terminal result emits Done") {
             ReviewEvent::Done { text, is_error, .. } => (text, is_error),

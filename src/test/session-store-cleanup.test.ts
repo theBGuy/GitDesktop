@@ -26,6 +26,9 @@ import {
   cleanupHostAgentHome,
   stopTestContainer,
 } from "@/lib/ai/sandbox";
+import { presentError } from "@/lib/error-summary";
+import { gitStatus, pathKind } from "@/lib/git/api";
+import type { FileEntry, RepoStatus } from "@/lib/git/types";
 import {
   removeWorktree,
   squashWorktree,
@@ -62,10 +65,10 @@ vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
   removeTranscript: vi.fn(async () => undefined),
   setKept: vi.fn(async () => undefined),
 }));
-// A clean tree still at the session's base.
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
-  gitStatus: vi.fn(async () => ({ branch: { oid: "base" }, entries: [] })),
+  gitStatus: vi.fn(),
+  pathKind: vi.fn(),
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
@@ -175,6 +178,17 @@ beforeEach(() => {
     log.push("removeWorktree");
     return OUTCOME;
   });
+  // A clean tree on the session's branch, still at its base.
+  vi.mocked(pathKind).mockReset();
+  vi.mocked(pathKind).mockResolvedValue("dir");
+  vi.mocked(gitStatus).mockReset();
+  vi.mocked(gitStatus).mockImplementation(
+    async (path) =>
+      ({
+        branch: { oid: "base", name: `gd/session/${path.split("/").pop()}` },
+        entries: [],
+      }) as unknown as RepoStatus,
+  );
   vi.mocked(runAgentSession).mockImplementation(
     (args) =>
       new Promise<ReviewEvent | null>((resolve) => {
@@ -188,6 +202,12 @@ beforeEach(() => {
     busyId: null,
     creating: false,
   });
+});
+
+afterEach(async () => {
+  // No run outlives its test: the unsettled count is module state, keyed by id.
+  for (const r of runs) r.finish();
+  await tick();
 });
 
 describe("sessions store: container sandbox cleanup", () => {
@@ -751,6 +771,219 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
     expect(useSessionsStore.getState().busyId).toBeNull();
   });
 
+  describe("keep over what it would lose or rewrite", () => {
+    const onBranch = (name: string | null, ...entries: Partial<FileEntry>[]) =>
+      ({
+        branch: { oid: "head", name },
+        entries: entries.map((e) => ({ staged: null, unstaged: null, ...e })),
+      }) as RepoStatus;
+    const holding = (...entries: Partial<FileEntry>[]) =>
+      onBranch("gd/session/k", ...entries);
+    const fresh = (path: string) => ({ path, unstaged: "untracked" as const });
+    const edited = (path: string) => ({ path, unstaged: "modified" as const });
+    const ONE =
+      "This session's worktree has 1 file whose edits aren't committed. Send the agent a message to commit them, or commit them yourself, then keep the session.";
+    const TWO =
+      "This session's worktree has 2 files whose edits aren't committed. Send the agent a message to commit them, or commit them yourself, then keep the session.";
+    const ON_SCRATCH =
+      "This session's worktree is on scratch, not on the session's own branch, and a squash would rewrite scratch. Switch it back to gd/session/k, then keep the session.";
+    const DETACHED =
+      "This session's worktree isn't on the session's own branch. Switch it back to gd/session/k, then keep the session.";
+    const refusals = () =>
+      vi.mocked(toastError).mock.calls.map(([e]) => presentError(e).summary);
+    beforeEach(() => {
+      vi.mocked(squashWorktree).mockClear();
+      useSessionsStore.setState({
+        sessions: [
+          seeded("k", { headHash: "head", ensembleId: "e" }),
+          seeded("sibling", { ensembleId: "e" }),
+        ],
+      });
+    });
+    const expectUntouched = () => {
+      expect(squashWorktree).not.toHaveBeenCalled();
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(find("k")?.kept).toBe(false);
+      expect(find("sibling")).toBeDefined();
+      expect(useSessionsStore.getState().busyId).toBeNull();
+    };
+
+    it.each([
+      ["a new file, with a squash", true, [fresh("a")], ONE],
+      ["an edit, with a squash", true, [edited("a")], ONE],
+      ["an edit, with no squash", false, [edited("a")], ONE],
+      ["both kinds", false, [edited("a"), fresh("b")], TWO],
+      [
+        "a staged edit edited again",
+        true,
+        [
+          {
+            path: "a",
+            staged: "modified" as const,
+            unstaged: "modified" as const,
+          },
+        ],
+        ONE,
+      ],
+      ["one path listed twice", true, [edited("a"), fresh("a")], ONE],
+    ])(
+      "%s refuses before anything stops",
+      async (_case, squash, list, text) => {
+        vi.mocked(gitStatus).mockResolvedValueOnce(holding(...list));
+        await useSessionsStore.getState().keepWinner("k", squash);
+        expect(refusals()).toEqual([text]);
+        expect(releaseFolder).not.toHaveBeenCalled();
+        expectUntouched();
+      },
+    );
+
+    it.each([
+      ["another branch", "scratch", ON_SCRATCH],
+      ["a detached head", null, DETACHED],
+    ])(
+      "a squash due on %s refuses, before and after the stop",
+      async (_case, name, text) => {
+        // Ahead of the loose edits, whose advice would commit onto that branch.
+        vi.mocked(gitStatus).mockResolvedValueOnce(onBranch(name, edited("a")));
+        await useSessionsStore.getState().keepWinner("k", true);
+        expect(releaseFolder).not.toHaveBeenCalled();
+        expectUntouched();
+        vi.mocked(gitStatus)
+          .mockResolvedValueOnce(holding())
+          .mockResolvedValueOnce(onBranch(name));
+        await useSessionsStore.getState().keepWinner("k", true);
+        expect(refusals()).toEqual([text, text]);
+        expect(log).toEqual(["release:C:/wt/k"]);
+        expectUntouched();
+      },
+    );
+
+    it("a keep with no squash goes on from another branch", async () => {
+      vi.mocked(gitStatus).mockResolvedValue(onBranch("scratch"));
+      await useSessionsStore.getState().keep("k", false);
+      expect(toastError).not.toHaveBeenCalled();
+      expect(find("k")?.kept).toBe(true);
+    });
+
+    it("one written by what ran inside refuses after the stop, before the squash", async () => {
+      vi.mocked(gitStatus)
+        .mockResolvedValueOnce(holding())
+        .mockResolvedValueOnce(holding(fresh("a")));
+      await useSessionsStore.getState().keepWinner("k", true);
+      expect(refusals()).toEqual([ONE]);
+      expect(log).toEqual(["release:C:/wt/k"]);
+      expect(releaseHandles.at(-1)?.done).toHaveBeenCalledTimes(1);
+      expectUntouched();
+    });
+
+    it.each([
+      ["before the stop", 0],
+      ["after it", 1],
+    ])("a failed read %s refuses with its own error", async (_case, reads) => {
+      const boom = new Error("no git");
+      if (reads === 1) vi.mocked(gitStatus).mockResolvedValueOnce(holding());
+      vi.mocked(gitStatus).mockRejectedValueOnce(boom);
+      await useSessionsStore.getState().keep("k", true);
+      expect(vi.mocked(toastError).mock.calls).toEqual([[boom]]);
+      expect(releaseFolder).toHaveBeenCalledTimes(reads);
+      expectUntouched();
+    });
+
+    // No squash can run in a folder that is gone, so the turns' commits stay.
+    it.each([
+      ["gone", false, 0],
+      ["gone, with a squash asked for", true, 0],
+      ["gone since the first look, with a squash asked for", true, 1],
+    ])("a folder that is %s keeps the session", async (_case, squash, seen) => {
+      if (seen === 1) vi.mocked(gitStatus).mockResolvedValueOnce(holding());
+      vi.mocked(gitStatus).mockRejectedValue(new Error("no such folder"));
+      vi.mocked(pathKind).mockResolvedValue("missing");
+      await useSessionsStore.getState().keep("k", squash);
+      expect(toastError).not.toHaveBeenCalled();
+      expect(vi.mocked(pathKind).mock.calls).toEqual(
+        Array(2 - seen).fill(["C:/wt", "k"]),
+      );
+      expect(squashWorktree).not.toHaveBeenCalled();
+      expect(log).toEqual([
+        "release:C:/wt/k",
+        "removeWorktree",
+        "forget:C:/wt/k",
+      ]);
+      expect(find("k")?.kept).toBe(true);
+    });
+
+    it.each<[string, () => void]>([
+      [
+        "a folder that is there but unreadable",
+        () => vi.mocked(pathKind).mockResolvedValue("dir"),
+      ],
+      [
+        "a folder that can't be looked up",
+        () => vi.mocked(pathKind).mockRejectedValue(new Error("denied")),
+      ],
+    ])("%s refuses with the status read's error", async (_case, arrange) => {
+      const boom = new Error("no git");
+      vi.mocked(gitStatus).mockRejectedValue(boom);
+      arrange();
+      await useSessionsStore.getState().keep("k", false);
+      expect(pathKind).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(toastError).mock.calls).toEqual([[boom]]);
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expectUntouched();
+    });
+
+    it("staged leftovers alone still squash and keep", async () => {
+      const staged = holding({ path: "s", staged: "added" });
+      vi.mocked(gitStatus)
+        .mockResolvedValueOnce(staged)
+        .mockResolvedValueOnce(staged);
+      await useSessionsStore.getState().keep("k", true);
+      expect(toastError).not.toHaveBeenCalled();
+      expect(squashWorktree).toHaveBeenCalledTimes(1);
+      expect(find("k")?.kept).toBe(true);
+    });
+
+    it("a discard reads nothing and takes them", async () => {
+      vi.mocked(gitStatus).mockClear();
+      await useSessionsStore.getState().discard("k");
+      expect(gitStatus).not.toHaveBeenCalled();
+      expect(find("k")).toBeUndefined();
+    });
+  });
+
+  it("a keep before a stopped run settles does nothing, and discards no sibling", async () => {
+    const info = vi.spyOn(toast, "info").mockImplementation(() => 0);
+    try {
+      await useSessionsStore
+        .getState()
+        .start(REPO, "Do it", "", "opencode", "", "e", undefined, "worktree");
+      await vi.waitFor(() => expect(runs).toHaveLength(1));
+      useSessionsStore.setState((st) => ({
+        sessions: [...st.sessions, seeded("sibling", { ensembleId: "e" })],
+      }));
+      await useSessionsStore.getState().cancel("wt-1");
+      await useSessionsStore.getState().keepWinner("wt-1", true);
+      expect(info.mock.calls).toEqual([
+        [
+          "GitDesktop is still saving this session's last turn. Try again in a moment.",
+        ],
+      ]);
+      expect(log).toEqual([]);
+      expect(find("wt-1")?.kept).toBe(false);
+      expect(find("sibling")).toBeDefined();
+      expect(useSessionsStore.getState().busyId).toBeNull();
+
+      runs[0]?.finish();
+      await tick();
+      await useSessionsStore.getState().keepWinner("wt-1", false);
+      expect(info.mock.calls.slice(1)).toEqual([]);
+      expect(find("wt-1")?.kept).toBe(true);
+      expect(find("sibling")).toBeUndefined();
+    } finally {
+      info.mockRestore();
+    }
+  });
+
   it("keepWinner discards failed and stopped arms with uncommitted edits, never a running one", async () => {
     const ended = (error: string) => ({
       prompt: "Do it",
@@ -769,6 +1002,20 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
         seeded("busy", { ensembleId: "e", running: true }),
       ],
     });
+    // Every loser's worktree holds edits, a new file included.
+    vi.mocked(gitStatus).mockImplementation(
+      async (path) =>
+        ({
+          branch: { oid: "base" },
+          entries:
+            path === "C:/wt/a"
+              ? []
+              : [
+                  { path: "t", staged: null, unstaged: "modified" },
+                  { path: "n", staged: null, unstaged: "untracked" },
+                ],
+        }) as unknown as RepoStatus,
+    );
     await useSessionsStore.getState().keepWinner("a", false);
     // The winner keeps its branch; each loser goes by force, branch included.
     expect(vi.mocked(removeWorktree).mock.calls).toEqual([
@@ -806,6 +1053,58 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
     ]);
     expect(useSessionsStore.getState().sessions.map((s) => s.id)).toEqual([
       "a",
+    ]);
+  });
+
+  /** Keeps arm "a", setting arm `id`'s `running` while a's folder is released. */
+  async function keepWhile(id: string, running: boolean) {
+    vi.mocked(releaseFolder).mockImplementationOnce(async (folder) => {
+      useSessionsStore.setState({
+        sessions: useSessionsStore
+          .getState()
+          .sessions.map((s) => (s.id === id ? { ...s, running } : s)),
+      });
+      return releaseHandle(folder);
+    });
+    await useSessionsStore.getState().keepWinner("a", false);
+  }
+
+  it("keepWinner leaves an arm that finishes while the keep runs", async () => {
+    useSessionsStore.setState({
+      sessions: [
+        seeded("a", { ensembleId: "e" }),
+        seeded("confirmed", { ensembleId: "e" }),
+        seeded("late", { ensembleId: "e", running: true }),
+      ],
+    });
+    await keepWhile("late", false);
+    expect(useSessionsStore.getState().sessions.map((s) => s.id)).toEqual([
+      "a",
+      "late",
+    ]);
+    expect(find("late")?.running).toBe(false);
+    expect(vi.mocked(removeWorktree).mock.calls.map((c) => c[1])).toEqual([
+      "C:/wt/a",
+      "C:/wt/confirmed",
+    ]);
+  });
+
+  it("keepWinner leaves a confirmed arm that is running again", async () => {
+    useSessionsStore.setState({
+      sessions: [
+        seeded("a", { ensembleId: "e" }),
+        seeded("again", { ensembleId: "e" }),
+        seeded("confirmed", { ensembleId: "e" }),
+      ],
+    });
+    await keepWhile("again", true);
+    expect(useSessionsStore.getState().sessions.map((s) => s.id)).toEqual([
+      "a",
+      "again",
+    ]);
+    expect(vi.mocked(removeWorktree).mock.calls.map((c) => c[1])).toEqual([
+      "C:/wt/a",
+      "C:/wt/confirmed",
     ]);
   });
 });

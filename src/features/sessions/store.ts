@@ -29,9 +29,10 @@ import {
 } from "@/lib/ai/sandbox";
 import { terminalErrorMessage } from "@/lib/ai/terminal-error";
 import { presentError } from "@/lib/error-summary";
-import { gitStatus } from "@/lib/git/api";
+import { gitStatus, pathKind } from "@/lib/git/api";
 import { normPath } from "@/lib/git/path";
 import { repoIdentity } from "@/lib/git/repo-identity";
+import type { RepoStatus } from "@/lib/git/types";
 import {
   type BranchCleanup,
   commitWorktreeAll,
@@ -42,6 +43,8 @@ import {
   resumeWorktree,
   squashWorktree,
 } from "@/lib/git/worktree";
+import { splitPath } from "@/lib/git/worktree-default-path";
+import { isWindows } from "@/lib/hotkeys/binding";
 import { emitNotification } from "@/lib/notifications/emit";
 import { asMcpServerArray, loadSettings } from "@/lib/settings/api";
 import {
@@ -384,11 +387,13 @@ function checkpointTurn(
     if (!s || !turn || turn.commitHash || turn.status === "done") return null;
     const msg = turn.prompt.split("\n")[0].slice(0, 72).trim() || "Agent turn";
     let hash = await commitWorktreeAll(s.worktreePath, msg);
-    // A clean tree over a moved head: the agent committed its own work.
-    if (hash === null && find()?.headHash === s.base) {
+    // A clean tree over a moved head: the agent committed its own work. Only on the
+    // session's branch, the one Keep and the committed diff read.
+    if (hash === null) {
       try {
-        const { oid } = (await gitStatus(s.worktreePath)).branch;
-        if (oid !== s.base) hash = oid;
+        const { oid, name } = (await gitStatus(s.worktreePath)).branch;
+        const known = [s.base, find()?.headHash];
+        if (name === s.branch && !known.includes(oid ?? s.base)) hash = oid;
       } catch {
         // Unread counts as nothing committed.
       }
@@ -427,7 +432,8 @@ function checkpointTurn(
 }
 
 /** Whether discarding session `id` could lose work. Any doubt answers true; only a
- *  fresh status read that shows a clean tree still at `base` proves it empty. */
+ *  fresh status read that shows a clean tree on its own branch, still at `base`,
+ *  proves it empty: off that branch, commits the agent left on it wouldn't show. */
 export async function sessionHasWork(id: string): Promise<boolean> {
   const find = () =>
     useSessionsStore.getState().sessions.find((s) => s.id === id);
@@ -445,7 +451,49 @@ export async function sessionHasWork(id: string): Promise<boolean> {
     s.turns.length !== before.turns.length ||
     status === null ||
     status.entries.length > 0 ||
+    status.branch.name !== s.branch ||
     status.branch.oid !== s.base
+  );
+}
+
+/** Whether nothing sits at `folder`; false on any doubt, a failed read included. */
+async function folderIsGone(folder: string): Promise<boolean> {
+  const { parent, name } = splitPath(folder, isWindows);
+  const kind = await pathKind(parent, name).catch(() => null);
+  return kind === "missing";
+}
+
+/** Throws when keeping `s` would lose edits or squash another branch, or when its
+ *  worktree can't be read. Checked ahead of the squash, which git's own refusal of the
+ *  removal would come after; that refusal also misses new files when
+ *  `status.showUntrackedFiles=no` hides them. Staged-only edits pass. Answers false for
+ *  a folder that is gone: it holds nothing, and no git command can run in it. */
+async function refuseUnsafeKeep(
+  s: AgentSession,
+  willSquash: boolean,
+): Promise<boolean> {
+  let status: RepoStatus;
+  try {
+    status = await gitStatus(s.worktreePath);
+  } catch (e) {
+    if (await folderIsGone(s.worktreePath)) return false;
+    throw e;
+  }
+  const { name } = status.branch;
+  if (willSquash && name !== s.branch)
+    throw new Error(
+      name === null
+        ? `This session's worktree isn't on the session's own branch. Switch it back to ${s.branch}, then keep the session.`
+        : `This session's worktree is on ${name}, not on the session's own branch, and a squash would rewrite ${name}. Switch it back to ${s.branch}, then keep the session.`,
+    );
+  // One path can be two records (a staged deletion, then the file back on disk).
+  const loose = new Set(
+    status.entries.filter((e) => e.unstaged).map((e) => e.path),
+  ).size;
+  if (loose === 0) return true;
+  const files = loose === 1 ? "1 file" : `${loose} files`;
+  throw new Error(
+    `This session's worktree has ${files} whose edits aren't committed. Send the agent a message to commit them, or commit them yourself, then keep the session.`,
   );
 }
 
@@ -1099,15 +1147,24 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
   keep: async (id, squash) => {
     const s = get().sessions.find((x) => x.id === id);
     if (!s || s.kept || s.running || get().busyId) return;
+    // A stopped run's edits may still be on their way into a commit. Never waited for
+    // here: `busyId` locks every session, and a process that won't die would hold it.
+    if (unsettledRuns.has(id)) {
+      toast.info(
+        "GitDesktop is still saving this session's last turn. Try again in a moment.",
+      );
+      return;
+    }
     set({ busyId: id });
     try {
+      const willSquash = squash && s.headHash !== s.base;
+      await refuseUnsafeKeep(s, willSquash);
       // Free the worktree dir but keep the branch (it holds the work). The
       // session lingers as a `kept` record you can resume later. Without a
       // squash, a removal git is certain to refuse answers in git's words,
       // stopping nothing and running nothing. A squash can make staged-only
       // changes clean, so a refusal read before it proves nothing: then, as on
       // any doubt, what runs inside stops first.
-      const willSquash = squash && s.headHash !== s.base;
       const refusal = willSquash
         ? null
         : await certainRemoveRefusal(s.repoPath, s.worktreePath);
@@ -1118,7 +1175,9 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
         await stopTestContainer(s.worktreePath).catch(() => undefined);
       const release = await releaseFolder(s.worktreePath);
       try {
-        if (willSquash) {
+        // Again now that nothing runs inside: what ran may have written since.
+        const present = await refuseUnsafeKeep(s, willSquash);
+        if (willSquash && present) {
           const msg =
             s.turns[0]?.prompt.split("\n")[0].slice(0, 72).trim() ||
             "Agent session";
@@ -1146,18 +1205,24 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
   keepWinner: async (id, squash) => {
     const me = get().sessions.find((x) => x.id === id);
     if (!me) return;
+    // The arms the user confirmed: idle, non-kept members of the same ensemble, taken
+    // before the keep so an arm that finishes during it is never deleted.
+    const confirmed = get()
+      .sessions.filter(
+        (x) =>
+          me.ensembleId &&
+          x.ensembleId === me.ensembleId &&
+          x.id !== id &&
+          !x.kept &&
+          !x.running,
+      )
+      .map((x) => x.id);
     await get().keep(id, squash);
     // Only drop the siblings if the keep actually landed (it no-ops while busy).
-    if (!get().sessions.find((x) => x.id === id)?.kept || !me.ensembleId)
-      return;
-    // Discard the other arms — idle, non-kept members of the same ensemble.
-    // Sequential because discard() serializes on busyId; running arms are left
-    // for the user to stop, kept arms are independent records.
-    const siblings = get().sessions.filter(
-      (x) =>
-        x.ensembleId === me.ensembleId && x.id !== id && !x.kept && !x.running,
-    );
-    for (const s of siblings) await get().discard(s.id);
+    if (!get().sessions.find((x) => x.id === id)?.kept) return;
+    // Sequential because discard() serializes on busyId; it skips an arm that is gone,
+    // kept or running again by its turn.
+    for (const armId of confirmed) await get().discard(armId);
   },
 
   resume: async (id) => {
@@ -1169,10 +1234,16 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
       // conversation resumes via `--resume` on the next message.
       await resumeWorktree(s.repoPath, s.worktreePath, s.branch);
       persist(() => setKept(id, false));
+      // Keep's squash moved the branch past `headHash`, and the next turn's checkpoint
+      // would take that commit for the agent's own.
+      const tip = await gitStatus(s.worktreePath).then(
+        ({ branch }) => (branch.name === s.branch ? branch.oid : null),
+        () => null,
+      );
       set({
         busyId: null,
         sessions: get().sessions.map((x) =>
-          x.id === id ? { ...x, kept: false } : x,
+          x.id === id ? { ...x, kept: false, headHash: tip ?? x.headHash } : x,
         ),
       });
     } catch (e) {

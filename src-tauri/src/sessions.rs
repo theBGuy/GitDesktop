@@ -5,10 +5,9 @@
 //! share the same app-data isolation). Line 1 is the immutable `session` header;
 //! a turn appends a `turn` line (the prompt) when it starts and a `result` line
 //! (status + narration + the checkpoint commit) when it ends, with a second
-//! `result` line if leftover edits are committed later (the fold keeps
-//! the newest result). Mutable session
-//! fields (model, kept) are appended as `meta`/`status` events and folded
-//! last-wins on read.
+//! `result` line if leftover edits are committed later (the fold keeps the newest
+//! result). Mutable session fields (model, kept) are appended as `meta`/`status`
+//! events and folded last-wins on read.
 //!
 //! Nothing is ever rewritten — appends are O(1), so a long, resumable
 //! conversation never re-serializes its whole history (the failure mode of the
@@ -375,11 +374,19 @@ fn fold(events: &[Event]) -> Option<LoadedSession> {
                 });
             }
             Event::Result(r) => {
-                // The head follows the result lines' log order, wherever each lands.
-                if let Some(h) = &r.commit_hash {
+                let at = turn_seqs.iter().rposition(|&seq| seq == r.seq);
+                // The head follows the result lines' log order, wherever each lands. A
+                // line that repeats its turn's commit landed nothing new.
+                let repeated = match at {
+                    Some(i) => turns[i].commit_hash == r.commit_hash,
+                    None => held
+                        .iter()
+                        .any(|h| h.seq == r.seq && h.commit_hash == r.commit_hash),
+                };
+                if let Some(h) = r.commit_hash.as_ref().filter(|_| !repeated) {
                     head_hash = h.clone();
                 }
-                match turn_seqs.iter().rposition(|&seq| seq == r.seq) {
+                match at {
                     Some(i) => apply_result(&mut turns[i], r),
                     None => held.push(r),
                 }
@@ -886,8 +893,38 @@ mod tests {
         assert_eq!(s.turns[0].commit_hash.as_deref(), Some("c0"));
         assert_eq!(s.turns[1].narration, "answer 1");
         assert_eq!(s.turns[1].commit_hash.as_deref(), Some("c1"));
-        // Log order: the later-written result's commit is the later one on the branch.
+        // Log order decides: the last written result's commit, which can be the older
+        // of the two on the branch.
         assert_eq!(s.head_hash, "c0");
+    }
+
+    #[test]
+    fn fold_never_moves_the_head_back_for_a_repeated_result() {
+        let folded = |events: &[Event]| fold(events).unwrap().head_hash;
+        // The next turn's start wrote turn 0's commit; its own late end writes it again.
+        assert_eq!(
+            folded(&[
+                header("s5", 1),
+                turn_event(0),
+                turn_event(1),
+                result_event(0),
+                result_event(1),
+                result_event(0),
+            ]),
+            "c1"
+        );
+        // The same, with both of turn 0's results ahead of its turn line.
+        assert_eq!(
+            folded(&[
+                header("s6", 1),
+                result_event(0),
+                turn_event(1),
+                result_event(1),
+                result_event(0),
+                turn_event(0),
+            ]),
+            "c1"
+        );
     }
 
     #[test]

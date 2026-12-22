@@ -165,6 +165,49 @@ const native = (id: string): ReviewEvent => ({ kind: "nativeSession", id });
 const notes = (id: string) => segmentsOf(id).filter((s) => s.type === "note");
 const BODY = "# Plan\n\nRead the config first.";
 
+describe("plan store: a finished turn leaves no status line", () => {
+  const RECONNECTING = "Reconnecting... 1/2";
+  const done = (text: string, isError = false): ReviewEvent => ({
+    kind: "done",
+    text,
+    isError,
+    costUsd: null,
+  });
+  it.each<[string, ReviewEvent | null]>([
+    [
+      "an error event",
+      { kind: "error", message: "gone", partialText: null, timedOut: false },
+    ],
+    ["an errored done", done("boom", true)],
+    ["an empty answer", null],
+    ["a finished answer", done(BODY)],
+  ])("%s", async (_case, end) => {
+    usePlanStore.setState({ runs: [plan("a")] });
+    const run = await startTurn("a");
+    run.emit({ kind: "status", text: RECONNECTING });
+    expect(find("a")?.status).toBe(RECONNECTING);
+    if (end) run.emit(end);
+    await run.finish();
+    expect(find("a")).toMatchObject({ generating: false, status: "" });
+  });
+
+  it("a rejected run", async () => {
+    let reject!: (e: unknown) => void;
+    vi.mocked(runAgentSession).mockImplementationOnce((args) => {
+      args.onEvent({ kind: "status", text: RECONNECTING });
+      return new Promise((_, rej) => {
+        reject = rej;
+      });
+    });
+    usePlanStore.setState({ runs: [plan("a")] });
+    usePlanStore.getState().sendFollowUp("a", "More");
+    await vi.waitFor(() => expect(find("a")?.status).toBe(RECONNECTING));
+    reject(new Error("spawn died"));
+    await vi.waitFor(() => expect(find("a")?.generating).toBe(false));
+    expect(find("a")).toMatchObject({ status: "", error: "spawn died" });
+  });
+});
+
 describe("plan store: notices and the stored conversation id", () => {
   it("(1) a re-key replaces the stored id once and adds no note", async () => {
     usePlanStore.setState({ runs: [plan("a", "ses_abc")] });
@@ -509,7 +552,8 @@ describe("plan store: notices and the stored conversation id", () => {
         usePlanStore.getState().restart("a");
         return "a";
       },
-      kept: PARTIAL,
+      // The old turn's text stays up; its cost belongs to the ended conversation.
+      kept: { ...PARTIAL, costUsd: null },
     },
   ])(
     "(18) a Stop during a turn's setup starts nothing and stays stopped ($route route)",

@@ -553,13 +553,17 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       });
     } catch (e) {
       if (superseded()) return;
-      patch(id, { generating: false, error: presentError(e).summary });
+      patch(id, {
+        generating: false,
+        status: "",
+        error: presentError(e).summary,
+      });
       notifyDone(true);
       return;
     }
     if (superseded()) return;
     if (errored) {
-      patch(id, { generating: false });
+      patch(id, { generating: false, status: "" });
       notifyDone(true);
       return;
     }
@@ -571,6 +575,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
     if (!report.trim()) {
       patch(id, {
         generating: false,
+        status: "",
         error: "The research agent returned nothing — try again.",
       });
       notifyDone(true);
@@ -578,6 +583,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
     }
     patch(id, {
       generating: false,
+      status: "",
       report: { title, report },
     });
     notifyDone(false);
@@ -895,6 +901,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         generating: true,
         status: "",
         stopped: false,
+        costUsd: null,
         error: null,
       });
       void runFirstTurn(id, {

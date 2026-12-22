@@ -1600,7 +1600,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   stops nothing, releases and holds nothing, and shows git's own refusal
   (for a submodule, the backend's own) as the route shows a real one, its
   Force offer included, so a wrong prediction costs a needless prompt,
-  never a deletion while something runs inside. `certainRemoveRefusal` in
+  never a deletion while something runs inside. A session's Keep has refusals
+  of its own ahead of git's: a stopped run that hasn't settled, an unstaged or
+  untracked edit in the worktree (git's removal honors
+  `status.showUntrackedFiles=no` and deletes such a file), and a squash due while
+  the worktree is on another branch. The last two are read again after the
+  release.
+  `certainRemoveRefusal` in
   `src/lib/stores/worktree-removal.ts` reads the backend's refusal axes
   (`git_worktree_remove_refusal`: git's lock, submodule and status checks;
   the read skips git's `validate_worktree` check) and walks the axes in

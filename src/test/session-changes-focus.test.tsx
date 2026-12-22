@@ -159,7 +159,7 @@ describe("SessionChanges focus landing", () => {
 
   it("S03 a turn that committed nothing lands on the placeholder's landing", async () => {
     vi.mocked(gitStatus).mockResolvedValue({
-      branch: { oid: "base0" },
+      branch: { oid: "base0", name: "feature" },
       entries: [],
     } as unknown as RepoStatus);
     const { update } = renderChanges(
@@ -221,7 +221,7 @@ describe("SessionChanges focus landing", () => {
       compareRev: "abc1234567",
     });
     vi.mocked(gitStatus).mockResolvedValue({
-      branch: null,
+      branch: { oid: "head1" },
       entries: ["src/alpha.ts", "src/gamma.ts"].map((path) => ({
         path,
         staged: null,

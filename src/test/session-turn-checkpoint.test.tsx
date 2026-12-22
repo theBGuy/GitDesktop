@@ -7,6 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TabPanel } from "@/features/repository/TabPanel";
 import { appendResult } from "@/features/sessions/persistence";
 import { SessionConversation } from "@/features/sessions/SessionConversation";
 import { SessionChanges, SessionView } from "@/features/sessions/SessionView";
@@ -49,6 +50,7 @@ vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
   commitWorktreeAll: vi.fn(),
   removeWorktree: vi.fn(async () => ({ branchCleanup: "deleted" })),
+  resumeWorktree: vi.fn(async () => undefined),
 }));
 vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/sessions/persistence")>()),
@@ -56,6 +58,7 @@ vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
   appendTurn: vi.fn(async () => undefined),
   appendResult: vi.fn(async () => undefined),
   removeTranscript: vi.fn(async () => undefined),
+  setKept: vi.fn(async () => undefined),
 }));
 vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
   ...(await importOriginal<
@@ -144,9 +147,13 @@ const turnOf = (over: Partial<SessionTurn> = {}): SessionTurn => ({
   error: null,
   ...over,
 });
-const status = (oid: string | null, paths: string[] = []): RepoStatus =>
+const status = (
+  oid: string | null,
+  paths: string[] = [],
+  name: string | null = "gd/session/a",
+): RepoStatus =>
   ({
-    branch: { oid },
+    branch: { oid, name },
     entries: paths.map(
       (path) => ({ path, staged: null, unstaged: "modified" }) as FileEntry,
     ),
@@ -331,12 +338,9 @@ describe("a turn that fails or is stopped keeps its edits", () => {
     expect(commits()).toEqual([["C:/wt/a", "one"]]);
     expect(find()?.turns.map((t) => t.commitHash)).toEqual(["hash-one", null]);
     expect(find()).toMatchObject({ headHash: "hash-one", running: true });
-    expect((await persisted())[0]).toEqual([
-      0,
-      "error",
-      "hash-one",
-      "Cancelled.",
-    ]);
+    // Written by the next turn's start, then again by the stopped run as it settles.
+    const row = [0, "error", "hash-one", "Cancelled."];
+    expect(await persisted()).toEqual([row, row]);
   });
 
   it("a re-send during a stopped turn's checkpoint waits for it, not a second one", async () => {
@@ -403,6 +407,30 @@ describe("a turn that fails or is stopped keeps its edits", () => {
     expect(find()?.turns[0].segments).toBeUndefined();
     expect(await persisted()).toEqual([]);
     expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a stopped turn refused over conflicts keeps its note, and the next turn starts", async () => {
+    seed(session());
+    const message =
+      "Git still has unresolved conflicts in 2 files, so nothing was committed.";
+    vi.mocked(commitWorktreeAll).mockRejectedValue({
+      kind: "command",
+      message,
+    });
+    const first = store().send("a", "one");
+    await store().cancel("a");
+    runs[0].finish();
+    await first;
+    const note = [{ type: "note", text: NOTE + message }];
+    expect(find()?.turns[0]).toMatchObject({
+      error: "Cancelled.",
+      commitHash: null,
+      segments: note,
+    });
+    void store().send("a", "two");
+    await vi.waitFor(() => expect(runs).toHaveLength(2));
+    expect(find()?.turns[0].segments).toEqual(note);
+    expect(find()?.running).toBe(true);
   });
 
   it("nothing to commit there persists nothing", async () => {
@@ -593,6 +621,51 @@ describe("a turn that fails or is stopped keeps its edits", () => {
     },
   );
 
+  it("a later turn's own commit lands on that turn", async () => {
+    seed(session({ headHash: "h1", turns: [turnOf({ commitHash: "h1" })] }));
+    vi.mocked(commitWorktreeAll).mockResolvedValueOnce(null);
+    vi.mocked(gitStatus).mockResolvedValueOnce(status("own"));
+    const sent = store().send("a", "two");
+    runs[0].finish();
+    await sent;
+    expect(find()?.headHash).toBe("own");
+    expect(find()?.turns.map((t) => t.commitHash)).toEqual(["h1", "own"]);
+  });
+
+  it.each([
+    ["changed nothing", status("h1")],
+    ["left another branch out", status("own", [], "scratch")],
+    ["left a detached head out", status("own", [], null)],
+    ["reset its branch to base", status("base")],
+  ])("a later turn that %s gets no commit", async (_case, answer) => {
+    seed(session({ headHash: "h1", turns: [turnOf({ commitHash: "h1" })] }));
+    vi.mocked(commitWorktreeAll).mockResolvedValueOnce(null);
+    vi.mocked(gitStatus).mockResolvedValueOnce(answer);
+    const sent = store().send("a", "two");
+    runs[0].finish();
+    await sent;
+    expect(find()?.headHash).toBe("h1");
+    expect(find()?.turns.map((t) => t.commitHash)).toEqual(["h1", null]);
+  });
+
+  it("a turn that changes nothing after a squashed Keep and a Resume gets no commit", async () => {
+    seed(
+      session({
+        kept: true,
+        headHash: "h1",
+        turns: [turnOf({ commitHash: "h1" })],
+      }),
+    );
+    vi.mocked(gitStatus).mockResolvedValue(status("squashed"));
+    await store().resume("a");
+    expect(find()).toMatchObject({ kept: false, headHash: "squashed" });
+    vi.mocked(commitWorktreeAll).mockResolvedValueOnce(null);
+    const sent = store().send("a", "two");
+    runs[0].finish();
+    await sent;
+    expect(find()?.turns.map((t) => t.commitHash)).toEqual(["h1", null]);
+  });
+
   it.each([
     ["an unread head", null],
     ["a head at base", "base"],
@@ -638,6 +711,8 @@ describe("sessionHasWork", () => {
     ["uncommitted entries", status("base", ["x.ts"])],
     ["an unknown head", status(null)],
     ["a moved head", status("own")],
+    ["a detached head at base", status("base", [], null)],
+    ["another branch at base", status("base", [], "scratch")],
   ])("%s counts", async (_case, answer) => {
     seed(session());
     if (answer) vi.mocked(gitStatus).mockResolvedValueOnce(answer);
@@ -745,6 +820,36 @@ describe("SessionView's Discard", () => {
     },
   );
 
+  it.each([
+    ["dirty", ["x.ts"]],
+    ["clean", []],
+  ])(
+    "a tab hidden during the read opens and discards nothing (%s)",
+    async (_case, paths) => {
+      seed(session());
+      const read = deferred<RepoStatus>();
+      vi.mocked(gitStatus).mockImplementation(() => read.promise);
+      const qc = client();
+      const ui = (active: boolean) => (
+        <QueryClientProvider client={qc}>
+          <TabPanel active={active}>
+            <SessionView repoPath={REPO} />
+          </TabPanel>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(ui(true));
+      fireEvent.click(discardButton());
+      rerender(ui(false));
+      expect(store().activeId).toBe("a");
+      read.resolve(status("base", paths));
+      await flush();
+      rerender(ui(true));
+      await flush();
+      expect(dialog()).toBeNull();
+      expect(removeWorktree).not.toHaveBeenCalled();
+    },
+  );
+
   it.each<[string, () => void]>([
     ["running", () => seed(session({ running: true }))],
     ["kept", () => seed(session({ kept: true }))],
@@ -758,7 +863,8 @@ describe("SessionView's Discard", () => {
       mount(<SessionView repoPath={REPO} />);
       fireEvent.click(discardButton());
       act(change);
-      read.resolve(status("base"));
+      // Dirty, so an answer taken after all would open the dialog.
+      read.resolve(status("base", ["x.ts"]));
       await flush();
       expect(dialog()).toBeNull();
       expect(removeWorktree).not.toHaveBeenCalled();
@@ -783,6 +889,33 @@ describe("SessionView's Discard", () => {
   });
 });
 
+describe("SessionView's Keep", () => {
+  it("keeps focus on its button through a refusal", async () => {
+    seed(session({ headHash: "h1" }));
+    const read = deferred<RepoStatus>();
+    vi.mocked(gitStatus).mockImplementation(() => read.promise);
+    mount(<SessionView repoPath={REPO} />);
+    const keep = () =>
+      screen.getByRole<HTMLButtonElement>("button", { name: "Keep" });
+    const pressed = keep();
+    act(() => pressed.focus());
+    fireEvent.click(pressed);
+    // Held, but never natively disabled: a browser would drop its focus.
+    expect(keep().getAttribute("aria-disabled")).toBe("true");
+    expect(keep().disabled).toBe(false);
+    read.resolve({
+      ...status("h1"),
+      entries: [{ path: "n", staged: null, unstaged: "untracked" }],
+    } as unknown as RepoStatus);
+    await flush();
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(keep().getAttribute("aria-disabled")).not.toBe("true");
+    expect(keep()).toBe(pressed);
+    expect(document.activeElement).toBe(pressed);
+  });
+});
+
 describe("SessionChanges for an idle session with no commits", () => {
   const CHECKING = "Checking the session's worktree…";
 
@@ -804,6 +937,52 @@ describe("SessionChanges for an idle session with no commits", () => {
     mount(<SessionChanges session={session()} />, qc);
     expect(screen.getByText(CHECKING)).toBeTruthy();
     expect(screen.queryByText(/No changes yet/)).toBeNull();
+  });
+
+  const mountChanges = (s: AgentSession) => {
+    const qc = client();
+    const ui = (x: AgentSession) => (
+      <QueryClientProvider client={qc}>
+        <SessionChanges session={x} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(ui(s));
+    return (x: AgentSession) => rerender(ui(x));
+  };
+
+  it("a read in flight at the Stop is replaced, not joined", async () => {
+    const poll = deferred<RepoStatus>();
+    const after = deferred<RepoStatus>();
+    vi.mocked(gitStatus)
+      .mockImplementationOnce(() => poll.promise)
+      .mockImplementationOnce(() => after.promise);
+    const running = session({
+      running: true,
+      turns: [turnOf({ status: "running" })],
+    });
+    const update = mountChanges(running);
+    expect(gitStatus).toHaveBeenCalledTimes(1);
+    update({ ...running, running: false });
+    poll.resolve(status("base"));
+    await flush();
+    expect(screen.queryByText(/No changes yet/)).toBeNull();
+    expect(gitStatus).toHaveBeenCalledTimes(2);
+    after.resolve(status("base", ["src/late.ts"]));
+    expect(await screen.findByText("· uncommitted")).toBeTruthy();
+  });
+
+  it("a stopped turn whose late commit was refused is read again", async () => {
+    vi.mocked(gitStatus).mockResolvedValue(status("base"));
+    const stopped = turnOf({ status: "error", error: "Cancelled." });
+    const update = mountChanges(session({ turns: [stopped] }));
+    await screen.findByText(/No changes yet/);
+    vi.mocked(gitStatus).mockResolvedValue(status("base", ["src/late.ts"]));
+    // Same turn, same head: only the refusal's note arrived.
+    update(session({ turns: [{ ...stopped }] }));
+    expect(await screen.findByText("· uncommitted")).toBeTruthy();
+    expect(
+      document.querySelector('[data-open-file="src/late.ts"]'),
+    ).not.toBeNull();
   });
 
   it("dirty shows the worktree's files", async () => {
@@ -857,8 +1036,36 @@ describe("SessionChanges for an idle session with no commits", () => {
     expect(await screen.findByText("Branch diff view")).toBeTruthy();
   });
 
-  it("a tree with no readable head is not called unchanged", async () => {
-    vi.mocked(gitStatus).mockResolvedValue(status(null));
+  it("a moved head beside edits shows the branch diff, with the edits in the strip", async () => {
+    vi.mocked(gitStatus).mockResolvedValue(status("own", ["x.ts"]));
+    mount(<SessionChanges session={session()} />);
+    const show = await screen.findByRole("button", { name: "Show them" });
+    expect(screen.getByText("Branch diff view")).toBeTruthy();
+    expect(screen.getAllByText("1 file has uncommitted edits.")).toHaveLength(
+      2,
+    );
+    fireEvent.click(show);
+    expect(await screen.findByText("· uncommitted")).toBeTruthy();
+  });
+
+  it("a Retry that finds commits and edits at once shows the edits", async () => {
+    vi.mocked(gitStatus).mockRejectedValue(new Error("no git"));
+    mount(<SessionChanges session={session()} />);
+    const retry = await screen.findByRole("button", { name: /retry/i });
+    vi.mocked(gitStatus).mockResolvedValue(status("own", ["x.ts"]));
+    fireEvent.click(retry);
+    expect(await screen.findByText("· uncommitted")).toBeTruthy();
+    await flush();
+    expect(document.querySelector('[data-open-file="x.ts"]')).not.toBeNull();
+    expect(screen.queryByText("Branch diff view")).toBeNull();
+  });
+
+  it.each([
+    ["no readable head", status(null)],
+    ["another branch at base", status("base", [], "scratch")],
+    ["a detached head at base", status("base", [], null)],
+  ])("a clean tree with %s is not called unchanged", async (_case, answer) => {
+    vi.mocked(gitStatus).mockResolvedValue(answer);
     mount(<SessionChanges session={session()} />);
     expect(
       await screen.findByText(
@@ -933,6 +1140,20 @@ describe("SessionChanges for an idle session with commits", () => {
     expect(show.textContent).toBe("Show them");
   });
 
+  it("the palette action swaps like the button, only while the strip shows", async () => {
+    const run = () => dispatchAction("agent-toggle-uncommitted");
+    vi.mocked(gitStatus).mockResolvedValue(staged());
+    mountChanges(done());
+    expect(run()).toBe(false);
+    await showThem();
+    act(() => expect(run()).toBe(true));
+    expect(await screen.findByText("· uncommitted")).toBeTruthy();
+    act(() => expect(run()).toBe(true));
+    expect(committedShown()).toBe(true);
+    act(() => useSessionsStore.setState({ busyId: "a" }));
+    expect(run()).toBe(false);
+  });
+
   it.each<[string, Partial<FileEntry>[], string]>([
     ["staged only", [{ path: "a", staged: "modified" }], ONE],
     ["unstaged only", [{ path: "a", unstaged: "modified" }], ONE],
@@ -969,7 +1190,15 @@ describe("SessionChanges for an idle session with commits", () => {
     ],
     ["a running turn", { running: true }, () => undefined],
     ["a kept session", { kept: true }, () => undefined],
-    ["no commits", { headHash: "base" }, () => undefined],
+    [
+      "no commits",
+      { headHash: "base" },
+      () =>
+        vi.mocked(gitStatus).mockResolvedValue({
+          ...staged(),
+          branch: status("base").branch,
+        }),
+    ],
     ["a discard", {}, () => useSessionsStore.setState({ busyId: "a" })],
   ])("no strip for %s", async (_case, over, arrange) => {
     vi.mocked(gitStatus).mockResolvedValue(staged());

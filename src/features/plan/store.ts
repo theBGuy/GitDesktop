@@ -401,13 +401,17 @@ export const usePlanStore = create<PlanState>((set, get) => {
       });
     } catch (e) {
       if (superseded()) return;
-      patch(id, { generating: false, error: presentError(e).summary });
+      patch(id, {
+        generating: false,
+        status: "",
+        error: presentError(e).summary,
+      });
       notifyDone(true);
       return;
     }
     if (superseded()) return;
     if (errored) {
-      patch(id, { generating: false });
+      patch(id, { generating: false, status: "" });
       notifyDone(true);
       return;
     }
@@ -419,6 +423,7 @@ export const usePlanStore = create<PlanState>((set, get) => {
     if (!body.trim()) {
       patch(id, {
         generating: false,
+        status: "",
         error: "The planner returned nothing — try again.",
       });
       notifyDone(true);
@@ -426,6 +431,7 @@ export const usePlanStore = create<PlanState>((set, get) => {
     }
     patch(id, {
       generating: false,
+      status: "",
       draft: {
         title,
         body,
@@ -591,6 +597,7 @@ export const usePlanStore = create<PlanState>((set, get) => {
         generating: true,
         status: "",
         stopped: false,
+        costUsd: null,
         error: null,
       });
       void runFirstTurn(id, {

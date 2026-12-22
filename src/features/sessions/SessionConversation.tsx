@@ -367,9 +367,9 @@ function TurnView({
   onEditResend: () => void;
 }) {
   const running = turn.status === "running" || turn.status === "committing";
-  // A turn that finished with no narration and no commit (or errored) produced
-  // nothing — offer to edit & resend it so a failure is easy to retry. Normal,
-  // successful turns stay clean (recall any prompt with ↑/↓ in the composer).
+  // Offer to edit & resend a turn that errored or was stopped, edits committed or
+  // not, and one that finished with no narration and no commit. Other finished turns
+  // stay clean (recall any prompt with ↑/↓ in the composer).
   const unproductive =
     resendable &&
     !running &&

@@ -63,11 +63,12 @@ const KIND_LABEL: Record<ChangeKind, string> = {
 /**
  * Read-only view of a worktree's *uncommitted* changes: what the agent has
  * written this turn before the checkpoint commit lands, or (`idle`) what a
- * session with no commits still holds with no turn running. Polls fast while
- * mounted, so you can watch the agent work. A running turn's view gives way to
- * the cumulative committed diff at the commit; an idle one stays until the edits
- * are committed or gone, or the session is. Mirrors {@link BranchDiffView}'s
- * layout but off working-tree status rather than a branch comparison.
+ * session still holds with no turn running, with or without commits. Polls fast
+ * while mounted, so you can watch the agent work. A running turn's view gives way
+ * to the cumulative committed diff at the commit; an idle one stays until the edits
+ * are committed or gone, the session is, or the user goes back to the committed
+ * changes. Mirrors {@link BranchDiffView}'s layout but off working-tree status
+ * rather than a branch comparison.
  */
 export function WorktreeChangesView({
   repoPath,

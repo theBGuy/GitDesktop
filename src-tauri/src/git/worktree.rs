@@ -1269,6 +1269,14 @@ pub async fn git_worktree_commit_all(
     worktree_commit_all(&state, &worktree_path, &message).await
 }
 
+/// Whether a `status --porcelain` line leads with one of git's unmerged status pairs.
+fn is_unmerged_line(line: &str) -> bool {
+    matches!(
+        line.get(..3),
+        Some("DD " | "AU " | "UD " | "UA " | "DU " | "AA " | "UU ")
+    )
+}
+
 /// The body of `git_worktree_commit_all`, callable without a Tauri `State`.
 pub(crate) async fn worktree_commit_all(
     state: &AppState,
@@ -1290,8 +1298,18 @@ pub(crate) async fn worktree_commit_all(
         DEFAULT_TIMEOUT,
     )
     .await?;
-    if status.stdout_lossy().trim().is_empty() {
+    let status = status.stdout_lossy();
+    if status.trim().is_empty() {
         return Ok(None);
+    }
+    // `add -A` would mark conflicted files resolved with their markers in them, and the
+    // commit would then complete the merge.
+    let unmerged = status.lines().filter(|l| is_unmerged_line(l)).count();
+    if unmerged > 0 {
+        let noun = if unmerged == 1 { "file" } else { "files" };
+        return Err(AppError::Command(format!(
+            "Git still has unresolved conflicts in {unmerged} {noun}, so nothing was committed."
+        )));
     }
     run_git(Some(worktree_path), &["add", "-A"], DEFAULT_TIMEOUT).await?;
     // Raw: a refusing `commit` writes its whole report to stdout and leaves
@@ -1348,12 +1366,20 @@ pub async fn git_worktree_squash(
         DEFAULT_TIMEOUT,
     )
     .await?;
+    commit_squashed(&worktree_path, &message).await?;
+    Ok(true)
+}
+
+/// Commits the squash `git_worktree_squash` staged by its soft reset, under its hold.
+async fn commit_squashed(worktree_path: &str, message: &str) -> AppResult<()> {
     // Raw, for the same stdout-only commit refusal as `worktree_commit_all` — and
     // this one leaves the branch rewound with everything staged, so the error the
     // user reads has to say why.
+    // `--allow-empty` because turns that cancel out leave the base's own tree, and git
+    // would refuse that commit with the branch already rewound.
     let commit = run_git_raw(
-        Some(&worktree_path),
-        &["commit", "-m", &message],
+        Some(worktree_path),
+        &["commit", "--allow-empty", "-m", message],
         DEFAULT_TIMEOUT,
     )
     .await?;
@@ -1363,7 +1389,7 @@ pub async fn git_worktree_squash(
             stderr: commit.full_failure_text(),
         });
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Re-creates a worktree for a previously *kept* session on its EXISTING branch
@@ -4405,6 +4431,130 @@ detached
         assert_eq!(
             run(&repo, &["show", &format!("{hash}:agent.txt")]).await,
             "turn\n"
+        );
+    }
+
+    /// `setup_repo` stopped mid-merge with `files` conflicted (each added on both sides).
+    async fn conflicted_repo(marker: &str, files: &[&str]) -> (tempfile::TempDir, String) {
+        let (base, repo) = setup_repo(marker).await;
+        let write = |body: &str| {
+            for file in files {
+                std::fs::write(Path::new(&repo).join(file), body).unwrap();
+            }
+        };
+        run(&repo, &["branch", "side"]).await;
+        write("ours\n");
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "ours"]).await;
+        run(&repo, &["checkout", "-q", "side"]).await;
+        write("theirs\n");
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "theirs"]).await;
+        let merge = run_git_raw(Some(&repo), &["merge", "@{-1}"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(merge.code, 1, "{}", merge.full_failure_text());
+        (base, repo)
+    }
+
+    #[tokio::test]
+    async fn worktree_commit_all_refuses_unresolved_conflicts() {
+        for (files, count) in [(&["x.txt"][..], "1 file"), (&["x.txt", "y.txt"], "2 files")] {
+            let (_base, repo) = conflicted_repo("commit-all-conflict", files).await;
+            let head = run(&repo, &["rev-parse", "HEAD"]).await;
+            let merge_head = run(&repo, &["rev-parse", "MERGE_HEAD"]).await;
+            let unmerged = run(&repo, &["ls-files", "-u"]).await;
+            assert_eq!(unmerged.lines().count(), files.len() * 2, "{unmerged}");
+
+            let result = worktree_commit_all(&AppState::default(), &repo, "session turn").await;
+            let want =
+                format!("Git still has unresolved conflicts in {count}, so nothing was committed.");
+            assert!(
+                matches!(&result, Err(AppError::Command(m)) if *m == want),
+                "{result:?}"
+            );
+            assert_eq!(run(&repo, &["ls-files", "-u"]).await, unmerged);
+            assert_eq!(run(&repo, &["rev-parse", "MERGE_HEAD"]).await, merge_head);
+            assert_eq!(run(&repo, &["rev-parse", "HEAD"]).await, head);
+        }
+    }
+
+    #[tokio::test]
+    async fn worktree_commit_all_commits_a_resolved_merge() {
+        let (_base, repo) = conflicted_repo("commit-all-resolved", &["x.txt"]).await;
+        std::fs::write(Path::new(&repo).join("x.txt"), "both\n").unwrap();
+        run(&repo, &["add", "x.txt"]).await;
+
+        let hash = worktree_commit_all(&AppState::default(), &repo, "session turn")
+            .await
+            .unwrap()
+            .expect("a resolved merge produces a commit");
+        let parents = run(&repo, &["log", "-1", "--format=%P", &hash]).await;
+        assert_eq!(parents.split_whitespace().count(), 2, "{parents}");
+        assert_eq!(
+            run(&repo, &["show", &format!("{hash}:x.txt")]).await,
+            "both\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_commit_all_reads_the_status_pair_never_the_name() {
+        let (_base, repo) = setup_repo("commit-all-uu-name").await;
+        std::fs::write(Path::new(&repo).join("UU x.txt"), "turn\n").unwrap();
+
+        let hash = worktree_commit_all(&AppState::default(), &repo, "session turn")
+            .await
+            .unwrap()
+            .expect("an untracked file produces a commit");
+        assert_eq!(
+            run(&repo, &["show", &format!("{hash}:UU x.txt")]).await,
+            "turn\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn squash_of_turns_that_cancel_out_lands_one_commit() {
+        let (_base, repo) = setup_repo("squash-empty").await;
+        let base = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let file = Path::new(&repo).join("turn.txt");
+        std::fs::write(&file, "turn\n").unwrap();
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "turn 1"]).await;
+        std::fs::remove_file(&file).unwrap();
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "turn 2"]).await;
+
+        // The command's own reset, then its commit step.
+        run(&repo, &["reset", "--soft", &base]).await;
+        let squashed = commit_squashed(&repo, "session").await;
+        assert!(squashed.is_ok(), "{squashed:?}");
+        let log = run(&repo, &["log", "--format=%s", &format!("{base}..HEAD")]).await;
+        assert_eq!(log, "session\n");
+        assert_eq!(
+            run(&repo, &["rev-parse", "HEAD^{tree}"]).await,
+            run(&repo, &["rev-parse", &format!("{base}^{{tree}}")]).await
+        );
+    }
+
+    #[tokio::test]
+    async fn squash_still_reports_a_refusing_hook() {
+        let (_base, repo) = setup_repo("squash-hook").await;
+        let base = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        std::fs::write(Path::new(&repo).join("turn.txt"), "turn\n").unwrap();
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "turn 1"]).await;
+        let hooks = Path::new(&repo).join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        crate::test_exec::write_executable(
+            &hooks.join("pre-commit"),
+            "#!/bin/sh\necho refused by hook\nexit 1\n",
+        );
+
+        run(&repo, &["reset", "--soft", &base]).await;
+        let result = commit_squashed(&repo, "session").await;
+        assert!(
+            matches!(&result, Err(AppError::Git { stderr, .. }) if stderr.contains("refused by hook")),
+            "{result:?}"
         );
     }
 
