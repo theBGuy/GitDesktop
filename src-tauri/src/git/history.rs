@@ -253,9 +253,8 @@ fn op_sentinel_stamps(admin: &std::path::Path) -> std::io::Result<Vec<StatStamp>
 
 /// The common git dir behind a checkout, read off the filesystem as git does (the
 /// `.git` dir, or a gitfile's admin dir plus its `commondir` hop). `None` when it
-/// can't be read, isn't a directory holding `HEAD` (a pruned worktree's stale gitfile
-/// must not read as "no refs"), or is a reftable repo: the caller then asks git.
-fn refs_stamp_common_dir(root: &std::path::Path) -> Option<std::path::PathBuf> {
+/// can't be read, or isn't a directory holding `HEAD`.
+pub(crate) fn common_dir_from_disk(root: &std::path::Path) -> Option<std::path::PathBuf> {
     let admin = crate::git::ops::resolve_git_admin_dir(root)?;
     let common = match std::fs::read_to_string(admin.join("commondir")) {
         Ok(rel) => admin.join(rel.trim_end_matches(['\r', '\n'])),
@@ -263,9 +262,13 @@ fn refs_stamp_common_dir(root: &std::path::Path) -> Option<std::path::PathBuf> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => admin,
         Err(_) => return None,
     };
-    let usable =
-        common.is_dir() && common.join("HEAD").exists() && !common.join("reftable").exists();
-    usable.then_some(common)
+    (common.is_dir() && common.join("HEAD").exists()).then_some(common)
+}
+
+/// [`common_dir_from_disk`] for a stamp of the refs. `None` for a pruned worktree's stale
+/// gitfile, which must not read as "no refs", or a reftable repo: the caller then asks git.
+fn refs_stamp_common_dir(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    common_dir_from_disk(root).filter(|common| !common.join("reftable").exists())
 }
 
 /// The files-backend stamp: stat data of the loose refs under refs/heads and

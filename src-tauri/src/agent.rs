@@ -7201,6 +7201,7 @@ pub async fn agent_session(
         else {
             return Ok(None);
         };
+        let workspace = crate::agent_sandbox::ready_workspace(&worktree_path).await?;
         // A container opencode turn always leaves here: the image gate admits only an
         // image labelled for opencode 2, so the opencode arms further down this branch are
         // never reached.
@@ -7216,6 +7217,7 @@ pub async fn agent_session(
                 &system_prompt,
                 stdin_text,
                 worktree_path,
+                workspace,
                 session_id,
                 resume,
                 read_only,
@@ -7284,7 +7286,7 @@ pub async fn agent_session(
         let args = crate::agent_sandbox::build_run_args(
             &runtime_name,
             agent_name,
-            &worktree_path,
+            &workspace,
             &home,
             &name,
             &image,
@@ -7657,6 +7659,7 @@ async fn opencode2_container_session(
     system_prompt: &str,
     stdin_text: String,
     worktree_path: String,
+    workspace: crate::agent_sandbox::Workspace,
     session_id: String,
     resume: bool,
     read_only: bool,
@@ -7756,7 +7759,7 @@ async fn opencode2_container_session(
                     &runtime,
                     crate::agent_sandbox::auth_import_run_args(
                         &runtime_name,
-                        &worktree_path,
+                        &workspace,
                         &home,
                         &session_id,
                         &image,
@@ -7802,7 +7805,7 @@ async fn opencode2_container_session(
     };
     let runtime_bin: &Path = &runtime;
     let runtime_kind: &str = &runtime_name;
-    let worktree: &str = &worktree_path;
+    let mounted: &crate::agent_sandbox::Workspace = &workspace;
     let home_dir: &Path = &home;
     let image_tag: &str = &image;
     let probe_container: &str = &probe_name;
@@ -7826,7 +7829,7 @@ async fn opencode2_container_session(
         let probe_args = crate::agent_sandbox::build_run_args_full(
             runtime_kind,
             "opencode",
-            worktree,
+            mounted,
             home_dir,
             probe_container,
             image_tag,
@@ -7873,7 +7876,7 @@ async fn opencode2_container_session(
     let run_args = crate::agent_sandbox::build_run_args_full(
         &runtime_name,
         "opencode",
-        &worktree_path,
+        &workspace,
         &home,
         &name,
         &image,
@@ -14659,7 +14662,7 @@ opencode/x-preview-f-free
             crate::agent_sandbox::build_run_args_full(
                 "docker",
                 "opencode",
-                "/worktree",
+                &crate::agent_sandbox::Workspace::at("/worktree"),
                 Path::new("/data/agent-home/s1/opencode"),
                 "gd-agent-s1",
                 "gitdesktop-agent:test",
@@ -19569,6 +19572,9 @@ opencode/x-preview-f-free
     }
 
     const CONTAINER_WAIT: &str = "letSome(_container_hold)=wait_for_session_container(&state,&session_id,&cancel.notify).awaitelse{returnOk(None);};";
+    /// Under the hold: a previous turn's container could change `.git` after the check.
+    const FOLDER_CHECK: &str =
+        "letworkspace=crate::agent_sandbox::ready_workspace(&worktree_path).await?;";
     const OPENCODE_CONTAINER_DISPATCH: &str =
         "ifkind==AgentKind::Opencode{returnBox::pin(opencode2_container_session(";
 
@@ -19587,6 +19593,8 @@ opencode/x-preview-f-free
         const ONE_HOLD: &str = "one `_container_hold` mention";
         const AFTER_PARENT: &str = "the wait after the `..` refusal";
         const BEFORE_DISPATCH: &str = "the wait ahead of the opencode dispatch";
+        const ONE_CHECK: &str = "one check of the session's folder";
+        const CHECK_HELD: &str = "the folder's check between the wait and the dispatch";
         let pinned = |b: &str| {
             let Some(at) = b.find(CONTAINER_WAIT) else {
                 return Err(WAIT.to_string());
@@ -19606,9 +19614,23 @@ opencode/x-preview-f-free
                 (b.matches("_container_hold").count() == 1, ONE_HOLD),
                 (parent < at, AFTER_PARENT),
                 (at < dispatch, BEFORE_DISPATCH),
+                (b.matches(FOLDER_CHECK).count() == 1, ONE_CHECK),
+                (
+                    b.find(FOLDER_CHECK)
+                        .is_some_and(|check| at < check && check < dispatch),
+                    CHECK_HELD,
+                ),
             ])
         };
         assert_eq!(pinned(&body), Ok(()), "{body}");
+        let checked_first = body.replacen(FOLDER_CHECK, "", 1).replacen(
+            CONTAINER_WAIT,
+            &format!("{FOLDER_CHECK}{CONTAINER_WAIT}"),
+            1,
+        );
+        fails_on(pinned(&checked_first), CHECK_HELD, &checked_first);
+        let unchecked = body.replacen(FOLDER_CHECK, "", 1);
+        fails_on(pinned(&unchecked), ONE_CHECK, &unchecked);
         let seed = "lethome=crate::agent_sandbox::seed_session_home(";
         let host = "letbinary=matchopencode_v1_binary";
         assert!(body.contains(seed) && body.contains(host));

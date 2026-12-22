@@ -613,7 +613,7 @@ async fn common_dir_from_fs(toplevel: &str) -> Option<String> {
 /// Folds `.` and `..` components without touching the filesystem, so the `commondir`
 /// hop yields a clean path even where the caller's canonicalize fails and falls back
 /// to this spelling.
-fn lexically_normal(path: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn lexically_normal(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::Component;
     let mut out = std::path::PathBuf::new();
     for component in path.components() {

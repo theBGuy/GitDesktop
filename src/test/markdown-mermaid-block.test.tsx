@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, fireEvent, screen } from "@testing-library/react";
+import type DOMPurify from "dompurify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Markdown } from "@/components/markdown/markdown";
 import { MERMAID_MAX_SOURCE_CHARS } from "@/components/markdown/markdown-mermaid";
@@ -24,6 +25,23 @@ vi.mock("@/components/markdown/markdown-mermaid-engine", async (orig) => ({
   renderMermaidSvg: vi.fn(),
 }));
 
+// A source that overflows takes focus by itself in a browser. jsdom needs an
+// attribute, set here on each parsed fence, since a body's own HTML can't write
+// one of this renderer's fences.
+const tabStops = vi.hoisted(() => ({ on: false }));
+vi.mock("dompurify", async (orig) => {
+  const real = (await orig<{ default: typeof DOMPurify }>()).default;
+  const factory = (win: typeof window) => {
+    const instance = real(win);
+    instance.addHook("afterSanitizeAttributes", (node) => {
+      if (tabStops.on && node.matches("pre[data-mermaid-source]"))
+        node.setAttribute("tabindex", "0");
+    });
+    return instance;
+  };
+  return { default: Object.assign(factory, real) };
+});
+
 const engine = vi.mocked(renderMermaidSvg);
 let removePalette: () => void;
 
@@ -32,6 +50,7 @@ beforeEach(() => {
   removePalette = installPalette();
   engine.mockReset();
   engine.mockResolvedValue(MERMAID_SVG);
+  tabStops.on = false;
 });
 afterEach(() => {
   cleanup();
@@ -56,14 +75,11 @@ const notesIn = (root: ParentNode) =>
   Array.from(root.querySelectorAll("[data-mermaid-note]"));
 const sourcePre = (root: ParentNode) =>
   root.querySelector("pre[data-mermaid-source]");
-/** A body's own placeholder for `source` carrying a tab stop on its `pre`, its
- *  `code` or both, so the nodes a re-parse makes can take focus in jsdom too. */
-const rawFence = (
-  source: string,
-  tabStops: "pre" | "code" | "both" = "pre",
-) => {
-  const stop = (on: boolean) => (on ? ' tabindex="0"' : "");
-  return `<pre data-mermaid-source${stop(tabStops !== "code")}><code class="language-mermaid"${stop(tabStops !== "pre")}>${source.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}\n</code></pre>`;
+/** A fence for `source`; from here on every parse gives each fence's `pre` a tab
+ *  stop. */
+const stopFence = (source: string) => {
+  tabStops.on = true;
+  return fence(source);
 };
 
 /** Gives a diagram a natural size and fires its load, so the body's marking
@@ -764,7 +780,7 @@ describe("focus across a re-parse", () => {
 
   it("lands a focused source in Show source view on its replacement", async () => {
     const source = fresh();
-    const text = (intro: string) => `${intro}\n\n${rawFence(source)}`;
+    const text = (intro: string) => `${intro}\n\n${stopFence(source)}`;
     const view = renderWithClient(<Markdown>{text("One.")}</Markdown>);
     await settle();
     const [button] = buttonsIn(view.container);
@@ -786,14 +802,14 @@ describe("focus across a re-parse", () => {
     engine.mockImplementation(() => held.promise);
     const source = fresh();
     const view = renderWithClient(
-      <Markdown>{`Intro.\n\n${rawFence(source)}`}</Markdown>,
+      <Markdown>{`Intro.\n\n${stopFence(source)}`}</Markdown>,
     );
     await settle();
     const pre = sourcePre(view.container) as HTMLElement;
     pre.focus();
     expect(document.activeElement).toBe(pre);
     view.rerender(
-      <Markdown>{`${rawFence(source)}\n\nIntro.\n\n${rawFence(source)}`}</Markdown>,
+      <Markdown>{`${stopFence(source)}\n\nIntro.\n\n${stopFence(source)}`}</Markdown>,
     );
     const pres = view.container.querySelectorAll("pre[data-mermaid-source]");
     expect(pres).toHaveLength(2);
@@ -808,14 +824,14 @@ describe("focus across a re-parse", () => {
     engine.mockImplementation(() => held.promise);
     const source = fresh();
     const view = renderWithClient(
-      <Markdown>{`Intro.\n\n${rawFence(source)}`}</Markdown>,
+      <Markdown>{`Intro.\n\n${stopFence(source)}`}</Markdown>,
     );
     await settle();
     const pre = sourcePre(view.container) as HTMLElement;
     pre.focus();
     expect(document.activeElement).toBe(pre);
     view.rerender(
-      <Markdown>{`Intro.\n\n${rawFence(source)}\n\nOutro.\n\n${rawFence(source)}`}</Markdown>,
+      <Markdown>{`Intro.\n\n${stopFence(source)}\n\nOutro.\n\n${stopFence(source)}`}</Markdown>,
     );
     const pres = view.container.querySelectorAll("pre[data-mermaid-source]");
     expect(pres).toHaveLength(2);
@@ -828,14 +844,14 @@ describe("focus across a re-parse", () => {
   it("lands on the body when a copy of the focused fence appears above it while streaming", async () => {
     const source = fresh();
     const view = renderWithClient(
-      <Markdown streaming>{`Intro.\n\n${rawFence(source)}`}</Markdown>,
+      <Markdown streaming>{`Intro.\n\n${stopFence(source)}`}</Markdown>,
     );
     const pre = sourcePre(view.container) as HTMLElement;
     pre.focus();
     expect(document.activeElement).toBe(pre);
     view.rerender(
       <Markdown streaming>
-        {`${rawFence(source)}\n\nIntro.\n\n${rawFence(source)}`}
+        {`${stopFence(source)}\n\nIntro.\n\n${stopFence(source)}`}
       </Markdown>,
     );
     const pres = view.container.querySelectorAll("pre[data-mermaid-source]");
@@ -843,44 +859,6 @@ describe("focus across a re-parse", () => {
     expect(pres[0].getAttribute("tabindex")).toBe("0");
     expect(document.activeElement).toBe(bodyOf(view.container));
     expect(engine).not.toHaveBeenCalled();
-  });
-
-  it("lands focus on a source's inner code on the replacement source while streaming", async () => {
-    const source = fresh();
-    const body = rawFence(source, "both");
-    const view = renderWithClient(<Markdown streaming>{body}</Markdown>);
-    const pre = sourcePre(view.container) as HTMLElement;
-    const code = pre.querySelector("code") as HTMLElement;
-    expect(code.getAttribute("tabindex")).toBe("0");
-    code.focus();
-    expect(document.activeElement).toBe(code);
-    view.rerender(<Markdown streaming>{`${body}\n\nMore prose.`}</Markdown>);
-    const next = sourcePre(view.container);
-    expect(next).not.toBe(pre);
-    expect(next?.getAttribute("tabindex")).toBe("0");
-    expect(document.activeElement).toBe(next);
-  });
-
-  it("lands focus on a source's inner code on the replacement's inner code when only the code has a tab stop", async () => {
-    const source = fresh();
-    const text = (outro: string) => `${rawFence(source, "code")}\n\n${outro}`;
-    const view = renderWithClient(<Markdown>{text("One.")}</Markdown>);
-    await settle();
-    const [button] = buttonsIn(view.container);
-    fireEvent.click(button);
-    const pre = sourcePre(view.container) as HTMLElement;
-    expect(pre.parentElement).toBe(button.parentElement);
-    expect(pre.hasAttribute("tabindex")).toBe(false);
-    const code = pre.querySelector("code") as HTMLElement;
-    code.focus();
-    expect(document.activeElement).toBe(code);
-    view.rerender(<Markdown>{text("Two.")}</Markdown>);
-    const next = sourcePre(view.container);
-    expect(next).not.toBe(pre);
-    expect(next?.parentElement).toBe(button.parentElement);
-    const nextCode = next?.querySelector("code");
-    expect(nextCode?.getAttribute("tabindex")).toBe("0");
-    expect(document.activeElement).toBe(nextCode);
   });
 
   it("lands back on the second of two identical fences across an unrelated re-parse", async () => {
@@ -1135,13 +1113,7 @@ describe("a source holding focus when its diagram settles", () => {
     );
     await settle();
     const pre = focusSource(view.container);
-    // A body's own `pre` of the same source, carrying a tab stop.
-    const code = source.replace(">", "&gt;");
-    view.rerender(
-      <Markdown>
-        {`Two.\n\n<pre data-mermaid-source tabindex="0"><code class="language-mermaid">${code}\n</code></pre>`}
-      </Markdown>,
-    );
+    view.rerender(<Markdown>{`Two.\n\n${stopFence(source)}`}</Markdown>);
     const next = sourcePre(view.container);
     expect(next).not.toBe(pre);
     expect(next?.getAttribute("tabindex")).toBe("0");

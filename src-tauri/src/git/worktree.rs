@@ -139,20 +139,31 @@ pub async fn git_worktree_create(
     repo_path: String,
     base_ref: Option<String>,
 ) -> AppResult<WorktreeInfo> {
-    let base = worktree_base_ref(base_ref.as_deref())?;
+    let root = worktree_root(&app, &repo_path)?;
+    create_session_worktree(&state, &root, &repo_path, base_ref.as_deref()).await
+}
+
+/// The body of `git_worktree_create`, callable without an app handle.
+pub(crate) async fn create_session_worktree(
+    state: &AppState,
+    root: &Path,
+    repo_path: &str,
+    base_ref: Option<&str>,
+) -> AppResult<WorktreeInfo> {
+    let base = worktree_base_ref(base_ref)?;
     let id = new_session_id();
     let branch = format!("gd/session/{id}");
-    let root = worktree_root(&app, &repo_path)?;
-    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(root)?;
     let path = root.join(&id);
     let path_str = path.to_string_lossy().into_owned();
     run_git_worktree_admin(
-        &state,
-        &repo_path,
+        state,
+        repo_path,
         &build_session_worktree_add_args(&branch, &path_str, base),
         WORKTREE_OP_TIMEOUT,
     )
     .await?;
+    record_session(&path_str, repo_path).await;
     // The fresh worktree's HEAD is exactly the base commit (no turns yet); record
     // it so the session diff can show the cumulative `base..HEAD` across turns.
     let head = run_git(Some(&path_str), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
@@ -513,8 +524,21 @@ async fn unlock_worktree(state: &AppState, repo_path: &str, path: &str) -> AppRe
 /// the paths. Safe + idempotent — a no-op when the links are already correct.
 #[tauri::command]
 pub async fn git_worktree_repair(state: State<'_, AppState>, repo_path: String) -> AppResult<()> {
-    run_git_worktree_admin(&state, &repo_path, &["worktree", "repair"], DEFAULT_TIMEOUT).await?;
-    Ok(())
+    repair_worktrees(&state, &repo_path).await
+}
+
+/// The body of `git_worktree_repair`, callable without a Tauri `State`.
+pub(crate) async fn repair_worktrees(state: &AppState, repo_path: &str) -> AppResult<()> {
+    let repair = ["worktree", "repair"];
+    let repaired = run_git_worktree_admin(state, repo_path, &repair, DEFAULT_TIMEOUT).await;
+    // One bad `.git` fails the repair after git repaired every other worktree.
+    let repo = repo_path.to_string();
+    let _ = crate::store_lock::locked_store_task(move || {
+        crate::git::container_worktree::repository_moved(&repo);
+        Ok(())
+    })
+    .await;
+    repaired.map(|_| ())
 }
 
 /// The comparison form of a worktree path: `normalize_wt_path` over the RESOLVED
@@ -642,6 +666,12 @@ pub async fn git_worktree_remove(
     .await
 }
 
+fn folder_not_removed(path: &str, e: &std::io::Error) -> AppError {
+    AppError::Command(format!(
+        "Couldn't remove the worktree at {path}: {e}. Close any program using that folder (editor, terminal, file watcher) and try again."
+    ))
+}
+
 /// The body of `git_worktree_remove`, callable without a Tauri `State`.
 pub(crate) async fn remove_worktree(
     state: &AppState,
@@ -721,6 +751,24 @@ pub(crate) async fn remove_worktree(
         }
     }
 
+    // A container session's agent can replace or delete the folder's `.git`. Without git's
+    // own pointer git refuses the removal, or lists the folder as prunable, and the
+    // fallback below would then delete files an unforced removal must keep.
+    use crate::git::container_worktree::{restore_pointer, Replaced};
+    let replaced = if force {
+        Replaced::Delete
+    } else {
+        Replaced::SetAside
+    };
+    let target = path.to_string();
+    tokio::task::spawn_blocking(move || restore_pointer(&target, replaced))
+        .await
+        .map_err(|e| AppError::Command(format!("Worktree removal task failed: {e}")))?
+        .map_err(|e| match e {
+            AppError::Io(e) => folder_not_removed(path, &e),
+            e => e,
+        })?;
+
     // `git worktree remove` deletes the directory itself, but its recursive delete
     // mishandles Windows reparse points: a worktree with pnpm-installed deps
     // (`node_modules/*` junctioned into `.pnpm/`) fails with `failed to delete
@@ -751,11 +799,7 @@ pub(crate) async fn remove_worktree(
             // Still there — usually a file locked by another process (an editor, terminal, or
             // file watcher holding a handle in `node_modules`/`target`). Surface THAT cause
             // rather than git's stale "Invalid argument", so the message is actionable.
-            Err(e) => {
-                return Err(AppError::Command(format!(
-                    "Couldn't remove the worktree at {path}: {e}. Close any program using that folder (editor, terminal, file watcher) and try again."
-                )));
-            }
+            Err(e) => return Err(folder_not_removed(path, &e)),
         }
         // Best-effort reconcile: a prune hiccup must never turn a successful removal
         // into a reported failure.
@@ -1139,7 +1183,7 @@ async fn submodules_axis(admin: &Path, wt: &str, env: &[(&str, &str)]) -> Option
 /// The gitlink names in `ls-files --stage -z` output (mode `160000`, any stage; a
 /// conflicted gitlink's stages collapse to one name). `None` for a record that isn't
 /// `<meta>\t<name>`.
-fn gitlink_names(listing: &[u8]) -> Option<Vec<&[u8]>> {
+pub(crate) fn gitlink_names(listing: &[u8]) -> Option<Vec<&[u8]>> {
     let mut names: Vec<&[u8]> = Vec::new();
     for record in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         let tab = record.iter().position(|&b| b == b'\t')?;
@@ -1378,16 +1422,37 @@ pub async fn git_worktree_resume(
     path: String,
     branch: String,
 ) -> AppResult<()> {
-    let _ =
-        run_git_worktree_admin(&state, &repo_path, &["worktree", "prune"], DEFAULT_TIMEOUT).await;
+    resume_session_worktree(&state, &repo_path, &path, &branch).await
+}
+
+/// The body of `git_worktree_resume`, callable without a Tauri `State`.
+pub(crate) async fn resume_session_worktree(
+    state: &AppState,
+    repo_path: &str,
+    path: &str,
+    branch: &str,
+) -> AppResult<()> {
+    let _ = run_git_worktree_admin(state, repo_path, &["worktree", "prune"], DEFAULT_TIMEOUT).await;
     run_git_worktree_admin(
-        &state,
-        &repo_path,
-        &["worktree", "add", &path, &branch],
+        state,
+        repo_path,
+        &["worktree", "add", path, branch],
         WORKTREE_OP_TIMEOUT,
     )
     .await?;
+    record_session(path, repo_path).await;
     Ok(())
+}
+
+/// Records a session's folder for the container hardening, off the async runtime, since
+/// the wait for the record's lock blocks.
+async fn record_session(path: &str, repo_path: &str) {
+    let (path, repo) = (path.to_string(), repo_path.to_string());
+    let _ = crate::store_lock::locked_store_task(move || {
+        crate::git::container_worktree::session_made(&path, &repo);
+        Ok(())
+    })
+    .await;
 }
 
 /// One `git worktree list --porcelain` record, every field from the same

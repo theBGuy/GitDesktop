@@ -75,7 +75,7 @@ describe("a body's ancestors up to the search root", () => {
   });
 });
 
-describe("inline style (DOMPurify keeps the style attribute)", () => {
+describe("inline style", () => {
   it("skips text under display: none and visibility: hidden or collapse", () => {
     const root = rootWith(
       body(

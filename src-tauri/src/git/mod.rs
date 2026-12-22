@@ -6,6 +6,7 @@ pub mod commit;
 pub mod compare;
 pub mod config;
 pub mod conflict;
+pub(crate) mod container_worktree;
 pub mod content_merged;
 pub mod diff;
 pub mod history;

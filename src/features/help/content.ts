@@ -4899,7 +4899,9 @@ the other agents' commands to the worktree. Optionally, run a session inside a
 **Docker or Podman container**, which confines the agent and its commands to the
 container; its built-in **terminal** ({{kbd:agent-toggle-terminal}}) runs *inside* the
 container too, where you choose which dev-server port(s) to publish before it starts.
-Set the default in **Settings → AI**.
+Once an agent has worked in a container session's folder, GitDesktop doesn't run your
+repository's Git hooks there, because the agent can edit hook files. Set the default in
+**Settings → AI**.
 
 **Antigravity runs on this computer only.** An Antigravity session can't use a container,
 and GitDesktop passes it no MCP servers yet. Antigravity's Plan and Research runs start

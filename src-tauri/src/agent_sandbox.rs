@@ -5,7 +5,8 @@
 //! the same CLI runs in an ephemeral `--rm` container with **only** the worktree
 //! bind-mounted, so the kernel confines its writes and full-auto bypass is safe.
 //! The host still drives git (the worktree `.git` is a file-pointer that doesn't
-//! resolve in-container), so commit/diff/Keep-Discard are unchanged.
+//! resolve in-container), and treats the folder as untrusted input: that pointer is
+//! mounted read-only, and `git::container_worktree` hardens each git call on the folder.
 //!
 //! Auth: each CLI's credentials file is COPIED into a per-session, per-agent home
 //! mounted read-write at the CLI's dotdir (`host_creds`/`agent_dotdir`) — the
@@ -1295,7 +1296,7 @@ fn auth_import_env() -> Vec<(&'static str, String)> {
 /// exported sign-ins go on its stdin (`-i`), so no parameter here can carry them.
 pub(crate) fn auth_import_run_args(
     runtime: &str,
-    worktree_path: &str,
+    workspace: &Workspace,
     home_path: &Path,
     session_id: &str,
     image: &str,
@@ -1304,7 +1305,7 @@ pub(crate) fn auth_import_run_args(
     build_run_args_full(
         runtime,
         "opencode",
-        worktree_path,
+        workspace,
         home_path,
         &auth_import_container_name(session_id),
         image,
@@ -1362,6 +1363,88 @@ pub(crate) fn to_mount_source(path: &str, runtime: &str) -> String {
         let _ = runtime;
         path.to_string()
     }
+}
+
+/// A session folder that a container may mount: [`prepare_workspace`] made sure of git's
+/// own pointer in it and put it on record as a container's. The run-args builders take
+/// only this, so no start can skip either.
+pub(crate) struct Workspace {
+    path: String,
+}
+
+/// Readies and records the session folder at `worktree_path` for a container's start.
+pub(crate) fn prepare_workspace(worktree_path: &str) -> AppResult<Workspace> {
+    use crate::git::container_worktree::{mark, Start};
+    let refusal = match mark(worktree_path)? {
+        Start::Ready => {
+            return Ok(Workspace {
+                path: worktree_path.to_string(),
+            })
+        }
+        Start::Unlinked => "The container didn't start: this session's folder isn't linked to its repository. Reconnect the drive or share the repository is on or, if the repository moved, use Repair links in Worktrees. If neither helps, copy the files you need out of the folder, then discard the session.".to_string(),
+        Start::NotRestored(e) => format!(
+            "The container didn't start: GitDesktop couldn't put back the .git file that links this session's folder to its repository. Close any program using that folder, then try again. ({e})"
+        ),
+        Start::NotRecorded(e) => format!(
+            "The container didn't start: GitDesktop couldn't save its record of this session. Check that its data folder is writable, then try again. ({e})"
+        ),
+    };
+    Err(AppError::Command(refusal))
+}
+
+/// [`prepare_workspace`] off the async runtime, since the wait for its record's lock blocks.
+pub(crate) async fn ready_workspace(worktree_path: &str) -> AppResult<Workspace> {
+    let path = worktree_path.to_string();
+    crate::store_lock::locked_store_task(move || prepare_workspace(&path)).await
+}
+
+impl Workspace {
+    /// A workspace at `path` as given, unchecked.
+    #[cfg(test)]
+    pub(crate) fn at(path: &str) -> Self {
+        Self {
+            path: path.to_string(),
+        }
+    }
+
+    /// The folder at `/workspace`, then its `.git` file read-only over it. `--mount`
+    /// fails the start when that file is gone, where `-v` would make a folder of it; but
+    /// `--mount` needs quotes around a comma, which the external terminal's script can't
+    /// carry, so such a path takes `-v`.
+    fn mounts(&self, runtime: &str) -> [String; 4] {
+        let source = to_mount_source(&self.path, runtime);
+        let [flag, git_file] = if source.contains([',', '"']) {
+            ["-v".into(), format!("{source}/.git:/workspace/.git:ro")]
+        } else {
+            [
+                "--mount".into(),
+                format!("type=bind,source={source}/.git,target=/workspace/.git,readonly"),
+            ]
+        };
+        ["-v".into(), format!("{source}:/workspace"), flag, git_file]
+    }
+}
+
+/// Whether a running container has its own mount over the workspace's `.git`, from
+/// `inspect`'s list of mount targets; `None` when that couldn't be read.
+fn mounts_git_file(inspected: &AppResult<(i32, String)>) -> Option<bool> {
+    match inspected {
+        Ok((0, targets)) => {
+            let mut targets = targets.split_whitespace();
+            Some(targets.any(|target| target == "/workspace/.git"))
+        }
+        _ => None,
+    }
+}
+
+/// The refusal to open a shell in a running container, if any.
+fn reconnect_refusal(inspected: &AppResult<(i32, String)>) -> Option<AppError> {
+    let text = match mounts_git_file(inspected) {
+        Some(true) => return None,
+        Some(false) => "This container was started by an earlier version of GitDesktop. Choose Stop container, then open the shell again.",
+        None => "GitDesktop couldn't check the container that is still running, so the shell didn't open. Try again.",
+    };
+    Some(AppError::Command(text.into()))
 }
 
 /// Validates a user-supplied port spec — a bare `PORT` or a `HOST:CONTAINER`
@@ -1462,6 +1545,12 @@ pub(crate) async fn container_shell_command(
     // engine already answers false, so no separate readiness probe.
     for (bin_path, _) in &candidates {
         if container_running(bin_path, &name).await {
+            let targets = "{{range .Mounts}}{{.Destination}} {{end}}";
+            let inspect = ["inspect", "--format", targets, &name];
+            let inspected = run_capture(bin_path, &inspect, DETECT_TIMEOUT).await;
+            if let Some(refusal) = reconnect_refusal(&inspected) {
+                return Err(refusal);
+            }
             let args = vec!["exec".into(), "-it".into(), name.clone(), "bash".into()];
             let tip = "Tip: reconnected to the container that is still running - your server and ports are unchanged. Use Stop test container to shut it down.".to_string();
             return Ok((bin_path.to_string_lossy().to_string(), args, tip));
@@ -1499,31 +1588,15 @@ pub(crate) async fn container_shell_command(
         host_ports.push(host);
     }
 
+    let workspace = ready_workspace(worktree_path).await?;
+
     // Clear any stale stopped container with this name so `--name` can't collide.
     let _ = run_capture(&bin_path, &["rm", "-f", &name], DETECT_TIMEOUT).await;
 
     // Use the repo's per-repo custom image when it's built, else the managed base — so the
     // Test shell matches the environment a container session for this repo runs in.
     let image = resolve_session_image(&bin_path, worktree_path).await;
-    let mount = format!("{}:/workspace", to_mount_source(worktree_path, &rt));
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        "-it".into(),
-        "--rm".into(),
-        "--name".into(),
-        name,
-    ];
-    // Publish the user's chosen dev-server ports to the host's loopback so a server
-    // started in the container is reachable at `localhost:<host>` from the host
-    // browser (it must bind `0.0.0.0` inside — e.g. Vite `--host`). Bound to
-    // 127.0.0.1 so nothing is exposed to the LAN.
-    args.extend(port_args);
-    args.push("-v".into());
-    args.push(mount);
-    args.push("-w".into());
-    args.push("/workspace".into());
-    args.push(image);
-    args.push("bash".into());
+    let args = shell_run_args(&rt, &workspace, name, port_args, image);
     let tip = if host_ports.is_empty() {
         "Tip: no ports were published - re-open with a port to reach a dev server from your browser.".to_string()
     } else {
@@ -1537,6 +1610,29 @@ pub(crate) async fn container_shell_command(
         )
     };
     Ok((bin, args, tip))
+}
+
+/// The `run …` argv of a test shell. `port_args` publish the user's chosen dev-server
+/// ports to the host's loopback, so a server in the container (bound to `0.0.0.0`, e.g.
+/// Vite `--host`) answers at `localhost:<host>` and nothing is exposed to the LAN.
+fn shell_run_args(
+    runtime: &str,
+    workspace: &Workspace,
+    name: String,
+    port_args: Vec<String>,
+    image: String,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "run".into(),
+        "-it".into(),
+        "--rm".into(),
+        "--name".into(),
+        name,
+    ];
+    args.extend(port_args);
+    args.extend(workspace.mounts(runtime));
+    args.extend(["-w".into(), "/workspace".into(), image, "bash".into()]);
+    args
 }
 
 /// Whether this worktree's test-shell container is currently running — lets the UI
@@ -1699,7 +1795,7 @@ fn launch_container_shell(bin: &str, args: &[String], tip: &str) -> AppResult<()
 pub(crate) fn build_run_args(
     runtime: &str,
     agent: &str,
-    worktree_path: &str,
+    workspace: &Workspace,
     home_path: &Path,
     container_name: &str,
     // The image tag to run: the managed base, or a repo's derived custom image.
@@ -1716,7 +1812,7 @@ pub(crate) fn build_run_args(
     build_run_args_full(
         runtime,
         agent,
-        worktree_path,
+        workspace,
         home_path,
         container_name,
         image,
@@ -1737,7 +1833,7 @@ pub(crate) fn build_run_args(
 pub(crate) fn build_run_args_full(
     runtime: &str,
     agent: &str,
-    worktree_path: &str,
+    workspace: &Workspace,
     home_path: &Path,
     container_name: &str,
     image: &str,
@@ -1747,7 +1843,6 @@ pub(crate) fn build_run_args_full(
     env_by_name: &[&'static str],
     inner: &[String],
 ) -> Vec<String> {
-    let workspace_mount = format!("{}:/workspace", to_mount_source(worktree_path, runtime));
     // The agent-home mounts at the CLI's own dotdir so it finds its creds +
     // session transcript (Codex resumes via `--last` from its mounted ~/.codex).
     let home_target = agent_dotdir(agent);
@@ -1802,11 +1897,9 @@ pub(crate) fn build_run_args_full(
         "node".into(),
         "-w".into(),
         "/workspace".into(),
-        "-v".into(),
-        workspace_mount,
-        "-v".into(),
-        home_mount,
     ]);
+    args.extend(workspace.mounts(runtime));
+    args.extend(["-v".into(), home_mount]);
     // Mount the user's GLOBAL skills read-only (the worktree carries only project
     // skills). Target is per-agent; for Claude it nests under the `~/.claude` home
     // mount, so it MUST come after it. `:ro` — never edit the user's store.
@@ -2021,7 +2114,7 @@ mod tests {
         let args = build_run_args(
             "docker",
             "claude",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "gd-agent-s1",
             IMAGE,
@@ -2039,7 +2132,7 @@ mod tests {
         let codex = build_run_args(
             "docker",
             "codex",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "n",
             IMAGE,
@@ -2053,7 +2146,7 @@ mod tests {
         let oc = build_run_args(
             "docker",
             "opencode",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "n",
             IMAGE,
@@ -2080,7 +2173,7 @@ mod tests {
         let cp = build_run_args(
             "docker",
             "copilot",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "n",
             IMAGE,
@@ -2102,7 +2195,7 @@ mod tests {
         let claude = build_run_args(
             "docker",
             "claude",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "n",
             IMAGE,
@@ -2127,7 +2220,7 @@ mod tests {
         let cl = build_run_args(
             "docker",
             "claude",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "n",
             IMAGE,
@@ -2143,7 +2236,7 @@ mod tests {
         let cx = build_run_args(
             "docker",
             "codex",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "n",
             IMAGE,
@@ -2159,7 +2252,7 @@ mod tests {
         let none = build_run_args(
             "docker",
             "claude",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "n",
             IMAGE,
@@ -2187,7 +2280,7 @@ mod tests {
         let a = build_run_args(
             "docker",
             "opencode",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "n",
             IMAGE,
@@ -2206,7 +2299,7 @@ mod tests {
         let none = build_run_args(
             "docker",
             "opencode",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "n",
             IMAGE,
@@ -2254,7 +2347,7 @@ mod tests {
         let podman = build_run_args(
             "podman",
             "claude",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "n",
             IMAGE,
@@ -2267,7 +2360,7 @@ mod tests {
         let docker = build_run_args(
             "docker",
             "claude",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "n",
             IMAGE,
@@ -2582,7 +2675,7 @@ mod tests {
                 let plain = build_run_args(
                     runtime,
                     "opencode",
-                    "/repos/wt",
+                    &Workspace::at("/repos/wt"),
                     &home,
                     "n",
                     IMAGE,
@@ -2594,7 +2687,7 @@ mod tests {
                 let none = build_run_args_full(
                     runtime,
                     "opencode",
-                    "/repos/wt",
+                    &Workspace::at("/repos/wt"),
                     &home,
                     "n",
                     IMAGE,
@@ -2623,6 +2716,8 @@ mod tests {
                     "/workspace",
                     "-v",
                     "/repos/wt:/workspace",
+                    "--mount",
+                    "type=bind,source=/repos/wt/.git,target=/workspace/.git,readonly",
                     "-v",
                     "/data/agent-home/s1/opencode:/home/node/.local/share/opencode",
                     "--cap-drop",
@@ -2642,7 +2737,7 @@ mod tests {
                 let a = build_run_args_full(
                     runtime,
                     "opencode",
-                    "/repos/wt",
+                    &Workspace::at("/repos/wt"),
                     &home,
                     "n",
                     IMAGE,
@@ -2680,6 +2775,245 @@ mod tests {
     }
 
     #[test]
+    fn a_test_shell_mounts_the_git_file_read_only() {
+        let wt = if cfg!(windows) { "C:\\d\\wt" } else { "/d/wt" };
+        for (runtime, source) in [("docker", "//c/d/wt"), ("podman", "/mnt/c/d/wt")] {
+            let source = if cfg!(windows) { source } else { "/d/wt" };
+            let ports = vec!["-p".to_string(), "127.0.0.1:1:1".to_string()];
+            let args = shell_run_args(
+                runtime,
+                &Workspace::at(wt),
+                "gd-test-1".into(),
+                ports,
+                IMAGE.into(),
+            );
+            let folder = format!("{source}:/workspace");
+            let git_file =
+                format!("type=bind,source={source}/.git,target=/workspace/.git,readonly");
+            let want = [
+                "run",
+                "-it",
+                "--rm",
+                "--name",
+                "gd-test-1",
+                "-p",
+                "127.0.0.1:1:1",
+                "-v",
+                &folder,
+                "--mount",
+                &git_file,
+                "-w",
+                "/workspace",
+                IMAGE,
+                "bash",
+            ];
+            assert_eq!(args, want, "{runtime}");
+        }
+        // A path `--mount` would need quotes for.
+        for wt in ["/u/Doe, Jo/wt", "/u/a\"b/wt"] {
+            let want = [
+                "-v".to_string(),
+                format!("{wt}:/workspace"),
+                "-v".to_string(),
+                format!("{wt}/.git:/workspace/.git:ro"),
+            ];
+            assert_eq!(Workspace::at(wt).mounts("docker"), want);
+        }
+    }
+
+    #[test]
+    fn only_a_container_with_the_git_file_mounted_is_reconnected() {
+        let read = |code, text: &str| Ok((code, text.to_string()));
+        let mounted = |code, text: &str| mounts_git_file(&read(code, text));
+        assert_eq!(mounted(0, "/workspace /workspace/.git \n"), Some(true));
+        assert_eq!(mounted(0, "/workspace/.git /workspace \n"), Some(true));
+        assert_eq!(mounted(0, "/workspace \n"), Some(false));
+        assert_eq!(mounted(0, "/workspace /workspace/.github \n"), Some(false));
+        assert_eq!(mounted(1, "/workspace /workspace/.git \n"), None);
+        let no_engine = Err(AppError::Command("no engine".into()));
+        assert_eq!(mounts_git_file(&no_engine), None);
+
+        let refusal = |inspected| reconnect_refusal(&inspected).map(|e| e.to_string());
+        assert_eq!(refusal(read(0, "/workspace/.git \n")), None);
+        let older = refusal(read(0, "/workspace \n")).unwrap();
+        assert!(
+            older.contains("an earlier version of GitDesktop"),
+            "{older}"
+        );
+        for failed in [read(1, "no such object\n"), Err(AppError::Timeout(20))] {
+            let unknown = refusal(failed).unwrap();
+            assert!(
+                unknown.contains("couldn't check the container"),
+                "{unknown}"
+            );
+        }
+    }
+
+    /// The mounts and the git layer against a real engine: the exact `.git` holds, a Test
+    /// shell reconnects only to a container that has the mount, and a repository put in
+    /// place through another spelling of the name runs nothing here.
+    #[tokio::test]
+    #[ignore = "live: starts Docker containers from node:20-slim; run it with --ignored"]
+    async fn a_container_cannot_change_how_git_runs_here() {
+        use crate::git::container_worktree::{base_dir, unmark};
+        use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+        use crate::git::worktree::{remove_worktree, worktree_commit_all};
+        const NODE: &str = "node:20-slim";
+        const STEP: Duration = Duration::from_secs(60);
+
+        let candidates = runtime_candidates().await;
+        let Some((docker, _)) = candidates.iter().find(|(_, rt)| rt == "docker") else {
+            println!("skipped: Docker isn't installed");
+            return;
+        };
+        if !matches!(
+            run_capture(docker, &["image", "inspect", NODE], STEP).await,
+            Ok((0, _))
+        ) {
+            println!("skipped: Docker isn't running, or {NODE} isn't on this computer");
+            return;
+        }
+        let run = |flags: &[&str], workspace: &Workspace, script: &str| {
+            let mut args: Vec<String> = ["run", "--rm", "--network", "none"]
+                .iter()
+                .chain(flags)
+                .map(|s| s.to_string())
+                .collect();
+            args.extend(workspace.mounts("docker"));
+            args.extend(["-w", "/workspace", NODE, "sh", "-c", script].map(String::from));
+            async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_capture(docker, &args, STEP).await.unwrap()
+            }
+        };
+        let git = |cwd: &str, args: &[&str]| {
+            let (cwd, args) = (cwd.to_string(), args.join("\n"));
+            async move {
+                let args: Vec<&str> = args.split('\n').collect();
+                run_git(Some(&cwd), &args, TEST_GIT_HANG_GUARD)
+                    .await
+                    .unwrap_or_else(|e| panic!("git {args:?}: {e}"))
+                    .stdout_lossy()
+                    .trim()
+                    .to_string()
+            }
+        };
+
+        let outer = tempfile::tempdir().unwrap();
+        let repo = outer.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        let repo = repo.to_string_lossy().into_owned();
+        let settle = |config: PathBuf, more: &str| {
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str("[user]\n\tname = Test\n\temail = test@example.com\n");
+            text.push_str(more);
+            std::fs::write(config, text).unwrap();
+        };
+        git(&repo, &["init", "-q", "-b", "main"]).await;
+        settle(Path::new(&repo).join(".git/config"), "");
+        git(&repo, &["add", "-A"]).await;
+        git(&repo, &["commit", "-q", "-m", "base"]).await;
+        let base = base_dir().unwrap();
+        assert!(base.starts_with(std::env::temp_dir()), "{}", base.display());
+        let wt = base.join("worktrees/00000000000011fe/11fe");
+        let wt = wt.to_string_lossy().into_owned();
+        git(&repo, &["worktree", "add", "-q", "-b", "s", &wt]).await;
+        let pointer = std::fs::read_to_string(Path::new(&wt).join(".git")).unwrap();
+
+        crate::git::container_worktree::session_made(&wt, &repo);
+        let workspace = prepare_workspace(&wt).unwrap();
+        let tries =
+            "rm -f .git; echo rm=$?; mv .git x; echo mv=$?; (echo no > .git); echo write=$?; \
+                     echo by-agent > new.txt; echo other=$?";
+        for user in ["node", "root"] {
+            let (_, said) = run(&["--user", user], &workspace, tries).await;
+            println!("{user}: {}", said.replace('\n', " | "));
+            for want in ["rm=1", "mv=1", "write=2", "other=0"] {
+                assert!(said.contains(want), "{user}, {want}: {said}");
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&wt).join(".git")).unwrap(),
+            pointer
+        );
+        assert!(Path::new(&wt).join("new.txt").exists());
+
+        // A Test shell: an older version's container, then one with the mount, then none.
+        let name = test_container_name(&wt);
+        let folder = format!("{}:/workspace", to_mount_source(&wt, "docker"));
+        let [_, _, mount, git_file] = workspace.mounts("docker");
+        for mounts in [vec!["-v", &folder], vec!["-v", &folder, &mount, &git_file]] {
+            let mut start = vec!["run", "-d", "--rm", "--network", "none", "--name", &name];
+            start.extend(&mounts);
+            start.extend([NODE, "sleep", "60"]);
+            let (code, said) = run_capture(docker, &start, STEP).await.unwrap();
+            assert_eq!(code, 0, "{said}");
+            let shell = container_shell_command(&wt, &[]).await;
+            let _ = run_capture(docker, &["rm", "-f", &name], STEP).await;
+            match (mounts.len(), shell) {
+                (2, Err(e)) => {
+                    println!("reconnect to an older container: {e}");
+                    assert!(e.to_string().contains("an earlier version of GitDesktop"));
+                }
+                (4, Ok((_, args, _))) => assert_eq!(args[..2], ["exec", "-it"]),
+                (n, got) => panic!("{n} mount words: {got:?}"),
+            }
+        }
+        let (_, args, _) = container_shell_command(&wt, &[]).await.unwrap();
+        assert_eq!(args.iter().filter(|a| **a == git_file).count(), 1);
+
+        // Only a file system that ignores letter case has a second spelling.
+        if cfg!(windows) {
+            let state = crate::state::AppState::default();
+            let marker = outer.path().join("marker");
+            let own = outer.path().join("own");
+            std::fs::create_dir(&own).unwrap();
+            git(&own.to_string_lossy(), &["init", "-q", "-b", "own"]).await;
+            let mark = marker.to_string_lossy().replace('\\', "/");
+            let filter = format!("[filter \"z\"]\n\tclean = \"echo x >> '{mark}'; cat\"\n");
+            settle(own.join(".git/config"), &filter);
+            std::fs::create_dir_all(own.join(".git/info")).unwrap();
+            std::fs::write(own.join(".git/info/attributes"), "* filter=z\n").unwrap();
+            std::fs::rename(&own, Path::new(&wt).join("own")).unwrap();
+            let swap = "rm -f .GIT; mv own/.git .GIT; echo swap=$?; rmdir own";
+            let (_, said) = run(&["--user", "node"], &workspace, swap).await;
+            println!("swap: {}", said.replace('\n', " | "));
+            assert!(
+                Path::new(&wt).join(".git").is_dir(),
+                "control: the swap reached this computer: {said}"
+            );
+
+            let commit = worktree_commit_all(&state, &wt, "turn").await.unwrap();
+            assert!(!marker.exists(), "the commit ran the folder's filter");
+            let tip = git(&repo, &["rev-parse", "refs/heads/s"]).await;
+            assert_eq!(commit.as_deref(), Some(tip.as_str()));
+            let files = git(&repo, &["ls-tree", "--name-only", &tip]).await;
+            assert_eq!(files, "a.txt\nnew.txt");
+
+            unmark(&wt);
+            git(&wt, &["add", "-A"]).await;
+            assert!(marker.exists(), "control: git alone runs the filter");
+            println!("control: git alone ran the folder's filter");
+            // Back on record through the main repository, as an earlier start left it.
+            crate::git::container_worktree::known_container(&wt, &repo);
+            // The next start puts the pointer back and keeps the agent's repository.
+            let (_, args, _) = container_shell_command(&wt, &[]).await.unwrap();
+            assert_eq!(args.iter().filter(|a| **a == git_file).count(), 1);
+            let now = std::fs::read_to_string(Path::new(&wt).join(".git")).unwrap();
+            assert_eq!(now, pointer);
+            let aside = base.join("container-worktrees/replaced/00000000000011fe-11fe");
+            assert!(aside.join("config").is_file());
+            println!("a start put the pointer back");
+            let gone = remove_worktree(&state, &repo, &wt, Some("s".into()), true, None).await;
+            println!("discard: {gone:?}");
+            assert!(gone.is_ok() && !Path::new(&wt).exists());
+        }
+        unmark(&wt);
+        let _ = std::fs::remove_dir_all(Path::new(&wt).parent().unwrap());
+    }
+
+    #[test]
     fn session_side_container_names_are_distinct() {
         assert_eq!(probe_container_name("abc"), "gd-agent-abc-probe");
         assert_eq!(auth_import_container_name("abc"), "gd-agent-abc-auth");
@@ -2700,7 +3034,7 @@ mod tests {
         } else {
             "/data/agent-home/abc/opencode"
         });
-        let a = auth_import_run_args("docker", "/repos/wt", &home, "abc", IMAGE);
+        let a = auth_import_run_args("docker", &Workspace::at("/repos/wt"), &home, "abc", IMAGE);
         let has_pair = |x: &str, y: &str| a.windows(2).any(|w| w[0] == x && w[1] == y);
         assert!(has_pair("--name", "gd-agent-abc-auth"));
         assert!(a.iter().any(|x| x == "-i"));
@@ -2923,7 +3257,7 @@ mod tests {
         let a = build_run_args(
             "docker",
             "claude",
-            "/repos/wt",
+            &Workspace::at("/repos/wt"),
             &home,
             "n",
             tag,
