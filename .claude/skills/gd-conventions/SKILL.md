@@ -1020,6 +1020,16 @@ empty space): a scroller inside a popup carries `relative`, and every
 allowlist row with its reason. A clipped root cuts the viewport's outset focus
 ring (WebKit has no `overflow-clip-margin`), so RepoList draws an inset outline;
 the ratchet is `scripts/popup-scroller-containment.test.mjs`.
+A control folded away at a container or media breakpoint stays in flow: never
+switch a flex child between `absolute` and `static` there. WebKit on macOS
+(measured on Safari 18.3) keeps the flex parent at its old content width when the
+child returns, so its siblings run off the edge; Chromium and WebKitGTK 2.54.3
+lay it out right, so look at a new fold on a Mac before merging. Fold it to zero
+size and take back the row's gap (`invisible -me-1.5 flex size-0 overflow-hidden`
+in a `gap-1.5` row), then undo each at the breakpoint; the diff header's language
+picker (`DiffSurface.tsx`) is the reference, and `expectStaysInFlow`
+(`src/test/narrow-layout.ts`) pins a wrapper. A button label that folds to
+`sr-only` beside a short visible copy is fine: it passed the same Safari test.
 
 **State & rendering gotchas.**
 - `<Activity>`-hidden subtrees still render but hold no query observers, so
@@ -1600,7 +1610,23 @@ one grep away on the named symbol. Grows via Conventions-sync.
   stops nothing, releases and holds nothing, and shows git's own refusal
   (for a submodule, the backend's own) as the route shows a real one, its
   Force offer included, so a wrong prediction costs a needless prompt,
-  never a deletion while something runs inside. `certainRemoveRefusal` in
+  never a deletion while something runs inside. A session's Keep has refusals
+  of its own ahead of git's: a stopped run that hasn't settled, an unstaged or
+  untracked edit in the worktree, and a worktree off the session's own branch,
+  squash or not (the squash itself also refuses there, under its lock). The last
+  two are read again after the release, and once more between a squash and the
+  removal. A folder git already unregistered (`leftover` in the refusal read)
+  counts as gone only when it holds no file at any depth (a link counts as one);
+  otherwise Keep stops and names the folder. A Discard nobody confirmed asks
+  `sessionHasWork` again after its release, isn't forced and is pinned to the
+  session's base. Both pass `spareFiles`, which holds the backend to the same
+  line once it has the lock. Promote and Clean up branches don't, since their one
+  retry has to finish the folder their own first attempt unregistered, and neither
+  does the Worktrees dialog, where the user confirmed that folder. Every unforced
+  removal in `git/worktree.rs`, and the refusal read, runs git with
+  `status.showUntrackedFiles=normal`, since git would otherwise delete a new file
+  the user's config hides.
+  `certainRemoveRefusal` in
   `src/lib/stores/worktree-removal.ts` reads the backend's refusal axes
   (`git_worktree_remove_refusal`: git's lock, submodule and status checks;
   the read skips git's `validate_worktree` check) and walks the axes in
@@ -3172,6 +3198,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   the Merge dialog's merge, its stash route and Update in place refuse without
   reading it. Exempt: fresh throwaway checkouts. A caller of an argv builder
   runs the guard itself (guard: check-rust-invariants check H, per function).
+- **A container session's folder is untrusted input to git:** a container start
+  gets its workspace mounts only from `agent_sandbox::prepare_workspace`, and
+  production git runs only through `git_call`'s wrappers in `git/runner.rs`,
+  which harden a session folder a container has used
+  (`git/container_worktree.rs`). The folder's git folder is found from the
+  repository's side and kept on record (`session_made` where the app makes or
+  resumes a session), never read from the folder's own `.git`. A git
+  subcommand newly used on session folders is measured against a nested
+  repository, with submodule recursion on in the settings, before it joins
+  that module's table (`rule_of`). The same module puts a session's `.git` back
+  before every `worktree prune`, which would otherwise drop the session's entry.
 - Test-side update-marker holders under the process-wide root override use
   branch names no other test uses (guard: check-rust-invariants check I for
   `UpdateMarker::create_for` calls in test modules, following one level of

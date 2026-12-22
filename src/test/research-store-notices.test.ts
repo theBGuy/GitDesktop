@@ -4,6 +4,7 @@ import {
   distillPhase,
   type ResearchGenerateArgs,
   type ResearchRun,
+  researchCost,
   useResearchStore,
 } from "@/features/research/store";
 import {
@@ -183,6 +184,49 @@ const notice = (code: string, text: string): ReviewEvent => ({
 const native = (id: string): ReviewEvent => ({ kind: "nativeSession", id });
 const notes = (id: string) => segmentsOf(id).filter((s) => s.type === "note");
 const BODY = "# Findings\n\nThe cache is per repository.";
+
+describe("research store: a finished turn leaves no status line", () => {
+  const RECONNECTING = "Reconnecting... 1/2";
+  const done = (text: string, isError = false): ReviewEvent => ({
+    kind: "done",
+    text,
+    isError,
+    costUsd: null,
+  });
+  it.each<[string, ReviewEvent | null]>([
+    [
+      "an error event",
+      { kind: "error", message: "gone", partialText: null, timedOut: false },
+    ],
+    ["an errored done", done("boom", true)],
+    ["an empty answer", null],
+    ["a finished answer", done(BODY)],
+  ])("%s", async (_case, end) => {
+    useResearchStore.setState({ runs: [research("a")] });
+    const run = await startTurn("a");
+    run.emit({ kind: "status", text: RECONNECTING });
+    expect(find("a")?.status).toBe(RECONNECTING);
+    if (end) run.emit(end);
+    await run.finish();
+    expect(find("a")).toMatchObject({ generating: false, status: "" });
+  });
+
+  it("a rejected run", async () => {
+    let reject!: (e: unknown) => void;
+    vi.mocked(runAgentSession).mockImplementationOnce((args) => {
+      args.onEvent({ kind: "status", text: RECONNECTING });
+      return new Promise((_, rej) => {
+        reject = rej;
+      });
+    });
+    useResearchStore.setState({ runs: [research("a")] });
+    useResearchStore.getState().sendFollowUp("a", "More", "deep", "");
+    await vi.waitFor(() => expect(find("a")?.status).toBe(RECONNECTING));
+    reject(new Error("spawn died"));
+    await vi.waitFor(() => expect(find("a")?.generating).toBe(false));
+    expect(find("a")).toMatchObject({ status: "", error: "spawn died" });
+  });
+});
 
 describe("research store: notices and the stored conversation id", () => {
   it("(1) a re-key replaces the stored id once and adds no note", async () => {
@@ -501,7 +545,8 @@ describe("research store: notices and the stored conversation id", () => {
         useResearchStore.getState().restart("a");
         return "a";
       },
-      kept: PARTIAL,
+      // The old turn's text stays up; its cost belongs to the ended conversation.
+      kept: { ...PARTIAL, costUsd: null },
     },
   ])(
     "(18) a Stop during a turn's setup starts nothing and stays stopped ($route route)",
@@ -694,7 +739,24 @@ describe("distill", () => {
     expect(find("a")?.costUsd).toBe(0.2);
   });
 
-  it("D3a a brief leaves out the run's own folders and links into them", async () => {
+  it("D3a a distill adds its cost to the turn it distills, within the run's total", async () => {
+    const history = [
+      { prompt: "", text: BODY, report: null, costUsd: 0.5 },
+      { prompt: "more", text: BODY, report: null, costUsd: null },
+    ];
+    useResearchStore.setState({
+      runs: [{ ...claudeRun, costUsd: 0.3, history }],
+    });
+    const p = store().distillPlanBrief("a");
+    const ev = done("## Brief\n\nDo X.", 0.2);
+    runs[0].emit(ev);
+    runs[0].settle(ev);
+    await p;
+    expect(find("a")?.costUsd).toBeCloseTo(0.5, 10);
+    expect(researchCost(find("a") as ResearchRun)).toBeCloseTo(1, 10);
+  });
+
+  it("D3a2 a brief leaves out the run's own folders and links into them", async () => {
     useUiStore.setState({ repoPath: "C:/other" });
     const p = store().distillPlanBrief("a");
     const ev = done(

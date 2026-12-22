@@ -265,7 +265,7 @@ export const capabilities: Capability[] = [
   {
     group: "Rewrite & recovery",
     label:
-      "Operation journal — records risky ops & recovers if one is interrupted",
+      "Operation journal — records risky ops, and names the one a crash interrupted and where it started",
   },
 
   // — Pull requests & review —
@@ -721,7 +721,8 @@ export const capabilities: Capability[] = [
   },
   {
     group: "Repository & workspace",
-    label: "--force-with-lease + --force-if-includes (Git 2.30+) by default",
+    label:
+      "Force pushes use --force-with-lease, plus --force-if-includes where your Git can check it (2.30+)",
   },
   {
     group: "Repository & workspace",

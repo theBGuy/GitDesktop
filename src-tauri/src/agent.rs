@@ -195,7 +195,9 @@ pub struct AgentInfo {
 pub enum ReviewEvent {
     /// A chunk of assistant text to append to the rendered review.
     Delta { text: String },
-    /// A transient progress line, sent by an Antigravity review for a blocked or skipped step.
+    /// A transient progress line, sent by an Antigravity review for a blocked or skipped step
+    /// or by Codex for an error while the turn is still running. Codex clears the line
+    /// on recovery with empty text or a tool event.
     Status { text: String },
     /// One structured tool step for the activity timeline — a normalized `tool`
     /// category (read/search/list/edit/write/run/web-fetch/web-search/other) plus
@@ -2167,8 +2169,19 @@ fn capture_command(req: &CaptureRequest<'_>) -> Command {
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(cwd) = req.cwd {
-        cmd.current_dir(cwd);
+    // After the request's pairs, so none of them can undo it.
+    crate::repo_programs::skip_working_folder_lookup(cmd.as_std_mut());
+    // opencode's own lookup ignores that variable, so on Windows a command with no folder of
+    // its own starts beside its program, not in the app's folder, which can be a repository.
+    let beside = req.program.parent().filter(|dir| dir.is_absolute());
+    match req.cwd {
+        Some(cwd) => {
+            cmd.current_dir(cwd);
+        }
+        None if cfg!(windows) => {
+            beside.map(|dir| cmd.current_dir(dir));
+        }
+        None => {}
     }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -2261,6 +2274,15 @@ fn turn_cancel_fired(cancel: &Notify) -> bool {
     std::pin::pin!(cancel.notified()).enable()
 }
 
+/// Refuses a host start of opencode in `cwd` while a file there could run in place of one
+/// of the user's own programs (see `repo_programs`).
+fn refuse_repo_programs(cwd: &str) -> AppResult<()> {
+    match crate::repo_programs::opencode_refusal(Path::new(cwd)) {
+        Some(refusal) => Err(AppError::Command(refusal)),
+        None => Ok(()),
+    }
+}
+
 /// Bound on one host read-back; measured read-backs take 2 to 3 s.
 const OPENCODE2_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -2287,7 +2309,31 @@ enum ProbeAnswer {
     },
     /// The spawn itself failed; the text says why.
     Failed(String),
+    /// Not started, since the repository holds a program opencode would run; the text is
+    /// the whole message.
+    RepoProgram(String),
     Cancelled,
+}
+
+/// One host read-back of `plan`, never started while `refuse_repo_programs` would refuse
+/// the run in the same folder.
+async fn opencode2_host_probe(binary: &Path, mut plan: SpawnPlan, cancel: &Notify) -> ProbeAnswer {
+    if let Some(refusal) = crate::repo_programs::opencode_refusal(Path::new(&plan.cwd)) {
+        return ProbeAnswer::RepoProgram(refusal);
+    }
+    let pathext = crate::repo_programs::opencode_pathext(Path::new(&plan.cwd), &plan.env);
+    plan.env.extend(pathext);
+    let captured = capture_tree(CaptureRequest {
+        program: binary,
+        args: plan.args,
+        cwd: Some(plan.cwd.as_str()),
+        env: plan.env,
+        stdin: None,
+        timeout: OPENCODE2_PROBE_TIMEOUT,
+        cancel: Some(cancel),
+    })
+    .await;
+    opencode2_probe_answer(captured, OPENCODE2_PROBE_TIMEOUT)
 }
 
 /// A read-back capture as the lock protocol reads it; `timeout` is the bound it ran
@@ -2313,7 +2359,7 @@ fn opencode2_probe_answer(captured: AppResult<Captured>, timeout: Duration) -> P
     }
 }
 
-/// The longest stretch of opencode's own text a GitDesktop sentence quotes.
+/// The longest stretch of an agent's own text a GitDesktop sentence quotes.
 fn opencode2_clip(text: &str) -> String {
     text.chars().take(200).collect()
 }
@@ -2331,6 +2377,7 @@ enum LockRefusal {
         secs: u64,
     },
     ProbeFailed(String),
+    RepoProgram(String),
 }
 
 impl LockRefusal {
@@ -2354,6 +2401,7 @@ impl LockRefusal {
             Self::ProbeFailed(text) => {
                 format!("{lead} opencode's check command could not be started ({text}).")
             }
+            Self::RepoProgram(text) => text.clone(),
         }
     }
 }
@@ -2406,6 +2454,7 @@ where
                 }
                 ProbeAnswer::TimedOut { secs } => return Err(LockRefusal::ProbeTimedOut { secs }),
                 ProbeAnswer::Failed(text) => return Err(LockRefusal::ProbeFailed(text)),
+                ProbeAnswer::RepoProgram(text) => return Err(LockRefusal::RepoProgram(text)),
                 ProbeAnswer::Cancelled => return Ok(LockOutcome::Cancelled),
             };
             if attempt == 2 {
@@ -2842,6 +2891,21 @@ fn opencode2_timeout_message(
     }
 }
 
+/// The reason a Codex run's unresolved error gave; an error that gave none is kept as
+/// an empty string, so recovery still clears the status line it wrote.
+fn codex_reason(last_error: &Option<String>) -> Option<&str> {
+    last_error.as_deref().filter(|reason| !reason.is_empty())
+}
+
+/// A timeout's message for a Codex run: the deadline sentence, then the reason of an
+/// error no later item cleared.
+fn codex_timeout_message(message: String, last_error: &Option<String>) -> String {
+    match codex_reason(last_error) {
+        Some(reason) => format!("{message} Codex's last error: {}", opencode2_clip(reason)),
+        None => message,
+    }
+}
+
 /// What a 2.x run reports when reading its stdout failed.
 const OPENCODE2_OUTPUT_LOST: &str = "GitDesktop lost opencode's output before the run finished.";
 
@@ -2950,6 +3014,8 @@ pub(crate) async fn run_capture_parts(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // It inherits the app's working folder, a repository when the app was started in one.
+    crate::repo_programs::skip_working_folder_lookup(cmd.as_std_mut());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.kill_on_drop(true);
@@ -3922,6 +3988,18 @@ fn codex_session_args(
     web: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec!["exec".into()];
+    // Ahead of `resume`: `exec resume` takes no `-s`, its parent `exec` does.
+    if read_only || !container {
+        args.push("-s".into());
+        args.push(
+            if read_only {
+                "read-only"
+            } else {
+                "workspace-write"
+            }
+            .into(),
+        );
+    }
     if resume {
         args.push("resume".into());
         // A container session has a dedicated home, so `--last` is unambiguous. A
@@ -3935,8 +4013,6 @@ fn codex_session_args(
     if read_only {
         // A Plan / Research conversation: the read-only sandbox denies every write
         // (the hard guarantee). Never the container full-bypass, which would allow writes.
-        args.push("-s".into());
-        args.push("read-only".into());
         if cfg!(target_os = "windows") && !container {
             // Windows read-only WITHOUT a sandbox profile blocks process creation, so
             // Codex can't even run its read commands and degrades to "web-grounded
@@ -3950,8 +4026,6 @@ fn codex_session_args(
     } else {
         // Host: confine writes to the worktree via Codex's own OS sandbox. `exec`
         // is non-interactive, so approval is already "never" (no `-a` flag exists).
-        args.push("-s".into());
-        args.push("workspace-write".into());
         // Allow network for shell commands (npm/pip/git fetch); filesystem confinement
         // is the property we enforce. Default-on also keeps platforms consistent —
         // Windows's `unelevated` sandbox is filesystem-only, so network is open there
@@ -5455,21 +5529,35 @@ fn codex_command_kind(cmd: &str) -> &'static str {
 
 /// Parses one line of Codex `exec --json` (JSONL). Accumulates the latest
 /// `agent_message` into `last_message` (the final one is the review) and emits
-/// `Done` at the terminal `turn.completed`.
-fn parse_codex_line(line: &str, last_message: &mut String) -> Option<ReviewEvent> {
+/// `Done` at the terminal `turn.completed` or `Error` at `turn.failed`. Codex can
+/// recover after an `error` line, so report it as status and keep the last nonblank
+/// reason (read through `codex_reason`) in case the failure message or terminal line is
+/// missing. The next non-error item clears both the status and the kept reason.
+fn parse_codex_line(
+    line: &str,
+    last_message: &mut String,
+    last_error: &mut Option<String>,
+) -> Option<ReviewEvent> {
+    const GENERIC_ERROR: &str = "Codex reported an error.";
     let line = line.trim();
     if line.is_empty() {
         return None;
     }
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
-    match v.get("type")?.as_str()? {
+    let event_type = v.get("type")?.as_str()?;
+    match event_type {
         "thread.started" => v
             .get("thread_id")
             .and_then(|t| t.as_str())
             .map(|id| ReviewEvent::NativeSession { id: id.to_string() }),
-        "item.started" => {
+        "item.started" | "item.updated" | "item.completed" => {
             let item = v.get("item")?;
-            if item.get("type")?.as_str()? == "command_execution" {
+            let item_type = item.get("type")?.as_str()?;
+            if item_type == "error" {
+                return None;
+            }
+            let recovered = last_error.take().is_some();
+            if event_type == "item.started" && item_type == "command_execution" {
                 let cmd = item.get("command").and_then(|c| c.as_str()).unwrap_or("");
                 return Some(ReviewEvent::Tool {
                     tool: codex_command_kind(cmd).to_string(),
@@ -5480,16 +5568,15 @@ fn parse_codex_line(line: &str, last_message: &mut String) -> Option<ReviewEvent
                     },
                 });
             }
-            None
-        }
-        "item.completed" => {
-            let item = v.get("item")?;
-            if item.get("type")?.as_str()? == "agent_message" {
+            // codex emits whole messages, not deltas; surface at turn end
+            if event_type == "item.completed" && item_type == "agent_message" {
                 if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
                     *last_message = text.to_string();
                 }
             }
-            None // codex emits whole messages, not deltas; surface at turn end
+            recovered.then(|| ReviewEvent::Status {
+                text: String::new(),
+            })
         }
         "turn.completed" => Some(ReviewEvent::Done {
             text: std::mem::take(last_message),
@@ -5497,13 +5584,25 @@ fn parse_codex_line(line: &str, last_message: &mut String) -> Option<ReviewEvent
             cost_usd: None,
         }),
         "turn.failed" => Some(ReviewEvent::error(
-            "Codex review failed — see the Codex CLI for details.",
-        )),
-        "error" => Some(ReviewEvent::error(
-            v.get("message")
+            v.get("error")
+                .and_then(|e| e.get("message"))
                 .and_then(|m| m.as_str())
-                .unwrap_or("Codex reported an error."),
+                .filter(|m| !m.trim().is_empty())
+                .or(codex_reason(last_error))
+                .unwrap_or(GENERIC_ERROR),
         )),
+        "error" => {
+            let reason = v
+                .get("message")
+                .and_then(|m| m.as_str())
+                .filter(|m| !m.trim().is_empty());
+            if reason.is_some() || last_error.is_none() {
+                *last_error = Some(reason.unwrap_or_default().to_string());
+            }
+            Some(ReviewEvent::Status {
+                text: reason.unwrap_or(GENERIC_ERROR).to_string(),
+            })
+        }
         _ => None,
     }
 }
@@ -5726,13 +5825,14 @@ fn parse_opencode_line(
 ///
 /// `synthetic_error` carries the text of a synthetic API-error assistant message
 /// forward to the terminal line; see `claude_result_is_error` for why the CLI's
-/// own `is_error` flag can't be trusted alone.
+/// own `is_error` flag can't be trusted alone. `resumed`: see `claude_turn_cost`.
 fn parse_claude_line(
     line: &str,
     tool_inputs: &mut std::collections::HashMap<i64, (String, String)>,
     emitted_text: &mut bool,
     pending_sep: &mut bool,
     synthetic_error: &mut Option<String>,
+    resumed: bool,
 ) -> Option<ReviewEvent> {
     let line = line.trim();
     if line.is_empty() {
@@ -5850,11 +5950,36 @@ fn parse_claude_line(
             Some(ReviewEvent::Done {
                 text: claude_result_text(&v, text, is_error),
                 is_error,
-                cost_usd: v.get("total_cost_usd").and_then(|c| c.as_f64()),
+                cost_usd: claude_turn_cost(&v, resumed),
             })
         }
         _ => None,
     }
+}
+
+/// What this turn cost: the sum of its per-model usage. Without a readable one, the
+/// result's total stands in on a fresh run only: on a resumed conversation it counts
+/// the earlier turns too, so the turn reports no cost.
+fn claude_turn_cost(v: &serde_json::Value, resumed: bool) -> Option<f64> {
+    v.get("model_usage_since_last_result")
+        .and_then(|usage| usage.as_object())
+        .and_then(|models| {
+            models.values().try_fold(0.0, |sum, model| {
+                Some(sum + model.get("costUSD")?.as_f64()?)
+            })
+        })
+        .or_else(|| {
+            (!resumed)
+                .then(|| v.get("total_cost_usd"))
+                .flatten()
+                .and_then(|c| c.as_f64())
+        })
+}
+
+/// Whether `args`, a Claude run's own or the container command that ends with them,
+/// continue an earlier conversation; a fork does too.
+fn claude_args_resume(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--resume")
 }
 
 /// A failed `result` line with a blank `result` carries its reason in `errors`
@@ -6186,6 +6311,7 @@ async fn stream_agent(
     if turn_cancel_fired(&cancel) {
         return Ok(None);
     }
+    let claude_resumed = claude_args_resume(&args);
     let mut cmd = Command::new(binary);
     sanitize_child_env(&mut cmd);
     cmd.args(args)
@@ -6196,6 +6322,18 @@ async fn stream_agent(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // A container's opencode is a Linux program, which never looks in its working folder.
+    let host_opencode = kind == AgentKind::Opencode && container_kill.is_none();
+    // Both after `extra_env`, so no caller's pair can undo them.
+    if host_opencode {
+        cmd.envs(crate::repo_programs::opencode_pathext(
+            Path::new(cwd),
+            extra_env,
+        ));
+    }
+    if crate::repo_programs::holds_stand_in(Path::new(cwd), extra_env) {
+        crate::repo_programs::skip_working_folder_lookup(cmd.as_std_mut());
+    }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
@@ -6204,6 +6342,9 @@ async fn stream_agent(
     crate::proc_tree::TreeGuard::prepare(&mut cmd);
     cmd.kill_on_drop(true);
 
+    if host_opencode {
+        refuse_repo_programs(cwd)?;
+    }
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
             AppError::Command(format!("{} CLI not found.", kind.label()))
@@ -6238,8 +6379,9 @@ async fn stream_agent(
     let stdout = child.stdout.take().expect("stdout was piped");
     let mut lines = BufReader::new(stdout).lines();
 
-    // codex: accumulates the final message
+    // codex: accumulates the final message and keeps the latest error until recovery.
     let mut last_message = String::new();
+    let mut codex_error = None;
     // claude: per-tool-call streamed input JSON, keyed by content-block index.
     let mut claude_tool_inputs: std::collections::HashMap<i64, (String, String)> =
         std::collections::HashMap::new();
@@ -6300,8 +6442,13 @@ async fn stream_agent(
                                 &mut emitted_text,
                                 &mut pending_sep,
                                 &mut claude_synthetic_error,
+                                claude_resumed,
                             ),
-                            AgentKind::Codex => parse_codex_line(&l, &mut last_message),
+                            AgentKind::Codex => parse_codex_line(
+                                &l,
+                                &mut last_message,
+                                &mut codex_error,
+                            ),
                             AgentKind::Copilot => parse_copilot_line(
                                 &l,
                                 &mut last_message,
@@ -6455,9 +6602,12 @@ async fn stream_agent(
             on_event,
             &mut terminal,
             ReviewEvent::Error {
-                message: opencode2_timeout_message(
-                    timeout_message(noun, timeout, timeout_hint),
-                    opencode2.as_ref().map(|stream| &stream.parser),
+                message: codex_timeout_message(
+                    opencode2_timeout_message(
+                        timeout_message(noun, timeout, timeout_hint),
+                        opencode2.as_ref().map(|stream| &stream.parser),
+                    ),
+                    &codex_error,
                 ),
                 partial_text,
                 timed_out: true,
@@ -6485,23 +6635,34 @@ async fn stream_agent(
         }
     }
     if terminal.is_none() {
-        // No terminal result event — surface stderr. Covers auth/quota
-        // failures and the empty-stdout-without-a-TTY class of CLI bugs.
-        let msg = match kind {
-            AgentKind::Antigravity => crate::agy::agy_stderr_detail(&stderr_text),
-            _ => stderr_text.trim().to_string(),
-        };
         send_noting_terminal(
             on_event,
             &mut terminal,
-            ReviewEvent::error(if msg.is_empty() {
-                format!("The {noun} process ended without producing any output.")
-            } else {
-                msg
-            }),
+            ReviewEvent::error(no_terminal_message(kind, codex_error, &stderr_text, noun)),
         );
     }
     Ok(terminal)
+}
+
+/// No terminal result event — prefer Codex's last unresolved error over its approval warning
+/// on stderr, otherwise surface stderr. Covers auth/quota failures and the
+/// empty-stdout-without-a-TTY class of CLI bugs.
+fn no_terminal_message(
+    kind: AgentKind,
+    codex_error: Option<String>,
+    stderr: &str,
+    noun: &str,
+) -> String {
+    let msg = match (kind, codex_reason(&codex_error)) {
+        (AgentKind::Codex, Some(reason)) => return reason.to_string(),
+        (AgentKind::Antigravity, _) => crate::agy::agy_stderr_detail(stderr),
+        _ => stderr.trim().to_string(),
+    };
+    if msg.is_empty() {
+        format!("The {noun} process ended without producing any output.")
+    } else {
+        msg
+    }
 }
 
 #[tauri::command]
@@ -6889,6 +7050,8 @@ pub async fn agent_session(
                 kind.label()
             ))
         })?;
+        // Ahead of both arms: a refused turn writes nothing and starts no new conversation.
+        refuse_repo_programs(&worktree_path)?;
         match opencode_cli(&binary).await? {
             (crate::opencode2::Cli::V2(version), identity) => {
                 return Box::pin(opencode2_host_session(
@@ -7201,6 +7364,7 @@ pub async fn agent_session(
         else {
             return Ok(None);
         };
+        let workspace = crate::agent_sandbox::ready_workspace(&worktree_path).await?;
         // A container opencode turn always leaves here: the image gate admits only an
         // image labelled for opencode 2, so the opencode arms further down this branch are
         // never reached.
@@ -7216,6 +7380,7 @@ pub async fn agent_session(
                 &system_prompt,
                 stdin_text,
                 worktree_path,
+                workspace,
                 session_id,
                 resume,
                 read_only,
@@ -7284,7 +7449,7 @@ pub async fn agent_session(
         let args = crate::agent_sandbox::build_run_args(
             &runtime_name,
             agent_name,
-            &worktree_path,
+            &workspace,
             &home,
             &name,
             &image,
@@ -7437,18 +7602,8 @@ async fn opencode2_review(
                 Some(notify),
             )
         };
-        let plan = opencode2_compose(&inputs, variant, |plan: SpawnPlan| async move {
-            let captured = capture_tree(CaptureRequest {
-                program: binary,
-                args: plan.args,
-                cwd: Some(plan.cwd.as_str()),
-                env: plan.env,
-                stdin: None,
-                timeout: OPENCODE2_PROBE_TIMEOUT,
-                cancel: Some(notify),
-            })
-            .await;
-            opencode2_probe_answer(captured, OPENCODE2_PROBE_TIMEOUT)
+        let plan = opencode2_compose(&inputs, variant, |plan: SpawnPlan| {
+            opencode2_host_probe(binary, plan, notify)
         })
         .await
         .map_err(|refusal| AppError::Command(refusal.message()))?;
@@ -7573,18 +7728,8 @@ async fn opencode2_host_session(
             Some(notify),
         )
     };
-    let plan = opencode2_compose(&inputs, variant, |plan: SpawnPlan| async move {
-        let captured = capture_tree(CaptureRequest {
-            program: binary,
-            args: plan.args,
-            cwd: Some(plan.cwd.as_str()),
-            env: plan.env,
-            stdin: None,
-            timeout: OPENCODE2_PROBE_TIMEOUT,
-            cancel: Some(notify),
-        })
-        .await;
-        opencode2_probe_answer(captured, OPENCODE2_PROBE_TIMEOUT)
+    let plan = opencode2_compose(&inputs, variant, |plan: SpawnPlan| {
+        opencode2_host_probe(binary, plan, notify)
     })
     .await
     .map_err(|refusal| AppError::Command(refusal.message()))?;
@@ -7657,6 +7802,7 @@ async fn opencode2_container_session(
     system_prompt: &str,
     stdin_text: String,
     worktree_path: String,
+    workspace: crate::agent_sandbox::Workspace,
     session_id: String,
     resume: bool,
     read_only: bool,
@@ -7756,7 +7902,7 @@ async fn opencode2_container_session(
                     &runtime,
                     crate::agent_sandbox::auth_import_run_args(
                         &runtime_name,
-                        &worktree_path,
+                        &workspace,
                         &home,
                         &session_id,
                         &image,
@@ -7802,7 +7948,7 @@ async fn opencode2_container_session(
     };
     let runtime_bin: &Path = &runtime;
     let runtime_kind: &str = &runtime_name;
-    let worktree: &str = &worktree_path;
+    let mounted: &crate::agent_sandbox::Workspace = &workspace;
     let home_dir: &Path = &home;
     let image_tag: &str = &image;
     let probe_container: &str = &probe_name;
@@ -7826,7 +7972,7 @@ async fn opencode2_container_session(
         let probe_args = crate::agent_sandbox::build_run_args_full(
             runtime_kind,
             "opencode",
-            worktree,
+            mounted,
             home_dir,
             probe_container,
             image_tag,
@@ -7873,7 +8019,7 @@ async fn opencode2_container_session(
     let run_args = crate::agent_sandbox::build_run_args_full(
         &runtime_name,
         "opencode",
-        &worktree_path,
+        &workspace,
         &home,
         &name,
         &image,
@@ -11917,6 +12063,40 @@ opencode/x-preview-f-free
     ]}"#;
 
     #[test]
+    fn codex_session_args_put_the_sandbox_before_resume() {
+        for (container, read_only, mode) in [
+            (false, false, Some("workspace-write")),
+            (false, true, Some("read-only")),
+            (true, true, Some("read-only")),
+            (true, false, None),
+        ] {
+            for resume in [false, true] {
+                let thread = (resume && !container).then_some("thread-1");
+                let args = codex_session_args("m", resume, container, thread, "", read_only, false);
+                let case = format!("container {container}, read_only {read_only}: {args:?}");
+                assert_eq!(args[0], "exec", "{case}");
+                assert_eq!(args.last().map(String::as_str), Some("-"), "{case}");
+                let rest = match mode {
+                    Some(mode) => {
+                        assert_eq!(args[1..3], ["-s", mode], "{case}");
+                        &args[3..]
+                    }
+                    None => &args[1..],
+                };
+                assert!(!rest.iter().any(|a| a == "-s"), "{case}");
+                let bypass = "--dangerously-bypass-approvals-and-sandbox";
+                assert_eq!(rest.iter().any(|a| a == bypass), mode.is_none(), "{case}");
+                if resume {
+                    let target = if container { "--last" } else { "thread-1" };
+                    assert_eq!(rest[..2], ["resume", target], "{case}");
+                } else {
+                    assert!(!rest.iter().any(|a| a == "resume"), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn codex_models_under_chatgpt_auth_keep_every_listed_id_by_priority() {
         assert_eq!(
             parse_codex_models(CODEX_MODELS_OUTPUT, true),
@@ -12235,6 +12415,290 @@ opencode/x-preview-f-free
         assert_eq!(tool_target(&spaced).as_deref(), Some("my dir/a b.ts"));
     }
 
+    // Codex 0.177.4 exec --json, drops1.jsonl and drops9.jsonl.
+    const CODEX_WARNING: &str = r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `stub-model` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}"#;
+    const CODEX_DISCONNECT: &str = r#"{"type":"error","message":"stream disconnected before completion: stream closed before response.completed"}"#;
+    const CODEX_RECOVERY: &[&str] = &[
+        r#"{"type":"thread.started","thread_id":"01a29b70-a8a6-7072-a096-d7ac1d9235f9"}"#,
+        CODEX_WARNING,
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"error","message":"Reconnecting... 1/2 (stream disconnected before completion: stream closed before response.completed)"}"#,
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"RECOVERED ANSWER"}}"#,
+        r#"{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0}}"#,
+    ];
+    const CODEX_FAILURE: &[&str] = &[
+        r#"{"type":"thread.started","thread_id":"01a29b70-ac2a-7d93-9a13-91ba8e593341"}"#,
+        CODEX_WARNING,
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"error","message":"Reconnecting... 1/2 (stream disconnected before completion: stream closed before response.completed)"}"#,
+        r#"{"type":"error","message":"Reconnecting... 2/2 (stream disconnected before completion: stream closed before response.completed)"}"#,
+        CODEX_DISCONNECT,
+        r#"{"type":"turn.failed","error":{"message":"stream disconnected before completion: stream closed before response.completed"}}"#,
+    ];
+    const DISCONNECT: &str =
+        "stream disconnected before completion: stream closed before response.completed";
+
+    fn codex_events(lines: &[&str]) -> Vec<ReviewEvent> {
+        let mut message = String::new();
+        let mut error = None;
+        lines
+            .iter()
+            .filter_map(|line| parse_codex_line(line, &mut message, &mut error))
+            .collect()
+    }
+
+    #[test]
+    fn codex_reconnect_keeps_the_turn_open_until_completion() {
+        let events = codex_events(CODEX_RECOVERY);
+        let [session, reconnect, clear, done] = events.as_slice() else {
+            panic!("expected reconnect and recovery before success, got {events:?}");
+        };
+        assert!(matches!(session, ReviewEvent::NativeSession { .. }));
+        let expected = format!("Reconnecting... 1/2 ({DISCONNECT})");
+        assert!(matches!(reconnect, ReviewEvent::Status { text } if text == &expected));
+        assert!(matches!(clear, ReviewEvent::Status { text } if text.is_empty()));
+        assert!(matches!(
+            done,
+            ReviewEvent::Done { text, is_error: false, .. } if text == "RECOVERED ANSWER"
+        ));
+    }
+
+    #[test]
+    fn codex_recovery_without_a_terminal_reports_stderr() {
+        let (_, before_completion) = CODEX_RECOVERY.split_last().unwrap();
+        let mut message = String::new();
+        let mut error = None;
+        for line in before_completion {
+            parse_codex_line(line, &mut message, &mut error);
+        }
+        assert_eq!(
+            no_terminal_message(AgentKind::Codex, error, "process exited", "review"),
+            "process exited"
+        );
+    }
+
+    #[test]
+    fn codex_command_start_clears_the_error_with_only_a_tool() {
+        let mut message = String::new();
+        let mut error = None;
+        parse_codex_line(CODEX_DISCONNECT, &mut message, &mut error);
+        let start =
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"cat a.txt"}}"#;
+        let event = parse_codex_line(start, &mut message, &mut error);
+        assert!(matches!(event, Some(ReviewEvent::Tool { tool, .. }) if tool == "read"));
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn codex_items_that_start_update_or_complete_clear_the_error() {
+        for event in ["item.started", "item.updated", "item.completed"] {
+            let mut error = None;
+            parse_codex_line(CODEX_DISCONNECT, &mut String::new(), &mut error);
+            let line = serde_json::json!({"type": event,
+                "item": {"id": "item_1", "type": "todo_list", "items": []}});
+            let cleared = parse_codex_line(&line.to_string(), &mut String::new(), &mut error);
+            assert!(
+                matches!(&cleared, Some(ReviewEvent::Status { text }) if text.is_empty()),
+                "{event} must clear the status, got {cleared:?}"
+            );
+            assert_eq!(error, None, "{event} must clear the reason");
+        }
+    }
+
+    #[test]
+    fn a_timeout_names_only_codexs_unresolved_error() {
+        let base = || timeout_message("session", Duration::from_secs(1800), false);
+        let message = |lines: &[&str]| {
+            let mut error = None;
+            for line in lines {
+                parse_codex_line(line, &mut String::new(), &mut error);
+            }
+            codex_timeout_message(base(), &error)
+        };
+        assert_eq!(
+            message(&[CODEX_DISCONNECT]),
+            format!("The session timed out after 30 minutes. Codex's last error: {DISCONNECT}")
+        );
+        let recovered = r#"{"type":"item.updated","item":{"type":"todo_list"}}"#;
+        assert_eq!(message(&[CODEX_DISCONNECT, recovered]), base());
+        assert_eq!(message(&[]), base());
+        assert_eq!(message(&[r#"{"type":"error"}"#]), base());
+        let long = format!(r#"{{"type":"error","message":"{}"}}"#, "x".repeat(300));
+        assert_eq!(
+            message(&[&long]),
+            format!("{} Codex's last error: {}", base(), "x".repeat(200))
+        );
+    }
+
+    const CODEX_DEADLINE_MESSAGE: &str = "codex_timeout_message(opencode2_timeout_message(timeout_message(noun, timeout, timeout_hint), opencode2.as_ref().map(|stream| &stream.parser),), &codex_error,)";
+
+    fn codex_deadline_message(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        use crate::source_scan::{first_failing, Kind};
+        let calls = scan.calls("codex_timeout_message");
+        let errors = scan.nodes().kind(Kind::Struct).filter(|s| {
+            s.field("timed_out").is_some_and(|v| v.is("true"))
+                && s.field("message")
+                    .is_some_and(|m| m.is(CODEX_DEADLINE_MESSAGE))
+        });
+        first_failing(&[
+            (
+                calls.len() == 1 && calls.iter().all(|c| c.is(CODEX_DEADLINE_MESSAGE)),
+                "one deadline message over Codex's kept error",
+            ),
+            (errors.len() == 1, "the timed-out error carrying it"),
+        ])
+    }
+
+    #[test]
+    fn stream_agents_deadline_passes_codexs_kept_error() {
+        use crate::source_scan::{flips, open_text, spliced, Scan};
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "stream_agent");
+        assert_eq!(codex_deadline_message(&scan), Ok(()));
+        let open = open_text(&scan);
+        let check = |s: &Scan| codex_deadline_message(s);
+        let call = scan.calls("codex_timeout_message").expect_one();
+        let kept = call.args().last().expect("the kept error").at();
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, kept, "&None"),
+            "kept error dropped",
+            "one deadline message over Codex's kept error",
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(
+                &open,
+                call.at(),
+                &format!("{{ {CODEX_DEADLINE_MESSAGE}; String::new() }}"),
+            ),
+            "message built and not sent",
+            "the timed-out error carrying it",
+        );
+    }
+
+    #[test]
+    fn codex_warning_item_preserves_the_error_until_failure() {
+        let failed = r#"{"type":"turn.failed"}"#;
+        let events = codex_events(&[CODEX_DISCONNECT, CODEX_WARNING, failed]);
+        assert!(matches!(
+            events.as_slice(),
+            [ReviewEvent::Status { .. }, ReviewEvent::Error { message, .. }]
+                if message == DISCONNECT
+        ));
+    }
+
+    #[test]
+    fn codex_failed_turn_reports_the_disconnect() {
+        let events = codex_events(CODEX_FAILURE);
+        let (terminal, earlier) = events.split_last().unwrap();
+        let ReviewEvent::Error {
+            message,
+            partial_text: None,
+            timed_out: false,
+        } = terminal
+        else {
+            panic!("expected a terminal error, got {terminal:?}");
+        };
+        assert_eq!(message, DISCONNECT);
+        assert!(!earlier.iter().any(ends_turn));
+    }
+
+    #[test]
+    fn codex_failed_turn_prefers_its_reason_then_the_last_error() {
+        let (_, before_failure) = CODEX_FAILURE.split_last().unwrap();
+        for (line, expected) in [
+            (
+                r#"{"type":"turn.failed","error":{"message":"different reason"}}"#,
+                "different reason",
+            ),
+            (
+                r#"{"type":"turn.failed","error":{"message":" "}}"#,
+                DISCONNECT,
+            ),
+            (
+                r#"{"type":"turn.failed","error":{"message":42}}"#,
+                DISCONNECT,
+            ),
+            (r#"{"type":"turn.failed"}"#, DISCONNECT),
+        ] {
+            let mut message = String::new();
+            let mut error = None;
+            for prior in before_failure {
+                parse_codex_line(prior, &mut message, &mut error);
+            }
+            assert_eq!(error.as_deref(), Some(DISCONNECT));
+            let event = parse_codex_line(line, &mut message, &mut error);
+            assert!(
+                matches!(event, Some(ReviewEvent::Error { message, .. }) if message == expected)
+            );
+        }
+        let events = codex_events(&[r#"{"type":"turn.failed"}"#]);
+        assert!(matches!(events.as_slice(),
+            [ReviewEvent::Error { message, .. }] if message == "Codex reported an error."));
+    }
+
+    #[test]
+    fn codex_unusable_error_message_keeps_an_earlier_reason_or_none() {
+        for line in [
+            r#"{"type":"error"}"#,
+            r#"{"type":"error","message":42}"#,
+            r#"{"type":"error","message":""}"#,
+            r#"{"type":"error","message":"   "}"#,
+        ] {
+            for prior in [None, Some(DISCONNECT)] {
+                let mut error = prior.map(str::to_string);
+                let event = parse_codex_line(line, &mut String::new(), &mut error);
+                assert!(matches!(
+                    event,
+                    Some(ReviewEvent::Status { text }) if text == "Codex reported an error."
+                ));
+                assert_eq!(codex_reason(&error), prior);
+                // With no reason kept, stderr is not hidden behind the generic sentence.
+                assert_eq!(
+                    no_terminal_message(AgentKind::Codex, error.clone(), "auth failed", "review"),
+                    prior.unwrap_or("auth failed")
+                );
+                let failed = r#"{"type":"turn.failed"}"#;
+                let end = parse_codex_line(failed, &mut String::new(), &mut error.clone());
+                assert!(matches!(
+                    end,
+                    Some(ReviewEvent::Error { message, .. })
+                        if message == prior.unwrap_or("Codex reported an error.")
+                ));
+                // The status line the error wrote is still cleared on recovery.
+                let item = r#"{"type":"item.completed","item":{"type":"reasoning"}}"#;
+                assert!(matches!(
+                    parse_codex_line(item, &mut String::new(), &mut error),
+                    Some(ReviewEvent::Status { text }) if text.is_empty()
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn only_codex_prefers_its_last_error_to_stderr_without_a_terminal() {
+        const WARNING: &str = "WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.";
+        let reason = Some(DISCONNECT.to_string());
+        assert_eq!(
+            no_terminal_message(AgentKind::Codex, reason.clone(), WARNING, "review"),
+            DISCONNECT
+        );
+        assert_eq!(
+            no_terminal_message(AgentKind::Codex, None, WARNING, "review"),
+            WARNING
+        );
+        assert_eq!(
+            no_terminal_message(AgentKind::Claude, reason, WARNING, "review"),
+            WARNING
+        );
+        assert_eq!(
+            no_terminal_message(AgentKind::Codex, None, "", "review"),
+            "The review process ended without producing any output."
+        );
+    }
+
     #[test]
     fn claude_tool_input_accumulates_across_blocks() {
         // The three-line lifecycle of a Claude tool call: start (name), input
@@ -12246,10 +12710,18 @@ opencode/x-preview-f-free
         let d1 = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_pa"}}}"#;
         let d2 = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"th\":\"src/x.ts\"}"}}}"#;
         let stop = r#"{"type":"stream_event","event":{"type":"content_block_stop","index":1}}"#;
-        assert!(parse_claude_line(start, &mut acc, &mut emitted, &mut pending, &mut syn).is_none());
-        assert!(parse_claude_line(d1, &mut acc, &mut emitted, &mut pending, &mut syn).is_none());
-        assert!(parse_claude_line(d2, &mut acc, &mut emitted, &mut pending, &mut syn).is_none());
-        let ev = parse_claude_line(stop, &mut acc, &mut emitted, &mut pending, &mut syn).unwrap();
+        assert!(
+            parse_claude_line(start, &mut acc, &mut emitted, &mut pending, &mut syn, false)
+                .is_none()
+        );
+        assert!(
+            parse_claude_line(d1, &mut acc, &mut emitted, &mut pending, &mut syn, false).is_none()
+        );
+        assert!(
+            parse_claude_line(d2, &mut acc, &mut emitted, &mut pending, &mut syn, false).is_none()
+        );
+        let ev =
+            parse_claude_line(stop, &mut acc, &mut emitted, &mut pending, &mut syn, false).unwrap();
         match ev {
             ReviewEvent::Tool { tool, target } => {
                 assert_eq!(tool, "read");
@@ -12292,8 +12764,8 @@ opencode/x-preview-f-free
         let result = r#"{"type":"result","result":"The fix is X.","is_error":false}"#;
 
         for (line, expect) in [(t1a, Some("Looking at ")), (t1b, Some("the code."))] {
-            let ev =
-                parse_claude_line(line, &mut acc, &mut emitted, &mut pending, &mut syn).unwrap();
+            let ev = parse_claude_line(line, &mut acc, &mut emitted, &mut pending, &mut syn, false)
+                .unwrap();
             match ev {
                 ReviewEvent::Delta { text } => {
                     assert_eq!(text, expect.unwrap());
@@ -12303,17 +12775,25 @@ opencode/x-preview-f-free
             }
         }
         // Block-1 stop arms the separator; the tool block's stop leaves it armed.
-        parse_claude_line(stop1, &mut acc, &mut emitted, &mut pending, &mut syn);
+        parse_claude_line(stop1, &mut acc, &mut emitted, &mut pending, &mut syn, false);
         assert!(pending, "a text block's stop arms the separator");
-        parse_claude_line(tstart, &mut acc, &mut emitted, &mut pending, &mut syn);
-        parse_claude_line(tstop, &mut acc, &mut emitted, &mut pending, &mut syn);
+        parse_claude_line(
+            tstart,
+            &mut acc,
+            &mut emitted,
+            &mut pending,
+            &mut syn,
+            false,
+        );
+        parse_claude_line(tstop, &mut acc, &mut emitted, &mut pending, &mut syn, false);
         assert!(
             pending,
             "a tool block's stop leaves the pending separator intact"
         );
 
         // Block-2's first delta is prefixed `\n\n`.
-        let ev = parse_claude_line(t2, &mut acc, &mut emitted, &mut pending, &mut syn).unwrap();
+        let ev =
+            parse_claude_line(t2, &mut acc, &mut emitted, &mut pending, &mut syn, false).unwrap();
         match ev {
             ReviewEvent::Delta { text } => {
                 assert_eq!(text, "\n\nThe fix is X.");
@@ -12321,10 +12801,17 @@ opencode/x-preview-f-free
             }
             other => panic!("expected Delta, got {other:?}"),
         }
-        parse_claude_line(stop2, &mut acc, &mut emitted, &mut pending, &mut syn);
+        parse_claude_line(stop2, &mut acc, &mut emitted, &mut pending, &mut syn, false);
 
-        let done =
-            parse_claude_line(result, &mut acc, &mut emitted, &mut pending, &mut syn).unwrap();
+        let done = parse_claude_line(
+            result,
+            &mut acc,
+            &mut emitted,
+            &mut pending,
+            &mut syn,
+            false,
+        )
+        .unwrap();
         assert!(ends_turn(&done));
         match done {
             ReviewEvent::Done { text, .. } => {
@@ -12346,6 +12833,148 @@ opencode/x-preview-f-free
     const CL_API_ERROR: &str = r#"{"is_error":true,"terminal_reason":"api_error","subtype":"success","api_error_status":404,"result":"There's an issue with the selected model (bogus-model-xyz). It may not exist or you may not have access to it.","type":"result","total_cost_usd":0}"#;
     const CL_SYNTHETIC: &str = r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"There's an issue with the selected model (bogus-model-xyz). It may not exist or you may not have access to it."}]},"error":"model_not_found","is_api_error_message":true}"#;
 
+    #[test]
+    fn claude_cost_uses_complete_per_turn_usage_or_the_total() {
+        // Claude 2.1.354, three turns of one conversation, trimmed to parsed fields.
+        const TURN_1: &str = r#"{"total_cost_usd":0.1092752,"terminal_reason":"completed","is_error":false,"api_error_status":null,"result":"one","type":"result","model_usage_since_last_result":{"claude-haiku-5-5":{"costUSD":0.1092752}}}"#;
+        const TURN_2: &str = r#"{"total_cost_usd":0.1518527,"terminal_reason":"completed","is_error":false,"api_error_status":null,"result":"two","type":"result","model_usage_since_last_result":{"claude-haiku-5-5":{"costUSD":0.0425775}}}"#;
+        const TURN_3: &str = r#"{"total_cost_usd":0.15921275000000001,"terminal_reason":"completed","is_error":false,"api_error_status":null,"result":"three","type":"result","model_usage_since_last_result":{"claude-haiku-5-5":{"costUSD":0.00736005}}}"#;
+        for (line, expected) in [
+            (TURN_1, 0.1092752),
+            (TURN_2, 0.0425775),
+            (TURN_3, 0.00736005),
+            (CL_SUCCESS, 0.036494),
+            (
+                r#"{"type":"result","total_cost_usd":1,"model_usage_since_last_result":{}}"#,
+                0.0,
+            ),
+            (
+                r#"{"type":"result","total_cost_usd":1,"model_usage_since_last_result":{"a":{"costUSD":0.1},"b":{"costUSD":0.2}}}"#,
+                0.3,
+            ),
+            (
+                r#"{"type":"result","total_cost_usd":1,"model_usage_since_last_result":{"a":{"costUSD":0.1},"b":{}}}"#,
+                1.0,
+            ),
+            (
+                r#"{"type":"result","total_cost_usd":1,"model_usage_since_last_result":{"a":{"costUSD":"0.1"}}}"#,
+                1.0,
+            ),
+            (
+                r#"{"type":"result","total_cost_usd":1,"model_usage_since_last_result":[]}"#,
+                1.0,
+            ),
+        ] {
+            let event = parse_claude_line(
+                line,
+                &mut Default::default(),
+                &mut false,
+                &mut false,
+                &mut None,
+                false,
+            );
+            let Some(ReviewEvent::Done {
+                cost_usd: Some(cost),
+                ..
+            }) = event
+            else {
+                panic!("expected Done with a cost for {line}");
+            };
+            assert!((cost - expected).abs() < 1e-9, "got {cost} for {line}");
+        }
+    }
+
+    #[test]
+    fn a_resumed_claude_turn_never_reports_the_running_total() {
+        for (line, expected) in [
+            (r#"{"type":"result","total_cost_usd":1}"#, None),
+            (
+                r#"{"type":"result","total_cost_usd":1,"model_usage_since_last_result":{"a":{}}}"#,
+                None,
+            ),
+            (
+                r#"{"type":"result","total_cost_usd":1,"model_usage_since_last_result":{"a":{"costUSD":0.1}}}"#,
+                Some(0.1),
+            ),
+        ] {
+            let v = serde_json::from_str(line).unwrap();
+            assert_eq!(claude_turn_cost(&v, true), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn claude_args_resume_reads_host_fork_and_container_runs() {
+        for (resume, fork) in [(true, false), (true, true), (false, false)] {
+            let inner = claude_session_args("", "sys", "sid", resume, fork, true, true, None, &[]);
+            let wrapped = crate::agent_sandbox::build_run_args(
+                "docker",
+                "claude",
+                &crate::agent_sandbox::Workspace::at("C:/wt"),
+                Path::new("C:/home"),
+                "gd-session",
+                "gd-image",
+                None,
+                None,
+                &[],
+                &inner,
+            );
+            assert_eq!(claude_args_resume(&inner), resume, "host, fork {fork}");
+            assert_eq!(
+                claude_args_resume(&wrapped),
+                resume,
+                "container, fork {fork}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_agent_drops_the_total_of_a_resumed_claude_run_only() {
+        for (case, flag, expected) in [
+            ("fresh", "--session-id", Some(0.25)),
+            ("resumed", "--resume", None),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "gd-stream-claude-cost-{case}-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("fixture dir");
+            let line = r#"{"type":"result","is_error":false,"result":"ok","total_cost_usd":0.25}"#;
+            std::fs::write(dir.join("run.jsonl"), line).expect("fixture file");
+            // Prints the fixture; the flag rides along unread.
+            let (bin, args): (&str, Vec<String>) = if cfg!(windows) {
+                let argv = ["/C", "type", "run.jsonl", "&", "rem", flag];
+                ("cmd", argv.map(String::from).to_vec())
+            } else {
+                let argv = ["-c", "cat run.jsonl", flag];
+                ("sh", argv.map(String::from).to_vec())
+            };
+            let sink = collector();
+            let result = stream_agent(
+                Arc::new(Notify::new()),
+                AgentKind::Claude,
+                Path::new(bin),
+                args,
+                String::new(),
+                dir.to_str().expect("utf-8 temp dir"),
+                Duration::from_secs(60),
+                "session",
+                false,
+                None,
+                false,
+                &[],
+                &sink,
+                None,
+                None,
+            )
+            .await;
+            let _ = std::fs::remove_dir_all(&dir);
+            let Ok(Some(ReviewEvent::Done { cost_usd, .. })) = result else {
+                panic!("expected Done for the {case} run, got {result:?}");
+            };
+            assert_eq!(cost_usd, expected, "{case}");
+        }
+    }
+
     /// Feeds fixture lines through one parser state and returns the terminal `Done`.
     fn claude_done(lines: &[&str]) -> (String, bool) {
         let mut acc = std::collections::HashMap::new();
@@ -12353,7 +12982,7 @@ opencode/x-preview-f-free
         let mut syn = None;
         let mut last = None;
         for line in lines {
-            last = parse_claude_line(line, &mut acc, &mut emitted, &mut pending, &mut syn);
+            last = parse_claude_line(line, &mut acc, &mut emitted, &mut pending, &mut syn, false);
         }
         match last.expect("the terminal result emits Done") {
             ReviewEvent::Done { text, is_error, .. } => (text, is_error),
@@ -14659,7 +15288,7 @@ opencode/x-preview-f-free
             crate::agent_sandbox::build_run_args_full(
                 "docker",
                 "opencode",
-                "/worktree",
+                &crate::agent_sandbox::Workspace::at("/worktree"),
                 Path::new("/data/agent-home/s1/opencode"),
                 "gd-agent-s1",
                 "gitdesktop-agent:test",
@@ -19569,6 +20198,9 @@ opencode/x-preview-f-free
     }
 
     const CONTAINER_WAIT: &str = "letSome(_container_hold)=wait_for_session_container(&state,&session_id,&cancel.notify).awaitelse{returnOk(None);};";
+    /// Under the hold: a previous turn's container could change `.git` after the check.
+    const FOLDER_CHECK: &str =
+        "letworkspace=crate::agent_sandbox::ready_workspace(&worktree_path).await?;";
     const OPENCODE_CONTAINER_DISPATCH: &str =
         "ifkind==AgentKind::Opencode{returnBox::pin(opencode2_container_session(";
 
@@ -19587,6 +20219,8 @@ opencode/x-preview-f-free
         const ONE_HOLD: &str = "one `_container_hold` mention";
         const AFTER_PARENT: &str = "the wait after the `..` refusal";
         const BEFORE_DISPATCH: &str = "the wait ahead of the opencode dispatch";
+        const ONE_CHECK: &str = "one check of the session's folder";
+        const CHECK_HELD: &str = "the folder's check between the wait and the dispatch";
         let pinned = |b: &str| {
             let Some(at) = b.find(CONTAINER_WAIT) else {
                 return Err(WAIT.to_string());
@@ -19606,9 +20240,23 @@ opencode/x-preview-f-free
                 (b.matches("_container_hold").count() == 1, ONE_HOLD),
                 (parent < at, AFTER_PARENT),
                 (at < dispatch, BEFORE_DISPATCH),
+                (b.matches(FOLDER_CHECK).count() == 1, ONE_CHECK),
+                (
+                    b.find(FOLDER_CHECK)
+                        .is_some_and(|check| at < check && check < dispatch),
+                    CHECK_HELD,
+                ),
             ])
         };
         assert_eq!(pinned(&body), Ok(()), "{body}");
+        let checked_first = body.replacen(FOLDER_CHECK, "", 1).replacen(
+            CONTAINER_WAIT,
+            &format!("{FOLDER_CHECK}{CONTAINER_WAIT}"),
+            1,
+        );
+        fails_on(pinned(&checked_first), CHECK_HELD, &checked_first);
+        let unchecked = body.replacen(FOLDER_CHECK, "", 1);
+        fails_on(pinned(&unchecked), ONE_CHECK, &unchecked);
         let seed = "lethome=crate::agent_sandbox::seed_session_home(";
         let host = "letbinary=matchopencode_v1_binary";
         assert!(body.contains(seed) && body.contains(host));
@@ -20912,5 +21560,539 @@ mod login_shell_tests {
             .get(name)
             .copied();
         assert_eq!(kept, None, "the forget kept the miss");
+    }
+}
+
+/// Starts in a folder that may hold programs of its own: no agent may run one of them, and
+/// an ordinary repository's own scripts keep working.
+#[cfg(test)]
+mod repo_program_tests {
+    use super::*;
+    use crate::source_scan::{first_failing, flips, open_text, Kind, Scan};
+
+    #[cfg(windows)]
+    const LOOKUP_VAR: &str = "NoDefaultCurrentDirectoryInExePath";
+
+    #[cfg(windows)]
+    #[test]
+    fn a_capture_request_cannot_undo_the_lookup_variable() {
+        let cmd = capture_command(&CaptureRequest {
+            program: Path::new("inert"),
+            args: Vec::new(),
+            cwd: None,
+            env: vec![(LOOKUP_VAR, String::new())],
+            stdin: None,
+            timeout: Duration::from_secs(1),
+            cancel: None,
+        });
+        let value = cmd
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| key.eq_ignore_ascii_case(LOOKUP_VAR))
+            .and_then(|(_, value)| value);
+        assert_eq!(value, Some(std::ffi::OsStr::new("1")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_capture_without_a_folder_starts_beside_its_program() {
+        let folder_of = |program: &str, cwd: Option<&str>| {
+            let cmd = capture_command(&CaptureRequest {
+                program: Path::new(program),
+                args: Vec::new(),
+                cwd,
+                env: Vec::new(),
+                stdin: None,
+                timeout: Duration::from_secs(1),
+                cancel: None,
+            });
+            cmd.as_std().get_current_dir().map(Path::to_path_buf)
+        };
+        let own = Path::new("C:/tools/opencode");
+        let program = "C:/tools/opencode/opencode.exe";
+        assert_eq!(folder_of(program, None).as_deref(), Some(own));
+        let given = folder_of(program, Some("C:/repo"));
+        assert_eq!(given.as_deref(), Some(Path::new("C:/repo")));
+        assert_eq!(folder_of("sort", None), None);
+    }
+
+    const SKIP: &str = "    crate::repo_programs::skip_working_folder_lookup(cmd.as_std_mut());\n";
+
+    /// The app's own fixed commands inherit its working folder, which can be a repository.
+    #[test]
+    fn fixed_commands_take_the_lookup_variable_always() {
+        fn always(scan: &Scan) -> Result<(), String> {
+            let set = scan.reach("skip_working_folder_lookup");
+            let conditional = scan
+                .nodes()
+                .kind(Kind::If)
+                .iter()
+                .any(|outer| !set.within(&outer).is_empty());
+            first_failing(&[
+                (set.len() == 1, "sets the lookup variable once"),
+                (!conditional, "on every run"),
+                (
+                    scan.ordered(&[&scan.reach("sanitize_child_env"), &set]),
+                    "after the shared environment",
+                ),
+            ])
+        }
+        for (file, source, name) in [
+            ("agent.rs", include_str!("agent.rs"), "capture_command"),
+            ("agent.rs", include_str!("agent.rs"), "run_capture_parts"),
+            ("mcp.rs", include_str!("mcp.rs"), "run_client_cli"),
+        ] {
+            let scan = Scan::of_fn(file, source, name);
+            assert_eq!(always(&scan), Ok(()), "{name}");
+            let open = open_text(&scan);
+            assert_eq!(open.matches(SKIP).count(), 1, "{name}");
+            flips(
+                &always,
+                &scan,
+                &open.replace(SKIP, ""),
+                "the statement deleted",
+                "sets the lookup variable once",
+            );
+            flips(
+                &always,
+                &scan,
+                &open.replace(SKIP, &format!("    if cfg!(test) {{\n    {SKIP}    }}\n")),
+                "the statement under a condition",
+                "on every run",
+            );
+        }
+    }
+
+    /// One refusal, ahead of both major versions' arms and of everything a turn writes or
+    /// tells before its start.
+    #[test]
+    fn a_host_session_is_refused_before_anything_is_written_or_told() {
+        fn refused_first(scan: &Scan) -> Result<(), String> {
+            let refusal = scan.calls("refuse_repo_programs");
+            let first = |later: &crate::source_scan::Nodes| scan.ordered(&[&refusal, later]);
+            let writes = scan
+                .nodes()
+                .filter(|node| node.kind() == Kind::Call && node.name().starts_with("write_"));
+            first_failing(&[
+                (refusal.len() == 1, "refuses once"),
+                (first(&scan.calls("opencode_cli")), "before the version"),
+                (
+                    first(&scan.calls("opencode2_host_session")),
+                    "before the 2.x arm",
+                ),
+                (
+                    first(&scan.paths("NOTICE_SESSION_RESET")),
+                    "before the notes",
+                ),
+                (first(&writes), "before the settings files"),
+            ])
+        }
+        let source = include_str!("agent.rs");
+        let scan = Scan::of_fn("agent.rs", source, "agent_session");
+        assert_eq!(refused_first(&scan), Ok(()));
+        let open = open_text(&scan);
+        let refusal = "        refuse_repo_programs(&worktree_path)?;\n";
+        assert_eq!(open.matches(refusal).count(), 1);
+        let without = open.replace(refusal, "");
+        flips(
+            &refused_first,
+            &scan,
+            &without,
+            "the refusal deleted",
+            "refuses once",
+        );
+        let note = "    if opencode_v1_restart {\n";
+        assert_eq!(without.matches(note).count(), 1);
+        flips(
+            &refused_first,
+            &scan,
+            &without.replace(note, &format!("{refusal}{note}")),
+            "the refusal after the arms",
+            "before the version",
+        );
+    }
+
+    #[test]
+    fn a_refused_read_back_shows_the_refusal_alone() {
+        let text = "opencode wasn't started".to_string();
+        assert_eq!(LockRefusal::RepoProgram(text.clone()).message(), text);
+    }
+
+    /// The lock protocol hands the refusal on as it is, after one read-back.
+    #[tokio::test]
+    async fn the_lock_protocol_hands_a_read_backs_refusal_on_unchanged() {
+        for pin in [
+            crate::opencode2::Pin::DiffOnly,
+            crate::opencode2::Pin::ReadOnly,
+            crate::opencode2::Pin::Research,
+        ] {
+            let mut probes = 0;
+            let refused = opencode2_lock(
+                pin,
+                &[],
+                None,
+                crate::opencode2::MatchCase::Insensitive,
+                false,
+                |_| {
+                    probes += 1;
+                    async { ProbeAnswer::RepoProgram("the sentence".to_string()) }
+                },
+            )
+            .await
+            .expect_err("no lock without a read-back");
+            assert_eq!(refused.message(), "the sentence");
+            assert_eq!(probes, 1);
+        }
+    }
+
+    /// Whether this is the test `name`'s process of its own, without the lookup variable: a
+    /// shell that has it (Claude Code's tools set it) would hide whether the app set it.
+    /// Elsewhere it runs the test in such a process and answers false.
+    #[cfg(windows)]
+    fn in_its_own_process(name: &str) -> bool {
+        const MARKER: &str = "GD_TEST_REPO_PROGRAMS_CHILD";
+        const SENTINEL: &str = "repo programs test in its own process";
+        if std::env::var_os(MARKER).is_some() {
+            assert!(
+                std::env::var_os(LOOKUP_VAR).is_none(),
+                "the variable is set"
+            );
+            println!("{SENTINEL}");
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", &format!("agent::repo_program_tests::{name}")])
+            .args(["--test-threads=1", "--nocapture"])
+            .env(MARKER, "1")
+            .env_remove(LOOKUP_VAR)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the test on its own");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // libtest also exits 0 when its filter matches nothing.
+        assert!(
+            out.status.success() && stdout.contains(SENTINEL),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
+    #[cfg(windows)]
+    struct Nowhere;
+
+    #[cfg(windows)]
+    impl EventSink for Nowhere {
+        fn send(&self, _: ReviewEvent) {}
+    }
+
+    /// The PATHEXT every child of these tests is handed.
+    #[cfg(windows)]
+    const PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.PY";
+
+    /// How a tree's launcher is started.
+    #[cfg(windows)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Start {
+        Codex,
+        Opencode1,
+        Opencode2,
+        ReadBack,
+        Container,
+    }
+
+    /// A folder tree of inert batch files: `repo` (the working folder), `npm/tool.cmd` (a
+    /// launcher in npm's shape, with no `node.exe` beside it) and `own/node.cmd`, the
+    /// user's own node. A batch file that runs leaves `<name>-ran` in the tree's root, with
+    /// the lookup variable's value on one line and PATHEXT on the next.
+    #[cfg(windows)]
+    struct Tree(tempfile::TempDir);
+
+    #[cfg(windows)]
+    impl Tree {
+        fn new(repo: &[&str]) -> Self {
+            let tree = Self(tempfile::tempdir().expect("fixture tree"));
+            for folder in ["repo", "npm", "own"] {
+                std::fs::create_dir(tree.0.path().join(folder)).expect("fixture folder");
+            }
+            for file in repo {
+                std::fs::write(tree.0.path().join("repo").join(file), "inert").expect("a file");
+            }
+            tree.batch("own/node.cmd", "own-node", "");
+            tree.batch(
+                "npm/tool.cmd",
+                "launcher",
+                "@IF EXIST \"%~dp0node.exe\" (SET \"_prog=%~dp0node.exe\") ELSE (SET \"_prog=node\")\r\n@\"%_prog%\" \"%~dp0tool.js\" %*\r\n",
+            );
+            tree
+        }
+
+        fn batch(&self, at: &str, name: &str, then: &str) {
+            let mark = self.0.path().join(format!("{name}-ran"));
+            let mark = mark.display();
+            std::fs::write(
+                self.0.path().join(at),
+                format!(
+                    "@echo [%{LOOKUP_VAR}%]> \"{mark}\"\r\n@echo %PATHEXT%>> \"{mark}\"\r\n{then}"
+                ),
+            )
+            .expect("fixture batch file");
+        }
+
+        fn ran(&self, name: &str) -> bool {
+            self.0.path().join(format!("{name}-ran")).exists()
+        }
+
+        /// What the launcher ran with: whether the lookup variable was set, and PATHEXT.
+        fn launched_with(&self) -> (bool, String) {
+            let mark = self.0.path().join("launcher-ran");
+            let text = std::fs::read_to_string(mark).expect("the launcher ran");
+            let mut lines = text.lines().map(str::trim);
+            let set = match lines.next() {
+                Some("[1]") => true,
+                Some("[]") => false,
+                other => panic!("the variable reads {other:?}"),
+            };
+            (set, lines.next().expect("PATHEXT").to_string())
+        }
+
+        fn at(&self, folder: &str) -> String {
+            let path = self.0.path().join(folder);
+            path.to_str().expect("utf-8 temp dir").to_string()
+        }
+
+        fn launcher(&self) -> PathBuf {
+            self.0.path().join("npm").join("tool.cmd")
+        }
+
+        /// The user's own folder and the system's, so the machine's programs stay out.
+        fn path_var(&self) -> String {
+            let system = std::env::var("SystemRoot").expect("Windows sets SystemRoot");
+            format!("{};{system}\\System32", self.at("own"))
+        }
+
+        async fn start(&self, how: Start) -> Result<(), String> {
+            self.start_with(how, &[]).await
+        }
+
+        /// Starts the launcher with the caller's `pairs` after the tree's own. Its stream
+        /// holds no result, so only a refusal, which is the error here, says anything.
+        async fn start_with(
+            &self,
+            how: Start,
+            pairs: &[(&'static str, String)],
+        ) -> Result<(), String> {
+            let launcher = self.launcher();
+            let mut env = vec![("PATH", self.path_var()), ("PATHEXT", PATHEXT.to_string())];
+            env.extend_from_slice(pairs);
+            if how == Start::ReadBack {
+                let plan = SpawnPlan {
+                    args: vec!["debug".to_string()],
+                    cwd: self.at("repo"),
+                    env,
+                };
+                return match opencode2_host_probe(&launcher, plan, &Notify::new()).await {
+                    ProbeAnswer::RepoProgram(refusal) => Err(refusal),
+                    ProbeAnswer::Failed(error) => panic!("{error}"),
+                    _ => Ok(()),
+                };
+            }
+            let result = stream_agent(
+                Arc::new(Notify::new()),
+                if how == Start::Codex {
+                    AgentKind::Codex
+                } else {
+                    AgentKind::Opencode
+                },
+                &launcher,
+                vec!["run".to_string()],
+                String::new(),
+                &self.at("repo"),
+                Duration::from_secs(60),
+                "review",
+                false,
+                (how == Start::Container).then(|| (launcher.clone(), "gd-inert".to_string())),
+                true,
+                &env,
+                &Nowhere,
+                (how == Start::Opencode2).then(|| Opencode2Stream {
+                    parser: crate::opencode2::StreamParser::new(None),
+                    native: None,
+                }),
+                None,
+            )
+            .await;
+            match result {
+                Err(AppError::Command(text)) if text.starts_with("opencode wasn't") => Err(text),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn refusal(file: &str) -> String {
+        format!("opencode wasn't started: the files it would work on include {file}, which could run instead of your own program. Use another agent, or remove or rename that file on this branch.")
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_ordinary_repository_gets_its_environment_unchanged() {
+        if !in_its_own_process("an_ordinary_repository_gets_its_environment_unchanged") {
+            return;
+        }
+        for how in [
+            Start::Codex,
+            Start::Opencode1,
+            Start::Opencode2,
+            Start::Container,
+        ] {
+            let tree = Tree::new(&["gradlew.bat", "run.py", "make.bat"]);
+            tree.batch("repo/build.bat", "build", "@call helper.bat\r\n");
+            tree.batch("repo/helper.bat", "helper", "");
+            tree.batch("npm/tool.cmd", "launcher", "@call \"%CD%\\build.bat\"\r\n");
+            assert_eq!(tree.start(how).await, Ok(()), "{how:?}");
+            let want = (false, PATHEXT.to_string());
+            assert_eq!(tree.launched_with(), want, "{how:?}");
+            assert!(tree.ran("build"), "{how:?}");
+            assert!(
+                tree.ran("helper"),
+                "{how:?}: build.bat can't call helper.bat"
+            );
+        }
+        // The read-back is a fixed command, so it keeps the variable; PATHEXT stays whole.
+        let tree = Tree::new(&["build.bat", "run.py", "make.bat"]);
+        assert_eq!(tree.start(Start::ReadBack).await, Ok(()));
+        assert_eq!(tree.launched_with(), (true, PATHEXT.to_string()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_program_on_the_childs_path_switches_the_variable_on() {
+        if !in_its_own_process("a_program_on_the_childs_path_switches_the_variable_on") {
+            return;
+        }
+        let tree = Tree::new(&["make.bat"]);
+        std::fs::write(tree.0.path().join("own").join("make.exe"), "inert").expect("own make");
+        assert_eq!(tree.start(Start::Codex).await, Ok(()));
+        assert_eq!(tree.launched_with(), (true, PATHEXT.to_string()));
+
+        // The only make on PATH lies in the run's folder.
+        let tree = Tree::new(&["make.bat", "make.exe"]);
+        let path = format!("{};{}", tree.at("repo"), tree.path_var());
+        let pairs = [("Path", path)];
+        assert_eq!(tree.start_with(Start::Codex, &pairs).await, Ok(()));
+        assert_eq!(tree.launched_with(), (false, PATHEXT.to_string()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stand_in_switches_on_what_its_type_needs() {
+        if !in_its_own_process("a_stand_in_switches_on_what_its_type_needs") {
+            return;
+        }
+        let without = |kind: &str| PATHEXT.replace(&format!(";{kind}"), "");
+        for (file, opencodes) in [
+            ("Git.EXE", None),
+            ("pwsh.exe", None),
+            ("node.js", Some(without(".JS"))),
+            ("git.vbs", Some(without(".VBS"))),
+        ] {
+            let tree = Tree::new(&[file]);
+            assert_eq!(tree.start(Start::Codex).await, Ok(()), "{file}");
+            let want = (true, PATHEXT.to_string());
+            assert_eq!(tree.launched_with(), want, "Codex, {file}");
+
+            for how in [Start::Opencode1, Start::Opencode2, Start::ReadBack] {
+                let tree = Tree::new(&[file]);
+                // A caller's own pairs, in any spelling, undo neither.
+                let pairs = [
+                    ("PathExt", PATHEXT.to_string()),
+                    (LOOKUP_VAR, String::new()),
+                ];
+                let started = tree.start_with(how, &pairs).await;
+                match &opencodes {
+                    Some(pathext) => {
+                        assert_eq!(started, Ok(()), "{how:?}, {file}");
+                        let want = (true, pathext.clone());
+                        assert_eq!(tree.launched_with(), want, "{how:?}, {file}");
+                    }
+                    None => {
+                        assert_eq!(started, Err(refusal(file)), "{how:?}, {file}");
+                        assert!(!tree.ran("launcher"), "{how:?}, {file}: started");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_container_start_is_neither_refused_nor_given_another_pathext() {
+        let tree = Tree::new(&["git.exe"]);
+        assert_eq!(tree.start(Start::Container).await, Ok(()), "refused");
+        assert!(tree.ran("launcher"));
+
+        let tree = Tree::new(&["node.js", "git.vbs"]);
+        assert_eq!(tree.start(Start::Container).await, Ok(()));
+        let (_, pathext) = tree.launched_with();
+        assert_eq!(pathext, PATHEXT, "the container client's PATHEXT");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn look_alikes_do_not_stop_opencode() {
+        let tree = Tree::new(&["git-helper.exe", "gitignore.cmd"]);
+        std::fs::create_dir(tree.0.path().join("repo").join("git.exe")).expect("folder");
+        for how in [Start::Opencode1, Start::Opencode2, Start::ReadBack] {
+            assert_eq!(tree.start(how).await, Ok(()), "{how:?}");
+            std::fs::remove_file(tree.0.path().join("launcher-ran")).expect("the launcher ran");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_npm_launcher_runs_the_users_own_node() {
+        if !in_its_own_process("an_npm_launcher_runs_the_users_own_node") {
+            return;
+        }
+        // The fixture is live: started plainly, the launcher runs the planted file.
+        let plain = Tree::new(&[]);
+        plain.batch("repo/node.cmd", "planted", "");
+        let status = std::process::Command::new(plain.launcher())
+            .current_dir(plain.at("repo"))
+            .env("PATH", plain.path_var())
+            .status()
+            .expect("start the launcher");
+        assert!(status.success());
+        assert!(plain.ran("planted") && !plain.ran("own-node"));
+
+        let streamed = Tree::new(&[]);
+        streamed.batch("repo/node.cmd", "planted", "");
+        assert_eq!(streamed.start(Start::Codex).await, Ok(()));
+        assert!(
+            !streamed.ran("planted"),
+            "stream_agent: the planted one ran"
+        );
+        assert!(streamed.ran("own-node"), "stream_agent: no node ran");
+
+        let captured = Tree::new(&[]);
+        captured.batch("repo/node.cmd", "planted", "");
+        let cwd = captured.at("repo");
+        capture_tree(CaptureRequest {
+            program: &captured.launcher(),
+            args: Vec::new(),
+            cwd: Some(&cwd),
+            env: vec![("PATH", captured.path_var())],
+            stdin: None,
+            timeout: Duration::from_secs(60),
+            cancel: None,
+        })
+        .await
+        .expect("the capture starts");
+        assert!(
+            !captured.ran("planted"),
+            "capture_tree: the planted one ran"
+        );
+        assert!(captured.ran("own-node"), "capture_tree: no node ran");
     }
 }

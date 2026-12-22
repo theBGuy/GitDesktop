@@ -66,6 +66,7 @@ import {
   type ResearchHistoryTurn,
   type ResearchRun,
   type ResearchSeed,
+  researchCost,
   researchFollowUpDraft,
   researchRunContextPack,
   setResearchFollowUpDraft,
@@ -455,16 +456,25 @@ function ResearchResult({ run }: { run: ResearchRun }) {
       planRef.current?.focus();
   }, [phase]);
 
-  const {
-    generating,
-    stopped,
-    text,
-    status,
-    report,
-    costUsd,
-    error,
-    reportPath,
-  } = run;
+  const { generating, stopped, text, status, report, error, reportPath } = run;
+  const statusLine = (() => {
+    switch (true) {
+      // A failed agent can outlive its reason, whose text `status` may repeat.
+      case generating && Boolean(error):
+        return "Waiting for the agent to exit…";
+      case Boolean(status):
+        return status;
+      case generating:
+        return run.depth === "deep"
+          ? "Researching the web…"
+          : "Exploring the web and your repo…";
+      case stopped:
+        return "Stopped";
+      default:
+        return "";
+    }
+  })();
+  const cost = researchCost(run);
   // Measured from the docked stack's box: its top is the stack's visible top even
   // while the stack scrolls, and it rises as the follow-up composer below grows.
   const actionRowRef = useRef<HTMLDivElement>(null);
@@ -546,16 +556,7 @@ function ResearchResult({ run }: { run: ResearchRun }) {
           {generating && (
             <span className="inline-block size-1.5 animate-pulse rounded-full bg-primary" />
           )}
-          <span className="truncate">
-            {status ||
-              (generating
-                ? run.depth === "deep"
-                  ? "Researching the web…"
-                  : "Exploring the web and your repo…"
-                : stopped
-                  ? "Stopped"
-                  : "")}
-          </span>
+          <span className="truncate">{statusLine}</span>
           {generating ? (
             <Button
               size="sm"
@@ -649,12 +650,12 @@ function ResearchResult({ run }: { run: ResearchRun }) {
                 width, so the path drops to its own line before it shrinks, and
                 only shrinks (middle-truncating) once it is wider than a line. */}
             <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
-              {costUsd != null && (
+              {cost > 0 && (
                 <span
                   className="text-[11px] text-muted-foreground tabular-nums"
                   title="Estimated cost of this research run"
                 >
-                  {formatUsd(costUsd)}
+                  {formatUsd(cost)}
                 </span>
               )}
               {reportPath && (

@@ -154,13 +154,30 @@ function resolveCodeLang(info: string | undefined): string | null {
  * full ~192-language build (keeping its ~2MB off the startup bundle) and
  * re-highlights once it arrives. Tokens are emitted as `hljs-*`-classed spans,
  * colored by the GitHub palette in `markdown-highlight.css` (scoped to
- * `.markdown-body`). Untagged or still-unknown languages return `false` so marked
- * falls back to its default escaped block.
+ * `.markdown-body`). Untagged or still-unknown languages get marked's default
+ * escaped block.
  */
 const md = new Marked({ gfm: true });
 /** marked's own block writer, so a mermaid placeholder's text is escaped
  *  byte for byte as any other fence's. */
 const defaultRenderer = new Renderer();
+
+/** Marks a tag this module's renderer wrote: always its first attribute, with
+ *  a key minted per parse. The sanitizer drops it, as no listed `data-*`. */
+const OWN_ATTR = "data-own";
+let ownKey = "";
+
+/** Sixteen hex digits a body can't have been written to hold. */
+function mintOwnKey(): string {
+  return Array.from(crypto.getRandomValues(new Uint32Array(2)), (n) =>
+    n.toString(16).padStart(8, "0"),
+  ).join("");
+}
+
+/** `html` with every opening tag marked as ours. Only for renderer output whose
+ *  text and values are escaped, so that each `<name` in it is a tag. */
+const own = (html: string) =>
+  html.replace(/<([a-z]+)/g, `<$1 ${OWN_ATTR}="${ownKey}"`);
 
 /**
  * A fence tagged `mermaid` (any casing) becomes a diagram candidate: marked's
@@ -182,34 +199,118 @@ md.use({
   renderer: {
     code(token) {
       const placeholder = mermaidPlaceholder(token);
-      if (placeholder !== false) return placeholder;
+      if (placeholder !== false) return own(placeholder);
       const { text, lang } = token;
       const language = resolveCodeLang(lang);
-      if (!language) return false;
+      if (!language) return own(defaultRenderer.code(token));
       const { value } = hljs.highlight(text, {
         language,
         ignoreIllegals: true,
       });
-      return `<pre><code class="hljs language-${language}">${value}</code></pre>`;
+      return own(
+        `<pre><code class="hljs language-${language}">${value}</code></pre>`,
+      );
     },
+    checkbox: (token) => own(defaultRenderer.checkbox(token)),
   },
 });
 /** The bodies' own sanitizer, so a body's sanitize runs only the hooks this
  *  module installs: a hook another user of the shared DOMPurify instance adds,
  *  mermaid included, never reaches it. */
 const purify = DOMPurify(window);
-// No body element may carry the id `cy`: mermaid's architecture renderer draws
-// into the document's first `#cy`, and a body committing between the engine's
-// strip and mermaid's lookup would hand it an element of the comment's. Exact
-// and case-sensitive, as getElementById matches; marked mints no ids of its own.
-purify.addHook("afterSanitizeAttributes", (node) => {
-  if (node.getAttribute("id") === "cy") node.removeAttribute("id");
+
+/** What DOMPurify's SANITIZE_NAMED_PROPS puts before a body's `id` and `name`,
+ *  one that already carries it excepted. GitHub writes the same. */
+const BODY_ID_PREFIX = "user-content-";
+
+/**
+ * Takes from a body's own raw HTML what only this renderer may write: classes
+ * and `data-*` (they would carry the app's styles and answer its lookups) and
+ * inputs. A mark counts only as the first attribute: a tag the body left open
+ * swallows our next one, mark included, but `<` and its name come first.
+ */
+purify.addHook("beforeSanitizeAttributes", (node) => {
+  // A form never survives, and a field named like a DOM method would shadow
+  // that method on it.
+  if (!(node instanceof Element) || node instanceof HTMLFormElement) return;
+  const names = node.getAttributeNames();
+  if (names[0] === OWN_ATTR && node.getAttribute(OWN_ATTR) === ownKey) return;
+  if (node.nodeName === "INPUT") {
+    node.remove();
+    return;
+  }
+  for (const name of names)
+    if (name === "class" || name.startsWith("data-"))
+      node.removeAttribute(name);
 });
+
+/**
+ * What a body may carry, on every surface. Anyone can write one, so it may not
+ * act on the app around it; BODY_CLIP holds what it draws.
+ * - HTML only: SVG and MathML bring their own ways to paint and to fetch.
+ * - No form or image map: each navigates the webview with no anchor for the
+ *   click dispatch to claim, and there is no CSP to fall back on.
+ * - No other form control, and no bare `id`: a `label` presses any control in
+ *   the app by id, and the app's own lookups by id would find the body's.
+ * - No `tabindex`, `role` or `aria-*` but two: they reorder the app's Tab stops
+ *   and move its controls into the body's part of the accessibility tree.
+ */
+const SANITIZE_CONFIG = {
+  USE_PROFILES: { html: true },
+  FORBID_TAGS: [
+    "area",
+    "button",
+    "datalist",
+    "dialog",
+    "fieldset",
+    "form",
+    "label",
+    "legend",
+    "map",
+    "optgroup",
+    "option",
+    "output",
+    "select",
+    "style",
+    "textarea",
+  ],
+  FORBID_ATTR: ["autoplay", "role", "style", "tabindex"],
+  ALLOW_DATA_ATTR: false,
+  ALLOW_ARIA_ATTR: false,
+  SANITIZE_NAMED_PROPS: true,
+  ADD_ATTR: [
+    "aria-hidden",
+    "aria-label",
+    // Ours; the hook above has already taken them off every other element.
+    "data-ref",
+    "data-ref-num",
+    "data-ref-user",
+    MERMAID_SOURCE_ATTR,
+  ],
+};
+
+/** Keeps a body's drawing, and the presses it takes, off the app around it: plain
+ *  HTML paints outside its box (`sub` and `font` offsets add up). `clip-path`
+ *  moves no layout, so no pane gains a scrollbar or loses its spacing. The room is
+ *  for focus rings, and at the sides for list numbers. The cleared end stretches
+ *  the box around a float (`<img align="right">`), which the clip would cut. */
+const BODY_CLIP =
+  "[clip-path:inset(-4px_-1.5rem)] after:block after:clear-both";
 
 // Forge references (`#N` / `!N` / `@user`) are GitHub-style post-processing, not
 // GFM, so they only linkify through this extension — and only while a body's
 // active context names a provider (see markdown-refs.ts).
-md.use({ extensions: [forgeRefExtension] });
+md.use({
+  extensions: [
+    {
+      ...forgeRefExtension,
+      renderer(token) {
+        const html = forgeRefExtension.renderer.call(this, token);
+        return typeof html === "string" ? own(html) : html;
+      },
+    },
+  ],
+});
 
 /** The card's own subtree, for telling "the pointer left the anchor" apart from
  *  "the pointer moved into the card" — which the DOM reports identically, the
@@ -220,7 +321,7 @@ const CARD_POPUP_SELECTOR =
 
 /** Any popup Base UI gives a dialog role (Dialog, AlertDialog, Popover, raw
  *  ones included), whose focus management can focus a body's anchor by script.
- *  Found from the body root, since body HTML keeps `role` and can fake one. */
+ *  Found from the body root: the host is always an ancestor of the body. */
 const FOCUS_HOST_SELECTOR = '[role="dialog"],[role="alertdialog"]';
 
 /** Base UI's focus-guard spans: a focus arriving from one follows the user's
@@ -531,11 +632,8 @@ function toLightboxImage(img: HTMLImageElement, owns: Owns): LightboxImage {
     shown.raw === null
       ? null
       : hostedWebUrl(shown.raw, undefined, undefined, owns);
-  // Only a drawing this body painted: a body's own image keeps the attribute
-  // through the sanitizer.
-  const description = isMermaidDiagram(img)
-    ? img.getAttribute("aria-description")
-    : null;
+  // Only a drawn diagram has one: the sanitizer keeps it off a body's own image.
+  const description = img.getAttribute("aria-description");
   return {
     src: shown.url,
     alt: img.alt,
@@ -570,10 +668,8 @@ export interface MarkdownRepoImages {
  * Resolved against the webview's own origin, such a URL loads the app's files,
  * never the repository's; the loader effect reads the moved image values
  * instead. Absolute values stay as DOMPurify left them, so a body without
- * relative URLs and without `data-repo-*` attributes serializes to the
- * identical string.
- * Out of reach by design: CSS fetches (`url()`, `image-set()`) in `style`
- * attributes, `<style>` and SVG presentation attributes need a CSS parser.
+ * relative URLs serializes to the identical string. No CSS fetch is left to
+ * cover: the sanitizer drops `style` and SVG.
  */
 function neutralizeImages(host: string | null): (node: Element) => void {
   const owns = (v: string) => ownsImageUrl(v, host);
@@ -863,12 +959,9 @@ function applyImageUnit(
     webUrl === null
       ? captionName(img.alt, urls[0] ?? "")
       : img.alt.trim() || "Image";
-  // A link inside a link, a button or a label is invalid nesting, and the
-  // enclosing control already acts.
+  // A link inside a link is invalid nesting, and the outer one already acts.
   const link =
-    webUrl === null || unit.slot.closest("a, button, label") !== null
-      ? null
-      : webUrl;
+    webUrl === null || unit.slot.closest("a") !== null ? null : webUrl;
   const caption = imageCaption(img.ownerDocument, name, reason, link);
   captionedRoots.set(caption, unit.root);
   caption.setAttribute(RUN_ATTR, runKey);
@@ -1259,17 +1352,14 @@ export function Markdown({
   const html = useMemo(() => {
     const neutralize = neutralizeImages(hostedHost ?? null);
     setActiveMarkdownRefs(refs ?? null);
+    ownKey = mintOwnKey();
     try {
       const raw = md.parse(children, { async: false }) as string;
-      // A form submit and an image-map area click are both top-level
-      // navigation with no anchor for the dispatch below to claim, and the
-      // webview ships no CSP to fall back on — so the tags that carry them
-      // don't survive sanitization at all.
       // Hooks live on this module's own instance, so the image hook is
       // installed around this one call and removed with the refs context.
       // DOMPurify removes a hook by identity: both calls take this one closure.
       purify.addHook("afterSanitizeAttributes", neutralize);
-      return purify.sanitize(raw, { FORBID_TAGS: ["form", "area", "map"] });
+      return purify.sanitize(raw, SANITIZE_CONFIG);
     } finally {
       purify.removeHook("afterSanitizeAttributes", neutralize);
       setActiveMarkdownRefs(null);
@@ -1739,10 +1829,10 @@ export function Markdown({
 
   /**
    * The reference this anchor addresses, or null when it isn't one this body can
-   * act on. Body-authored raw HTML reaches the DOM with its `data-*` intact
-   * (DOMPurify keeps them by design), so the kind is checked against THIS forge's
-   * row and every value against the grammar the renderer emits. Synchronous
-   * because the click handler decides whether to claim the event on its answer.
+   * act on. The sanitizer leaves `data-ref` on this renderer's anchors alone;
+   * the kind is still checked against THIS forge's row and every value against
+   * the grammar the renderer emits. Synchronous because the click handler
+   * decides whether to claim the event on its answer.
    */
   function refTarget(anchor: HTMLAnchorElement): MarkdownForgeTarget | null {
     if (!refs) return null;
@@ -1768,8 +1858,8 @@ export function Markdown({
 
   /** The element a fragment target actually addresses in THIS body, or null. The
    *  one refinement the classifier can't make: it never sees the document, and a
-   *  body's own raw HTML can carry `<h2 id="x">` (DOMPurify keeps the id). The
-   *  cursor walk and the click dispatch both ask HERE, so a fragment that
+   *  body's own raw HTML can carry `<h2 id="x">` (sanitized to the prefixed id).
+   *  The cursor walk and the click dispatch both ask HERE, so a fragment that
    *  scrolls can never render as a dead link. */
   function fragmentSection(
     target: MarkdownRefTarget | null,
@@ -1778,10 +1868,15 @@ export function Markdown({
     const root = bodyRef.current;
     const raw = target.href.slice(1);
     if (!root || !raw) return null;
+    // Only the prefixed form, which only a body's element carries.
+    const byId = (id: string) =>
+      root.querySelector<HTMLElement>(
+        `#${CSS.escape(id.startsWith(BODY_ID_PREFIX) ? id : BODY_ID_PREFIX + id)}`,
+      );
     // Native fragment navigation tries the id exactly as written FIRST, then
     // percent-decoded (measured against a real browser, both ids present and
     // each alone) — so `#caf%C3%A9` finds `id="caf%C3%A9"` before `id="café"`.
-    const asWritten = root.querySelector<HTMLElement>(`#${CSS.escape(raw)}`);
+    const asWritten = byId(raw);
     if (asWritten) return asWritten;
     let decoded: string;
     try {
@@ -1790,9 +1885,7 @@ export function Markdown({
       // Not an encoding at all (`id="50%"` is a legal id) — nothing to fall back to.
       return null;
     }
-    return decoded === raw
-      ? null
-      : root.querySelector<HTMLElement>(`#${CSS.escape(decoded)}`);
+    return decoded === raw ? null : byId(decoded);
   }
 
   /** Navigate to whatever a validated reference target points at. */
@@ -2063,6 +2156,7 @@ export function Markdown({
         className={cn(
           // outline-none: the image loader may make the root a focus target.
           "markdown-body text-xs/relaxed break-words outline-none",
+          BODY_CLIP,
           // Margins collapse at the edges so previews/comments have no leading or
           // trailing gap (matches GitHub's rendered-markdown reset).
           "[&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
@@ -2097,6 +2191,9 @@ export function Markdown({
           "[&_details]:my-2.5 [&_summary]:cursor-pointer [&_summary]:py-1 [&_summary]:font-medium [&_summary]:select-none",
           // Inline badges (compatibility score) and embedded previews (QR codes)
           "[&_img]:my-1 [&_img]:inline-block [&_img]:max-w-full",
+          // A `width` attribute sets a real width on these, and a `nobr` never
+          // wraps: BODY_CLIP hides the drawing, not the scroll range it gives the pane.
+          "[&_canvas]:max-w-full [&_hr]:max-w-full [&_marquee]:max-w-full [&_table]:max-w-full [&_nobr]:whitespace-normal",
           // The zoom affordance for an image the viewer will open, keyed on the
           // attribute the marking effect sets. Authored here rather than added to
           // the element's own class list so it shares a layer with the rules

@@ -174,6 +174,49 @@ const native = (id: string): ReviewEvent => ({ kind: "nativeSession", id });
 const notes = (id: string) => segmentsOf(id).filter((s) => s.type === "note");
 const BODY = "# Plan\n\nRead the config first.";
 
+describe("plan store: a finished turn leaves no status line", () => {
+  const RECONNECTING = "Reconnecting... 1/2";
+  const done = (text: string, isError = false): ReviewEvent => ({
+    kind: "done",
+    text,
+    isError,
+    costUsd: null,
+  });
+  it.each<[string, ReviewEvent | null]>([
+    [
+      "an error event",
+      { kind: "error", message: "gone", partialText: null, timedOut: false },
+    ],
+    ["an errored done", done("boom", true)],
+    ["an empty answer", null],
+    ["a finished answer", done(BODY)],
+  ])("%s", async (_case, end) => {
+    usePlanStore.setState({ runs: [plan("a")] });
+    const run = await startTurn("a");
+    run.emit({ kind: "status", text: RECONNECTING });
+    expect(find("a")?.status).toBe(RECONNECTING);
+    if (end) run.emit(end);
+    await run.finish();
+    expect(find("a")).toMatchObject({ generating: false, status: "" });
+  });
+
+  it("a rejected run", async () => {
+    let reject!: (e: unknown) => void;
+    vi.mocked(runAgentSession).mockImplementationOnce((args) => {
+      args.onEvent({ kind: "status", text: RECONNECTING });
+      return new Promise((_, rej) => {
+        reject = rej;
+      });
+    });
+    usePlanStore.setState({ runs: [plan("a")] });
+    usePlanStore.getState().sendFollowUp("a", "More");
+    await vi.waitFor(() => expect(find("a")?.status).toBe(RECONNECTING));
+    reject(new Error("spawn died"));
+    await vi.waitFor(() => expect(find("a")?.generating).toBe(false));
+    expect(find("a")).toMatchObject({ status: "", error: "spawn died" });
+  });
+});
+
 describe("plan store: notices and the stored conversation id", () => {
   it("(1) a re-key replaces the stored id once and adds no note", async () => {
     usePlanStore.setState({ runs: [plan("a", "ses_abc")] });
@@ -374,6 +417,35 @@ describe("plan store: notices and the stored conversation id", () => {
     expect(find("a")?.draft).not.toBeNull();
   });
 
+  it("(11a) each turn's own cost adds to the conversation's; a restart starts over", async () => {
+    usePlanStore.setState({ runs: [plan("a")] });
+    const turn = async (costUsd: number | null) => {
+      const t = await startTurn("a");
+      t.emit({ kind: "done", text: BODY, costUsd, isError: false });
+      await t.finish();
+      return find("a")?.costUsd;
+    };
+    expect(await turn(null)).toBeNull();
+    expect(await turn(0.8)).toBe(0.8);
+    expect(await turn(null)).toBe(0.8);
+    expect(await turn(0.1)).toBeCloseTo(0.9, 10);
+    usePlanStore.getState().refine("a", [{ question: "Q", answer: "A" }]);
+    await vi.waitFor(() => expect(runs).toHaveLength(5));
+    // The spend so far stays shown while the next turn runs.
+    expect(find("a")?.costUsd).toBeCloseTo(0.9, 10);
+    runs[4].emit({ kind: "done", text: BODY, costUsd: 0.05, isError: false });
+    runs[4].settle();
+    await vi.waitFor(() => expect(find("a")?.generating).toBe(false));
+    expect(find("a")?.costUsd).toBeCloseTo(0.95, 10);
+    usePlanStore.getState().restart("a");
+    await vi.waitFor(() => expect(runs).toHaveLength(6));
+    expect(find("a")?.costUsd).toBeNull();
+    runs[5].emit({ kind: "done", text: BODY, costUsd: 0.2, isError: false });
+    runs[5].settle();
+    await vi.waitFor(() => expect(find("a")?.generating).toBe(false));
+    expect(find("a")?.costUsd).toBe(0.2);
+  });
+
   it("(12) a run removed and re-added under its id refuses the old turn", async () => {
     usePlanStore.setState({ runs: [plan("a")] });
     const a = await startTurn("a");
@@ -489,7 +561,8 @@ describe("plan store: notices and the stored conversation id", () => {
         usePlanStore.getState().restart("a");
         return "a";
       },
-      kept: PARTIAL,
+      // The old turn's text stays up; its cost belongs to the ended conversation.
+      kept: { ...PARTIAL, costUsd: null },
     },
   ])(
     "(18) a Stop during a turn's setup starts nothing and stays stopped ($route route)",

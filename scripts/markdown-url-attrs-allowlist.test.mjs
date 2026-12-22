@@ -1,9 +1,10 @@
 // Pins that every (element, attribute) pair the markdown sanitize hook strips
 // relative URLs from (RELATIVE_URL_ATTRS in src/components/markdown/
-// markdown-images.ts) survives DOMPurify's DEFAULT allowlists, read from the
-// installed dompurify build's frozen tag and attribute lists. A pair outside them
-// would mean the table names something DOMPurify already removes, or that a
-// DOMPurify bump renamed a list this pin reads.
+// markdown-images.ts) survives the bodies' sanitizer config: DOMPurify's HTML
+// profile, read from the installed build's frozen tag and attribute lists, less
+// what SANITIZE_CONFIG in markdown.tsx forbids. A pair outside them would mean
+// the table names something the sanitizer already removes, or that a DOMPurify
+// bump renamed a list this pin reads.
 //
 // Static imports are stdlib plus the import-free markdown-images.ts, so the
 // installless `guards` job can load this file: dompurify is resolved at load and
@@ -36,9 +37,21 @@ try {
     "step; frontend.yml's installed run enforces this";
 }
 
-/** DOMPurify's default allowlists, read from its build: the frozen lists its
- *  DEFAULT_ALLOWED_TAGS and DEFAULT_ALLOWED_ATTR spread. */
-function purifyDefaults(src) {
+/** The names a FORBID list of SANITIZE_CONFIG holds. */
+function forbidden(list) {
+  const src = readFileSync(
+    new URL("../src/components/markdown/markdown.tsx", import.meta.url),
+    "utf8",
+  );
+  const m = new RegExp(`\\b${list}: \\[([^\\]]*)\\]`).exec(src);
+  assert.ok(m, list);
+  assert.match(src, /USE_PROFILES: \{ html: true \}/);
+  return [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+}
+
+/** What the config's HTML profile allows, read from DOMPurify's build, less its
+ *  FORBID lists. */
+function allowedInBodies(src) {
   const lists = new Map();
   for (const m of src.matchAll(/const (\w+\$?\d*) = freeze\(\[([^\]]*)\]\);/g))
     lists.set(
@@ -52,20 +65,26 @@ function purifyDefaults(src) {
         return lists.get(n);
       }),
     );
+  const less = (set, names) => {
+    for (const n of names) set.delete(n);
+    return set;
+  };
   return {
-    tags: union(["html$1", "svg$1", "svgFilters", "mathMl$1"]),
-    attrs: union(["html", "svg", "mathMl", "xml"]),
+    tags: less(union(["html$1"]), forbidden("FORBID_TAGS")),
+    attrs: less(union(["html"]), forbidden("FORBID_ATTR")),
   };
 }
 
-test("every neutralized pair survives DOMPurify's default allowlists", {
+test("every neutralized pair survives the bodies' sanitizer config", {
   skip,
 }, () => {
-  const { tags, attrs } = purifyDefaults(purifySource);
+  const { tags, attrs } = allowedInBodies(purifySource);
   for (const [tag, names] of RELATIVE_URL_ATTRS) {
     if (tag !== "*") assert.ok(tags.has(tag), tag);
     for (const attr of names) assert.ok(attrs.has(attr), `${tag} ${attr}`);
   }
-  // Negative control: a disallowed SVG element isn't in the union.
-  assert.equal(tags.has("use"), false);
+  // Negative controls: another profile's element, and forbidden HTML.
+  assert.equal(tags.has("image"), false);
+  assert.equal(tags.has("textarea"), false);
+  assert.equal(attrs.has("autoplay"), false);
 });

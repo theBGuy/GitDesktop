@@ -674,7 +674,18 @@ async fn serve(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
     ) {
         tokio::spawn(crate::agent::prime_shell_path());
     }
-    let service = GitDesktopMcp::with_options(
+    let service = server_for(args).serve(stdio()).await?;
+    service.waiting().await?;
+    Ok(())
+}
+
+/// The server `args` ask for. The app may not have started since an update, so its
+/// container sessions go on record here, before the server can run git on their folders.
+fn server_for(args: McpArgs) -> GitDesktopMcp {
+    if let Some(base) = crate::git::container_worktree::base_dir() {
+        crate::sessions::mark_container_sessions(&base.join("sessions"));
+    }
+    GitDesktopMcp::with_options(
         args.repo,
         args.allow_write,
         args.allow_remote_write,
@@ -682,10 +693,6 @@ async fn serve(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
         args.allow_destructive,
     )
     .with_raw_repo(args.raw_repo)
-    .serve(stdio())
-    .await?;
-    service.waiting().await?;
-    Ok(())
 }
 
 /// Whether `serve` should capture the login shell's PATH: always, unless the parent's
@@ -780,6 +787,28 @@ mod tests {
 
     fn os(s: &str) -> Option<&std::ffi::OsStr> {
         Some(std::ffi::OsStr::new(s))
+    }
+
+    /// An MCP server that starts before the updated app still knows its container sessions.
+    #[test]
+    fn a_server_puts_container_sessions_on_record_before_it_answers() {
+        use crate::git::container_worktree::{base_dir, is_container, unmark};
+        let base = base_dir().unwrap();
+        assert!(base.starts_with(std::env::temp_dir()), "{}", base.display());
+        let folder = base.join("worktrees/0000000000003c95/3c95");
+        let header = serde_json::json!({
+            "t": "session", "v": 1, "id": "3c95", "createdAt": 1, "repoPath": "C:/repo",
+            "worktreePath": folder, "branch": "b", "base": "c", "claudeSessionId": "u",
+            "model": "m", "isolation": "container",
+        });
+        std::fs::create_dir_all(base.join("sessions")).unwrap();
+        let log = base.join("sessions/3c95.jsonl");
+        std::fs::write(&log, format!("{header}\n")).unwrap();
+        assert!(!is_container(&folder), "control: before the start");
+        let _server = server_for(parse(&["--repo", "."]));
+        assert!(is_container(&folder));
+        std::fs::remove_file(log).unwrap();
+        unmark(&folder.to_string_lossy());
     }
 
     #[test]

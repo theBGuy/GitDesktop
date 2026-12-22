@@ -13336,13 +13336,13 @@ test("skill-mirrors exits non-zero on drift, zero when clean", () => {
     // The stale-skip NOTE needs BOTH directions or it is unpinned: the negative
     // alone stays green if the whole loop is deleted. `gd-conventions` is the
     // committed single-tree entry and is not in this root yet, so its NOTE must
-    // fire; the two gitignored mounts must stay quiet, which is what made the
+    // fire; the gitignored mounts must stay quiet, which is what made the
     // line useless as a signal when it fired on every CI run.
     assert.match(
       lastOut,
       /NOTE gd-conventions is declared in SINGLE_TREE but absent/,
     );
-    assert.doesNotMatch(lastOut, /NOTE (delegate|logo-creator)/);
+    assert.doesNotMatch(lastOut, /NOTE (delegate|logo-creator|site-desk)/);
 
     writeFileSync(join(root, ".agents/skills/impeccable/SKILL.md"), "B\n");
 

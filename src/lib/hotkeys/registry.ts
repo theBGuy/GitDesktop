@@ -1249,6 +1249,12 @@ export const ACTIONS = [
     defaultBinding: null,
   },
   {
+    id: "agent-toggle-uncommitted",
+    label: "Show or hide a session's uncommitted edits",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
     id: "agent-toggle-terminal",
     label: "Toggle terminal",
     category: "Agent",

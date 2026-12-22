@@ -283,17 +283,19 @@ describe("with the hosted source", () => {
     expect(container.textContent).not.toContain(T);
   });
 
+  // The sanitizer drops the button and the label and keeps the image.
   it.each([
-    ["a link", `[![a](${URL1})](${URL1})`],
-    ["a button", `<button><img alt="a" src="${URL1}"></button>`],
-    ["a label", `<label><img alt="a" src="${URL1}"></label>`],
-  ])("inside %s, the caption carries no link of its own", async (_, body) => {
+    ["a link", `[![a](${URL1})](${URL1})`, 0],
+    ["a button", `<button><img alt="a" src="${URL1}"></button>`, 1],
+    ["a label", `<label><img alt="a" src="${URL1}"></label>`, 1],
+  ])("inside %s, a caption nests no link", async (_, body, links) => {
     vi.mocked(ghHostedImage).mockResolvedValue(kind("signedOut"));
     const { container } = md(body, SRC);
     await screen.findByText(caption("a", "webSignedOut"));
     expect(
       container.querySelectorAll("[data-repo-image-caption] a"),
-    ).toHaveLength(0);
+    ).toHaveLength(links);
+    expect(container.querySelector("button, label, a a")).toBeNull();
   });
 
   it.each(NOT_OWNED)("leaves a URL it doesn't own alone: %s", async (url) => {

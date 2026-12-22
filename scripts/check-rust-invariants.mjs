@@ -553,7 +553,7 @@ const BARE_REV_ALLOWLIST = [
   },
   {
     file: "git/worktree.rs",
-    fn: "git_worktree_squash",
+    fn: "worktree_squash",
     rationale:
       "`base` is the agent session's base commit sha (the worktree's `rev-parse HEAD` at creation)",
   },

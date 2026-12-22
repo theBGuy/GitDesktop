@@ -22,7 +22,7 @@ const entries: Record<CompareSlug, { name: string; hook: string }> = {
   },
   sourcetree: {
     name: "Sourcetree",
-    hook: "The free Atlassian client, against the free client that runs on Linux too, needs no vendor account, and keeps review and CI out of the browser.",
+    hook: "The free Atlassian client, against the free client that runs on Linux too and keeps review and CI out of the browser.",
   },
   gitkraken: {
     name: "GitKraken",
@@ -30,7 +30,7 @@ const entries: Record<CompareSlug, { name: string; hook: string }> = {
   },
   tower: {
     name: "Tower",
-    hook: "Subscription against free. The pull-request verbs Tower stops at, one feature set across three platforms, and where Tower's undo still leads.",
+    hook: "A subscription to make changes, against free. The pull-request verbs Tower stops at, one codebase across three platforms, and where Tower's undo still leads.",
   },
 };
 const entryList = (Object.keys(verifiedOn) as CompareSlug[]).map((slug) => {
@@ -65,8 +65,8 @@ const entryList = (Object.keys(verifiedOn) as CompareSlug[]).map((slug) => {
       >
         Comparisons against the client you may be using now. Each is verified
         and dated: every competitor cell checked against that vendor's own
-        release notes, documentation, pricing pages, or source code, with the
-        rows where <span class="text-ink">they</span> win counted too.
+        site, release notes, documentation, or source code, or the app itself,
+        with the rows where <span class="text-ink">they</span> win counted too.
       </p>
     </div>
   </section>
@@ -110,10 +110,10 @@ const entryList = (Object.keys(verifiedOn) as CompareSlug[]).map((slug) => {
       <p data-reveal style="transition-delay:80ms" class="mt-5 max-w-[70ch] leading-relaxed text-body">
         Aggregator listicles routinely credit Git clients with features they
         don't have. These pages are built the other way around: claims come
-        from the vendor's own release notes, documentation, pricing pages, and
-        source code where those exist, checked per platform when the Mac and
-        Windows apps differ, and each page carries the date it was last
-        verified. Rows where both clients are simply fine are left out on
+        from the vendor's own site, release notes, documentation, and source
+        code where those exist, or from the app itself, checked per platform
+        when the Mac and Windows apps differ, and each page carries the date it
+        was last verified. Rows where both clients are simply fine are left out on
         purpose. Spot something stale?
         <a href={`${repo}/issues`} class="text-mint underline-offset-4 hover:underline"
           >Open an issue</a

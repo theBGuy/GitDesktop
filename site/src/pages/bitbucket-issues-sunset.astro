@@ -1,9 +1,8 @@
 ---
-// The one page on this list with an expiry date: Atlassian removes Bitbucket
-// Cloud's built-in issue tracker on 2026-08-20, and the search demand for
-// "what happens to my Bitbucket issues" exists for exactly as long as people
-// are migrating. Facts below are sourced from Atlassian's own announcement —
-// linked in the body — not from our copy elsewhere on the site.
+// For readers who missed 2026-08-20, when Atlassian removed Bitbucket Cloud's
+// issue tracker and wikis. A wrong promise here costs someone a day, so each
+// claim rests on a vendor page, an Atlassian staff reply, or a check we ran,
+// and anything untested says so. The slug stays: it carries the inbound links.
 import { Image } from "astro:assets";
 import appJira from "../assets/app-jira.png";
 import SiteLayout from "../layouts/SiteLayout.astro";
@@ -11,27 +10,148 @@ import SiteLayout from "../layouts/SiteLayout.astro";
 const base = import.meta.env.BASE_URL;
 const download = `${base}download/`;
 
-const announcement =
-  "https://community.atlassian.com/forums/Bitbucket-articles/Announcing-sunset-of-Bitbucket-Issues-and-Wikis/ba-p/3193882";
-const issuesDoc =
-  "https://support.atlassian.com/bitbucket-cloud/docs/understand-bitbucket-issues/";
+const community = "https://community.atlassian.com/forums/discussion";
+const announcement = `${community}/3193882/announcing-sunset-of-bitbucket-issues-and-wikis`;
+const atlassianDocs = "https://support.atlassian.com";
+// Atlassian's own page for this now redirects to a Jira one, hence the archive.
+const exportFormat = `https://web.archive.org/web/20260809155719/${atlassianDocs}/bitbucket-cloud/docs/issue-import-and-export-data-format/`;
 
-const options = [
+interface Item {
+  label: string;
+  /** Trusted static HTML, for the inline code. */
+  detail: string;
+  links?: { href: string; text: string }[];
+}
+
+const neverExported: Item[] = [
   {
-    label: "Export the data",
+    label: "First, ask Atlassian",
     detail:
-      "Issues can be exported from Bitbucket as a zip archive. That's a snapshot you keep, not a live tracker. Do this before the removal date even if you migrate; it's the only raw copy you'll have.",
+      "On a paid plan, open a ticket with Atlassian Support. Free plans get community support only, so post in the Bitbucket community and ask staff to open a ticket for you. They have done that for people whose issues or wikis had vanished, though not every post got a staff reply. People report that the support form starts with a chatbot, which may say nothing can be recovered, never offer a ticket, or offer a ticket button that does nothing. If that happens, post in the community anyway. Say which time zone you're in, and keep your workspace ID ready for the ticket.",
+    links: [
+      { href: `${atlassianDocs}/contact/`, text: "Atlassian Support" },
+      {
+        href: "https://community.atlassian.com/forums/categories/bitbucket-questions-board",
+        text: "Bitbucket community",
+      },
+    ],
   },
   {
-    label: "Migrate to Jira",
+    label: "What the odds are",
     detail:
-      "Atlassian's recommended path: move the issues into a Jira Cloud project. Your tracker stays live and linked to the same team, at the cost of living in a second product.",
+      'Low. Atlassian\'s backup page says Support can recover only core repository content, and only within 7 days of its deletion. Even so, in November 2026 staff opened a ticket for someone who had lost a wiki, warning that the chances were "quite small", and the next day that person thanked them for help "obtaining the lost content". We found no public report of issues coming back.',
+    links: [
+      {
+        href: `${atlassianDocs}/bitbucket-cloud/kb/does-bitbucket-cloud-backup-my-repositories/`,
+        text: "Atlassian's backup page",
+      },
+      { href: `${community}/3317184/wiki-backup`, text: "The wiki thread" },
+    ],
   },
   {
-    label: "Keep a tracker next to your code",
+    label: "If the whole repository is gone",
     detail:
-      "If the browser round-trip is what you're trying to avoid, put the tracker inside your Git client. The section below is the pitch for that.",
+      "That has a different cause. If someone deleted it, ask Atlassian right away: its backup page says Support can help recover core repository content deleted in the last 7 days. Otherwise it may be a cleanup of unused workspaces. On December 4, 2026, Atlassian said it had started permanently deleting free workspaces it had deactivated as unused, and that deleted ones can't be recovered. On December 14 it said some may have been flagged by mistake, and that it was restoring the deactivated ones that hold repositories, which could take up to 48 hours. In Bitbucket, open your avatar menu, then All workspaces: if you have deactivated workspaces, a box there links to them, and a workspace admin can restore one. Make a fresh clone of anything that still opens.",
+    links: [
+      {
+        href: `${community}/3144063/bitbucket-cleanup-of-free-unused-workspaces-what-you-need-to-know`,
+        text: "Atlassian's cleanup notice",
+      },
+    ],
   },
+  {
+    label: "Look for an earlier export",
+    detail:
+      "Only repository admins could export issues, and Bitbucket emailed them a link when the file was ready. Ask everyone who had admin access, then search for the downloaded zip and that email. The link in it may no longer work.",
+  },
+  {
+    label: "Search your email",
+    detail:
+      "Bitbucket notified an issue's reporter, its assignee, and anyone watching it when the issue was updated, and a repository could also send its new issues to a mailing list. Search your inbox and archive for the repository's name, and ask your teammates to do the same.",
+    links: [
+      {
+        href: `https://web.archive.org/web/20260706005831/${atlassianDocs}/bitbucket-cloud/docs/set-email-preferences-for-an-issue-tracker/`,
+        text: "Who got issue emails, archived",
+      },
+    ],
+  },
+  {
+    label: "Search your Git history",
+    detail:
+      'Commits and pull requests weren\'t part of the tracker\'s removal. Bitbucket read references such as "fixes #6" in commit messages, so in an up-to-date clone <code class="whitespace-nowrap text-ink">git log --all --grep="#6"</code> lists the commits that mention that number. Expect extras: #60 matches too, and so does the merge of pull request #6, which was numbered separately. You get the commit messages, not the issue\'s text. On Bitbucket, some pull request descriptions and comments may quote the issue they fixed.',
+  },
+  {
+    label: "For a wiki, find a clone",
+    detail:
+      "A Bitbucket wiki was its own Git repository. If anyone ever cloned it, that folder still holds the pages and their history up to the last pull, and you can push it to a new repository. Cloning the code repository didn't include the wiki, and the old wiki address no longer answers.",
+  },
+  {
+    label: "If it was public, try the archive",
+    detail:
+      'Paste the old address into web.archive.org: <span class="break-words text-ink">bitbucket.org/WORKSPACE/REPOSITORY/issues</span>, or the same address ending in /wiki. Coverage is patchy, and some recent captures are empty pages, so try older dates too. A tracker or wiki that was never public won\'t be there, but a private repository could still have public ones, since each had its own setting.',
+  },
+];
+
+const haveExport: Item[] = [
+  {
+    label: "What's in the zip",
+    detail:
+      'Your issues and comments as JSON (<code class="whitespace-nowrap text-ink">db-2.0.json</code>, or <code class="whitespace-nowrap text-ink">db-1.0.json</code> in an older one) and, if files were attached, an attachments folder. Check your images: Atlassian said in April 2026 that the export kept only the name and URL of images attached to issues. In July it mentioned a separate image download, so look for a second file too.',
+    links: [{ href: exportFormat, text: "The export format, archived" }],
+  },
+  {
+    label: "Into Jira Cloud",
+    detail:
+      "The built-in migration started from Bitbucket's settings and is gone. Atlassian's docs say to take <code class=\"whitespace-nowrap text-ink\">db-jira-cloud.json</code> from your zip and load it with Jira's JSON import. Skip that page's steps for starting an export, since they no longer work. If you don't see JSON in Jira, switch to the old import experience. Issue history doesn't come across, and the page says attachments were exported only when the repository and its tracker were both public, so check your zip for them. We haven't tested this route.",
+    links: [
+      {
+        href: `${atlassianDocs}/jira-cloud-administration/docs/import-data-from-bitbucket/`,
+        text: "Import from Bitbucket",
+      },
+      {
+        href: `${atlassianDocs}/jira-cloud-administration/docs/import-data-from-json/`,
+        text: "Import from JSON",
+      },
+    ],
+  },
+  {
+    label: "Into GitLab",
+    detail:
+      "GitLab's Bitbucket Cloud importer no longer brings issues. Its docs point to CSV import instead, which reads the title, description, due date, milestone, and type, so you'd convert the JSON to CSV first. Comments have no column of their own.",
+    links: [
+      {
+        href: "https://docs.gitlab.com/user/project/issues/csv_import/",
+        text: "GitLab's CSV import",
+      },
+    ],
+  },
+  {
+    label: "Into GitHub",
+    detail:
+      "GitHub Importer moves code and commit history, not issues. You'd need a script that reads the export and creates the issues for you.",
+    links: [
+      {
+        href: "https://docs.github.com/en/migrations/importing-source-code/using-github-importer/about-github-importer",
+        text: "What GitHub Importer moves",
+      },
+    ],
+  },
+  {
+    label: "Only to read it",
+    detail:
+      'Issue2Markdown, a small open-source command-line tool, turns an extracted export into one Markdown file per issue, with its comments and attachments. It reads only exports that contain <code class="whitespace-nowrap text-ink">db-2.0.json</code>, and it needs the .NET 10 SDK. We haven\'t tested it.',
+    links: [
+      {
+        href: "https://github.com/level54/Issue2Markdown",
+        text: "Issue2Markdown on GitHub",
+      },
+    ],
+  },
+];
+
+const lists = [
+  { heading: "If you never exported", items: neverExported },
+  { heading: "If you have an export", items: haveExport },
 ];
 
 const jiraPoints = [
@@ -43,10 +163,10 @@ const jiraPoints = [
 ---
 
 <SiteLayout
-  title="Bitbucket's issue tracker retires on August 20, 2026"
-  description="Atlassian removes Bitbucket Cloud's built-in issue tracker on August 20, 2026. How to export your issues, migrate to Jira, and keep a tracker next to your code."
-  ogTitle="Bitbucket's issue tracker retires on August 20, 2026"
-  ogDescription="What happens to your Bitbucket issues, how to export or migrate them, and how to keep a tracker next to your code."
+  title="Bitbucket's issue tracker is gone: what you can still do"
+  description="Atlassian removed Bitbucket Cloud's issue tracker and wikis on August 20, 2026. What to try if you missed the date, and how to use an old export."
+  ogTitle="Bitbucket's issue tracker is gone: what you can still do"
+  ogDescription="The date has passed. How to ask about lost issues or a wiki, how to use an old export, and where to track issues next."
   breadcrumbs={[
     { name: "Bitbucket issue-tracker sunset", path: "/bitbucket-issues-sunset/" },
   ]}
@@ -59,51 +179,64 @@ const jiraPoints = [
         style="transition-delay:60ms"
         class="mt-5 max-w-[26ch] text-[clamp(1.9rem,4.5vw,3rem)] font-semibold tracking-tight"
       >
-        Bitbucket's issue tracker goes away on August 20, 2026.
+        Bitbucket's issue tracker is gone. Here's what you can still do.
       </h1>
       {/* Answer-first and self-contained on purpose: this paragraph is the
-          extraction target for "what's happening to Bitbucket issues". */}
+          extraction target for "how do I recover my Bitbucket issues". */}
       <p
         data-reveal
         style="transition-delay:120ms"
         class="mt-6 max-w-[62ch] text-base leading-relaxed text-body sm:text-lg"
       >
-        Atlassian is removing the built-in issue tracker (and wikis) from
-        Bitbucket Cloud on <span class="text-ink">August 20, 2026</span>.
-        Existing issues can be exported as a zip archive or migrated to Jira,
-        and since April 2026 repositories that never enabled Issues can no
-        longer turn them on.
+        Atlassian removed the built-in issue tracker and wikis from Bitbucket
+        Cloud on <span class="text-ink">August 20, 2026</span>. The pages, the
+        API, and the export and Jira migration tools went with them, and
+        Atlassian had said the content would be deleted. If you never exported,
+        the odds are low, and your best chance is to ask Atlassian now. If you
+        did, your issues are in the zip, and there are a few ways to use it.
       </p>
       <p data-reveal style="transition-delay:180ms" class="mt-5 text-sm text-muted">
-        Source:
+        Checked December 21, 2026. Sources:
         <a href={announcement} class="text-mint underline-offset-4 hover:underline"
           >Atlassian's sunset announcement</a
-        >
-        ·
-        <a href={issuesDoc} class="text-mint underline-offset-4 hover:underline"
-          >Bitbucket issues documentation</a
-        >
+        >, staff replies and user reports in its community, and the pages linked
+        below.
       </p>
     </div>
   </section>
 
-  <section class="border-b border-line">
-    <div class="mx-auto max-w-6xl px-5 py-14 md:py-16">
-      <h2 data-reveal class="text-balance text-2xl tracking-[-0.02em] sm:text-3xl">
-        Your options before the date
-      </h2>
-      <ul data-reveal style="transition-delay:80ms" class="mt-8 divide-y divide-line border-y border-line">
-        {
-          options.map((o) => (
-            <li class="grid gap-2 py-6 sm:grid-cols-[16rem_1fr] sm:gap-8">
-              <h3 class="text-ink">{o.label}</h3>
-              <p class="max-w-[62ch] text-[15px] leading-relaxed text-body">{o.detail}</p>
-            </li>
-          ))
-        }
-      </ul>
-    </div>
-  </section>
+  {
+    lists.map((list) => (
+      <section class="border-b border-line">
+        <div class="mx-auto max-w-6xl px-5 py-14 md:py-16">
+          <h2 data-reveal class="text-balance text-2xl tracking-[-0.02em] sm:text-3xl">
+            {list.heading}
+          </h2>
+          <ul data-reveal style="transition-delay:80ms" class="mt-8 divide-y divide-line border-y border-line">
+            {list.items.map((item) => (
+              <li class="grid gap-2 py-6 sm:grid-cols-[16rem_1fr] sm:gap-8">
+                <h3 class="text-ink">{item.label}</h3>
+                <div class="min-w-0">
+                  <p class="max-w-[62ch] text-[15px] leading-relaxed text-body" set:html={item.detail} />
+                  {item.links && (
+                    <ul class="mt-3 flex flex-wrap gap-x-6 gap-y-2 text-sm">
+                      {item.links.map((l) => (
+                        <li>
+                          <a href={l.href} class="text-mint underline-offset-4 hover:underline">
+                            {l.text} <span aria-hidden="true">→</span>
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </section>
+    ))
+  }
 
   <section class="border-b border-line bg-surface/30">
     <div class="mx-auto max-w-6xl px-5 py-16 md:py-20">
@@ -113,11 +246,17 @@ const jiraPoints = [
             A tracker inside your Git client
           </h2>
           <p class="mt-6 max-w-[52ch] leading-relaxed text-body">
-            GitDesktop is a desktop Git client for GitHub, GitLab, and Bitbucket.
-            For Bitbucket repositories, its issue story is a linked
-            <span class="text-ink">Jira Cloud</span> project, so the migration
-            Atlassian is pushing you toward doesn't have to mean living in a
-            browser tab.
+            Atlassian points Bitbucket teams to
+            <span class="text-ink">Jira</span> for issues and Confluence for
+            wikis, and Jira Cloud is free for up to 10 users. GitDesktop, a
+            desktop Git client for GitHub, GitLab, and Bitbucket, shows a linked
+            Jira Cloud project in the repository's own Issues tab, so you can
+            work on those issues without leaving your Git client.
+          </p>
+          <p class="mt-4 max-w-[52ch] text-sm leading-relaxed text-muted">
+            It can't bring back deleted issues, and it doesn't import a
+            Bitbucket export. For a small wiki, you may not need Confluence: a
+            docs folder of Markdown files in the repository can do the job.
           </p>
           <ul class="mt-7 space-y-3">
             {
@@ -130,8 +269,8 @@ const jiraPoints = [
             }
           </ul>
           <p class="mt-7 max-w-[52ch] text-sm leading-relaxed text-muted">
-            Not moving to Jira? GitDesktop also keeps plain
-            <span class="text-ink">local issues</span> that never leave your
+            Not moving to Jira? GitDesktop also has plain
+            <span class="text-ink">local issues</span>, stored on your
             machine, and a <span class="text-ink">Code TODOs</span> tab that
             turns a <code class="text-ink">TODO</code> comment into one.
           </p>
@@ -160,7 +299,7 @@ const jiraPoints = [
     <div class="grid-bg pointer-events-none absolute inset-0 opacity-60"></div>
     <div class="relative mx-auto max-w-6xl px-5 py-16 text-center md:py-20">
       <h2 data-reveal class="text-balance text-2xl tracking-tight sm:text-3xl">
-        Migrating anyway? Bring the client too.
+        Starting a new tracker? Keep it next to your code.
       </h2>
       <p data-reveal style="transition-delay:80ms" class="mx-auto mt-5 max-w-[48ch] leading-relaxed text-body">
         Free and open source: Bitbucket pull requests, Pipelines, and linked
@@ -170,7 +309,7 @@ const jiraPoints = [
         <a href={download} class="rounded-lg bg-mint px-6 py-3 font-medium text-mint-ink transition-opacity hover:opacity-90">
           Download GitDesktop
         </a>
-        <a href={`${base}integrations/`} class="rounded-lg border border-line-2 px-6 py-3 font-medium text-ink transition-colors hover:bg-surface">
+        <a href={`${base}integrations/#bitbucket`} class="rounded-lg border border-line-2 px-6 py-3 font-medium text-ink transition-colors hover:bg-surface">
           See the Bitbucket integration
         </a>
       </div>
