@@ -10,6 +10,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { clipTitle } from "@/lib/clip-title";
 import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { letterWidth } from "@/lib/letter-width";
 import type { RecentRepo } from "@/lib/settings/api";
 import { cn } from "@/lib/utils";
 import { RemoveRepoDialog, RepoAliasDialog } from "./RepoDialogs";
@@ -44,10 +45,12 @@ export function RepoSwitcher() {
     worktreeName,
     pickerCurrentPath,
   } = useOpenRepoLabel();
-  // Six letters of the name stay in view, and only content wider than that
-  // floor takes it, so the floor never pads a shorter pair of lines.
+  // About six letters of the name, or three CJK characters, stay in view, and
+  // only content wider than that floor takes it, so the floor never pads a
+  // shorter pair of lines.
   const canShrink =
-    repoLabel.length > 6 || (worktreeName !== null && worktreeName.length > 7);
+    letterWidth(repoLabel) >= 7 ||
+    (worktreeName !== null && letterWidth(worktreeName) > 7);
   const [open, setOpen] = useState(false);
   // Dialogs live outside the popover: closing it unmounts its contents.
   const [aliasTarget, setAliasTarget] = useState<RecentRepo | null>(null);
@@ -68,7 +71,8 @@ export function RepoSwitcher() {
               // Button's shrink-0). A compact one shrinks it at weight 1, so
               // only once the branch label's far larger weight is spent.
               // 5.8rem is the button's folded chrome plus seven text-sm
-              // letters: six shown and the ellipsis.
+              // letters: about six shown, or three CJK characters, and the
+              // ellipsis.
               // The fixed h-7 can't hold two lines: the worktree line grows
               // the button, which the header re-centers.
               className={cn(

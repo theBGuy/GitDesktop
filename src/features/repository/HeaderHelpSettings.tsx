@@ -17,6 +17,7 @@ import {
 } from "@/lib/hotkeys/binding";
 import { useEffectiveBindings } from "@/lib/hotkeys/hotkeys";
 import { useUiStore } from "@/lib/stores/ui";
+import { cn } from "@/lib/utils";
 
 function UpdateDot() {
   return (
@@ -150,9 +151,14 @@ export function HeaderHelpSettings() {
               </Button>
             }
           />
+          {/* The vendored popup pins its width to the anchor and clips
+              sideways overflow, so a long rebound shortcut would be cut. */}
           <DropdownMenuContent
             align="end"
-            className={updateAvailable ? "min-w-72" : "min-w-56"}
+            className={cn(
+              "w-auto max-w-(--available-width)",
+              updateAvailable ? "min-w-72" : "min-w-56",
+            )}
           >
             <MenuRow
               label="User guide"

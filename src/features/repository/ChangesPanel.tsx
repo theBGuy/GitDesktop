@@ -3187,6 +3187,114 @@ export function ChangesPanel({
         <span ref={markerLandingEl} tabIndex={-1} className="outline-none" />
         <SnapshotMark on={viewMode} read={readListFocusBeforeFlip} />
 
+        {entries.length > 0 && (
+          <div className="flex items-center gap-1 border-b p-2">
+            <Popover.Root>
+              <Popover.Trigger
+                render={
+                  <Button
+                    variant="outline"
+                    size="icon-sm"
+                    aria-label={
+                      activeKinds.size > 0
+                        ? `Filter options (${activeKinds.size} active)`
+                        : "Filter options"
+                    }
+                    className="relative"
+                  />
+                }
+              >
+                <FunnelIcon />
+                {activeKinds.size > 0 && (
+                  <span
+                    aria-hidden
+                    className="absolute -top-1 -right-1 flex size-3.5 items-center justify-center bg-primary text-[9px] font-medium text-primary-foreground tabular-nums"
+                  >
+                    {activeKinds.size}
+                  </span>
+                )}
+              </Popover.Trigger>
+              <Popover.Portal container={portalContainer}>
+                <Popover.Positioner
+                  align="start"
+                  sideOffset={4}
+                  className="isolate z-50"
+                >
+                  <Popover.Popup className="w-56 rounded-none bg-popover p-2 text-popover-foreground shadow-md ring-1 ring-foreground/10">
+                    <p className="px-1 pb-1.5 text-xs font-medium">
+                      Filter Options
+                    </p>
+                    {(Object.keys(FILTER_LABELS) as FilterKind[]).map(
+                      (kind) => (
+                        <label
+                          key={kind}
+                          className="flex cursor-pointer items-center gap-2 rounded-none px-1 py-1.5 text-xs hover:bg-muted/60"
+                        >
+                          <Checkbox
+                            checked={activeKinds.has(kind)}
+                            onCheckedChange={(v) =>
+                              toggleKind(kind, v === true)
+                            }
+                          />
+                          <span className="flex-1">{FILTER_LABELS[kind]}</span>
+                          <span className="text-muted-foreground">
+                            ({entries.filter(FILTER_PREDICATES[kind]).length})
+                          </span>
+                        </label>
+                      ),
+                    )}
+                  </Popover.Popup>
+                </Popover.Positioner>
+              </Popover.Portal>
+            </Popover.Root>
+            <Input
+              ref={filterRef}
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+              onKeyDown={findFromFilter}
+              placeholder="Filter"
+              className="h-7 flex-1"
+              autoComplete="off"
+            />
+            <Button
+              ref={viewToggleRef}
+              variant={treeMode ? "secondary" : "outline"}
+              size="icon-sm"
+              aria-pressed={treeMode}
+              aria-label="Directory tree view"
+              title={
+                treeMode
+                  ? "Show changes as a flat list"
+                  : "Group changes by directory"
+              }
+              onClick={toggleViewMode}
+            >
+              <TreeViewIcon />
+            </Button>
+          </div>
+        )}
+
+        {/* Outside the branch below, so its focus sink outlives a list that
+          empties under it. Gated on settings.data being loaded so "Don't show
+          again" (which merges into it) can't silently no-op while it loads. */}
+        <SelectionHint
+          noun="file"
+          shown={
+            settings.data !== undefined &&
+            settings.data.showSelectionHint !== false &&
+            entries.length >= 2
+          }
+          active={active}
+          className="px-2.5"
+          onDismiss={async () => {
+            if (!settings.data) return;
+            await saveSettings.mutateAsync({
+              ...settings.data,
+              showSelectionHint: false,
+            });
+          }}
+        />
+
         {entries.length === 0 ? (
           <ChangesEmptyState
             repoPath={repoPath}
@@ -3197,260 +3305,151 @@ export function ChangesPanel({
             defaultName={defaultName}
           />
         ) : (
-          <>
-            <div className="flex items-center gap-1 border-b p-2">
-              <Popover.Root>
-                <Popover.Trigger
-                  render={
-                    <Button
-                      variant="outline"
-                      size="icon-sm"
-                      aria-label={
-                        activeKinds.size > 0
-                          ? `Filter options (${activeKinds.size} active)`
-                          : "Filter options"
-                      }
-                      className="relative"
-                    />
-                  }
-                >
-                  <FunnelIcon />
-                  {activeKinds.size > 0 && (
-                    <span
-                      aria-hidden
-                      className="absolute -top-1 -right-1 flex size-3.5 items-center justify-center bg-primary text-[9px] font-medium text-primary-foreground tabular-nums"
-                    >
-                      {activeKinds.size}
-                    </span>
-                  )}
-                </Popover.Trigger>
-                <Popover.Portal container={portalContainer}>
-                  <Popover.Positioner
-                    align="start"
-                    sideOffset={4}
-                    className="isolate z-50"
-                  >
-                    <Popover.Popup className="w-56 rounded-none bg-popover p-2 text-popover-foreground shadow-md ring-1 ring-foreground/10">
-                      <p className="px-1 pb-1.5 text-xs font-medium">
-                        Filter Options
-                      </p>
-                      {(Object.keys(FILTER_LABELS) as FilterKind[]).map(
-                        (kind) => (
-                          <label
-                            key={kind}
-                            className="flex cursor-pointer items-center gap-2 rounded-none px-1 py-1.5 text-xs hover:bg-muted/60"
-                          >
-                            <Checkbox
-                              checked={activeKinds.has(kind)}
-                              onCheckedChange={(v) =>
-                                toggleKind(kind, v === true)
-                              }
-                            />
-                            <span className="flex-1">
-                              {FILTER_LABELS[kind]}
-                            </span>
-                            <span className="text-muted-foreground">
-                              ({entries.filter(FILTER_PREDICATES[kind]).length})
-                            </span>
-                          </label>
-                        ),
-                      )}
-                    </Popover.Popup>
-                  </Popover.Positioner>
-                </Popover.Portal>
-              </Popover.Root>
-              <Input
-                ref={filterRef}
-                value={filterText}
-                onChange={(e) => setFilterText(e.target.value)}
-                onKeyDown={findFromFilter}
-                placeholder="Filter"
-                className="h-7 flex-1"
-                autoComplete="off"
-              />
-              <Button
-                ref={viewToggleRef}
-                variant={treeMode ? "secondary" : "outline"}
-                size="icon-sm"
-                aria-pressed={treeMode}
-                aria-label="Directory tree view"
-                title={
-                  treeMode
-                    ? "Show changes as a flat list"
-                    : "Group changes by directory"
-                }
-                onClick={toggleViewMode}
-              >
-                <TreeViewIcon />
-              </Button>
-            </div>
-
-            {/* Gate on settings.data being loaded so "Don't show again" (which
-              merges into it) can't silently no-op during the brief cold load. */}
-            <SelectionHint
-              noun="file"
-              shown={
-                settings.data !== undefined &&
-                settings.data.showSelectionHint !== false &&
-                entries.length >= 2
+          <ContextMenu>
+            {/* Keyed on the visit so a new one mints a fresh virtualizer at
+              offset 0, exactly like a fresh open. A persisted instance carries
+              its offset across element swaps: virtual-core writes scrollOffset
+              from the scroll listener, never on re-observe, and derives the
+              range from it unclamped. An uncached switch already remounts this
+              via the empty-state transit; the key covers the cached one. */}
+            <VirtualizedChangeList
+              key={visitKey}
+              repoPath={repoPath}
+              flatRows={flatRows}
+              hasStaged={stagedEntries.length > 0}
+              entries={status.data?.entries}
+              text={text}
+              activeKinds={activeKinds}
+              viewMode={viewMode}
+              collapsedFolders={collapsedFolders}
+              collapsedSections={collapsedSections}
+              activeRowKey={cursorKey}
+              focusCursorMove={focusCursorMove}
+              tabStopKey={tabStopKey}
+              focusedRowKey={focusedRowKey}
+              nothingMatches={nothingMatches}
+              onClearFilter={() =>
+                patchListFilters(repoPath, {
+                  changesSearch: "",
+                  changesKinds: [],
+                })
               }
-              active={active}
-              className="px-2.5"
-              onDismiss={async () => {
-                if (!settings.data) return;
-                await saveSettings.mutateAsync({
-                  ...settings.data,
-                  showSelectionHint: false,
-                });
-              }}
+              onListKeyDown={handleListKeyDown}
+              onListFocus={handleRowFocus}
+              onListFocusIn={trackListFocusIn}
+              onListFocusOut={trackListFocusOut}
+              onListEl={handleListEl}
+              onContextMenuCapture={handleContextMenu}
+              focusTargetKey={focusTargetKey}
+              onCursorScrolled={claimPendingFocus}
+              onFocusTargetLost={dropFocusTarget}
+              renderRow={renderRow}
             />
-
-            <ContextMenu>
-              {/* Keyed on the visit so a new one mints a fresh virtualizer at
-                offset 0, exactly like a fresh open. A persisted instance carries
-                its offset across element swaps: virtual-core writes scrollOffset
-                from the scroll listener, never on re-observe, and derives the
-                range from it unclamped. An uncached switch already remounts this
-                via the empty-state transit; the key covers the cached one. */}
-              <VirtualizedChangeList
-                key={visitKey}
+            <ContextMenuContent className="min-w-64">
+              <ChangesContextMenuItems
+                target={menuTarget}
                 repoPath={repoPath}
-                flatRows={flatRows}
-                hasStaged={stagedEntries.length > 0}
-                entries={status.data?.entries}
-                text={text}
-                activeKinds={activeKinds}
-                viewMode={viewMode}
-                collapsedFolders={collapsedFolders}
-                collapsedSections={collapsedSections}
-                activeRowKey={cursorKey}
-                focusCursorMove={focusCursorMove}
-                tabStopKey={tabStopKey}
-                focusedRowKey={focusedRowKey}
-                nothingMatches={nothingMatches}
-                onClearFilter={() =>
-                  patchListFilters(repoPath, {
-                    changesSearch: "",
-                    changesKinds: [],
-                  })
+                inSelection={
+                  menuTarget?.kind === "row"
+                    ? selectedKeys.has(
+                        keyOf(menuTarget.entry.path, menuTarget.staged),
+                      )
+                    : false
                 }
-                onListKeyDown={handleListKeyDown}
-                onListFocus={handleRowFocus}
-                onListFocusIn={trackListFocusIn}
-                onListFocusOut={trackListFocusOut}
-                onListEl={handleListEl}
-                onContextMenuCapture={handleContextMenu}
-                focusTargetKey={focusTargetKey}
-                onCursorScrolled={claimPendingFocus}
-                onFocusTargetLost={dropFocusTarget}
-                renderRow={renderRow}
+                rowCount={bulk.rowCount}
+                stagedRowCount={bulk.stagedRows.length}
+                unstagedRowCount={bulk.unstagedRows.length}
+                stageableCount={stageableSelected.length}
+                noneStageableLabel={
+                  noneStageableCopy(stageBlocks(bulk.unstagedRows)).menuLabel
+                }
+                pathCount={bulk.pathEntries.length}
+                stashablePathCount={stashablePathCount}
+                untrackedPaths={untrackedPaths}
+                trackedPathCount={bulk.trackedPathEntries.length}
+                discardableCount={selectedDiscard.targets.length}
+                anyConflicted={anyConflicted}
+                folderCounts={folderCounts}
+                actions={{
+                  stageFolder: () => {
+                    if (menuTarget?.kind === "folder")
+                      stageFolderIn(menuTarget.path, menuTarget.repo);
+                  },
+                  unstageFolder: () => {
+                    if (menuTarget?.kind === "folder")
+                      unstageFolderIn(menuTarget.path, menuTarget.repo);
+                  },
+                  discardFolder: () => {
+                    if (
+                      menuTarget?.kind === "folder" &&
+                      menuTarget.section === "unstaged"
+                    )
+                      requestDiscardFolder(menuTarget.path, menuTarget.repo);
+                  },
+                  stashFolder: () => {
+                    if (menuTarget?.kind === "folder")
+                      requestStashFolder(
+                        menuTarget.section,
+                        menuTarget.path,
+                        menuTarget.repo,
+                      );
+                  },
+                  discardAll: () =>
+                    setDiscardScope({ kind: "all", repo: repoPath }),
+                  stashAll: () =>
+                    setStashScope({ kind: "all", repo: repoPath }),
+                  stageSelected: () => void stageSelected(),
+                  unstageSelected: () => void unstageSelected(),
+                  discardSelected: requestDiscardSelected,
+                  stashSelected: requestStashSelected,
+                  ignoreSelected: () => void ignoreSelected(),
+                  untrackSelected: () => void untrackSelected(),
+                  toggle: handleToggle,
+                  resolveWithAi: (path) => startResolveOne(path, repoPath),
+                  discardFile: (entry) => {
+                    // The item is disabled on these; a later route must not
+                    // reach a restore that does nothing or deletes a file.
+                    if (submoduleDiscardBlocked(entry)) return;
+                    setDiscardScope({
+                      kind: "files",
+                      entries: [entry],
+                      repo: repoPath,
+                    });
+                  },
+                  openSubmodule,
+                  stashFile: (entry, staged) => {
+                    // The item is disabled on submodule, embedded-repository
+                    // and reserved-name rows. This refuses the first two; a
+                    // reserved-name row's confirm says it stays out.
+                    if (
+                      submoduleStaysOutOfStash(entry, untrackedPaths) ||
+                      embeddedRepoStaysOutOfStash(entry)
+                    )
+                      return;
+                    setStashScope({
+                      kind: "files",
+                      entries: [entry],
+                      repo: repoPath,
+                      untrackedPaths,
+                      split:
+                        bulkRowTargets(
+                          new Set([keyOf(entry.path, staged)]),
+                          entries,
+                        ).splitPaths.length > 0,
+                    });
+                  },
+                  viewHistory: setHistoryPath,
+                  blame: setBlamePath,
+                  ignore: (pattern, label) => void ignoreOne(pattern, label),
+                  untrack: (pathspec, ignorePattern, label) =>
+                    void untrackOne(pathspec, ignorePattern, label),
+                  aiExclude: (patterns, label) =>
+                    void aiExcludeOne(patterns, label),
+                  aiExcludeSelected: () => void aiExcludeSelected(),
+                }}
               />
-              <ContextMenuContent className="min-w-64">
-                <ChangesContextMenuItems
-                  target={menuTarget}
-                  repoPath={repoPath}
-                  inSelection={
-                    menuTarget?.kind === "row"
-                      ? selectedKeys.has(
-                          keyOf(menuTarget.entry.path, menuTarget.staged),
-                        )
-                      : false
-                  }
-                  rowCount={bulk.rowCount}
-                  stagedRowCount={bulk.stagedRows.length}
-                  unstagedRowCount={bulk.unstagedRows.length}
-                  stageableCount={stageableSelected.length}
-                  noneStageableLabel={
-                    noneStageableCopy(stageBlocks(bulk.unstagedRows)).menuLabel
-                  }
-                  pathCount={bulk.pathEntries.length}
-                  stashablePathCount={stashablePathCount}
-                  untrackedPaths={untrackedPaths}
-                  trackedPathCount={bulk.trackedPathEntries.length}
-                  discardableCount={selectedDiscard.targets.length}
-                  anyConflicted={anyConflicted}
-                  folderCounts={folderCounts}
-                  actions={{
-                    stageFolder: () => {
-                      if (menuTarget?.kind === "folder")
-                        stageFolderIn(menuTarget.path, menuTarget.repo);
-                    },
-                    unstageFolder: () => {
-                      if (menuTarget?.kind === "folder")
-                        unstageFolderIn(menuTarget.path, menuTarget.repo);
-                    },
-                    discardFolder: () => {
-                      if (
-                        menuTarget?.kind === "folder" &&
-                        menuTarget.section === "unstaged"
-                      )
-                        requestDiscardFolder(menuTarget.path, menuTarget.repo);
-                    },
-                    stashFolder: () => {
-                      if (menuTarget?.kind === "folder")
-                        requestStashFolder(
-                          menuTarget.section,
-                          menuTarget.path,
-                          menuTarget.repo,
-                        );
-                    },
-                    discardAll: () =>
-                      setDiscardScope({ kind: "all", repo: repoPath }),
-                    stashAll: () =>
-                      setStashScope({ kind: "all", repo: repoPath }),
-                    stageSelected: () => void stageSelected(),
-                    unstageSelected: () => void unstageSelected(),
-                    discardSelected: requestDiscardSelected,
-                    stashSelected: requestStashSelected,
-                    ignoreSelected: () => void ignoreSelected(),
-                    untrackSelected: () => void untrackSelected(),
-                    toggle: handleToggle,
-                    resolveWithAi: (path) => startResolveOne(path, repoPath),
-                    discardFile: (entry) => {
-                      // The item is disabled on these; a later route must not
-                      // reach a restore that does nothing or deletes a file.
-                      if (submoduleDiscardBlocked(entry)) return;
-                      setDiscardScope({
-                        kind: "files",
-                        entries: [entry],
-                        repo: repoPath,
-                      });
-                    },
-                    openSubmodule,
-                    stashFile: (entry, staged) => {
-                      // The item is disabled on submodule, embedded-repository
-                      // and reserved-name rows. This refuses the first two; a
-                      // reserved-name row's confirm says it stays out.
-                      if (
-                        submoduleStaysOutOfStash(entry, untrackedPaths) ||
-                        embeddedRepoStaysOutOfStash(entry)
-                      )
-                        return;
-                      setStashScope({
-                        kind: "files",
-                        entries: [entry],
-                        repo: repoPath,
-                        untrackedPaths,
-                        split:
-                          bulkRowTargets(
-                            new Set([keyOf(entry.path, staged)]),
-                            entries,
-                          ).splitPaths.length > 0,
-                      });
-                    },
-                    viewHistory: setHistoryPath,
-                    blame: setBlamePath,
-                    ignore: (pattern, label) => void ignoreOne(pattern, label),
-                    untrack: (pathspec, ignorePattern, label) =>
-                      void untrackOne(pathspec, ignorePattern, label),
-                    aiExclude: (patterns, label) =>
-                      void aiExcludeOne(patterns, label),
-                    aiExcludeSelected: () => void aiExcludeSelected(),
-                  }}
-                />
-              </ContextMenuContent>
-            </ContextMenu>
-          </>
+            </ContextMenuContent>
+          </ContextMenu>
         )}
 
         {(stashCount.data ?? 0) > 0 && (

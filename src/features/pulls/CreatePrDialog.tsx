@@ -204,7 +204,10 @@ import {
 import { ReviewerNotesField } from "./ReviewerNotesField";
 import { ReviewersPopover } from "./ReviewersPopover";
 import { useLandStrandedFocus } from "./use-land-stranded-focus";
-import { useBranchPickerOptions } from "./useBranchPickerOptions";
+import {
+  BRANCH_PICKER_CLASS,
+  useBranchPickerOptions,
+} from "./useBranchPickerOptions";
 import { useGeneratePrDescription } from "./useGeneratePrDescription";
 import {
   composeBodyWithJiraRefs,
@@ -212,12 +215,6 @@ import {
   useJiraMentionChips,
   useLinkedIssueChips,
 } from "./useLinkedIssueChips";
-
-/** Each picker may take half the row and gives back what it doesn't need. The
- *  vendored trigger's flex line-clamp cuts a name without an ellipsis, so the
- *  value is a truncating block. */
-const BRANCH_PICKER_CLASS =
-  "min-w-0 max-w-max flex-1 **:data-[slot=select-value]:block! **:data-[slot=select-value]:truncate";
 
 /** No picks, no removals. Shared safely: `toggleLabelSets` never mutates. */
 const NO_LABEL_EDITS: {

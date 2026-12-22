@@ -83,6 +83,18 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
 const REPO = "C:\\repos\\harborwatchtowers";
 const LONG_NAME = "harborwatchtowers";
 const LONG_BRANCH = "feature/narrowing";
+const CJK = "港口监视塔楼";
+const EMOJI = "🚀";
+/** A gear and the invisible selector that draws it as an emoji. */
+const GEAR = String.fromCodePoint(0x2699, 0xfe0f);
+/** Three emoji joined into one. */
+const FAMILY = String.fromCodePoint(0x1f468, 0x200d, 0x1f469, 0x200d, 0x1f467);
+/** The copyright and registered signs, drawn as text. */
+const SIGNS = String.fromCodePoint(0xa9, 0xae);
+/** Hangul syllables split into their letters, as macOS hands them over. */
+const hangul = (count: number) => "감시탑항구".slice(0, count).normalize("NFD");
+/** Six letters in eight code points, as macOS hands over a folder's name. */
+const DECOMPOSED = "écolés".normalize("NFD");
 
 Element.prototype.scrollIntoView ??= () => undefined;
 const CLIENT_SIZE = { clientWidth: 800, clientHeight: 600 } as const;
@@ -238,6 +250,17 @@ describe("the repo switcher in a compact header", () => {
     ["30 letters", "h".repeat(30), null, true],
     ["a short name over a 7-character worktree", "abc", "feature", false],
     ["a short name over an 8-character worktree", "abc", "features", true],
+    ["4 CJK characters", CJK.slice(0, 4), null, false],
+    ["5 CJK characters", CJK.slice(0, 5), null, true],
+    ["4 emoji", EMOJI.repeat(4), null, true],
+    ["an emoji with a selector and 4 letters", `${GEAR}docs`, null, false],
+    ["a joined family emoji", FAMILY, null, false],
+    ["3 letters and 2 text signs", `app${SIGNS}`, null, false],
+    ["4 Hangul syllables, decomposed", hangul(4), null, false],
+    ["5 Hangul syllables, decomposed", hangul(5), null, true],
+    ["6 letters, decomposed", DECOMPOSED, null, false],
+    ["a 4-character CJK worktree", "abc", CJK.slice(0, 4), false],
+    ["a 5-character CJK worktree", "abc", CJK.slice(0, 5), true],
   ])("%s: the floor never pads (%s, %s)", (_, name, folder, shrinks) => {
     if (folder === null) renderSwitchers({ name });
     else renderSwitchers({ name: folder, path: linkWorktree(name, folder) });
@@ -318,12 +341,31 @@ describe("the branch label's wrapper gives up width first", () => {
     expect(wrapper).not.toHaveClass("shrink-20");
   });
 
-  it("a 4-character branch never shrinks", async () => {
-    head = headOn("main");
+  it.each([
+    ["4 letters", "main"],
+    ["9 letters", "narrowing"],
+    ["5 CJK characters", CJK.slice(0, 5)],
+  ])("%s never shrink", async (_, name) => {
+    head = headOn(name);
     renderSwitchers();
-    const button = await screen.findByRole("button", { name: /^main/ });
+    const button = await screen.findByRole("button", {
+      name: new RegExp(`^${name}`),
+    });
     const wrapper = button.parentElement as HTMLElement;
     expect(wrapper).toHaveClass("shrink-0");
     for (const c of [...LONG, "shrink-20"]) expect(wrapper).not.toHaveClass(c);
+  });
+
+  it.each([
+    ["10 letters", "narrowings"],
+    ["6 CJK characters", CJK],
+  ])("%s shrink", async (_, name) => {
+    head = headOn(name);
+    renderSwitchers();
+    const button = await screen.findByRole("button", {
+      name: new RegExp(`^${name}`),
+    });
+    expect(button.parentElement).toHaveClass(...LONG);
+    expect(button.parentElement).not.toHaveClass("shrink-0");
   });
 });

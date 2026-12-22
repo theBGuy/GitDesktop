@@ -160,6 +160,7 @@ import type {
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
 import { secondaryClickLabel } from "@/lib/hotkeys/binding";
 import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { letterWidth } from "@/lib/letter-width";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import {
   OFFLINE_ITEM_REASON,
@@ -5194,10 +5195,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
               // Wide header: the badges (shrink-20) outpace this label (shrink-4).
               // Compact: this label gives up width first, to 9 text-xs `ch`,
               // before the repo name (weight 1); shrink is proportional, so the
-              // huge weight rounds the name's share to nothing. A label of 9
-              // characters or fewer never shrinks, so the floor can't pad it.
+              // huge weight rounds the name's share to nothing. A label no
+              // wider than nine letters never shrinks, so the floor can't pad it.
               wrapperClassName={
-                currentLabel.length > 9
+                letterWidth(currentLabel) > 9
                   ? "min-w-[calc(9ch+3.125rem)] shrink-[100000] text-xs @4xl/repo-header:shrink-4"
                   : "shrink-0"
               }

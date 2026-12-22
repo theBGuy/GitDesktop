@@ -179,6 +179,26 @@ describe("the Help and settings menu", () => {
     },
   );
 
+  // jsdom lays nothing out: these pin the classes that size the popup to its
+  // widest row, in place of the vendored anchor width.
+  it.each([
+    ["no update", undefined, "min-w-56", "min-w-72"],
+    ["an update", { version: "9.9.9" }, "min-w-72", "min-w-56"],
+  ])(
+    "%s: the popup takes a long shortcut's width",
+    async (_, data, floor, otherFloor) => {
+      update.data = data;
+      const binding = "mod+shift+pagedown";
+      const m = mount({ "show-help": binding });
+      await m.user.click(m.menuButton);
+      const menu = await screen.findByRole("menu");
+      expect(within(rows()[0]).getByText(formatBinding(binding))).toBeTruthy();
+      expect(menu).toHaveClass("w-auto", "max-w-(--available-width)", floor);
+      expect(menu).not.toHaveClass("w-(--anchor-width)");
+      expect(menu).not.toHaveClass(otherFloor);
+    },
+  );
+
   it.each([
     ["User guide", "{Enter}", "help"],
     ["Settings", "{ArrowDown}{Enter}", "settings"],

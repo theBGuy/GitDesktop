@@ -333,6 +333,9 @@ same chord, and that action then reads as Unbound, a reset included.
 
 **Mod-key display.** Shortcut hints render via `isMac` / `formatBinding` from
 `@/lib/hotkeys/binding` — never a literal ⌘ or "Ctrl+"; only labels branch.
+A dropdown menu that shows a shortcut takes `w-auto max-w-(--available-width)`
+beside its `min-w-*`: the vendored popup pins its width to the trigger and
+clips, and a rebound shortcut can be long.
 
 **Key-dispatch guards are shared, never re-derived:** `hasModifier`,
 `isTypeaheadTarget`, `isTypeaheadKey`, and `isEditableTarget` / `firesInEditable`
@@ -379,6 +382,9 @@ chords).
   an item-level handler is dead once the row span self-bounds (the
   `select-item-clip-title` guard fails on both); the closed field takes
   `onMouseEnter={clipTitleFromText}` on its `SelectValue`.
+- A width class picked from a label's length (the header's repository and branch
+  names) reads `letterWidth` (`src/lib/letter-width.ts`), never `.length`: a CJK
+  character or an emoji is wider than a letter of the app's mono font.
 - File/directory paths middle-truncate through `PathText`
   (`src/components/path-text.tsx`) — head context and the filename both
   survive. It owns its only-when-clipped tooltip (allowlisted in
@@ -474,7 +480,8 @@ chords).
   and the vendored `src/components/ui/`. A one-time tip about selecting several
   rows is `SelectionHint` (`src/components/selection-hint.tsx`), which folds to
   one line with a More popover under 22rem of its own width; its loading
-  reservation is `SelectionHintReserve`.
+  reservation is `SelectionHintReserve`. Render it outside any branch the list
+  swaps for an empty state, since its focus sink has to outlive the strip.
 - A conversation surface's own actions sit before the submit button via
   `CommentComposer`'s `leadingActions` slot when submit is the row's last
   action (the issue views); a surface whose right-slot action is itself a

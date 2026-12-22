@@ -39,6 +39,7 @@ import {
   gitWorkingLineStats,
   repoOriginPath,
 } from "@/lib/git/api";
+import { repoKeys } from "@/lib/git/queries";
 import type {
   BoardItem,
   BoardItems,
@@ -233,9 +234,10 @@ function renderWith(panel: ReactNode) {
     defaultOptions: { queries: { retry: false } },
   });
   client.setQueryData(settingsKeys.settings, stored);
-  return render(
+  const view = render(
     <QueryClientProvider client={client}>{panel}</QueryClientProvider>,
   );
+  return { ...view, client };
 }
 
 const MOD = formatBinding("mod");
@@ -281,6 +283,59 @@ describe("the Changes list's selection hint", () => {
     expect(document.activeElement).toHaveClass("sr-only");
     expect(document.activeElement).toHaveAttribute("tabindex", "-1");
   });
+
+  it.each([
+    {
+      from: "More's popup",
+      focus: async (user: ReturnType<typeof userEvent.setup>) => {
+        await user.click(
+          screen.getByRole("button", {
+            name: "More about selecting several files",
+          }),
+        );
+        const popup = await screen.findByRole("dialog");
+        await waitFor(() =>
+          expect(popup.contains(document.activeElement)).toBe(true),
+        );
+      },
+    },
+    {
+      from: "the dismiss button",
+      focus: async () => act(() => dismiss()?.focus()),
+    },
+  ])(
+    "lands focus from $from on its sink when a refresh empties the list",
+    async ({ focus }) => {
+      entries = [changed("a.ts"), changed("b.ts")];
+      const { client, container } = renderChanges();
+      await screen.findByText(sentence("file"));
+      const user = userEvent.setup();
+      await focus(user);
+      const held = document.activeElement;
+      expect(held).not.toBe(document.body);
+
+      entries = [];
+      await act(() =>
+        client.invalidateQueries({ queryKey: repoKeys.status(REPO) }),
+      );
+      const title = await screen.findByText("No local changes");
+      expect(held?.isConnected).toBe(false);
+      expect(dismiss()).toBeNull();
+      const sink = container.querySelector(
+        '[class~="@container/selection-hint"] > span.sr-only[tabindex="-1"]',
+      );
+      expect(sink).not.toBeNull();
+      expect(document.activeElement).toBe(sink);
+      expect(sink?.parentElement?.textContent).toBe("");
+      expect(strips(container)).toHaveLength(0);
+
+      await user.tab();
+      const empty = title.closest<HTMLElement>("[data-slot=empty]");
+      expect(
+        within(empty as HTMLElement).getAllByRole("button")[0],
+      ).toHaveFocus();
+    },
+  );
 });
 
 describe("the Projects board's selection hint", () => {
