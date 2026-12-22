@@ -1020,6 +1020,16 @@ empty space): a scroller inside a popup carries `relative`, and every
 allowlist row with its reason. A clipped root cuts the viewport's outset focus
 ring (WebKit has no `overflow-clip-margin`), so RepoList draws an inset outline;
 the ratchet is `scripts/popup-scroller-containment.test.mjs`.
+A control folded away at a container or media breakpoint stays in flow: never
+switch a flex child between `absolute` and `static` there. WebKit on macOS
+(measured on Safari 18.3) keeps the flex parent at its old content width when the
+child returns, so its siblings run off the edge; Chromium and WebKitGTK 2.54.3
+lay it out right, so look at a new fold on a Mac before merging. Fold it to zero
+size and take back the row's gap (`invisible -me-1.5 flex size-0 overflow-hidden`
+in a `gap-1.5` row), then undo each at the breakpoint; the diff header's language
+picker (`DiffSurface.tsx`) is the reference, and `expectStaysInFlow`
+(`src/test/narrow-layout.ts`) pins a wrapper. A button label that folds to
+`sr-only` beside a short visible copy is fine: it passed the same Safari test.
 
 **State & rendering gotchas.**
 - `<Activity>`-hidden subtrees still render but hold no query observers, so

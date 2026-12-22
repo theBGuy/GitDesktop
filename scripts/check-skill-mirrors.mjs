@@ -88,6 +88,10 @@ export const SINGLE_TREE = new Map([
     "logo-creator",
     "gitignored local junction mount (.gitignore), present only on a machine that mounts it",
   ],
+  [
+    "site-desk",
+    "Claude-only site skill, junction-mounted from the owner's skills repo",
+  ],
 ]);
 
 /**
@@ -97,7 +101,11 @@ export const SINGLE_TREE = new Map([
  * would train readers to ignore the one line that reports a genuinely stale
  * declaration. Every name here must also be a SINGLE_TREE key (pinned by test).
  */
-export const EXPECTED_ABSENT = new Set(["delegate", "logo-creator"]);
+export const EXPECTED_ABSENT = new Set([
+  "delegate",
+  "logo-creator",
+  "site-desk",
+]);
 
 /**
  * Extensions compared as text; everything else is compared by content hash.
