@@ -393,6 +393,18 @@ function CheckRow({
       : undefined
     : undefined;
 
+  const name = (
+    <span
+      className={cn(
+        "min-w-0 flex-1 truncate font-medium",
+        requiredAttention && "@max-[28rem]/checks-list:flex-none",
+      )}
+      onMouseEnter={clipTitle(check.name)}
+    >
+      {check.name}
+    </span>
+  );
+
   // The row's shared inner content — inside a focusable button for interactive
   // rows, a plain div for a URL-less check.
   const inner = (
@@ -413,22 +425,25 @@ function CheckRow({
       >
         <Icon className={cn("size-3.5", tone)} weight="fill" aria-hidden />
       </span>
-      <span
-        className="min-w-0 flex-1 truncate font-medium"
-        onMouseEnter={clipTitle(check.name)}
-      >
-        {check.name}
-      </span>
-      {requiredAttention && (
-        // Visible text, not a tone: the row keeps its muted cancelled glyph, and
-        // this word is what says the merge is still waiting on the check.
-        <span className="shrink-0 text-muted-foreground">· required</span>
+      {requiredAttention ? (
+        // In a narrow list the word stacks under the name, which it would
+        // otherwise squeeze to nothing.
+        <span className="flex min-w-0 flex-1 items-center gap-2 @max-[28rem]/checks-list:flex-col @max-[28rem]/checks-list:items-stretch @max-[28rem]/checks-list:gap-0">
+          {name}
+          {/* Visible text, not a tone: the row keeps its muted cancelled glyph,
+              and this word is what says the merge is still waiting on the check. */}
+          <span className="shrink-0 text-muted-foreground">· required</span>
+        </span>
+      ) : (
+        name
       )}
       {stepPeek !== undefined && (
         // The running check's current step, after the name — muted + truncated so
         // a long step name can't push the row wide (name keeps its flex share).
+        // In a narrow list it collapses in flow, so the row's accessible name
+        // keeps it.
         <span
-          className="min-w-0 max-w-[45%] shrink truncate text-muted-foreground"
+          className="min-w-0 max-w-[45%] shrink truncate text-muted-foreground @max-[28rem]/checks-list:-me-2 @max-[28rem]/checks-list:size-0"
           onMouseEnter={clipTitle(stepPeek)}
         >
           · {stepPeek}
@@ -445,7 +460,8 @@ function CheckRow({
 
   return (
     <div className="border-b last:border-b-0">
-      <div className="flex items-center hover:bg-muted/60">
+      {/* `relative` holds the trailing buttons' sr-only text inside the row. */}
+      <div className="relative flex items-center hover:bg-muted/60">
         {isActionsCheck ? (
           // The whole header is the disclosure (mirrors RunDetailView's JobRow):
           // Enter/Space or click toggles the inline log; arrow-nav focuses it.
@@ -488,8 +504,8 @@ function CheckRow({
           <DisabledReasonButton
             variant="ghost"
             size="xs"
-            wrapperClassName="mr-2"
-            className="text-muted-foreground"
+            wrapperClassName="mr-2 @max-[28rem]/checks-list:mr-1"
+            className="text-muted-foreground @max-[28rem]/checks-list:pr-1.5"
             disabled={jobRerunBusy || jobRerunDisabled}
             reason={jobRerunReason}
             title={jobRerun.title}
@@ -503,7 +519,9 @@ function CheckRow({
             ) : (
               <ArrowClockwiseIcon data-icon="inline-start" />
             )}
-            {jobRerun.compactLabel}
+            <span className="@max-[28rem]/checks-list:sr-only">
+              {jobRerun.compactLabel}
+            </span>
           </DisabledReasonButton>
         )}
         {isActionsCheck && check.detailsUrl && (
@@ -513,10 +531,12 @@ function CheckRow({
               check.detailsUrl && openExternalUrl(check.detailsUrl)
             }
             title="Open the full run"
-            className="mr-2 inline-flex shrink-0 cursor-pointer items-center gap-1 text-[11px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            className="mr-2 inline-flex shrink-0 cursor-pointer items-center gap-1 text-[11px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline @max-[28rem]/checks-list:mr-1 @max-[28rem]/checks-list:size-6 @max-[28rem]/checks-list:justify-center"
           >
             <ArrowSquareOutIcon className="size-3" />
-            Open full run
+            <span className="@max-[28rem]/checks-list:sr-only">
+              Open full run
+            </span>
           </button>
         )}
       </div>
@@ -1489,14 +1509,15 @@ export function ChecksRollup({
               type="button"
               onClick={() => setOpen((v) => !v)}
               aria-expanded={open}
-              className="flex cursor-pointer items-center gap-2 text-muted-foreground hover:text-foreground"
+              className="flex min-w-0 cursor-pointer items-start gap-2 text-left text-muted-foreground hover:text-foreground"
             >
+              {/* The margin centres the caret on the first line of counts. */}
               {open ? (
-                <CaretDownIcon className="size-3 shrink-0" />
+                <CaretDownIcon className="mt-[calc((1lh-0.75rem)/2)] size-3 shrink-0" />
               ) : (
-                <CaretRightIcon className="size-3 shrink-0" />
+                <CaretRightIcon className="mt-[calc((1lh-0.75rem)/2)] size-3 shrink-0" />
               )}
-              <span className="flex items-center gap-x-2.5">
+              <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
                 {summary.map((s, i) => (
                   <span key={s.key} className="flex items-center gap-x-2.5">
                     {i > 0 && (
@@ -1504,7 +1525,12 @@ export function ChecksRollup({
                         ·
                       </span>
                     )}
-                    <span className={cn("flex items-center gap-1", s.tone)}>
+                    <span
+                      className={cn(
+                        "flex items-center gap-1 whitespace-nowrap",
+                        s.tone,
+                      )}
+                    >
                       <s.Icon
                         className="size-3 shrink-0"
                         weight="fill"
@@ -1558,7 +1584,7 @@ export function ChecksRollup({
           </div>
           {open && (
             <div
-              className="mt-1.5 max-h-64 overflow-y-auto border"
+              className="@container/checks-list mt-1.5 max-h-64 overflow-y-auto border"
               onKeyDown={onKeyDown}
             >
               {sorted.map((c, i) => {

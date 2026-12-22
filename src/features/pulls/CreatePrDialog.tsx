@@ -204,7 +204,10 @@ import {
 import { ReviewerNotesField } from "./ReviewerNotesField";
 import { ReviewersPopover } from "./ReviewersPopover";
 import { useLandStrandedFocus } from "./use-land-stranded-focus";
-import { useBranchPickerOptions } from "./useBranchPickerOptions";
+import {
+  BRANCH_PICKER_CLASS,
+  useBranchPickerOptions,
+} from "./useBranchPickerOptions";
 import { useGeneratePrDescription } from "./useGeneratePrDescription";
 import {
   composeBodyWithJiraRefs,
@@ -1922,7 +1925,7 @@ export function CreatePrDialog({
               )}
 
             <div className="flex items-end gap-2">
-              <div className="min-w-0 flex-initial" ref={attachHeadPicker}>
+              <div className={BRANCH_PICKER_CLASS} ref={attachHeadPicker}>
                 <form.AppField name="head">
                   {(field) => (
                     <field.SelectField
@@ -1940,7 +1943,7 @@ export function CreatePrDialog({
               <span className="shrink-0 pb-2 text-xs text-muted-foreground">
                 into
               </span>
-              <div className="min-w-0 flex-initial" ref={attachBasePicker}>
+              <div className={BRANCH_PICKER_CLASS} ref={attachBasePicker}>
                 <form.AppField name="base">
                   {(field) => (
                     <field.SelectField

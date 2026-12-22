@@ -23,6 +23,11 @@ import {
  *  only has to keep the first paint's scrollbar honest. */
 const CARD_ESTIMATE = 74;
 
+/** A column's width, shared with the loading skeleton so the real columns land
+ *  in its place. Capped at the board, so a narrow one never cuts the header's
+ *  card count. */
+export const BOARD_COLUMN_WIDTH_CLASS = "w-76 max-w-full shrink-0";
+
 /**
  * One board column: its header and a virtualized list of its cards.
  *
@@ -218,7 +223,8 @@ export const BoardColumn = memo(function BoardColumn({
       data-column-index={columnIndex}
       data-board-drop-target={drag.tinted ? "" : undefined}
       className={cn(
-        "flex w-76 shrink-0 flex-col border bg-muted/20",
+        BOARD_COLUMN_WIDTH_CLASS,
+        "flex flex-col border bg-muted/20",
         BOARD_DROP_TARGET_MOTION.className,
         drag.tinted && BOARD_DROP_TARGET_CLASS,
       )}

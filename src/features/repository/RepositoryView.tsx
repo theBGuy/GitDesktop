@@ -820,7 +820,7 @@ export function RepositoryView() {
                         }
                         value={tab}
                         title={running ? TASK_RUNNING_TITLE : undefined}
-                        className="min-w-0 flex-1"
+                        className="min-w-0 flex-1 px-0.5"
                       >
                         {running && ROW_TASK_DOT}
                         <span

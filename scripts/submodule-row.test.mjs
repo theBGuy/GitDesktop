@@ -679,7 +679,7 @@ test("negative controls: each wiring pin goes red", () => {
       "      repoPath,\n      openSubmodule,\n    );",
       "      repoPath,\n      async () => false,\n    );",
     ],
-    ["                    openSubmodule,\n", ""],
+    ["                  openSubmodule,\n", ""],
     ["    if (staged && left !== null) toast.info(left);\n", ""],
     [
       "const left = submodulesLeftUnstagedCopy(listed);",

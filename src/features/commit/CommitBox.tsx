@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import { clipTitleFromText } from "@/lib/clip-title";
 import { formatBinding } from "@/lib/hotkeys/binding";
 import { useEffectiveBindings } from "@/lib/hotkeys/hotkeys";
 import { ACTIONS } from "@/lib/hotkeys/registry";
@@ -216,7 +217,15 @@ export function CommitBox({ repoPath }: { repoPath: string }) {
           onClick={doCommit}
         >
           {committing && <Spinner data-icon="inline-start" />}
-          <span className="truncate">{commitLabel}</span>
+          {/* Keyed on the label: the hover title is set imperatively, so a
+              reused span would keep the previous label's tooltip. */}
+          <span
+            key={commitLabel}
+            className="truncate"
+            onMouseEnter={clipTitleFromText}
+          >
+            {commitLabel}
+          </span>
         </DisabledReasonButton>
       </div>
     </div>

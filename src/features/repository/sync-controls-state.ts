@@ -705,7 +705,7 @@ export function deriveSyncControls(input: SyncControlsInput) {
     mismatch,
     mismatchMenu,
     /** Accessible names: the description, else the bare visible label — never
-     *  the button's CONTENT, whose text label is hidden below `md`. */
+     *  the button's CONTENT, whose text label a narrow header hides. */
     pullName: pullDescription ?? "Pull",
     pushName: pushDescription ?? pushLabel,
     fetch: fetchHold,

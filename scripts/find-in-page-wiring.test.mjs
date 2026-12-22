@@ -458,7 +458,7 @@ test("control: the Changes filter input without the find handler fails", {
   const file = "src/features/repository/ChangesPanel.tsx";
   const text = replaceCount(
     readSource(file),
-    "                onKeyDown={findFromFilter}\n",
+    "              onKeyDown={findFromFilter}\n",
     "",
   );
   assert.throws(

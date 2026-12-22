@@ -272,10 +272,15 @@ function TabCell({
       >
         {busy && <Spinner className="size-3 shrink-0" aria-hidden />}
         {/* Keyed by identity: clipTitle sets `title` on the node, so a cell
-            re-pointed to another repository must not keep the old one's. */}
+            re-pointed to another repository must not keep the old one's.
+            Beside a suffix the two share the free width evenly, and what one
+            doesn't need goes to the other. */}
         <span
           key={view.identity}
-          className="min-w-0 flex-1 truncate"
+          className={cn(
+            "min-w-0 flex-1 truncate",
+            view.suffix !== null && "max-w-max",
+          )}
           onMouseEnter={clipTitle(view.name)}
         >
           {view.name}
@@ -288,7 +293,7 @@ function TabCell({
             {" "}
             <span
               key={view.identity}
-              className="max-w-16 min-w-0 truncate font-normal text-muted-foreground"
+              className="ml-auto min-w-0 max-w-max flex-1 truncate font-normal text-muted-foreground"
               onMouseEnter={clipTitle(view.suffix)}
             >
               {view.suffix}

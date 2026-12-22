@@ -46,5 +46,7 @@ describe("the board column's drop-target tint", () => {
       "motion-reduce:transition-none",
     ]);
     expect(section.style.transitionDuration).toBe(`${TINT_FADE_MS}ms`);
+    // Never wider than the board it scrolls in.
+    expect(section).toHaveClass("w-76", "max-w-full", "shrink-0");
   });
 });

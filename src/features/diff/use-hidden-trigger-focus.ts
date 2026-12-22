@@ -7,8 +7,8 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 
-/** The popup the wrapper's trigger names in `aria-controls` (Base UI's
- *  PopoverTrigger), which it carries only while the popup is open. */
+/** The popup the wrapper's trigger names in `aria-controls` (Base UI's popover
+ *  and menu triggers), which it carries only while the popup is open. */
 function popupOf(wrap: HTMLElement): HTMLElement | null {
   const id = wrap
     .querySelector("[aria-controls]")
@@ -105,15 +105,20 @@ function landLostFocusNextFrame(
  * margin taking back any flex gap: a query that also moved it out of flow left
  * WebKit on macOS laying its parent out at the old width once it returned.
  *
- * Attach `wrapRef` to that wrapper and `controlsRef` to a `tabIndex={-1}`
- * neighbour that survives; pass the popover's controlled `open` and a
- * `close` that sets it false. The layout follows the pane's width alone, so a
- * resize that hides the wrapper (seen by a ResizeObserver on it, as its box
- * collapses) closes the popover right then and lands focus on `controlsRef`
- * when focus was in the wrapper or the popup and is now lost. Engines differ
- * when a focused node is hidden: focus may stay on it with no event, or blur
- * to `<body>` with a focusout whose `relatedTarget` is null; a focusout to
- * nowhere counts as leaving only while the wrapper is still shown.
+ * Attach `wrapRef` to that wrapper and `controlsRef` to a focusable neighbour
+ * that survives: a `tabIndex={-1}` landing spot, or the control that takes the
+ * hidden one's place. Pass the popup's controlled `open` and a `close` that
+ * sets it false; a wrapper with no popup passes a constant false. The layout
+ * follows the pane's width alone, so a resize that hides the wrapper (seen by a
+ * ResizeObserver on it, as its box collapses) closes the popup right then and
+ * lands focus on `controlsRef` when focus was in the wrapper or the popup and
+ * is now lost. Engines differ when a focused node is hidden: focus may stay on
+ * it with no event, or blur to `<body>` with a focusout whose `relatedTarget`
+ * is null; a focusout to nowhere counts as leaving only while the wrapper is
+ * still shown. A resize that finds the popup still fading out of an earlier
+ * close lands lost focus a frame later wherever it was before (an outside press
+ * drops it to `<body>`), since Base UI returns focus from a popup its trigger
+ * opened to that trigger, now hidden.
  *
  * Call `returnFocusIfTriggerHidden` from the close arm of `onOpenChange` too:
  * a close while the trigger is hidden sends Base UI's focus-return to a node
@@ -197,7 +202,9 @@ export function useHiddenTriggerFocus({
         markSkipExit(popup);
         skippedExitRef.current = popup;
       }
-      if (isOpen && here) landLostFocusNextFrame(wrap, controlsRef, popup);
+      const returnOwed = !isOpen && !here && popup !== null;
+      if ((isOpen && here) || returnOwed)
+        landLostFocusNextFrame(wrap, controlsRef, popup);
       if (here && focusLost(wrap, landing, popup)) landing?.focus();
     });
     observer.observe(wrap);

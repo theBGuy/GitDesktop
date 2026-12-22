@@ -290,6 +290,14 @@ function cacheTransitions(client: QueryClient) {
     [{ id: "31", toStatusName: "Done", toStatusCategory: "done" }],
   );
 }
+const OTHER_SITE = "other.atlassian.net";
+/** Links the repository to a site and waits for that site's reads. */
+async function linkTo(client: QueryClient, siteHost: string) {
+  await act(async () =>
+    client.setQueryData(["jira-link", REPO], { ...LINK, siteHost }),
+  );
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+}
 async function openStatusMenu(user: ReturnType<typeof userEvent.setup>) {
   await user.click(statusMenu());
   return screen.findByRole("menuitem", { name: "Done" });
@@ -524,24 +532,51 @@ describe("a control already open when the switch starts", () => {
     await expectFreshPickOnB(user);
   });
 
-  // Control: leave the site out of the menu's identity; red: the menu's close.
+  // Control: leave the site out of `issueIdentity`; red: the menu's close.
   it("the status menu closes when the repository is linked to another Jira site", async () => {
     const { client, user } = await mountView();
-    const site = "other.atlassian.net";
-    const linkTo = async (siteHost: string) => {
-      await act(async () =>
-        client.setQueryData(["jira-link", REPO], { ...LINK, siteHost }),
-      );
-      await waitFor(() => expect(client.isFetching()).toBe(0));
-    };
     // Visited once, the other site's reads are cached and paint at once.
-    await linkTo(site);
-    await linkTo(SITE);
+    await linkTo(client, OTHER_SITE);
+    await linkTo(client, SITE);
     const trigger = statusMenu();
     await openStatusMenu(user);
-    await linkTo(site);
+    await linkTo(client, OTHER_SITE);
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     expect(statusMenu(), "the menu's owner stayed mounted").toBe(trigger);
+    await expectNoWrite();
+  });
+
+  // Control: leave the site out of `issueIdentity`; red: the empty box.
+  it("a comment draft stays with its site when the repository is linked to another", async () => {
+    vi.mocked(jiraPermissions).mockResolvedValue({
+      addComments: true,
+      editIssues: true,
+    } as JiraPermissions);
+    const { client, user } = await mountPaintedB();
+    await linkTo(client, OTHER_SITE);
+    await linkTo(client, SITE);
+    const box = () => screen.getByRole("textbox", { name: "Leave a comment" });
+    await user.type(box(), "For the first site");
+    await linkTo(client, OTHER_SITE);
+    expect(box()).toHaveValue("");
+    await linkTo(client, SITE);
+    expect(box()).toHaveValue("For the first site");
+  });
+
+  // Control: leave the site out of `shownIdentity`; red: the editor's absence.
+  it("a comment edit closes when the repository is linked to a site with the same issue key and comment id", async () => {
+    const { client, user } = await mountPaintedB();
+    await linkTo(client, OTHER_SITE);
+    await linkTo(client, SITE);
+    await user.click(button("Comment actions"));
+    await user.click(await screen.findByRole("menuitem", { name: "Edit" }));
+    const editor = () =>
+      screen.queryByRole("textbox", { name: "Edit comment" });
+    await waitFor(() => expect(editor()).not.toBeNull());
+    await user.type(editor() as HTMLElement, " revised");
+    await linkTo(client, OTHER_SITE);
+    expect(editor()).toBeNull();
+    expect(screen.getByText("A comment")).toBeInTheDocument();
     await expectNoWrite();
   });
 
@@ -834,7 +869,95 @@ describe("focus on Log", () => {
   });
 });
 
+describe("an input method's keys in the other rail fields", () => {
+  it("the label field adds nothing and keeps focus until a plain Enter", async () => {
+    const { user } = mountRail();
+    await user.click(labels());
+    const box = await screen.findByRole("textbox", {
+      name: "Filter or add a label",
+    });
+    await user.type(box, "fresh");
+    const added = () => screen.queryByRole("checkbox", { name: "fresh" });
+    for (const composing of [{ isComposing: true }, { keyCode: 229 }]) {
+      expect(fireEvent.keyDown(box, { key: "Enter", ...composing })).toBe(true);
+      expect(added()).toBeNull();
+      expect(box).toHaveValue("fresh");
+    }
+    expect(
+      fireEvent.keyDown(box, { key: "ArrowDown", isComposing: true }),
+    ).toBe(true);
+    expect(box).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(added()).toHaveAttribute("aria-checked", "true");
+    expect(box).toHaveValue("");
+  });
+
+  it("the estimate field keeps focus and writes nothing until a plain Enter", async () => {
+    const { user } = mountRail();
+    const estimate = field("Set original estimate");
+    await user.clear(estimate);
+    await user.type(estimate, "3d");
+    for (const composing of [{ isComposing: true }, { keyCode: 229 }]) {
+      fireEvent.keyDown(estimate, { key: "Enter", ...composing });
+      expect(estimate).toHaveFocus();
+    }
+    await expectNoWrite();
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(jiraIssueSetOriginalEstimate).toHaveBeenCalledWith(
+        SITE,
+        "PROJ-2",
+        "3d",
+      ),
+    );
+  });
+});
+
+describe("a held Enter in the other rail fields", () => {
+  it("adds no label", async () => {
+    const { user } = mountRail();
+    await user.click(labels());
+    const box = await screen.findByRole("textbox", {
+      name: "Filter or add a label",
+    });
+    await user.type(box, "fresh");
+    expect(fireEvent.keyDown(box, { key: "Enter", repeat: true })).toBe(false);
+    expect(screen.queryByRole("checkbox", { name: "fresh" })).toBeNull();
+    expect(box).toHaveValue("fresh");
+  });
+
+  it("leaves the estimate field focused and unsaved", async () => {
+    const { user } = mountRail();
+    const estimate = field("Set original estimate");
+    await user.clear(estimate);
+    await user.type(estimate, "3d");
+    fireEvent.keyDown(estimate, { key: "Enter", repeat: true });
+    expect(estimate).toHaveFocus();
+    await expectNoWrite();
+  });
+});
+
 describe("focus in the log-work fields", () => {
+  it.each([
+    ["Log work", "composing", { isComposing: true }],
+    ["Log work", "keyCode 229", { keyCode: 229 }],
+    ["Worklog note", "composing", { isComposing: true }],
+    ["Worklog note", "keyCode 229", { keyCode: 229 }],
+  ])(
+    "an input method's Enter in %s (%s) sends nothing and is left alone",
+    async (name, _, composing) => {
+      const { user } = mountRail();
+      await user.type(field("Log work"), "1h");
+      expect(
+        fireEvent.keyDown(field(name), { key: "Enter", ...composing }),
+      ).toBe(true);
+      await expectNoWrite();
+      await user.click(field(name));
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(jiraWorklogAdd).toHaveBeenCalledTimes(1));
+    },
+  );
+
   // Control: `disabled` in place of `readOnly` on the field; red: the native
   // disable, which drops focus to <body> in a browser.
   it.each(["Log work", "Worklog note"])(
@@ -861,10 +984,90 @@ describe("focus in the log-work fields", () => {
       expect(jiraWorklogAdd).toHaveBeenCalledTimes(1);
     },
   );
+
+  // Control: drop `!e.repeat` from that field's handler; red: the call count
+  // after the repeats.
+  it.each(["Log work", "Worklog note"])(
+    "an Enter held in %s after a failed log sends nothing until a new press",
+    async (name) => {
+      let fail: (e: Error) => void = () => undefined;
+      vi.mocked(jiraWorklogAdd).mockImplementationOnce(
+        () => new Promise<never>((_, reject) => (fail = reject)),
+      );
+      const { user } = mountRail();
+      await user.type(field("Log work"), "1h");
+      await user.click(field(name));
+      await user.keyboard("{Enter}");
+      await waitFor(() =>
+        expect(log()).toHaveAccessibleDescription(ACT_PENDING_REASON),
+      );
+      await act(async () => fail(new Error("no answer")));
+      await waitFor(() =>
+        expect(log()).not.toHaveAttribute("aria-disabled", "true"),
+      );
+      expect(field("Log work")).toHaveValue("1h");
+
+      for (let i = 0; i < 3; i++)
+        expect(
+          fireEvent.keyDown(field(name), { key: "Enter", repeat: true }),
+        ).toBe(false);
+      await flush();
+      expect(jiraWorklogAdd).toHaveBeenCalledTimes(1);
+
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(jiraWorklogAdd).toHaveBeenCalledTimes(2));
+    },
+  );
+
+  // A held Log prevents Enter by itself, so the duration comes first.
+  // Control: drop `onKeyDown` from Log; red: the prevented repeat.
+  it("an Enter held on Log is prevented, so the browser sends no click", async () => {
+    const { user } = mountRail();
+    await user.type(field("Log work"), "1h");
+    expect(log()).not.toHaveAttribute("aria-disabled", "true");
+    expect(fireEvent.keyDown(log(), { key: "Enter", repeat: true })).toBe(
+      false,
+    );
+    await expectNoWrite();
+  });
 });
 
 describe("the worklog editor's Save", () => {
   const saveButton = () => button("Save");
+
+  it.each([
+    ["composing", { isComposing: true }],
+    ["keyCode 229", { keyCode: 229 }],
+  ])(
+    "leaves an input method's Enter and Escape alone (%s)",
+    async (_, composing) => {
+      const { user } = mountRail();
+      await user.click(button("Edit worklog"));
+      const note = () =>
+        screen.queryByRole("textbox", { name: "Edit worklog note" });
+      // Unedited, so an Escape that got through would close without a prompt.
+      expect(
+        fireEvent.keyDown(field("Edit worklog note"), {
+          key: "Escape",
+          ...composing,
+        }),
+      ).toBe(true);
+      expect(note()).not.toBeNull();
+      await user.type(field("Edit worklog note"), " more");
+      expect(saveButton()).not.toHaveAttribute("aria-disabled", "true");
+      expect(
+        fireEvent.keyDown(field("Edit worklog note"), {
+          key: "Enter",
+          ...composing,
+        }),
+      ).toBe(true);
+      await expectNoWrite();
+      expect(note()).not.toBeNull();
+      await user.click(field("Edit worklog note"));
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(jiraWorklogUpdate).toHaveBeenCalledTimes(1));
+    },
+  );
 
   it("names an invalid duration, then a removed note, and saves once both are right", async () => {
     const { user } = mountRail();

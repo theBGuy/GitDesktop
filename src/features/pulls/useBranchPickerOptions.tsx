@@ -6,6 +6,12 @@ import { normPath } from "@/lib/git/path";
 import { useBranches, useUserWorktrees } from "@/lib/git/queries";
 import { isSessionBranchName } from "@/lib/git/ref-name";
 
+/** Each picker may take half the row and gives back what it doesn't need. The
+ *  vendored trigger's flex line-clamp cuts a name without an ellipsis, so the
+ *  value is a truncating block. */
+export const BRANCH_PICKER_CLASS =
+  "min-w-0 max-w-max flex-1 **:data-[slot=select-value]:block! **:data-[slot=select-value]:truncate";
+
 export interface BranchPickerOptions {
   /** Selectable branch names in git order; session + archived branches excluded
    *  (archived ones in `keep` are retained). */

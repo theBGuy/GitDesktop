@@ -82,6 +82,10 @@ export interface DetailRailFilter {
   /** The scope whose text this rail edits; the rail uses it only to recognise
    *  a same-scope successor. */
   scope: string;
+  /** What the list holds files of (`defaultHidden`'s entity), stable across a
+   *  refresh of the same thing. While `settled` is false the rows can still be
+   *  the previous entity's. Null when the caller passes no `defaultHidden`. */
+  entity: string | null;
   text: string;
   /** The ONLY way the rail changes the text (typing, Escape, x, `Clear filter`).
    *  Pins the open path as the caller's pick first; see `useFileListFilter`. */
@@ -103,6 +107,8 @@ export interface DetailRailFilter {
    *  `useFileListFilter`, or if its row is rendered in `useFileListTree`.
    *  Otherwise null. */
   openRowPath: string | null;
+  /** The open file's path, whether or not its row is rendered. */
+  openPath: string | null;
   /** A user pick made from the field (Enter, or Arrow Down onto a row that is not open). */
   onPick: (path: string) => void;
   /** The mount registers the tab-wide `focus-filter` answer (Compare only). */
@@ -292,6 +298,7 @@ export function useFileListFilter<T extends { path: string }>({
     activeIndex,
     rail: {
       scope,
+      entity: entity ?? null,
       text,
       setText,
       active,
@@ -303,6 +310,7 @@ export function useFileListFilter<T extends { path: string }>({
           : files.reduce((n, f) => (hidden(f.path) ? n + 1 : n), 0),
       firstPath: visible[0]?.path ?? null,
       openRowPath: activeIndex === -1 ? null : openPath,
+      openPath,
       onPick,
       claimFocusFilter,
       settled,

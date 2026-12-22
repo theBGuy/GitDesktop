@@ -937,10 +937,12 @@ function WorkingTreeDiff({
     clearBinding === null ? undefined : bindingToAriaKeyshortcuts(clearBinding);
   // One source for the count: the visible copy can be truncated by a narrow
   // pane, and the announcement must carry the full text regardless.
-  const selectionCountText =
+  const selectionLines =
     selection === null
       ? ""
-      : `${selection.length} ${selection.length === 1 ? "line" : "lines"} selected`;
+      : `${selection.length} ${selection.length === 1 ? "line" : "lines"}`;
+  const selectionCountText =
+    selection === null ? "" : `${selectionLines} selected`;
 
   // Every write from this pane: refused while another is held, then held from
   // the press until the reads it invalidated answer again, with data or an
@@ -1418,10 +1420,15 @@ function WorkingTreeDiff({
           {selection ? (
             <>
               <span
-                className="min-w-0 truncate font-medium text-[11px] @max-[28rem]/staging-pane:flex-1"
+                className="relative min-w-0 truncate font-medium text-[11px] @max-[28rem]/staging-pane:flex-1"
                 title={selectionCountText}
               >
-                {selectionCountText}
+                <span className="@max-[28rem]/staging-pane:sr-only">
+                  {selectionCountText}
+                </span>
+                <span aria-hidden className="@min-[28rem]/staging-pane:hidden">
+                  {selectionLines}
+                </span>
               </span>
               {file.staged ? (
                 <DisabledReasonButton
