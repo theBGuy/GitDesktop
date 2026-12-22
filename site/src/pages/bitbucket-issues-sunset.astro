@@ -88,7 +88,7 @@ const neverExported: Item[] = [
   {
     label: "If it was public, try the archive",
     detail:
-      'Paste the old address into web.archive.org: <span class="break-words text-ink">bitbucket.org/WORKSPACE/REPOSITORY/issues</span>, or the same address ending in /wiki. Coverage is patchy, and some recent captures are empty pages, so try older dates too. Private repositories won\'t be there.',
+      'Paste the old address into web.archive.org: <span class="break-words text-ink">bitbucket.org/WORKSPACE/REPOSITORY/issues</span>, or the same address ending in /wiki. Coverage is patchy, and some recent captures are empty pages, so try older dates too. A tracker or wiki that was never public won\'t be there, but a private repository could still have public ones, since each had its own setting.',
   },
 ];
 
@@ -269,9 +269,9 @@ const jiraPoints = [
             }
           </ul>
           <p class="mt-7 max-w-[52ch] text-sm leading-relaxed text-muted">
-            Not moving to Jira? GitDesktop also keeps plain
-            <span class="text-ink">local issues</span> that stay on your
-            machine until you publish them, and a <span class="text-ink">Code TODOs</span> tab that
+            Not moving to Jira? GitDesktop also has plain
+            <span class="text-ink">local issues</span>, stored on your
+            machine, and a <span class="text-ink">Code TODOs</span> tab that
             turns a <code class="text-ink">TODO</code> comment into one.
           </p>
           <p class="mt-6 text-sm">

@@ -128,7 +128,10 @@ const groups: Group[] = [
       {
         label: "PR checks rollup",
         them: { state: "yes" },
-        gd: { state: "yes", note: "with a failing job's log peeked inline" },
+        gd: {
+          state: "yes",
+          note: "with a failing job's log peeked inline (GitHub & GitLab)",
+        },
       },
       {
         label: "Browse all workflow runs",
@@ -141,7 +144,7 @@ const groups: Group[] = [
         gd: { state: "yes" },
       },
       {
-        label: "Failed-step logs in-app",
+        label: "Failed-job logs in-app",
         them: { state: "no" },
         gd: { state: "yes" },
       },
@@ -434,7 +437,7 @@ const groups: Group[] = [
 const faqs = [
   {
     q: "Is GitDesktop a GitHub Desktop alternative?",
-    a: "Yes. GitDesktop is a free, open-source (Apache-2.0) GitHub Desktop alternative for Windows, macOS, and Linux. GitDesktop covers the same daily loop (staging, branches, history, diffs, sync) and adds the parts GitHub Desktop hands to the browser: pull-request conversations, reviews, and merges, all your CI runs and their logs, and issues, across GitHub, GitLab, and Bitbucket (on Bitbucket, issues go through a linked Jira project).",
+    a: "Yes. GitDesktop is a free, open-source (Apache-2.0) GitHub Desktop alternative for Windows, macOS, and Linux. GitDesktop covers the same daily loop (staging, branches, history, diffs, sync) and adds the parts GitHub Desktop hands to the browser: pull-request conversations, reviews, and merges, CI runs and their logs, and issues, across GitHub, GitLab, and Bitbucket (on Bitbucket, issues go through a linked Jira project).",
   },
   {
     q: "Does GitHub Desktop work with GitLab or Bitbucket?",
@@ -606,8 +609,8 @@ const faqs = [
         </h2>
         <p data-reveal class="mt-5 leading-relaxed text-body">
           The single biggest daily difference: a pull request's conversation,
-          line comments, CI logs, review actions, and the merge itself all
-          happen in the same window as your staging and history.
+          line comments, GitHub Actions logs, review actions, and the merge
+          itself all happen in the same window as your staging and history.
         </p>
       </div>
       <figure data-reveal style="transition-delay:120ms" class="window mt-10">
