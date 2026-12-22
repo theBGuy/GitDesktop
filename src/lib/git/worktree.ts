@@ -128,21 +128,26 @@ export interface WorktreeRemoveOutcome {
  *  branch moved since. `force` is required to drop a worktree with
  *  uncommitted changes. `expectedBranchTip` (full object id, only with a
  *  non-null `branch`) pins the delete; the key is sent only when it is a
- *  string, so a caller without a pin sends no `expectedBranchTip`. The deleted
- *  branch's Keep local mark is normalized like a plain delete's. */
+ *  string, so a caller without a pin sends no `expectedBranchTip`. `spareFiles`
+ *  (unforced only) refuses to delete a folder that still holds files when git had
+ *  already unregistered its worktree before this call. The deleted branch's Keep
+ *  local mark is normalized like a plain delete's. */
 export const removeWorktree = async (
   repoPath: string,
   path: string,
   branch: string | null,
   force: boolean,
   expectedBranchTip?: string | null,
+  spareFiles = false,
 ): Promise<WorktreeRemoveOutcome> => {
-  const out = await invoke<WorktreeRemoveOutcome>(
-    "git_worktree_remove",
-    typeof expectedBranchTip === "string"
-      ? { repoPath, path, branch, force, expectedBranchTip }
-      : { repoPath, path, branch, force },
-  );
+  const out = await invoke<WorktreeRemoveOutcome>("git_worktree_remove", {
+    repoPath,
+    path,
+    branch,
+    force,
+    ...(typeof expectedBranchTip === "string" ? { expectedBranchTip } : {}),
+    ...(spareFiles ? { spareFiles } : {}),
+  });
   const facts = deleteFactsOf({
     keptLocal: out.branchKeptLocal,
     upstream: out.branchUpstream,
@@ -165,6 +170,10 @@ export interface WorktreeRemoveRefusal {
   lockReason: string | null;
   dirty: boolean | null;
   submodules: boolean | null;
+  /** Present, every axis then null, when git no longer has a worktree at the path but
+   *  its folder stands: a removal whose delete of the folder failed. "empty": no file
+   *  or link at any depth. */
+  leftover?: "empty" | "files";
 }
 
 /** Reads whether git's unforced `worktree remove`, run against `repoPath`, would
@@ -268,14 +277,31 @@ export const resumeWorktree = (
 
 /** Stages everything (incl. untracked) in a worktree and commits it. Returns
  *  the new commit hash, or null when the agent changed nothing. Used to commit
- *  each agent turn as a checkpoint. */
-export const commitWorktreeAll = (worktreePath: string, message: string) =>
-  invoke<string | null>("git_worktree_commit_all", { worktreePath, message });
+ *  each agent turn as a checkpoint. Rejects with nothing staged when there are
+ *  edits and the worktree isn't on `expectedBranch` (a short name). */
+export const commitWorktreeAll = (
+  worktreePath: string,
+  message: string,
+  expectedBranch: string,
+) =>
+  invoke<string | null>("git_worktree_commit_all", {
+    worktreePath,
+    message,
+    expectedBranch,
+  });
 
 /** Collapses a session branch's per-turn commits since `base` into one commit.
- *  Returns false when HEAD is already at base. Used by Keep when squashing. */
+ *  Returns false when HEAD is already at base. Rejects with nothing changed when the
+ *  worktree isn't on `expectedBranch` (a short name). Used by Keep when squashing. */
 export const squashWorktree = (
   worktreePath: string,
   base: string,
   message: string,
-) => invoke<boolean>("git_worktree_squash", { worktreePath, base, message });
+  expectedBranch: string,
+) =>
+  invoke<boolean>("git_worktree_squash", {
+    worktreePath,
+    base,
+    message,
+    expectedBranch,
+  });

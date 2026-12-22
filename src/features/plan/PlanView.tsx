@@ -275,6 +275,21 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const { generating, stopped, text, status, draft, costUsd, error } = run;
+  const statusLine = (() => {
+    switch (true) {
+      // A failed agent can outlive its reason, whose text `status` may repeat.
+      case generating && Boolean(error):
+        return "Waiting for the agent to exit…";
+      case Boolean(status):
+        return status;
+      case generating:
+        return "Exploring the repository…";
+      case stopped:
+        return "Stopped";
+      default:
+        return "";
+    }
+  })();
 
   // Live while the plan shows, so an open bar outlasts a refinement's restart;
   // the error arm replaces the document.
@@ -351,14 +366,7 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
           {generating && (
             <span className="inline-block size-1.5 animate-pulse rounded-full bg-primary" />
           )}
-          <span className="truncate">
-            {status ||
-              (generating
-                ? "Exploring the repository…"
-                : stopped
-                  ? "Stopped"
-                  : "")}
-          </span>
+          <span className="truncate">{statusLine}</span>
           {generating ? (
             <Button
               size="sm"

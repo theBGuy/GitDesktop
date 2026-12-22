@@ -106,3 +106,29 @@ describe("removeWorktree's outcome facts", () => {
     ).toBeNull();
   });
 });
+
+describe("what removeWorktree asks for", () => {
+  it("spares files only when it is told to", async () => {
+    const outcome = {
+      branchCleanup: "notRequested",
+      branchTip: null,
+      branchKeptLocal: null,
+      branchUpstream: null,
+      tipMoved: null,
+    };
+    vi.mocked(invoke).mockResolvedValue(outcome);
+    const base = {
+      repoPath: REPO,
+      path: "C:/wt",
+      branch: null,
+      force: false,
+    };
+    await removeWorktree(REPO, "C:/wt", null, false, null, true);
+    expect(invoke).toHaveBeenLastCalledWith("git_worktree_remove", {
+      ...base,
+      spareFiles: true,
+    });
+    await removeWorktree(REPO, "C:/wt", null, false);
+    expect(invoke).toHaveBeenLastCalledWith("git_worktree_remove", base);
+  });
+});

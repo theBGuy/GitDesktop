@@ -45,6 +45,7 @@ import {
   distillPhase,
   type ResearchDepth,
   type ResearchRun,
+  researchCost,
   researchRunContextPack,
   useResearchStore,
 } from "@/features/research/store";
@@ -411,12 +412,6 @@ function researchHaystack(r: ResearchRun): string {
 
 function researchLabel(r: ResearchRun): string {
   return r.origin?.topic?.trim() || "Research";
-}
-
-/** Total cost of a research session — every turn, not just the latest. */
-function researchCost(r: ResearchRun): number {
-  const prior = (r.history ?? []).reduce((sum, t) => sum + (t.costUsd ?? 0), 0);
-  return prior + (r.costUsd ?? 0);
 }
 
 /**

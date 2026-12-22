@@ -307,7 +307,7 @@ function once(text, from, to) {
 
 const DISCARD_RELEASE =
   "      const release = await releaseFolder(s.worktreePath);\n";
-const DISCARD_CALL_END = "          true,\n        ));\n";
+const DISCARD_CALL_END = "          throw e;\n        });\n";
 const SUBMODULE_RELEASE =
   "      const release = await releaseFolder(folder);\n";
 const SUBMODULE_CALL_END = "          args.deleteEmbeddedRepo,\n        );\n";
