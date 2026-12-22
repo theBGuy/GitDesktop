@@ -1,12 +1,19 @@
 import type { ToolSet } from "ai";
 import { useCallback, useRef, useState } from "react";
+import { presentError } from "@/lib/error-summary";
 import {
   gitFetchObjects,
   gitRemoveWorktree,
   gitReviewWorktree,
 } from "@/lib/git/api";
 import { toastError } from "@/lib/toast";
-import { cancelAgentReview, providerKind, runAgentReview } from "./agent";
+import {
+  cancelAgentReview,
+  noticeEffect,
+  providerKind,
+  runAgentReview,
+} from "./agent";
+import { ALWAYS_READS_REPO } from "./agent-capabilities";
 import { createAiClient, ModelRefusalError, runAgenticStream } from "./client";
 import { isCliProvider } from "./providers";
 import { type CliSettleOutcome, createCliSettle } from "./stream-settle";
@@ -18,10 +25,16 @@ export interface CliStreamOpts {
   prompt: string;
   /** Working directory the CLI agent runs in (also its repo-aware root). */
   repoPath: string;
-  /** PR head SHA. When repo-aware and this isn't the active checkout, the agent
-   *  runs in a detached review worktree pinned at this commit, so it reads the PR's
-   *  files instead of the user's current branch. Released when the run settles. */
+  /** Commit under review. When the run reads the repository (`cliReadsRepo`) and
+   *  this isn't the active checkout, the agent runs in a detached review worktree
+   *  pinned at this commit, so it reads the reviewed files instead of the user's
+   *  current branch. Released when the run settles. */
   headSha?: string;
+  /** Review callers set this: a run that reads the repository with no `headSha`
+   *  stops before anything is prepared or spawned, instead of reading the live
+   *  checkout (`streamAi` stops an HTTP review's tool loop the same way).
+   *  Non-review callers omit it and run in `repoPath`. */
+  requireHead?: boolean;
   setText: (text: string) => void;
   setStatus: (status: string) => void;
   registerId: (id: string) => void;
@@ -33,7 +46,8 @@ export interface CliStreamOpts {
    *  leave it unset. (Plan/sessions route effort via `agent_session`.) */
   effort?: string;
   /** Attach GitDesktop's own read-only MCP server to the run (reviews only), so an agentic
-   *  reviewer can pull the full PR diff and read files at any ref. Default off. */
+   *  reviewer can pull the PR diff, whole or one file at a time, and read files at any
+   *  ref. Default off. */
   mcpSelf?: boolean;
   /** Kill-timeout override for the run, in seconds. Review flows resolve it from
    *  the user's Review-timeout setting; generation / Debug-with-AI callers omit
@@ -55,6 +69,36 @@ export interface CliStreamOpts {
    *  event resolves only when this says so, and otherwise rejects as incomplete;
    *  omitted, such a run is trusted as the backend's cancel and resolves. */
   isCancelled?: () => boolean;
+  /** Receives the sentence of each notice the run sends that has one to show
+   *  (`noticeEffect(...).note`); silent notices never reach it. */
+  onNotice?: (text: string) => void;
+  /** The output is file content or data, so nothing in it is rewritten; omitted, it
+   *  is prose and loses its links to local files. */
+  verbatim?: boolean;
+}
+
+/** Why a repo-aware review stopped before it ran: the commit it reads couldn't
+ *  be checked out for the agent. Advice-free; the backend's reason follows when
+ *  it has one. */
+export const REVIEW_HEAD_UNAVAILABLE =
+  "Couldn't prepare the commit this review reads, so it didn't run.";
+
+/** Why a review stopped before it ran because no commit could be named for it:
+ *  a run that reads the repository or uses review tools got none, or an
+ *  automated review's recheck of its pull request named no head commit. */
+export const REVIEW_HEAD_UNKNOWN =
+  "Couldn't tell which commit this review reads, so it didn't run.";
+
+/** Whether a CLI run reads the repository: the user's repository-access setting, or
+ *  an agent that always does. False for a provider with no agent kind. Decides review
+ *  preparation and the head requirement; what the backend is told stays the
+ *  setting alone. */
+export function cliReadsRepo(
+  ai: Pick<AiSettings, "provider" | "cliRepoAware">,
+): boolean {
+  const kind = providerKind(ai.provider);
+  if (!kind) return false;
+  return Boolean(ai.cliRepoAware) || ALWAYS_READS_REPO[kind];
 }
 
 /**
@@ -70,6 +114,7 @@ export async function runCliStream({
   prompt,
   repoPath,
   headSha,
+  requireHead,
   setText,
   setStatus,
   registerId,
@@ -81,33 +126,68 @@ export async function runCliStream({
   onThoughts,
   onTimedOut,
   isCancelled,
+  onNotice,
+  verbatim,
 }: CliStreamOpts): Promise<void> {
   const kind = providerKind(ai.provider);
   if (!kind) throw new Error(`Unsupported CLI provider: ${ai.provider}`);
+  const readsRepo = cliReadsRepo(ai);
+  // With no commit a reading run would take the live checkout's files as the
+  // reviewed ones, so a review stops before anything is prepared or spawned.
+  if (requireHead && readsRepo && !headSha) {
+    throw new Error(REVIEW_HEAD_UNKNOWN);
+  }
 
   const reviewId = crypto.randomUUID();
   registerId(reviewId);
+  // A cancel that landed while the caller was still getting ready never reached
+  // a run: stop before anything is prepared or spawned.
+  if (isCancelled?.()) return;
 
-  // Repo-aware reviews read files from the working tree. When the PR head isn't
-  // the active checkout, run the agent in a detached review worktree pinned at that
-  // commit so it reads the PR's files, not the user's current branch. The backend
+  // A run that reads the repository, by the user's setting or because its agent
+  // always does, runs in a detached review worktree pinned at the reviewed commit,
+  // so it reads that commit's files, never the user's current branch. The backend
   // hands out one reused per-repo worktree, and a throwaway mint when another
-  // review already holds it.
+  // review already holds it. Null means the checkout is already at that commit,
+  // and the run then reads that checkout in place, uncommitted edits included.
   let cwd = repoPath;
   let worktree: string | null = null;
-  if (ai.cliRepoAware && headSha) {
+  if (readsRepo && headSha) {
     setStatus("Preparing review workspace…");
     // A remote PR head (fork / pushed elsewhere) may not be a local object, so
-    // best-effort fetch it first — otherwise the worktree can't pin it and the
-    // agent silently falls back to the user's checked-out branch.
+    // best-effort fetch it first; the worktree below is what must succeed.
     await gitFetchObjects(repoPath, [headSha]).catch(() => undefined);
-    worktree = await gitReviewWorktree(repoPath, headSha).catch(() => null);
+    if (isCancelled?.()) return;
+    try {
+      worktree = await gitReviewWorktree(repoPath, headSha);
+    } catch (e) {
+      // A run in the live checkout would read its files as the reviewed commit's,
+      // so stop before any spawn.
+      const reason = presentError(e).summary.trim();
+      throw new Error(
+        reason
+          ? `${REVIEW_HEAD_UNAVAILABLE} ${reason}`
+          : REVIEW_HEAD_UNAVAILABLE,
+      );
+    }
     if (worktree) cwd = worktree;
   }
 
   try {
+    // Inside the try, so a cancel during preparation still releases the worktree.
+    if (isCancelled?.()) return;
     await new Promise<void>((resolve, reject) => {
-      const run = createCliSettle({ setText, setStatus });
+      const run = createCliSettle({
+        setText,
+        setStatus,
+        verbatim,
+        onNotice: onNotice
+          ? (code, text) => {
+              const { note } = noticeEffect({ code, text });
+              if (note !== null) onNotice(note);
+            }
+          : undefined,
+      });
       const settle = (outcome: CliSettleOutcome | null) => {
         if (!outcome) return;
         switch (outcome.kind) {
@@ -166,8 +246,11 @@ export interface StreamAiOpts {
   prompt: string;
   /** Working directory / repo root (CLI providers only). */
   repoPath: string;
-  /** PR head SHA for a CLI repo-aware worktree; omit for non-PR flows. */
+  /** Commit under review, for a CLI review worktree; omit for non-review flows. */
   headSha?: string;
+  /** Review callers set this; see `CliStreamOpts.requireHead`. On the HTTP path it
+   *  stops a run with review tools and no `headSha` before the tool loop starts. */
+  requireHead?: boolean;
   /** Attach GitDesktop's own read-only MCP server to the run (reviews only); omitted by
    *  non-review callers (Debug with AI, generation). */
   mcpSelf?: boolean;
@@ -202,6 +285,10 @@ export interface StreamAiOpts {
   /** Whether the caller cancelled the run — tells a CLI run that ended with no
    *  terminal event a cancel from an incomplete run. CLI path only. */
   isCancelled?: () => boolean;
+  /** Receives each shown notice sentence the run sends. CLI path only. */
+  onNotice?: (text: string) => void;
+  /** See `CliStreamOpts.verbatim`. CLI path only; HTTP text is never rewritten. */
+  verbatim?: boolean;
   /** CLI path: receives the agent review id (cancel via `cancelAgentReview`). */
   onCliId: (id: string) => void;
   /** HTTP path: receives the AbortController driving the stream (cancel via
@@ -222,6 +309,7 @@ export async function streamAi({
   prompt,
   repoPath,
   headSha,
+  requireHead,
   mcpSelf,
   timeoutSecs,
   timeoutConfigurable,
@@ -233,16 +321,21 @@ export async function streamAi({
   onThoughts,
   onTimedOut,
   isCancelled,
+  onNotice,
+  verbatim,
   onCliId,
   onAbort,
 }: StreamAiOpts): Promise<void> {
   if (isCliProvider(ai.provider)) {
     await runCliStream({
+      onNotice,
+      verbatim,
       ai,
       system,
       prompt,
       repoPath,
       headSha,
+      requireHead,
       mcpSelf,
       timeoutSecs,
       timeoutConfigurable,
@@ -263,9 +356,12 @@ export async function streamAi({
   // fetch that commit first — a fork PR's head may not be a local object yet
   // (the Rust command short-circuits when it already is, so this is cheap).
   if (reviewTools) {
+    // The tools read at the reviewed commit; a review that can't name one stops.
+    if (requireHead && !headSha) throw new Error(REVIEW_HEAD_UNKNOWN);
     if (headSha) {
       await gitFetchObjects(repoPath, [headSha]).catch(() => undefined);
     }
+    if (abort.signal.aborted) return;
     await runAgenticStream({
       settings: ai,
       system,
@@ -304,14 +400,17 @@ export interface RunStreamArgs {
   system: string;
   prompt: string;
   repoPath: string;
+  /** See `CliStreamOpts.verbatim`. */
+  verbatim?: boolean;
 }
 
 /**
  * Generic streaming-AI hook: routes a system+prompt to an HTTP provider (Vercel
  * AI SDK) or a CLI agent subprocess, accumulating the response into `text`.
- * `repoPath` is only used by CLI providers. `run` resolves true only for a run that
- * completed without error and without a cancel, so a caller that consumes `text`
- * afterwards can tell a real result from a failed/cancelled partial.
+ * `repoPath` is only used by CLI providers. `run` resolves with the final text of a
+ * run that completed, and null for one that failed, was cancelled or was superseded.
+ * A caller consuming the result reads that, never `text`: a run can settle before
+ * React commits its last update.
  */
 export function useAiTextStream() {
   const [generating, setGenerating] = useState(false);
@@ -339,11 +438,13 @@ export function useAiTextStream() {
   }, []);
 
   const run = useCallback(
-    async (ai: AiSettings, args: RunStreamArgs): Promise<boolean> => {
+    async (ai: AiSettings, args: RunStreamArgs): Promise<string | null> => {
       const gen = ++runGenRef.current;
       const isCurrent = () => gen === runGenRef.current;
+      let finalText = "";
       // A superseded run must not touch the shared state the newer run now owns.
       const putText = (t: string) => {
+        finalText = t;
         if (isCurrent()) setText(t);
       };
       const putStatus = (s: string) => {
@@ -359,6 +460,7 @@ export function useAiTextStream() {
           system: args.system,
           prompt: args.prompt,
           repoPath: args.repoPath,
+          verbatim: args.verbatim,
           setText: putText,
           setStatus: putStatus,
           isCancelled: () => cancelledRef.current,
@@ -372,10 +474,10 @@ export function useAiTextStream() {
         // A cancel can also settle cleanly (a killed CLI run returns with no terminal
         // event), so success is "no throw AND not cancelled" — and a superseded run
         // must report failure rather than read the newer run's reset cancel flag.
-        return isCurrent() && !cancelledRef.current;
+        return isCurrent() && !cancelledRef.current ? finalText : null;
       } catch (e) {
         if (!cancelledRef.current && isCurrent()) toastError(e);
-        return false;
+        return null;
       } finally {
         // Only the latest run settles the shared state.
         if (isCurrent()) {

@@ -4,7 +4,13 @@ import { invoke } from "@/lib/tauri/invoke";
 import { type ChannelGate, createChannelGate } from "./stream-settle";
 import type { AiProviderId } from "./types";
 
-const AGENT_KINDS = ["claude", "codex", "copilot", "opencode"] as const;
+const AGENT_KINDS = [
+  "claude",
+  "codex",
+  "copilot",
+  "opencode",
+  "antigravity",
+] as const;
 
 /** Which agent CLI the Rust backend should drive. Derived from the list so a new
  *  entry widens the type and `isAgentKind` together. */
@@ -29,9 +35,11 @@ export interface AgentInfo {
   path: string | null;
   version: string | null;
   authed: AuthStatus;
-  /** The backend's standing sentence for a found binary it will not run (an opencode
-   *  outside the supported range), else null. Rendered verbatim; only its presence
-   *  is ever tested. Optional: older literals omit it. */
+  /** The backend's standing sentence for a binary it will not run (an opencode
+   *  outside the supported range, an Antigravity too old or on an unsupported
+   *  platform), else null. Antigravity's platform sentence can come with
+   *  `found: false`. Rendered verbatim; only its presence is ever tested.
+   *  Optional: older literals omit it. */
   unsupported?: string | null;
 }
 
@@ -162,7 +170,9 @@ const NOTICE_REPLACES_NATIVE_SESSION: ReadonlySet<string> = new Set([
   NOTICE_SESSION_RESET,
   "nativeSessionRekey",
 ]);
-/** Notices that show nothing: a successful sign-in copy is the expected case. */
+/** Notices that show nothing: a successful sign-in copy is the expected case. Sessions
+ *  only: a review notice lost in a channel gap comes back under a code this set
+ *  doesn't hold, so a silent code sent by a review would then show. */
 const NOTICE_SILENT: ReadonlySet<string> = new Set(["signInsCopied"]);
 
 /** What a store does with one notice. `note` is the text to show, or null.
@@ -201,13 +211,14 @@ export type ReviewEvent =
       partialText: string | null;
       timedOut: boolean;
     }
-  /** The CLI's own resume id captured on turn 1 (Codex thread / opencode session)
-   *  — persisted so a host session resumes the right conversation. Only sessions
-   *  care; reviews ignore it. */
+  /** The CLI's own resume id captured on turn 1 (Codex thread, opencode session,
+   *  Antigravity conversation), persisted so a host session resumes the right
+   *  conversation. Only sessions care; reviews ignore it. */
   | { kind: "nativeSession"; id: string }
   /** A one-line note for the turn's timeline that is not the agent's output; `code`
    *  says what a store does with it (`noticeEffect`), `text` is the finished sentence
-   *  or empty. Only `agent_session` turns send it. */
+   *  or empty. `agent_session` turns send it, and an Antigravity review sends each
+   *  of its notes as a `status` followed by this event with the same sentence. */
   | { kind: "notice"; code: string; text: string };
 
 /** The provider id each agent kind belongs to — a total map, so a new kind can't
@@ -218,6 +229,7 @@ const KIND_PROVIDERS: Record<AgentKind, AiProviderId> = {
   codex: "codex-cli",
   copilot: "copilot-cli",
   opencode: "opencode-cli",
+  antigravity: "antigravity-cli",
 };
 
 /** Maps a review provider id to its backend agent kind, or null if not a CLI. */
@@ -268,7 +280,8 @@ interface EffortLevelState {
 }
 
 /** Which effort levels a model offers. `perModel: false` = the agent takes any
- *  level (not opencode, or opencode 1.x on the host). */
+ *  level (neither opencode nor Antigravity, or opencode 1.x on the host);
+ *  Antigravity answers `perModel: true` with every level withheld and its reason. */
 export interface EffortSupport {
   perModel: boolean;
   levels: EffortLevelState[];
@@ -310,8 +323,8 @@ export interface AgentReviewArgs {
   /** Tier 2: allow the agent read-only access to the repo for context. */
   repoAware: boolean;
   /** Attach GitDesktop's own read-only MCP server (`gitdesktop` tools) to the run so an
-   *  agentic reviewer can pull the full PR diff, read files at any ref, blame, and list PR
-   *  comments. Reviews only; default off. */
+   *  agentic reviewer can pull the PR diff, whole or one file at a time, read files at any
+   *  ref, blame, and list PR comments. Reviews only; default off. */
   mcpSelf?: boolean;
   /** Kill-timeout override for the run, in seconds (clamped backend-side to
    *  60–7200); null/absent = the backend's tier defaults (300s, 1200s agentic). */
@@ -320,6 +333,10 @@ export interface AgentReviewArgs {
    *  Drives the timed-out message's settings hint, so generation and Debug-with-AI — which
    *  share this command — don't advertise a knob that can't help them. */
   timeoutConfigurable?: boolean;
+  /** True makes an Antigravity run send no `delta`: its `done` alone carries the
+   *  answer (the last text step's text), so an append-only caller never paints the
+   *  narration that streams ahead of it. The other CLIs ignore it. */
+  wholeAnswer?: boolean;
   /** Caller-generated id used to cancel this run via `cancelAgentReview`. */
   reviewId: string;
   onEvent: (event: ReviewEvent) => void;
@@ -327,7 +344,7 @@ export interface AgentReviewArgs {
 
 /** How long a terminal the command returned waits for the channel's own copy
  *  (and any deltas still in flight ahead of it) before it is replayed. */
-const CHANNEL_TERMINAL_WAIT_MS = 5000;
+export const CHANNEL_TERMINAL_WAIT_MS = 5000;
 
 /** Hands one event to a consumer; a throwing consumer is logged and skipped. */
 function safeDeliver(
@@ -357,6 +374,32 @@ function gatedChannel(onEvent: (event: ReviewEvent) => void): {
   return { channel, gate };
 }
 
+/** `agent_review`'s return: its terminal (null when cancelled) and the text of
+ *  every notice the run sent, in send order, the channel's copies included. */
+interface AgentReviewReply {
+  terminal: ReviewEvent | null;
+  notices: string[];
+}
+
+/** Reads `agent_review`'s reply without trusting its shape: a reply that is not an
+ *  object, or carries no object `terminal`, reads as a null terminal, which the
+ *  settle machine reports as incomplete unless a cancel was asked for. */
+function readReviewReply(reply: unknown): AgentReviewReply {
+  if (typeof reply !== "object" || reply === null) {
+    return { terminal: null, notices: [] };
+  }
+  const { terminal, notices } = reply as Record<string, unknown>;
+  return {
+    terminal:
+      typeof terminal === "object" && terminal !== null
+        ? (terminal as ReviewEvent)
+        : null,
+    notices: Array.isArray(notices)
+      ? notices.filter((n): n is string => typeof n === "string")
+      : [],
+  };
+}
+
 /**
  * Runs a streaming review through the agent CLI. Resolves with the run's
  * terminal event once `onEvent` has received a terminal (after every delta the
@@ -366,7 +409,7 @@ export async function runAgentReview(
   args: AgentReviewArgs,
 ): Promise<ReviewEvent | null> {
   const { channel, gate } = gatedChannel(args.onEvent);
-  const returned = await invoke<ReviewEvent | null>("agent_review", {
+  const reply = await invoke<AgentReviewReply>("agent_review", {
     kind: args.kind,
     binPath: args.binPath,
     model: args.model,
@@ -378,11 +421,13 @@ export async function runAgentReview(
     mcpSelf: Boolean(args.mcpSelf),
     timeoutSecs: args.timeoutSecs ?? null,
     timeoutConfigurable: Boolean(args.timeoutConfigurable),
+    wholeAnswer: Boolean(args.wholeAnswer),
     reviewId: args.reviewId,
     onEvent: channel,
   });
-  await gate.finish(returned);
-  return returned;
+  const { terminal, notices } = readReviewReply(reply);
+  await gate.finish(terminal, notices);
+  return terminal;
 }
 
 /** Signals an in-flight review to stop (kills the subprocess). */
@@ -391,7 +436,7 @@ export const cancelAgentReview = (reviewId: string) =>
 
 export interface AgentSessionArgs {
   /** Which CLI drives the session. */
-  agent: "claude" | "codex" | "copilot" | "opencode";
+  agent: AgentKind;
   /** Explicit binary path for the chosen `agent`, or null to auto-detect. */
   binPath: string | null;
   model: string;
@@ -423,15 +468,17 @@ export interface AgentSessionArgs {
   /** Web-enabled read-only profile (a Research conversation): each CLI gains its native web
    *  tools (Claude WebSearch/WebFetch, Codex live web_search, Copilot web_fetch, opencode a
    *  generated read-only-web agent), so the turn can investigate the web while still never
-   *  writing. Ignored without `readOnly`; omitted everywhere else (Plan, Delegate). */
+   *  writing. Antigravity ignores it: every read-only turn denies direct URL reads, and its
+   *  web search, which no deny rule can name, is agy's own call in Plan and Research
+   *  alike. Ignored without `readOnly`; omitted everywhere else (Plan, Delegate). */
   web?: boolean;
   /** Isolation mode, fixed at session creation. "container" runs the turn inside
-   *  a Docker/Podman container; anything else runs on the host (worktree-confined
-   *  by each CLI's own OS sandbox). */
+   *  a Docker/Podman container; anything else runs on the host, where only Codex's
+   *  OS sandbox confines the CLI's commands. */
   isolation: string;
   /** The CLI's native resume id from turn 1 (the `nativeSession` event), passed
    *  back on resume so a host session continues the right conversation (Codex
-   *  thread / opencode session); null otherwise. */
+   *  thread, opencode session, Antigravity conversation); null otherwise. */
   nativeSessionId: string | null;
   /** The session's opted-in MCP servers (resolved registry definitions, secrets
    *  excluded — the backend pulls those from the keychain). Omitted = no MCP.
@@ -445,29 +492,32 @@ export interface AgentSessionArgs {
  * Runs one turn of a write-capable agent session: the CLI implements
  * `userPrompt` full-auto inside the worktree, streaming the same events as a
  * review. Follow-up turns (`resume: true`) keep the full conversation + worktree
- * state. On the host each CLI is worktree-confined — Codex via its own OS sandbox
- * (`-s workspace-write`), the others "soft" (Claude `bypassPermissions`, Copilot
- * `--add-dir`, opencode `--dangerously-skip-permissions`); Claude and Codex can
- * also run in a container (kernel boundary). Settles like {@link runAgentReview}:
+ * state. On the host only Codex is confined (its OS sandbox, `-s workspace-write`);
+ * the others start in the worktree with nothing confining their commands. Every
+ * agent but Antigravity can also run in a container. Settles like {@link runAgentReview}:
  * with the turn's terminal event after `onEvent` received one, or with `null` at
- * once on cancel. A Claude or Copilot resume (not a fork) whose CLI answers, before
- * any output, that the conversation does not exist runs once more as a first turn
- * under the same ids; that answer never reaches `onEvent`, and a notice goes out
- * just ahead of the second attempt's first event unless that event is a failure.
+ * once on cancel. A Claude, Copilot or Antigravity resume (not a fork) whose CLI
+ * answers, before any output, that the conversation does not exist runs once more
+ * as a first turn under the same ids; that answer never reaches `onEvent`, and a
+ * notice goes out just ahead of the second attempt's first event unless that event
+ * is a failure. Claude and Copilot name the conversation by `sessionId`, Antigravity
+ * by `nativeSessionId` (without one it has nothing to resume, so no retry).
  */
 export async function runAgentSession(
   args: AgentSessionArgs,
 ): Promise<ReviewEvent | null> {
   const { agent, runId } = args;
-  if ((agent !== "claude" && agent !== "copilot") || !args.resume || args.fork)
+  const resumeKey = resumeKeyFor(args);
+  if (resumeKey === null || !args.resume || args.fork)
     return sessionTurn(args, args.onEvent);
+  const label = RESUME_MISS_LABELS[resumeKey.agent];
   // Recorded before the first await, so a Stop issued at once still counts.
   liveRuns.add(runId);
   try {
     let held = false;
     let output = false;
     const first = await sessionTurn(args, (event) => {
-      if (!held && !output && isResumeMiss(agent, args.sessionId, event)) {
+      if (!held && !output && isResumeMiss(agent, resumeKey.key, event)) {
         held = true;
         return;
       }
@@ -489,7 +539,7 @@ export async function runAgentSession(
           safeDeliver(args.onEvent, {
             kind: "notice",
             code: NOTICE_SESSION_RESET,
-            text: resumeMissNote(RESUME_MISS_LABELS[agent]),
+            text: resumeMissNote(label),
           });
       }
       args.onEvent(event);
@@ -507,10 +557,26 @@ const cancelledRuns = new Set<string>();
 
 /** The agents whose missing conversation `isResumeMiss` recognises, as the pickers
  *  name them. */
-const RESUME_MISS_LABELS: Record<"claude" | "copilot", string> = {
+const RESUME_MISS_LABELS = {
   claude: "Claude",
   copilot: "GitHub Copilot",
-};
+  antigravity: "Antigravity",
+} as const satisfies Partial<Record<AgentKind, string>>;
+
+type ResumableAgent = keyof typeof RESUME_MISS_LABELS;
+
+/** The id the CLI names a missing conversation by, or null when this run can't retry
+ *  a resume miss. */
+function resumeKeyFor(
+  args: AgentSessionArgs,
+): { agent: ResumableAgent; key: string } | null {
+  const { agent } = args;
+  if (agent === "claude" || agent === "copilot")
+    return { agent, key: args.sessionId };
+  if (agent === "antigravity" && args.nativeSessionId)
+    return { agent, key: args.nativeSessionId };
+  return null;
+}
 
 /** The note for a turn that started a new conversation; one template with the Rust
  *  `NOTICE_RESET_GENERIC` and `fresh_start_note`. */
@@ -518,12 +584,13 @@ export function resumeMissNote(label: string): string {
   return `GitDesktop could not continue the earlier ${label} conversation, so this turn started a new one. The agent does not remember the earlier turns.`;
 }
 
-/** Whether `event` is the CLI's own answer that conversation `sessionId` does not
- *  exist (Claude 2.1.311, Copilot CLI 1.0.105, probed on the host). Anything else,
- *  a reworded answer included, is not, so an unrecognised miss fails as before. */
+/** Whether `event` is the CLI's own answer that conversation `resumeKey` does not
+ *  exist (Claude 2.1.311, Copilot CLI 1.0.105, probed on the host; Antigravity's
+ *  key is its native conversation id). Anything else, a reworded answer included,
+ *  is not, so an unrecognised miss fails as before. */
 export function isResumeMiss(
-  agent: AgentSessionArgs["agent"],
-  sessionId: string,
+  agent: AgentKind,
+  resumeKey: string,
   event: ReviewEvent,
 ): boolean {
   if (agent === "claude")
@@ -531,16 +598,26 @@ export function isResumeMiss(
       event.kind === "done" &&
       event.isError &&
       event.text.trim() ===
-        `No conversation found with session ID: ${sessionId}`
+        `No conversation found with session ID: ${resumeKey}`
     );
-  if (agent !== "copilot" || event.kind !== "error" || event.timedOut)
+  if (
+    (agent !== "copilot" && agent !== "antigravity") ||
+    event.kind !== "error" ||
+    event.timedOut
+  )
     return false;
-  // Copilot prints the sentence as stderr's first line, then a usage block.
+  // Both print the sentence as stderr's first line, then more lines.
   const line = event.message.split(/\r?\n/, 1)[0].trim();
+  if (agent === "antigravity")
+    // The bare spelling is the backend's own, when its bounded stderr read gave up.
+    return (
+      line === `error: conversation "${resumeKey}" not found` ||
+      line === `conversation "${resumeKey}" not found`
+    );
   const sentence = line.startsWith("Error: ")
     ? line.slice("Error: ".length)
     : line;
-  return sentence === `No session, task, or name matched '${sessionId}'.`;
+  return sentence === `No session, task, or name matched '${resumeKey}'.`;
 }
 
 /** One `agent_session` invoke through its own gated channel. */

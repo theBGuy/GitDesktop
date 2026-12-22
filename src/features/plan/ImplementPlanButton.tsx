@@ -1,6 +1,7 @@
 import { Popover } from "@base-ui/react/popover";
 import { PlayIcon } from "@phosphor-icons/react";
 import { useId, useState } from "react";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { usePanelPortalContainer } from "@/components/panel-portal";
 import { Button } from "@/components/ui/button";
 import {
@@ -12,6 +13,11 @@ import {
 import { clearAgentSelection } from "@/features/sessions/agentSelect";
 import { useSessionsStore } from "@/features/sessions/store";
 import { type AgentKind, extractContextPack } from "@/lib/ai/agent";
+import {
+  CONTAINER_BLOCKED_FALLBACK_IN_SETTINGS,
+  CONTAINER_BLOCKED_REASON_IN_SETTINGS,
+  CONTAINER_CAPABLE,
+} from "@/lib/ai/agent-capabilities";
 import { useEffortControl } from "@/lib/ai/effort-levels";
 import { buildImplementPrompt } from "@/lib/ai/prompt";
 import { useSettings } from "@/lib/settings/queries";
@@ -66,8 +72,10 @@ export function ImplementPlanButton({ run }: { run: PlanRun }) {
           <Popover.Popup className="w-80 bg-popover p-3 text-popover-foreground shadow-md ring-1 ring-foreground/10">
             <p className="text-xs font-medium">Implement with an agent</p>
             <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-              Starts a write-capable session in an isolated worktree — your
-              working tree is never touched.
+              Starts a write-capable session in its own worktree on its own
+              branch. On the host the agent's commands are not confined to that
+              worktree, except under Codex's OS sandbox; a container session is
+              confined.
             </p>
             <ImplementPickers
               agent={agent}
@@ -80,13 +88,44 @@ export function ImplementPlanButton({ run }: { run: PlanRun }) {
               onModel={setModel}
               onEffort={setEffort}
             />
-            <Button size="sm" className="mt-2.5 w-full" onClick={onStart}>
-              Start session
-            </Button>
+            <StartSessionButton agent={agent} onStart={onStart} />
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>
     </Popover.Root>
+  );
+}
+
+/** Start session, held while the stored isolation is Container and the agent can't
+ *  run in one: this popover has no Isolation control, so its reason points at
+ *  Settings. Unresolved settings hold nothing here: `start()` reads them itself and
+ *  refuses when that read fails or names Container for this agent. */
+function StartSessionButton({
+  agent,
+  onStart,
+}: {
+  agent: AgentKind;
+  onStart: () => void;
+}) {
+  const settings = useSettings();
+  const blocked =
+    settings.data?.agentIsolation === "container" && !CONTAINER_CAPABLE[agent];
+  return (
+    <DisabledReasonButton
+      size="sm"
+      className="w-full"
+      wrapperClassName="mt-2.5 flex w-full"
+      disabled={blocked}
+      reason={
+        blocked
+          ? (CONTAINER_BLOCKED_REASON_IN_SETTINGS[agent] ??
+            CONTAINER_BLOCKED_FALLBACK_IN_SETTINGS)
+          : null
+      }
+      onClick={onStart}
+    >
+      Start session
+    </DisabledReasonButton>
   );
 }
 

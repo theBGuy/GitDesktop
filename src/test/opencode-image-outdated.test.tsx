@@ -15,6 +15,27 @@ vi.mock("@/lib/ai/sandbox", async (importOriginal) => ({
   detectContainerSandbox: vi.fn(),
 }));
 
+// A probe that failed with nothing loaded, as the shared query reports it.
+const failedProbe = vi.hoisted(() => ({ on: false }));
+vi.mock("@/lib/ai/sandbox-queries", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/lib/ai/sandbox-queries")>();
+  return {
+    ...actual,
+    useContainerStatus: (
+      args: Parameters<typeof actual.useContainerStatus>[0],
+    ) => {
+      const real = actual.useContainerStatus({
+        ...args,
+        enabled: args.enabled && !failedProbe.on,
+      });
+      return failedProbe.on
+        ? { data: undefined, isLoading: false, isError: true }
+        : real;
+    },
+  };
+});
+
 type AgentId = (typeof IMAGE_AGENT_IDS)[number];
 
 const GENERIC = /doesn't match this Node version \/ agent selection/;
@@ -47,7 +68,10 @@ function mount(providers: AgentId[]) {
   );
 }
 
-beforeEach(() => vi.mocked(detectContainerSandbox).mockReset());
+beforeEach(() => {
+  vi.mocked(detectContainerSandbox).mockReset();
+  failedProbe.on = false;
+});
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
 describe("Settings > AI, the agent image row", () => {
@@ -80,5 +104,31 @@ describe("Settings > AI, the agent image row", () => {
     mount(["claude", "opencode"]);
     expect(await screen.findByText(GENERIC)).toBeInTheDocument();
     expect(screen.queryByText(OPENCODE_IMAGE_OUTDATED_DETAIL)).toBeNull();
+  });
+});
+
+const NO_RUNTIME =
+  "No Docker or Podman found, so sessions can't start in a container. Install Docker or Podman, or turn this off to run sessions on the host, each in its own worktree on its own branch, where only Codex's OS sandbox confines an agent's commands.";
+const UNCHECKED = "Couldn't check for Docker or Podman.";
+
+describe("Settings > AI, the container runtime row", () => {
+  // The composer blocks Start on this answer, so the row says sessions can't start.
+  it("a probe that found no runtime says sessions can't start in a container", async () => {
+    vi.mocked(detectContainerSandbox).mockResolvedValue(
+      status({ runtime: null, ready: false, imagePresent: false }),
+    );
+    mount(["claude"]);
+    expect(await screen.findByText(NO_RUNTIME)).toBeInTheDocument();
+    expect(screen.queryByText(UNCHECKED)).toBeNull();
+  });
+
+  // A failed probe proves nothing about the runtime, and the composer still starts.
+  it("a probe that failed claims no runtime is missing", async () => {
+    failedProbe.on = true;
+    mount(["claude"]);
+    const row = await screen.findByText(UNCHECKED);
+    expect(row.textContent?.trim()).toBe(UNCHECKED);
+    expect(screen.queryByText(/No Docker or Podman found/)).toBeNull();
+    expect(screen.queryByText(/turn this off/)).toBeNull();
   });
 });

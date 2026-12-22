@@ -45,6 +45,10 @@ export const prepareContainerSandbox = (
 export const cleanupContainerSandbox = (sessionId: string) =>
   invoke<void>("agent_sandbox_cleanup", { sessionId });
 
+/** Removes a host session's per-session agent folder (agents in `HOST_HOME_CLEANUP`). */
+export const cleanupHostAgentHome = (sessionId: string) =>
+  invoke<void>("agent_host_home_cleanup", { sessionId });
+
 /** The state of a repo's per-repo custom agent image, built from its
  *  `.gitdesktop/agent.Dockerfile` (layered on the managed base). */
 export interface CustomImageStatus {

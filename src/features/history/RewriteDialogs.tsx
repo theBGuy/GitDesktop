@@ -21,6 +21,7 @@ import {
   type HiddenCause,
   hiddenCause,
 } from "@/lib/ai/ignore";
+import { withoutLocalFileLinks } from "@/lib/ai/local-file-links";
 import { buildCommitPrompt } from "@/lib/ai/prompt";
 import { required, useAppForm } from "@/lib/form";
 import {
@@ -195,7 +196,7 @@ export function useGenerateSquashMessage(
           break;
         }
         buffer += chunk;
-        onText(buffer);
+        onText(withoutLocalFileLinks(buffer));
       }
     } catch (e) {
       if (!stopped()) toastError(e);

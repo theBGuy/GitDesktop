@@ -1,10 +1,11 @@
 import { invoke } from "@/lib/tauri/invoke";
 
-/** Hands a repo-aware CLI review a detached checkout of `sha` so it reads the
- *  PR head's files without moving the active branch: one reused worktree per
- *  repository, or a throwaway mint when that one is unavailable. Returns the
- *  path, or null when one isn't needed/possible (already on that commit, object
- *  not local, or both checkouts failed) — caller uses the repo root. */
+/** Hands a CLI review that reads the repository a detached checkout of `sha`, so
+ *  it reads the reviewed files without moving the active branch: one reused
+ *  worktree per repository, or a throwaway mint when that one is unavailable.
+ *  Null only when the checkout is already at that commit (caller uses the repo
+ *  root); rejects when the commit can't be prepared (object not local, or the
+ *  checkout failed), and the caller stops the review. */
 export const gitReviewWorktree = (repoPath: string, sha: string) =>
   invoke<string | null>("git_review_worktree", { repoPath, sha });
 

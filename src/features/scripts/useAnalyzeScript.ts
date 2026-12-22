@@ -107,7 +107,7 @@ export function useAnalyzeScript(repoPath: string) {
           `Only document arguments the script really reads — never invent any.`,
         ].join("\n");
         const prompt = `${sourceLine}${truncated ? " (truncated)" : ""}\n\n${content}`;
-        return { system, prompt };
+        return { system, prompt, verbatim: true };
       });
 
       if (buffer === null) return;

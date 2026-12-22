@@ -192,6 +192,10 @@ const OUTCOME_REASON: Record<
     text: asText(outcome.detail) || "Skipped — no changes to review",
     tone: "muted",
   }),
+  "head-moved": () => ({
+    text: "Skipped — the pull request's head commit changed before the review ran",
+    tone: "muted",
+  }),
   cancelled: () => ({ text: "Cancelled", tone: "muted" }),
   // Not an ending: the run holding the claim is producing this review, so the
   // "Skipped — " grammar the other skips share would read as a dead end.

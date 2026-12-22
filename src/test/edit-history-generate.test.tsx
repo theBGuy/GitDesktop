@@ -173,6 +173,19 @@ describe("Edit history reword generation", () => {
     );
   });
 
+  it("drops a link to a local file that arrives in two chunks", async () => {
+    const user = userEvent.setup();
+    renderDialog();
+    await rewordSecond(user);
+    await startGenerate(user);
+    await act(async () => feeds[0].push("Fix [src/a.ts](file:///C:/Us"));
+    await act(async () => feeds[0].push("ers/me/src/a.ts)"));
+    await act(async () => feeds[0].end());
+    await waitFor(() =>
+      expect(messageOf("Second")).toHaveValue("Fix src/a.ts"),
+    );
+  });
+
   it("keeps the run through a hide and show with no reseed", async () => {
     const user = userEvent.setup();
     const dialog = renderDialog();

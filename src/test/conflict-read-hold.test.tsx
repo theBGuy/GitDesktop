@@ -153,7 +153,7 @@ beforeEach(() => {
     }),
   );
   vi.mocked(gitStage).mockImplementation(async () => undefined);
-  stream.run.mockImplementation(async () => false);
+  stream.run.mockImplementation(async () => null);
   useUiStore.setState(useUiStore.getInitialState(), true);
   useUiStore.setState({ repoPath: REPO });
   useConfirm.setState({ request: null, requestHold: null });

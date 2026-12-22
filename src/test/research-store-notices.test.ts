@@ -11,6 +11,7 @@ import {
   type ReviewEvent,
   runAgentSession,
 } from "@/lib/ai/agent";
+import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { readRepoInstructions } from "@/lib/git/api";
 import { toastError } from "@/lib/toast";
 
@@ -30,6 +31,10 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/features/research/persistence", () => ({
   loadPersistedResearch: vi.fn(async () => []),
   savePersistedResearch: vi.fn(async () => undefined),
+}));
+vi.mock("@/lib/ai/sandbox", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/sandbox")>()),
+  cleanupHostAgentHome: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/notifications/emit", () => ({ emitNotification: vi.fn() }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
@@ -821,5 +826,152 @@ describe("distill", () => {
     await flush();
     expect(flags()).toEqual(IDLE);
     expect(toastError).not.toHaveBeenCalled();
+  });
+});
+
+describe("research store: the prompts follow the run's own agent", () => {
+  /** The first turn's system and user prompt, then a switched follow-up's prompt. */
+  async function promptsOf(agent: ResearchGenerateArgs["agent"]) {
+    const id = useResearchStore.getState().start({ ...ARGS, agent });
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    const first = `${runs[0].args.systemPrompt}\n${runs[0].args.userPrompt}`;
+    runs[0].settle();
+    await vi.waitFor(() => expect(find(id)?.generating).toBe(false));
+    useResearchStore.getState().sendFollowUp(id, "m", "brainstorm", "");
+    await vi.waitFor(() => expect(runs).toHaveLength(2));
+    const followUp = runs[1].args.userPrompt;
+    runs[1].settle();
+    await flush();
+    return { first, followUp };
+  }
+  const BY_PATH =
+    'names in its "Repository:" line, reading files there by absolute path';
+
+  it("an Antigravity run is told it searches only and reads the repository by path", async () => {
+    const { first, followUp } = await promptsOf("antigravity");
+    for (const text of [first, followUp]) {
+      expect(text).toContain(BY_PATH);
+      expect(text).toContain("web search");
+      expect(text).not.toContain("fetch");
+      expect(text).not.toContain("you actually read");
+    }
+    expect(first).toContain("This run cannot open pages");
+  });
+
+  it("a Claude run keeps the page-reading wording and no by-path rule", async () => {
+    const { first, followUp } = await promptsOf("claude");
+    for (const text of [first, followUp]) {
+      expect(text).toContain("web search/fetch");
+      expect(text).not.toContain(BY_PATH);
+    }
+    expect(first).not.toContain("This run cannot open pages");
+  });
+});
+
+describe("research store: links to local files", () => {
+  const LINK = "[`src/a.ts`](file:///C:/Users/me/repo/src/a.ts#L5)";
+  const MD = `# About ${LINK}\n\nRead ${LINK}.`;
+  const CLEAN = "# About `src/a.ts`:5\n\nRead `src/a.ts`:5.";
+
+  it.each([
+    ["plain", MD],
+    ["wrapped in a fence", `\`\`\`markdown\n${MD}\n\`\`\``],
+  ])("never reach the report (%s answer)", async (_how, text) => {
+    useResearchStore.setState({ runs: [research("a")] });
+    const run = await startTurn("a");
+    run.emit({ kind: "done", text, costUsd: null, isError: false });
+    await run.finish();
+    expect(find("a")?.report).toEqual({
+      title: "About `src/a.ts`:5",
+      report: CLEAN,
+    });
+  });
+
+  it("never reach the stored text, streamed or left by a killed run", async () => {
+    useResearchStore.setState({ runs: [research("a"), research("b")] });
+    const a = await startTurn("a");
+    a.emit({ kind: "delta", text: MD });
+    expect(find("a")?.text).toBe(CLEAN);
+    await a.finish();
+    const b = await startTurn("b");
+    b.emit({
+      kind: "error",
+      message: "timed out",
+      partialText: MD,
+      timedOut: true,
+    });
+    await b.finish();
+    expect(find("b")?.text).toBe(CLEAN);
+  });
+
+  it("never reach a distilled brief", async () => {
+    useResearchStore.setState({
+      runs: [{ ...research("a"), agent: "claude", text: CLEAN }],
+    });
+    const brief = useResearchStore.getState().distillPlanBrief("a");
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    const terminal: ReviewEvent = {
+      kind: "done",
+      text: MD,
+      costUsd: null,
+      isError: false,
+    };
+    runs[0].emit(terminal);
+    runs[0].settle(terminal);
+    expect(await brief).toBe(CLEAN);
+  });
+});
+
+describe("research store: Antigravity's session folder", () => {
+  const cleanups = () => vi.mocked(cleanupHostAgentHome).mock.calls;
+  const agy = (id: string): ResearchRun => ({
+    ...research(id),
+    agent: "antigravity",
+  });
+
+  beforeEach(() => vi.mocked(cleanupHostAgentHome).mockClear());
+
+  it("remove cleans the run's folder under its session id", () => {
+    useResearchStore.setState({ runs: [agy("a")] });
+    useResearchStore.getState().remove("a");
+    expect(cleanups()).toEqual([["sid-a"]]);
+  });
+
+  it("restart cleans under the id the run had before", async () => {
+    useResearchStore.setState({ runs: [agy("a")] });
+    useResearchStore.getState().restart("a");
+    expect(cleanups()).toEqual([["sid-a"]]);
+    expect(find("a")?.sessionId).not.toBe("sid-a");
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    runs[0].settle();
+    await flush();
+  });
+
+  it("a removal mid-turn sends the cleanup once, after the cancel, while the turn still runs", async () => {
+    useResearchStore.setState({ runs: [agy("a")] });
+    const turn = await startTurn("a");
+    useResearchStore.getState().remove("a");
+    expect(cleanups()).toEqual([["sid-a"]]);
+    const [cancelled] = vi.mocked(cancelAgentSession).mock.invocationCallOrder;
+    const [cleaned] = vi.mocked(cleanupHostAgentHome).mock.invocationCallOrder;
+    expect(cancelled).toBeLessThan(cleaned);
+    await turn.settleStale();
+    expect(cleanups()).toEqual([["sid-a"]]);
+    expect(find("a")).toBeUndefined();
+  });
+
+  it("a Claude run calls nothing", async () => {
+    useResearchStore.setState({
+      runs: [
+        { ...research("a"), agent: "claude" },
+        { ...research("b"), agent: "claude" },
+      ],
+    });
+    useResearchStore.getState().restart("a");
+    useResearchStore.getState().remove("b");
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    runs[0].settle();
+    await flush();
+    expect(cleanups()).toEqual([]);
   });
 });

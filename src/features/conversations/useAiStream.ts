@@ -8,6 +8,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { createAiClient, MissingApiKeyError } from "@/lib/ai/client";
+import { withoutLocalFileLinks } from "@/lib/ai/local-file-links";
 import { normPath } from "@/lib/git/path";
 import { loadSettings } from "@/lib/settings/api";
 import { repoNameFromPath } from "@/lib/stores/notifications";
@@ -24,6 +25,9 @@ export const CREATE_PENDING_GENERATE_REASON = "Wait for the create to finish";
 export interface AiStreamRequest {
   system: string;
   prompt: string;
+  /** The output is file content or data, so nothing in it is rewritten; omitted, it
+   *  is prose and loses its links to local files. */
+  verbatim?: boolean;
 }
 
 /**
@@ -68,6 +72,9 @@ export function useAiStream(repoPath: string) {
         if (!request) return null;
         const client = await createAiClient(settings.ai);
         let buffer = "";
+        // The whole buffer each time: a link can be split across chunks.
+        const cleaned = () =>
+          request.verbatim ? buffer : withoutLocalFileLinks(buffer);
         for await (const chunk of client.stream({
           system: request.system,
           prompt: request.prompt,
@@ -79,9 +86,9 @@ export function useAiStream(repoPath: string) {
           // abort reaches it, the final buffer included.
           if (abort.signal.aborted) break;
           buffer += chunk;
-          opts?.onChunk?.(buffer);
+          opts?.onChunk?.(cleaned());
         }
-        return abort.signal.aborted ? null : buffer;
+        return abort.signal.aborted ? null : cleaned();
       } catch (e) {
         if (!abort.signal.aborted) {
           // The surface that started this run may be off-screen by now, so a

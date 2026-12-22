@@ -93,6 +93,54 @@ test("a terminal carried only by the return settles as done", () => {
   assert.equal(whole.texts.at(-1), FINAL);
 });
 
+test("local file links leave every text and the thoughts, and the narration still peels", () => {
+  const { run, texts } = harness();
+  const link = "[src/a.ts](file:///C:/Users/me/repo/src/a.ts#L5-L8)";
+  const answer = `### Report\nSee ${link}.`;
+  run.onEvent(delta(`Reading ${link}…`));
+  run.onEvent(delta("\n\n"));
+  run.onEvent(delta(answer));
+  assert.deepEqual(run.onEvent(done(answer)), {
+    kind: "done",
+    costUsd: null,
+    thoughts: "Reading src/a.ts:5-8…",
+  });
+  assert.equal(texts.at(-1), "### Report\nSee src/a.ts:5-8.");
+  assert.deepEqual(
+    texts.filter((t) => /file:/i.test(t)),
+    [],
+  );
+
+  const killed = harness();
+  killed.run.onEvent(error("timed out", { partialText: answer }));
+  assert.deepEqual(killed.texts, ["### Report\nSee src/a.ts:5-8."]);
+});
+
+test("verbatim leaves the text raw on every path", () => {
+  const answer = "[a](file:///x) file:///C:/Users/me/a";
+  for (const verbatim of [true, false]) {
+    const settle = (events) => {
+      const texts = [];
+      const run = createCliSettle({
+        setText: (t) => texts.push(t),
+        setStatus: () => {},
+        verbatim,
+      });
+      const outcome = events.map((e) => run.onEvent(e)).at(-1);
+      return { texts, outcome };
+    };
+    const shown = verbatim ? answer : "a a";
+    const finished = settle([delta(answer), delta(answer), done(answer)]);
+    assert.equal(finished.texts[0], shown);
+    assert.equal(finished.texts.at(-1), shown);
+    assert.equal(finished.outcome.thoughts, shown);
+    assert.deepEqual(
+      settle([error("timed out", { partialText: answer })]).texts,
+      [shown],
+    );
+  }
+});
+
 test("a cancelled bare return resolves, keeping the buffer as-is", () => {
   const { run, texts } = harness();
   for (const d of CUT_DELTAS) run.onEvent(delta(d));
@@ -171,6 +219,27 @@ test("status and tool events drive the status line", () => {
   run.onEvent({ kind: "tool", tool: "search", target: null });
   run.onEvent({ kind: "nativeSession", id: "ses_1" });
   assert.deepEqual(statuses, ["Preparing…", "Reading src/a.ts…", "Searching…"]);
+});
+
+test("a notice reaches onNotice and settles nothing, leaving text and status alone", () => {
+  const texts = [];
+  const statuses = [];
+  const notices = [];
+  const run = createCliSettle({
+    setText: (t) => texts.push(t),
+    setStatus: (s) => statuses.push(s),
+    onNotice: (code, text) => notices.push([code, text]),
+  });
+  assert.equal(run.onEvent({ kind: "delta", text: "A" }), null);
+  assert.equal(
+    run.onEvent({ kind: "notice", code: "agyToolBlocked", text: "S" }),
+    null,
+  );
+  assert.deepEqual(notices, [["agyToolBlocked", "S"]]);
+  assert.deepEqual(texts, ["A"]);
+  assert.deepEqual(statuses, []);
+  // Still unsettled: the terminal that follows settles the run.
+  assert.equal(run.onEvent(done("A")).kind, "done");
 });
 
 test("gate: a returned terminal waits for the channel's own, keeping late deltas in order", async () => {
@@ -301,4 +370,109 @@ test("gate: the latch is set before a throwing consumer runs", async () => {
   gate.onMessage(done(FINAL));
   await gate.finish(done(FINAL));
   assert.equal(delivered.length, 1);
+});
+
+const notice = (text, code = "agyToolBlocked") => ({
+  kind: "notice",
+  code,
+  text,
+});
+const recovered = (text) =>
+  notice(text, settleModule.RETURNED_NOTICE_CODE ?? "missing-export");
+
+/** A gate with a short bound, recording every delivered event. */
+function recordingGate(boundMs = 20) {
+  const delivered = [];
+  const gate = settleModule.createChannelGate({
+    boundMs,
+    deliver: (event) => delivered.push(event),
+  });
+  return { gate, delivered };
+}
+
+test("gate: a replayed terminal is preceded by the returned notices the channel never delivered", async () => {
+  const { gate, delivered } = recordingGate();
+  gate.onMessage(delta("partial"));
+  const returned = done(FINAL);
+  await gate.finish(returned, ["First warning.", "Second warning."]);
+  assert.deepEqual(delivered, [
+    delta("partial"),
+    recovered("First warning."),
+    recovered("Second warning."),
+    returned,
+  ]);
+});
+
+test("gate: a notice the channel delivered is not delivered twice", async () => {
+  const { gate, delivered } = recordingGate();
+  gate.onMessage(notice("First warning."));
+  const returned = done(FINAL);
+  await gate.finish(returned, ["First warning.", "Second warning."]);
+  assert.deepEqual(delivered, [
+    notice("First warning."),
+    recovered("Second warning."),
+    returned,
+  ]);
+});
+
+test("gate: a repeated sentence is recovered once per missing copy", async () => {
+  const { gate, delivered } = recordingGate();
+  gate.onMessage(notice("Blocked a step."));
+  const returned = done(FINAL);
+  await gate.finish(returned, [
+    "Blocked a step.",
+    "Blocked a step.",
+    "Blocked a step.",
+  ]);
+  assert.deepEqual(delivered, [
+    notice("Blocked a step."),
+    recovered("Blocked a step."),
+    recovered("Blocked a step."),
+    returned,
+  ]);
+});
+
+test("gate: a channel terminal inside the bound recovers nothing", async () => {
+  const { gate, delivered } = recordingGate(10_000);
+  const finished = gate.finish(done(FINAL), ["First warning."]);
+  await tick();
+  const channelDone = done(FINAL);
+  gate.onMessage(channelDone);
+  await finished;
+  assert.deepEqual(delivered, [channelDone]);
+});
+
+test("gate: a channel terminal delivered before the return recovers nothing", async () => {
+  const { gate, delivered } = recordingGate(10_000);
+  const channelDone = done(FINAL);
+  gate.onMessage(channelDone);
+  await gate.finish(done(FINAL), ["First warning."]);
+  assert.deepEqual(delivered, [channelDone]);
+});
+
+test("gate: a null return recovers nothing", async () => {
+  const { gate, delivered } = recordingGate();
+  gate.onMessage(delta("partial"));
+  await gate.finish(null, ["First warning."]);
+  // Past the bound: no late replay delivers the notice either.
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(delivered, [delta("partial")]);
+});
+
+test("gate: a consumer that throws on a recovered notice still gets the terminal", async () => {
+  const delivered = [];
+  const gate = settleModule.createChannelGate({
+    boundMs: 20,
+    deliver: (event) => {
+      delivered.push(event);
+      if (event.kind === "notice") throw new Error("consumer bug");
+    },
+  });
+  const returned = done(FINAL);
+  await gate.finish(returned, ["First warning.", "Second warning."]);
+  assert.deepEqual(delivered, [
+    recovered("First warning."),
+    recovered("Second warning."),
+    returned,
+  ]);
 });

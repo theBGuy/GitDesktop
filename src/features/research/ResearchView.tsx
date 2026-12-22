@@ -87,6 +87,7 @@ const AGENT_LABEL: Record<AgentKind, string> = {
   codex: "Codex",
   copilot: "Copilot",
   opencode: "opencode",
+  antigravity: "Antigravity",
 };
 
 /** Per-intent copy: heading + textarea placeholder + a one-line read-only note. */

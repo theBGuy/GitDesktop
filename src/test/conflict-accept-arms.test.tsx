@@ -153,7 +153,7 @@ const OWNED_HELD: Walk = {
 
 beforeEach(() => {
   stream.text = CLEAN;
-  stream.run.mockImplementation(async () => true);
+  stream.run.mockImplementation(async () => stream.text);
   vi.mocked(loadSettings).mockImplementation(async () =>
     structuredClone(DEFAULT_SETTINGS),
   );

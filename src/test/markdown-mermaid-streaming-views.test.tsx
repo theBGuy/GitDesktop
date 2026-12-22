@@ -99,7 +99,7 @@ vi.mock("@/lib/ai/stream", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/stream")>()),
   useAiTextStream: () => ({
     ...useStream(),
-    run: async () => true,
+    run: async () => useStream.getState().text,
     cancel: () => undefined,
     reset: () => undefined,
     status: "",
@@ -329,6 +329,7 @@ describe("the AI review panel", () => {
         phase,
         error: "",
         thoughts: "",
+        notices: [],
         startedAt: 1_700_000_000_000,
         endedAt: undefined,
         recordId: undefined,

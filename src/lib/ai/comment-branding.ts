@@ -30,6 +30,24 @@ export interface AiCommentParts {
    *  exactly what was neutralized, and name what it could not. For the automated
    *  seam only, where nobody is present to confirm intent. */
   neutralizeRefs?: boolean;
+  /** The run's distinct warning sentences, disclosed on one line under the footer.
+   *  Untrusted text: references and mentions in it are shown as code, never live. */
+  notices?: readonly string[];
+}
+
+/** How the one-line disclosure of a run's warnings opens. */
+export const REVIEWER_WARNINGS_LEAD = "Reviewer warnings: ";
+
+/** One notice as text for the disclosure's single code span, where mentions,
+ *  references, links and emphasis are all inert: whitespace collapsed so it can't
+ *  break the line, and backticks (which could close the span), brackets and angle
+ *  brackets dropped. */
+function inertNotice(text: string): string {
+  return text
+    .replace(/\s+/g, " ")
+    .replace(/[`[\]<>]/g, "")
+    .replace(/ {2,}/g, " ")
+    .trim();
 }
 
 /**
@@ -1290,6 +1308,7 @@ export function buildAiCommentBody({
   automated,
   text,
   neutralizeRefs,
+  notices,
 }: AiCommentParts): string {
   const meta = automated ? " · automated" : "";
   // Both triggers deliberately, no provider: this seam has none in hand, and a
@@ -1313,6 +1332,10 @@ export function buildAiCommentBody({
     disclosure = `\n\n_References ${done} are shown as plain text — this automated run could not confirm they were meant to link.${couldNot}_`;
   } else if (missed) {
     disclosure = `\n\n_This automated run could not neutralize ${missed} — verify before trusting any links it created._`;
+  }
+  const warned = (notices ?? []).map(inertNotice).filter((n) => n !== "");
+  if (warned.length > 0) {
+    disclosure += `\n\n_${REVIEWER_WARNINGS_LEAD}\`${warned.join(" ")}\`_`;
   }
   return `🤖 **GitDesktop AI ${kind}** · \`${model}\`${meta}\n\n---\n\n${body}\n\n---\n\n_Posted by [GitDesktop](${GD_COMMENT_ANCHOR}) — AI output, verify before acting on it._${disclosure}`;
 }

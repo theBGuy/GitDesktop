@@ -1099,7 +1099,19 @@ async fn ephemeral_review_worktree(repo_path: &str, sha: &str) -> AppResult<Opti
     )
     .await?;
     if out.code != 0 {
-        return Ok(None);
+        let reason = out
+            .stderr
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        return Err(AppError::Command(format!(
+            "GitDesktop couldn't check out {sha} for the review: {}",
+            if reason.is_empty() {
+                format!("git worktree add exited with code {}", out.code)
+            } else {
+                reason.trim().to_string()
+            }
+        )));
     }
     Ok(Some(path_str))
 }
@@ -1108,11 +1120,10 @@ async fn ephemeral_review_worktree(repo_path: &str, sha: &str) -> AppResult<Opti
 /// head's files without moving the user's active branch. One worktree per repository
 /// — shared by all its checkouts — is reused across reviews: a later run re-points it
 /// with `checkout --detach --force`, which rewrites only the files that differ. A
-/// review that finds it claimed gets a throwaway OS-temp mint instead. Returns `None`
-/// when a worktree isn't needed or possible — the repo is already on that commit (its
-/// own working tree matches), the object isn't local (an un-fetched remote PR), or
-/// both checkouts fail — so the caller falls back to the repo root. Best-effort:
-/// never the source of a review failure.
+/// review that finds it claimed gets a throwaway OS-temp mint instead. `Ok(None)` means
+/// only that the repo is already on that commit, so the caller reviews the repo root;
+/// any checkout that can't be prepared (an object that isn't local, a failed add, a git
+/// failure) is an `Err` with the reason, and the caller stops the review.
 ///
 /// The claim taken here is released by `git_remove_worktree`, which the caller runs
 /// when the review settles.
@@ -1143,7 +1154,9 @@ async fn git_review_worktree_core(
         .code
         == 0;
     if !present {
-        return Ok(None);
+        return Err(AppError::Command(format!(
+            "The commit {sha} isn't in this repository, so GitDesktop can't check it out for the review. Fetch it and try again."
+        )));
     }
     if let Some(persistent) = persistent_review_path(&repo_path).await {
         let path_str = persistent.to_string_lossy().into_owned();
@@ -2613,6 +2626,44 @@ mod tests {
 
         run(&repo, &["checkout", "-q", &default_branch]).await;
         (base, repo, sha1, sha2)
+    }
+
+    /// `None` answers only "already on this commit"; a commit that isn't local and a
+    /// checkout git refuses are each an error naming the reason.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_worktree_is_none_only_when_already_on_the_commit() {
+        let (base, repo, _, _) = seed_review_repo("review-exits").await;
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+
+        let head = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let same = git_review_worktree_core(&state, repo.clone(), head).await;
+        assert!(matches!(same, Ok(None)), "{same:?}");
+
+        let missing = "0123456789abcdef0123456789abcdef01234567".to_string();
+        match git_review_worktree_core(&state, repo.clone(), missing).await {
+            Err(AppError::Command(m)) => assert!(m.contains("isn't in this repository"), "{m}"),
+            other => panic!("a missing commit is an error, got {other:?}"),
+        }
+
+        // A tree is a local object no checkout can be made of, so both adds fail.
+        let tree = run(&repo, &["rev-parse", "HEAD^{tree}"])
+            .await
+            .trim()
+            .to_string();
+        match git_review_worktree_core(&state, repo.clone(), tree.clone()).await {
+            Err(AppError::Command(m)) => assert!(
+                m.starts_with(&format!(
+                    "GitDesktop couldn't check out {tree} for the review: "
+                )),
+                "{m}"
+            ),
+            other => panic!("a refused checkout is an error, got {other:?}"),
+        }
     }
 
     /// Epoch ms now — the clock the sweep's age gate subtracts a fixture's mtime from.

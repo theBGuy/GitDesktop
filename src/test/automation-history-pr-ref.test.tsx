@@ -25,6 +25,17 @@ vi.mock("@/lib/automations/history", async (importOriginal) => ({
       headSha: "abc",
       outcomes: [],
     } as AutomationHistoryEntry,
+    {
+      schemaVersion: 1,
+      id: "e2",
+      ts: "2026-11-20T09:00:00Z",
+      trigger: "pr-sync",
+      targetKind: "remote",
+      ref: "13",
+      title: "Bump deps",
+      headSha: "def",
+      outcomes: [{ action: "general", code: "head-moved" }],
+    } as AutomationHistoryEntry,
   ],
   recordAutomationPauseMarker: async () => undefined,
 }));
@@ -90,5 +101,16 @@ describe("automation history names a remote request by its forge's sigil", () =>
       } as ForgeStatus),
     );
     expect(await screen.findByText("!12 · Fix login")).toBeTruthy();
+  });
+});
+
+describe("automation history outcome rows", () => {
+  it("names a review skipped because the pull request's head commit changed before it ran", async () => {
+    renderOpen("github");
+    expect(
+      await screen.findByText(
+        "Skipped — the pull request's head commit changed before the review ran",
+      ),
+    ).toBeTruthy();
   });
 });
