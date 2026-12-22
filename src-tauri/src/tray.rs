@@ -4,6 +4,7 @@ use std::time::Duration;
 use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, Window, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 use crate::error::{AppError, AppResult};
@@ -75,6 +76,18 @@ pub(crate) fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+/// Brings the window back when an OS notification is clicked. In Rust, so it needs
+/// no awake webview; the webview's own listener does the navigating.
+pub(crate) fn raise_on_notification_click(app: &AppHandle) {
+    let handle = app.clone();
+    // Never an error on desktop.
+    let _ = app.notification().on_action(move |performed| {
+        if performed.action_id() == "tap" {
+            show_main_window(&handle);
+        }
+    });
 }
 
 /// In a `tauri dev` session, suffix the main window's title with "(Dev)" so the

@@ -133,6 +133,20 @@ export interface AppNotification {
   dedupeKey?: string;
 }
 
+/** What opening a notification needs, whether the click lands on its inbox row or
+ *  on the OS notification, whose own payload carries this: the in-app channel can
+ *  be off while the OS one is on, so there may be no row to look up. */
+export interface NotificationClick {
+  /** The inbox row's id; absent when no row was delivered. */
+  id?: string;
+  kind: string;
+  target?: NotificationTarget;
+  repoPath: string;
+  repoName: string;
+  /** See {@link AppNotification.repoId}. */
+  repoId?: string;
+}
+
 /** Keep the history bounded — oldest drop out (even if unread; the count is a
  *  "recent activity" window, not an audit log). */
 const CAP = 50;
@@ -322,7 +336,8 @@ void hydrateFromDisk().catch(() => undefined);
  * the event even when the window was focused (no OS notification fires there).
  * Pass a `dedupeKey` to collapse an accidental repeat of the SAME transition
  * within a few seconds (genuine later repeats — fail → pass → fail — still land,
- * since the window has elapsed).
+ * since the window has elapsed). Answers the row's id, the existing row's when
+ * the push was collapsed into it.
  */
 export function pushNotification(input: {
   kind: NotificationKind;
@@ -343,19 +358,18 @@ export function pushNotification(input: {
   /** Optional inline action for the row (memory-only; see {@link AppNotification.action}). */
   action?: { label: string; run: () => void };
   dedupeKey?: string;
-}): void {
+}): string {
   const now = Date.now();
   const { items } = useNotifStore.getState();
-  if (
+  const existing =
     input.dedupeKey &&
-    items.some(
+    items.find(
       (i) => i.dedupeKey === input.dedupeKey && now - i.ts < DEDUPE_WINDOW_MS,
-    )
-  ) {
-    return;
-  }
+    );
+  if (existing) return existing.id;
+  const id = crypto.randomUUID();
   useNotifStore.getState().push({
-    id: crypto.randomUUID(),
+    id,
     kind: input.kind,
     tone: input.tone,
     title: input.title,
@@ -373,6 +387,7 @@ export function pushNotification(input: {
     action: input.action,
     dedupeKey: input.dedupeKey,
   });
+  return id;
 }
 
 /** All notifications, newest first (push prepends, so `items` is already ordered). */
@@ -461,6 +476,9 @@ export function refuseIfSwitched(
   return !landed.live;
 }
 
+/** Whether the inbox still holds the row `id` names; false for no id. */
+export const hasNotification = (id: string | undefined): boolean =>
+  id !== undefined && useNotifStore.getState().items.some((i) => i.id === id);
 export const markNotificationRead = (id: string): void =>
   useNotifStore.getState().markRead(id);
 export const markAllNotificationsRead = (): void =>

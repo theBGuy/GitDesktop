@@ -1,10 +1,12 @@
 // App's settings palette actions: `cycle-theme` toasts only a theme it
-// actually wrote, and `toggle-sidebar-tab-position` flips the saved position.
+// actually wrote, and `toggle-sidebar-tab-position` flips the saved position. Also
+// when App lets an OS notification click open something.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
+import { useNotificationClicks } from "@/features/notifications/useNotificationClicks";
 import { dispatchAction } from "@/lib/hotkeys/handler-registry";
 import { ACTIONS, resolveDefaultBinding } from "@/lib/hotkeys/registry";
 import {
@@ -17,6 +19,7 @@ import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { commitTheme } from "@/lib/theme";
 
+const startup = vi.hoisted(() => ({ gitFound: true, tabsLoaded: true }));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
@@ -47,8 +50,8 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/queries")>()),
   useGitInstalled: () => ({
     isPending: false,
-    isError: false,
-    isSuccess: true,
+    isError: !startup.gitFound,
+    isSuccess: startup.gitFound,
     refetch: vi.fn(),
   }),
   usePrefetchMyWorkSources: () => undefined,
@@ -56,7 +59,10 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
 }));
 vi.mock("@/lib/repo-tabs/hooks", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/repo-tabs/hooks")>()),
-  useRepoTabsLoaded: () => true,
+  useRepoTabsLoaded: () => startup.tabsLoaded,
+}));
+vi.mock("@/features/notifications/useNotificationClicks", () => ({
+  useNotificationClicks: vi.fn(),
 }));
 vi.mock("@/lib/repo-tabs/subscribe", () => ({}));
 vi.mock("@/lib/last-checkout/subscribe", () => ({}));
@@ -160,6 +166,7 @@ beforeEach(() => {
   vi.mocked(toast).mockClear();
   vi.mocked(toast.success).mockClear();
   vi.mocked(commitTheme).mockClear();
+  vi.mocked(useNotificationClicks).mockClear();
   useUiStore.setState(useUiStore.getInitialState(), true);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 });
@@ -184,6 +191,32 @@ async function mountLoaded() {
     expect(client.getQueryState(settingsKeys.settings)?.status).toBe("success"),
   );
 }
+
+describe("OS notification clicks", () => {
+  afterEach(() => {
+    startup.gitFound = true;
+    startup.tabsLoaded = true;
+  });
+
+  it.each(["gitFound", "tabsLoaded"] as const)(
+    "open nothing while %s is false",
+    (half) => {
+      startup[half] = false;
+      mountApp();
+      expect(vi.mocked(useNotificationClicks).mock.lastCall).toEqual([
+        { ready: false },
+      ]);
+    },
+  );
+
+  it("open once App has a screen to land on", async () => {
+    mountApp();
+    await screen.findByTestId("welcome");
+    expect(vi.mocked(useNotificationClicks).mock.lastCall).toEqual([
+      { ready: true },
+    ]);
+  });
+});
 
 describe("cycle-theme", () => {
   it("toasts the theme it wrote", async () => {

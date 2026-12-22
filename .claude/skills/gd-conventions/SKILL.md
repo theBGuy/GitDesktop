@@ -1540,7 +1540,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   before them and checks that claim before calling, so a newer click retires
   an older held landing and a newer open retires the click (My work's
   `openItem`, `cloneForReview` and `openClonedPr`, the board's `openInClone`,
-  the Activity dock's `navigate` and `openTaskRun`). Beside the claim it
+  `openNotification` and `openTaskRun` in
+  `src/features/activity/open-notification.ts`). A bell row and an OS
+  notification click both go through `openNotification`, so a new
+  notification target is routed there once. Beside the claim, the caller
   captures the departing tab (`captureDeparture`, `src/lib/repo-tabs/store.ts`)
   and passes it as the navigator's `departure`, so the landing re-points only
   the tab the click left; a new-tab jump passes `NEW_TAB_DEPARTURE`

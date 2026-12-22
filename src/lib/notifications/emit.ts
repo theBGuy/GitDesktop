@@ -11,6 +11,7 @@ import {
 import {
   AI_NOTIFICATION_KINDS,
   DEDUPE_WINDOW_MS,
+  type NotificationClick,
   pushNotification,
 } from "@/lib/stores/notifications";
 import { deliveredChannels, overrideForRepo } from "./overrides";
@@ -148,22 +149,30 @@ export function emitNotification(
       outcome,
       row.kind,
     );
-    if (channels.inApp) {
-      pushNotification({
-        ...row,
-        ...(dedupeKey ? { dedupeKey } : {}),
-        ...(repoId ? { repoId } : {}),
-      });
-    }
+    const rowId = channels.inApp
+      ? pushNotification({
+          ...row,
+          ...(dedupeKey ? { dedupeKey } : {}),
+          ...(repoId ? { repoId } : {}),
+        })
+      : undefined;
     // Hiding AI features mutes the OS ping for AI-minted kinds — a hidden feature
     // must not tap you on the shoulder — but never the inbox row above, which the
     // dock filters at render time.
     const aiMuted = settings.hideAi && AI_NOTIFICATION_KINDS.has(row.kind);
     const pinged = Boolean(os) && channels.os && !aiMuted;
     if (os && pinged) {
+      const click: NotificationClick = {
+        id: rowId,
+        kind: row.kind,
+        target: row.target,
+        repoPath: row.repoPath,
+        repoName: row.repoName,
+        repoId,
+      };
       void (os.focus === "always"
-        ? notify(os.title, os.body)
-        : notifyIfUnfocused(os.title, os.body));
+        ? notify(os.title, os.body, click)
+        : notifyIfUnfocused(os.title, os.body, click));
     }
     // Nothing left the gate, so the window was never really used — hand it back,
     // or a source switched on mid-window would lose its first real event.
