@@ -846,7 +846,7 @@ describe("SessionView's Discard", () => {
   });
 
   const CHANGED =
-    "This session's worktree changed while GitDesktop was closing it. Discard it again to see what would be deleted.";
+    "This session's worktree changed while GitDesktop was closing it, so nothing was deleted. Look at Changes before you discard it again.";
   const toasts = () =>
     vi.mocked(toastError).mock.calls.map(([e]) => (e as Error).message);
 
@@ -856,7 +856,7 @@ describe("SessionView's Discard", () => {
     fireEvent.click(discardButton());
     await waitFor(() => expect(find()).toBeUndefined());
     expect(vi.mocked(removeWorktree).mock.calls).toEqual([
-      [REPO, "C:/wt/a", "gd/session/a", false, "base"],
+      [REPO, "C:/wt/a", "gd/session/a", false, "base", true],
     ]);
   });
 
@@ -864,7 +864,7 @@ describe("SessionView's Discard", () => {
     seed(session({ headHash: "h1" }));
     await store().discard("a");
     expect(vi.mocked(removeWorktree).mock.calls).toEqual([
-      [REPO, "C:/wt/a", "gd/session/a", true, null],
+      [REPO, "C:/wt/a", "gd/session/a", true, null, false],
     ]);
   });
 
@@ -1397,6 +1397,22 @@ describe("SessionChanges for an idle session with no commits", () => {
   });
 });
 
+describe("the line under a turn", () => {
+  it("a long error wraps, and the cost and the button keep their size", () => {
+    const error = "This session can't go on. ".repeat(20).trim();
+    seed(
+      session({ turns: [turnOf({ status: "error", error, costUsd: 0.002 })] }),
+    );
+    mount(<SessionView repoPath={REPO} />);
+    expect(screen.getByText(error)).toHaveClass("min-w-0", "break-words");
+    for (const kept of [
+      screen.getByText("· $0.002"),
+      screen.getByRole("button", { name: "Edit & resend" }),
+    ])
+      expect(kept).toHaveClass("shrink-0", "whitespace-nowrap");
+  });
+});
+
 describe("SessionChanges for an idle session with commits", () => {
   const ONE = "1 file has uncommitted edits.";
   const UNCHECKED = "Couldn't check for uncommitted edits.";
@@ -1575,11 +1591,17 @@ describe("SessionChanges for an idle session with commits", () => {
       vi.mocked(gitStatus).mockResolvedValue(staged());
       await poll();
       expect(strip()).not.toBeNull();
-      // A failure keeps the last good answer: the strip, or none.
+      // One failure keeps the last good answer: the strip, or none.
       vi.mocked(gitStatus).mockRejectedValue(new Error("no git"));
       await poll();
-      await poll();
       expect(announced()).toEqual([ONE]);
+      await poll();
+      expect(announced()).toEqual([`${ONE} ${UNCHECKED}`]);
+      const note = screen.getByRole("button", { name: "Retry" });
+      expect(
+        strip()?.compareDocumentPosition(note) ===
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBe(true);
       vi.mocked(gitStatus).mockResolvedValue(status("h1"));
       await poll();
       expect(announced()).toEqual([""]);

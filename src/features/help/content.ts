@@ -4965,8 +4965,9 @@ sessions then run in.
 
 ## Finishing up
 
-A session shows its **cost** per turn. When you're happy, **Keep** it (squashes the
-checkpoints onto its branch and frees the worktree); **Resume** later to keep going;
+A session shows its **cost** per turn. When you're happy, **Keep** it: that frees the
+worktree and leaves the work on the session's branch, as one commit when **Squash** is
+checked, otherwise as the commits it has. **Resume** later to keep going;
 **Discard** to throw it away; or turn a kept session into a **local PR**. Sessions persist
 across restarts, split into **Active** and **Kept** tabs with search.
 
@@ -4983,7 +4984,9 @@ there, because switching away leaves them on none. Then switch back to the sessi
 branch and send a message to have the edits committed.
 
 **Keep** removes the worktree, so it won't run while it would lose edits there: send the
-agent another message to commit them, or commit them yourself.
+agent another message to commit them, or commit them yourself. If a program held the
+folder open while Git removed the worktree, files can stay behind in it. **Keep** then
+names the folder: move out what you need, delete it, and keep the session again.
 
 > Provider and model are chosen per session. Switching providers mid-session isn't
 > supported (each CLI keeps its own conversation), but you can change the model within a
@@ -5296,9 +5299,9 @@ tab menu (its place by default), or from the command palette ({{kbd:command-pale
   stops it first too.{{ai}}
   Keeping or discarding an agent session stops a task running in its worktree first,
   except that a **Keep** leaves the task running when it would lose edits or when the
-  worktree is on another branch. One that won't squash (**Squash** unchecked, or only
-  one commit) also leaves it running when git is certain to refuse removing the
-  worktree.{{/ai}}
+  worktree is on another branch. One that won't squash (**Squash** unchecked, or not
+  offered because there are fewer than two commits) also leaves it running when git is
+  certain to refuse removing the worktree.{{/ai}}
 - **Which file it runs.** A task pointed at a script in the repo names the **exact file**
   it resolved in this repository, in the confirmation and again in the running task's
   header, and says so when that file isn't there.

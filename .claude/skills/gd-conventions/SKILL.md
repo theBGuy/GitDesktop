@@ -1602,14 +1602,20 @@ one grep away on the named symbol. Grows via Conventions-sync.
   Force offer included, so a wrong prediction costs a needless prompt,
   never a deletion while something runs inside. A session's Keep has refusals
   of its own ahead of git's: a stopped run that hasn't settled, an unstaged or
-  untracked edit in the worktree (git's removal honors
-  `status.showUntrackedFiles=no` and deletes such a file), and a worktree off the
-  session's own branch, squash or not. The last two are read again after the
-  release, and once more between a squash and the removal. A folder git already
-  unregistered (`leftover` in the refusal read) counts as gone when it is empty,
-  or when this session's Keep began its removal. A Discard nobody confirmed asks
+  untracked edit in the worktree, and a worktree off the session's own branch,
+  squash or not (the squash itself also refuses there, under its lock). The last
+  two are read again after the release, and once more between a squash and the
+  removal. A folder git already unregistered (`leftover` in the refusal read)
+  counts as gone only when it holds no file at any depth (a link counts as one);
+  otherwise Keep stops and names the folder. A Discard nobody confirmed asks
   `sessionHasWork` again after its release, isn't forced and is pinned to the
-  session's base.
+  session's base. Both pass `spareFiles`, which holds the backend to the same
+  line once it has the lock. Promote and Clean up branches don't, since their one
+  retry has to finish the folder their own first attempt unregistered, and neither
+  does the Worktrees dialog, where the user confirmed that folder. Every unforced
+  removal in `git/worktree.rs`, and the refusal read, runs git with
+  `status.showUntrackedFiles=normal`, since git would otherwise delete a new file
+  the user's config hides.
   `certainRemoveRefusal` in
   `src/lib/stores/worktree-removal.ts` reads the backend's refusal axes
   (`git_worktree_remove_refusal`: git's lock, submodule and status checks;

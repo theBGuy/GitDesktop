@@ -3939,6 +3939,18 @@ fn codex_session_args(
     web: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec!["exec".into()];
+    // Ahead of `resume`: `exec resume` takes no `-s`, its parent `exec` does.
+    if read_only || !container {
+        args.push("-s".into());
+        args.push(
+            if read_only {
+                "read-only"
+            } else {
+                "workspace-write"
+            }
+            .into(),
+        );
+    }
     if resume {
         args.push("resume".into());
         // A container session has a dedicated home, so `--last` is unambiguous. A
@@ -3952,8 +3964,6 @@ fn codex_session_args(
     if read_only {
         // A Plan / Research conversation: the read-only sandbox denies every write
         // (the hard guarantee). Never the container full-bypass, which would allow writes.
-        args.push("-s".into());
-        args.push("read-only".into());
         if cfg!(target_os = "windows") && !container {
             // Windows read-only WITHOUT a sandbox profile blocks process creation, so
             // Codex can't even run its read commands and degrades to "web-grounded
@@ -3967,8 +3977,6 @@ fn codex_session_args(
     } else {
         // Host: confine writes to the worktree via Codex's own OS sandbox. `exec`
         // is non-interactive, so approval is already "never" (no `-a` flag exists).
-        args.push("-s".into());
-        args.push("workspace-write".into());
         // Allow network for shell commands (npm/pip/git fetch); filesystem confinement
         // is the property we enforce. Default-on also keeps platforms consistent —
         // Windows's `unelevated` sandbox is filesystem-only, so network is open there
@@ -12004,6 +12012,40 @@ opencode/x-preview-f-free
         {"slug":"codex-auto-review","visibility":"hide","priority":43,"supported_in_api":true},
         {"slug":"gpt-api-less","visibility":"list","priority":7,"supported_in_api":false}
     ]}"#;
+
+    #[test]
+    fn codex_session_args_put_the_sandbox_before_resume() {
+        for (container, read_only, mode) in [
+            (false, false, Some("workspace-write")),
+            (false, true, Some("read-only")),
+            (true, true, Some("read-only")),
+            (true, false, None),
+        ] {
+            for resume in [false, true] {
+                let thread = (resume && !container).then_some("thread-1");
+                let args = codex_session_args("m", resume, container, thread, "", read_only, false);
+                let case = format!("container {container}, read_only {read_only}: {args:?}");
+                assert_eq!(args[0], "exec", "{case}");
+                assert_eq!(args.last().map(String::as_str), Some("-"), "{case}");
+                let rest = match mode {
+                    Some(mode) => {
+                        assert_eq!(args[1..3], ["-s", mode], "{case}");
+                        &args[3..]
+                    }
+                    None => &args[1..],
+                };
+                assert!(!rest.iter().any(|a| a == "-s"), "{case}");
+                let bypass = "--dangerously-bypass-approvals-and-sandbox";
+                assert_eq!(rest.iter().any(|a| a == bypass), mode.is_none(), "{case}");
+                if resume {
+                    let target = if container { "--last" } else { "thread-1" };
+                    assert_eq!(rest[..2], ["resume", target], "{case}");
+                } else {
+                    assert!(!rest.iter().any(|a| a == "resume"), "{case}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn codex_models_under_chatgpt_auth_keep_every_listed_id_by_priority() {

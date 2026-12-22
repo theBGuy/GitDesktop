@@ -27,8 +27,8 @@ import {
   stopTestContainer,
 } from "@/lib/ai/sandbox";
 import { presentError } from "@/lib/error-summary";
-import { gitStatus, pathKind } from "@/lib/git/api";
-import type { FileEntry, RepoStatus } from "@/lib/git/types";
+import { gitOpState, gitStatus, pathKind } from "@/lib/git/api";
+import type { FileEntry, RepoOpState, RepoStatus } from "@/lib/git/types";
 import {
   removeWorktree,
   squashWorktree,
@@ -69,6 +69,7 @@ vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitOpState: vi.fn(),
   gitStatus: vi.fn(),
   pathKind: vi.fn(),
 }));
@@ -122,6 +123,15 @@ const OUTCOME: WorktreeRemoveOutcome = {
   branchKeptLocal: false,
   branchUpstream: null,
   tipMoved: null,
+};
+
+const IDLE: RepoOpState = {
+  merging: false,
+  rebasing: false,
+  cherryPicking: false,
+  reverting: false,
+  editPaused: false,
+  rebaseStop: null,
 };
 
 /** The order of the shell end, the folder release, the squash, the delete and
@@ -184,6 +194,8 @@ beforeEach(() => {
   // A clean tree on the session's branch, still at its base.
   vi.mocked(pathKind).mockReset();
   vi.mocked(pathKind).mockResolvedValue("dir");
+  vi.mocked(gitOpState).mockReset();
+  vi.mocked(gitOpState).mockResolvedValue(IDLE);
   vi.mocked(worktreeRemoveRefusal).mockReset();
   vi.mocked(worktreeRemoveRefusal).mockRejectedValue(new Error("no read"));
   vi.mocked(gitStatus).mockReset();
@@ -953,6 +965,44 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
       expectUntouched();
     });
 
+    const STOPPED = (op: string) =>
+      `This session's worktree is in the middle of a ${op}. Finish or abort the ${op} in a terminal, then keep the session.`;
+    const OPS = [
+      ["rebase", "rebasing"],
+      ["merge", "merging"],
+      ["cherry-pick", "cherryPicking"],
+      ["revert", "reverting"],
+    ] as const;
+    it.each(OPS)(
+      "a stopped %s replaces the advice git would refuse, for either reason",
+      async (op) => {
+        // Every later operation's marker is set too: the first in the order is named.
+        const at = OPS.findIndex(([name]) => name === op);
+        const flags = OPS.slice(at).map(([, flag]) => [flag, true]);
+        vi.mocked(gitOpState).mockResolvedValue({
+          ...IDLE,
+          ...Object.fromEntries(flags),
+        });
+        for (const seen of [onBranch(null), holding(edited("a"))]) {
+          vi.mocked(gitStatus).mockResolvedValueOnce(seen);
+          await useSessionsStore.getState().keep("k", true);
+        }
+        expect(refusals()).toEqual([STOPPED(op), STOPPED(op)]);
+        expect(releaseFolder).not.toHaveBeenCalled();
+        expectUntouched();
+      },
+    );
+
+    it("a failed look at what git is doing keeps the usual advice", async () => {
+      vi.mocked(gitOpState).mockRejectedValue(new Error("no git"));
+      for (const seen of [onBranch(null), holding(edited("a"))]) {
+        vi.mocked(gitStatus).mockResolvedValueOnce(seen);
+        await useSessionsStore.getState().keep("k", true);
+      }
+      expect(refusals()).toEqual([DETACHED, ONE]);
+      expectUntouched();
+    });
+
     it("staged leftovers with no squash to take them name the way out", async () => {
       vi.mocked(gitStatus).mockResolvedValueOnce(
         holding({ path: "s", staged: "added" }),
@@ -982,23 +1032,20 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
         expect(toastError).not.toHaveBeenCalled();
         expect(squashWorktree).not.toHaveBeenCalled();
         expect(vi.mocked(removeWorktree).mock.calls).toEqual([
-          [REPO, "C:/wt/k", null, false],
+          [REPO, "C:/wt/k", null, false, null, true],
         ]);
         expect(find("k")?.kept).toBe(true);
       });
 
-      it.each(["files", undefined] as const)(
-        "refuses with git's error over %s this session didn't leave",
-        async (leftover) => {
-          vi.mocked(gitStatus).mockRejectedValue(NOT_A_REPO);
-          left(leftover);
-          await keep();
-          expect(vi.mocked(toastError).mock.calls).toEqual([[NOT_A_REPO]]);
-          expectUntouched();
-        },
-      );
+      it("refuses with git's error when the read names no leftover", async () => {
+        vi.mocked(gitStatus).mockRejectedValue(NOT_A_REPO);
+        left(undefined);
+        await keep();
+        expect(vi.mocked(toastError).mock.calls).toEqual([[NOT_A_REPO]]);
+        expectUntouched();
+      });
 
-      it("lets a retry finish what its own removal left, a held file included", async () => {
+      it("never deletes files after its own blocked removal, and finishes once the folder is gone", async () => {
         const held = { kind: "command", message: "Close any program" };
         vi.mocked(removeWorktree).mockRejectedValueOnce(held);
         await keep();
@@ -1007,35 +1054,17 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
         vi.mocked(gitStatus).mockRejectedValue(NOT_A_REPO);
         left("files");
         await keep();
-        expect(toastError).toHaveBeenCalledTimes(1);
+        expect(refusals().slice(1)).toEqual([
+          "Git has already removed this session's worktree, but there are still files in its folder, C:/wt/k. Move out what you need, delete the folder, then keep the session again.",
+        ]);
+        expect(removeWorktree).toHaveBeenCalledTimes(1);
+        expect(find("k")?.kept).toBe(false);
+        vi.mocked(pathKind).mockResolvedValue("missing");
+        await keep();
+        expect(toastError).toHaveBeenCalledTimes(2);
         expect(find("k")?.kept).toBe(true);
         // The squash ran once, before the first removal.
         expect(squashWorktree).toHaveBeenCalledTimes(1);
-      });
-
-      it.each([
-        ["a message sent since", "command"],
-        ["a removal git itself refused", "git"],
-      ])("deletes no files after %s", async (_case, kind) => {
-        const first = { kind, code: 128, message: "refused" };
-        vi.mocked(removeWorktree).mockRejectedValueOnce(first);
-        await keep();
-        vi.mocked(gitStatus).mockRejectedValue(NOT_A_REPO);
-        if (kind === "command") {
-          const sent = useSessionsStore.getState().send("k", "more");
-          await vi.waitFor(() => expect(runs).toHaveLength(1));
-          runs[0].finish();
-          await sent;
-        }
-        left("files");
-        vi.mocked(removeWorktree).mockClear();
-        await keep();
-        expect(vi.mocked(toastError).mock.calls).toEqual([
-          [first],
-          [NOT_A_REPO],
-        ]);
-        expect(removeWorktree).not.toHaveBeenCalled();
-        expect(find("k")?.kept).toBe(false);
       });
     });
 
@@ -1057,7 +1086,9 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
         .mockResolvedValueOnce(staged);
       await useSessionsStore.getState().keep("k", true);
       expect(toastError).not.toHaveBeenCalled();
-      expect(squashWorktree).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(squashWorktree).mock.calls).toEqual([
+        ["C:/wt/k", "base", expect.any(String), "gd/session/k"],
+      ]);
       expect(find("k")?.kept).toBe(true);
     });
 
@@ -1137,9 +1168,9 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
     await useSessionsStore.getState().keepWinner("a", false);
     // The winner keeps its branch; each loser goes by force, branch included.
     expect(vi.mocked(removeWorktree).mock.calls).toEqual([
-      [REPO, "C:/wt/a", null, false],
-      [REPO, "C:/wt/failed", "gd/session/failed", true, null],
-      [REPO, "C:/wt/stopped", "gd/session/stopped", true, null],
+      [REPO, "C:/wt/a", null, false, null, true],
+      [REPO, "C:/wt/failed", "gd/session/failed", true, null, false],
+      [REPO, "C:/wt/stopped", "gd/session/stopped", true, null, false],
     ]);
     expect(
       useSessionsStore.getState().sessions.map((s) => [s.id, s.kept]),

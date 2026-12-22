@@ -449,23 +449,30 @@ function TurnStatus({
       )}
     >
       {running && <Spinner className="size-3" />}
-      <span aria-live={running ? "polite" : undefined}>{text}</span>
+      <span
+        aria-live={running ? "polite" : undefined}
+        className="min-w-0 break-words"
+      >
+        {text}
+      </span>
       {turn.status === "error" && turn.commitHash ? (
         <span className="text-muted-foreground">
           · Its edits are in Changes
         </span>
       ) : null}
       {turn.costUsd != null && (
-        <span className="tabular-nums">· ${turn.costUsd.toFixed(3)}</span>
+        <span className="shrink-0 whitespace-nowrap tabular-nums">
+          · ${turn.costUsd.toFixed(3)}
+        </span>
       )}
       {!running && canResend && (
         <button
           type="button"
           onClick={onEditResend}
           title="Edit & resend"
-          className="ml-1 inline-flex items-center gap-1 font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none"
+          className="ml-1 inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none"
         >
-          <ArrowCounterClockwiseIcon className="size-3" />
+          <ArrowCounterClockwiseIcon className="size-3 shrink-0" />
           Edit &amp; resend
         </button>
       )}

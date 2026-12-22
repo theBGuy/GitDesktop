@@ -783,11 +783,12 @@ export function SessionChanges({ session }: { session: AgentSession }) {
   // Dropped, not just ignored: edits that come back later start on the committed diff.
   if (uncommittedKey !== null && !showUncommitted) setUncommittedKey(null);
   const stripShown = leftovers > 0 && !discarding;
-  // One failed poll leaves the last good answer standing; a second one in a row says so.
+  // One failed poll leaves the last good answer standing; a second one in a row says so,
+  // beside the strip too. The uncommitted view shows its own failure line.
   const checkFailed =
     canHoldLeftovers &&
     !discarding &&
-    leftovers === 0 &&
+    !showUncommitted &&
     checkSettled &&
     (!check.ok || read.errorUpdateCount - check.errors > 1) &&
     failedSinceLastSuccess(read);
@@ -864,9 +865,12 @@ export function SessionChanges({ session }: { session: AgentSession }) {
     leftovers === 1
       ? "1 file has uncommitted edits."
       : `${leftovers} files have uncommitted edits.`;
-  let announcement: string | null = null;
-  if (stripShown) announcement = leftoversText;
-  else if (checkFailed) announcement = CHECK_FAILED;
+  const announcement = [
+    stripShown ? leftoversText : null,
+    checkFailed ? CHECK_FAILED : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
   const toggleUncommitted = () =>
     setUncommittedKey(showUncommitted ? null : leftoversKey);
   useHotkeyAction("agent-toggle-uncommitted", toggleUncommitted, stripShown);
