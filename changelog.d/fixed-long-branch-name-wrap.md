@@ -1,1 +1,5 @@
-- A long branch name in a pull request's header wraps in a narrow window, so you can always read all of it. The merge notice below it stays inside the page, and on a local pull request a notice of several lines keeps room for its text: a button that doesn't fit beside it moves below.
+- A long branch name in a pull request's header wraps in a narrow window, so
+  you can read all of it. Above the conflict editor it takes two lines at most,
+  and hovering shows the full name. When the merge notice is short of room, its
+  buttons move below its text, so the text stays readable, and the buttons and
+  conflicting file names stay inside the page.

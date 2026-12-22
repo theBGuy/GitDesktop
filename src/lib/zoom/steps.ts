@@ -11,8 +11,10 @@ export const ZOOM_HARD_MAX = 2;
 /** The smallest viewport (CSS px at 100%) the measured surfaces lay out in;
  *  the window floor scales with the zoom from this. The repo header sets the
  *  width. With its narrow fold on, an everyday header (CI and Jira badges,
- *  2 ahead, 5 behind, 12 unread) needs 592 and the widest measured one (128
- *  ahead, 214 behind, 99+ unread) needs 626 (live app, DPR 1, 2026-12-22). */
+ *  2 ahead, 5 behind, 12 unread) needs 592 and a wide one (128 ahead, 214
+ *  behind, 99+ unread) needs 626 (live app, DPR 1, 2026-12-22). The wide one
+ *  still overflows there while it pushes to a branch with another name (inside
+ *  from about 634, clear of the padding from 646) or shows four-digit counts. */
 const ZOOM_LAYOUT_FLOOR = { width: 626, height: 500 } as const;
 
 /** tauri.conf.json's minWidth/minHeight, which no zoom level goes below. */

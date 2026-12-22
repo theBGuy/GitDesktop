@@ -1,5 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   afterAll,
@@ -153,12 +160,18 @@ describe("the Help and settings menu", () => {
     "%s: each row shows its effective binding",
     async (_, hotkeys, help, helpAria, settings, settingsAria) => {
       const m = mount(hotkeys);
+      expect(m.guide).toHaveAttribute(
+        "title",
+        help === null ? "User guide" : `User guide (${formatBinding(help)})`,
+      );
       await m.user.click(m.menuButton);
       await screen.findByRole("menu");
       expect(rows().map((r) => r.textContent)).toEqual([
         `User guide${help === null ? "" : formatBinding(help)}`,
         `Settings${settings === null ? "" : formatBinding(settings)}`,
       ]);
+      expect(rows()[0]).toHaveAccessibleName("User guide");
+      expect(rows()[1]).toHaveAccessibleName("Settings");
       expect(rows().map((r) => r.getAttribute("aria-keyshortcuts"))).toEqual([
         helpAria,
         settingsAria,
@@ -177,6 +190,21 @@ describe("the Help and settings menu", () => {
     await waitFor(() => expect(rows()[0]).toHaveFocus());
     await m.user.keyboard(keys);
     await waitFor(() => expect(useUiStore.getState().view).toBe(view));
+  });
+
+  it("an Enter still held from opening it picks no row", async () => {
+    const m = mount();
+    const { view } = useUiStore.getState();
+    m.menuButton.focus();
+    await m.user.keyboard("{Enter}");
+    await screen.findByRole("menu");
+    await waitFor(() => expect(rows()[0]).toHaveFocus());
+    fireEvent.keyDown(rows()[0], { key: "Enter", repeat: true });
+    expect(useUiStore.getState().view).toBe(view);
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(m.menuButton).toHaveAttribute("aria-expanded", "true");
+    await m.user.keyboard("{Enter}");
+    await waitFor(() => expect(useUiStore.getState().view).toBe("help"));
   });
 
   it("Escape closes it back onto its button", async () => {

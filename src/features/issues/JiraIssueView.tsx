@@ -86,7 +86,7 @@ import { presentError } from "@/lib/error-summary";
 import { focusIsLost } from "@/lib/focus-lost";
 import { type PendingRepoWrite, pendingWriteMatching } from "@/lib/git/queries";
 import type { ForgeUserRef } from "@/lib/git/types";
-import { hasChordModifier } from "@/lib/hotkeys/binding";
+import { hasChordModifier, isImeKeydown } from "@/lib/hotkeys/binding";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { formatHmDelta, isValidJiraDuration } from "@/lib/jira/duration";
 import {
@@ -783,9 +783,12 @@ export function JiraLabelsPopover({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={(e) => {
+                  // An input method's Enter and Arrow Down act on its own candidates.
+                  if (isImeKeydown(e)) return;
                   if (e.key === "Enter" && canCreate) {
                     e.preventDefault();
-                    create();
+                    // A held Enter repeats the press that confirmed the word.
+                    if (!e.repeat) create();
                     return;
                   }
                   // ArrowDown drops focus into the row list (create row first
@@ -1306,6 +1309,8 @@ function JiraWorklogItem({
   // `document`. A held key repeats the press that already acted, and a held
   // editor refuses Escape: a read-only field still receives keys.
   function onEditKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
+    // An input method's Enter and Escape confirm or cancel its own word.
+    if (isImeKeydown(e)) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -1576,6 +1581,13 @@ export function JiraTimeTrackingSection({
     toast.success(`Logged ${logTrimmed} on ${issueKey}`);
   }
 
+  function onLogFieldKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
+    // An input method's Enter confirms the word being typed, so it's left alone.
+    if (e.key !== "Enter" || isImeKeydown(e)) return;
+    e.preventDefault();
+    if (!e.repeat) void submitLog();
+  }
+
   return (
     <section className="space-y-2" aria-label="Time tracking">
       <p className="text-[11px] font-medium text-muted-foreground">
@@ -1631,12 +1643,7 @@ export function JiraTimeTrackingSection({
             className="h-7"
             value={logDuration}
             onChange={(e) => setLogDuration(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                if (!e.repeat) void submitLog();
-              }
-            }}
+            onKeyDown={onLogFieldKeyDown}
             placeholder="Log work (e.g. 3h 30m)"
             aria-label="Log work"
             aria-invalid={logTrimmed.length > 0 && !logValid}
@@ -1646,12 +1653,7 @@ export function JiraTimeTrackingSection({
             className="h-7"
             value={logNote}
             onChange={(e) => setLogNote(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                if (!e.repeat) void submitLog();
-              }
-            }}
+            onKeyDown={onLogFieldKeyDown}
             placeholder="Note (optional)"
             aria-label="Worklog note"
             readOnly={logging}
@@ -1827,7 +1829,8 @@ function JiraEstimateInput({
             }}
             onBlur={(e) => commit(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") e.currentTarget.blur();
+              if (e.key === "Enter" && !e.repeat && !isImeKeydown(e))
+                e.currentTarget.blur();
             }}
           />
         </span>

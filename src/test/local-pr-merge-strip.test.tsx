@@ -23,7 +23,6 @@ import {
   type LocalStripResolve,
   type PrMergeabilityArm,
   PrMergeabilityBanner,
-  type PromotionKind,
 } from "@/features/pulls/PrMergeabilityBanner";
 import { getSecret } from "@/lib/git/api";
 import { loadSettings } from "@/lib/settings/api";
@@ -100,6 +99,13 @@ function parts(container: HTMLElement) {
     icon: line.firstElementChild as Element,
     sentence: line.lastElementChild as HTMLElement,
   };
+}
+
+/** Makes `el` read as clipped, then hovers it so `clipTitleFromText` titles it. */
+function hoverClipped(el: HTMLElement) {
+  Object.defineProperty(el, "scrollWidth", { value: 400, configurable: true });
+  Object.defineProperty(el, "clientWidth", { value: 100, configurable: true });
+  fireEvent.mouseEnter(el);
 }
 
 const ACTIONS = [
@@ -240,6 +246,7 @@ describe("LocalPrMergeStrip states", () => {
   it.each(rows)("%s wraps or truncates as its row says", (name, over) => {
     const { container } = renderStrip(over);
     const { line, sentence } = parts(container);
+    expect(line).toHaveClass("flex");
     if (WRAPPING.has(name)) {
       expect(sentence).not.toHaveClass("truncate");
       expect(line).toHaveClass("items-start");
@@ -267,8 +274,8 @@ describe("LocalPrMergeStrip states", () => {
   });
 
   // The line's wanted width is 0, so without a minimum the buttons never move to
-  // their own row. Control: take the minimum out of the wrapping line; red: its
-  // class assertion.
+  // their own row; a wrapping line's own minimum must be the only one it carries.
+  // Control: take either minimum out; red: its rows' class assertion.
   it.each(rows)("%s keeps the minimum width its layout needs", (name, over) => {
     const { container } = renderStrip(over);
     const { line } = parts(container);
@@ -276,12 +283,13 @@ describe("LocalPrMergeStrip states", () => {
       c.startsWith("min-w-"),
     );
     expect(minimums).toEqual([
-      WRAPPING.has(name) ? "min-w-[min(100%,12rem)]" : "min-w-0",
+      WRAPPING.has(name) ? "min-w-[min(100%,12rem)]" : "min-w-[min(100%,8rem)]",
     ]);
+    expect(parts(container).sentence).toHaveClass("min-w-0");
   });
 
-  // Control: take the wrapper around the two boxes out; red: the parent is the
-  // strip itself.
+  // Controls: take the wrapper around the two boxes out; red: the parent is the
+  // strip itself. Take `flex-wrap` or `max-w-full` off the group; red: its classes.
   it("keeps Retry and Update branch in one group that wraps together", () => {
     const { container, rerenderStrip } = renderStrip({
       arm: "failed",
@@ -289,11 +297,17 @@ describe("LocalPrMergeStrip states", () => {
       offerUpdate: true,
     });
     const boxOf = (name: string) =>
-      screen.getByRole("button", { name }).closest('[class~="gap-1.5"]');
+      screen.getByRole("button", { name }).closest('[class~="gap-x-1.5"]');
     const { root } = parts(container);
     const group = boxOf("Retry")?.parentElement;
     expect(group).not.toBe(root);
     expect(group?.parentElement).toBe(root);
+    expect(group).toHaveClass(
+      "flex",
+      "items-center",
+      "flex-wrap",
+      "max-w-full",
+    );
     expect(boxOf("Update branch")?.parentElement).toBe(group);
     // An empty group would still cost the strip a gap.
     rerenderStrip({ arm: "unchecked", offerUpdate: false });
@@ -378,19 +392,6 @@ describe("LocalPrMergeStrip tone", () => {
 });
 
 describe("LocalPrMergeStrip clip tooltip", () => {
-  /** Makes `el` read as clipped, then hovers it so `clipTitleFromText` titles it. */
-  function hoverClipped(el: HTMLElement) {
-    Object.defineProperty(el, "scrollWidth", {
-      value: 400,
-      configurable: true,
-    });
-    Object.defineProperty(el, "clientWidth", {
-      value: 100,
-      configurable: true,
-    });
-    fireEvent.mouseEnter(el);
-  }
-
   it("a clipped single line's tooltip never carries into a wrapping line", () => {
     const { container, rerenderStrip } = renderStrip({
       arm: "behind",
@@ -410,6 +411,31 @@ describe("LocalPrMergeStrip clip tooltip", () => {
     expect(after).not.toBe(before);
     expect(after).not.toHaveAttribute("title");
   });
+
+  // Control: take the sentence's key out; red: the stale title.
+  it.each([
+    ["another state", { arm: "clean", behindBy: 0, offerUpdate: false }],
+    ["another count", { behindBy: 4 }],
+    ["another base", { base: "develop" }],
+  ] as [string, Partial<StripProps>][])(
+    "a clipped line's tooltip never carries into %s",
+    (_name, next) => {
+      const { container, rerenderStrip } = renderStrip({
+        arm: "behind",
+        behindBy: 3,
+        offerUpdate: true,
+      });
+      const before = parts(container).sentence;
+      hoverClipped(before);
+      const text = before.textContent as string;
+      expect(before).toHaveAttribute("title", text);
+      rerenderStrip(next);
+      const { root, sentence } = parts(container);
+      expect(sentence.textContent).not.toBe(text);
+      expect(sentence).not.toHaveAttribute("title");
+      expect(root).toHaveAccessibleName(sentence.textContent as string);
+    },
+  );
 
   it("negative control: a same-slot span swap without keys keeps the stale title", () => {
     // Hand-built twin of the strip's line slot, minus the keys.
@@ -443,6 +469,12 @@ describe("LocalPrMergeStrip conflict files", () => {
   it("draws no list without paths", () => {
     renderStrip({ arm: "conflicted", conflictFiles: [] });
     expect(screen.queryByRole("list")).toBeNull();
+  });
+
+  // Control: take `min-w-0` off the list; red: its class.
+  it("lets a long path truncate instead of widening the strip", () => {
+    renderStrip({ arm: "conflicted", conflictFiles: paths(7) });
+    expect(screen.getByRole("list")).toHaveClass("min-w-0", "basis-full");
   });
 
   it("draws a row per path up to five", () => {
@@ -815,28 +847,46 @@ describe("PrMergeabilityBanner keeps its output", () => {
   const ROOT_CLASS =
     "flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b px-3 py-1.5 text-xs";
 
-  function renderBanner(
-    arm: PrMergeabilityArm,
-    over: {
-      behindBy?: number;
-      promotionKind?: PromotionKind;
-      conflictFiles?: string[];
-    } = {},
-  ) {
-    const noop = vi.fn();
+  type BannerOver = Partial<
+    Pick<
+      ComponentProps<typeof PrMergeabilityBanner>,
+      | "base"
+      | "behindBy"
+      | "promotionKind"
+      | "conflictFiles"
+      | "hasResolveWorktree"
+      | "updateBusy"
+    >
+  >;
+
+  function renderBanner(arm: PrMergeabilityArm, over: BannerOver = {}) {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    return render(
+    const view = render(bannerIn(client, arm, over));
+    return {
+      ...view,
+      rerenderBanner: (nextArm: PrMergeabilityArm, next: BannerOver = {}) =>
+        view.rerender(bannerIn(client, nextArm, next)),
+    };
+  }
+
+  function bannerIn(
+    client: QueryClient,
+    arm: PrMergeabilityArm,
+    over: BannerOver,
+  ) {
+    const noop = vi.fn();
+    return (
       <QueryClientProvider client={client}>
         <PrMergeabilityBanner
           arm={arm}
-          base="main"
+          base={over.base ?? "main"}
           head="feature"
           promotionKind={over.promotionKind ?? null}
           provider="github"
           forkBlocked={false}
-          hasResolveWorktree={false}
+          hasResolveWorktree={over.hasResolveWorktree ?? false}
           busy={false}
           resolveHeldReason={undefined}
           conflictFiles={over.conflictFiles ?? []}
@@ -849,7 +899,7 @@ describe("PrMergeabilityBanner keeps its output", () => {
           pendingOffline={false}
           updateBlockedReason={undefined}
           updateHeldReason={undefined}
-          updateBusy={false}
+          updateBusy={over.updateBusy ?? false}
           updateAwaitingDefault={false}
           updateAwaitingRules={false}
           updateSubmitting={false}
@@ -861,7 +911,7 @@ describe("PrMergeabilityBanner keeps its output", () => {
           onUpdateWithRebase={noop}
           retryBusy={false}
         />
-      </QueryClientProvider>,
+      </QueryClientProvider>
     );
   }
 
@@ -886,20 +936,110 @@ describe("PrMergeabilityBanner keeps its output", () => {
       { conflictFiles: Array.from({ length: 7 }, (_, i) => `f${i}.ts`) },
       "Merging into main is predicted to conflict (checked locally from your last fetch).",
     ],
-  ] as [
-    string,
-    PrMergeabilityArm,
-    Parameters<typeof renderBanner>[1],
-    string,
-  ][])("%s", (_name, arm, over, sentence) => {
-    const { container } = renderBanner(arm, over);
-    const { root, sentence: span } = parts(container);
-    expect(root.className).toBe(ROOT_CLASS);
-    expect(span.textContent).toBe(sentence);
-    if (arm === "predicted") {
-      const items = screen.getAllByRole("listitem");
-      expect(items).toHaveLength(6);
-      expect(items[5]).toHaveTextContent("and 2 more");
-    }
+  ] as [string, PrMergeabilityArm, BannerOver, string][])(
+    "%s",
+    (_name, arm, over, sentence) => {
+      const { container } = renderBanner(arm, over);
+      const { root, sentence: span } = parts(container);
+      expect(root.className).toBe(ROOT_CLASS);
+      expect(span.textContent).toBe(sentence);
+      if (arm === "predicted") {
+        const items = screen.getAllByRole("listitem");
+        expect(items).toHaveLength(6);
+        expect(items[5]).toHaveTextContent("and 2 more");
+        expect(screen.getByRole("list")).toHaveClass("min-w-0", "basis-full");
+      }
+    },
+  );
+
+  // Control: take the sentence's key out; red: the stale title.
+  it.each([
+    ["another state", "clean", {}],
+    ["another count", "behind", { behindBy: 215 }],
+    ["another base", "behind", { behindBy: 214, base: "develop" }],
+  ] as [string, PrMergeabilityArm, BannerOver][])(
+    "a clipped line's tooltip never carries into %s",
+    (_name, arm, next) => {
+      const { container, rerenderBanner } = renderBanner("behind", {
+        behindBy: 214,
+      });
+      const before = parts(container).sentence;
+      hoverClipped(before);
+      const text = "This branch is 214 commits behind main.";
+      expect(before).toHaveAttribute("title", text);
+      rerenderBanner(arm, next);
+      const { sentence } = parts(container);
+      expect(sentence.textContent).not.toBe(text);
+      expect(sentence).not.toHaveAttribute("title");
+    },
+  );
+
+  // Control: take `aria-hidden` off the button's spinner; red: "Loading Update
+  // branch".
+  it("a busy Update branch button keeps its name", () => {
+    renderBanner("behind", { behindBy: 3, updateBusy: true });
+    const button = screen.getByRole("button", { name: /Update branch$/ });
+    expect(button.querySelector("svg")).not.toBeNull();
+    expect(button).toHaveAccessibleName("Update branch");
   });
+
+  // Control: put the old `min-w-0` line or the unwrapping button box back; red:
+  // the line's minimums or the box's classes. Take `flex`, `flex-1` or `basis-0`
+  // off the line, which keep a long sentence inside it; red: the line's classes.
+  it.each([
+    [
+      "conflicting, unfinished resolve, AI on",
+      "conflicting",
+      { hasResolveWorktree: true },
+      ["Discard", "Resolve with AI", "Continue resolving"],
+    ],
+    ["predicted", "predicted", {}, ["Resolve with AI", "Resolve conflicts"]],
+    [
+      "resume",
+      "resume",
+      { hasResolveWorktree: true },
+      ["Discard", "Continue resolving"],
+    ],
+    [
+      "behind",
+      "behind",
+      { behindBy: 3 },
+      ["Update branch", "Update branch options"],
+    ],
+    [
+      "updating",
+      "updating",
+      { behindBy: 3 },
+      ["Update branch", "Update branch options"],
+    ],
+    [
+      "blocked while behind",
+      "blocked",
+      { behindBy: 3 },
+      ["Update branch", "Update branch options"],
+    ],
+    ["unknown", "unknown", {}, ["Retry"]],
+    ["unreachable", "unreachable", {}, ["Retry"]],
+  ] as [string, PrMergeabilityArm, BannerOver, string[]][])(
+    "%s moves its buttons below before its line drops under 8rem",
+    async (_name, arm, over, names) => {
+      // A stored key keeps the review provider configured, so AI stays offered.
+      vi.mocked(getSecret).mockImplementation(async () => "key");
+      const { container } = renderBanner(arm, over);
+      await waitFor(() => expect(getSecret).toHaveBeenCalled());
+      const { root, line, sentence } = parts(container);
+      expect(
+        Array.from(line.classList).filter((c) => c.startsWith("min-w-")),
+      ).toEqual(["min-w-[min(100%,8rem)]"]);
+      expect(line).toHaveClass("flex", "flex-1", "basis-0");
+      expect(sentence).toHaveClass("min-w-0", "truncate");
+      const box = root.children[1] as HTMLElement;
+      expect(box).toHaveClass("flex", "flex-wrap", "max-w-full");
+      expect(
+        within(box)
+          .getAllByRole("button")
+          .map((b) => b.getAttribute("aria-label") ?? b.textContent),
+      ).toEqual(names);
+    },
+  );
 });

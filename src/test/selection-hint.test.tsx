@@ -12,6 +12,7 @@ import {
   SelectionHint,
   SelectionHintReserve,
 } from "@/components/selection-hint";
+import { TabPanel } from "@/features/repository/TabPanel";
 import { formatBinding } from "@/lib/hotkeys/binding";
 import {
   COLLAPSED,
@@ -33,6 +34,7 @@ const fullText = (noun: string) =>
  *  test. */
 function renderHint(initial: Partial<HintProps> = {}) {
   let set: (next: Partial<HintProps>) => void = () => undefined;
+  let setTab: (visible: boolean) => void = () => undefined;
   function Host() {
     const [props, setProps] = useState<HintProps>({
       noun: "file",
@@ -41,11 +43,15 @@ function renderHint(initial: Partial<HintProps> = {}) {
       onDismiss: async () => undefined,
       ...initial,
     });
+    const [visible, setVisible] = useState(true);
     set = (next) => setProps((p) => ({ ...p, ...next }));
+    setTab = setVisible;
     return (
       <>
         <button type="button">Before</button>
-        <SelectionHint {...props} />
+        <TabPanel active={visible}>
+          <SelectionHint {...props} />
+        </TabPanel>
         <button type="button">After</button>
       </>
     );
@@ -54,6 +60,7 @@ function renderHint(initial: Partial<HintProps> = {}) {
   return {
     ...view,
     update: (next: Partial<HintProps>) => act(() => set(next)),
+    showTab: (visible: boolean) => act(() => setTab(visible)),
   };
 }
 
@@ -76,6 +83,21 @@ const sink = (container: HTMLElement) =>
   container.querySelector('span.sr-only[tabindex="-1"]');
 const nextFrame = () =>
   act(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
+
+/** Past every microtask, frame and exit timer a focus return could ride. */
+const settle = () =>
+  act(async () => {
+    await new Promise((r) => setTimeout(r, 200));
+    await new Promise<void>((r) => requestAnimationFrame(() => r()));
+  });
+
+/** Focus onto the page body, as a browser drops it from a subtree it hides;
+ *  jsdom leaves it on the hidden control and ignores that control's blur. */
+const dropFocus = () => {
+  const other = screen.getByRole("button", { name: "Before" });
+  other.focus();
+  other.blur();
+};
 
 async function openMore(user: ReturnType<typeof userEvent.setup>) {
   await user.click(more());
@@ -227,31 +249,31 @@ describe("dismissing the selection hint", () => {
     expect(other).toHaveFocus();
   });
 
-  it("lands on the sink when an older press fails and a newer one succeeds", async () => {
-    const { container, writes, update } = renderPendingWrites();
+  it("pulls no focus that left the X while its write ran", async () => {
+    const { writes, update } = renderPendingWrites();
     dismiss().focus();
     fireEvent.click(dismiss());
-    fireEvent.click(dismiss());
-    await act(async () => writes[0].reject(new Error("disk full")));
-    await act(async () => writes[1].resolve());
+    dropFocus();
+    await act(async () => writes[0].resolve());
     update({ shown: false });
-    expect(document.activeElement).toBe(sink(container));
-  });
-
-  it("arms nothing when both presses fail", async () => {
-    const { writes, update } = renderPendingWrites();
-    const button = dismiss();
-    button.focus();
-    fireEvent.click(button);
-    fireEvent.click(button);
-    await act(async () => writes[0].reject(new Error("disk full")));
-    await act(async () => writes[1].reject(new Error("disk full")));
-    button.blur();
-    update({ shown: false });
+    await settle();
     expect(document.activeElement).toBe(document.body);
   });
 
-  it("keeps the strip on a rejected write and arms nothing for a later hide", async () => {
+  it("pulls no focus when the strip leaves in a tab hidden while the write ran", async () => {
+    const { writes, update, showTab } = renderPendingWrites();
+    dismiss().focus();
+    fireEvent.click(dismiss());
+    showTab(false);
+    dropFocus();
+    await act(async () => writes[0].resolve());
+    update({ shown: false });
+    showTab(true);
+    await settle();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("keeps the strip on a rejected write and claims nothing for a later leave", async () => {
     const { update } = renderHint({
       onDismiss: async () => {
         throw new Error("disk full");
@@ -264,6 +286,85 @@ describe("dismissing the selection hint", () => {
     expect(dismiss()).toBe(button);
     button.blur();
     update({ shown: false });
+    expect(document.activeElement).toBe(document.body);
+  });
+});
+
+describe("the selection hint leaving by itself", () => {
+  it.each([
+    { from: "More", focus: async () => more().focus() },
+    { from: "the dismiss button", focus: async () => dismiss().focus() },
+    {
+      from: "the open popover",
+      focus: async () => {
+        await openMore(userEvent.setup());
+      },
+    },
+  ])("lands focus from $from on the sink and keeps it there", async (c) => {
+    const { container, update } = renderHint();
+    await act(c.focus);
+    const held = document.activeElement;
+    expect(held).not.toBe(document.body);
+    update({ shown: false });
+    expect(held?.isConnected).toBe(false);
+    expect(document.activeElement).toBe(sink(container));
+    await settle();
+    expect(document.activeElement).toBe(sink(container));
+  });
+
+  it("leaves focus on an outside control alone", async () => {
+    const { update } = renderHint();
+    const other = screen.getByRole("button", { name: "Before" });
+    other.focus();
+    update({ shown: false });
+    await settle();
+    expect(other).toHaveFocus();
+  });
+
+  it("pulls no focus off the page body", async () => {
+    const { update } = renderHint();
+    expect(document.activeElement).toBe(document.body);
+    update({ shown: false });
+    await settle();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("claims nothing for a later leave", async () => {
+    const { container, update } = renderHint();
+    more().focus();
+    update({ shown: false });
+    expect(document.activeElement).toBe(sink(container));
+    (document.activeElement as HTMLElement).blur();
+    update({ shown: true });
+    update({ shown: false });
+    await settle();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("moves nothing when its tab hides with focus inside and shows again", async () => {
+    const { update, showTab } = renderHint();
+    more().focus();
+    showTab(false);
+    dropFocus();
+    showTab(true);
+    await settle();
+    expect(document.activeElement).toBe(document.body);
+    // The hide left no claim for a later leave either.
+    update({ shown: false });
+    await settle();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("moves nothing when it leaves while its tab is hidden", async () => {
+    const { update, showTab } = renderHint();
+    const button = more();
+    button.focus();
+    act(() => {
+      showTab(false);
+      update({ shown: false, active: false });
+    });
+    showTab(true);
+    await settle();
     expect(document.activeElement).toBe(document.body);
   });
 });

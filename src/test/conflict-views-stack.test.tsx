@@ -683,7 +683,7 @@ describe("remote conflict view only", () => {
   it("keeps the heading's icon on the sentence's first line", () => {
     const view = renderView("remote");
     const box = view.header.children[0] as HTMLElement;
-    expect(box).toHaveClass("items-start");
+    expect(box).toHaveClass("flex", "items-start");
     expect(box).not.toHaveClass("items-center");
     expect(box.querySelector("svg")).toHaveClass("mt-px");
   });
@@ -692,7 +692,7 @@ describe("remote conflict view only", () => {
 describe("the AI proposal view", () => {
   it("wraps its view switcher and its action bar in a narrow pane", async () => {
     const { switcher } = await renderAiView();
-    expect(switcher).toHaveClass("flex-wrap");
+    expect(switcher).toHaveClass("flex", "flex-wrap");
     const accept = screen.getByRole("button", { name: "Accept & stage" });
     for (const row of [switcher.parentElement, accept.parentElement])
       expect(row).toHaveClass("flex", "flex-wrap");
@@ -725,7 +725,7 @@ describe("the AI proposal view", () => {
       "overflow-auto",
       ...tokens(CONFLICT_HOSTED_BODY_CLASS),
     );
-    expect(switcher).toHaveClass("flex-wrap");
+    expect(switcher).toHaveClass("flex", "flex-wrap");
     const accept = screen.getByRole("button", { name: "Accept" });
     for (const row of [switcher.parentElement, accept.parentElement])
       expect(row).toHaveClass("flex", "flex-wrap");

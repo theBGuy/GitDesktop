@@ -39,6 +39,7 @@ export function WelcomeScreen() {
   const saveSettings = useSaveSettings();
   const aiEnabled = useAiEnabled();
   const bindings = useEffectiveBindings();
+  const helpBinding = bindings.get("show-help") ?? null;
   const updateAvailable = Boolean(useUpdateCheck().data);
   const hasRecents = (settings.data?.recentRepos ?? []).length > 0;
 
@@ -112,7 +113,11 @@ export function WelcomeScreen() {
             variant="ghost"
             size="icon-sm"
             aria-label="User guide"
-            title="User guide (F1)"
+            title={
+              helpBinding === null
+                ? "User guide"
+                : `User guide (${formatBinding(helpBinding)})`
+            }
             onClick={openHelp}
           >
             <QuestionIcon />

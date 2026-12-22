@@ -17,6 +17,7 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { clipTitleFromText } from "@/lib/clip-title";
 import {
   forgeRepoUrl,
   openInTerminal,
@@ -113,12 +114,19 @@ export function ChangesEmptyState({
               <Button
                 variant="outline"
                 size="sm"
+                className="max-w-full"
                 onClick={() =>
                   openWithProgram(editorPath, repoPath).catch(onError)
                 }
               >
                 <PencilSimpleIcon data-icon="inline-start" />
-                Open in {editorName}
+                <span
+                  key={editorName}
+                  className="min-w-0 truncate"
+                  onMouseEnter={clipTitleFromText}
+                >
+                  Open in {editorName}
+                </span>
               </Button>
             ) : (
               // No editor configured yet — a folder has no "default editor", so the

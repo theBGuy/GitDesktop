@@ -82,6 +82,10 @@ export interface DetailRailFilter {
   /** The scope whose text this rail edits; the rail uses it only to recognise
    *  a same-scope successor. */
   scope: string;
+  /** What the list holds files of (`defaultHidden`'s entity), stable across a
+   *  refresh of the same thing. While `settled` is false the rows can still be
+   *  the previous entity's. Null when the caller passes no `defaultHidden`. */
+  entity: string | null;
   text: string;
   /** The ONLY way the rail changes the text (typing, Escape, x, `Clear filter`).
    *  Pins the open path as the caller's pick first; see `useFileListFilter`. */
@@ -294,6 +298,7 @@ export function useFileListFilter<T extends { path: string }>({
     activeIndex,
     rail: {
       scope,
+      entity: entity ?? null,
       text,
       setText,
       active,

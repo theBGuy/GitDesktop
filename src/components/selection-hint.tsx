@@ -8,6 +8,7 @@ import {
   PopoverTitle,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { SnapshotMark } from "@/features/diff/snapshot-mark";
 import {
   useFocusOnControlsSwap,
   useHiddenTriggerFocus,
@@ -76,13 +77,25 @@ export function SelectionHint({
   if (open && !live) setOpen(false);
   const { wrapRef, controlsRef, returnFocusIfTriggerHidden } =
     useHiddenTriggerFocus({ open: open && live, close: () => setOpen(false) });
+  const rootRef = useRef<HTMLDivElement>(null);
+  const popupRef = useRef<HTMLDivElement>(null);
   const sinkRef = useRef<HTMLSpanElement>(null);
   const heldFocusRef = useRef(false);
-  const pressRef = useRef(0);
   useFocusOnControlsSwap(shown, sinkRef, heldFocusRef);
+  // The only claim on focus, read in the commit that removes the strip: a
+  // dismiss press can't make it, since the user may move on while its write
+  // runs. The popup is a portal, so it is asked on its own.
+  const readHeldFocus = () => {
+    const focused = document.activeElement;
+    heldFocusRef.current =
+      rootRef.current?.contains(focused) === true ||
+      popupRef.current?.contains(focused) === true;
+  };
   const full = fullSentence(noun);
   return (
-    <div className="@container/selection-hint relative shrink-0">
+    <div ref={rootRef} className="@container/selection-hint relative shrink-0">
+      {/* Outside the strip, to be still mounted in the commit that removes it. */}
+      <SnapshotMark on={shown ? "shown" : "hidden"} read={readHeldFocus} />
       <span ref={sinkRef} tabIndex={-1} className="sr-only" />
       {shown ? (
         <InfoNote
@@ -91,16 +104,8 @@ export function SelectionHint({
             <button
               type="button"
               title={DISMISS_LABEL}
-              onClick={(e) => {
-                heldFocusRef.current =
-                  e.currentTarget.parentElement?.contains(
-                    document.activeElement,
-                  ) ?? false;
-                const press = ++pressRef.current;
-                void onDismiss().catch(() => {
-                  // An older press's failure leaves a newer one's claim alone.
-                  if (press === pressRef.current) heldFocusRef.current = false;
-                });
+              onClick={() => {
+                void onDismiss().catch(() => undefined);
               }}
               className={DISMISS_CLASS}
             >
@@ -139,7 +144,7 @@ export function SelectionHint({
                 >
                   More
                 </PopoverTrigger>
-                <PopoverContent align="start">
+                <PopoverContent ref={popupRef} align="start">
                   <PopoverHeader>
                     <PopoverTitle>{`Select several ${noun}s`}</PopoverTitle>
                   </PopoverHeader>

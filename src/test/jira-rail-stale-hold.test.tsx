@@ -869,7 +869,95 @@ describe("focus on Log", () => {
   });
 });
 
+describe("an input method's keys in the other rail fields", () => {
+  it("the label field adds nothing and keeps focus until a plain Enter", async () => {
+    const { user } = mountRail();
+    await user.click(labels());
+    const box = await screen.findByRole("textbox", {
+      name: "Filter or add a label",
+    });
+    await user.type(box, "fresh");
+    const added = () => screen.queryByRole("checkbox", { name: "fresh" });
+    for (const composing of [{ isComposing: true }, { keyCode: 229 }]) {
+      expect(fireEvent.keyDown(box, { key: "Enter", ...composing })).toBe(true);
+      expect(added()).toBeNull();
+      expect(box).toHaveValue("fresh");
+    }
+    expect(
+      fireEvent.keyDown(box, { key: "ArrowDown", isComposing: true }),
+    ).toBe(true);
+    expect(box).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(added()).toHaveAttribute("aria-checked", "true");
+    expect(box).toHaveValue("");
+  });
+
+  it("the estimate field keeps focus and writes nothing until a plain Enter", async () => {
+    const { user } = mountRail();
+    const estimate = field("Set original estimate");
+    await user.clear(estimate);
+    await user.type(estimate, "3d");
+    for (const composing of [{ isComposing: true }, { keyCode: 229 }]) {
+      fireEvent.keyDown(estimate, { key: "Enter", ...composing });
+      expect(estimate).toHaveFocus();
+    }
+    await expectNoWrite();
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(jiraIssueSetOriginalEstimate).toHaveBeenCalledWith(
+        SITE,
+        "PROJ-2",
+        "3d",
+      ),
+    );
+  });
+});
+
+describe("a held Enter in the other rail fields", () => {
+  it("adds no label", async () => {
+    const { user } = mountRail();
+    await user.click(labels());
+    const box = await screen.findByRole("textbox", {
+      name: "Filter or add a label",
+    });
+    await user.type(box, "fresh");
+    expect(fireEvent.keyDown(box, { key: "Enter", repeat: true })).toBe(false);
+    expect(screen.queryByRole("checkbox", { name: "fresh" })).toBeNull();
+    expect(box).toHaveValue("fresh");
+  });
+
+  it("leaves the estimate field focused and unsaved", async () => {
+    const { user } = mountRail();
+    const estimate = field("Set original estimate");
+    await user.clear(estimate);
+    await user.type(estimate, "3d");
+    fireEvent.keyDown(estimate, { key: "Enter", repeat: true });
+    expect(estimate).toHaveFocus();
+    await expectNoWrite();
+  });
+});
+
 describe("focus in the log-work fields", () => {
+  it.each([
+    ["Log work", "composing", { isComposing: true }],
+    ["Log work", "keyCode 229", { keyCode: 229 }],
+    ["Worklog note", "composing", { isComposing: true }],
+    ["Worklog note", "keyCode 229", { keyCode: 229 }],
+  ])(
+    "an input method's Enter in %s (%s) sends nothing and is left alone",
+    async (name, _, composing) => {
+      const { user } = mountRail();
+      await user.type(field("Log work"), "1h");
+      expect(
+        fireEvent.keyDown(field(name), { key: "Enter", ...composing }),
+      ).toBe(true);
+      await expectNoWrite();
+      await user.click(field(name));
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(jiraWorklogAdd).toHaveBeenCalledTimes(1));
+    },
+  );
+
   // Control: `disabled` in place of `readOnly` on the field; red: the native
   // disable, which drops focus to <body> in a browser.
   it.each(["Log work", "Worklog note"])(
@@ -946,6 +1034,40 @@ describe("focus in the log-work fields", () => {
 
 describe("the worklog editor's Save", () => {
   const saveButton = () => button("Save");
+
+  it.each([
+    ["composing", { isComposing: true }],
+    ["keyCode 229", { keyCode: 229 }],
+  ])(
+    "leaves an input method's Enter and Escape alone (%s)",
+    async (_, composing) => {
+      const { user } = mountRail();
+      await user.click(button("Edit worklog"));
+      const note = () =>
+        screen.queryByRole("textbox", { name: "Edit worklog note" });
+      // Unedited, so an Escape that got through would close without a prompt.
+      expect(
+        fireEvent.keyDown(field("Edit worklog note"), {
+          key: "Escape",
+          ...composing,
+        }),
+      ).toBe(true);
+      expect(note()).not.toBeNull();
+      await user.type(field("Edit worklog note"), " more");
+      expect(saveButton()).not.toHaveAttribute("aria-disabled", "true");
+      expect(
+        fireEvent.keyDown(field("Edit worklog note"), {
+          key: "Enter",
+          ...composing,
+        }),
+      ).toBe(true);
+      await expectNoWrite();
+      expect(note()).not.toBeNull();
+      await user.click(field("Edit worklog note"));
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(jiraWorklogUpdate).toHaveBeenCalledTimes(1));
+    },
+  );
 
   it("names an invalid duration, then a removed note, and saves once both are right", async () => {
     const { user } = mountRail();

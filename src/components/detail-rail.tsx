@@ -498,13 +498,21 @@ export function DetailRail({
     };
   }, []);
 
+  // What the stacked reveal below last revealed for; null: nothing yet.
+  const revealedFor = useRef<string | null>(null);
+
   // Turning the filter off by any route brings the open row back into view;
-  // change-only, so a mount or an <Activity> re-show scrolls nothing.
+  // change-only, so a mount or an <Activity> re-show scrolls nothing. Stacked,
+  // the effect below reveals it: scrollIntoView would move outer columns too.
   useLayoutEffect(() => {
     const active = filter?.active ?? false;
     if (wasActive.current === active) return;
     wasActive.current = active;
     if (active) return;
+    if (stacked) {
+      revealedFor.current = null;
+      return;
+    }
     const selector = openRowSelector(filter);
     if (selector === null) return;
     listRef.current
@@ -512,18 +520,21 @@ export function DetailRail({
       ?.scrollIntoView({ block: "nearest" });
   });
 
-  // A stacked list is a few rows tall, so its open row is revealed, inside the
-  // list box alone, when the list opens, the open file or the view mode changes,
-  // or a filter lets its row back in. Never keyed on which row: folding swaps it,
-  // and the folder just pressed must stay put. Against the previous value, not a
-  // dependency array: an <Activity> show re-runs those.
+  // Stacked, the open row is revealed in the list box alone when this key changes,
+  // never when folding swaps the row. A clear resets it, since the row may have
+  // matched all along. Unsettled rows can be another entity's: they are revealed
+  // once, only from null (just opened or cleared), then the settled key reveals.
   const openRow = stacked ? openRowSelector(filter) : null;
-  const stackedOpen =
-    openRow === null ? null : `${filter?.tree?.mode} ${filter?.openPath}`;
-  const revealedFor = useRef(stackedOpen);
+  const unsettled = filter?.settled === false;
+  let revealKey: string | null = null;
+  if (openRow !== null)
+    revealKey = unsettled
+      ? "unsettled"
+      : JSON.stringify([filter?.tree?.mode, filter?.entity, filter?.openPath]);
   useLayoutEffect(() => {
-    if (revealedFor.current === stackedOpen) return;
-    revealedFor.current = stackedOpen;
+    if (revealedFor.current === revealKey) return;
+    if (stacked && unsettled && revealedFor.current !== null) return;
+    revealedFor.current = revealKey;
     const list = listRef.current;
     if (openRow === null || list === null) return;
     const row = list.querySelector(openRow);

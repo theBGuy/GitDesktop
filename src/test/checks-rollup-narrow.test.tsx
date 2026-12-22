@@ -169,9 +169,9 @@ describe("the checks summary in a narrow pane", () => {
     const button = screen.getByRole("button", { name: /2 passed/ });
     // jsdom's name computation puts no space between the segments.
     expect(button).toHaveAccessibleName(counts.join(""));
-    expect(button).toHaveClass("min-w-0", "items-start");
+    expect(button).toHaveClass("flex", "min-w-0", "items-start");
     const box = button.lastElementChild as HTMLElement;
-    expect(box).toHaveClass("flex-wrap", "min-w-0");
+    expect(box).toHaveClass("flex", "flex-wrap", "min-w-0");
     expect(box.children).toHaveLength(counts.length);
     for (const count of counts) {
       const segment = within(box).getByText(count);
@@ -218,6 +218,7 @@ describe("the checks list in a narrow pane", () => {
     );
     expect(rerun).toHaveClass("@max-[28rem]/checks-list:pr-1.5");
     expect(open).toHaveClass(
+      "inline-flex",
       "@max-[28rem]/checks-list:size-6",
       "@max-[28rem]/checks-list:justify-center",
     );
@@ -252,7 +253,11 @@ describe("the checks list in a narrow pane", () => {
     const word = screen.getByText("· required");
     const wrapper = name.parentElement as HTMLElement;
     expect(word.parentElement).toBe(wrapper);
-    expect(wrapper).toHaveClass("@max-[28rem]/checks-list:flex-col");
+    expect(wrapper).toHaveClass(
+      "flex",
+      "@max-[28rem]/checks-list:flex-col",
+      "@max-[28rem]/checks-list:items-stretch",
+    );
     expect(name).toHaveClass("@max-[28rem]/checks-list:flex-none");
     // Visible text at every width.
     expect(word.className).toBe("shrink-0 text-muted-foreground");

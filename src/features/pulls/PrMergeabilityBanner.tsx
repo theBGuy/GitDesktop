@@ -206,12 +206,14 @@ export const AWAITING_PROMOTION_RULES_REASON =
 const CHECKING_MESSAGE = "Checking for conflicts…";
 
 /** Both strips' root, line and action-box classes, so the local strip can't
- *  drift from the remote one. */
+ *  drift from the remote one. The line's wanted width is 0 (`basis-0`), so its
+ *  minimum decides when the buttons take rows of their own. */
 const STRIP_ROOT_CLASS =
   "flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b px-3 py-1.5 text-xs";
 const STRIP_LINE_CLASS =
-  "flex min-h-6 min-w-0 flex-1 basis-0 items-center gap-1.5";
-const STRIP_ACTIONS_CLASS = "flex shrink-0 items-center gap-1.5";
+  "flex min-h-6 min-w-[min(100%,8rem)] flex-1 basis-0 items-center gap-1.5";
+const STRIP_ACTIONS_CLASS =
+  "flex max-w-full shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1";
 
 /** "Update branch" doesn't say which way the commits travel; its tooltip does, and
  *  so does a local resolve's advance notice. */
@@ -272,8 +274,9 @@ function behindSentence({
 }
 
 /** One path per row under the sentence, capped so a wide conflict can't run the
- *  strip down the pane. `basis-full` puts the list on its own line without pushing
- *  the actions out of the first row; `pl-5` clears the sentence's icon (size-3.5 +
+ *  strip down the pane. `basis-full` puts the list on its own line below the
+ *  actions, taking no room from them, and `min-w-0` lets a long path truncate
+ *  instead of widening the strip; `pl-5` clears the sentence's icon (size-3.5 +
  *  gap-1.5). Renders nothing for an empty list. `nameCount` names the count row
  *  by its visible text, since a listitem's name otherwise falls back to the
  *  tooltip's whole path list (the local strip sets it). */
@@ -289,7 +292,7 @@ function ConflictFileList({
   const extra = files.length - shown.length;
   const countText = `and ${extra} more`;
   return (
-    <ul className="basis-full pl-5 text-muted-foreground">
+    <ul className="min-w-0 basis-full pl-5 text-muted-foreground">
       {shown.map((path) => (
         <li key={path}>
           <PathText path={path} className="font-mono" />
@@ -595,13 +598,25 @@ export function PrMergeabilityBanner({
   // the REBASE variant, which rewrites rather than merges (and names that in its own
   // confirm), so borrowing the button's label there would misdescribe it.
   const updateOptionsLabel = "Other ways to update this branch";
+  const messageContext = {
+    base,
+    head,
+    provider,
+    behindBy,
+    predictedClean,
+    forgeUnreachable,
+    blockedRequirements,
+    blockedApprovals,
+    blockedReason,
+    promotionKind,
+    pendingOffline,
+  };
 
   return (
     <div className={STRIP_ROOT_CLASS}>
-      {/* Every arm's first line is ONE line of one height (`min-h-6` matches a row
-          of xs buttons): the sentence takes the room left by its actions
-          (`basis-0`, so they never wrap under it) and truncates, titled only
-          when clipped. Swapping arms never moves what sits below the strip. */}
+      {/* One truncated line of one height (`min-h-6` matches a row of xs buttons)
+          while the actions fit beside at least 8rem of it. Narrower, they take rows
+          of their own below it, so an arm with actions is taller there. */}
       <span
         className={cn(
           STRIP_LINE_CLASS,
@@ -611,20 +626,14 @@ export function PrMergeabilityBanner({
         {/* Decorative throughout — the sentence carries the meaning, and the `updating`
             arm's spinner would otherwise announce a bare "Loading" beside it. */}
         <Icon aria-hidden className="size-3.5 shrink-0" />
-        <span className="min-w-0 truncate" onMouseEnter={clipTitleFromText}>
-          {ARM_MESSAGE[arm]({
-            base,
-            head,
-            provider,
-            behindBy,
-            predictedClean,
-            forgeUnreachable,
-            blockedRequirements,
-            blockedApprovals,
-            blockedReason,
-            promotionKind,
-            pendingOffline,
-          })}
+        {/* Keyed by all its text is built from: `clipTitleFromText` sets `title`
+            outside React, so a reused node would keep the old sentence's. */}
+        <span
+          key={JSON.stringify([arm, messageContext])}
+          className="min-w-0 truncate"
+          onMouseEnter={clipTitleFromText}
+        >
+          {ARM_MESSAGE[arm](messageContext)}
         </span>
       </span>
 
@@ -697,9 +706,10 @@ export function PrMergeabilityBanner({
               onClick={onUpdateBranch}
             >
               {/* The `updating` arm already spins in the sentence — one progress mark
-                per strip, so the button only carries the momentary holds. */}
+                per strip, so the button only carries the momentary holds. Hidden, or
+                its "Loading" would join the button's name. */}
               {updateBusy && arm !== "updating" && (
-                <Spinner data-icon="inline-start" />
+                <Spinner aria-hidden data-icon="inline-start" />
               )}
               Update branch
             </DisabledReasonButton>
@@ -968,7 +978,7 @@ export function LocalPrMergeStrip({
     arm === "failed" ||
     arm === "unchecked" ||
     (conflicted && !offerResolve);
-  const message = LOCAL_ARM_MESSAGE[arm]({
+  const messageContext = {
     base,
     head,
     behindBy,
@@ -976,7 +986,8 @@ export function LocalPrMergeStrip({
     approved,
     offerUpdate,
     offerResolve,
-  });
+  };
+  const message = LOCAL_ARM_MESSAGE[arm](messageContext);
   const tone = conflicted ? "text-warning" : "text-muted-foreground";
   const preparing = resolve?.preparing === true;
   const resumeHeldReason = resolve?.heldReason;
@@ -1023,7 +1034,9 @@ export function LocalPrMergeStrip({
       className={cn(STRIP_ROOT_CLASS, "outline-none")}
     >
       {/* Distinct keys: `clipTitleFromText` sets `title` outside React, so a
-          reused text node would carry a stale tooltip into a wrapping arm. */}
+          reused text node would carry a stale tooltip into a wrapping arm. The
+          truncating sentence is keyed by all its text is built from, for the same
+          reason between two single-line states. */}
       {wraps ? (
         // The first text line sits where a single-line arm's does: `py-1` centres
         // a 16px line in the `min-h-6` row, and `mt-px` the 14px icon beside it.
@@ -1045,6 +1058,7 @@ export function LocalPrMergeStrip({
         <span key="line" className={cn(STRIP_LINE_CLASS, tone)}>
           <Icon aria-hidden className="size-3.5 shrink-0" />
           <span
+            key={JSON.stringify([arm, messageContext])}
             id={messageId}
             className="min-w-0 truncate"
             onMouseEnter={clipTitleFromText}

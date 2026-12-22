@@ -170,7 +170,7 @@ has one; *Add repository to tabs* and *Close repository tab* are in the command 
 and so is *Open repository in new tab…* once you have a tab; it opens the same list as **+**.
 While you have tabs, a repository you have open without one shows at the end of the strip,
 in italics, with a **Keep** button that makes it a tab right where it is. Two tabs whose
-repositories share a name each show a folder beside it to tell them apart.
+repositories share a name each show part of their path beside it to tell them apart.
 
 **Opening from elsewhere.** Opening a repository while you're on a tab shows it in that tab,
 in the same place on the strip, and {{kbd:go-back}} returns the tab to what it showed before. A
@@ -1770,8 +1770,8 @@ Worktrees that AI agent sessions use internally are hidden here.{{/ai}}`,
     label: "Syncing & conflicts",
     body: `# Fetch, pull, push & conflicts
 
-The header shows **Fetch / Pull / Push**, with the number of commits to push or pull shown
-right on the **Push** and **Pull** buttons.
+The header shows **Fetch / Pull / Push** (icons alone in a narrow window), with the number
+of commits to push or pull shown right on the **Push** and **Pull** buttons.
 
 - **Fetch** ({{kbd:fetch}}) updates your view of the remote without changing your branch.
 - **Pull** ({{kbd:pull}}) is fast-forward only by design — it won't create surprise merge
@@ -2479,24 +2479,24 @@ follows its link, and badges and icons stay put.
 
 ## Conflicts with the base branch
 
-Every open pull request keeps a strip under its header about merging into its base.
-It reads **Checking for conflicts…** while the answers load, then **No conflicts
-with \`main\`** when the forge (or the local prediction below) finds none; where neither
-can answer, it says the conflicts can't be checked. When a pull request no longer merges
+Every open pull request keeps a strip under its header about merging into its base. It
+reads **Checking for conflicts…** while the answers load, then **No conflicts with
+\`main\`** when the forge (or the local prediction below) finds none; where neither can
+answer, it says the conflicts can't be checked. When a pull request no longer merges
 cleanly into its base, the strip says so, naming the base branch. On a hosted pull
 request that status stays on one line: a line too long for the panel is cut short; hover
-it to read the rest. Whenever GitDesktop can work out
-**which files clash**, it lists them right under that sentence — up to five paths, then
-*and N more* (hover it for the rest). **GitHub** and **GitLab** answer that question
-themselves; while a forge is still working it out the strip keeps reading **Checking for
-conflicts…**, and if the answer never arrives, **Retry** asks again. When the answer
-can't be read at all, the strip names the forge it couldn't reach, offers that same
-**Retry**, and falls back to the local prediction below — so a clash visible from your
-last fetch is still named, and still resolvable. On **GitHub** a conflicting pull
-request also runs no checks until the conflicts are resolved, and the strip says so — an
-empty checks list there means *never ran*, not *passed*. In the list, **GitHub** and
-**GitLab** rows carry a **Conflicts** chip (icon plus the word) on open pull requests,
-so you can spot a conflicting one without opening it.
+it to read the rest. Buttons that don't fit beside it move below it. Whenever GitDesktop
+can work out **which files clash**, it lists them at the end of the strip — up to five
+paths, then *and N more* (hover it for the rest). **GitHub** and **GitLab** say whether
+a pull request conflicts; while a forge is still working it out the strip keeps reading
+**Checking for conflicts…**, and if the answer never arrives, **Retry** asks again. When
+the answer can't be read at all, the strip names the forge it couldn't reach, offers
+that same **Retry**, and falls back to the local prediction below — so a clash visible
+from your last fetch is still named, and still resolvable. On **GitHub** a conflicting
+pull request also runs no checks until the conflicts are resolved, and the strip says so
+— an empty checks list there means *never ran*, not *passed*. In the list, **GitHub**
+and **GitLab** rows carry a **Conflicts** chip (icon plus the word) on open pull
+requests, so you can spot a conflicting one without opening it.
 
 On a hosted pull request, **Resolve conflicts** settles it right here. GitDesktop
 merges the base branch into the pull request's **head** branch in an
@@ -4222,10 +4222,10 @@ your GitHub Actions workflow runs (needs \`gh\` + a GitHub remote). **GitLab** a
 - **Re-run all jobs**, **Re-run failed jobs**, or **Cancel** an in-progress run; a
   failed job's own row adds **Re-run job** once the run has finished, restarting
   that job and any jobs that depend on it. In a narrow pane the buttons on a job's
-  row show only their icons. A pull request's checks rollup carries
-  its own re-runs as well (on GitHub the failed batch, or every job of a run
-  cancelled without failing; the pipeline retry on GitLab; and per-job for failed
-  jobs on both), so a red or cancelled build restarts without a trip here.
+  row show only their icons. A pull request's checks rollup carries its own re-runs
+  as well (on GitHub the failed batch, or every job of a run cancelled without
+  failing; the pipeline retry on GitLab; and per-job for failed jobs on both), so a
+  red or cancelled build restarts without a trip here.
 - {{Secondaryclick}} a run in the list for its actions without leaving the list — the
   run is selected, so the detail pane follows. You get the same **re-run** and **cancel**
   offers, **Run workflow again…** (the Run dialog opens with that run's workflow already
@@ -5631,10 +5631,10 @@ GitDesktop updates itself from GitHub Releases. It checks for a newer version on
 and roughly every six hours in the background while the app stays open (you can turn these
 automatic checks off in **Settings → Updates**). When an update is waiting it shows a
 toast, a dot on the **Settings** gear (on the repository header's **Help and settings**
-button in a narrower window), and an **Install & restart** banner in
-**Settings → Updates** — but it only ever installs **on your consent**, never silently.
-If changes made offline are still waiting to send, GitDesktop asks before the restart
-discards them. Updates are cryptographically signed and verified by the app. You can also
-check anytime with **Check for updates now**.`,
+button in a narrower window), and an **Install & restart** banner in **Settings →
+Updates** — but it only ever installs **on your consent**, never silently. If changes made
+offline are still waiting to send, GitDesktop asks before the restart discards them.
+Updates are cryptographically signed and verified by the app. You can also check anytime
+with **Check for updates now**.`,
   },
 ];

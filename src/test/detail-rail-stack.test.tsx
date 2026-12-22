@@ -109,6 +109,9 @@ interface HarnessProps {
   /** The file open from the start; the first one otherwise. */
   open?: string;
   withFilter?: boolean;
+  /** What the list holds files of, and whether `files` are its own yet. */
+  entity?: string;
+  settled?: boolean;
   /** Rendered in the diff, as a view's own dialog is. */
   nested?: ReactNode;
 }
@@ -118,6 +121,8 @@ function Harness({
   files = THIRTEEN,
   open,
   withFilter = true,
+  entity = "one",
+  settled = true,
   nested,
 }: HarnessProps) {
   const [picked, setPicked] = useState<string | null>(open ?? null);
@@ -126,15 +131,15 @@ function Harness({
     scope,
     claimFocusFilter: false,
     files: useFileListOrder(files),
-    settled: true,
+    settled,
     picked,
     onPick: setPicked,
-    defaultHidden: useFoldHidden("branch-diff", scope, "one"),
+    defaultHidden: useFoldHidden("branch-diff", scope, entity),
   });
   const tree = useFileListTree({
     filter,
     kind: "branch-diff",
-    entity: "one",
+    entity,
     onPick: setPicked,
   });
   return (
@@ -554,10 +559,52 @@ describe("keeping the open row in view", () => {
     expect(fileRow(LAST)).toBeNull();
     expect(revealElement).not.toHaveBeenCalled();
     await user.keyboard("{Escape}");
-    expect(scrolled).toEqual([fileRow(LAST)]);
+    expect(scrolled).toEqual([]);
     expect(vi.mocked(revealElement).mock.calls).toEqual([
       [fileRow(LAST), listOf(), 0],
     ]);
+  });
+
+  it("clearing a filter the open file matched all along reveals it once, in the list alone", async () => {
+    const user = userEvent.setup();
+    renderUi(<Harness open={LAST} />);
+    await user.click(caret("Expand file list"));
+    await user.type(field(), "docs");
+    expect(fileRow(LAST)).not.toBeNull();
+    expect(revealElement).toHaveBeenCalledTimes(1);
+    await user.keyboard("{Escape}");
+    expect(field().value).toBe("");
+    expect(vi.mocked(revealElement).mock.calls.slice(1)).toEqual([
+      [fileRow(LAST), listOf(), 0],
+    ]);
+    setWidth(401);
+    expect(revealElement).toHaveBeenCalledTimes(2);
+    expect(scrolled).toEqual([]);
+  });
+
+  it("clearing the filter in a wide row scrolls the open row into view", async () => {
+    pane.width = 900;
+    const user = userEvent.setup();
+    renderUi(<Harness open={LAST} />);
+    await user.type(field(), "docs");
+    await user.keyboard("{Escape}");
+    expect(scrolled).toEqual([fileRow(LAST)]);
+    expect(revealElement).not.toHaveBeenCalled();
+  });
+
+  it("clearing the filter over unsettled rows reveals once, in the list alone", async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderUi(<Harness open={LAST} />);
+    await user.click(caret("Expand file list"));
+    await user.type(field(), "docs");
+    rerender(<Harness open={LAST} settled={false} />);
+    expect(revealElement).toHaveBeenCalledTimes(1);
+    await user.keyboard("{Escape}");
+    expect(field().value).toBe("");
+    expect(revealElement).toHaveBeenCalledTimes(2);
+    setWidth(401);
+    expect(revealElement).toHaveBeenCalledTimes(2);
+    expect(scrolled).toEqual([]);
   });
 
   it("widening a filter that hid the open file reveals its row once", async () => {
@@ -589,6 +636,88 @@ describe("keeping the open row in view", () => {
     rerender(tab(true));
     expectStacked();
     expect(revealElement).toHaveBeenCalledTimes(1);
+  });
+
+  it("another entity with the same open path reveals once, when its own rows arrive", () => {
+    const { rerender } = renderUi(<Harness open={LAST} />);
+    fireEvent.click(caret("Expand file list"));
+    expect(revealElement).toHaveBeenCalledTimes(1);
+    rerender(<Harness open={LAST} entity="two" settled={false} />);
+    setWidth(401);
+    expect(revealElement).toHaveBeenCalledTimes(1);
+    rerender(<Harness open={LAST} entity="two" files={[...THIRTEEN]} />);
+    expect(openFile()).toBe(LAST);
+    expect(vi.mocked(revealElement).mock.calls.slice(1)).toEqual([
+      [fileRow(LAST), listOf(), 0],
+    ]);
+    setWidth(402);
+    expect(revealElement).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { rows: "kept", files: THIRTEEN },
+    { rows: "gone", files: [] },
+  ])(
+    "the same entity loading again reveals nothing (rows $rows meanwhile)",
+    ({ files }) => {
+      const { rerender } = renderUi(<Harness open={LAST} />);
+      fireEvent.click(caret("Expand file list"));
+      expect(revealElement).toHaveBeenCalledTimes(1);
+      rerender(<Harness open={LAST} files={files} settled={false} />);
+      rerender(<Harness open={LAST} />);
+      expect(fileRow(LAST)).not.toBeNull();
+      expect(revealElement).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    { meanwhile: "the same file stays open", pick: false, lands: LAST },
+    {
+      meanwhile: "another file is picked",
+      pick: true,
+      lands: "src/file-05.ts",
+    },
+  ])(
+    "a list opened over unsettled rows reveals once, and once more when they settle ($meanwhile)",
+    ({ pick, lands }) => {
+      const { rerender } = renderUi(<Harness open={LAST} settled={false} />);
+      fireEvent.click(caret("Expand file list"));
+      expect(vi.mocked(revealElement).mock.calls).toEqual([
+        [fileRow(LAST), listOf(), 0],
+      ]);
+      setWidth(401);
+      if (pick)
+        fireEvent.click(
+          screen.getByRole("button", { name: "Pick from outside" }),
+        );
+      expect(openFile()).toBe(lands);
+      expect(revealElement).toHaveBeenCalledTimes(1);
+      rerender(<Harness open={LAST} />);
+      expect(vi.mocked(revealElement).mock.calls.slice(1)).toEqual([
+        [fileRow(lands), listOf(), 0],
+      ]);
+      setWidth(402);
+      expect(revealElement).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("a list closed while its rows load reveals again on the next open", () => {
+    const { rerender } = renderUi(<Harness open={LAST} />);
+    fireEvent.click(caret("Expand file list"));
+    rerender(<Harness open={LAST} settled={false} />);
+    fireEvent.click(caret("Collapse file list"));
+    expect(revealElement).toHaveBeenCalledTimes(1);
+    fireEvent.click(caret("Expand file list"));
+    expect(revealElement).toHaveBeenCalledTimes(2);
+  });
+
+  it("another entity in a wide row reveals nothing", () => {
+    pane.width = 900;
+    const { rerender } = renderUi(<Harness open={LAST} />);
+    rerender(<Harness open={LAST} entity="two" settled={false} />);
+    rerender(<Harness open={LAST} entity="two" />);
+    expect(fileRow(LAST)).not.toBeNull();
+    expect(revealElement).not.toHaveBeenCalled();
   });
 
   it("tree mode reveals the folder row that hides the open file", () => {

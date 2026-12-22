@@ -9,6 +9,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useHiddenTriggerFocus } from "@/features/diff/use-hidden-trigger-focus";
+import { dropHeldActivation } from "@/features/repo-tabs/strip-focus";
 import { useUpdateCheck } from "@/features/updates/useUpdateCheck";
 import {
   bindingToAriaKeyshortcuts,
@@ -39,6 +40,7 @@ function MenuRow({
   return (
     <DropdownMenuItem
       onClick={onPick}
+      onKeyDown={dropHeldActivation}
       aria-keyshortcuts={
         binding === null ? undefined : bindingToAriaKeyshortcuts(binding)
       }
@@ -65,6 +67,7 @@ export function HeaderHelpSettings() {
   const openHelp = useUiStore((s) => s.openHelp);
   const updateAvailable = Boolean(useUpdateCheck().data);
   const bindings = useEffectiveBindings();
+  const helpBinding = bindings.get("show-help") ?? null;
   const [menuOpen, setMenuOpen] = useState(false);
   // Whichever side hides, focus lands on the control that replaced it.
   const { wrapRef: pairWrapRef, controlsRef: menuButtonRef } =
@@ -92,7 +95,11 @@ export function HeaderHelpSettings() {
           size="icon-sm"
           className="transition-colors"
           aria-label="User guide"
-          title="User guide (F1)"
+          title={
+            helpBinding === null
+              ? "User guide"
+              : `User guide (${formatBinding(helpBinding)})`
+          }
           onClick={openHelp}
         >
           <QuestionIcon />
@@ -149,7 +156,7 @@ export function HeaderHelpSettings() {
           >
             <MenuRow
               label="User guide"
-              binding={bindings.get("show-help") ?? null}
+              binding={helpBinding}
               onPick={openHelp}
             />
             <MenuRow

@@ -70,6 +70,7 @@ import {
   useEffectiveBranchRules,
   useEffectiveBranchRulesSettling,
 } from "@/lib/branch-rules/queries";
+import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
 import {
   DETAIL_BODY_MIN_CLASS,
@@ -133,7 +134,10 @@ import { toastError, toastErrorWithNote } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
-import { CONFLICT_BRANCH_CLASS } from "./conflict-layout";
+import {
+  CONFLICT_BRANCH_CLASS,
+  TAKEOVER_BRANCH_CLASS,
+} from "./conflict-layout";
 import { LinkedIssuesField } from "./LinkedIssuesField";
 import { LocalPrLifecycleRow } from "./LocalPrTimeline";
 import { MergePrDialog } from "./MergePrDialog";
@@ -1442,9 +1446,23 @@ export function LocalPrView({
           </DetailTitleRow>
           <JiraRefRow repoPath={repoPath} sources={jiraRefSources} />
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <span className={CONFLICT_BRANCH_CLASS}>{pr.head}</span>
+            {/* Keyed by name: `clipTitleFromText` sets `title` outside React, so a
+                reused node would keep the old name's. */}
+            <span
+              key={`head-${pr.head}`}
+              className={TAKEOVER_BRANCH_CLASS}
+              onMouseEnter={clipTitleFromText}
+            >
+              {pr.head}
+            </span>
             <span>→</span>
-            <span className={CONFLICT_BRANCH_CLASS}>{pr.base}</span>
+            <span
+              key={`base-${pr.base}`}
+              className={TAKEOVER_BRANCH_CLASS}
+              onMouseEnter={clipTitleFromText}
+            >
+              {pr.base}
+            </span>
             <span>•</span>
             <span>
               local · <RelativeTime date={pr.createdAt} />
