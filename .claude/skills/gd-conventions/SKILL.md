@@ -471,7 +471,10 @@ chords).
   passes `reserve`: same box, children invisible, the whole strip `aria-hidden`.
   The `hand-rolled-info-strip` guard in `pnpm run checks` fails an InfoIcon beside
   a `border-b bg-muted/40` class string outside `src/components/info-note.tsx`
-  and the vendored `src/components/ui/`.
+  and the vendored `src/components/ui/`. A one-time tip about selecting several
+  rows is `SelectionHint` (`src/components/selection-hint.tsx`), which folds to
+  one line with a More popover under 22rem of its own width; its loading
+  reservation is `SelectionHintReserve`.
 - A conversation surface's own actions sit before the submit button via
   `CommentComposer`'s `leadingActions` slot when submit is the row's last
   action (the issue views); a surface whose right-slot action is itself a
@@ -821,6 +824,9 @@ chords).
   different types lands the rest with `useRetryFocusRescue`, one instance per
   view on a keyed `contents` wrapper, so focus moves only when it was inside the
   view that left (`SessionChanges` in `src/features/sessions/SessionView.tsx`).
+  In a row under 512px an open rail stacks above the diff: the row turns into a
+  column and gives every child that is not the rail's `<aside>` `min-h-0`, so a
+  new host keeps the rail first and its diff in one sibling.
 - A file rail's tree view: the consumer passes its files through
   `useFileListOrder` straight into `useFileListFilter` (so the default open
   file, the first match and the field's Enter follow tree order in tree mode).

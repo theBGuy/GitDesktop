@@ -1622,7 +1622,9 @@ export function JiraTimeTrackingSection({
         )}
       </div>
 
-      {/* Log work (when permitted). Enter in either input commits. */}
+      {/* Log work (when permitted). Enter in either input commits, a fresh press
+          only: a held one would send again once a failure or the loading hold
+          clears, and Jira may keep both worklogs. */}
       {canLogWork && (
         <div className="space-y-1.5 pt-0.5">
           <Input
@@ -1632,7 +1634,7 @@ export function JiraTimeTrackingSection({
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                void submitLog();
+                if (!e.repeat) void submitLog();
               }
             }}
             placeholder="Log work (e.g. 3h 30m)"
@@ -1647,7 +1649,7 @@ export function JiraTimeTrackingSection({
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                void submitLog();
+                if (!e.repeat) void submitLog();
               }
             }}
             placeholder="Note (optional)"
@@ -1664,6 +1666,7 @@ export function JiraTimeTrackingSection({
             variant="outline"
             disabled={stale || !logValid || logging}
             reason={logReason}
+            onKeyDown={ignoreHeldEnter}
             onClick={() => void submitLog()}
           >
             Log
@@ -1904,10 +1907,11 @@ export function JiraIssueView({
   // the composer's comment is left to park and `composerReason` says so.
   const offlineHold = useOfflineHold();
   const composerRef = useRef<MarkdownEditorHandle>(null);
-  // The repo is part of the identity because two repos linked to DIFFERENT Jira
+  // The repo and its linked site are both part of the identity because two Jira
   // sites can share an issue key. The same identity keys the sidebar below,
   // remounting its own per-issue drafts.
-  const issueIdentity = `${repoPath}#${issueKey}`;
+  const siteHost = link.data?.siteHost ?? "";
+  const issueIdentity = `${repoPath}#${siteHost}#${issueKey}`;
   const compose = useKeyedEntityState(issueIdentity, "");
   // Retained content counts as settled: a failed refresh keeps rendering it.
   const threadActive =
@@ -1964,12 +1968,13 @@ export function JiraIssueView({
       focusHost.current?.focus({ preventScroll: true });
   }, [viewFrame]);
   // A newly shown issue opens the detail column at its header, and focus the
-  // keyed thread's remount dropped lands on the host. Keyed on the issue
-  // painted, which a placeholder holds at the previous one until the next one's
-  // details land, after the selection's frame landing already ran. Change-only,
-  // so a mount or an `<Activity>` show (which replays this setup) keeps its place.
+  // keyed thread's remount dropped lands on the host. Keyed on the linked site,
+  // where a re-link counts at once, and the issue painted, which a placeholder
+  // holds at the previous one until the next one's details land, after the
+  // selection's frame landing already ran. Change-only, so a mount or an
+  // `<Activity>` show (which replays this setup) keeps its place.
   const detailColumnRef = useRef<HTMLDivElement>(null);
-  const shownIdentity = `${repoPath}#${details.data?.key ?? issueKey}`;
+  const shownIdentity = `${repoPath}#${siteHost}#${details.data?.key ?? issueKey}`;
   const lastColumnIdentity = useRef(shownIdentity);
   useLayoutEffect(() => {
     if (lastColumnIdentity.current === shownIdentity) return;
@@ -2220,7 +2225,7 @@ export function JiraIssueView({
                 repoPath={repoPath}
                 link={link.data}
                 issueKey={issueKey}
-                identity={`${link.data.siteHost}:${issueIdentity}`}
+                identity={issueIdentity}
                 category={issue.statusCategory}
                 name={issue.statusName}
                 // The menu marks its current row by matching the rendered status,

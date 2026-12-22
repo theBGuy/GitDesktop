@@ -1,0 +1,1 @@
+- A long branch name in a pull request's header wraps in a narrow window, so you can always read all of it. The merge notice below it stays inside the page, and on a local pull request a notice of several lines keeps room for its text: a button that doesn't fit beside it moves below.

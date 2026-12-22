@@ -898,10 +898,10 @@ const LOCAL_ARM_MESSAGE: Record<
  * The LOCAL pull request's merge strip, the sibling of `PrMergeabilityBanner`: the
  * same root, line, icons and sentences, one state at a time, under the header.
  * Props only; `localMergeStripArm` picks the arm. Its children are FIXED-POSITION
- * conditional siblings (line, Retry box, actions box, file list), so a button that
- * stays across an arm change keeps its DOM node and focus; a box that leaves under
- * focus hands it to the root. No live region: one instance is reused across PRs, so
- * a polite region would announce every switch.
+ * conditional siblings (line, buttons, file list; in the buttons, Retry box then
+ * actions box), so a button that stays across an arm change keeps its DOM node and
+ * focus; a box that leaves under focus hands it to the root. No live region: one
+ * instance is reused across PRs, so a polite region would announce every switch.
  */
 export function LocalPrMergeStrip({
   arm,
@@ -1027,12 +1027,17 @@ export function LocalPrMergeStrip({
       {wraps ? (
         // The first text line sits where a single-line arm's does: `py-1` centres
         // a 16px line in the `min-h-6` row, and `mt-px` the 14px icon beside it.
+        // The minimum sends the buttons to the next row before they squeeze it.
         <span
           key="wrap"
-          className={cn(STRIP_LINE_CLASS, "items-start py-1", tone)}
+          className={cn(
+            STRIP_LINE_CLASS,
+            "min-w-[min(100%,12rem)] items-start py-1",
+            tone,
+          )}
         >
           <Icon aria-hidden className="mt-px size-3.5 shrink-0" />
-          <span id={messageId} className="min-w-0">
+          <span id={messageId} className="min-w-0 wrap-anywhere">
             {message}
           </span>
         </span>
@@ -1049,66 +1054,73 @@ export function LocalPrMergeStrip({
         </span>
       )}
 
-      {arm === "failed" && (
-        <div ref={retryRef} className={STRIP_ACTIONS_CLASS}>
-          <DisabledReasonButton
-            variant="ghost"
-            size="xs"
-            disabled={retryBusy}
-            reason={CHECKING_MESSAGE}
-            onClick={onRetry}
-          >
-            Retry
-          </DisabledReasonButton>
-        </div>
-      )}
+      {/* One group, so the buttons move to their own row together. */}
+      {(arm === "failed" || otherActionsShown) && (
+        <div className="flex max-w-full shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
+          {arm === "failed" && (
+            <div ref={retryRef} className={STRIP_ACTIONS_CLASS}>
+              <DisabledReasonButton
+                variant="ghost"
+                size="xs"
+                disabled={retryBusy}
+                reason={CHECKING_MESSAGE}
+                onClick={onRetry}
+              >
+                Retry
+              </DisabledReasonButton>
+            </div>
+          )}
 
-      {otherActionsShown && (
-        <div ref={actionsRef} className={STRIP_ACTIONS_CLASS}>
-          {showResume && (
-            <DisabledReasonButton
-              variant="ghost"
-              size="xs"
-              disabled={resumeHeldReason !== undefined}
-              reason={resumeHeldReason}
-              onClick={resolve?.onDiscard}
-            >
-              Discard
-            </DisabledReasonButton>
-          )}
-          {(showResolve || showResume) && (
-            <DisabledReasonButton
-              variant="ghost"
-              size="xs"
-              disabled={
-                showResume ? resumeHeldReason !== undefined : resolveStartHeld
-              }
-              reason={showResume ? resumeHeldReason : resolveStartReason}
-              title={note}
-              aria-describedby={note === undefined ? undefined : noteId}
-              onClick={resolve?.onResolve}
-            >
-              {resolveLabel}
-            </DisabledReasonButton>
-          )}
-          {showUpdate && (
-            <DisabledReasonButton
-              variant="ghost"
-              size="xs"
-              disabled={updateHeldReason !== undefined}
-              reason={updateHeldReason}
-              title={updateOperation(base, head)}
-              onClick={onUpdateBranch}
-            >
-              <ArrowClockwiseIcon data-icon="inline-start" />
-              Update branch
-            </DisabledReasonButton>
-          )}
-          {/* Last, so no button moves when the notice comes and goes. */}
-          {note !== undefined && (
-            <span id={noteId} className="sr-only">
-              {note}
-            </span>
+          {otherActionsShown && (
+            <div ref={actionsRef} className={STRIP_ACTIONS_CLASS}>
+              {showResume && (
+                <DisabledReasonButton
+                  variant="ghost"
+                  size="xs"
+                  disabled={resumeHeldReason !== undefined}
+                  reason={resumeHeldReason}
+                  onClick={resolve?.onDiscard}
+                >
+                  Discard
+                </DisabledReasonButton>
+              )}
+              {(showResolve || showResume) && (
+                <DisabledReasonButton
+                  variant="ghost"
+                  size="xs"
+                  disabled={
+                    showResume
+                      ? resumeHeldReason !== undefined
+                      : resolveStartHeld
+                  }
+                  reason={showResume ? resumeHeldReason : resolveStartReason}
+                  title={note}
+                  aria-describedby={note === undefined ? undefined : noteId}
+                  onClick={resolve?.onResolve}
+                >
+                  {resolveLabel}
+                </DisabledReasonButton>
+              )}
+              {showUpdate && (
+                <DisabledReasonButton
+                  variant="ghost"
+                  size="xs"
+                  disabled={updateHeldReason !== undefined}
+                  reason={updateHeldReason}
+                  title={updateOperation(base, head)}
+                  onClick={onUpdateBranch}
+                >
+                  <ArrowClockwiseIcon data-icon="inline-start" />
+                  Update branch
+                </DisabledReasonButton>
+              )}
+              {/* Last, so no button moves when the notice comes and goes. */}
+              {note !== undefined && (
+                <span id={noteId} className="sr-only">
+                  {note}
+                </span>
+              )}
+            </div>
           )}
         </div>
       )}

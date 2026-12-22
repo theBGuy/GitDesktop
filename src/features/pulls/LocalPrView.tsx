@@ -133,6 +133,7 @@ import { toastError, toastErrorWithNote } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
+import { CONFLICT_BRANCH_CLASS } from "./conflict-layout";
 import { LinkedIssuesField } from "./LinkedIssuesField";
 import { LocalPrLifecycleRow } from "./LocalPrTimeline";
 import { MergePrDialog } from "./MergePrDialog";
@@ -1441,9 +1442,9 @@ export function LocalPrView({
           </DetailTitleRow>
           <JiraRefRow repoPath={repoPath} sources={jiraRefSources} />
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <span className="font-mono">{pr.head}</span>
+            <span className={CONFLICT_BRANCH_CLASS}>{pr.head}</span>
             <span>→</span>
-            <span className="font-mono">{pr.base}</span>
+            <span className={CONFLICT_BRANCH_CLASS}>{pr.base}</span>
             <span>•</span>
             <span>
               local · <RelativeTime date={pr.createdAt} />
@@ -1604,9 +1605,9 @@ export function LocalPrView({
         </DetailTitleRow>
         <JiraRefRow repoPath={repoPath} sources={jiraRefSources} />
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span className="font-mono">{pr.head}</span>
+          <span className={CONFLICT_BRANCH_CLASS}>{pr.head}</span>
           <span>→</span>
-          <span className="font-mono">{pr.base}</span>
+          <span className={CONFLICT_BRANCH_CLASS}>{pr.base}</span>
           <span>•</span>
           <span>
             local · <RelativeTime date={pr.createdAt} />

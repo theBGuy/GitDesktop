@@ -1445,3 +1445,34 @@ describe("CreatePrDialog focus mark", () => {
     }
   });
 });
+
+describe("CreatePrDialog picker row", () => {
+  // Control: `min-w-0 flex-initial` back on the Base wrapper; red: its `flex-1`
+  // assertion.
+  it("both branch pickers share the row and end a cut name in an ellipsis", async () => {
+    const long = `feature/${"x".repeat(80)}`;
+    setRepo({ current: long, defaultBranch: "main", branches: [long, "main"] });
+    await openDialog();
+    expect(mergeField()).toHaveTextContent(long);
+    expect(baseField()).toHaveTextContent("main");
+    const row = mergeField().closest(".items-end");
+    expect(row).not.toBeNull();
+    expect(baseField().closest(".items-end")).toBe(row);
+    for (const field of [mergeField(), baseField()]) {
+      const wrapper = Array.from(row?.children ?? []).find((c) =>
+        c.contains(field),
+      );
+      expect(wrapper).toHaveClass("flex-1");
+      expect(wrapper).toHaveClass(
+        "min-w-0",
+        "max-w-max",
+        "**:data-[slot=select-value]:block!",
+        "**:data-[slot=select-value]:truncate",
+      );
+      expect(wrapper).not.toHaveClass("flex-initial");
+      expect(
+        wrapper?.querySelectorAll('[data-slot="select-value"]'),
+      ).toHaveLength(1);
+    }
+  });
+});

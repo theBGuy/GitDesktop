@@ -251,6 +251,55 @@ describe("LocalPrMergeStrip states", () => {
     }
   });
 
+  // A branch name with no break opportunity would otherwise run off a wrapping
+  // line. Control: take `wrap-anywhere` out of the wrapping sentence; red: its
+  // class assertion.
+  it("breaks a long branch name anywhere in a wrapping line only", () => {
+    const { container, rerenderStrip } = renderStrip({
+      arm: "conflicted",
+      conflictFiles: ["a.ts"],
+    });
+    expect(parts(container).sentence).toHaveClass("wrap-anywhere");
+    rerenderStrip({ arm: "behind", behindBy: 3, offerUpdate: true });
+    const { sentence } = parts(container);
+    expect(sentence).toHaveClass("truncate");
+    expect(sentence).not.toHaveClass("wrap-anywhere");
+  });
+
+  // The line's wanted width is 0, so without a minimum the buttons never move to
+  // their own row. Control: take the minimum out of the wrapping line; red: its
+  // class assertion.
+  it.each(rows)("%s keeps the minimum width its layout needs", (name, over) => {
+    const { container } = renderStrip(over);
+    const { line } = parts(container);
+    const minimums = Array.from(line.classList).filter((c) =>
+      c.startsWith("min-w-"),
+    );
+    expect(minimums).toEqual([
+      WRAPPING.has(name) ? "min-w-[min(100%,12rem)]" : "min-w-0",
+    ]);
+  });
+
+  // Control: take the wrapper around the two boxes out; red: the parent is the
+  // strip itself.
+  it("keeps Retry and Update branch in one group that wraps together", () => {
+    const { container, rerenderStrip } = renderStrip({
+      arm: "failed",
+      behindBy: 2,
+      offerUpdate: true,
+    });
+    const boxOf = (name: string) =>
+      screen.getByRole("button", { name }).closest('[class~="gap-1.5"]');
+    const { root } = parts(container);
+    const group = boxOf("Retry")?.parentElement;
+    expect(group).not.toBe(root);
+    expect(group?.parentElement).toBe(root);
+    expect(boxOf("Update branch")?.parentElement).toBe(group);
+    // An empty group would still cost the strip a gap.
+    rerenderStrip({ arm: "unchecked", offerUpdate: false });
+    expect(root.childElementCount).toBe(1);
+  });
+
   it("both layouts are covered", () => {
     const names = rows.map(([name]) => name);
     for (const name of WRAPPING) expect(names).toContain(name);
@@ -649,6 +698,42 @@ describe("LocalPrMergeStrip focus", () => {
     screen.getByRole("button", { name: "Retry" }).focus();
     rerenderStrip({ arm: "checking" });
     expect(document.activeElement).toBe(parts(container).root);
+  });
+
+  it.each(["Retry", "Update branch"])(
+    "%s under focus lands on the strip root when both buttons leave",
+    (name) => {
+      const { container, rerenderStrip } = renderStrip({
+        arm: "failed",
+        behindBy: 2,
+        offerUpdate: true,
+      });
+      screen.getByRole("button", { name }).focus();
+      rerenderStrip({ arm: "checking" });
+      expect(document.activeElement).toBe(parts(container).root);
+    },
+  );
+
+  it("Retry leaving under focus lands on the strip root while Update stays", () => {
+    const { container, rerenderStrip } = renderStrip({
+      arm: "failed",
+      behindBy: 2,
+      offerUpdate: true,
+    });
+    const update = screen.getByRole("button", { name: "Update branch" });
+    screen.getByRole("button", { name: "Retry" }).focus();
+    rerenderStrip({ arm: "behind" });
+    expect(document.activeElement).toBe(parts(container).root);
+    expect(screen.getByRole("button", { name: "Update branch" })).toBe(update);
+  });
+
+  it("Retry keeps focus when Update branch appears beside it", () => {
+    const { rerenderStrip } = renderStrip({ arm: "failed" });
+    const retry = screen.getByRole("button", { name: "Retry" });
+    retry.focus();
+    rerenderStrip({ behindBy: 2, offerUpdate: true });
+    expect(screen.getByRole("button", { name: "Update branch" })).toBeVisible();
+    expect(document.activeElement).toBe(retry);
   });
 
   it("Update branch leaving under focus lands on the strip root", () => {

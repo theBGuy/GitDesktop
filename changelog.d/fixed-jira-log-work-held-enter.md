@@ -1,0 +1,1 @@
+- Holding Enter in a Jira issue's **Log work** fields sends the time only once. If that try fails, nothing is sent again until you press Enter or **Log**.

@@ -26,7 +26,7 @@ import {
   readRepoBranchRules,
 } from "@/lib/git/api";
 import type { Branch, BranchHead } from "@/lib/git/types";
-import { listUserWorktrees } from "@/lib/git/worktree";
+import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
 import { listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -34,12 +34,14 @@ import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
+const worktrees = vi.hoisted(() => ({ list: [] as UserWorktree[] }));
+
 // How the header's two names share a compact header's width is layout, which
 // jsdom doesn't do; these cases pin the classes that decide it and the
 // only-when-clipped tooltip on the repository name.
 vi.mock("@/lib/git/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/queries")>()),
-  useUserWorktrees: () => ({ data: [] }),
+  useUserWorktrees: () => ({ data: worktrees.list }),
 }));
 vi.mock("@/features/repository/RepoList", () => ({ RepoList: () => null }));
 vi.mock("@/features/repository/RepoDialogs", () => ({
@@ -140,6 +142,7 @@ let head: BranchHead;
 beforeEach(() => {
   vi.clearAllMocks();
   head = headOn(LONG_BRANCH);
+  worktrees.list = [];
   vi.mocked(loadSettings).mockImplementation(async () =>
     structuredClone(DEFAULT_SETTINGS),
   );
@@ -171,21 +174,36 @@ afterEach(() => {
   useUiStore.setState(initialUi, true);
 });
 
-function renderSwitchers() {
-  useUiStore.setState({ repoPath: REPO, repoName: LONG_NAME });
+/** REPO as the linked worktree `folder` of the repository `main`. */
+function linkWorktree(main: string, folder: string) {
+  const row = (path: string, isMain: boolean): UserWorktree => ({
+    path,
+    branch: isMain ? "main" : LONG_BRANCH,
+    head: "abcdef0123456789abcdef0123456789abcdef01",
+    isMain,
+    isDetached: false,
+    isLocked: false,
+    lockReason: "",
+    lastActivityMs: null,
+  });
+  const path = `C:/trees/${folder}`;
+  worktrees.list = [row(`C:/repos/${main}`, true), row(path, false)];
+  return path;
+}
+
+function renderSwitchers({ name = LONG_NAME, path = REPO } = {}) {
+  useUiStore.setState({ repoPath: path, repoName: name });
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   queryClient.setQueryData(settingsKeys.settings, {
     ...DEFAULT_SETTINGS,
-    recentRepos: [
-      { path: REPO, name: LONG_NAME, lastOpenedAt: "2026-12-01T00:00:00.000Z" },
-    ],
+    recentRepos: [{ path, name, lastOpenedAt: "2026-12-01T00:00:00.000Z" }],
   });
   render(
     <QueryClientProvider client={queryClient}>
       <RepoSwitcher />
-      <BranchSwitcher repoPath={REPO} />
+      <BranchSwitcher repoPath={path} />
     </QueryClientProvider>,
   );
 }
@@ -195,20 +213,42 @@ describe("the repo switcher in a compact header", () => {
     document.querySelector("[data-repo-picker-trigger]") as HTMLElement;
   const label = () => screen.getByText(LONG_NAME);
 
+  const PAD = "@max-5xl/repo-header:px-1.5";
+  const SHRINK = "@max-4xl/repo-header:shrink";
+  const FLOOR = "@max-5xl/repo-header:min-w-[5.8rem]";
+  const OLD_FLOOR = "@max-4xl/repo-header:min-w-10.5";
+
   it("keeps the wide cap and shrinks at weight 1, with no compact cap", () => {
     renderSwitchers();
     const classes = [...trigger().classList];
     expect(classes).toEqual(
-      expect.arrayContaining([
-        "max-w-56",
-        "@max-4xl/repo-header:shrink",
-        "@max-4xl/repo-header:min-w-10.5",
-      ]),
+      expect.arrayContaining(["max-w-56", SHRINK, FLOOR, PAD]),
     );
+    expect(classes).not.toContain(OLD_FLOOR);
     expect(
       classes.filter((c) => c.startsWith("@max-4xl/repo-header:max-w-")),
     ).toEqual([]);
     expect(label()).toHaveClass("truncate");
+  });
+
+  it.each([
+    ["3 letters", "abc", null, false],
+    ["6 letters", "harbor", null, false],
+    ["7 letters", "harbors", null, true],
+    ["30 letters", "h".repeat(30), null, true],
+    ["a short name over a 7-character worktree", "abc", "feature", false],
+    ["a short name over an 8-character worktree", "abc", "features", true],
+  ])("%s: the floor never pads (%s, %s)", (_, name, folder, shrinks) => {
+    if (folder === null) renderSwitchers({ name });
+    else renderSwitchers({ name: folder, path: linkWorktree(name, folder) });
+    expect(trigger()).toHaveTextContent(
+      folder === null ? name : `${name}worktree ${folder}`,
+    );
+    const classes = [...trigger().classList];
+    expect(classes.includes(FLOOR)).toBe(shrinks);
+    expect(classes.includes(SHRINK)).toBe(shrinks);
+    expect(classes).toEqual(expect.arrayContaining(["max-w-56", PAD]));
+    expect(classes).not.toContain(OLD_FLOOR);
   });
 
   it("titles the name only while it is clipped", () => {
@@ -231,6 +271,27 @@ describe("the repo switcher in a compact header", () => {
     size(185, 185);
     fireEvent.mouseEnter(span);
     expect(span).not.toHaveAttribute("title");
+  });
+
+  it("caps its popup to the window and lets only the list give way", async () => {
+    renderSwitchers();
+    fireEvent.click(trigger());
+    const popup = await screen.findByRole("dialog");
+    expect(popup).toHaveClass(
+      "flex",
+      "flex-col",
+      "w-80",
+      "max-h-(--available-height)",
+      "**:data-[slot=scroll-area]:flex",
+      "**:data-[slot=scroll-area]:flex-col",
+      "**:data-[slot=scroll-area-viewport]:min-h-0",
+      "**:data-[slot=scroll-area-viewport]:flex-1",
+    );
+    const footer = screen.getByRole("button", {
+      name: "Open repository…",
+    }).parentElement;
+    expect(footer?.parentElement).toBe(popup);
+    expect(footer).toHaveClass("shrink-0", "border-t");
   });
 });
 

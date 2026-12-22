@@ -325,6 +325,7 @@ import { useRetained } from "@/lib/use-retained";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
 import { ChecksRollup } from "./ChecksRollup";
+import { CONFLICT_BRANCH_CLASS } from "./conflict-layout";
 import {
   type HeadPendingKind,
   headPendingKind,
@@ -4058,9 +4059,9 @@ export function RemotePrView({
               ) : null}
               <span>{displayLogin(author)}</span>
               <span>•</span>
-              <span className="font-mono">{row.headRefName}</span>
+              <span className={CONFLICT_BRANCH_CLASS}>{row.headRefName}</span>
               <span>→</span>
-              <span className="font-mono">{row.baseRefName}</span>
+              <span className={CONFLICT_BRANCH_CLASS}>{row.baseRefName}</span>
               <Skeleton className="h-4 w-16" />
             </>
           )
@@ -4644,9 +4645,9 @@ export function RemotePrView({
             </Badge>
           </DetailTitleRow>
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <span className="font-mono">{pr.headRefName}</span>
+            <span className={CONFLICT_BRANCH_CLASS}>{pr.headRefName}</span>
             <span>→</span>
-            <span className="font-mono">{pr.baseRefName}</span>
+            <span className={CONFLICT_BRANCH_CLASS}>{pr.baseRefName}</span>
           </div>
         </header>
         <ResolveRemotePrView
@@ -5041,9 +5042,9 @@ export function RemotePrView({
           <AuthorAvatar login={pr.author} avatarUrl={pr.authorAvatarUrl} />
           <span>{displayLogin(pr.author)}</span>
           <span>•</span>
-          <span className="font-mono">{pr.headRefName}</span>
+          <span className={CONFLICT_BRANCH_CLASS}>{pr.headRefName}</span>
           <span>→</span>
-          <span className="font-mono">{pr.baseRefName}</span>
+          <span className={CONFLICT_BRANCH_CLASS}>{pr.baseRefName}</span>
           {/* Hidden while `totalsUnknown`; the Files notice explains the gap. */}
           {!totalsUnknown && (
             <DiffStat

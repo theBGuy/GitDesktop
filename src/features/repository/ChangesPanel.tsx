@@ -27,12 +27,12 @@ import {
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
-import { InfoNote } from "@/components/info-note";
 import { usePanelPortalContainer } from "@/components/panel-portal";
 import {
   PathTreeFolderContent,
   pathTreeFolderRowClass,
 } from "@/components/path-tree-folder-row";
+import { SelectionHint } from "@/components/selection-hint";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -76,11 +76,7 @@ import {
 } from "@/lib/git/queries";
 import { reservedDeviceName } from "@/lib/git/reserved-device-name";
 import type { ChangeKind, FileEntry, RepoStatus } from "@/lib/git/types";
-import {
-  formatBinding,
-  hasChordModifier,
-  isWindows,
-} from "@/lib/hotkeys/binding";
+import { hasChordModifier, isWindows } from "@/lib/hotkeys/binding";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import {
@@ -3291,33 +3287,23 @@ export function ChangesPanel({
 
             {/* Gate on settings.data being loaded so "Don't show again" (which
               merges into it) can't silently no-op during the brief cold load. */}
-            {settings.data &&
-              (settings.data.showSelectionHint ?? true) &&
-              entries.length >= 2 && (
-                <InfoNote
-                  className="px-2.5"
-                  action={
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!settings.data) return;
-                        void saveSettings
-                          .mutateAsync({
-                            ...settings.data,
-                            showSelectionHint: false,
-                          })
-                          .catch(() => undefined);
-                      }}
-                      className="shrink-0 font-medium whitespace-nowrap underline underline-offset-2 hover:no-underline"
-                    >
-                      Don't show again
-                    </button>
-                  }
-                >
-                  {formatBinding("mod")}-click to select files individually,
-                  Shift-click for a range.
-                </InfoNote>
-              )}
+            <SelectionHint
+              noun="file"
+              shown={
+                settings.data !== undefined &&
+                settings.data.showSelectionHint !== false &&
+                entries.length >= 2
+              }
+              active={active}
+              className="px-2.5"
+              onDismiss={async () => {
+                if (!settings.data) return;
+                await saveSettings.mutateAsync({
+                  ...settings.data,
+                  showSelectionHint: false,
+                });
+              }}
+            />
 
             <ContextMenu>
               {/* Keyed on the visit so a new one mints a fresh virtualizer at

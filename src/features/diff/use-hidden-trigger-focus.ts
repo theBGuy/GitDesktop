@@ -113,7 +113,11 @@ function landLostFocusNextFrame(
  * when focus was in the wrapper or the popup and is now lost. Engines differ
  * when a focused node is hidden: focus may stay on it with no event, or blur
  * to `<body>` with a focusout whose `relatedTarget` is null; a focusout to
- * nowhere counts as leaving only while the wrapper is still shown.
+ * nowhere counts as leaving only while the wrapper is still shown. A resize
+ * that finds the popup still fading out of an earlier close lands lost focus a
+ * frame later wherever it was before (an outside press drops it to `<body>`),
+ * since Base UI returns focus from a popup its trigger opened to that trigger,
+ * now hidden.
  *
  * Call `returnFocusIfTriggerHidden` from the close arm of `onOpenChange` too:
  * a close while the trigger is hidden sends Base UI's focus-return to a node
@@ -197,7 +201,9 @@ export function useHiddenTriggerFocus({
         markSkipExit(popup);
         skippedExitRef.current = popup;
       }
-      if (isOpen && here) landLostFocusNextFrame(wrap, controlsRef, popup);
+      const returnOwed = !isOpen && !here && popup !== null;
+      if ((isOpen && here) || returnOwed)
+        landLostFocusNextFrame(wrap, controlsRef, popup);
       if (here && focusLost(wrap, landing, popup)) landing?.focus();
     });
     observer.observe(wrap);

@@ -336,6 +336,17 @@ describe("the row (AC-S1, S2, S3, S4, S8)", () => {
       item(api1.identity),
     );
     expect(item(A.identity).textContent).toBe("Alpha Prime");
+    // Beside a suffix each text takes half and gives back what it leaves.
+    for (const tab of [api1, api2]) {
+      const [name, suffix] = item(tab.identity).querySelectorAll("span");
+      for (const half of [name, suffix])
+        expect(half).toHaveClass("flex-1", "min-w-0", "max-w-max", "truncate");
+      expect(suffix).toHaveClass("ml-auto");
+      expect(suffix).not.toHaveClass("max-w-16");
+    }
+    expect(item(A.identity).querySelector("span")?.className).toBe(
+      "min-w-0 flex-1 truncate",
+    );
     act(() => {
       void vi.mocked(closeRepoTab)(api2.identity);
     });

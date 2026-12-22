@@ -44,6 +44,10 @@ export function RepoSwitcher() {
     worktreeName,
     pickerCurrentPath,
   } = useOpenRepoLabel();
+  // Six letters of the name stay in view, and only content wider than that
+  // floor takes it, so the floor never pads a shorter pair of lines.
+  const canShrink =
+    repoLabel.length > 6 || (worktreeName !== null && worktreeName.length > 7);
   const [open, setOpen] = useState(false);
   // Dialogs live outside the popover: closing it unmounts its contents.
   const [aliasTarget, setAliasTarget] = useState<RecentRepo | null>(null);
@@ -61,13 +65,16 @@ export function RepoSwitcher() {
               size="sm"
               data-repo-picker-trigger
               // A wide header never shrinks the repo name (the vendored
-              // Button's shrink-0). A compact one lets it shrink at weight 1
-              // down to its chrome, which beside the branch label's far larger
-              // weight means only once that label is at its floor. The fixed
-              // h-7 can't hold two lines: the worktree line grows the button,
-              // which the header re-centers.
+              // Button's shrink-0). A compact one shrinks it at weight 1, so
+              // only once the branch label's far larger weight is spent.
+              // 5.8rem is the button's folded chrome plus seven text-sm
+              // letters: six shown and the ellipsis.
+              // The fixed h-7 can't hold two lines: the worktree line grows
+              // the button, which the header re-centers.
               className={cn(
-                "max-w-56 min-w-0 gap-1.5 @max-4xl/repo-header:min-w-10.5 @max-4xl/repo-header:shrink",
+                "max-w-56 min-w-0 gap-1.5 @max-5xl/repo-header:px-1.5",
+                canShrink &&
+                  "@max-4xl/repo-header:shrink @max-5xl/repo-header:min-w-[5.8rem]",
                 worktreeName && "h-auto py-1",
               )}
             >
@@ -108,7 +115,10 @@ export function RepoSwitcher() {
             sideOffset={4}
             className="isolate z-50"
           >
-            <Popover.Popup className="w-80 rounded-none bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10">
+            {/* A short window caps the popup, and the list is the part that gives
+                way. Its ScrollArea becomes a column because the viewport's
+                full height never resolves against a max-height alone. */}
+            <Popover.Popup className="flex max-h-(--available-height) w-80 flex-col rounded-none bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10 **:data-[slot=scroll-area]:flex **:data-[slot=scroll-area]:flex-col **:data-[slot=scroll-area-viewport]:min-h-0 **:data-[slot=scroll-area-viewport]:flex-1">
               <RepoList
                 currentPath={pickerCurrentPath}
                 onOpened={() => setOpen(false)}
@@ -121,7 +131,7 @@ export function RepoSwitcher() {
                   setRemoveTarget(repo);
                 }}
               />
-              <div className="border-t py-1">
+              <div className="shrink-0 border-t py-1">
                 <ActionRow
                   icon={FolderOpenIcon}
                   onClick={() => {
