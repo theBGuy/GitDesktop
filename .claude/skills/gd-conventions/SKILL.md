@@ -838,7 +838,10 @@ chords).
   view that left (`SessionChanges` in `src/features/sessions/SessionView.tsx`).
   In a row under 512px an open rail stacks above the diff: the row turns into a
   column and gives every child that is not the rail's `<aside>` `min-h-0`, so a
-  new host keeps the rail first and its diff in one sibling.
+  new host keeps the rail first and its diff in one sibling. Its scroll reveal
+  keys on what the user would call a change (view mode, entity, open file), never
+  on the row standing for it, which a fold swaps, nor on focus, which WebKit
+  doesn't give a clicked button (`revealKey` in `detail-rail.tsx`).
 - A file rail's tree view: the consumer passes its files through
   `useFileListOrder` straight into `useFileListFilter` (so the default open
   file, the first match and the field's Enter follow tree order in tree mode).
@@ -1048,6 +1051,15 @@ in a `gap-1.5` row), then undo each at the breakpoint; the diff header's languag
 picker (`DiffSurface.tsx`) is the reference, and `expectStaysInFlow`
 (`src/test/narrow-layout.ts`) pins a wrapper. A button label that folds to
 `sr-only` beside a short visible copy is fine: it passed the same Safari test.
+An element never answers its own container query, so a named container that folds
+its own gap or padding does it on an inner row (`RepoHeader.tsx`).
+Text beside buttons in a wrapping row takes a minimum width, and the buttons sit
+in one box so they wrap together: `flex-1 basis-0` with `min-w-0` shrinks to
+nothing before the row ever wraps (`STRIP_LINE_CLASS` and `STRIP_ACTIONS_CLASS`
+in `PrMergeabilityBanner.tsx` are the reference).
+Check a fold at every width between its breakpoints, not only at the smallest
+window, with the longest name, path and branch and every optional button showing:
+a breakpoint that gives room back too early overflows above a minimum that fits.
 
 **State & rendering gotchas.**
 - `<Activity>`-hidden subtrees still render but hold no query observers, so
