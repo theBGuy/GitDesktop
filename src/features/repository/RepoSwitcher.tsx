@@ -7,10 +7,9 @@ import {
   TreeStructureIcon,
 } from "@phosphor-icons/react";
 import { useState } from "react";
+import { FlooredLabel } from "@/components/floored-label";
 import { Button } from "@/components/ui/button";
-import { clipTitle } from "@/lib/clip-title";
 import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
-import { letterWidth } from "@/lib/letter-width";
 import type { RecentRepo } from "@/lib/settings/api";
 import { cn } from "@/lib/utils";
 import { RemoveRepoDialog, RepoAliasDialog } from "./RepoDialogs";
@@ -45,12 +44,6 @@ export function RepoSwitcher() {
     worktreeName,
     pickerCurrentPath,
   } = useOpenRepoLabel();
-  // About six letters of the name, or three CJK characters, stay in view, and
-  // only content wider than that floor takes it, so the floor never pads a
-  // shorter pair of lines.
-  const canShrink =
-    letterWidth(repoLabel) >= 7 ||
-    (worktreeName !== null && letterWidth(worktreeName) > 7);
   const [open, setOpen] = useState(false);
   // Dialogs live outside the popover: closing it unmounts its contents.
   const [aliasTarget, setAliasTarget] = useState<RecentRepo | null>(null);
@@ -70,42 +63,33 @@ export function RepoSwitcher() {
               // A wide header never shrinks the repo name (the vendored
               // Button's shrink-0). A compact one shrinks it at weight 1, so
               // only once the branch label's far larger weight is spent.
-              // 5.8rem is the button's folded chrome plus seven text-sm
-              // letters: about six shown, or three CJK characters, and the
-              // ellipsis.
+              // Each line's own floor stops it, so the button may not carry a
+              // min-width.
               // The fixed h-7 can't hold two lines: the worktree line grows
               // the button, which the header re-centers.
               className={cn(
-                "max-w-56 min-w-0 gap-1.5 @max-5xl/repo-header:px-1.5",
-                canShrink &&
-                  "@max-4xl/repo-header:shrink @max-5xl/repo-header:min-w-[5.8rem]",
+                "max-w-56 gap-1.5 @max-4xl/repo-header:shrink @max-5xl/repo-header:px-1.5",
                 worktreeName && "h-auto py-1",
               )}
             >
-              {/* Default (stretch) alignment on purpose: a non-stretched column
-                  child keeps its intrinsic width, so `truncate` never engages
-                  and long names paint past the button (measured). */}
-              <span className="flex min-w-0 flex-col">
-                <span
-                  className="min-w-0 truncate text-sm font-medium leading-tight"
-                  onMouseEnter={clipTitle(repoLabel)}
-                >
-                  {repoLabel}
-                </span>
+              <span className="flex flex-col">
+                <FlooredLabel
+                  text={repoLabel}
+                  floorClassName="max-w-[7ch]"
+                  className="text-sm font-medium leading-tight"
+                />
                 {worktreeName ? (
-                  <span className="flex min-w-0 items-center gap-1 text-[10px] leading-tight text-muted-foreground">
+                  <span className="flex items-center gap-1 text-[10px] leading-tight text-muted-foreground">
                     <TreeStructureIcon
                       className="size-3 shrink-0"
                       weight="bold"
                       aria-hidden
                     />
                     <span className="sr-only">worktree </span>
-                    <span
-                      className="min-w-0 truncate"
-                      onMouseEnter={clipTitle(worktreeName)}
-                    >
-                      {worktreeName}
-                    </span>
+                    <FlooredLabel
+                      text={worktreeName}
+                      floorClassName="max-w-[7ch]"
+                    />
                   </span>
                 ) : null}
               </span>

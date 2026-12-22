@@ -16,7 +16,7 @@ export function RepoHeader({ repoPath }: { repoPath: string }) {
 
   return (
     // The named container drives four thresholds of header content: 64rem (gaps,
-    // Help and settings, the bell's finished count, the name's floor), 56rem
+    // Help and settings, the bell's finished count, the name's padding), 56rem
     // (the branch button, the badges, the name's shrink), 50rem (the sync words)
     // and 48rem (Publish). An element never answers its own container query, so
     // the row that folds its gap is an inner element.
