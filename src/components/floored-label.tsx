@@ -21,7 +21,9 @@ export function FlooredLabel({
   return (
     <span className={cn("flex flex-col", className)}>
       <span className="grid grid-cols-[minmax(0,max-content)]">
-        <span className="truncate" onMouseEnter={clipTitle(text)}>
+        {/* Keyed because the title is set outside React: a reused span would
+            keep the previous name's. */}
+        <span key={text} className="truncate" onMouseEnter={clipTitle(text)}>
           {text}
         </span>
       </span>

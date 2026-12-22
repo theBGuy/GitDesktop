@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import {
   afterAll,
   afterEach,
@@ -25,6 +25,7 @@ import {
   gitStatus,
   readRepoBranchRules,
 } from "@/lib/git/api";
+import { repoKeys } from "@/lib/git/queries";
 import type { Branch, BranchHead } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
 import { listLocalPrs } from "@/lib/pulls/local";
@@ -220,6 +221,7 @@ function renderSwitchers({ name = LONG_NAME, path = REPO } = {}) {
       <BranchSwitcher repoPath={path} />
     </QueryClientProvider>,
   );
+  return queryClient;
 }
 
 const minWidths = (el: Element) =>
@@ -387,5 +389,25 @@ describe("the branch label's wrapper gives up width first", () => {
   it("titles the label only while it is clipped", async () => {
     renderSwitchers();
     expectTitledOnlyWhileCut(await screen.findByText(LONG_BRANCH), LONG_BRANCH);
+  });
+
+  it("drops a hovered label's title when the branch changes under the pointer", async () => {
+    const queryClient = renderSwitchers();
+    const before = await screen.findByText(LONG_BRANCH);
+    Object.defineProperty(before, "scrollWidth", {
+      configurable: true,
+      value: before.clientWidth + 1,
+    });
+    fireEvent.mouseEnter(before);
+    expect(before).toHaveAttribute("title", LONG_BRANCH);
+
+    head = headOn("feature/widening");
+    await act(() =>
+      queryClient.invalidateQueries({ queryKey: repoKeys.status(REPO) }),
+    );
+    const after = await screen.findByText("feature/widening");
+    expect(after).toBeVisible();
+    expect(screen.queryByText(LONG_BRANCH)).toBeNull();
+    expect(after).not.toHaveAttribute("title");
   });
 });
