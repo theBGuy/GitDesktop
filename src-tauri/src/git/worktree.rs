@@ -10,8 +10,8 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::error::{AppError, AppResult};
 use crate::git::branches::{
-    delete_branch_ref_at, direct_tracking_target, full_object_id, restore_upstream, RefDeleteAt,
-    TrackedBy, UPSTREAM_WRITE_FAILED,
+    current_branch_name, delete_branch_ref_at, direct_tracking_target, full_object_id,
+    restore_upstream, RefDeleteAt, TrackedBy, UPSTREAM_WRITE_FAILED,
 };
 use crate::git::runner::{
     acquire_repo_lock, acquire_repo_lock_unbounded, config_lock_busy, is_config_lock_contention,
@@ -799,6 +799,35 @@ pub struct WorktreeRemoveRefusal {
     /// The admin dir holds a `modules` directory, or an index gitlink's checkout has a
     /// `.git` that resolves.
     pub submodules: Option<bool>,
+    /// `Some` (every axis then `None`) when no worktree is left at the path, only the
+    /// folder; the key is absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leftover: Option<Leftover>,
+}
+
+/// What stands in a folder whose worktree git already removed: git unregisters the
+/// worktree even when its delete of the folder failed, as over one a program has open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Leftover {
+    Empty,
+    Files,
+}
+
+/// The [`Leftover`] at `path`: a real folder holding no live `.git`, which git lists as
+/// no worktree of `repo_path`. `None` on any doubt.
+async fn removal_leftover(repo_path: &str, path: &str) -> Option<Leftover> {
+    let folder = Path::new(path);
+    if !std::fs::symlink_metadata(folder).ok()?.is_dir()
+        || crate::git::ops::resolve_git_admin_dir(folder).is_some_and(|admin| admin.exists())
+        || worktree_is_registered(repo_path, path).await
+    {
+        return None;
+    }
+    match std::fs::read_dir(folder).ok()?.next() {
+        None => Some(Leftover::Empty),
+        Some(_) => Some(Leftover::Files),
+    }
 }
 
 /// Reads [`WorktreeRemoveRefusal`] for the linked worktree at `path`, which must be a
@@ -811,6 +840,27 @@ pub async fn git_worktree_remove_refusal(
     worktree_remove_refusal(&repo_path, &path).await
 }
 
+/// [`read_remove_refusal`], with a folder its removal left behind answered as a
+/// [`Leftover`] instead of the error git gives there.
+pub(crate) async fn worktree_remove_refusal(
+    repo_path: &str,
+    path: &str,
+) -> AppResult<WorktreeRemoveRefusal> {
+    let read = read_remove_refusal(repo_path, path).await;
+    if read.is_err() {
+        if let Some(leftover) = removal_leftover(repo_path, path).await {
+            return Ok(WorktreeRemoveRefusal {
+                locked: None,
+                lock_reason: None,
+                dirty: None,
+                submodules: None,
+                leftover: Some(leftover),
+            });
+        }
+    }
+    read
+}
+
 /// The body of `git_worktree_remove_refusal`: git 2.51.1's `remove_worktree` checks
 /// (builtin/worktree.c) except `validate_worktree`, whose refusal reads here as doubt.
 /// Lock-free reads only (no repo lock, no prune; the runner's GIT_OPTIONAL_LOCKS=0
@@ -818,10 +868,7 @@ pub async fn git_worktree_remove_refusal(
 /// stays small. Errs when `path` is not inside a linked worktree, or is one of another
 /// repository than `repo_path`'s: the removal would run against that repository. A
 /// `path` that isn't the registered worktree itself reads doubt on every axis.
-pub(crate) async fn worktree_remove_refusal(
-    repo_path: &str,
-    path: &str,
-) -> AppResult<WorktreeRemoveRefusal> {
+async fn read_remove_refusal(repo_path: &str, path: &str) -> AppResult<WorktreeRemoveRefusal> {
     let dirs = read_worktree_dirs(path).await?;
     // A main worktree, or a submodule checkout: git dies on the main one too.
     if normalize_wt_path(&dirs.admin) == normalize_wt_path(&dirs.common) {
@@ -849,6 +896,7 @@ pub(crate) async fn worktree_remove_refusal(
                 lock_reason: None,
                 dirty: None,
                 submodules: None,
+                leftover: None,
             })
         }
     };
@@ -883,6 +931,7 @@ pub(crate) async fn worktree_remove_refusal(
         lock_reason,
         dirty: dirty_axis(&status),
         submodules,
+        leftover: None,
     })
 }
 
@@ -1259,14 +1308,15 @@ pub async fn git_worktree_prune(state: State<'_, AppState>, repo_path: String) -
 /// Stages everything (including untracked files) in a worktree and commits it,
 /// so an agent session's output becomes a clean, reviewable commit on its
 /// branch. Returns the new commit hash, or `None` when the agent changed
-/// nothing (no commit made).
+/// nothing (no commit made). `expected_branch`: see `worktree_commit_all`.
 #[tauri::command]
 pub async fn git_worktree_commit_all(
     state: State<'_, AppState>,
     worktree_path: String,
     message: String,
+    expected_branch: Option<String>,
 ) -> AppResult<Option<String>> {
-    worktree_commit_all(&state, &worktree_path, &message).await
+    worktree_commit_all(&state, &worktree_path, &message, expected_branch.as_deref()).await
 }
 
 /// Whether a `status --porcelain` line leads with one of git's unmerged status pairs.
@@ -1277,11 +1327,29 @@ fn is_unmerged_line(line: &str) -> bool {
     )
 }
 
-/// The body of `git_worktree_commit_all`, callable without a Tauri `State`.
+/// The operation stopped in `worktree_path`, during which git refuses a branch switch;
+/// `None` also when the state can't be read. A rebase first: its own steps leave the
+/// other markers too.
+async fn switch_blocker(worktree_path: &str) -> Option<&'static str> {
+    let op = crate::git::ops::op_state(worktree_path).await.ok()?;
+    [
+        (op.rebasing, "rebase"),
+        (op.merging, "merge"),
+        (op.cherry_picking, "cherry-pick"),
+        (op.reverting, "revert"),
+    ]
+    .into_iter()
+    .find_map(|(stopped, name)| stopped.then_some(name))
+}
+
+/// The body of `git_worktree_commit_all`, callable without a Tauri `State`. With an
+/// `expected_branch` (a short name), a dirty worktree whose HEAD is anywhere else is
+/// refused with nothing staged; `None` commits wherever HEAD is.
 pub(crate) async fn worktree_commit_all(
     state: &AppState,
     worktree_path: &str,
     message: &str,
+    expected_branch: Option<&str>,
 ) -> AppResult<Option<String>> {
     // One hold across the emptiness check → add → commit → HEAD read: otherwise a
     // concurrent write lands between the check and `add -A` (sweeping files this
@@ -1303,13 +1371,44 @@ pub(crate) async fn worktree_commit_all(
         return Ok(None);
     }
     // `add -A` would mark conflicted files resolved with their markers in them, and the
-    // commit would then complete the merge.
+    // commit would then complete the merge. Ahead of the branch check: git refuses to
+    // switch branches over a conflict.
     let unmerged = status.lines().filter(|l| is_unmerged_line(l)).count();
     if unmerged > 0 {
         let noun = if unmerged == 1 { "file" } else { "files" };
+        let way_out = match switch_blocker(worktree_path).await {
+            Some(op) => {
+                format!(" Finish or abort the {op} in a terminal, then send a message.")
+            }
+            None => String::new(),
+        };
         return Err(AppError::Command(format!(
-            "Git still has unresolved conflicts in {unmerged} {noun}, so nothing was committed."
+            "Git still has unresolved conflicts in {unmerged} {noun}, so nothing was \
+             committed.{way_out}"
         )));
+    }
+    if let Some(branch) = expected_branch {
+        let current = current_branch_name(worktree_path).await?;
+        if current.as_deref() != Some(branch) {
+            if let Some(op) = switch_blocker(worktree_path).await {
+                return Err(AppError::Command(format!(
+                    "This session's worktree is in the middle of a {op}, so its edits weren't \
+                     committed. Finish or abort the {op} in a terminal, then send a message."
+                )));
+            }
+            return Err(AppError::Command(match current {
+                Some(name) => format!(
+                    "This session's worktree is on {name}, not on the session's own branch, so \
+                     its edits weren't committed. Switch it back to {branch}, then send a message."
+                ),
+                // A plain switch would leave commits made here on no branch.
+                None => format!(
+                    "This session's worktree isn't on the session's own branch, so its edits \
+                     weren't committed. If commits were made there, put them on a branch or bring \
+                     them over first. Then switch it back to {branch} and send a message."
+                ),
+            }));
+        }
     }
     run_git(Some(worktree_path), &["add", "-A"], DEFAULT_TIMEOUT).await?;
     // Raw: a refusing `commit` writes its whole report to stdout and leaves
@@ -4424,7 +4523,7 @@ detached
         run(&repo, &["config", "status.showUntrackedFiles", "no"]).await;
         std::fs::write(std::path::Path::new(&repo).join("agent.txt"), "turn\n").unwrap();
 
-        let hash = worktree_commit_all(&AppState::default(), &repo, "session turn")
+        let hash = worktree_commit_all(&AppState::default(), &repo, "session turn", None)
             .await
             .unwrap()
             .expect("an untracked file alone produces a commit");
@@ -4432,6 +4531,56 @@ detached
             run(&repo, &["show", &format!("{hash}:agent.txt")]).await,
             "turn\n"
         );
+    }
+
+    #[tokio::test]
+    async fn worktree_commit_all_commits_only_on_the_expected_branch() {
+        let (_base, repo) = setup_repo("commit-all-branch").await;
+        let state = AppState::default();
+        let own = run(&repo, &["symbolic-ref", "--short", "HEAD"]).await;
+        let own = own.trim();
+        for (switch, place, way_out) in [
+            (
+                &["checkout", "-qb", "scratch"][..],
+                "is on scratch, not on",
+                format!("Switch it back to {own}, then send a message."),
+            ),
+            (
+                &["checkout", "-q", "--detach"],
+                "isn't on",
+                format!(
+                    "If commits were made there, put them on a branch or bring them over first. \
+                     Then switch it back to {own} and send a message."
+                ),
+            ),
+        ] {
+            run(&repo, switch).await;
+            let head = run(&repo, &["rev-parse", "HEAD"]).await;
+            let clean = worktree_commit_all(&state, &repo, "turn", Some(own)).await;
+            assert!(matches!(clean, Ok(None)), "{place}: {clean:?}");
+
+            std::fs::write(Path::new(&repo).join("agent.txt"), place).unwrap();
+            let before = run(&repo, &["status", "--porcelain"]).await;
+            let refused = worktree_commit_all(&state, &repo, "turn", Some(own)).await;
+            let want = format!(
+                "This session's worktree {place} the session's own branch, so its edits \
+                 weren't committed. {way_out}"
+            );
+            assert!(
+                matches!(&refused, Err(AppError::Command(m)) if *m == want),
+                "{refused:?}"
+            );
+            assert_eq!(run(&repo, &["rev-parse", "HEAD"]).await, head);
+            assert_eq!(run(&repo, &["status", "--porcelain"]).await, before);
+
+            let unchecked = worktree_commit_all(&state, &repo, "turn", None).await;
+            assert!(matches!(unchecked, Ok(Some(_))), "{place}: {unchecked:?}");
+        }
+
+        run(&repo, &["checkout", "-q", own]).await;
+        std::fs::write(Path::new(&repo).join("own.txt"), "turn\n").unwrap();
+        let landed = worktree_commit_all(&state, &repo, "turn", Some(own)).await;
+        assert!(matches!(landed, Ok(Some(_))), "{landed:?}");
     }
 
     /// `setup_repo` stopped mid-merge with `files` conflicted (each added on both sides).
@@ -4466,9 +4615,12 @@ detached
             let unmerged = run(&repo, &["ls-files", "-u"]).await;
             assert_eq!(unmerged.lines().count(), files.len() * 2, "{unmerged}");
 
-            let result = worktree_commit_all(&AppState::default(), &repo, "session turn").await;
-            let want =
-                format!("Git still has unresolved conflicts in {count}, so nothing was committed.");
+            let result =
+                worktree_commit_all(&AppState::default(), &repo, "session turn", None).await;
+            let want = format!(
+                "Git still has unresolved conflicts in {count}, so nothing was committed. \
+                 Finish or abort the merge in a terminal, then send a message."
+            );
             assert!(
                 matches!(&result, Err(AppError::Command(m)) if *m == want),
                 "{result:?}"
@@ -4479,13 +4631,52 @@ detached
         }
     }
 
+    /// Off the expected branch, a stopped rebase or merge is named ahead of the switch
+    /// git would refuse, with its conflicts open and once they are staged.
+    #[tokio::test]
+    async fn worktree_commit_all_names_the_operation_that_blocks_a_switch() {
+        let state = AppState::default();
+        for op in ["merge", "rebase", "cherry-pick"] {
+            let (_base, repo) = conflicted_repo("commit-all-op", &["x.txt"]).await;
+            if op != "merge" {
+                run(&repo, &["merge", "--abort"]).await;
+                let onto = run(&repo, &["rev-parse", "@{-1}"]).await;
+                let out = run_git_raw(Some(&repo), &[op, onto.trim()], TEST_GIT_HANG_GUARD)
+                    .await
+                    .unwrap();
+                assert_ne!(out.code, 0);
+            }
+            let refused = worktree_commit_all(&state, &repo, "turn", Some("own")).await;
+            let want = format!(
+                "Git still has unresolved conflicts in 1 file, so nothing was committed. \
+                 Finish or abort the {op} in a terminal, then send a message."
+            );
+            assert!(
+                matches!(&refused, Err(AppError::Command(m)) if *m == want),
+                "{refused:?}"
+            );
+
+            std::fs::write(Path::new(&repo).join("x.txt"), "both\n").unwrap();
+            run(&repo, &["add", "x.txt"]).await;
+            let refused = worktree_commit_all(&state, &repo, "turn", Some("own")).await;
+            let want = format!(
+                "This session's worktree is in the middle of a {op}, so its edits weren't \
+                 committed. Finish or abort the {op} in a terminal, then send a message."
+            );
+            assert!(
+                matches!(&refused, Err(AppError::Command(m)) if *m == want),
+                "{refused:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn worktree_commit_all_commits_a_resolved_merge() {
         let (_base, repo) = conflicted_repo("commit-all-resolved", &["x.txt"]).await;
         std::fs::write(Path::new(&repo).join("x.txt"), "both\n").unwrap();
         run(&repo, &["add", "x.txt"]).await;
 
-        let hash = worktree_commit_all(&AppState::default(), &repo, "session turn")
+        let hash = worktree_commit_all(&AppState::default(), &repo, "session turn", None)
             .await
             .unwrap()
             .expect("a resolved merge produces a commit");
@@ -4502,7 +4693,7 @@ detached
         let (_base, repo) = setup_repo("commit-all-uu-name").await;
         std::fs::write(Path::new(&repo).join("UU x.txt"), "turn\n").unwrap();
 
-        let hash = worktree_commit_all(&AppState::default(), &repo, "session turn")
+        let hash = worktree_commit_all(&AppState::default(), &repo, "session turn", None)
             .await
             .unwrap()
             .expect("an untracked file produces a commit");
@@ -4600,7 +4791,7 @@ detached
             })
         };
 
-        let hash = worktree_commit_all(&state, &repo_s, "session turn")
+        let hash = worktree_commit_all(&state, &repo_s, "session turn", None)
             .await
             .expect("committing a dirty worktree succeeds")
             .expect("a dirty worktree produces a commit");
@@ -6854,6 +7045,7 @@ detached
             lock_reason: None,
             dirty,
             submodules,
+            leftover: None,
         }
     }
 
@@ -7166,13 +7358,49 @@ detached
             }
             other => panic!("main worktree: {other:?}"),
         }
-        let plain = base.path().join("plain");
-        std::fs::create_dir(&plain).unwrap();
-        let plain = plain.to_string_lossy().into_owned();
-        assert!(
-            worktree_remove_refusal(&repo, &plain).await.is_err(),
-            "a folder outside any repository"
-        );
+        let missing = base.path().join("missing");
+        let missing = missing.to_string_lossy().into_owned();
+        assert!(worktree_remove_refusal(&repo, &missing).await.is_err());
+        // Another repository's folder is no leftover of this one.
+        let (_other, other_repo, other_wt) = refusal_fixture("refusal-other").await;
+        assert!(worktree_remove_refusal(&repo, &other_wt).await.is_err());
+        assert!(worktree_remove_refusal(&repo, &other_repo).await.is_err());
+    }
+
+    /// git's failed delete of a folder a program holds open: the worktree is
+    /// unregistered, its folder stands. An unforced removal then finishes it.
+    #[tokio::test]
+    async fn refusal_reads_the_folder_a_removal_left_and_a_retry_finishes_it() {
+        for (file, want) in [(None, Leftover::Empty), (Some("held.log"), Leftover::Files)] {
+            let (_base, repo, wt) = refusal_fixture("refusal-leftover").await;
+            let live = worktree_remove_refusal(&repo, &wt).await.unwrap();
+            assert_eq!(live.leftover, None);
+            run(&repo, &["worktree", "remove", &wt]).await;
+            std::fs::create_dir(&wt).unwrap();
+            if let Some(name) = file {
+                std::fs::write(Path::new(&wt).join(name), "x").unwrap();
+            }
+
+            let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+            let doubt = refusal(None, None, None);
+            assert_eq!(
+                got,
+                WorktreeRemoveRefusal {
+                    leftover: Some(want),
+                    ..doubt
+                }
+            );
+            let json = serde_json::to_value(&got).unwrap();
+            assert_eq!(
+                json["leftover"],
+                if file.is_some() { "files" } else { "empty" }
+            );
+
+            remove_worktree(&AppState::default(), &repo, &wt, None, false, None)
+                .await
+                .expect("the retry finishes the removal");
+            assert!(!Path::new(&wt).exists());
+        }
     }
 
     /// A subdirectory is no worktree git removes, though the worktree around it refuses

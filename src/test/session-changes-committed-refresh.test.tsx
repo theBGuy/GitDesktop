@@ -116,6 +116,7 @@ const session = (id: string): AgentSession => ({
 /** The branch tip every committed read answers from. */
 let tip = "tip1";
 const FILES: Record<string, string[]> = {
+  base: [],
   tip1: ["a.ts", "b.ts"],
   tip2: ["a.ts", "b.ts", "late.ts"],
 };
@@ -193,8 +194,11 @@ beforeEach(async () => {
   tip = "tip1";
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(gitStatus).mockImplementation(
-    async () =>
-      ({ branch: { oid: tip }, entries: [] }) as unknown as RepoStatus,
+    async (path) =>
+      ({
+        branch: { oid: tip, name: `gd/session/${path.split("/").pop()}` },
+        entries: [],
+      }) as unknown as RepoStatus,
   );
   vi.mocked(gitBranchDiffFiles).mockReset();
   vi.mocked(gitBranchDiffFiles).mockImplementation(async () => list(tip));
@@ -275,6 +279,37 @@ describe("the committed diff follows a checkpoint that lands late", () => {
     await flush();
     answerOld();
     await waitFor(() => expect(row("late.ts")).not.toBeNull());
+  });
+
+  it("a commit made in the terminal shows with the next poll, read once", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      mount();
+      await waitFor(() => expect(open()?.textContent).toBe("a.ts at tip1"));
+      tip = "tip2";
+      await act(() => vi.advanceTimersByTimeAsync(1600));
+      await waitFor(() => expect(open()?.textContent).toBe("a.ts at tip2"));
+      expect(row("late.ts")).not.toBeNull();
+      expect(current().headHash).toBe("tip1");
+      await act(() => vi.advanceTimersByTimeAsync(3200));
+      expect(listReads()).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a commit dropped in the terminal leaves the committed diff", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      mount();
+      await waitFor(() => expect(row("b.ts")).not.toBeNull());
+      tip = "base";
+      await act(() => vi.advanceTimersByTimeAsync(1600));
+      await waitFor(() => expect(row("b.ts")).toBeNull());
+      expect(current().headHash).toBe("tip1");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a mount and a session switch each read once", async () => {

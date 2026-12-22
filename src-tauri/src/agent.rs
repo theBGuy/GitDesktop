@@ -12439,13 +12439,52 @@ opencode/x-preview-f-free
         );
     }
 
+    const CODEX_DEADLINE_MESSAGE: &str = "codex_timeout_message(opencode2_timeout_message(timeout_message(noun, timeout, timeout_hint), opencode2.as_ref().map(|stream| &stream.parser),), &codex_error,)";
+
+    fn codex_deadline_message(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        use crate::source_scan::{first_failing, Kind};
+        let calls = scan.calls("codex_timeout_message");
+        let errors = scan.nodes().kind(Kind::Struct).filter(|s| {
+            s.field("timed_out").is_some_and(|v| v.is("true"))
+                && s.field("message")
+                    .is_some_and(|m| m.is(CODEX_DEADLINE_MESSAGE))
+        });
+        first_failing(&[
+            (
+                calls.len() == 1 && calls.iter().all(|c| c.is(CODEX_DEADLINE_MESSAGE)),
+                "one deadline message over Codex's kept error",
+            ),
+            (errors.len() == 1, "the timed-out error carrying it"),
+        ])
+    }
+
     #[test]
     fn stream_agents_deadline_passes_codexs_kept_error() {
-        const WIRED: &str = "message:codex_timeout_message(opencode2_timeout_message(timeout_message(noun,timeout,timeout_hint),opencode2.as_ref().map(|stream|&stream.parser)),&codex_error),";
-        let body = stream_agent_body(include_str!("agent.rs")).expect("stream_agent's body");
-        assert_eq!(body.matches(WIRED).count(), 1);
-        let unwired = body.replacen("&codex_error)", "&None)", 1);
-        assert_eq!(unwired.matches(WIRED).count(), 0);
+        use crate::source_scan::{flips, open_text, spliced, Scan};
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "stream_agent");
+        assert_eq!(codex_deadline_message(&scan), Ok(()));
+        let open = open_text(&scan);
+        let check = |s: &Scan| codex_deadline_message(s);
+        let call = scan.calls("codex_timeout_message").expect_one();
+        let kept = call.args().last().expect("the kept error").at();
+        flips(
+            &check,
+            &scan,
+            &spliced(&open, kept, "&None"),
+            "kept error dropped",
+            "one deadline message over Codex's kept error",
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(
+                &open,
+                call.at(),
+                &format!("{{ {CODEX_DEADLINE_MESSAGE}; String::new() }}"),
+            ),
+            "message built and not sent",
+            "the timed-out error carrying it",
+        );
     }
 
     #[test]

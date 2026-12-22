@@ -4924,8 +4924,8 @@ hide it or switch to another session, tab or repository, so a dev server you sta
 It ends when you keep, discard or delete the session (or stop a container session's
 terminal), and when you quit GitDesktop or install an update. Discarding a session
 stops what runs in its worktree first. Keeping one does too, once it has checked that
-nothing would be lost: when edits aren't committed, a squash would run on another
-branch, or (with no squash) git is certain to refuse, Keep says so and leaves
+nothing would be lost: when it would lose edits, when the worktree is on another
+branch, or when (with no squash) git is certain to refuse, Keep says so and leaves
 everything running. If something there can't be stopped, the worktree and its branch
 stay as they are and the app says why.
 
@@ -4974,9 +4974,16 @@ When a turn fails, or you stop it, GitDesktop commits the edits it made as it do
 any other turn, so you can review, keep or discard them. If Git refuses that commit, or a
 merge still has conflicts, the edits stay uncommitted in the session's worktree, and
 **Changes** still shows them. When the session has commits too, **Show them** there
-switches to the uncommitted edits. **Keep** removes the worktree, so it won't run while it
-would lose edits there: send the agent another message to commit them, or commit them
-yourself.
+switches to the uncommitted edits.
+
+GitDesktop commits only on the session's own branch. If the agent left the worktree
+somewhere else, first finish or abort any rebase, merge, cherry-pick or revert there, in
+a terminal. If the worktree isn't on a branch at all, create one for the commits made
+there, because switching away leaves them on none. Then switch back to the session's
+branch and send a message to have the edits committed.
+
+**Keep** removes the worktree, so it won't run while it would lose edits there: send the
+agent another message to commit them, or commit them yourself.
 
 > Provider and model are chosen per session. Switching providers mid-session isn't
 > supported (each CLI keeps its own conversation), but you can change the model within a
@@ -5288,10 +5295,10 @@ tab menu (its place by default), or from the command palette ({{kbd:command-pale
   app can't tell, it stops the task first. A forced remove, where the dialog offers one,
   stops it first too.{{ai}}
   Keeping or discarding an agent session stops a task running in its worktree first,
-  except that a **Keep** first checks for edits that aren't committed and for a squash
-  that would run on another branch, and leaves the task running when it finds one. One
-  that won't squash (**Squash** unchecked, or no commits yet) also leaves it running when
-  git is certain to refuse removing the worktree.{{/ai}}
+  except that a **Keep** leaves the task running when it would lose edits or when the
+  worktree is on another branch. One that won't squash (**Squash** unchecked, or only
+  one commit) also leaves it running when git is certain to refuse removing the
+  worktree.{{/ai}}
 - **Which file it runs.** A task pointed at a script in the repo names the **exact file**
   it resolved in this repository, in the confirmation and again in the running task's
   header, and says so when that file isn't there.

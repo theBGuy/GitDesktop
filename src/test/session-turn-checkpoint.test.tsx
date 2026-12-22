@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TabPanel } from "@/features/repository/TabPanel";
@@ -20,12 +21,13 @@ import {
   useSessionsStore,
 } from "@/features/sessions/store";
 import { isWatchingAgentSurface } from "@/features/sessions/watching";
+import { releaseFolder } from "@/features/terminal/session-shells";
 import {
   type AgentSessionArgs,
   type ReviewEvent,
   runAgentSession,
 } from "@/lib/ai/agent";
-import { gitDiffFile, gitStatus } from "@/lib/git/api";
+import { gitBranchAheadCount, gitDiffFile, gitStatus } from "@/lib/git/api";
 import type { FileDiff, FileEntry, RepoStatus } from "@/lib/git/types";
 import { commitWorktreeAll, removeWorktree } from "@/lib/git/worktree";
 import { dispatchAction } from "@/lib/hotkeys/handler-registry";
@@ -43,6 +45,7 @@ vi.mock("@/lib/ai/agent", async (importOriginal) => ({
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitBranchAheadCount: vi.fn(),
   gitDiffFile: vi.fn(),
   gitStatus: vi.fn(),
 }));
@@ -197,6 +200,8 @@ beforeEach(async () => {
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(gitStatus).mockReset();
   vi.mocked(gitStatus).mockImplementation(async () => status("base"));
+  vi.mocked(gitBranchAheadCount).mockReset();
+  vi.mocked(gitBranchAheadCount).mockResolvedValue(1);
   vi.mocked(commitWorktreeAll).mockReset();
   vi.mocked(commitWorktreeAll).mockImplementation(async (_p, msg) => {
     log.push(`commit:${msg}`);
@@ -239,7 +244,9 @@ describe("a turn that fails or is stopped keeps its edits", () => {
     const commit = deferred<string | null>();
     vi.mocked(commitWorktreeAll).mockImplementationOnce(() => commit.promise);
     runs[0].finish();
-    await vi.waitFor(() => expect(commits()).toEqual([["C:/wt/a", "one"]]));
+    await vi.waitFor(() =>
+      expect(commits()).toEqual([["C:/wt/a", "one", "gd/session/a"]]),
+    );
     // The session stays busy until the edits are committed.
     expect(find()?.running).toBe(true);
     commit.resolve("h1");
@@ -315,7 +322,7 @@ describe("a turn that fails or is stopped keeps its edits", () => {
     expect(commits()).toEqual([]);
     runs[0].finish();
     await sent;
-    expect(commits()).toEqual([["C:/wt/a", "one"]]);
+    expect(commits()).toEqual([["C:/wt/a", "one", "gd/session/a"]]);
     expect(find()?.headHash).toBe("hash-one");
     expect(find()?.turns[0]).toMatchObject({
       status: "error",
@@ -335,7 +342,7 @@ describe("a turn that fails or is stopped keeps its edits", () => {
     await vi.waitFor(() => expect(runs).toHaveLength(2));
     runs[0].finish();
     await first;
-    expect(commits()).toEqual([["C:/wt/a", "one"]]);
+    expect(commits()).toEqual([["C:/wt/a", "one", "gd/session/a"]]);
     expect(find()?.turns.map((t) => t.commitHash)).toEqual(["hash-one", null]);
     expect(find()).toMatchObject({ headHash: "hash-one", running: true });
     // Written by the next turn's start, then again by the stopped run as it settles.
@@ -398,6 +405,44 @@ describe("a turn that fails or is stopped keeps its edits", () => {
     ]);
   });
 
+  const LEFT =
+    "GitDesktop couldn't commit the edits an earlier turn left, so they are still uncommitted in the session's worktree: ";
+  const OFF_BRANCH =
+    "This session's worktree is on scratch, not on the session's own branch, so its edits weren't committed. Switch it back to gd/session/a, then send a message.";
+
+  it.each(["finished", "failed", "stopped"])(
+    "an off-branch refusal on a %s turn is told once, and nothing is re-sent",
+    async (end) => {
+      seed(session());
+      vi.mocked(commitWorktreeAll).mockRejectedValue({
+        kind: "command",
+        message: OFF_BRANCH,
+      });
+      const sent = store().send("a", "one");
+      if (end === "stopped") await store().cancel("a");
+      if (end === "failed") runs[0].emit(failure("boom"));
+      runs[0].finish();
+      await sent;
+      expect(find()).toMatchObject({ headHash: "base", running: false });
+      if (end === "finished")
+        expect(find()?.turns[0]).toMatchObject({
+          status: "error",
+          error: OFF_BRANCH,
+        });
+      else
+        expect(find()?.turns[0].segments).toEqual([
+          { type: "note", text: NOTE + OFF_BRANCH },
+        ]);
+      await flush();
+      expect(runs).toHaveLength(1);
+      // The next message's own try is refused too: that turn has said so already.
+      void store().send("a", "two");
+      await vi.waitFor(() => expect(runs).toHaveLength(2));
+      expect(commits().map((c) => c[1])).toEqual(["one", "one"]);
+      expect(find()?.turns[1].segments).toEqual([]);
+    },
+  );
+
   it("a refusal there still starts the agent and persists nothing", async () => {
     seed(interrupted());
     vi.mocked(commitWorktreeAll).mockRejectedValueOnce(HOOK_REFUSAL);
@@ -405,6 +450,10 @@ describe("a turn that fails or is stopped keeps its edits", () => {
     await vi.waitFor(() => expect(runs).toHaveLength(1));
     expect(find()?.turns[0].commitHash).toBeNull();
     expect(find()?.turns[0].segments).toBeUndefined();
+    // The interrupted turn never told the user, so the new one does.
+    expect(find()?.turns[1].segments).toEqual([
+      { type: "note", text: `${LEFT}pre-commit hook refused` },
+    ]);
     expect(await persisted()).toEqual([]);
     expect(toastError).not.toHaveBeenCalled();
   });
@@ -510,7 +559,7 @@ describe("a turn that fails or is stopped keeps its edits", () => {
     void store().send("a", "two");
     await vi.waitFor(() => expect(runs).toHaveLength(2));
     // The pre-send step found a clean tree, so turn 0 still has no hash.
-    expect(commits()).toEqual([["C:/wt/a", "one"]]);
+    expect(commits()).toEqual([["C:/wt/a", "one", "gd/session/a"]]);
     vi.mocked(commitWorktreeAll).mockClear();
     runs[0].finish();
     await first;
@@ -781,6 +830,131 @@ describe("SessionView's Discard", () => {
     expect(gitStatus).not.toHaveBeenCalled();
   });
 
+  it("stops an unasked discard when the worktree changed while it closed", async () => {
+    seed(session());
+    // What the stop itself lets through, so only a check after it can see the edit.
+    vi.mocked(releaseFolder).mockImplementationOnce(async (folder) => {
+      vi.mocked(gitStatus).mockResolvedValue(status("base", ["x.ts"]));
+      return releaseHandle(folder);
+    });
+    mount(<SessionView repoPath={REPO} />);
+    fireEvent.click(discardButton());
+    await waitFor(() => expect(toasts()).toEqual([CHANGED]));
+    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(find()).toBeDefined();
+    expect(store().busyId).toBeNull();
+  });
+
+  const CHANGED =
+    "This session's worktree changed while GitDesktop was closing it. Discard it again to see what would be deleted.";
+  const toasts = () =>
+    vi.mocked(toastError).mock.calls.map(([e]) => (e as Error).message);
+
+  it("never forces an unasked removal, and pins it to the empty tip", async () => {
+    seed(session());
+    mount(<SessionView repoPath={REPO} />);
+    fireEvent.click(discardButton());
+    await waitFor(() => expect(find()).toBeUndefined());
+    expect(vi.mocked(removeWorktree).mock.calls).toEqual([
+      [REPO, "C:/wt/a", "gd/session/a", false, "base"],
+    ]);
+  });
+
+  it("forces a confirmed one", async () => {
+    seed(session({ headHash: "h1" }));
+    await store().discard("a");
+    expect(vi.mocked(removeWorktree).mock.calls).toEqual([
+      [REPO, "C:/wt/a", "gd/session/a", true, null],
+    ]);
+  });
+
+  const refusedByGit = { kind: "git", code: 128, message: "fatal: refused" };
+  const HELD =
+    "Couldn't remove the worktree. Close any program using that folder (editor, terminal, file watcher) and try again.";
+  it.each<[string, () => void, string]>([
+    [
+      "an edit made while the removal waited",
+      () =>
+        vi.mocked(removeWorktree).mockImplementationOnce(async () => {
+          vi.mocked(gitStatus).mockResolvedValue(status("base", ["x.ts"]));
+          throw refusedByGit;
+        }),
+      CHANGED,
+    ],
+    [
+      "a commit made while it waited",
+      () =>
+        vi.mocked(removeWorktree).mockResolvedValueOnce({
+          branchCleanup: "sparedMoved",
+          branchTip: null,
+          branchKeptLocal: null,
+          branchUpstream: null,
+          tipMoved: { expected: "base", actual: "own" },
+        }),
+      CHANGED,
+    ],
+    [
+      "a folder another program holds open, emptied and unregistered",
+      () =>
+        vi.mocked(removeWorktree).mockImplementationOnce(async () => {
+          vi.mocked(gitStatus).mockRejectedValue(new Error("not a repository"));
+          throw { kind: "command", message: HELD };
+        }),
+      HELD,
+    ],
+  ])(
+    "an unasked discard keeps the session over %s",
+    async (_case, arrange, text) => {
+      seed(session());
+      arrange();
+      await store().discardUnasked("a");
+      expect(toasts()).toEqual([text]);
+      expect(find()).toBeDefined();
+      expect(store().busyId).toBeNull();
+    },
+  );
+
+  const SUBMODULE = {
+    kind: "git",
+    code: 128,
+    message: "fatal: working trees containing submodules cannot be removed",
+  };
+
+  it("asks when git refuses an empty session's removal, and forces on confirm", async () => {
+    seed(session());
+    vi.mocked(removeWorktree).mockRejectedValueOnce(SUBMODULE);
+    mount(<SessionView repoPath={REPO} />);
+    fireEvent.click(discardButton());
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(toastError).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: "Discard",
+      }),
+    );
+    await waitFor(() => expect(find()).toBeUndefined());
+    expect(vi.mocked(removeWorktree).mock.calls.map((c) => c[3])).toEqual([
+      false,
+      true,
+    ]);
+  });
+
+  it("asks nothing once the user left the session git refused", async () => {
+    seed(session(), session({ id: "b" }));
+    vi.mocked(removeWorktree).mockImplementationOnce(async () => {
+      useSessionsStore.setState({ activeId: "b" });
+      throw SUBMODULE;
+    });
+    mount(<SessionView repoPath={REPO} />);
+    fireEvent.click(discardButton());
+    await waitFor(() => expect(removeWorktree).toHaveBeenCalled());
+    await waitFor(() => expect(store().busyId).toBeNull());
+    act(() => useSessionsStore.setState({ activeId: "a" }));
+    await flush();
+    expect(dialog()).toBeNull();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
   it("discards an empty session with no confirm, reading once per press pair", async () => {
     seed(session());
     const read = deferred<RepoStatus>();
@@ -916,6 +1090,101 @@ describe("SessionView's Keep", () => {
   });
 });
 
+describe("SessionView's Squash", () => {
+  const box = (name: RegExp | string = /^Squash/) =>
+    screen.queryByRole("checkbox", { name });
+  const withCheckpoints = (n: number, over: Partial<AgentSession> = {}) =>
+    session({
+      headHash: "h1",
+      turns: Array.from({ length: n }, (_, i) =>
+        turnOf({ commitHash: `h${i}` }),
+      ),
+      ...over,
+    });
+
+  it("shows for one checkpoint until its commits are counted, then for more than one", async () => {
+    const count = deferred<number>();
+    vi.mocked(gitBranchAheadCount).mockImplementation(() => count.promise);
+    seed(withCheckpoints(1));
+    mount(<SessionView repoPath={REPO} />);
+    expect(box("Squash")).not.toBeNull();
+    count.resolve(3);
+    expect(
+      await screen.findByRole("checkbox", { name: "Squash 3" }),
+    ).toBeTruthy();
+    expect(vi.mocked(gitBranchAheadCount).mock.calls).toEqual([
+      [REPO, "base^{commit}", "gd/session/a"],
+    ]);
+  });
+
+  it("goes for a single commit, and comes back when the branch gains one", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      seed(withCheckpoints(1));
+      mount(<SessionView repoPath={REPO} />);
+      await waitFor(() => expect(box()).toBeNull());
+      vi.mocked(gitBranchAheadCount).mockResolvedValue(2);
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(box("Squash 2")).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("two checkpoints stand in until the branch's own count, which a squash can lower", async () => {
+    const count = deferred<number>();
+    vi.mocked(gitBranchAheadCount).mockImplementation(() => count.promise);
+    seed(withCheckpoints(2));
+    mount(<SessionView repoPath={REPO} />);
+    expect(box("Squash 2")).not.toBeNull();
+    count.resolve(1);
+    await waitFor(() => expect(box()).toBeNull());
+  });
+
+  it.each<[string, AgentSession]>([
+    ["no commits", session()],
+    ["a kept session", withCheckpoints(1, { kept: true })],
+    ["a running one", withCheckpoints(1, { running: true })],
+  ])("counts nothing for %s", async (_case, s) => {
+    seed(s);
+    mount(<SessionView repoPath={REPO} />);
+    await flush();
+    expect(gitBranchAheadCount).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["one commit, the box hidden", 1, false],
+    ["two commits, the box on", 2, true],
+  ])("Keep over %s", async (_case, count, folded) => {
+    const keep = vi.fn(async () => undefined);
+    vi.mocked(gitBranchAheadCount).mockResolvedValue(count);
+    seed(withCheckpoints(1));
+    useSessionsStore.setState({ keep });
+    mount(<SessionView repoPath={REPO} />);
+    await waitFor(() => expect(box("Squash")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Keep" }));
+    expect(keep).toHaveBeenCalledExactlyOnceWith("a", folded);
+  });
+
+  it("Keep & discard and Keep only fold nothing the box didn't show", async () => {
+    const keep = vi.fn(async () => undefined);
+    const keepWinner = vi.fn(async () => undefined);
+    seed(
+      withCheckpoints(1, { ensembleId: "e" }),
+      session({ id: "b", ensembleId: "e" }),
+    );
+    useSessionsStore.setState({ keep, keepWinner });
+    mount(<SessionView repoPath={REPO} />);
+    await waitFor(() => expect(box()).toBeNull());
+    for (const name of ["Keep only", "Keep & discard 1"]) {
+      fireEvent.click(screen.getByRole("button", { name: "Keep" }));
+      fireEvent.click(await screen.findByRole("button", { name }));
+    }
+    expect(keep).toHaveBeenCalledExactlyOnceWith("a", false);
+    expect(keepWinner).toHaveBeenCalledExactlyOnceWith("a", false);
+  });
+});
+
 describe("SessionChanges for an idle session with no commits", () => {
   const CHECKING = "Checking the session's worktree…";
 
@@ -1048,16 +1317,62 @@ describe("SessionChanges for an idle session with no commits", () => {
     expect(await screen.findByText("· uncommitted")).toBeTruthy();
   });
 
-  it("a Retry that finds commits and edits at once shows the edits", async () => {
+  it.each([
+    ["another branch", "scratch"],
+    ["a detached head", null],
+  ])("a head moved on %s is not the session's", async (_case, name) => {
+    vi.mocked(gitStatus).mockResolvedValue(status("own", [], name));
+    mount(<SessionChanges session={session()} />);
+    expect(
+      await screen.findByText(
+        "No uncommitted changes in this session's worktree.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText("Branch diff view")).toBeNull();
+  });
+
+  it("polls beside commits only git knows of, and one failure keeps them shown", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const poll = () => act(() => vi.advanceTimersByTimeAsync(1600));
+      vi.mocked(gitStatus).mockResolvedValue(status("own"));
+      mount(<SessionChanges session={session()} />);
+      await screen.findByText("Branch diff view");
+      vi.mocked(gitStatus).mockRejectedValue(new Error("no git"));
+      await poll();
+      expect(screen.queryByText("Branch diff view")).not.toBeNull();
+      vi.mocked(gitStatus).mockResolvedValue(status("own", ["x.ts"]));
+      await poll();
+      expect(
+        screen.queryByRole("button", { name: "Show them" }),
+      ).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a session with no commits starts no poll of its own", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      mount(<SessionChanges session={session()} />);
+      await screen.findByText(/No changes yet/);
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(gitStatus).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a Retry that finds commits and edits at once offers both", async () => {
     vi.mocked(gitStatus).mockRejectedValue(new Error("no git"));
     mount(<SessionChanges session={session()} />);
     const retry = await screen.findByRole("button", { name: /retry/i });
     vi.mocked(gitStatus).mockResolvedValue(status("own", ["x.ts"]));
     fireEvent.click(retry);
+    expect(await screen.findByText("Branch diff view")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Show them" }));
     expect(await screen.findByText("· uncommitted")).toBeTruthy();
-    await flush();
     expect(document.querySelector('[data-open-file="x.ts"]')).not.toBeNull();
-    expect(screen.queryByText("Branch diff view")).toBeNull();
   });
 
   it.each([
@@ -1084,6 +1399,7 @@ describe("SessionChanges for an idle session with no commits", () => {
 
 describe("SessionChanges for an idle session with commits", () => {
   const ONE = "1 file has uncommitted edits.";
+  const UNCHECKED = "Couldn't check for uncommitted edits.";
   const KEY = ["session-worktree-status", "C:/wt/a"];
   const first = turnOf({ commitHash: "h1" });
   const done = (over: Partial<AgentSession> = {}) =>
@@ -1213,7 +1529,7 @@ describe("SessionChanges for an idle session with commits", () => {
   });
 
   it.each(["nothing", "a turn's last poll"])(
-    "a failed read over %s keeps the committed diff, with no strip or error",
+    "a failed read over %s says so beside the committed diff",
     async (cached) => {
       const qc = client();
       if (cached !== "nothing") qc.setQueryData(KEY, staged());
@@ -1224,9 +1540,69 @@ describe("SessionChanges for an idle session with commits", () => {
       await flush();
       expect(strip()).toBeNull();
       expect(committedShown()).toBe(true);
-      expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
+      expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+      expect(announced()).toEqual([UNCHECKED]);
     },
   );
+
+  it("Retry keeps focus while it reads, and hands it to the view when it goes", async () => {
+    vi.mocked(gitStatus).mockRejectedValue(new Error("no git"));
+    mountChanges(done());
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    act(() => retry.focus());
+    const read = deferred<RepoStatus>();
+    vi.mocked(gitStatus).mockImplementation(() => read.promise);
+    fireEvent.click(retry);
+    await flush();
+    expect(document.activeElement).toBe(retry);
+    expect(announced()).toEqual([UNCHECKED]);
+    read.resolve(staged());
+    expect(await showThem()).toBeTruthy();
+    expect(announced()).toEqual([ONE]);
+    expect(document.activeElement).toBe(
+      screen.getByRole("group", { name: "Changes" }),
+    );
+  });
+
+  it("polls beside the committed diff: new edits raise the strip, two failures the note", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const poll = () => act(() => vi.advanceTimersByTimeAsync(1600));
+      vi.mocked(gitStatus).mockResolvedValue(status("h1"));
+      mountChanges(done());
+      await poll();
+      expect(strip()).toBeNull();
+      vi.mocked(gitStatus).mockResolvedValue(staged());
+      await poll();
+      expect(strip()).not.toBeNull();
+      // A failure keeps the last good answer: the strip, or none.
+      vi.mocked(gitStatus).mockRejectedValue(new Error("no git"));
+      await poll();
+      await poll();
+      expect(announced()).toEqual([ONE]);
+      vi.mocked(gitStatus).mockResolvedValue(status("h1"));
+      await poll();
+      expect(announced()).toEqual([""]);
+      vi.mocked(gitStatus).mockRejectedValueOnce(new Error("no git"));
+      await poll();
+      expect(announced()).toEqual([""]);
+      await poll();
+      vi.mocked(gitStatus).mockRejectedValue(new Error("no git"));
+      await poll();
+      expect(announced()).toEqual([""]);
+      await poll();
+      expect(announced()).toEqual([UNCHECKED]);
+      const line = screen.getByRole("status").firstChild;
+      await poll();
+      // The same text node: a later failure announces nothing again.
+      expect(screen.getByRole("status").firstChild).toBe(line);
+      vi.mocked(gitStatus).mockResolvedValue(staged());
+      await poll();
+      expect(announced()).toEqual([ONE]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("a discard hides the strip and stops the reads; a failed one brings it back", async () => {
     vi.mocked(gitStatus).mockResolvedValue(staged());

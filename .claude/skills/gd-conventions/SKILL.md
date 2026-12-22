@@ -1603,9 +1603,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   never a deletion while something runs inside. A session's Keep has refusals
   of its own ahead of git's: a stopped run that hasn't settled, an unstaged or
   untracked edit in the worktree (git's removal honors
-  `status.showUntrackedFiles=no` and deletes such a file), and a squash due while
-  the worktree is on another branch. The last two are read again after the
-  release.
+  `status.showUntrackedFiles=no` and deletes such a file), and a worktree off the
+  session's own branch, squash or not. The last two are read again after the
+  release, and once more between a squash and the removal. A folder git already
+  unregistered (`leftover` in the refusal read) counts as gone when it is empty,
+  or when this session's Keep began its removal. A Discard nobody confirmed asks
+  `sessionHasWork` again after its release, isn't forced and is pinned to the
+  session's base.
   `certainRemoveRefusal` in
   `src/lib/stores/worktree-removal.ts` reads the backend's refusal axes
   (`git_worktree_remove_refusal`: git's lock, submodule and status checks;

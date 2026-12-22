@@ -165,6 +165,9 @@ export interface WorktreeRemoveRefusal {
   lockReason: string | null;
   dirty: boolean | null;
   submodules: boolean | null;
+  /** Present, every axis then null, when git no longer has a worktree at the path but
+   *  its folder stands: a removal whose delete of the folder failed. */
+  leftover?: "empty" | "files";
 }
 
 /** Reads whether git's unforced `worktree remove`, run against `repoPath`, would
@@ -268,9 +271,18 @@ export const resumeWorktree = (
 
 /** Stages everything (incl. untracked) in a worktree and commits it. Returns
  *  the new commit hash, or null when the agent changed nothing. Used to commit
- *  each agent turn as a checkpoint. */
-export const commitWorktreeAll = (worktreePath: string, message: string) =>
-  invoke<string | null>("git_worktree_commit_all", { worktreePath, message });
+ *  each agent turn as a checkpoint. Rejects with nothing staged when there are
+ *  edits and the worktree isn't on `expectedBranch` (a short name). */
+export const commitWorktreeAll = (
+  worktreePath: string,
+  message: string,
+  expectedBranch: string,
+) =>
+  invoke<string | null>("git_worktree_commit_all", {
+    worktreePath,
+    message,
+    expectedBranch,
+  });
 
 /** Collapses a session branch's per-turn commits since `base` into one commit.
  *  Returns false when HEAD is already at base. Used by Keep when squashing. */

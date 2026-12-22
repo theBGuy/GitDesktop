@@ -42,6 +42,7 @@ import {
   removeWorktree,
   resumeWorktree,
   squashWorktree,
+  worktreeRemoveRefusal,
 } from "@/lib/git/worktree";
 import { splitPath } from "@/lib/git/worktree-default-path";
 import { isWindows } from "@/lib/hotkeys/binding";
@@ -54,7 +55,7 @@ import {
 } from "@/lib/settings/mcp";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { certainRemoveRefusal } from "@/lib/stores/worktree-removal";
-import { errorMessage } from "@/lib/tauri/invoke";
+import { errorMessage, isAppError } from "@/lib/tauri/invoke";
 import { toastError } from "@/lib/toast";
 import { bumpNavVersion } from "./navVersion";
 import {
@@ -276,7 +277,12 @@ interface SessionsState {
    *  non-kept ensemble siblings. Plain keep for a session with no ensemble. */
   keepWinner: (id: string, squash: boolean) => Promise<void>;
   resume: (id: string) => Promise<void>;
+  /** Deletes the session's work; the caller has asked the user. */
   discard: (id: string) => Promise<void>;
+  /** A discard nobody was asked about: it stops when {@link sessionHasWork} finds work
+   *  once what runs in the worktree has stopped. Resolves true, with nothing toasted,
+   *  when git refuses the unforced removal over anything else: the caller asks then. */
+  discardUnasked: (id: string) => Promise<boolean>;
   /** Remove a kept session's record (its branch is preserved). */
   deleteSession: (id: string) => void;
 }
@@ -332,6 +338,7 @@ const turnRunIds = new Map<string, string>();
 /** Removes a session from the list, moving `activeId` to a survivor (or null). */
 function removeSession(get: Get, set: SetState, id: string) {
   turnRunIds.delete(id);
+  removalsBegun.delete(id);
   const remaining = get().sessions.filter((s) => s.id !== id);
   const activeId =
     get().activeId === id
@@ -345,6 +352,14 @@ function removeSession(get: Get, set: SetState, id: string) {
 /** Session id → how many of its runs haven't settled. A stopped run counts until its
  *  process returns and its edits are checkpointed, though the session reads idle. */
 const unsettledRuns = new Map<string, number>();
+
+/** Ids of sessions whose Keep began removing the worktree after its checks found nothing
+ *  to lose, so whatever a blocked removal left in the folder can go. */
+const removalsBegun = new Set<string>();
+
+/** Session id → the unasked discard `discardUnasked` hands to `discard`, which takes it
+ *  as it starts and marks it when git refuses the removal. */
+const unaskedDiscards = new Map<string, { refused: boolean }>();
 
 /** Session id → the tail of its checkpoints, which run one at a time. */
 const checkpoints = new Map<string, Promise<void>>();
@@ -386,7 +401,7 @@ function checkpointTurn(
     // The checkpoint waited for may have been this turn's own.
     if (!s || !turn || turn.commitHash || turn.status === "done") return null;
     const msg = turn.prompt.split("\n")[0].slice(0, 72).trim() || "Agent turn";
-    let hash = await commitWorktreeAll(s.worktreePath, msg);
+    let hash = await commitWorktreeAll(s.worktreePath, msg, s.branch);
     // A clean tree over a moved head: the agent committed its own work. Only on the
     // session's branch, the one Keep and the committed diff read.
     if (hash === null) {
@@ -456,18 +471,50 @@ export async function sessionHasWork(id: string): Promise<boolean> {
   );
 }
 
-/** Whether nothing sits at `folder`; false on any doubt, a failed read included. */
-async function folderIsGone(folder: string): Promise<boolean> {
-  const { parent, name } = splitPath(folder, isWindows);
+/** Whether `s`'s worktree is gone: no folder, or one git already unregistered that is
+ *  empty or that this session's own Keep began to remove. False on any doubt. */
+async function worktreeIsGone(s: AgentSession): Promise<boolean> {
+  const { parent, name } = splitPath(s.worktreePath, isWindows);
   const kind = await pathKind(parent, name).catch(() => null);
-  return kind === "missing";
+  if (kind !== "dir") return kind === "missing";
+  const left = await worktreeRemoveRefusal(s.repoPath, s.worktreePath).then(
+    (read) => read.leftover,
+    () => undefined,
+  );
+  return left === "empty" || (left === "files" && removalsBegun.has(s.id));
 }
 
-/** Throws when keeping `s` would lose edits or squash another branch, or when its
- *  worktree can't be read. Checked ahead of the squash, which git's own refusal of the
- *  removal would come after; that refusal also misses new files when
- *  `status.showUntrackedFiles=no` hides them. Staged-only edits pass. Answers false for
- *  a folder that is gone: it holds nothing, and no git command can run in it. */
+/** Throws when removing `s`'s worktree, as `status` shows it, would lose edits, or commits
+ *  left off its branch: git's own refusal misses such commits, and new files that
+ *  `status.showUntrackedFiles=no` hides. Staged-only edits pass while a squash is still to
+ *  take them. */
+function refuseUnsafeStatus(
+  s: AgentSession,
+  status: RepoStatus,
+  willSquash: boolean,
+) {
+  const { name } = status.branch;
+  if (name !== s.branch) {
+    const place = name === null ? "isn't on" : `is on ${name}, not on`;
+    throw new Error(
+      `This session's worktree ${place} the session's own branch, so its latest work may not be on ${s.branch}. Bring any work over and switch the worktree back to ${s.branch}, then keep the session.`,
+    );
+  }
+  // One path can be two records (a staged deletion, then the file back on disk).
+  const loose = new Set(
+    status.entries
+      .filter((e) => e.unstaged || (e.staged && !willSquash))
+      .map((e) => e.path),
+  ).size;
+  if (loose === 0) return;
+  const files = loose === 1 ? "1 file" : `${loose} files`;
+  throw new Error(
+    `This session's worktree has ${files} whose edits aren't committed. Send the agent a message to commit them, or commit them yourself, then keep the session.`,
+  );
+}
+
+/** `refuseUnsafeStatus` over a fresh read; throws when the worktree can't be read. Answers
+ *  false for one that is gone: it holds nothing, and no git command can run in it. */
 async function refuseUnsafeKeep(
   s: AgentSession,
   willSquash: boolean,
@@ -476,25 +523,11 @@ async function refuseUnsafeKeep(
   try {
     status = await gitStatus(s.worktreePath);
   } catch (e) {
-    if (await folderIsGone(s.worktreePath)) return false;
+    if (await worktreeIsGone(s)) return false;
     throw e;
   }
-  const { name } = status.branch;
-  if (willSquash && name !== s.branch)
-    throw new Error(
-      name === null
-        ? `This session's worktree isn't on the session's own branch. Switch it back to ${s.branch}, then keep the session.`
-        : `This session's worktree is on ${name}, not on the session's own branch, and a squash would rewrite ${name}. Switch it back to ${s.branch}, then keep the session.`,
-    );
-  // One path can be two records (a staged deletion, then the file back on disk).
-  const loose = new Set(
-    status.entries.filter((e) => e.unstaged).map((e) => e.path),
-  ).size;
-  if (loose === 0) return true;
-  const files = loose === 1 ? "1 file" : `${loose} files`;
-  throw new Error(
-    `This session's worktree has ${files} whose edits aren't committed. Send the agent a message to commit them, or commit them yourself, then keep the session.`,
-  );
+  refuseUnsafeStatus(s, status, willSquash);
+  return true;
 }
 
 /** Runs session `id`'s LAST (already-appended) turn, counted in `unsettledRuns` until
@@ -630,15 +663,30 @@ async function streamTurn(
   // by a restart, are committed under its own prompt before this turn's agent can add to
   // them. Here and never at launch: a second app instance shares the transcripts, and its
   // agent may still be writing. When git refuses, or that turn was already settled, they
-  // ride in this turn's checkpoint. After a restart no turn is marked `unstarted`, so
-  // the turn just before this one is taken as the one that ran.
+  // ride in this turn's checkpoint, and this turn says so unless that one already does.
+  // After a restart no turn is marked `unstarted`, so the turn just before this one is
+  // taken as the one that ran.
   let prevIndex = turnIndex - 1;
   while (s0.turns[prevIndex]?.unstarted) prevIndex--;
   const prev = s0.turns[prevIndex];
   if (prev?.status === "error" && !prev.commitHash) {
-    const hash = await checkpointTurn(get, set, id, prevIndex).catch(
-      () => null,
-    );
+    const hash = await checkpointTurn(get, set, id, prevIndex).catch((e) => {
+      const why = presentError(e).summary;
+      const { turns = [] } = find() ?? {};
+      const said =
+        turns[prevIndex]?.error === errorMessage(e) ||
+        turns[prevIndex]?.segments?.some(
+          (x) => x.type === "note" && x.text.endsWith(why),
+        );
+      if (!said)
+        patchTurn({
+          segments: appendTranscriptNote(
+            turns[turnIndex]?.segments ?? [],
+            `GitDesktop couldn't commit the edits an earlier turn left, so they are still uncommitted in the session's worktree: ${why}`,
+          ),
+        });
+      return null;
+    });
     const landed = find()?.turns[prevIndex];
     if (hash && landed) await persistResult(id, prevIndex, landed);
   }
@@ -835,6 +883,9 @@ async function streamTurn(
     endTurn();
   }
 }
+
+const CHANGED_WHILE_CLOSING =
+  "This session's worktree changed while GitDesktop was closing it. Discard it again to see what would be deleted.";
 
 /** A discard that leaves the session's branch behind says so; only the spared
  *  outcomes have a note. */
@@ -1076,6 +1127,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     // session before runTurn's first await.
     const runId = crypto.randomUUID();
     turnRunIds.set(id, runId);
+    // The turn can write files no Keep has checked.
+    removalsBegun.delete(id);
     set({
       sessions: get().sessions.map((x) =>
         x.id === id
@@ -1181,13 +1234,39 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
           const msg =
             s.turns[0]?.prompt.split("\n")[0].slice(0, 72).trim() ||
             "Agent session";
-          await squashWorktree(s.worktreePath, s.base, msg);
+          const squashed = await squashWorktree(s.worktreePath, s.base, msg);
+          // And once more: a hook the squash ran can leave a file behind. The same read
+          // gives the squash's commit, the session's head from here on.
+          const status = await gitStatus(s.worktreePath);
+          const { name, oid } = status.branch;
+          if (name === s.branch && oid)
+            set({
+              sessions: get().sessions.map((x) =>
+                x.id === id ? { ...x, headHash: oid } : x,
+              ),
+            });
+          try {
+            refuseUnsafeStatus(s, status, false);
+          } catch (e) {
+            if (!squashed) throw e;
+            throw new Error(
+              `This session's commits were already combined into one. ${errorMessage(e)}`,
+            );
+          }
         }
-        await removeWorktree(s.repoPath, s.worktreePath, null, false);
+        removalsBegun.add(id);
+        await removeWorktree(s.repoPath, s.worktreePath, null, false).catch(
+          (e) => {
+            // git's own refusal removed nothing.
+            if (isAppError(e) && e.kind === "git") removalsBegun.delete(id);
+            throw e;
+          },
+        );
         await release.forget();
       } finally {
         release.done();
       }
+      removalsBegun.delete(id);
       toast.success(`Kept on branch ${s.branch}`);
       persist(() => setKept(id, true));
       set({
@@ -1206,7 +1285,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     const me = get().sessions.find((x) => x.id === id);
     if (!me) return;
     // The arms the user confirmed: idle, non-kept members of the same ensemble, taken
-    // before the keep so an arm that finishes during it is never deleted.
+    // before the keep so an arm that finishes during it is never deleted, each with its
+    // number of turns.
     const confirmed = get()
       .sessions.filter(
         (x) =>
@@ -1216,13 +1296,26 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
           !x.kept &&
           !x.running,
       )
-      .map((x) => x.id);
+      .map((x) => ({ armId: x.id, turns: x.turns.length }));
     await get().keep(id, squash);
     // Only drop the siblings if the keep actually landed (it no-ops while busy).
     if (!get().sessions.find((x) => x.id === id)?.kept) return;
     // Sequential because discard() serializes on busyId; it skips an arm that is gone,
-    // kept or running again by its turn.
-    for (const armId of confirmed) await get().discard(armId);
+    // kept or running again by its turn. One that ran since holds work nobody confirmed.
+    let ran = 0;
+    for (const { armId, turns } of confirmed) {
+      const arm = get().sessions.find((x) => x.id === armId);
+      if (!arm || arm.kept) continue;
+      if (arm.running || arm.turns.length !== turns || unsettledRuns.has(armId))
+        ran++;
+      else await get().discard(armId);
+    }
+    if (ran > 0)
+      toast.info(
+        ran === 1
+          ? "1 session wasn't discarded, because its agent was still working after you confirmed."
+          : `${ran} sessions weren't discarded, because their agents were still working after you confirmed.`,
+      );
   },
 
   resume: async (id) => {
@@ -1252,7 +1345,16 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     }
   },
 
+  discardUnasked: async (id) => {
+    const unasked = { refused: false };
+    unaskedDiscards.set(id, unasked);
+    await get().discard(id);
+    return unasked.refused;
+  },
+
   discard: async (id) => {
+    const unasked = unaskedDiscards.get(id);
+    unaskedDiscards.delete(id);
     const s = get().sessions.find((x) => x.id === id);
     if (!s || s.kept || s.running || get().busyId) return;
     set({ busyId: id });
@@ -1267,12 +1369,28 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
       const release = await releaseFolder(s.worktreePath);
       let branchCleanup: BranchCleanup;
       try {
-        ({ branchCleanup } = await removeWorktree(
+        // What just stopped may have written since the check that asked nothing. The
+        // removal can wait minutes for its turn, so an unasked one isn't forced and is
+        // pinned to the empty session's tip: git and the pin refuse what came meanwhile.
+        if (unasked && (await sessionHasWork(id)))
+          throw new Error(CHANGED_WHILE_CLOSING);
+        const removed = await removeWorktree(
           s.repoPath,
           s.worktreePath,
           s.branch,
-          true,
-        ));
+          !unasked,
+          unasked ? s.base : null,
+        ).catch(async (e) => {
+          // Only git's own refusal left the worktree standing to be read again.
+          if (unasked && isAppError(e) && e.kind === "git") {
+            if (await sessionHasWork(id))
+              throw new Error(CHANGED_WHILE_CLOSING);
+            unasked.refused = true;
+          }
+          throw e;
+        });
+        if (removed.tipMoved) throw new Error(CHANGED_WHILE_CLOSING);
+        ({ branchCleanup } = removed);
         await release.forget();
       } finally {
         release.done();
@@ -1288,7 +1406,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
       const keptNote = KEPT_BRANCH_NOTES[branchCleanup];
       if (keptNote) toast.info(keptNote(s.branch));
     } catch (e) {
-      toastError(e);
+      if (!unasked?.refused) toastError(e);
       set({ busyId: null });
     }
   },

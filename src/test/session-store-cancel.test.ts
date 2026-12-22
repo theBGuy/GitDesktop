@@ -331,7 +331,7 @@ describe("sessions store: every Stop cancels its own turn's run id", () => {
     ]);
     // Its edits are checkpointed as a stopped turn's, never as a finished one's.
     expect(vi.mocked(commitWorktreeAll).mock.calls).toEqual([
-      ["C:/wt/a", "one"],
+      ["C:/wt/a", "one", "gd-a"],
     ]);
     expect(find("a")?.turns[0]).toMatchObject({
       status: "error",
@@ -341,6 +341,26 @@ describe("sessions store: every Stop cancels its own turn's run id", () => {
     expect(emitNotification).not.toHaveBeenCalled();
     await transcriptWritesSettled();
     expect(vi.mocked(appendResult).mock.calls).toHaveLength(1);
+  });
+
+  it("a checkpoint's command carries the session's branch", async () => {
+    const actual =
+      await vi.importActual<typeof import("@/lib/git/worktree")>(
+        "@/lib/git/worktree",
+      );
+    vi.mocked(commitWorktreeAll).mockImplementationOnce(
+      actual.commitWorktreeAll,
+    );
+    vi.mocked(invoke).mockImplementation((async () => null) as never);
+    useSessionsStore.setState({ sessions: [session("a")] });
+    const sent = store().send("a", "one");
+    await runStarted(1);
+    runs[0].finish();
+    await sent;
+    expect(vi.mocked(invoke).mock.calls).toContainEqual([
+      ["git", "worktree", "commit", "all"].join("_"),
+      { worktreePath: "C:/wt/a", message: "one", expectedBranch: "gd-a" },
+    ]);
   });
 
   it("[A4a] a setup read that throws ends the turn as an error", async () => {
