@@ -120,6 +120,10 @@ beforeEach(() => {
   unmockedCommands.length = 0;
   views.real = false;
   useFileFilterStore.setState({ texts: {} });
+  vi.mocked(gitStatus).mockResolvedValue({
+    branch: { oid: "head1" },
+    entries: [],
+  } as unknown as RepoStatus);
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(saveSettingsMerged).mockResolvedValue(DEFAULT_SETTINGS);
 });
@@ -153,13 +157,19 @@ describe("SessionChanges focus landing", () => {
     expect(document.activeElement).toBe(outside);
   });
 
-  it("S03 a turn that committed nothing lands on the placeholder's landing", () => {
+  it("S03 a turn that committed nothing lands on the placeholder's landing", async () => {
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: { oid: "base0" },
+      entries: [],
+    } as unknown as RepoStatus);
     const { update } = renderChanges(
       session({ running: true, headHash: "base0" }),
     );
     act(() => screen.getByRole("button", { name: "Worktree view" }).focus());
     update(session({ running: false, headHash: "base0" }));
-    expect(screen.getByText(/No changes yet/)).toBeTruthy();
+    expect(screen.getByText(/Checking the session's worktree/)).toBeTruthy();
+    expect(document.activeElement).toBe(landing());
+    expect(await screen.findByText(/No changes yet/)).toBeTruthy();
     expect(document.activeElement).toBe(landing());
   });
 

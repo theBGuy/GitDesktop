@@ -66,6 +66,7 @@ import {
   type ResearchHistoryTurn,
   type ResearchRun,
   type ResearchSeed,
+  researchCost,
   researchFollowUpDraft,
   researchRunContextPack,
   setResearchFollowUpDraft,
@@ -454,16 +455,8 @@ function ResearchResult({ run }: { run: ResearchRun }) {
       planRef.current?.focus();
   }, [phase]);
 
-  const {
-    generating,
-    stopped,
-    text,
-    status,
-    report,
-    costUsd,
-    error,
-    reportPath,
-  } = run;
+  const { generating, stopped, text, status, report, error, reportPath } = run;
+  const cost = researchCost(run);
   // Measured from the docked stack's box: its top is the stack's visible top even
   // while the stack scrolls, and it rises as the follow-up composer below grows.
   const actionRowRef = useRef<HTMLDivElement>(null);
@@ -647,12 +640,12 @@ function ResearchResult({ run }: { run: ResearchRun }) {
                 width, so the path drops to its own line before it shrinks, and
                 only shrinks (middle-truncating) once it is wider than a line. */}
             <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
-              {costUsd != null && (
+              {cost > 0 && (
                 <span
                   className="text-[11px] text-muted-foreground tabular-nums"
                   title="Estimated cost of this research run"
                 >
-                  {formatUsd(costUsd)}
+                  {formatUsd(cost)}
                 </span>
               )}
               {reportPath && (

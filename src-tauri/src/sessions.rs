@@ -4,7 +4,9 @@
 //! (beside `worktrees/`, so a session's transcript and its throwaway worktree
 //! share the same app-data isolation). Line 1 is the immutable `session` header;
 //! a turn appends a `turn` line (the prompt) when it starts and a `result` line
-//! (status + narration + the checkpoint commit) when it ends. Mutable session
+//! (status + narration + the checkpoint commit) when it ends, with a second
+//! `result` line if leftover edits are committed later (the fold keeps
+//! the newest result). Mutable session
 //! fields (model, kept) are appended as `meta`/`status` events and folded
 //! last-wins on read.
 //!

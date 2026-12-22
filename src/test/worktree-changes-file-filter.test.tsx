@@ -6,7 +6,7 @@ import { useFileFilterStore } from "@/components/use-file-list-filter";
 import { STATUS_READ_FAILED_REASON } from "@/features/repository/sync-controls-state";
 import { WorktreeChangesView } from "@/features/sessions/WorktreeChangesView";
 import { mergeSamePathEntries } from "@/features/sessions/worktree-entries";
-import { gitDiffFile, gitStatus } from "@/lib/git/api";
+import { gitDiffFile, gitSessionFileDiff, gitStatus } from "@/lib/git/api";
 import type {
   ChangeKind,
   FileDiff,
@@ -20,6 +20,7 @@ import { unmockedCommands } from "./setup";
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitDiffFile: vi.fn(),
+  gitSessionFileDiff: vi.fn(),
   gitStatus: vi.fn(),
 }));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -37,9 +38,24 @@ vi.mock("@/features/diff/DiffSurfaceLazy", async () => {
   const { useReportPaneSettled } = await import(
     "@/features/diff/diff-pane-hold"
   );
-  function DiffSurface({ filePath }: { filePath: string }) {
+  function DiffSurface({
+    filePath,
+    contentRevs,
+    diff,
+  }: {
+    filePath: string;
+    contentRevs?: { oldRev?: string; newRev?: string | null };
+    diff?: { data?: { text: string } };
+  }) {
     useReportPaneSettled(!filePath.includes("slow"));
-    return <div data-open-file={filePath} />;
+    return (
+      <div
+        data-open-file={filePath}
+        data-old-rev={contentRevs?.oldRev ?? "none"}
+        data-new-rev={String(contentRevs?.newRev)}
+        data-text={diff?.data?.text}
+      />
+    );
   }
   return { DiffSurface, DiffContent: DiffSurface };
 });
@@ -132,6 +148,76 @@ beforeEach(() => {
 
 afterEach(() => {
   expect(unmockedCommands).toEqual([]);
+});
+
+describe("WorktreeChangesView's diff read per entry shape", () => {
+  it.each<[string, Partial<FileEntry>, "head" | "tree", string]>([
+    [
+      "a new file a refused commit left staged",
+      { staged: "added" },
+      "head",
+      "none",
+    ],
+    [
+      "an edit a refused commit left staged",
+      { staged: "modified" },
+      "head",
+      "HEAD",
+    ],
+    [
+      "a staged edit edited again",
+      { staged: "modified", unstaged: "modified" },
+      "head",
+      "HEAD",
+    ],
+    [
+      "a new file edited again",
+      { staged: "added", unstaged: "modified" },
+      "head",
+      "none",
+    ],
+    ["a staged deletion", { staged: "deleted" }, "head", "HEAD"],
+    ["an unstaged edit", { unstaged: "modified" }, "tree", ":0"],
+    ["an untracked file", { unstaged: "untracked" }, "tree", "none"],
+    [
+      "a staged deletion back on disk",
+      { staged: "deleted", unstaged: "untracked" },
+      "tree",
+      "none",
+    ],
+  ])("%s", async (_case, sides, from, oldRev) => {
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: null,
+      entries: [{ path: "a.ts", staged: null, unstaged: null, ...sides }],
+    } as unknown as RepoStatus);
+    const answer = (text: string) => async () =>
+      ({
+        filePath: "a.ts",
+        isBinary: false,
+        isTruncated: false,
+        text,
+      }) as FileDiff;
+    vi.mocked(gitSessionFileDiff).mockImplementation(answer("from-head"));
+    vi.mocked(gitDiffFile).mockImplementation(answer("from-tree"));
+    renderView();
+    await waitFor(() =>
+      expect(
+        document.querySelector("[data-open-file]")?.getAttribute("data-text"),
+      ).toBe(`from-${from}`),
+    );
+    const pane = document.querySelector("[data-open-file]");
+    expect(pane?.getAttribute("data-old-rev")).toBe(oldRev);
+    expect(pane?.getAttribute("data-new-rev")).toBe("null");
+    if (from === "head") {
+      expect(gitSessionFileDiff).toHaveBeenCalledWith(
+        WT,
+        "a.ts",
+        "HEAD",
+        false,
+      );
+      expect(gitDiffFile).not.toHaveBeenCalled();
+    } else expect(gitSessionFileDiff).not.toHaveBeenCalled();
+  });
 });
 
 describe("WorktreeChangesView file filter", () => {

@@ -3,6 +3,7 @@ import {
   distillPhase,
   type ResearchGenerateArgs,
   type ResearchRun,
+  researchCost,
   useResearchStore,
 } from "@/features/research/store";
 import {
@@ -689,6 +690,23 @@ describe("distill", () => {
     expect(await p).toBe("## Brief\n\nDo X.");
     expect(flags()).toEqual(IDLE);
     expect(find("a")?.costUsd).toBe(0.2);
+  });
+
+  it("D3a a distill adds its cost to the turn it distills, within the run's total", async () => {
+    const history = [
+      { prompt: "", text: BODY, report: null, costUsd: 0.5 },
+      { prompt: "more", text: BODY, report: null, costUsd: null },
+    ];
+    useResearchStore.setState({
+      runs: [{ ...claudeRun, costUsd: 0.3, history }],
+    });
+    const p = store().distillPlanBrief("a");
+    const ev = done("## Brief\n\nDo X.", 0.2);
+    runs[0].emit(ev);
+    runs[0].settle(ev);
+    await p;
+    expect(find("a")?.costUsd).toBeCloseTo(0.5, 10);
+    expect(researchCost(find("a") as ResearchRun)).toBeCloseTo(1, 10);
   });
 
   it("D3b an error event or a rejected invoke returns null without throwing", async () => {

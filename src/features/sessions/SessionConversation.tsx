@@ -450,6 +450,11 @@ function TurnStatus({
     >
       {running && <Spinner className="size-3" />}
       <span aria-live={running ? "polite" : undefined}>{text}</span>
+      {turn.status === "error" && turn.commitHash ? (
+        <span className="text-muted-foreground">
+          · Its edits are in Changes
+        </span>
+      ) : null}
       {turn.costUsd != null && (
         <span className="tabular-nums">· ${turn.costUsd.toFixed(3)}</span>
       )}

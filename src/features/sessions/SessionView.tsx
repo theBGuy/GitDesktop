@@ -6,8 +6,10 @@ import {
   TreeStructureIcon,
   UsersThreeIcon,
 } from "@phosphor-icons/react";
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { InfoNote } from "@/components/info-note";
 import { usePanelPortalContainer } from "@/components/panel-portal";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -25,11 +27,13 @@ import { useRetryFocusRescue } from "@/features/conversations/ConversationListPa
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import { PlanView } from "@/features/plan/PlanView";
 import { usePlanStore } from "@/features/plan/store";
+import { statusReadFailed } from "@/features/repository/StatusReadError";
 import { ResearchView } from "@/features/research/ResearchView";
 import { useResearchStore } from "@/features/research/store";
 import { TerminalDock } from "@/features/terminal/TerminalDock";
 import { formatUsd } from "@/lib/ai/cost";
 import { openContainerShell } from "@/lib/ai/sandbox";
+import { gitStatus } from "@/lib/git/api";
 import { commitRev } from "@/lib/git/ref-name";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { usePrAuditByBranch } from "@/lib/pulls/audit";
@@ -43,9 +47,10 @@ import { SessionActivation } from "./SessionActivation";
 import { SessionConversation, TRANSCRIPT_MIN_PX } from "./SessionConversation";
 import { SessionOpenMenu } from "./SessionOpenMenu";
 import { StatusIndicator } from "./status";
-import { type AgentSession, useSessionsStore } from "./store";
+import { type AgentSession, sessionHasWork, useSessionsStore } from "./store";
 import { useSessionTerminal } from "./useSessionTerminal";
 import { WorktreeChangesView } from "./WorktreeChangesView";
+import { mergeSamePathEntries } from "./worktree-entries";
 
 type Segment = "conversation" | "changes";
 
@@ -115,6 +120,17 @@ function SessionCanvas({
   // Set by a Stop pressed with focus in the dock, consumed once the dock has
   // unmounted: its root leaving the DOM drops that focus to the page.
   const stopFocusPending = useRef(false);
+  // Whether this canvas is on screen: false once another session replaced it or
+  // its tab hid.
+  const shownRef = useRef(false);
+  useLayoutEffect(() => {
+    shownRef.current = true;
+    return () => {
+      shownRef.current = false;
+    };
+  }, []);
+  // A Discard whose work check is still out.
+  const discardCheckPending = useRef(false);
   const openLocalPrCreate = useUiStore((s) => s.openLocalPrCreate);
   const portalContainer = usePanelPortalContainer();
   // Integrated terminal state + actions (dock visibility, launch, the container
@@ -193,12 +209,26 @@ function SessionCanvas({
     }
     keep(session.id, squash);
   };
-  // Discarding deletes the worktree AND branch — confirm when there's work to
-  // lose; an empty session (no commits) is a harmless cleanup, so skip the gate.
+  // Discarding deletes the worktree AND branch, so it asks unless a fresh check
+  // proves the session empty: edits can sit in the worktree with no commit. The
+  // answer applies only while this session is still shown and idle.
   const doDiscard = () => {
     if (blocked || kept) return;
-    if (hasCommits) setConfirmDiscard(true);
-    else discard(session.id);
+    if (hasCommits) {
+      setConfirmDiscard(true);
+      return;
+    }
+    if (discardCheckPending.current) return;
+    discardCheckPending.current = true;
+    void sessionHasWork(session.id).then((hasWork) => {
+      discardCheckPending.current = false;
+      const { sessions, activeId, busyId: busy } = useSessionsStore.getState();
+      const live = sessions.find((s) => s.id === session.id);
+      if (!shownRef.current || activeId !== session.id) return;
+      if (!live || live.running || live.kept || busy === session.id) return;
+      if (hasWork) setConfirmDiscard(true);
+      else discard(session.id);
+    });
   };
   const doResume = () => {
     if (!blocked && kept) resume(session.id);
@@ -593,12 +623,91 @@ function IsolationChip({
 
 export function SessionChanges({ session }: { session: AgentSession }) {
   const hasCommits = session.kept || session.headHash !== session.base;
+  const live = session.running && !session.kept;
+  // No status or diff read starts while an idle session is being discarded: Windows
+  // can't delete a folder a git child is using.
+  const discarding = useSessionsStore((s) => s.busyId === session.id) && !live;
+  // An idle session can still hold edits (a refused checkpoint, a restart mid-turn)
+  // or commits the agent made itself, so its worktree is read here;
+  // WorktreeChangesView, once it shows, polls the same key.
+  const read = useQuery({
+    queryKey: ["session-worktree-status", session.worktreePath] as const,
+    queryFn: () => gitStatus(session.worktreePath),
+    enabled: !live && !session.kept && !discarding,
+    // The key may hold a running turn's last poll, which proves nothing now.
+    staleTime: 0,
+    refetchOnWindowFocus: false,
+    networkMode: "always",
+  });
+  // Edits left beside commits: the committed diff stays the default, and a strip
+  // offers the uncommitted ones. Both states below hold the turn and head they are
+  // true for, so neither outlives a new turn, a checkpoint or a session switch.
+  const queryClient = useQueryClient();
+  const leftoversKey = `${session.id} ${session.turns.length} ${session.headHash}`;
+  const [checkedKey, setCheckedKey] = useState<string | null>(null);
+  const [uncommittedKey, setUncommittedKey] = useState<string | null>(null);
+  const canHoldLeftovers = hasCommits && !session.kept && !live;
+  const checksLeftovers = canHoldLeftovers && !discarding;
+  const { refetch } = read;
+  // The cached status, or a poll still in flight, may predate the turn's end, so only
+  // a read started after this commit counts: a poll is dropped here, before useQuery's
+  // own effect could join it, and the read below runs once useQuery is on this key.
+  // A checkpoint refused after a Stop changes nothing but the turns.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `session.turns` is a trigger, not read
+  useLayoutEffect(() => {
+    if (!checksLeftovers) return;
+    void queryClient.cancelQueries({
+      queryKey: ["session-worktree-status", session.worktreePath],
+      exact: true,
+    });
+  }, [
+    checksLeftovers,
+    leftoversKey,
+    session.turns,
+    session.worktreePath,
+    queryClient,
+  ]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `session.turns` and the path are triggers, not read
+  useEffect(() => {
+    if (!checksLeftovers) return;
+    let current = true;
+    void refetch({ cancelRefetch: false }).then((r) => {
+      if (current) setCheckedKey(r.isSuccess ? leftoversKey : null);
+    });
+    return () => {
+      current = false;
+    };
+  }, [
+    checksLeftovers,
+    leftoversKey,
+    session.turns,
+    session.worktreePath,
+    refetch,
+  ]);
+  // Counted as WorktreeChangesView counts its files.
+  const leftovers =
+    canHoldLeftovers && checkedKey === leftoversKey
+      ? mergeSamePathEntries(read.data?.entries ?? []).filter(
+          (e) => e.unstaged || e.staged,
+        ).length
+      : 0;
+  const showUncommitted = uncommittedKey === leftoversKey && leftovers > 0;
+  // Dropped, not just ignored: edits that come back later start on the committed diff.
+  if (uncommittedKey !== null && !showUncommitted) setUncommittedKey(null);
+  const stripShown = leftovers > 0 && !discarding;
   // While a turn is running, reflect the worktree's uncommitted changes live so
   // you can watch the agent work before the checkpoint commit lands. (A kept
   // session has no worktree, so it always shows the committed diff.)
   let arm: "worktree" | "placeholder" | "diff" = "diff";
-  if (session.running && !session.kept) arm = "worktree";
-  else if (!hasCommits) arm = "placeholder";
+  if (live) arm = "worktree";
+  else if (!hasCommits) {
+    const head = read.data?.branch.oid;
+    if (statusReadFailed(read) || read.isError || read.data?.entries.length)
+      arm = "worktree";
+    else if (!read.data || head === session.base) arm = "placeholder";
+    // A tree with no readable head is not provably unchanged.
+    else if (!head) arm = "worktree";
+  } else if (showUncommitted) arm = "worktree";
   // The arms are different views in one slot: the landing span takes focus only
   // when focus sat inside the leaving arm's wrapper as that wrapper detached
   // and is now on <body>. Keyed per arm so the wrapper detaches with its view;
@@ -606,6 +715,7 @@ export function SessionChanges({ session }: { session: AgentSession }) {
   const worktreeRescue = useRetryFocusRescue(arm === "worktree");
   const placeholderRescue = useRetryFocusRescue(arm === "placeholder");
   const diffRescue = useRetryFocusRescue(arm === "diff");
+  const stripRescue = useRetryFocusRescue(stripShown);
   // A place to continue from, not a control: like the other panes' landing
   // hosts it is named for a screen reader and draws no focus ring.
   const landing = (
@@ -614,6 +724,7 @@ export function SessionChanges({ session }: { session: AgentSession }) {
         worktreeRescue.hostRef(node);
         placeholderRescue.hostRef(node);
         diffRescue.hostRef(node);
+        stripRescue.hostRef(node);
       }}
       role="group"
       aria-label="Changes"
@@ -621,12 +732,49 @@ export function SessionChanges({ session }: { session: AgentSession }) {
       className="outline-none"
     />
   );
+  const leftoversText =
+    leftovers === 1
+      ? "1 file has uncommitted edits."
+      : `${leftovers} files have uncommitted edits.`;
+  // Outside the keyed arms, so the button keeps focus across the swap it starts. The
+  // status region is mounted before its text arrives, or it may never announce.
+  const strip = (
+    <>
+      <span role="status" className="sr-only">
+        {stripShown ? leftoversText : null}
+      </span>
+      {stripShown ? (
+        <div ref={stripRescue.retryRef} className="shrink-0">
+          <InfoNote
+            action={
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() =>
+                  setUncommittedKey(showUncommitted ? null : leftoversKey)
+                }
+              >
+                {showUncommitted ? "Show committed changes" : "Show them"}
+              </Button>
+            }
+          >
+            {leftoversText}
+          </InfoNote>
+        </div>
+      ) : null}
+    </>
+  );
   if (arm === "worktree") {
     return (
       <>
         {landing}
-        <div key={arm} ref={worktreeRescue.retryRef} className="contents">
-          <WorktreeChangesView repoPath={session.worktreePath} />
+        {strip}
+        <div key={arm} ref={worktreeRescue.retryRef} className="min-h-0 flex-1">
+          <WorktreeChangesView
+            repoPath={session.worktreePath}
+            idle={!live}
+            paused={discarding}
+          />
         </div>
       </>
     );
@@ -635,10 +783,15 @@ export function SessionChanges({ session }: { session: AgentSession }) {
     return (
       <>
         {landing}
+        {strip}
         <div key={arm} ref={placeholderRescue.retryRef} className="contents">
           <DiffPlaceholder
             icon={SparkleIcon}
-            message="No changes yet. Send the agent a task in Conversation."
+            message={
+              read.isFetching || !read.data
+                ? "Checking the session's worktree…"
+                : "No changes yet. Send the agent a task in Conversation."
+            }
           />
         </div>
       </>
@@ -650,7 +803,8 @@ export function SessionChanges({ session }: { session: AgentSession }) {
   return (
     <>
       {landing}
-      <div key={arm} ref={diffRescue.retryRef} className="contents">
+      {strip}
+      <div key={arm} ref={diffRescue.retryRef} className="min-h-0 flex-1">
         <BranchDiffView
           repoPath={session.kept ? session.repoPath : session.worktreePath}
           base={session.base}

@@ -62,6 +62,11 @@ vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
   removeTranscript: vi.fn(async () => undefined),
   setKept: vi.fn(async () => undefined),
 }));
+// A clean tree still at the session's base.
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitStatus: vi.fn(async () => ({ branch: { oid: "base" }, entries: [] })),
+}));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
   createWorktree: vi.fn(async () => ({
@@ -744,6 +749,39 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
     expect(removeWorktree).not.toHaveBeenCalled();
     expect(find("k")?.kept).toBe(false);
     expect(useSessionsStore.getState().busyId).toBeNull();
+  });
+
+  it("keepWinner discards failed and stopped arms with uncommitted edits, never a running one", async () => {
+    const ended = (error: string) => ({
+      prompt: "Do it",
+      narration: "",
+      status: "error" as const,
+      statusText: "",
+      commitHash: null,
+      costUsd: null,
+      error,
+    });
+    useSessionsStore.setState({
+      sessions: [
+        seeded("a", { ensembleId: "e", headHash: "h1" }),
+        seeded("failed", { ensembleId: "e", turns: [ended("boom")] }),
+        seeded("stopped", { ensembleId: "e", turns: [ended("Cancelled.")] }),
+        seeded("busy", { ensembleId: "e", running: true }),
+      ],
+    });
+    await useSessionsStore.getState().keepWinner("a", false);
+    // The winner keeps its branch; each loser goes by force, branch included.
+    expect(vi.mocked(removeWorktree).mock.calls).toEqual([
+      [REPO, "C:/wt/a", null, false],
+      [REPO, "C:/wt/failed", "gd/session/failed", true],
+      [REPO, "C:/wt/stopped", "gd/session/stopped", true],
+    ]);
+    expect(
+      useSessionsStore.getState().sessions.map((s) => [s.id, s.kept]),
+    ).toEqual([
+      ["a", true],
+      ["busy", false],
+    ]);
   });
 
   it("keepWinner's sibling discards each release their own worktree", async () => {

@@ -1286,7 +1286,7 @@ pub(crate) async fn worktree_commit_all(
 
     let status = run_git(
         Some(worktree_path),
-        &["status", "--porcelain"],
+        &["status", "--porcelain", "--untracked-files=normal"],
         DEFAULT_TIMEOUT,
     )
     .await?;
@@ -4389,6 +4389,22 @@ detached
             worktree_last_activity_ms(&wt_s),
             None,
             "an unreadable probe reports nothing instead of failing"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_commit_all_includes_new_files_hidden_by_status_config() {
+        let (_base, repo) = setup_repo("commit-all-untracked").await;
+        run(&repo, &["config", "status.showUntrackedFiles", "no"]).await;
+        std::fs::write(std::path::Path::new(&repo).join("agent.txt"), "turn\n").unwrap();
+
+        let hash = worktree_commit_all(&AppState::default(), &repo, "session turn")
+            .await
+            .unwrap()
+            .expect("an untracked file alone produces a commit");
+        assert_eq!(
+            run(&repo, &["show", &format!("{hash}:agent.txt")]).await,
+            "turn\n"
         );
     }
 

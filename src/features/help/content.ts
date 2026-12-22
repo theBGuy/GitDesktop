@@ -4969,6 +4969,10 @@ checkpoints onto its branch and frees the worktree); **Resume** later to keep go
 **Discard** to throw it away; or turn a kept session into a **local PR**. Sessions persist
 across restarts, split into **Active** and **Kept** tabs with search.
 
+When a turn fails, or you stop it, GitDesktop commits the edits it made as it does for
+any other turn, so you can review, keep or discard them. If Git refuses that commit, the
+edits stay uncommitted in the session's worktree, and **Changes** still shows them.
+
 > Provider and model are chosen per session. Switching providers mid-session isn't
 > supported (each CLI keeps its own conversation), but you can change the model within a
 > provider between turns.`,

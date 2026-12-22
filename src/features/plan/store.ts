@@ -122,7 +122,8 @@ export interface PlanRun {
   segments?: TranscriptSegment[];
   /** Parsed + path-validated result, set when the turn completes. */
   draft: PlanDraft | null;
-  /** The latest turn's reported cost (USD); null if unreported. */
+  /** The conversation's reported cost (USD), summed over its turns (each reports only
+   *  its own); null if none reported one. A restart begins a new sum. */
   costUsd: number | null;
   /** The write-capable session this plan was implemented into (via "Implement"),
    *  so the sidebar row mirrors that session's status instead of "Plan ready". */
@@ -223,7 +224,7 @@ export const usePlanStore = create<PlanState>((set, get) => {
       status: "",
       segments: [],
       draft: null,
-      costUsd: null,
+      costUsd: resume ? run0.costUsd : null,
       stopped: false,
       error: null,
     });
@@ -361,10 +362,11 @@ export const usePlanStore = create<PlanState>((set, get) => {
             // not fold into the transcript.
             if (!ev.isError && ev.text.length > finalText.length)
               finalText = ev.text;
-            if (ev.costUsd != null) patch(id, { costUsd: ev.costUsd });
+            const cur = get().runs.find((r) => r.id === id);
+            if (ev.costUsd != null)
+              patch(id, { costUsd: (cur?.costUsd ?? 0) + ev.costUsd });
             // Whole-message agents (codex) stream no deltas — fold the final text
             // in so the transcript shows it after its tool steps.
-            const cur = get().runs.find((r) => r.id === id);
             patch(id, {
               segments: ensureTranscriptText(cur?.segments ?? [], finalText),
             });

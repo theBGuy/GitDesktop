@@ -29,6 +29,7 @@ import {
 } from "@/lib/ai/sandbox";
 import { terminalErrorMessage } from "@/lib/ai/terminal-error";
 import { presentError } from "@/lib/error-summary";
+import { gitStatus } from "@/lib/git/api";
 import { normPath } from "@/lib/git/path";
 import { repoIdentity } from "@/lib/git/repo-identity";
 import {
@@ -113,10 +114,15 @@ export interface SessionTurn {
    *  the same prose concatenated, kept for persistence/parsing). In-memory only; absent on a
    *  reloaded session, where the renderer falls back to `narration`. */
   segments?: TranscriptSegment[];
-  /** This turn's checkpoint commit (null = the turn changed nothing). */
+  /** This turn's checkpoint commit. Null = nothing committed: the turn changed
+   *  nothing, never reached its agent, or its edits are still uncommitted. */
   commitHash: string | null;
   costUsd: number | null;
   error: string | null;
+  /** The turn's agent hasn't started. In-memory only: a turn that ends with it still
+   *  set (a setup failure, a Stop before the spawn) can own no edits, so leftovers are
+   *  never committed under it. A reloaded turn carries none and reads as one that ran. */
+  unstarted?: boolean;
 }
 
 export interface AgentSession {
@@ -127,7 +133,7 @@ export interface AgentSession {
   branch: string;
   /** Commit the worktree was created from — base for the cumulative diff. */
   base: string;
-  /** Latest checkpoint commit (= base until the first turn commits). */
+  /** Latest checkpoint commit (= base until a turn's edits are committed). */
   headHash: string;
   /** Claude session uuid: `--session-id` on turn 1, `--resume` after. Every turn
    *  cancels by its own run id (`turnRunIds`), never this. */
@@ -282,6 +288,7 @@ function newTurn(prompt: string): SessionTurn {
     commitHash: null,
     costUsd: null,
     error: null,
+    unstarted: true,
   };
 }
 
@@ -332,13 +339,144 @@ function removeSession(get: Get, set: SetState, id: string) {
   set({ sessions: remaining, activeId, busyId });
 }
 
+/** Session id → how many of its runs haven't settled. A stopped run counts until its
+ *  process returns and its edits are checkpointed, though the session reads idle. */
+const unsettledRuns = new Map<string, number>();
+
+/** Session id → the tail of its checkpoints, which run one at a time. */
+const checkpoints = new Map<string, Promise<void>>();
+
+/** Writes a turn's result. A second write for the same `seq` replaces the first. */
+const persistResult = (id: string, seq: number, t: SessionTurn) =>
+  persist(() =>
+    appendResult(
+      id,
+      seq,
+      t.status,
+      t.narration,
+      t.segments,
+      t.commitHash,
+      t.costUsd,
+      t.error,
+    ),
+  );
+
 /**
- * Runs session `id`'s LAST (already-appended) turn: streams the agent into it, then commits
- * the turn as a checkpoint. Each `set` maps over the CURRENT sessions array and touches only
- * this id, so concurrent sessions don't clobber each other; every write re-checks the
- * session still exists (it may have been discarded mid-stream).
+ * Commits what turn `turnIndex` left in the session's worktree under that turn's prompt
+ * and lands the hash on the turn and the session. `finish` also ends the turn as done in
+ * the same write, freeing the session when the turn is its last. Resolves to the hash
+ * this call landed (null: nothing to commit); rejects when git refuses the commit.
  */
+function checkpointTurn(
+  get: Get,
+  set: SetState,
+  id: string,
+  turnIndex: number,
+  finish = false,
+): Promise<string | null> {
+  const find = () => get().sessions.find((s) => s.id === id);
+  const commit = async () => {
+    const prior = checkpoints.get(id);
+    if (prior) await prior;
+    const s = find();
+    const turn = s?.turns[turnIndex];
+    // The checkpoint waited for may have been this turn's own.
+    if (!s || !turn || turn.commitHash || turn.status === "done") return null;
+    const msg = turn.prompt.split("\n")[0].slice(0, 72).trim() || "Agent turn";
+    let hash = await commitWorktreeAll(s.worktreePath, msg);
+    // A clean tree over a moved head: the agent committed its own work.
+    if (hash === null && find()?.headHash === s.base) {
+      try {
+        const { oid } = (await gitStatus(s.worktreePath)).branch;
+        if (oid !== s.base) hash = oid;
+      } catch {
+        // Unread counts as nothing committed.
+      }
+    }
+    set({
+      sessions: get().sessions.map((x) => {
+        if (x.id !== id) return x;
+        const turns = x.turns.slice();
+        turns[turnIndex] = {
+          ...turns[turnIndex],
+          ...(finish ? { status: "done" as const, statusText: "" } : {}),
+          commitHash: hash,
+        };
+        // `headHash` is session state and the checkpoint really landed, so it applies
+        // whichever turn is last now.
+        return {
+          ...x,
+          running: finish && turnIndex === turns.length - 1 ? false : x.running,
+          turns,
+          headHash: hash ?? x.headHash,
+        };
+      }),
+    });
+    return hash;
+  };
+  const landed = commit();
+  const tail = landed.then(
+    () => undefined,
+    () => undefined,
+  );
+  checkpoints.set(id, tail);
+  void tail.then(() => {
+    if (checkpoints.get(id) === tail) checkpoints.delete(id);
+  });
+  return landed;
+}
+
+/** Whether discarding session `id` could lose work. Any doubt answers true; only a
+ *  fresh status read that shows a clean tree still at `base` proves it empty. */
+export async function sessionHasWork(id: string): Promise<boolean> {
+  const find = () =>
+    useSessionsStore.getState().sessions.find((s) => s.id === id);
+  const known = (s: AgentSession) =>
+    s.kept || s.headHash !== s.base || unsettledRuns.has(id);
+  const before = find();
+  if (!before) return false;
+  if (known(before)) return true;
+  const status = await gitStatus(before.worktreePath).catch(() => null);
+  const s = find();
+  if (!s) return false;
+  return (
+    known(s) ||
+    // A turn sent during the read can have edited after it.
+    s.turns.length !== before.turns.length ||
+    status === null ||
+    status.entries.length > 0 ||
+    status.branch.oid !== s.base
+  );
+}
+
+/** Runs session `id`'s LAST (already-appended) turn, counted in `unsettledRuns` until
+ *  it settles. */
 async function runTurn(
+  get: Get,
+  set: SetState,
+  id: string,
+  prompt: string,
+  resume: boolean,
+  runId: string,
+) {
+  unsettledRuns.set(id, (unsettledRuns.get(id) ?? 0) + 1);
+  try {
+    await streamTurn(get, set, id, prompt, resume, runId);
+  } finally {
+    const left = (unsettledRuns.get(id) ?? 1) - 1;
+    if (left > 0) unsettledRuns.set(id, left);
+    else unsettledRuns.delete(id);
+  }
+}
+
+/**
+ * Commits what the previous turn left behind, streams the agent into the last turn, then
+ * commits that turn as a checkpoint, however its agent ended. Each `set` maps over the
+ * CURRENT sessions array and touches only this id, so concurrent sessions don't clobber
+ * each other; every write re-checks the session still exists (it may have been discarded
+ * mid-stream).
+ */
+async function streamTurn(
   get: Get,
   set: SetState,
   id: string,
@@ -380,24 +518,13 @@ async function runTurn(
       turns[turnIndex] = { ...turns[turnIndex], ...p };
       return { ...s, turns };
     });
-  // End of a turn: persist this run's now-terminal turn (one append per turn) and,
-  // unless you're watching this session live, fire an OS notification.
+  // End of a turn: persist this run's now-terminal turn and, unless you're watching
+  // this session live, fire an OS notification. Called once per run.
   const endTurn = () => {
     const s = find();
     const t = s?.turns[turnIndex];
     if (!s || !t) return;
-    persist(() =>
-      appendResult(
-        id,
-        turnIndex,
-        t.status,
-        t.narration,
-        t.segments,
-        t.commitHash,
-        t.costUsd,
-        t.error,
-      ),
-    );
+    persistResult(id, turnIndex, t);
     // "Watching" = focused + this session's repo open on its Agent tab + this session
     // selected; then the streamed result is already visible, so stay quiet. Notifying
     // otherwise covers multi-session, other-repo and other-tab cases. A user Cancel is
@@ -426,6 +553,47 @@ async function runTurn(
       os: { title: headline, body: label, focus: "always" },
     });
   };
+
+  // End of a turn whose agent ran but failed or was stopped: its edits are the user's
+  // to judge, so they are checkpointed like a finished turn's. Not once a newer turn
+  // exists: the worktree is that turn's now, and its own start took the leftovers. Nor
+  // once the session is kept: Keep settled its branch and removed the worktree.
+  const endUnfinishedTurn = async () => {
+    const s = find();
+    if (s && ownsLastTurn(s) && !s.kept) {
+      try {
+        await checkpointTurn(get, set, id, turnIndex);
+      } catch (e) {
+        const now = find();
+        if (now && !now.kept)
+          patchTurn({
+            segments: appendTranscriptNote(
+              now.turns[turnIndex]?.segments ?? [],
+              `GitDesktop couldn't commit this turn's edits when it ended, so they stayed uncommitted in the session's worktree: ${presentError(e).summary}`,
+            ),
+          });
+      }
+    }
+    setSession((x) => (ownsLastTurn(x) ? { ...x, running: false } : x));
+    endTurn();
+  };
+
+  // Leftovers of the last turn whose agent ran, when it failed, was stopped or was cut off
+  // by a restart, are committed under its own prompt before this turn's agent can add to
+  // them. Here and never at launch: a second app instance shares the transcripts, and its
+  // agent may still be writing. When git refuses, or that turn was already settled, they
+  // ride in this turn's checkpoint. After a restart no turn is marked `unstarted`, so
+  // the turn just before this one is taken as the one that ran.
+  let prevIndex = turnIndex - 1;
+  while (s0.turns[prevIndex]?.unstarted) prevIndex--;
+  const prev = s0.turns[prevIndex];
+  if (prev?.status === "error" && !prev.commitHash) {
+    const hash = await checkpointTurn(get, set, id, prevIndex).catch(
+      () => null,
+    );
+    const landed = find()?.turns[prevIndex];
+    if (hash && landed) await persistResult(id, prevIndex, landed);
+  }
 
   // Set by a reset/re-key notice: this run's next `nativeSession` replaces the stored
   // id. Run-local on purpose: a failed reset turn must not leave it armed for the next
@@ -472,7 +640,7 @@ async function runTurn(
     return;
   }
 
-  // A Stop during the setup reads already marked the turn and freed the session:
+  // A Stop during the setup above already marked the turn and freed the session:
   // persist that result and spawn nothing.
   const sNow = find();
   if (!sNow) return;
@@ -480,6 +648,7 @@ async function runTurn(
     endTurn();
     return;
   }
+  patchTurn({ unstarted: undefined });
   try {
     await runAgentSession({
       binPath: null,
@@ -595,40 +764,19 @@ async function runTurn(
         error: presentError(e).summary,
         statusText: "",
       });
-    setSession((s) => (ownsLastTurn(s) ? { ...s, running: false } : s));
-    endTurn();
+    await endUnfinishedTurn();
     return;
   }
 
   const s1 = find();
   if (!s1) return;
   if (s1.turns[turnIndex]?.status === "error") {
-    setSession((s) => (ownsLastTurn(s) ? { ...s, running: false } : s));
-    endTurn();
+    await endUnfinishedTurn();
     return;
   }
   patchTurn({ status: "committing", statusText: "Committing this turn…" });
   try {
-    const msg = prompt.split("\n")[0].slice(0, 72).trim() || "Agent turn";
-    const hash = await commitWorktreeAll(worktreePath, msg);
-    setSession((s) => {
-      const turns = s.turns.slice();
-      if (hasOwnTurn(s))
-        turns[turnIndex] = {
-          ...turns[turnIndex],
-          status: "done",
-          statusText: "",
-          commitHash: hash,
-        };
-      // `headHash` is session state and the checkpoint really landed, so it applies
-      // whichever turn is last now.
-      return {
-        ...s,
-        running: ownsLastTurn(s) ? false : s.running,
-        turns,
-        headHash: hash ?? s.headHash,
-      };
-    });
+    await checkpointTurn(get, set, id, turnIndex, true);
     endTurn();
   } catch (e) {
     // Keep the raw text: commitWorktreeAll surfaces git's whole commit report
@@ -654,8 +802,9 @@ const KEPT_BRANCH_NOTES: Partial<
 /**
  * Concurrent, multi-turn agent sessions: each runs full-auto in its own
  * throwaway worktree, streaming independently. Start a session → run turns
- * (each resumes the prior context, commits a checkpoint) → Keep (optionally
- * squashing the per-turn commits) or Discard.
+ * (each resumes the prior context and commits its edits as a checkpoint, failed
+ * and stopped turns included) → Keep (optionally squashing the per-turn commits)
+ * or Discard.
  */
 export const useSessionsStore = create<SessionsState>((set, get) => ({
   sessions: [],

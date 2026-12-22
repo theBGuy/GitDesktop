@@ -37,6 +37,7 @@ import {
 } from "@/features/repository/StatusReadError";
 import { STATUS_READ_FAILED_REASON } from "@/features/repository/sync-controls-state";
 import { gitDiffFile, gitStatus } from "@/lib/git/api";
+import { useSessionFileDiff } from "@/lib/git/queries";
 import type { ChangeKind, FileEntry } from "@/lib/git/types";
 import { readViewDiff } from "@/lib/git/whitespace-diff";
 import { useHideWhitespace } from "@/lib/settings/hide-whitespace";
@@ -60,17 +61,29 @@ const KIND_LABEL: Record<ChangeKind, string> = {
 };
 
 /**
- * Read-only view of a worktree's *uncommitted* changes — what the agent has
- * written this turn before the checkpoint commit lands. Polls fast so you can
- * watch it work; it only mounts while a turn is running, so the polling stops
- * when the turn commits and this unmounts (the cumulative committed diff takes
- * over). Mirrors {@link BranchDiffView}'s layout but off working-tree status
- * rather than a branch comparison.
+ * Read-only view of a worktree's *uncommitted* changes: what the agent has
+ * written this turn before the checkpoint commit lands, or (`idle`) what a
+ * session with no commits still holds with no turn running. Polls fast while
+ * mounted, so you can watch the agent work. A running turn's view gives way to
+ * the cumulative committed diff at the commit; an idle one stays until the edits
+ * are committed or gone, or the session is. Mirrors {@link BranchDiffView}'s
+ * layout but off working-tree status rather than a branch comparison.
  */
-export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
+export function WorktreeChangesView({
+  repoPath,
+  idle = false,
+  paused = false,
+}: {
+  repoPath: string;
+  /** No turn is running in this worktree. */
+  idle?: boolean;
+  /** Start no read: the worktree is being removed. */
+  paused?: boolean;
+}) {
   const status = useQuery({
     queryKey: ["session-worktree-status", repoPath] as const,
     queryFn: () => gitStatus(repoPath),
+    enabled: !paused,
     refetchInterval: 1500,
     // Local reads must not park on react-query's default "online" mode offline;
     // the same holds for every `networkMode` in this file.
@@ -81,8 +94,7 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
     error: status.error ?? status.failureReason,
   });
   // Anything the agent touched: it writes into the working tree (unstaged) and
-  // creates new (untracked) files; it never stages, but include staged
-  // defensively so nothing is hidden.
+  // creates new (untracked) files. A commit git refused leaves every edit staged.
   const entries = mergeSamePathEntries(status.data?.entries ?? []).filter(
     (e) => e.unstaged || e.staged,
   );
@@ -133,8 +145,6 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
   // See `useFileListFilter` for how it derives `openPath` across layout changes.
   const effectivePath = filter.openPath;
   const deferredPath = useDeferredValue(effectivePath);
-  const isUntracked = (path: string) =>
-    entries.find((e) => e.path === path)?.unstaged === "untracked";
   // The file's diff swaps through the pane's two-slot hold. Its poll is a
   // background refetch: it never holds or dims, and new text unsettles the
   // shown file only for the rebuild's row gap.
@@ -198,7 +208,13 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
           {landing}
           {refreshStrip}
           <div className="min-h-0 flex-1">
-            <DiffPlaceholder message="The agent is working — no file changes yet this turn." />
+            <DiffPlaceholder
+              message={
+                idle
+                  ? "No uncommitted changes in this session's worktree."
+                  : "The agent is working — no file changes yet this turn."
+              }
+            />
           </div>
         </div>
       </>
@@ -215,7 +231,9 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
         {refreshStrip}
         <header className="flex items-center gap-2 border-b px-4 py-3 text-xs">
           <span className="font-medium">Working changes</span>
-          <span className="text-muted-foreground">· uncommitted this turn</span>
+          <span className="text-muted-foreground">
+            {idle ? "· uncommitted" : "· uncommitted this turn"}
+          </span>
           <span className="flex-1" />
           <span className="text-muted-foreground">
             {entries.length} file{entries.length === 1 ? "" : "s"}
@@ -270,7 +288,8 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
                     <WorktreeFileDiffSlot
                       repoPath={repoPath}
                       path={view.file}
-                      untracked={isUntracked(view.file)}
+                      entry={entries.find((e) => e.path === view.file)}
+                      paused={paused}
                       reportRead={diffSlots.reportRead}
                     />
                   ) : (
@@ -290,20 +309,36 @@ export function WorktreeChangesView({ repoPath }: { repoPath: string }) {
 function WorktreeFileDiffSlot({
   repoPath,
   path,
-  untracked,
+  entry,
+  paused,
   reportRead,
 }: {
   repoPath: string;
   path: string;
-  untracked: boolean;
+  /** The file's row; undefined once a poll dropped it under a held slot. */
+  entry: FileEntry | undefined;
+  paused: boolean;
   reportRead: (read: SlotRead) => void;
 }) {
-  // Show the unstaged (HEAD → working tree) diff; the agent doesn't stage. Its own
-  // polling query (not the shared `useFileDiff`) so the diff keeps refreshing as the
-  // agent re-edits the SAME file — the shared key has no content hash, so it would
-  // otherwise serve a stale cached diff for the whole turn.
+  const untracked = entry?.unstaged === "untracked";
+  // A staged edit is invisible to the index → working tree read, so that file is
+  // read from HEAD. Except beside an untracked record (deleted from the index, back
+  // on disk): there a HEAD read shows only the deletion.
+  const staged = untracked ? null : (entry?.staged ?? null);
+  const fromHead = staged !== null;
+  const headDiff = useSessionFileDiff(
+    repoPath,
+    path,
+    "HEAD",
+    fromHead && !paused,
+    true,
+  );
+  // Otherwise the unstaged (index → working tree) diff, on its own polling query (not
+  // the shared `useFileDiff`) so it keeps refreshing as the agent re-edits the SAME
+  // file: the shared key has no content hash, so it would serve a stale cached diff
+  // for the whole turn.
   const hide = useHideWhitespace();
-  const diff = useQuery({
+  const worktreeDiff = useQuery({
     queryKey: [
       "session-worktree-diff",
       repoPath,
@@ -315,19 +350,23 @@ function WorktreeFileDiffSlot({
       readViewDiff(hide, (iw) =>
         gitDiffFile(repoPath, path, false, untracked, iw),
       ),
+    enabled: !fromHead && !paused,
     refetchInterval: 1500,
     networkMode: "always",
   });
+  const diff = fromHead ? headDiff : worktreeDiff;
   useSlotRead(reportRead, diff);
+  // The old side the text was read against; none for a file it doesn't have.
+  let oldRev: string | undefined = ":0";
+  if (untracked || staged === "added") oldRev = undefined;
+  else if (fromHead) oldRev = "HEAD";
   return (
     <DiffSurface
       filePath={path}
       diff={diff}
       repoPath={repoPath}
       imageRevs={{ old: "HEAD", new: null }}
-      contentRevs={
-        untracked ? { newRev: null } : { oldRev: ":0", newRev: null }
-      }
+      contentRevs={{ oldRev, newRev: null }}
     />
   );
 }

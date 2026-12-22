@@ -365,6 +365,35 @@ describe("plan store: notices and the stored conversation id", () => {
     expect(find("a")?.draft).not.toBeNull();
   });
 
+  it("(11a) each turn's own cost adds to the conversation's; a restart starts over", async () => {
+    usePlanStore.setState({ runs: [plan("a")] });
+    const turn = async (costUsd: number | null) => {
+      const t = await startTurn("a");
+      t.emit({ kind: "done", text: BODY, costUsd, isError: false });
+      await t.finish();
+      return find("a")?.costUsd;
+    };
+    expect(await turn(null)).toBeNull();
+    expect(await turn(0.8)).toBe(0.8);
+    expect(await turn(null)).toBe(0.8);
+    expect(await turn(0.1)).toBeCloseTo(0.9, 10);
+    usePlanStore.getState().refine("a", [{ question: "Q", answer: "A" }]);
+    await vi.waitFor(() => expect(runs).toHaveLength(5));
+    // The spend so far stays shown while the next turn runs.
+    expect(find("a")?.costUsd).toBeCloseTo(0.9, 10);
+    runs[4].emit({ kind: "done", text: BODY, costUsd: 0.05, isError: false });
+    runs[4].settle();
+    await vi.waitFor(() => expect(find("a")?.generating).toBe(false));
+    expect(find("a")?.costUsd).toBeCloseTo(0.95, 10);
+    usePlanStore.getState().restart("a");
+    await vi.waitFor(() => expect(runs).toHaveLength(6));
+    expect(find("a")?.costUsd).toBeNull();
+    runs[5].emit({ kind: "done", text: BODY, costUsd: 0.2, isError: false });
+    runs[5].settle();
+    await vi.waitFor(() => expect(find("a")?.generating).toBe(false));
+    expect(find("a")?.costUsd).toBe(0.2);
+  });
+
   it("(12) a run removed and re-added under its id refuses the old turn", async () => {
     usePlanStore.setState({ runs: [plan("a")] });
     const a = await startTurn("a");
