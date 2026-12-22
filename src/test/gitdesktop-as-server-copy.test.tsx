@@ -1,10 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { toast } from "sonner";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { GitDesktopAsServer } from "@/features/settings/mcp/GitDesktopAsServer";
 import { copyText } from "@/lib/clipboard";
 import {
+  mcpLauncherPath,
   pathLauncherInstall,
   pathLauncherRemove,
   pathLauncherStatus,
@@ -39,10 +41,10 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function openDisclosure(user: ReturnType<typeof userEvent.setup>) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
+async function openDisclosure(
+  user: ReturnType<typeof userEvent.setup>,
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
   render(
     <QueryClientProvider client={client}>
       <GitDesktopAsServer repoPath="C:/repo" />
@@ -97,6 +99,31 @@ describe("GitDesktopAsServer Copy", () => {
     expect(screen.queryByRole("button", { name: /Copied/ })).not.toBeNull();
     await advance(900);
     expect(screen.queryByRole("button", { name: /Copied/ })).toBeNull();
+  });
+
+  it("reopened, waits for the path again and never copies one that is gone", async () => {
+    let gone!: (e: Error) => void;
+    vi.mocked(copyText).mockResolvedValue(true);
+    const user = await pressCopy();
+    expect(copyText).toHaveBeenCalledTimes(1);
+    vi.mocked(mcpLauncherPath).mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        gone = reject;
+      }),
+    );
+    const disclosure = screen.getByRole("button", {
+      name: /Use GitDesktop as an MCP server/,
+    });
+    await user.click(disclosure);
+    await user.click(disclosure);
+    const copy = () => screen.getByRole("button", { name: /^Cop(y|ied)$/ });
+    await user.click(copy());
+    expect(copy(), "asking").toHaveAttribute("aria-disabled", "true");
+    await act(async () => gone(new Error("the AppImage is gone")));
+    expect(await screen.findAllByText(/the AppImage is gone/)).not.toEqual([]);
+    await user.click(copy());
+    expect(copy(), "gone").toHaveAttribute("aria-disabled", "true");
+    expect(copyText).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -165,5 +192,52 @@ describe("GitDesktopAsServer command-line launcher", () => {
     });
     expect(screen.getByRole("button", { name: "Add to PATH" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+  });
+
+  it("an Add that answers after a Remove started later changes and says nothing", async () => {
+    const KEY = ["path-launcher-status"];
+    const status = (installed: boolean, note: string | null = null) => ({
+      onPath: installed,
+      managed: installed,
+      target: "C:/launcher",
+      warning: null,
+      note,
+    });
+    const said = vi.spyOn(toast, "success").mockReturnValue(0);
+    let answerAdd!: (answer: ReturnType<typeof status>) => void;
+    vi.mocked(pathLauncherInstall).mockReturnValueOnce(
+      new Promise((resolve) => {
+        answerAdd = resolve;
+      }),
+    );
+    vi.mocked(pathLauncherRemove).mockResolvedValueOnce(
+      status(false, "Removed."),
+    );
+    vi.mocked(pathLauncherStatus)
+      .mockResolvedValueOnce(status(false))
+      .mockResolvedValueOnce(status(true));
+    try {
+      const user = userEvent.setup();
+      const client = await openDisclosure(user);
+      await user.click(
+        await screen.findByRole("button", { name: "Add to PATH" }),
+      );
+      cleanup();
+      client.setQueryData(KEY, status(true));
+      await openDisclosure(user, client);
+      await user.click(await screen.findByRole("button", { name: "Remove" }));
+      await screen.findByRole("button", { name: "Add to PATH" });
+
+      await act(async () => {
+        answerAdd(status(true, "Added."));
+        // A task later, all that its answer set off has run.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(client.getQueryData(KEY)).toEqual(status(false));
+      expect(screen.getByRole("button", { name: "Add to PATH" })).toBeTruthy();
+      expect(said.mock.calls).toEqual([["Removed."]]);
+    } finally {
+      said.mockRestore();
+    }
   });
 });

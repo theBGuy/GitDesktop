@@ -196,10 +196,10 @@ fn is_a_process_serial_number(option: &[u8]) -> bool {
     })
 }
 
-/// `source` as the clone form will submit it: JavaScript's `trim` also takes a byte-order
-/// mark off. U+0085, which only Rust counts as whitespace, is refused as a control character.
+/// `source` as the clone form will submit it: JavaScript's `trim` takes a byte-order mark
+/// off and keeps U+0085, the reverse of Rust's.
 fn as_submitted(source: &str) -> &str {
-    source.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+    source.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 
 fn read_address(source: &OsStr) -> Launch {
@@ -243,7 +243,7 @@ pub fn resolve(parsed: &Parsed, caller_dir: Option<&Path>) -> Result<Resolved, S
         }
         Launch::Clone { source } => {
             let base = base.ok_or(NO_BASE)?;
-            let terminal_dir = unicode(base)?;
+            let terminal_dir = kept_by_the_form(unicode(base)?)?;
             let source = mended(source);
             // Windows' `C:repo` depends on a current folder, and git would read it from
             // the folder being cloned into, which the user can still change. Trimmed only
@@ -252,7 +252,10 @@ pub fn resolve(parsed: &Parsed, caller_dir: Option<&Path>) -> Result<Resolved, S
                 return Err(NO_BASE.to_owned());
             }
             let source = match local_source(base, &source, Path::try_exists) {
-                Some(path) => unicode(&path)?,
+                Some(path) => kept_by_the_form(unicode(&path)?)?,
+                None if loses_a_space(&source) && names_a_full_path(&source) => {
+                    kept_by_the_form(source)?
+                }
                 None => source,
             };
             Ok(Resolved::Clone {
@@ -327,9 +330,8 @@ fn local_source(
     if Path::new(source).is_absolute() {
         return None;
     }
-    // Git's own suffixes, in step with `expand_clone_shorthand` (git/repo.rs).
-    let found = ["", ".git", ".bundle"].into_iter().any(|suffix| {
-        exists(&base.join(format!("{source}{suffix}"))).unwrap_or_else(|e| {
+    let found = as_git_looks(source).any(|name| {
+        exists(&base.join(name)).unwrap_or_else(|e| {
             // A folder that can't be read must not turn an address into a path.
             !names_nothing(&e) && !source.contains(':')
         })
@@ -339,6 +341,41 @@ fn local_source(
     } else {
         None
     }
+}
+
+/// The names git tries for a local `source`, in step with `expand_clone_shorthand`
+/// (git/repo.rs).
+fn as_git_looks(source: &str) -> impl Iterator<Item = String> + '_ {
+    ["", ".git", ".bundle"]
+        .into_iter()
+        .map(move |suffix| format!("{source}{suffix}"))
+}
+
+/// Whether `source` is a full path that names something exactly as it is written. A read
+/// that fails for another reason than "nothing there" counts as something.
+fn names_a_full_path(source: &str) -> bool {
+    Path::new(source).is_absolute()
+        && as_git_looks(source).any(|name| {
+            Path::new(&name)
+                .try_exists()
+                .unwrap_or_else(|e| !names_nothing(&e))
+        })
+}
+
+/// Whether the clone form would make another path of `path`: it trims both of its fields.
+/// A name can't end in a space on Windows, which reads such a path as the one without.
+fn loses_a_space(path: &str) -> bool {
+    !cfg!(windows) && as_submitted(path) != path
+}
+
+fn kept_by_the_form(path: String) -> Result<String, String> {
+    if loses_a_space(&path) {
+        return Err(format!(
+            "The name of {} ends in a space, so GitDesktop can't clone from here.",
+            shown(&path)
+        ));
+    }
+    Ok(path)
 }
 
 /// Whether a failed read means nothing has that name. Windows answers the `:` of an
@@ -940,6 +977,164 @@ mod tests {
         // One letter and a colon is a drive only on Windows.
         #[cfg(not(windows))]
         assert_eq!(source_of("C:lib"), "C:lib");
+    }
+
+    #[cfg(unix)]
+    fn refused_for_its_space(path: impl AsRef<Path>) -> Result<Resolved, String> {
+        Err(format!(
+            "The name of {} ends in a space, so GitDesktop can't clone from here.",
+            text(path)
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clone_from_a_folder_whose_name_ends_in_a_space_is_refused() {
+        let dir = temp();
+        let spaced = dir.path().join("work ");
+        std::fs::create_dir_all(spaced.join("lib")).unwrap();
+        for source in ["o/r", "https://github.com/o/r", "lib", &text(dir.path())] {
+            assert_eq!(
+                resolve_words(&["clone", source], Some(&spaced)),
+                refused_for_its_space(&spaced),
+                "{source}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_clone_source_whose_name_ends_in_a_space_is_refused() {
+        let dir = temp();
+        for name in ["repo ", "bare .git", "nbsp\u{a0}"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        // Following it fails, and not because nothing is there.
+        std::os::unix::fs::symlink("loop ", dir.path().join("loop ")).unwrap();
+        for name in ["repo ", "bare ", "nbsp\u{a0}", "loop "] {
+            let full = dir.path().join(name);
+            for source in [name, &text(&full)] {
+                assert_eq!(
+                    resolve_words(&["clone", source], Some(dir.path())),
+                    refused_for_its_space(&full),
+                    "{source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_path_with_a_stray_space_that_names_nothing_still_goes_to_the_form() {
+        let dir = temp();
+        std::fs::create_dir(dir.path().join("repo")).unwrap();
+        for name in ["repo ", "none "] {
+            let source = text(dir.path().join(name));
+            assert_eq!(
+                resolve_words(&["clone", &source], Some(dir.path())),
+                Ok(Resolved::Clone {
+                    source: source.clone(),
+                    terminal_dir: text(dir.path()),
+                }),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_address_with_spaces_around_it_still_goes_to_the_form() {
+        let dir = temp();
+        for source in [
+            " https://github.com/o/r ",
+            "git@github.com:o/r.git ",
+            " o/r ",
+        ] {
+            assert_eq!(
+                resolve_words(&["clone", source], Some(dir.path())),
+                Ok(Resolved::Clone {
+                    source: source.into(),
+                    terminal_dir: text(dir.path()),
+                }),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_name_ends_in_a_space_still_opens() {
+        let dir = temp();
+        let spaced = dir.path().join("work ");
+        std::fs::create_dir(&spaced).unwrap();
+        for (words, caller) in [
+            (&["open"][..], spaced.as_path()),
+            (&["open", "work "], dir.path()),
+        ] {
+            assert_eq!(
+                resolve_words(words, Some(caller)),
+                Ok(Resolved::Open {
+                    path: text(&spaced),
+                    terminal_dir: text(caller),
+                }),
+                "{words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_whose_name_starts_with_a_space_still_clones() {
+        let dir = temp();
+        let led = dir.path().join(" led");
+        std::fs::create_dir_all(led.join(" lib")).unwrap();
+        for source in [" lib".to_owned(), text(led.join(" lib"))] {
+            assert_eq!(
+                resolve_words(&["clone", &source], Some(&led)),
+                Ok(Resolved::Clone {
+                    source: text(led.join(" lib")),
+                    terminal_dir: text(&led),
+                }),
+                "{source:?}"
+            );
+        }
+    }
+
+    /// Rust counts U+0085 as whitespace and the form's trim doesn't, so the name survives.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_name_ends_in_a_character_the_form_keeps_still_clones() {
+        let dir = temp();
+        let kept = dir.path().join("work\u{85}");
+        std::fs::create_dir(&kept).unwrap();
+        assert_eq!(
+            resolve_words(&["clone", "o/r"], Some(&kept)),
+            Ok(Resolved::Clone {
+                source: "o/r".to_owned(),
+                terminal_dir: text(&kept),
+            })
+        );
+    }
+
+    /// Windows itself reads a path without the space at its end.
+    #[cfg(windows)]
+    #[test]
+    fn a_space_at_the_end_never_refuses_a_clone() {
+        let dir = temp();
+        let lib = dir.path().join("lib");
+        std::fs::create_dir(&lib).unwrap();
+        let spaced = format!("{} ", text(&lib));
+        let cloned = |source: &str, caller: &str| match resolve_words(
+            &["clone", source],
+            Some(Path::new(caller)),
+        ) {
+            Ok(Resolved::Clone {
+                source,
+                terminal_dir,
+            }) => (source, terminal_dir),
+            other => panic!("{source:?} from {caller:?}: {other:?}"),
+        };
+        let caller = text(dir.path());
+        assert_eq!(cloned("lib ", &caller), (text(&lib), caller.clone()));
+        assert_eq!(cloned(&spaced, &caller), (spaced.clone(), caller));
+        assert_eq!(cloned("o/r", &spaced), ("o/r".into(), spaced.clone()));
     }
 
     #[test]

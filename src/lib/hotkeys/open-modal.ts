@@ -67,7 +67,9 @@ export function fromOtherModal(
 }
 
 /** Whether any modal dialog, sheet or drawer is open and on screen. Read from
- *  the DOM, never focus, so focus on <body> under a dialog still counts. */
-export function anyOpenModal(): boolean {
-  return hasOpenModal(document, isRendered);
+ *  the DOM, never focus, so focus on <body> under a dialog still counts.
+ *  `except` is one popup element to leave out, for a caller asking about every
+ *  dialog but its own. */
+export function anyOpenModal(except: Element | null = null): boolean {
+  return hasOpenModal(document, (el) => el !== except && isRendered(el));
 }

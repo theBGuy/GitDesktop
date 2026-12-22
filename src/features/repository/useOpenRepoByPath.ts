@@ -196,12 +196,13 @@ export function useOpenRecordedRepo() {
 /**
  * Opens what a finished clone or create made, unless a newer request took over
  * or another dialog is open: then the repository is only recorded, and a toast
- * names it and offers Open. Any open dialog counts, because the switch can close
- * it or change the repository under it. `noNewerOpen` is a
- * {@link repoOpenOrderWatermark} taken before the caller's first await;
- * `ownDialogUp` answers whether the dialog this run was started from is on screen
- * now. Both dialog checks run again when the switch is requested, since a dialog
- * can open during the recents write and the warm-up.
+ * names it and offers Open. Any open dialog but the run's own counts, one stacked
+ * over that own dialog included, because the switch can close it or change the
+ * repository under it. `noNewerOpen` is a {@link repoOpenOrderWatermark} taken
+ * before the caller's first await; `ownDialog` answers the popup element of the
+ * dialog this run was started from while the run still owns it, else null. The
+ * dialog check runs again when the switch is requested, since a dialog can open
+ * during the recents write and the warm-up.
  * Resolves whether the switch was requested.
  */
 export async function openFinishedRepo(
@@ -210,14 +211,14 @@ export async function openFinishedRepo(
   {
     verb,
     noNewerOpen,
-    ownDialogUp,
+    ownDialog,
   }: {
     verb: "Cloned" | "Created";
     noNewerOpen: () => boolean;
-    ownDialogUp: () => boolean;
+    ownDialog: () => Element | null;
   },
 ): Promise<boolean> {
-  const noOtherDialog = () => ownDialogUp() || !anyOpenModal();
+  const noOtherDialog = () => !anyOpenModal(ownDialog());
   let opened = false;
   // Yielding claims nothing: a claim would retire the newer open.
   if (!noNewerOpen() || !noOtherDialog()) await openRecorded(info, () => false);

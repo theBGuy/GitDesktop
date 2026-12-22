@@ -487,7 +487,8 @@ pub(crate) async fn clone_repo_core(
             AppError::InvalidArgument("could not infer directory from URL".into())
         })?,
     };
-    if dir_name.starts_with('-') || dir_name.contains(['/', '\\']) {
+    // A leading dash is fine: the name goes behind `--`.
+    if dir_name.contains(['/', '\\']) {
         return Err(AppError::InvalidArgument("invalid directory name".into()));
     }
     let mut args: Vec<&str> = Vec::new();
@@ -1268,6 +1269,51 @@ mod clone_dir_tests {
     #[tokio::test]
     async fn clones_a_relative_bare_repository_without_the_git_suffix() {
         assert_local_clone(&["init", "--bare", "a--b/name.git"]).await;
+    }
+
+    #[tokio::test]
+    async fn clones_a_repository_whose_name_starts_with_a_dash() {
+        let parent = tempfile::Builder::new()
+            .prefix("gd-clone-")
+            .tempdir()
+            .unwrap();
+        let from = parent.path().join("from").join("-r");
+        std::fs::create_dir_all(&from).unwrap();
+        let text = |path: &std::path::Path| path.to_str().unwrap().to_owned();
+        run_git(Some(&text(&from)), &["init"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        for (folder, recurse_submodules) in [("plain", false), ("recursed", true)] {
+            let to = parent.path().join(folder);
+            std::fs::create_dir(&to).unwrap();
+            let cloned = clone_repo(text(&from), text(&to), None, recurse_submodules)
+                .await
+                .unwrap();
+            assert_eq!(cloned, text(&to.join("-r")));
+            assert!(to.join("-r").join(".git").is_dir());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_that_reads_as_an_option_and_a_name_with_a_separator_are_refused() {
+        let parent = tempfile::Builder::new()
+            .prefix("gd-clone-")
+            .tempdir()
+            .unwrap();
+        let refusal = |url: &str, name: &str| {
+            let root = parent.path().to_string_lossy().into_owned();
+            let cloning = clone_repo(url.into(), root, Some(name.into()), false);
+            async move { cloning.await.unwrap_err().to_string() }
+        };
+        let address = refusal("--upload-pack=x", "copy").await;
+        assert_eq!(address, "invalid argument: invalid clone URL");
+        for name in ["-a/b", r"-a\b", "../b"] {
+            assert_eq!(
+                refusal("https://gd-none.invalid/r", name).await,
+                "invalid argument: invalid directory name",
+                "{name}"
+            );
+        }
     }
 
     #[test]

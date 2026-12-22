@@ -105,15 +105,21 @@ fn current_exe() -> AppResult<PathBuf> {
     std::env::current_exe().map_err(AppError::Io)
 }
 
+const NO_IMAGE_FILE: &str = "GitDesktop can't find the AppImage file it started from. Open GitDesktop from that file's new place, then try again.";
+
 /// The program an MCP client or link starts when there is no managed copy: the AppImage
 /// file when its runtime started this process, whose own files go away with the app, else
-/// `current_exe()`, also in an image unpacked by hand.
+/// `current_exe()`, also in an image unpacked by hand. A runtime's mount without a usable
+/// `$APPIMAGE` is an error, since no path in it lasts.
 pub(crate) fn unmanaged_program() -> AppResult<PathBuf> {
-    Ok(unmanaged_program_from(AppImage::current(), current_exe()?))
+    unmanaged_program_from(AppImage::current(), current_exe()?)
 }
 
-fn unmanaged_program_from(image: Option<AppImage>, exe: PathBuf) -> PathBuf {
-    image.and_then(|image| image.file).unwrap_or(exe)
+fn unmanaged_program_from(image: Option<AppImage>, exe: PathBuf) -> AppResult<PathBuf> {
+    match image {
+        Some(image) if image.lost_its_file() => Err(AppError::Command(NO_IMAGE_FILE.to_owned())),
+        image => Ok(image.and_then(|image| image.file).unwrap_or(exe)),
+    }
 }
 
 /// The resolved launcher path WITHOUT ensuring/creating the managed copy — for
@@ -192,8 +198,27 @@ fn unique_sibling(base: &Path, suffix: &str) -> PathBuf {
     ))
 }
 
-/// Best-effort sweep of `.*.tmp` / `.*.old` strays a prior crash left in `dir`.
-/// Mirrors `fsops::sweep_stale_temps`: advisory, all errors ignored.
+/// Whether `name` is one [`unique_sibling`] or `fsops::atomic_write` gives a file of ours:
+/// `.gitdesktop….<pid>.<uuid>.tmp` or `.old`. The folder can be a user's own
+/// (`GD_MCP_LAUNCHER_DIR`), so any other name is someone else's file.
+fn is_our_stray(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let mut parts = rest.rsplitn(4, '.');
+    let (Some(suffix), Some(id), Some(pid), Some(stem)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    // The parser takes other spellings of a UUID too; only the hyphenated one is this long.
+    let is_uuid = id.len() == 36 && uuid::Uuid::try_parse(id).is_ok();
+    let is_pid = !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit());
+    matches!(suffix, "tmp" | "old") && is_uuid && is_pid && stem.starts_with("gitdesktop")
+}
+
+/// Best-effort sweep of the temp and moved-aside files a prior crash of ours left in
+/// `dir`. Mirrors `fsops::sweep_stale_temps`: advisory, all errors ignored.
 pub(crate) fn sweep_strays(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -203,7 +228,7 @@ pub(crate) fn sweep_strays(dir: &Path) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name.starts_with('.') && (name.ends_with(".tmp") || name.ends_with(".old")) {
+        if is_our_stray(name) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -434,13 +459,77 @@ mod tests {
                 AppImage::from_parts(Some(appdir.into()), appimage.map(|file| file.into()), &exe);
             unmanaged_program_from(image, exe.clone())
         };
-        assert_eq!(program(&mount, Some(&file)), file);
-        assert_eq!(program(&mount, None), exe);
-        assert_eq!(program(&mount, Some(Path::new("GitDesktop.AppImage"))), exe);
-        assert_eq!(program(&mount, Some(&dir.join("gone.AppImage"))), exe);
+        assert_eq!(program(&mount, Some(&file)).unwrap(), file);
+        // The path inside the mount stops working when the app quits.
+        for appimage in [
+            None,
+            Some(Path::new("GitDesktop.AppImage")),
+            Some(&dir.join("gone.AppImage")),
+        ] {
+            assert_eq!(
+                program(&mount, appimage).unwrap_err().to_string(),
+                "GitDesktop can't find the AppImage file it started from. Open GitDesktop from that file's new place, then try again.",
+                "{appimage:?}"
+            );
+        }
         // Another AppImage's variables, inherited from its shell.
-        assert_eq!(program(&dir.join("other"), Some(&file)), exe);
-        assert_eq!(unmanaged_program_from(None, exe.clone()), exe);
+        assert_eq!(program(&dir.join("other"), Some(&file)).unwrap(), exe);
+        assert_eq!(unmanaged_program_from(None, exe.clone()).unwrap(), exe);
+
+        // Unpacked by hand, the program stays where it is.
+        let hand = dir.join("squashfs-root");
+        let exe = hand.join("usr").join("gitdesktop");
+        for appimage in [None, Some(file.clone().into_os_string())] {
+            let image = AppImage::from_parts(Some(hand.clone().into()), appimage, &exe);
+            assert!(image.is_some());
+            assert_eq!(unmanaged_program_from(image, exe.clone()).unwrap(), exe);
+        }
+    }
+
+    #[test]
+    fn a_sweep_takes_only_what_our_own_writers_leave() {
+        let (_guard, dir) = scratch_dir("sweep");
+        let launcher = dir.join(LAUNCHER_FILE);
+        let command = dir.join("gitdesktop.exe");
+        let record = dir.join(crate::launch_args::RECORD_FILE);
+        let ours = [
+            unique_sibling(&launcher, "tmp"),
+            unique_sibling(&launcher, "old"),
+            unique_sibling(&marker_path(&launcher), "tmp"),
+            unique_sibling(&command, "tmp"),
+            unique_sibling(&command, "old"),
+            unique_sibling(&marker_path(&command), "tmp"),
+            unique_sibling(&record, "tmp"),
+        ];
+        let id = uuid::Uuid::new_v4();
+        let kept = [
+            ".backup.old".to_owned(),
+            ".notes.tmp".into(),
+            ".gitdesktop.old".into(),
+            ".gitdesktop.exe.12.not-a-uuid.tmp".into(),
+            // As long as a UUID, and one spelled without its hyphens.
+            format!(".gitdesktop.exe.12.{}.tmp", "z".repeat(36)),
+            format!(".gitdesktop.exe.12.{}.tmp", id.simple()),
+            format!(".gitdesktop.exe.x1.{id}.tmp"),
+            format!(".gitdesktop.exe..{id}.tmp"),
+            format!(".gitdesktop.exe.12.{id}.bak"),
+            format!(".notes.12.{id}.tmp"),
+            format!("gitdesktop.exe.12.{id}.tmp"),
+            "gitdesktop.exe".into(),
+        ];
+        for file in &ours {
+            std::fs::write(file, "").unwrap();
+        }
+        for name in &kept {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        sweep_strays(&dir);
+        for file in &ours {
+            assert!(!file.exists(), "left behind: {}", file.display());
+        }
+        for name in &kept {
+            assert!(dir.join(name).exists(), "taken: {name}");
+        }
     }
 
     #[test]

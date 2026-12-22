@@ -101,9 +101,9 @@ const REMOVED: TerminalCommandStatus = {
   note: "Removed the gitdesktop command.",
 };
 const ADD_LINE =
-  "Adds a command for your terminal: gitdesktop open opens the repository in the current folder, and gitdesktop clone with an address clones one.";
+  "Adds a command for your terminal: gitdesktop open opens the repository in the current folder, and gitdesktop clone with an address opens the Clone dialog filled in.";
 const USAGE_LINE =
-  "Run gitdesktop open in a repository's folder to open it here, or gitdesktop clone with an address to clone one.";
+  "Run gitdesktop open in a repository's folder to open it here, or gitdesktop clone with an address to open the Clone dialog filled in.";
 const ON_PATH = "gitdesktop is on your PATH";
 const INSTALLED = "The gitdesktop command is installed";
 const SHADOWED = "A new terminal runs a different gitdesktop:";
@@ -160,10 +160,16 @@ const button = (name: RegExp) => screen.getByRole("button", { name });
 /** A promise settled by hand, for an action or a read held mid-flight. */
 function held() {
   let land: (s: TerminalCommandStatus) => void = () => undefined;
-  const promise = new Promise<TerminalCommandStatus>((resolve) => {
+  let fail: (e: Error) => void = () => undefined;
+  const promise = new Promise<TerminalCommandStatus>((resolve, reject) => {
     land = resolve;
+    fail = reject;
   });
-  return { promise, land: (s: TerminalCommandStatus) => land(s) };
+  return {
+    promise,
+    land: (s: TerminalCommandStatus) => land(s),
+    fail: (e: Error) => fail(e),
+  };
 }
 
 describe("the row's states", () => {
@@ -255,9 +261,27 @@ describe("the row's states", () => {
     expect(text.startsWith(USAGE_LINE + INSTALLED + SHADOWED)).toBe(true);
   });
 
-  it("reopened, says it is checking only over an installed command off the PATH", async () => {
+  it("packaged names the command that shadows ours, and has no button", async () => {
+    const path = "/home/me/.local/bin/gitdesktop";
+    await mountWith({ ...PACKAGED, shadowedBy: path });
+    const text = lines().textContent ?? "";
+    expect(
+      text.startsWith(`${USAGE_LINE}Comes with your Linux package${SHADOWED}`),
+    ).toBe(true);
+    expect(within(lines()).getByText(path)).toBeInTheDocument();
+    expect(buttons()).toEqual([]);
+  });
+
+  it("reopened, says it is checking only over an installed command off the PATH or shadowed", async () => {
     for (const { status, checking } of [
       { status: LINK_OFF_PATH, checking: true },
+      { status: { ...MANAGED, shadowedBy: "/opt/gitdesktop" }, checking: true },
+      {
+        status: { ...PACKAGED, shadowedBy: "/opt/gitdesktop" },
+        checking: true,
+      },
+      { status: { ...ABSENT, shadowedBy: "/opt/gitdesktop" }, checking: false },
+      { status: PACKAGED, checking: false },
       { status: MANAGED, checking: false },
       { status: { ...MANAGED, onPath: null }, checking: false },
       { status: ABSENT, checking: false },
@@ -268,7 +292,7 @@ describe("the row's states", () => {
       const again = held();
       read.mockReturnValue(again.promise);
       const second = mount();
-      const label = `${status.state}, onPath ${status.onPath}`;
+      const label = `${status.state}, onPath ${status.onPath}, shadowed by ${status.shadowedBy}`;
       expect(client.isFetching(), label).toBe(1);
       expect(screen.queryAllByText("Checking…"), label).toHaveLength(
         checking ? 1 : 0,
@@ -468,6 +492,45 @@ describe("Add and Remove", () => {
       await mountWith(from);
       await user.click(button(label));
       expect(action).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([
+    { how: "resolves", errors: [] },
+    // Nothing else tells the user that the Add they pressed didn't work.
+    {
+      how: "fails",
+      errors: ["Couldn't add gitdesktop to your PATH. access denied"],
+    },
+  ])(
+    "an Add that $how after a Remove started later leaves the row alone",
+    async ({ how, errors }) => {
+      const user = userEvent.setup();
+      const adding = held();
+      install.mockReturnValue(adding.promise);
+      const view = await mountWith(ABSENT);
+      await user.click(button(/Add to PATH/));
+      view.unmount();
+      client.setQueryData(["terminal-command-status"], MANAGED);
+      await mountWith(MANAGED);
+      await user.click(button(/Remove/));
+      await waitFor(() => expect(buttons()).toEqual(["Add to PATH"]));
+      await act(async () => {
+        if (how === "resolves") adding.land(ADDED);
+        else adding.fail(new Error("access denied"));
+        // A task later, all that the older one's answer set off has run.
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(vi.mocked(toast.success).mock.calls).toEqual([[REMOVED.note]]);
+      expect(vi.mocked(toast.error).mock.calls.map(([text]) => text)).toEqual(
+        errors,
+      );
+      expect(client.getQueryData(["terminal-command-status"])).toEqual({
+        ...REMOVED,
+        note: null,
+      });
+      expect(buttons()).toEqual(["Add to PATH"]);
+      expect(lines().textContent).toBe(ADD_LINE);
     },
   );
 

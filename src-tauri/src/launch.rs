@@ -356,6 +356,12 @@ impl AppImage {
                 .canonicalize()
                 .is_ok_and(|mount| path.starts_with(mount))
     }
+
+    /// Whether the runtime made the mount but the image file it came from can't be named.
+    /// Nothing outlives this process then: the mount goes away with it.
+    pub(crate) fn lost_its_file(&self) -> bool {
+        self.file.is_none() && made_by_the_runtime(&self.mount)
+    }
 }
 
 /// Whether an AppImage's runtime made `mount`: it mounts in `.mount_<name>` and unpacks into

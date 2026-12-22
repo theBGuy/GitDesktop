@@ -518,6 +518,7 @@ mod platform {
 #[cfg(unix)]
 mod platform {
     use super::*;
+    use crate::agent::executable_by_us;
     use crate::launch::{app_program, AppImage};
     use crate::path_launcher::platform::{
         create_link, is_live, owned_by_us, remove_link, user_bin_dir,
@@ -525,6 +526,7 @@ mod platform {
 
     const LINK_NAME: &str = "gitdesktop";
     /// Where a .deb or .rpm puts the app.
+    const PACKAGED_DIR: &str = "/usr/bin";
     pub(super) const PACKAGED: &str = "/usr/bin/gitdesktop";
 
     pub(super) const FROM_THE_PACKAGE: &str =
@@ -571,16 +573,21 @@ mod platform {
             })
         }
 
-        /// What a new terminal finds. The shell's PATH was captured once, so a folder missing
-        /// from it is looked for again: the user may have added it since. That starts a shell,
-        /// so only for an `installed` command: before that, nothing says our folder is off PATH.
-        fn look(&self, installed: bool) -> Option<Lookup> {
-            let look = |dirs: &[PathBuf]| look_up(dirs, &self.dir, program_in);
+        /// What a new terminal finds, our command being in `ours`. The shell's PATH was
+        /// captured once and the user may have edited it since, so an `installed` command,
+        /// a link or the package's, asks again whatever the first answer. That starts a
+        /// shell, so not before there is a command whose state it would tell.
+        fn look(&self, ours: &Path, installed: bool) -> Option<Lookup> {
+            let look = |dirs: &[PathBuf]| look_up(dirs, ours, program_in);
             let first = look(self.terminal_dirs.as_ref()?);
-            if first.on_path || !installed {
+            if !installed {
                 return Some(first);
             }
             Some((self.look_again)().map_or(first, |dirs| look(&dirs)))
+        }
+
+        fn shadowed_by(&self, seen: Option<Lookup>) -> Option<String> {
+            seen.and_then(|seen| shadow(seen.first.as_deref(), &self.program))
         }
 
         pub(super) fn link(&self) -> PathBuf {
@@ -617,11 +624,12 @@ mod platform {
 
         pub(super) fn status(&self) -> AppResult<TerminalCommandStatus> {
             if self.is_packaged() {
+                let seen = self.look(Path::new(PACKAGED_DIR), true);
                 return Ok(TerminalCommandStatus {
                     state: TerminalCommandState::Packaged,
                     target: PACKAGED.to_owned(),
-                    on_path: None,
-                    shadowed_by: None,
+                    on_path: seen.as_ref().map(|seen| seen.on_path),
+                    shadowed_by: self.shadowed_by(seen),
                     warning: None,
                     note: None,
                 });
@@ -631,7 +639,7 @@ mod platform {
             }
             let link = self.link();
             let managed = self.owns_link();
-            let seen = self.look(managed);
+            let seen = self.look(&self.dir, managed);
             let on_path = seen.as_ref().map(|seen| seen.on_path);
             let warning = if managed {
                 (on_path == Some(false)).then(|| {
@@ -663,7 +671,7 @@ mod platform {
                 },
                 target: link.to_string_lossy().into_owned(),
                 on_path,
-                shadowed_by: seen.and_then(|seen| shadow(seen.first.as_deref(), &self.program)),
+                shadowed_by: self.shadowed_by(seen),
                 warning,
                 note: None,
             })
@@ -725,11 +733,12 @@ mod platform {
             .collect()
     }
 
+    /// The `gitdesktop` a shell runs from `dir`: it passes over a file this user can't run.
     fn program_in(dir: &Path) -> Option<PathBuf> {
-        use std::os::unix::fs::PermissionsExt;
         let program = dir.join(LINK_NAME);
-        std::fs::metadata(&program)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        program
+            .to_str()
+            .is_some_and(executable_by_us)
             .then_some(program)
     }
 }
@@ -1061,13 +1070,16 @@ mod windows_tests {
         let p = place(r"Software\GitDesktopTest\TerminalRemove");
         p.setup.install().unwrap();
         assert_eq!(p.setup.user_env.path().unwrap(), text(&p.setup.dir));
-        std::fs::write(p.setup.dir.join("mine.txt"), "").unwrap();
+        for name in ["mine.txt", ".backup.old"] {
+            std::fs::write(p.setup.dir.join(name), "").unwrap();
+        }
         p.setup.remove().unwrap();
-        let left: Vec<_> = std::fs::read_dir(&p.setup.dir)
+        let mut left: Vec<_> = std::fs::read_dir(&p.setup.dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert_eq!(left, ["mine.txt"]);
+        left.sort_unstable();
+        assert_eq!(left, [".backup.old", "mine.txt"]);
         assert!(!p.key.exists());
         // Nothing installed: still fine, and still nothing left behind.
         p.setup.remove().unwrap();
@@ -1666,6 +1678,29 @@ mod unix_tests {
     }
 
     #[test]
+    fn a_link_that_cannot_be_followed_is_named_and_kept() {
+        let p = place();
+        // Too long for any file system: following it fails, and not with "nothing there".
+        let target = p.root.join("x".repeat(300)).join("gitdesktop");
+        p.link_to(&target);
+        let link = text(p.setup.link());
+        let status = p.setup.status().unwrap();
+        assert_eq!(status.state, TerminalCommandState::Absent);
+        assert_eq!(
+            status.warning,
+            Some(format!(
+                "{link} already points to {}. Delete it, then add the command to use this copy.",
+                target.display()
+            ))
+        );
+        assert_eq!(
+            message(p.setup.install()),
+            format!("{link} is symlinked to a different binary — remove it manually first.")
+        );
+        assert_eq!(std::fs::read_link(p.setup.link()).unwrap(), target);
+    }
+
+    #[test]
     fn a_real_file_in_the_links_place_is_named_whatever_the_path_holds() {
         let mut p = place();
         let link = p.setup.link();
@@ -1694,7 +1729,7 @@ mod unix_tests {
     }
 
     #[test]
-    fn a_folder_missing_from_the_captured_path_is_looked_for_again() {
+    fn an_installed_command_is_judged_by_the_path_the_shell_has_now() {
         use std::cell::Cell;
         use std::rc::Rc;
         let mut p = place();
@@ -1729,11 +1764,42 @@ mod unix_tests {
         );
         assert_eq!(
             read(Some(&elsewhere), Some(&elsewhere)),
-            (Some(false), off_path, 1)
+            (Some(false), off_path.clone(), 1)
         );
-        assert_eq!(read(Some(&bin), Some(&elsewhere)), (Some(true), None, 0));
+        assert_eq!(
+            read(Some(&bin), Some(&elsewhere)),
+            (Some(false), off_path, 1),
+            "the folder was taken off since"
+        );
+        assert_eq!(
+            read(Some(&bin), None),
+            (Some(true), None, 1),
+            "a good first answer stays"
+        );
         // The first look has only just failed.
         assert_eq!(read(None, Some(&bin)), (None, None, 0));
+    }
+
+    #[test]
+    fn a_gitdesktop_moved_out_of_the_way_is_no_longer_named() {
+        let mut p = place();
+        p.setup.install().unwrap();
+        let bin = p.setup.dir.clone();
+        let other = p.other_program("other");
+        let ahead = vec![other.parent().unwrap().to_path_buf(), bin.clone()];
+        p.setup.terminal_dirs = Some(ahead.clone());
+        for (again, shadowed_by) in [
+            (Some(ahead), Some(text(&other))),
+            (None, Some(text(&other))),
+            (Some(vec![bin]), None),
+        ] {
+            p.setup.look_again = Box::new(move || again.clone());
+            let status = p.setup.status().unwrap();
+            assert_eq!(
+                (status.on_path, status.shadowed_by),
+                (Some(true), shadowed_by)
+            );
+        }
     }
 
     #[test]
@@ -1812,6 +1878,26 @@ mod unix_tests {
     }
 
     #[test]
+    fn a_program_this_user_cannot_run_is_passed_over() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root may run a file with any execute bit, so this proves nothing there.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let mut p = place();
+        let (private, other) = (p.other_program("private"), p.other_program("other"));
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o011)).unwrap();
+        p.setup.install().unwrap();
+        let folder = |program: &Path| program.parent().unwrap().to_path_buf();
+        let bin = p.setup.dir.clone();
+        p.setup.terminal_dirs = Some(vec![folder(&private), bin.clone()]);
+        assert_eq!(p.setup.status().unwrap().shadowed_by, None);
+        p.setup.terminal_dirs = Some(vec![folder(&private), folder(&other), bin]);
+        assert_eq!(p.setup.status().unwrap().shadowed_by, Some(text(&other)));
+    }
+
+    #[test]
     fn a_new_terminal_never_looks_inside_the_appimage() {
         let p = place();
         let mount = p.root.join("mount");
@@ -1879,10 +1965,39 @@ mod unix_tests {
     fn a_linux_package_owns_the_command() {
         let mut p = place();
         p.setup.program = PACKAGED.into();
-        let status = p.setup.status().unwrap();
-        assert_eq!(status.state, TerminalCommandState::Packaged);
-        assert_eq!(status.target, "/usr/bin/gitdesktop");
-        assert_eq!(status.on_path, None, "nothing looked");
+        let other = p.other_program("other");
+        let ahead = other.parent().unwrap().to_path_buf();
+        let usr_bin = PathBuf::from("/usr/bin");
+        let mut seen = |first: Option<Vec<&PathBuf>>, second: Option<Vec<&PathBuf>>| {
+            let owned = |dirs: Vec<&PathBuf>| dirs.into_iter().cloned().collect::<Vec<_>>();
+            let second = second.map(owned);
+            p.setup.terminal_dirs = first.map(owned);
+            p.setup.look_again = Box::new(move || second.clone());
+            let status = p.setup.status().unwrap();
+            assert_eq!(status.state, TerminalCommandState::Packaged);
+            assert_eq!(status.target, "/usr/bin/gitdesktop");
+            assert_eq!((status.warning, status.note), (None, None));
+            (status.on_path, status.shadowed_by)
+        };
+        let named = Some(text(&other));
+        let first = Some(vec![&ahead, &usr_bin]);
+        assert_eq!(seen(first.clone(), None), (Some(true), named.clone()));
+        assert_eq!(
+            seen(Some(vec![&usr_bin, &ahead]), None),
+            (Some(true), None),
+            "behind the package's"
+        );
+        assert_eq!(seen(Some(vec![&ahead]), None), (Some(false), named));
+        assert_eq!(
+            seen(first, Some(vec![&usr_bin])),
+            (Some(true), None),
+            "the shell's PATH was edited since"
+        );
+        assert_eq!(
+            seen(None, Some(vec![&usr_bin])),
+            (None, None),
+            "an unknown PATH says nothing"
+        );
         assert_eq!(message(p.setup.install()), FROM_THE_PACKAGE);
         assert_eq!(message(p.setup.remove()), FROM_THE_PACKAGE);
         assert!(!p.setup.dir.exists());

@@ -67,6 +67,10 @@ function tierLabel(installedFlags: string[]): string {
 
 const PATH_STATUS_KEY = ["path-launcher-status"];
 
+// Module state: a launcher action outlives the panel it was pressed in, and only
+// the one started last may write its result or report a success.
+let launcherActionsStarted = 0;
+
 /** Bottom-of-section disclosure: the inverse of the rest of this panel. Instead of consuming
  *  MCP servers, expose GitDesktop's own git/forge tools to external clients, which run the
  *  managed `gitdesktop-mcp` launcher as a stdio server. Read-only by default; four opt-in
@@ -130,15 +134,16 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
   const [pathBusy, setPathBusy] = useState(false);
   // The command is the managed MCP launcher — an update-safe copy of the app that isn't
   // file-locked by the installed binary. Resolving it CREATES the copy, so only fetch once
-  // the disclosure is open; merely mounting Settings must not write it.
+  // the disclosure is open; merely mounting Settings must not write it. Each opening asks
+  // again, since an AppImage can be moved while the app runs.
   const {
     data: launcherPath,
     isPending: launcherPathPending,
+    isFetching: launcherPathFetching,
     error: launcherPathError,
   } = useQuery({
     queryKey: ["mcp-launcher-path"],
     queryFn: mcpLauncherPath,
-    staleTime: Number.POSITIVE_INFINITY,
     enabled: open,
     networkMode: "always",
   });
@@ -159,9 +164,10 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
   // No config embedding the absolute launcher path may be emitted until that path resolves —
   // writing a stale/absent path silently keeps locking the old binary. The global installs
   // always embed it, so they gate on this unconditionally.
-  const launcherDisabledReason = launcherPathPending
-    ? "Preparing the MCP launcher…"
-    : launcherErrorMessage;
+  const launcherDisabledReason =
+    launcherPathPending || launcherPathFetching
+      ? "Preparing the MCP launcher…"
+      : launcherErrorMessage;
   // In SHAREABLE mode `entry.command` is the constant `${GITDESKTOP_BIN:-gitdesktop-mcp}` —
   // independent of the local launcher, so a pending/failed ensure must not block the one path
   // that provably works. Only personal mode embeds the absolute path.
@@ -464,8 +470,11 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
   async function runLauncher(action: () => Promise<PathLauncherStatus>) {
     if (pathBusy) return;
     setPathBusy(true);
+    launcherActionsStarted += 1;
+    const order = launcherActionsStarted;
     try {
       const next = await action();
+      if (order !== launcherActionsStarted) return;
       // A status read that began before the write must not land over its result.
       await queryClient.cancelQueries({ queryKey: PATH_STATUS_KEY });
       queryClient.setQueryData<PathLauncherStatus>(PATH_STATUS_KEY, {

@@ -1063,8 +1063,8 @@ const SPAWN_INPUTS = {
 const COMMAND_FNS = [
   "capture_command",
   "kill_process_tree",
+  "login_shell_command",
   "run_capture_parts",
-  "run_login_shell",
   "stream_agent",
 ];
 /** The container argv builds, in file order (the probe's, then the run's): the

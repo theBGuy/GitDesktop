@@ -152,7 +152,10 @@ export function CloneRepoDialog({
         await openFinishedRepo(openRecorded, info, {
           verb: "Cloned",
           noNewerOpen,
-          ownDialogUp: () => openRef.current && createHold.holds(run.gen),
+          ownDialog: () =>
+            openRef.current && createHold.holds(run.gen)
+              ? popupRef.current
+              : null,
         });
         // Closes even when a newer request superseded the switch: the clone
         // landed either way. Only its own dialog, though: one opened since keeps

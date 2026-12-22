@@ -1,5 +1,5 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { useEffectEvent } from "react";
+import { useEffectEvent, useRef } from "react";
 import { toast } from "sonner";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { Button } from "@/components/ui/button";
@@ -55,6 +55,7 @@ export function CreateRepoDialog({
 }) {
   const openRecorded = useOpenRecordedRepo();
   const globalDefaultBranch = useGlobalDefaultBranch();
+  const popupRef = useRef<HTMLDivElement>(null);
   const openRef = useLatestRef(open);
 
   // The branch `git init` uses, from global git config; "main" when unset.
@@ -79,7 +80,10 @@ export function CreateRepoDialog({
         const opened = await openFinishedRepo(openRecorded, info, {
           verb: "Created",
           noNewerOpen,
-          ownDialogUp: () => openRef.current && createHold.holds(run.gen),
+          ownDialog: () =>
+            openRef.current && createHold.holds(run.gen)
+              ? popupRef.current
+              : null,
         });
         // Closes even when a newer request superseded the switch: the repository
         // exists either way. Only its own dialog, though: one opened since keeps
@@ -121,7 +125,7 @@ export function CreateRepoDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent ref={popupRef}>
         <form
           className="space-y-4"
           onKeyDown={ignoreHeldEnter}

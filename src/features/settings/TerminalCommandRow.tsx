@@ -78,7 +78,8 @@ function Typed({ children }: { children: ReactNode }) {
 const USAGE = (
   <Muted>
     Run <Typed>gitdesktop open</Typed> in a repository's folder to open it here,
-    or <Typed>gitdesktop clone</Typed> with an address to clone one.
+    or <Typed>gitdesktop clone</Typed> with an address to open the Clone dialog
+    filled in.
   </Muted>
 );
 
@@ -90,7 +91,7 @@ const STATE_COPY: Record<
     <Muted>
       Adds a command for your terminal: <Typed>gitdesktop open</Typed> opens the
       repository in the current folder, and <Typed>gitdesktop clone</Typed> with
-      an address clones one.
+      an address opens the Clone dialog filled in.
     </Muted>
   ),
   managed: ({ onPath, shadowedBy, warning }) => (
@@ -117,6 +118,10 @@ const STATE_COPY: Record<
   ),
 };
 
+// Module state: an action outlives the row it was pressed in, and only the one
+// started last may write its result or report a success.
+let actionsStarted = 0;
+
 /** Installs or removes the `gitdesktop` terminal command. It applies at once and
  *  never touches the settings draft, so the Save bar doesn't cover it. */
 export function TerminalCommandRow() {
@@ -135,11 +140,13 @@ export function TerminalCommandRow() {
     // A local probe: react-query's default "online" mode would park it offline.
     networkMode: "always",
   });
-  // A re-read shows only over the one answer the user may have just fixed (their
-  // shell profile): asking the shell again takes a moment.
+  // A re-read shows only over the answers the user may have just fixed (their
+  // PATH, or another gitdesktop on it): asking the shell again takes a moment.
   const checking =
     isPending ||
-    (isFetching && status?.state === "managed" && status.onPath === false);
+    (isFetching &&
+      (status?.state === "managed" || status?.state === "packaged") &&
+      (status.onPath === false || status.shadowedBy !== null));
   const [busy, setBusy] = useState<RowAction | null>(null);
   // `at` is the age of the status the failure was shown over: a newer status
   // retires the line.
@@ -191,15 +198,19 @@ export function TerminalCommandRow() {
     if (busy !== null) return;
     setBusy(next);
     setFailure(null);
+    actionsStarted += 1;
+    const order = actionsStarted;
     try {
       const { note, ...result } = await ACTIONS[next].run();
-      // A status read that began before the write must not land over its result.
-      await queryClient.cancelQueries({ queryKey: STATUS_KEY });
-      queryClient.setQueryData<TerminalCommandStatus>(STATUS_KEY, {
-        ...result,
-        note: null,
-      });
-      if (note) toast.success(note);
+      if (order === actionsStarted) {
+        // A status read that began before the write must not land over its result.
+        await queryClient.cancelQueries({ queryKey: STATUS_KEY });
+        queryClient.setQueryData<TerminalCommandStatus>(STATUS_KEY, {
+          ...result,
+          note: null,
+        });
+        if (note) toast.success(note);
+      }
     } catch (e) {
       const text = `${ACTIONS[next].failure} ${presentError(e).summary}`;
       // React clears the ref on unmount, and a line in a gone row shows nowhere.

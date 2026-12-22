@@ -95,6 +95,7 @@ export function ExploreCloneDialog({
 }) {
   const openRecorded = useOpenRecordedRepo();
   const settings = useSettings();
+  const popupRef = useRef<HTMLDivElement>(null);
   const targetRef = useLatestRef(target);
   // `targetRef` is written in render, so it still names the target after the
   // screen unmounts with this dialog open, when no dialog is up.
@@ -137,7 +138,10 @@ export function ExploreCloneDialog({
         await openFinishedRepo(openRecorded, info, {
           verb: "Cloned",
           noNewerOpen,
-          ownDialogUp: () => mountedRef.current && targetRef.current === target,
+          ownDialog: () =>
+            mountedRef.current && targetRef.current === target
+              ? popupRef.current
+              : null,
         });
         // Closes even when a newer request superseded the switch: the clone
         // landed either way. A dialog opened since for another target stays.
@@ -209,7 +213,11 @@ export function ExploreCloneDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg" finalFocus={finalFocus}>
+      <DialogContent
+        ref={popupRef}
+        className="sm:max-w-lg"
+        finalFocus={finalFocus}
+      >
         <form
           className="min-w-0 space-y-4"
           onKeyDown={ignoreHeldEnter}

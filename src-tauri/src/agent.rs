@@ -1000,7 +1000,8 @@ fn login_shell_misses() -> &'static Mutex<LoginShellMisses> {
 async fn probe_login_shell(name: String, body: String) -> LoginShellProbe {
     let marker = capture_marker();
     let script = marker_wrapped_script(&marker, &body);
-    let Some(stdout) = run_login_shell(&script, &marker).await else {
+    let merged = merged_shell_path();
+    let Some(stdout) = run_login_shell(&script, &marker, merged.as_deref()).await else {
         return LoginShellProbe::Failed;
     };
     match command_v_match(&stdout, &marker, &name, Path::is_file) {
@@ -1401,7 +1402,7 @@ pub(crate) fn find_on_shell_path(name: &str) -> Option<PathBuf> {
 /// `access` checks the REAL ids, which match the effective ones in a GUI app; a mode
 /// bit test would accept a file only its owner or group can run.
 #[cfg(unix)]
-fn executable_by_us(path: &str) -> bool {
+pub(crate) fn executable_by_us(path: &str) -> bool {
     let Ok(c_path) = std::ffi::CString::new(path) else {
         return false;
     };
@@ -1559,11 +1560,21 @@ fn login_shell_program() -> String {
 /// Runs `script` (from [`marker_wrapped_script`]) under `$SHELL -lic` and returns its
 /// stdout up to the closing `marker`, or None on a spawn failure, EOF before the pair,
 /// the byte cap, or `DETECT_TIMEOUT`. The one runner for every login-shell probe.
+/// `merged_path` as in [`login_shell_command`].
 #[cfg(not(windows))]
-async fn run_login_shell(script: &str, marker: &str) -> Option<Vec<u8>> {
-    let mut cmd = Command::new(login_shell_program());
-    sanitize_child_env(&mut cmd);
+async fn run_login_shell(script: &str, marker: &str, merged_path: Option<&str>) -> Option<Vec<u8>> {
+    let cmd = login_shell_command(&login_shell_program(), merged_path);
     run_probe_shell(cmd, script, marker, tokio::time::sleep(DETECT_TIMEOUT)).await
+}
+
+/// `shell` with the environment a login-shell probe starts from: `merged_path` as its
+/// PATH, or with None the PATH this process was started with. A capture passes None: an
+/// earlier capture's entries, handed back in, would outlive the profile line behind them.
+#[cfg(not(windows))]
+fn login_shell_command(shell: &str, merged_path: Option<&str>) -> Command {
+    let mut cmd = Command::new(shell);
+    sanitize_child_env_with(&mut cmd, child_env_overrides(), merged_path);
+    cmd
 }
 
 /// The login-shell probe's spawn settings for `cmd`: `-lic script`, stdin closed,
@@ -1631,7 +1642,7 @@ async fn capture_shell_path() -> Option<String> {
     // `printenv` is an external program, so the line parses alike in sh, bash, zsh
     // and fish (fish rejects `${PATH}`); `command` skips aliases an -i shell defines.
     let script = marker_wrapped_script(&marker, "command printenv PATH");
-    let buf = run_login_shell(&script, &marker).await?;
+    let buf = run_login_shell(&script, &marker, None).await?;
     finalize_capture(&buf, &marker, appimage_appdir().as_deref())
 }
 
@@ -20115,8 +20126,9 @@ opencode/x-preview-f-free
 #[cfg(all(test, unix))]
 mod login_shell_probe_tests {
     use super::{
-        capture_marker, capture_pair_closed, configure_probe_shell, marker_wrapped_script,
-        read_until_marker_pair, run_probe_shell, SHELL_PATH_CAPTURE_CAP,
+        capture_marker, capture_pair_closed, configure_probe_shell, finalize_capture,
+        login_shell_command, marker_wrapped_script, read_until_marker_pair, run_probe_shell,
+        SHELL_PATH_CAPTURE_CAP, SHELL_PATH_MERGED_MARKER,
     };
     use crate::proc_tree::test_support::{wait_until, Holder, HostShell, Keeps, HANG_GUARD};
     use std::path::Path;
@@ -20256,6 +20268,37 @@ mod login_shell_probe_tests {
         assert_dies(&holder, "a probe that met EOF");
     }
 
+    /// The shell reads no profile, so what it prints is what it was started with.
+    #[tokio::test]
+    async fn a_login_shell_starts_from_this_processs_path_unless_handed_a_merged_one() {
+        let dir = temp("path");
+        let shell = dir.path().join("shell");
+        crate::test_exec::write_executable(&shell, "#!/bin/sh\nexec /bin/sh -c \"$2\"\n");
+        let own = std::env::var("PATH").expect("a PATH");
+        let merged = format!("/gd-merged:{own}");
+        let marked = std::env::var(SHELL_PATH_MERGED_MARKER).ok();
+        for (merged_path, path, mark) in [
+            (None, &own, marked.as_deref()),
+            (Some(merged.as_str()), &merged, Some(merged.as_str())),
+        ] {
+            for (name, want) in [
+                ("PATH", Some(path.as_str())),
+                (SHELL_PATH_MERGED_MARKER, mark),
+            ] {
+                let cmd = login_shell_command(shell.to_str().unwrap(), merged_path);
+                let marker = capture_marker();
+                let script = marker_wrapped_script(&marker, &format!("command printenv {name}"));
+                let probe = run_probe_shell(cmd, &script, &marker, std::future::pending());
+                let buf = tokio::time::timeout(HANG_GUARD, probe)
+                    .await
+                    .expect("the shell answers")
+                    .expect("the probe read its pair");
+                let got = finalize_capture(&buf, &marker, None);
+                assert_eq!(got.as_deref(), want, "{name} given {merged_path:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_probe_that_cannot_spawn_returns_none() {
         let cmd = Command::new("/nonexistent/gd-probe-shell");
@@ -20326,6 +20369,7 @@ mod login_shell_tests {
         let mut core = None;
         for (name, header) in [
             ("run_login_shell", "\nasync fn run_login_shell("),
+            ("login_shell_command", "\nfn login_shell_command("),
             ("configure_probe_shell", "\nfn configure_probe_shell("),
             ("run_probe_shell", "\nasync fn run_probe_shell("),
         ] {
@@ -20343,6 +20387,9 @@ mod login_shell_tests {
             let required = match name {
                 "configure_probe_shell" => "libc::setsid()",
                 "run_probe_shell" => "configure_probe_shell(",
+                "login_shell_command" => {
+                    "sanitize_child_env_with(&mutcmd,child_env_overrides(),merged_path)"
+                }
                 _ => "run_probe_shell(",
             };
             if !code.contains(required) {
@@ -20365,6 +20412,24 @@ mod login_shell_tests {
             }
             if core.contains("disarm(") {
                 bad.push("run_probe_shell disarms its guard".into());
+            }
+        }
+        // Which PATH each caller's shell starts from: a capture must see only what the
+        // profile adds now, a lookup what the app's own children see.
+        for (header, call, breach) in [
+            (
+                "\nasync fn capture_shell_path(",
+                "run_login_shell(&script,&marker,None)",
+                "a capture starts from an earlier capture's PATH",
+            ),
+            (
+                "\nasync fn probe_login_shell(",
+                "run_login_shell(&script,&marker,merged.as_deref())",
+                "a lookup doesn't start from the merged PATH",
+            ),
+        ] {
+            if !stripped_fn_body(src, header).is_some_and(|code| code.contains(call)) {
+                bad.push(breach.into());
             }
         }
         bad
@@ -20394,7 +20459,9 @@ mod login_shell_tests {
         let spawn = "    let mut child = cmd.spawn().ok()?;\n";
         let arm = "    let _tree = crate::proc_tree::TreeGuard::arm(&child);\n";
         let lic = "    cmd.arg(\"-lic\")";
-        let sanitize = "    sanitize_child_env(&mut cmd);\n";
+        let command = "    let cmd = login_shell_command(&login_shell_program(), merged_path);\n";
+        let capture = "\nasync fn capture_shell_path(";
+        let builder = "\nfn login_shell_command(";
         let group = "    cmd.process_group(0);\n";
         let prepare_mut = "    crate::proc_tree::TreeGuard::prepare(&mut cmd);\n";
         let prepare_ref = "    crate::proc_tree::TreeGuard::prepare(cmd);\n";
@@ -20434,12 +20501,28 @@ mod login_shell_tests {
                 "configure_probe_shell calls prepare(",
             ),
             (
-                edit(wrapper, sanitize, &format!("{sanitize}{prepare_mut}")),
+                edit(wrapper, command, &format!("{command}{prepare_mut}")),
                 "run_login_shell calls prepare(",
             ),
             (
-                edit(wrapper, sanitize, &format!("{sanitize}{group}")),
+                edit(wrapper, command, &format!("{command}{group}")),
                 "run_login_shell calls process_group(",
+            ),
+            (
+                edit(builder, "    cmd", &format!("{group}    cmd")),
+                "login_shell_command calls process_group(",
+            ),
+            (
+                edit(builder, ", merged_path);", ", merged_shell_path().as_deref());"),
+                "login_shell_command does not call sanitize_child_env_with(&mutcmd,child_env_overrides(),merged_path)",
+            ),
+            (
+                edit(capture, "None)", "merged_shell_path().as_deref())"),
+                "a capture starts from an earlier capture's PATH",
+            ),
+            (
+                edit("\nasync fn probe_login_shell(", "merged.as_deref()", "None"),
+                "a lookup doesn't start from the merged PATH",
             ),
             (
                 src.replacen(core, "\nasync fn run_probe_shell_renamed(", 1),
@@ -20460,8 +20543,8 @@ mod login_shell_tests {
             (
                 edit(
                     wrapper,
-                    sanitize,
-                    &format!("{sanitize}    let _ = cmd.spawn();\n"),
+                    command,
+                    &format!("{command}    let _ = cmd.spawn();\n"),
                 ),
                 "run_login_shell spawns a child of its own",
             ),

@@ -26,6 +26,7 @@ import {
   loadSettings,
 } from "@/lib/settings/api";
 import { settingsKeys } from "@/lib/settings/queries";
+import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 
 type Boot = { git: "pending" | "missing" | "found"; tabs: boolean };
@@ -155,13 +156,10 @@ vi.mock("@/features/app-menu/useMacAppMenu", () => ({
 vi.mock("@/features/welcome/useRepoDrop", () => ({
   useRepoDrop: () => undefined,
 }));
-// Every surface App renders is a stand-in; the welcome screen marks that
-// startup has finished.
+// Every surface App renders is a stand-in, but the confirm host; the welcome
+// screen marks that startup has finished, and picks a repository.
 const { stub } = vi.hoisted(() => ({ stub: () => null }));
 vi.mock("@/components/app-announcer", () => ({ AppAnnouncer: stub }));
-vi.mock("@/components/confirm-dialog-host", () => ({
-  ConfirmDialogHost: stub,
-}));
 vi.mock("@/features/accounts/ReconnectDialog", () => ({
   ReconnectDialog: stub,
 }));
@@ -264,9 +262,26 @@ vi.mock("@/features/welcome/GitMissingScreen", () => ({
     </button>
   ),
 }));
-vi.mock("@/features/welcome/WelcomeScreen", () => ({
-  WelcomeScreen: () => <div data-testid="welcome" />,
-}));
+vi.mock("@/features/welcome/WelcomeScreen", async () => {
+  const { useOpenRepoByPath } = await import(
+    "@/features/repository/useOpenRepoByPath"
+  );
+  return {
+    WelcomeScreen: () => {
+      const openByPath = useOpenRepoByPath();
+      return (
+        <div data-testid="welcome">
+          <button
+            type="button"
+            onClick={() => void openByPath("/code/picked", "picker")}
+          >
+            pick a repository
+          </button>
+        </div>
+      );
+    },
+  };
+});
 
 const PREFILL: ClonePrefill = {
   source: "https://github.com/owner/name.git",
@@ -337,6 +352,7 @@ beforeEach(() => {
   vi.mocked(toast.info).mockClear();
   vi.mocked(toast.error).mockClear();
   useUiStore.setState(useUiStore.getInitialState(), true);
+  useConfirm.setState(useConfirm.getInitialState(), true);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 });
 
@@ -365,21 +381,54 @@ describe("a request that arrives while the app starts", () => {
     });
   });
 
-  it("waits for the settings read", async () => {
-    let answer: (value: AppSettings) => void = () => undefined;
-    vi.mocked(loadSettings).mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          answer = resolve;
-        }),
-    );
-    h.take.mockResolvedValueOnce(CLONE);
-    mountApp();
-    await flush();
-    expect(cloneState(), "still closed").toEqual(CLOSED);
-    answer(settings());
-    await flush();
-    expect(cloneState()).toEqual({ open: true, prefill: PREFILL });
+  describe.each<[string, LaunchRequest]>([
+    ["clone", CLONE],
+    ["open", { kind: "open", path: "/code/asked" }],
+  ])("the %s request, with the settings read slow", (kind, request) => {
+    /** Mounts with the request waiting; the returned call answers the read. */
+    async function mountWaiting() {
+      let answer: (value: AppSettings) => void = () => undefined;
+      vi.mocked(loadSettings).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          }),
+      );
+      h.take.mockResolvedValueOnce(request);
+      mountApp();
+      await flush();
+      expect(cloneState(), "still closed").toEqual(CLOSED);
+      expect(useUiStore.getState().repoPath, "nothing open").toBeNull();
+      return async () => {
+        answer(settings());
+        await flush();
+      };
+    }
+
+    it("lands once the read answers", async () => {
+      const answer = await mountWaiting();
+      await answer();
+      expect(cloneState()).toEqual(
+        kind === "clone" ? { open: true, prefill: PREFILL } : CLOSED,
+      );
+      expect(useUiStore.getState().repoPath).toBe(
+        kind === "clone" ? null : "/code/asked",
+      );
+    });
+
+    it("leaves a repository picked meanwhile on screen", async () => {
+      const answer = await mountWaiting();
+      await userEvent.click(
+        screen.getByRole("button", { name: "pick a repository" }),
+      );
+      await flush();
+      const picked = { view: "repo", repoPath: "/code/picked" };
+      expect(useUiStore.getState()).toMatchObject(picked);
+      await answer();
+      expect(useUiStore.getState()).toMatchObject(picked);
+      expect(cloneState()).toEqual(CLOSED);
+      expect(toast.info).not.toHaveBeenCalled();
+    });
   });
 
   it("isn't held by a settings read that failed", async () => {
@@ -722,6 +771,49 @@ describe.each([
       expect(useUiStore.getState().repoPath).toBe(FIRST);
       expect(toasts()).toEqual(openedToasts);
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    });
+
+    /** A prompt that outlives a repository switch, over whatever is open. */
+    async function raisePrompt() {
+      act(() => {
+        void useConfirm.getState().ask({
+          title: "Quit GitDesktop?",
+          body: "A task is still running.",
+          confirmLabel: "Quit",
+          scope: "app",
+        });
+      });
+      await screen.findByRole("dialog", { name: "Quit GitDesktop?" });
+      await flush();
+    }
+    /** Offered instead of opened, its own dialog closed and the prompt still up. */
+    async function expectYieldedToPrompt() {
+      expectOffered(toastText);
+      expect(vi.mocked(toast.success).mock.calls[0]?.[1]?.action).toMatchObject(
+        { label: "Open" },
+      );
+      await waitFor(() =>
+        expect(screen.getAllByRole("dialog", { hidden: true })).toHaveLength(1),
+      );
+      expect(
+        screen.getByRole("dialog", { name: "Quit GitDesktop?" }),
+      ).toBeVisible();
+      expect(useConfirm.getState().request).not.toBeNull();
+    }
+
+    it("yields to a prompt already up over its own dialog", async () => {
+      const finish = await start();
+      await raisePrompt();
+      expect(screen.getAllByRole("dialog", { hidden: true })).toHaveLength(2);
+      await finish();
+      await expectYieldedToPrompt();
+    });
+
+    it("yields to a prompt raised over its own dialog on its way", async () => {
+      const land = await finishHeld();
+      await raisePrompt();
+      await land();
+      await expectYieldedToPrompt();
     });
 
     it("opens when its own dialog was closed meanwhile", async () => {

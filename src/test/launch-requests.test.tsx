@@ -34,6 +34,9 @@ const h = vi.hoisted(() => ({
       () =>
         h.claimHolds && mayLand(),
   ),
+  /** Opens claimed and navigations made so far, which the watermarks compare. */
+  opens: 0,
+  moves: 0,
   onClone: vi.fn(),
   emit: undefined as (() => void) | undefined,
 }));
@@ -48,6 +51,14 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("@/features/repository/useOpenRepoByPath", () => ({
   useOpenRepoByPath: () => h.openByPath,
   claimRepoOpen: h.claim,
+  repoOpenOrderWatermark: () => {
+    const seen = h.opens;
+    return () => h.opens === seen;
+  },
+  repoOpenWatermark: () => {
+    const seen = [h.opens, h.moves];
+    return () => h.opens === seen[0] && h.moves === seen[1];
+  },
 }));
 vi.mock("@/lib/app-announce", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/app-announce")>()),
@@ -110,6 +121,8 @@ beforeEach(() => {
   h.openByPath.mockReset().mockResolvedValue(true);
   h.claim.mockClear();
   h.claimHolds = true;
+  h.opens = 0;
+  h.moves = 0;
   h.onClone.mockReset();
   vi.mocked(announceApp).mockClear();
   vi.mocked(toast).mockClear();
@@ -260,6 +273,75 @@ describe("taking a request", () => {
     expect(openedPaths()).toEqual(["/between"]);
   });
 
+  it("lands only the newer request the take after registration brought", async () => {
+    const registered = deferred<() => void>();
+    h.listen.mockReturnValueOnce(registered.promise);
+    h.take.mockResolvedValueOnce(clone("older"));
+    // As in the app: the dialog a clone opens would refuse the next request.
+    const node = document.createElement("div");
+    node.setAttribute("data-slot", "dialog-content");
+    node.setAttribute("data-open", "");
+    h.onClone.mockImplementation(() => document.body.append(node));
+    try {
+      render(<Host />);
+      await flush();
+      expect(h.onClone, "held for the listener").not.toHaveBeenCalled();
+      h.take.mockResolvedValueOnce(clone("newer"));
+      registered.resolve(h.unlisten);
+      await flush();
+      expect(h.onClone.mock.calls).toEqual([
+        [{ source: "newer", parentDir: "C:\\code" }],
+      ]);
+      expect(toasts()).toEqual([]);
+    } finally {
+      node.remove();
+    }
+  });
+
+  it("lands only the newer request handed over during the listener's take", async () => {
+    const empty = deferred<LaunchRequest | null>();
+    const newer = deferred<LaunchRequest | null>();
+    h.take
+      .mockResolvedValueOnce(clone("older"))
+      .mockReturnValueOnce(empty.promise)
+      .mockReturnValueOnce(newer.promise);
+    const dialog = document.createElement("div");
+    dialog.setAttribute("data-slot", "dialog-content");
+    dialog.setAttribute("data-open", "");
+    h.onClone.mockImplementation(() => document.body.append(dialog));
+    try {
+      render(<Host />);
+      await flush();
+      expect(h.take, "the listener's take is out").toHaveBeenCalledTimes(2);
+      h.emit?.();
+      empty.resolve(null);
+      await flush();
+      newer.resolve(open("/newer"));
+      await flush();
+      expect(toasts()).toEqual([]);
+      expect(h.onClone).not.toHaveBeenCalled();
+      expect(openedPaths()).toEqual(["/newer"]);
+    } finally {
+      dialog.remove();
+    }
+  });
+
+  it.each([
+    ["rejects", () => Promise.reject(new Error("no event plugin"))],
+    [
+      "throws",
+      () => {
+        throw new Error("no internals");
+      },
+    ],
+  ])("isn't held by a listen that %s", async (_how, fail) => {
+    h.listen.mockImplementationOnce(fail);
+    h.take.mockResolvedValueOnce(clone("owner/name"));
+    render(<Host />);
+    await flush();
+    expect(h.onClone).toHaveBeenCalledTimes(1);
+  });
+
   it("lands two hand-offs in the order they were asked for", async () => {
     render(<Host />);
     await flush();
@@ -315,6 +397,134 @@ describe("taking a request", () => {
     } finally {
       process.off("unhandledRejection", unhandled);
     }
+  });
+});
+
+describe("a request that had to wait", () => {
+  const invalid: LaunchRequest = { kind: "invalid", message: "Can't use it." };
+  const navigate = () => {
+    h.moves += 1;
+  };
+  const openAnother = () => {
+    h.opens += 1;
+  };
+  const landed = () => [
+    ...openedPaths(),
+    ...h.onClone.mock.calls.map(([prefill]) => prefill.source),
+  ];
+
+  it.each([
+    { request: open("/r"), since: "a navigation", act: navigate, lands: [] },
+    { request: open("/r"), since: "an open", act: openAnother, lands: [] },
+    {
+      request: clone("o/n"),
+      since: "a navigation",
+      act: navigate,
+      lands: ["o/n"],
+    },
+    { request: clone("o/n"), since: "an open", act: openAnother, lands: [] },
+  ])(
+    "$request.kind after $since lands $lands, and says nothing",
+    async ({ request, act: meanwhile, lands }) => {
+      h.take.mockResolvedValueOnce(request);
+      const view = render(<Host ready={false} />);
+      await flush();
+      meanwhile();
+      view.rerender(<Host ready />);
+      await flush();
+      expect(landed()).toEqual(lands);
+      expect(toasts()).toEqual([]);
+    },
+  );
+
+  it("is dropped without a word under an open dialog too", async () => {
+    h.take.mockResolvedValueOnce(open("/r"));
+    const view = render(<Host ready={false} dialog />);
+    await flush();
+    navigate();
+    view.rerender(<Host ready dialog />);
+    await flush();
+    expect(landed()).toEqual([]);
+    expect(toasts()).toEqual([]);
+  });
+
+  it("shows an unusable launch's message whatever came since", async () => {
+    h.take.mockResolvedValueOnce(invalid);
+    const view = render(<Host ready={false} />);
+    await flush();
+    navigate();
+    openAnother();
+    view.rerender(<Host ready />);
+    await flush();
+    expect(vi.mocked(toast.error).mock.calls).toEqual([["Can't use it."]]);
+  });
+
+  it("is judged from its own arrival, not from the one it replaced", async () => {
+    h.take.mockResolvedValueOnce(open("/older"));
+    const view = render(<Host ready={false} />);
+    await flush();
+    openAnother();
+    h.take.mockResolvedValueOnce(open("/newer"));
+    h.emit?.();
+    await flush();
+    view.rerender(<Host ready />);
+    await flush();
+    expect(landed()).toEqual(["/newer"]);
+  });
+
+  it.each([
+    ["on its own", false],
+    ["behind another take", true],
+  ])(
+    "is dropped when another repository was opened before it was taken, %s",
+    async (_how, queued) => {
+      const slow = deferred<LaunchRequest | null>();
+      h.take.mockReturnValueOnce(slow.promise);
+      if (queued) h.take.mockResolvedValueOnce(open("/r"));
+      // A failed one, so no take of the listener's follows.
+      if (!queued)
+        h.listen.mockImplementationOnce(() => Promise.reject(new Error("no")));
+      render(<Host />);
+      await flush();
+      expect(h.take, "one in flight").toHaveBeenCalledTimes(1);
+      openAnother();
+      slow.resolve(queued ? null : open("/r"));
+      await flush();
+      expect(h.take).toHaveBeenCalledTimes(queued ? 2 : 1);
+      expect(landed()).toEqual([]);
+      expect(toasts()).toEqual([]);
+    },
+  );
+
+  it("is judged from the newest hand-off when an earlier one's take brings it", async () => {
+    const slow = deferred<LaunchRequest | null>();
+    h.take.mockReturnValueOnce(slow.promise);
+    render(<Host />);
+    await flush();
+    openAnother();
+    // Its hand-off replaced the one the queued take was called for.
+    h.emit?.();
+    h.take.mockResolvedValueOnce(open("/newest"));
+    slow.resolve(null);
+    await flush();
+    expect(landed()).toEqual(["/newest"]);
+  });
+
+  it("isn't judged like that once the app is ready: an earlier hand-off's landing drops nothing", async () => {
+    render(<Host />);
+    await flush();
+    h.take.mockResolvedValueOnce(open("/first"));
+    h.emit?.();
+    await flush();
+    const second = deferred<LaunchRequest | null>();
+    h.take.mockReturnValueOnce(second.promise);
+    h.emit?.();
+    await flush();
+    // The first one's switch lands while the second is still being taken.
+    navigate();
+    second.resolve(open("/second"));
+    await flush();
+    expect(landed()).toEqual(["/first", "/second"]);
   });
 });
 

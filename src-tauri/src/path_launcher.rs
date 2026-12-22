@@ -498,12 +498,21 @@ pub(crate) mod platform {
         link.is_symlink() && std::fs::read_link(link).is_ok_and(|target| target == program)
     }
 
-    /// Whether following `link` reaches something. A target we may not look at counts,
-    /// so another user's working link never reads as dangling.
+    /// Whether a failed look at a path means nothing is there. Every other error leaves
+    /// that open: another user's folder, or a network drive that stopped answering.
+    fn certainly_missing(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    }
+
+    /// Whether following `link` may reach something: false only when its target is
+    /// certainly missing, so a working link we can't follow now never reads as dangling.
     pub(crate) fn is_live(link: &Path) -> bool {
         match std::fs::metadata(link) {
             Ok(_) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+            Err(e) => !certainly_missing(&e),
         }
     }
 
@@ -537,7 +546,7 @@ pub(crate) mod platform {
     }
 
     /// Removes `link` when it is `ours`. Never a symlink the user aimed at a different
-    /// install, and never a real file; one that is already gone is fine.
+    /// install, and never a real file; one that is certainly gone already is fine.
     pub(crate) fn remove_link(link: &Path, ours: bool) -> AppResult<()> {
         match std::fs::symlink_metadata(link) {
             Ok(meta) if meta.file_type().is_symlink() && ours => {
@@ -551,7 +560,8 @@ pub(crate) mod platform {
                 "{} isn't a symlink GitDesktop created — leaving it alone.",
                 link.display()
             ))),
-            _ => Ok(()),
+            Err(e) if certainly_missing(&e) => Ok(()),
+            Err(e) => Err(AppError::Io(e)),
         }
     }
 
@@ -872,6 +882,38 @@ mod unix_tests {
             assert_eq!(std::fs::read_link(launcher.link()).unwrap(), target);
             std::fs::remove_file(launcher.link()).unwrap();
         }
+    }
+
+    /// No file system takes a name this long, so looking at one fails with an error that
+    /// isn't "nothing there", as an unanswering network drive does.
+    fn unreadable_name() -> String {
+        "x".repeat(300)
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_followed_is_never_replaced() {
+        let (root, launcher) = launcher();
+        let target = root.path().join(unreadable_name()).join("app");
+        symlink(&target, launcher.link()).unwrap();
+        let refused = launcher.install().map(|_| ()).unwrap_err().to_string();
+        assert!(
+            refused.ends_with("is symlinked to a different binary — remove it manually first."),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_link(launcher.link()).unwrap(), target);
+    }
+
+    #[test]
+    fn a_remove_that_cannot_look_at_the_link_says_so() {
+        let (root, mut launcher) = launcher();
+        // Nothing there, and a file where the folder would be: gone either way.
+        launcher.remove().unwrap();
+        launcher.bin = launcher.program.clone();
+        launcher.remove().unwrap();
+
+        launcher.bin = root.path().join(unreadable_name());
+        let failed = launcher.remove().map(|_| ()).unwrap_err();
+        assert!(matches!(failed, AppError::Io(_)), "{failed}");
     }
 
     #[test]
