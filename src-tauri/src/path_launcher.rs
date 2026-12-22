@@ -10,14 +10,13 @@
 //! * **macOS / Linux** — symlink `gitdesktop-mcp` → the app binary into
 //!   `~/.local/bin`.
 //!
-//! Both migrate away the legacy pre-rename install — on Windows the install-dir
-//! PATH entry (in the same write), on Unix a `gitdesktop` symlink we own. Every
-//! install is reversible via [`path_launcher_remove`], and we only ever remove
-//! what we created.
+//! Windows also migrates away the pre-rename install: the install-dir PATH entry, in
+//! the same write. A `gitdesktop` link or folder belongs to the terminal command
+//! (`terminal_command.rs`) and is left alone here. Every install is reversible via
+//! [`path_launcher_remove`], and we only ever remove what we created.
 
 use crate::error::{AppError, AppResult};
 use serde::Serialize;
-use std::path::PathBuf;
 
 /// State of the `gitdesktop-mcp` command-line launcher, surfaced in Settings →
 /// "Use GitDesktop as an MCP server".
@@ -29,7 +28,7 @@ pub struct PathLauncherStatus {
     /// possibly-stale environment).
     pub on_path: bool,
     /// GitDesktop installed the launcher itself, so **Remove** can undo it.
-    /// `false` when `gitdesktop` is on PATH by other means (a manual edit, or a
+    /// `false` when `gitdesktop-mcp` is on PATH by other means (a manual edit, or a
     /// dev build already on PATH) — there is nothing of ours to remove.
     pub managed: bool,
     /// Human-readable install location for the UI (the PATH directory on
@@ -42,11 +41,6 @@ pub struct PathLauncherStatus {
     /// the Windows "open a new terminal" caveat). `None` for a plain status
     /// query — the frontend shows it as a toast and does not persist it.
     pub note: Option<String>,
-}
-
-/// Absolute path to this app's executable.
-fn exe_path() -> AppResult<PathBuf> {
-    std::env::current_exe().map_err(AppError::Io)
 }
 
 #[tauri::command]
@@ -81,8 +75,9 @@ pub fn path_launcher_remove() -> AppResult<PathLauncherStatus> {
 // ── Windows ─────────────────────────────────────────────────────────────────
 
 #[cfg(windows)]
-mod platform {
+pub(crate) mod platform {
     use super::*;
+    use std::sync::Mutex;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ};
     use winreg::types::FromRegValue;
     use winreg::{RegKey, RegValue};
@@ -101,7 +96,7 @@ mod platform {
     /// OLD launcher dir a pre-migration install would have added to PATH; we
     /// treat it as removable-by-us and detect it for migration.
     fn install_dir() -> AppResult<String> {
-        let exe = exe_path()?;
+        let exe = std::env::current_exe().map_err(AppError::Io)?;
         exe.parent()
             .map(|p| p.to_string_lossy().into_owned())
             .ok_or_else(|| AppError::Command("could not determine the app's directory".into()))
@@ -117,12 +112,12 @@ mod platform {
 
     /// Normalize a PATH entry for case-insensitive comparison (Windows paths are
     /// case-insensitive; a trailing separator is not significant).
-    pub(super) fn norm(p: &str) -> String {
+    pub(crate) fn norm(p: &str) -> String {
         p.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase()
     }
 
     /// Whether `dir` is already present among the `;`-separated `current` PATH.
-    pub(super) fn path_contains(current: &str, dir: &str) -> bool {
+    pub(crate) fn path_contains(current: &str, dir: &str) -> bool {
         let target = norm(dir);
         current
             .split(';')
@@ -132,7 +127,7 @@ mod platform {
     /// `current` PATH with `dir` appended, or `None` if it is already present.
     /// Avoids a leading separator on an empty value and a doubled separator when
     /// `current` already ends with one.
-    pub(super) fn path_with_dir_added(current: &str, dir: &str) -> Option<String> {
+    pub(crate) fn path_with_dir_added(current: &str, dir: &str) -> Option<String> {
         if path_contains(current, dir) {
             return None;
         }
@@ -147,7 +142,7 @@ mod platform {
     /// `current` PATH with every entry equal to `dir` removed. All other segments —
     /// including a pre-existing empty one — are kept verbatim, so install+remove
     /// round-trips the user's PATH byte-for-byte.
-    pub(super) fn path_with_dir_removed(current: &str, dir: &str) -> String {
+    pub(crate) fn path_with_dir_removed(current: &str, dir: &str) -> String {
         let target = norm(dir);
         current
             .split(';')
@@ -168,7 +163,7 @@ mod platform {
     /// type so a write can preserve `REG_EXPAND_SZ` (keeping `%VAR%` entries
     /// expandable). A missing value reads as empty + `REG_EXPAND_SZ`. Takes the key
     /// as a param so tests can round-trip a scratch key.
-    pub(super) fn read_path_value(env: &RegKey) -> AppResult<(String, winreg::enums::RegType)> {
+    pub(crate) fn read_path_value(env: &RegKey) -> AppResult<(String, winreg::enums::RegType)> {
         match env.get_raw_value("Path") {
             Ok(raw) => {
                 let s = String::from_reg_value(&raw).map_err(|e| {
@@ -186,7 +181,7 @@ mod platform {
     /// Write the PATH value back to an opened Environment key, preserving the
     /// original value type. Encodes to NUL-terminated UTF-16LE (the on-disk form
     /// for `REG_SZ`/`REG_EXPAND_SZ`).
-    pub(super) fn write_path_value(
+    pub(crate) fn write_path_value(
         env: &RegKey,
         value: &str,
         vtype: winreg::enums::RegType,
@@ -208,6 +203,46 @@ mod platform {
         .map_err(AppError::Io)
     }
 
+    /// Held across every read, edit and write of a PATH value: two Settings controls
+    /// edit the same one from worker threads, and interleaved, one edit is lost.
+    static PATH_EDIT: Mutex<()> = Mutex::new(());
+
+    /// Replaces the PATH value of `env` with what `edit` makes of it, keeping its type.
+    /// Answers whether it changed; an edit that changes nothing writes nothing.
+    pub(crate) fn edit_path_value(
+        env: &RegKey,
+        edit: impl FnOnce(&str) -> String,
+    ) -> AppResult<bool> {
+        let _guard = PATH_EDIT.lock().unwrap_or_else(|p| p.into_inner());
+        let (current, vtype) = read_path_value(env)?;
+        let next = edit(&current);
+        if next == current {
+            return Ok(false);
+        }
+        write_path_value(env, &next, vtype)?;
+        Ok(true)
+    }
+
+    /// `current` with the MCP launcher's `dir` added and the `old` install-dir entry
+    /// dropped, so one write migrates an earlier install.
+    pub(crate) fn path_with_launcher(current: &str, dir: &str, old: Option<&str>) -> String {
+        let added = path_with_dir_added(current, dir).unwrap_or_else(|| current.to_owned());
+        match old {
+            Some(old) => path_with_dir_removed(&added, old),
+            None => added,
+        }
+    }
+
+    /// `current` without `dir` and without the `old` install-dir entry: GitDesktop added
+    /// both, so both are ours to reverse.
+    pub(crate) fn path_without_launcher(current: &str, dir: &str, old: Option<&str>) -> String {
+        let next = path_with_dir_removed(current, dir);
+        match old {
+            Some(old) => path_with_dir_removed(&next, old),
+            None => next,
+        }
+    }
+
     /// Whether the launcher dir appears in the *persisted* (registry) user+system
     /// PATH — i.e. whether a new terminal would resolve our launcher command
     /// (`gitdesktop-mcp` from the managed bin dir; bare `gitdesktop` when
@@ -222,12 +257,12 @@ mod platform {
     /// Tell Explorer (and terminals launched afterward) that the environment
     /// changed, so the edited PATH applies without a logout.
     ///
-    /// Runs on a **detached thread**, deliberately: these commands run on Tauri's
-    /// main (UI) thread, and `SendMessageTimeoutW` to `HWND_BROADCAST` blocks
+    /// Runs on a **detached thread**, deliberately: `path_launcher_remove` runs on
+    /// Tauri's main (UI) thread, and `SendMessageTimeoutW` to `HWND_BROADCAST` blocks
     /// until every top-level window acknowledges — including our own, whose UI
     /// thread is the caller. Inline, that froze the app for the full timeout.
     /// Best-effort.
-    fn broadcast_env_change() {
+    pub(crate) fn broadcast_env_change() {
         std::thread::spawn(|| {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
@@ -286,23 +321,8 @@ mod platform {
         // returning the install-dir exe. Ensure errors propagate.
         crate::mcp_launcher::ensure(version)?;
         let env = open_user_env(KEY_READ | KEY_WRITE)?;
-        let (current, vtype) = read_path_value(&env)?;
-        // Add the new dir and, in the SAME write, migrate away the old install-
-        // dir entry if it's present.
-        let mut next = current.clone();
-        let mut changed = false;
-        if let Some(added) = path_with_dir_added(&next, &dir) {
-            next = added;
-            changed = true;
-        }
-        if let Some(old) = old_entry(&dir) {
-            if path_contains(&next, &old) {
-                next = path_with_dir_removed(&next, &old);
-                changed = true;
-            }
-        }
-        if changed {
-            write_path_value(&env, &next, vtype)?;
+        let old = old_entry(&dir);
+        if edit_path_value(&env, |now| path_with_launcher(now, &dir, old.as_deref()))? {
             broadcast_env_change();
         }
         Ok(PathLauncherStatus {
@@ -317,29 +337,14 @@ mod platform {
     pub(super) fn remove_impl() -> AppResult<PathLauncherStatus> {
         let dir = launcher_dir()?;
         let env = open_user_env(KEY_READ | KEY_WRITE)?;
-        let (current, vtype) = read_path_value(&env)?;
-        // Remove BOTH the new dir and any leftover old install-dir entry — both
-        // are entries GitDesktop added, so both are ours to reverse.
-        let mut next = current.clone();
-        let mut changed = false;
-        if path_contains(&next, &dir) {
-            next = path_with_dir_removed(&next, &dir);
-            changed = true;
-        }
-        if let Some(old) = old_entry(&dir) {
-            if path_contains(&next, &old) {
-                next = path_with_dir_removed(&next, &old);
-                changed = true;
-            }
-        }
-        if changed {
-            write_path_value(&env, &next, vtype)?;
+        let old = old_entry(&dir);
+        if edit_path_value(&env, |now| path_without_launcher(now, &dir, old.as_deref()))? {
             broadcast_env_change();
         }
         // Recompute from the registry — the dir might still be on the *system*
-        // PATH, in which case `gitdesktop` stays resolvable (just not ours).
+        // PATH, in which case `gitdesktop-mcp` stays resolvable (just not ours).
         let mut status = status_impl()?;
-        status.note = Some("Removed gitdesktop from your PATH.".into());
+        status.note = Some("Removed gitdesktop-mcp from your PATH.".into());
         Ok(status)
     }
 }
@@ -347,116 +352,134 @@ mod platform {
 // ── macOS / Linux ───────────────────────────────────────────────────────────
 
 #[cfg(unix)]
-mod platform {
+pub(crate) mod platform {
     use super::*;
-    use std::path::Path;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    /// The launcher link's name, which the shareable config's
+    /// `${GITDESKTOP_BIN:-gitdesktop-mcp}` (`GitDesktopAsServer.tsx`) looks up, so a
+    /// config committed to a team repo resolves for a teammate. The link targets the app
+    /// itself: MCP dispatch doesn't depend on argv[0].
+    const LINK_NAME: &str = "gitdesktop-mcp";
 
     /// Preferred user bin directory — on `$PATH` in virtually all modern shells.
-    fn user_bin_dir() -> AppResult<PathBuf> {
+    pub(crate) fn user_bin_dir() -> AppResult<PathBuf> {
         let home =
             std::env::var_os("HOME").ok_or_else(|| AppError::Command("HOME is not set".into()))?;
         Ok(PathBuf::from(home).join(".local").join("bin"))
     }
 
-    /// The canonical launcher symlink, named `gitdesktop-mcp` to match the
-    /// shareable config's `${GITDESKTOP_BIN:-gitdesktop-mcp}`
-    /// (`GitDesktopAsServer.tsx`), so a config committed to a team repo resolves
-    /// for a teammate. It targets the app binary directly — MCP dispatch is
-    /// argv[0]-independent.
-    fn link_path() -> AppResult<PathBuf> {
-        Ok(user_bin_dir()?.join("gitdesktop-mcp"))
+    /// What the MCP control works on, passed in so tests use their own folders.
+    pub(super) struct Launcher {
+        pub(super) bin: PathBuf,
+        /// What the link points at, and by that how we know it is ours.
+        pub(super) program: PathBuf,
+        /// This process's `$PATH`.
+        pub(super) path: Option<OsString>,
     }
 
-    /// The legacy pre-rename symlink (`gitdesktop`). Migrated away — but only when
-    /// it's ours (targets *this* exe) — so it can't shadow the `gitdesktop-mcp`
-    /// fallback a shared config relies on.
-    fn legacy_link_path() -> AppResult<PathBuf> {
-        Ok(user_bin_dir()?.join("gitdesktop"))
+    impl Launcher {
+        fn here() -> AppResult<Self> {
+            Ok(Self {
+                bin: user_bin_dir()?,
+                program: crate::mcp_launcher::unmanaged_program()?,
+                path: std::env::var_os("PATH"),
+            })
+        }
+
+        pub(super) fn link(&self) -> PathBuf {
+            self.bin.join(LINK_NAME)
+        }
+
+        fn path_dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
+            self.path.iter().flat_map(std::env::split_paths)
+        }
+
+        fn bin_on_path(&self) -> bool {
+            self.path_dirs().any(|dir| dir == self.bin)
+        }
+
+        /// Whether some `gitdesktop-mcp` on `$PATH` leads to a file. A dangling link
+        /// doesn't: counted, it would read as added outside GitDesktop, with no button
+        /// left to repair it.
+        fn resolvable(&self) -> bool {
+            self.path_dirs().any(|dir| dir.join(LINK_NAME).is_file())
+        }
+
+        pub(super) fn status(&self) -> PathLauncherStatus {
+            let link = self.link();
+            let managed = owned_by_us(&link, &self.program);
+            let warning = (managed && !self.bin_on_path()).then(|| {
+                format!(
+                    "{} may not be on your PATH — add it to your shell profile, or use the Shareable entry's GITDESKTOP_BIN.",
+                    self.bin.display()
+                )
+            });
+            PathLauncherStatus {
+                on_path: self.resolvable(),
+                managed,
+                target: link.to_string_lossy().into_owned(),
+                warning,
+                note: None,
+            }
+        }
+
+        pub(super) fn install(&self) -> AppResult<PathLauncherStatus> {
+            let link = self.link();
+            create_link(&link, &self.program, owned_by_us(&link, &self.program))?;
+            let mut status = self.status();
+            status.note = Some(if self.bin_on_path() {
+                format!("Linked gitdesktop-mcp into {}.", self.bin.display())
+            } else {
+                format!(
+                    "Linked gitdesktop-mcp into {} — add that folder to your PATH to use it.",
+                    self.bin.display()
+                )
+            });
+            Ok(status)
+        }
+
+        pub(super) fn remove(&self) -> AppResult<PathLauncherStatus> {
+            let link = self.link();
+            remove_link(&link, owned_by_us(&link, &self.program))?;
+            let mut status = self.status();
+            status.note = Some("Removed the gitdesktop-mcp launcher.".into());
+            Ok(status)
+        }
     }
 
-    /// Whether `dir` is on this process's `$PATH`.
-    fn dir_on_path(dir: &Path) -> bool {
-        let Some(path) = std::env::var_os("PATH") else {
-            return false;
-        };
-        std::env::split_paths(&path).any(|p| p == dir)
+    /// Whether `link` is a symlink pointing at `program` (our ownership test, shared by
+    /// status, install and remove).
+    pub(crate) fn owned_by_us(link: &Path, program: &Path) -> bool {
+        link.is_symlink() && std::fs::read_link(link).is_ok_and(|target| target == program)
     }
 
-    /// Whether some `gitdesktop-mcp` is resolvable on `$PATH` (a file or a
-    /// symlink).
-    fn gitdesktop_on_path() -> bool {
-        let Some(path) = std::env::var_os("PATH") else {
-            return false;
-        };
-        std::env::split_paths(&path).any(|dir| {
-            let cand = dir.join("gitdesktop-mcp");
-            std::fs::symlink_metadata(&cand)
-                .map(|m| m.file_type().is_symlink() || m.file_type().is_file())
-                .unwrap_or(false)
-        })
+    /// Whether following `link` reaches something. A target we may not look at counts,
+    /// so another user's working link never reads as dangling.
+    pub(crate) fn is_live(link: &Path) -> bool {
+        match std::fs::metadata(link) {
+            Ok(_) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+        }
     }
 
-    /// Whether `link` is a symlink pointing at *this* binary (our ownership
-    /// test, shared by status/install/remove for both the canonical and legacy
-    /// links).
-    fn owned_by_us(link: &Path, exe: &Path) -> bool {
-        std::fs::symlink_metadata(link)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-            && std::fs::read_link(link).map(|t| t == exe).unwrap_or(false)
-    }
-
-    pub(super) fn status_impl() -> AppResult<PathLauncherStatus> {
-        let exe = exe_path()?;
-        let bin = user_bin_dir()?;
-        let link = link_path()?;
-        let is_managed = owned_by_us(&link, &exe);
-        // A legacy link we own means an earlier install used the old name — nudge
-        // the user to re-run Add to PATH, which migrates it.
-        let legacy_present = owned_by_us(&legacy_link_path()?, &exe);
-        let warning = if legacy_present {
-            Some(
-                "An earlier Add to PATH link still uses the old `gitdesktop` name. \
-                 Add to PATH again to migrate it."
-                    .to_string(),
-            )
-        } else if is_managed && !dir_on_path(&bin) {
-            Some(format!(
-                "{} may not be on your PATH — add it to your shell profile, or use the Shareable entry's GITDESKTOP_BIN.",
-                bin.display()
-            ))
-        } else {
-            None
-        };
-        Ok(PathLauncherStatus {
-            on_path: gitdesktop_on_path(),
-            managed: is_managed,
-            target: link.to_string_lossy().into_owned(),
-            warning,
-            note: None,
-        })
-    }
-
-    pub(super) fn install_impl() -> AppResult<PathLauncherStatus> {
-        use std::os::unix::fs::symlink;
-        let exe = exe_path()?;
-        let bin = user_bin_dir()?;
-        let link = link_path()?;
-        std::fs::create_dir_all(&bin).map_err(AppError::Io)?;
-        // Clear the path for our symlink, but only when it's safe — symmetric with
-        // remove_impl's ownership guard: repoint our own link (same target) or a
-        // dangling one (e.g. ours after the app moved), but never clobber a live
-        // symlink to a DIFFERENT binary, and never a real file the user put here.
-        match std::fs::symlink_metadata(&link) {
+    /// Makes `link` point at `program`. Replaces our own link (`ours`) or a dangling one,
+    /// e.g. ours after the app moved, but never a live link to a DIFFERENT binary and never
+    /// a real file the user put there.
+    pub(crate) fn create_link(link: &Path, program: &Path, ours: bool) -> AppResult<()> {
+        if let Some(dir) = link.parent() {
+            std::fs::create_dir_all(dir).map_err(AppError::Io)?;
+        }
+        match std::fs::symlink_metadata(link) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                let target = std::fs::read_link(&link).unwrap_or_default();
-                if target != exe && target.exists() {
+                if !ours && is_live(link) {
                     return Err(AppError::Command(format!(
                         "{} is symlinked to a different binary — remove it manually first.",
                         link.display()
                     )));
                 }
-                std::fs::remove_file(&link).map_err(AppError::Io)?;
+                std::fs::remove_file(link).map_err(AppError::Io)?;
             }
             Ok(_) => {
                 return Err(AppError::Command(format!(
@@ -467,60 +490,38 @@ mod platform {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(AppError::Io(e)),
         }
-        symlink(&exe, &link).map_err(AppError::Io)?;
-        // Migrate away the legacy `gitdesktop` link when it's ours (ownership-
-        // checked) — mirrors the Windows old-entry migration in the same action.
-        let legacy = legacy_link_path()?;
-        if owned_by_us(&legacy, &exe) {
-            let _ = std::fs::remove_file(&legacy);
+        std::os::unix::fs::symlink(program, link).map_err(AppError::Io)
+    }
+
+    /// Removes `link` when it is `ours`. Never a symlink the user aimed at a different
+    /// install, and never a real file; one that is already gone is fine.
+    pub(crate) fn remove_link(link: &Path, ours: bool) -> AppResult<()> {
+        match std::fs::symlink_metadata(link) {
+            Ok(meta) if meta.file_type().is_symlink() && ours => {
+                std::fs::remove_file(link).map_err(AppError::Io)
+            }
+            Ok(meta) if meta.file_type().is_symlink() => Err(AppError::Command(format!(
+                "{} points to a different binary — leaving it alone.",
+                link.display()
+            ))),
+            Ok(_) => Err(AppError::Command(format!(
+                "{} isn't a symlink GitDesktop created — leaving it alone.",
+                link.display()
+            ))),
+            _ => Ok(()),
         }
-        let mut status = status_impl()?;
-        status.note = Some(if dir_on_path(&bin) {
-            format!("Linked gitdesktop-mcp into {}.", bin.display())
-        } else {
-            format!(
-                "Linked gitdesktop-mcp into {} — add that folder to your PATH to use it.",
-                bin.display()
-            )
-        });
-        Ok(status)
+    }
+
+    pub(super) fn status_impl() -> AppResult<PathLauncherStatus> {
+        Ok(Launcher::here()?.status())
+    }
+
+    pub(super) fn install_impl() -> AppResult<PathLauncherStatus> {
+        Launcher::here()?.install()
     }
 
     pub(super) fn remove_impl() -> AppResult<PathLauncherStatus> {
-        let exe = exe_path()?;
-        let link = link_path()?;
-        match std::fs::symlink_metadata(&link) {
-            // Only remove OUR launcher — a symlink pointing at *this* binary
-            // (the same ownership test `owned_by_us()`/status use). Never delete a
-            // gitdesktop-mcp symlink the user aimed at a different install, and
-            // never a real file they placed here.
-            Ok(meta) if meta.file_type().is_symlink() => {
-                if std::fs::read_link(&link).map(|t| t == exe).unwrap_or(false) {
-                    std::fs::remove_file(&link).map_err(AppError::Io)?;
-                } else {
-                    return Err(AppError::Command(format!(
-                        "{} points to a different binary — leaving it alone.",
-                        link.display()
-                    )));
-                }
-            }
-            Ok(_) => {
-                return Err(AppError::Command(format!(
-                    "{} isn't a symlink GitDesktop created — leaving it alone.",
-                    link.display()
-                )));
-            }
-            _ => {} // already gone
-        }
-        // Also remove the legacy link when it's ours; one owned by a different
-        // install is left untouched.
-        let legacy = legacy_link_path()?;
-        if owned_by_us(&legacy, &exe) {
-            let _ = std::fs::remove_file(&legacy);
-        }
-        let mut status = status_impl()?;
-        status.note = Some("Removed the gitdesktop-mcp launcher.".into());
-        Ok(status)
+        Launcher::here()?.remove()
     }
 }
 
@@ -638,5 +639,80 @@ mod windows_registry_tests {
 
         hkcu.delete_subkey_all(SCRATCH)
             .expect("cleanup scratch key");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::platform::Launcher;
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn launcher() -> (tempfile::TempDir, Launcher) {
+        let root = tempfile::Builder::new()
+            .prefix("gd-path-launcher-")
+            .tempdir()
+            .unwrap();
+        let program = root.path().join("app");
+        std::fs::write(&program, "").unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let launcher = Launcher {
+            path: Some(bin.clone().into()),
+            bin,
+            program,
+        };
+        (root, launcher)
+    }
+
+    #[test]
+    fn a_dangling_link_reads_as_missing_and_adding_replaces_it() {
+        let (root, launcher) = launcher();
+        symlink(root.path().join("mount/app"), launcher.link()).unwrap();
+        let status = launcher.status();
+        assert!(!status.on_path && !status.managed);
+
+        let added = launcher.install().unwrap();
+        assert!(added.on_path && added.managed);
+        assert_eq!(
+            std::fs::read_link(launcher.link()).unwrap(),
+            launcher.program
+        );
+    }
+
+    #[test]
+    fn a_live_link_to_another_program_is_on_path_and_never_replaced() {
+        let (root, launcher) = launcher();
+        std::fs::write(root.path().join("other"), "").unwrap();
+        // The relative one is read from the link's folder.
+        for target in [root.path().join("other"), "../other".into()] {
+            symlink(&target, launcher.link()).unwrap();
+            let status = launcher.status();
+            assert!(status.on_path && !status.managed);
+            assert!(launcher
+                .install()
+                .unwrap_err()
+                .to_string()
+                .ends_with("is symlinked to a different binary — remove it manually first."));
+            assert!(launcher.remove().is_err());
+            assert_eq!(std::fs::read_link(launcher.link()).unwrap(), target);
+            std::fs::remove_file(launcher.link()).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_terminal_commands_link_beside_ours_is_left_alone() {
+        let (_root, launcher) = launcher();
+        let command = launcher.bin.join("gitdesktop");
+        symlink(&launcher.program, &command).unwrap();
+        let kept = |status: PathLauncherStatus| {
+            assert_eq!(status.warning, None);
+            assert_eq!(std::fs::read_link(&command).unwrap(), launcher.program);
+        };
+        kept(launcher.status());
+        kept(launcher.install().unwrap());
+        assert!(launcher.link().is_symlink());
+        kept(launcher.remove().unwrap());
+        assert!(!launcher.link().is_symlink());
     }
 }

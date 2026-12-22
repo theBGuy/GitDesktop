@@ -1,0 +1,961 @@
+//! What the words after `gitdesktop` mean: the one place launch arguments are read,
+//! by the app's own start, by a second start handed to the running app, and by the
+//! Windows terminal launcher.
+//!
+//! Std only: the launcher is a separate small program that includes this file by
+//! path, so a `crate::` or dependency import here would not compile there.
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// A process that already resolved the request passes it on behind this option, with
+/// the terminal's folder and the moment the command was typed as its values. The app
+/// then runs from a neutral folder, and a Unix start knows not to detach a second time.
+const FROM_TERMINAL: &str = "--from-terminal";
+
+const NO_BASE: &str = "Couldn't tell which folder to start from. Give the full path.";
+const OPEN_USAGE: &str = "gitdesktop open takes one folder. Put a path with spaces in quotes.";
+const CLONE_USAGE: &str = "gitdesktop clone needs one address or owner/name.";
+const NOT_AN_ADDRESS: &str = "That isn't an address GitDesktop can clone.";
+
+/// The line a terminal prints under a mistake in the arguments themselves.
+pub const HELP_HINT: &str = "Run gitdesktop --help to see the commands.";
+
+/// Name of the file beside the Windows terminal launcher that holds the installed
+/// app's exe path.
+pub const RECORD_FILE: &str = "gitdesktop-app.txt";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parsed {
+    pub launch: Launch,
+    /// The terminal's folder, set only when another process already resolved the
+    /// request. Always absolute.
+    pub terminal_dir: Option<PathBuf>,
+    /// When the command was typed, as `now` reads it in the process the terminal
+    /// started. Set only when that process handed the request over.
+    pub asked_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launch {
+    Mcp,
+    /// Start the app, or bring the running one forward.
+    Start,
+    /// `None` is the folder the command was typed in.
+    Open {
+        folder: Option<OsString>,
+    },
+    Clone {
+        source: String,
+    },
+    Help,
+    Version,
+    Unusable(Unusable),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unusable {
+    /// The option, ready to show. Kept apart from `Usage` because an operating system
+    /// or desktop can add options of its own to a start nobody typed.
+    UnknownOption(String),
+    /// A finished message.
+    Usage(String),
+}
+
+impl Unusable {
+    pub fn message(&self) -> String {
+        match self {
+            Self::UnknownOption(option) => format!("Unknown option {option}."),
+            Self::Usage(message) => message.clone(),
+        }
+    }
+}
+
+/// A request whose paths no longer depend on any process's current folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolved {
+    Open {
+        path: String,
+        terminal_dir: String,
+    },
+    Clone {
+        source: String,
+        terminal_dir: String,
+    },
+}
+
+/// This machine's clock in nanoseconds since the Unix epoch, which a u64 holds until
+/// the year 2554. A clock set before 1970 reads as 0.
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos().try_into().unwrap_or(u64::MAX))
+}
+
+/// Reads `args`, which must leave out the program's own name. Pure: it asks neither
+/// the environment nor the filesystem, and it sees every argument, so one rule here
+/// can refuse a whole launch.
+pub fn parse(args: &[OsString]) -> Parsed {
+    let plain = |launch| Parsed {
+        launch,
+        terminal_dir: None,
+        asked_at: None,
+    };
+    let Some(first) = args.first() else {
+        return plain(Launch::Start);
+    };
+    // Ahead of every other rule: MCP clients pass options of the server's own.
+    if first == "mcp" {
+        return plain(Launch::Mcp);
+    }
+    if first != FROM_TERMINAL {
+        return plain(read_command(args));
+    }
+    let terminal_dir = match args.get(1).map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        _ => return plain(usage(NO_BASE)),
+    };
+    let asked_at = args.get(2).and_then(|arg| read_moment(arg));
+    let launch = match args.get(3) {
+        Some(word) if asked_at.is_some() && (word == "open" || word == "clone") => {
+            read_command(&args[3..])
+        }
+        _ => Launch::Unusable(Unusable::UnknownOption(FROM_TERMINAL.to_owned())),
+    };
+    Parsed {
+        launch,
+        terminal_dir: Some(terminal_dir),
+        asked_at,
+    }
+}
+
+/// Plain digits only: a number's own parser also takes a leading `+`.
+fn read_moment(arg: &OsStr) -> Option<u64> {
+    let digits = arg.to_str()?;
+    let plain = digits.bytes().all(|byte| byte.is_ascii_digit());
+    digits.parse().ok().filter(|_| plain)
+}
+
+fn usage(message: &str) -> Launch {
+    Launch::Unusable(Unusable::Usage(message.to_owned()))
+}
+
+fn read_command(args: &[OsString]) -> Launch {
+    let mut word = None;
+    let mut operands: Vec<&OsString> = Vec::new();
+    let mut only_operands = false;
+    for arg in args {
+        let bytes = arg.as_encoded_bytes();
+        if !only_operands && bytes.len() > 1 && bytes.starts_with(b"-") {
+            match bytes {
+                b"--" => only_operands = true,
+                b"--help" | b"-h" => return Launch::Help,
+                b"--version" => return Launch::Version,
+                // macOS adds a process serial number to some starts from Finder.
+                _ if bytes.starts_with(b"-psn_") => {}
+                _ => return Launch::Unusable(Unusable::UnknownOption(shown(arg))),
+            }
+        } else if !only_operands
+            && word.is_none()
+            && operands.is_empty()
+            && (arg == "open" || arg == "clone")
+        {
+            word = Some(arg);
+        } else {
+            operands.push(arg);
+        }
+    }
+
+    if word.is_some_and(|word| word == "clone") {
+        return match operands[..] {
+            [source] => read_address(source),
+            _ => usage(CLONE_USAGE),
+        };
+    }
+    match operands[..] {
+        [] if word.is_none() => Launch::Start,
+        [] => Launch::Open { folder: None },
+        // An empty folder is an unset shell variable, never "this folder".
+        [folder] if !folder.is_empty() => Launch::Open {
+            folder: Some(folder.clone()),
+        },
+        _ => usage(OPEN_USAGE),
+    }
+}
+
+fn read_address(source: &OsStr) -> Launch {
+    let Some(source) = source.to_str() else {
+        return usage(NOT_AN_ADDRESS);
+    };
+    if source.trim().is_empty() {
+        return usage(CLONE_USAGE);
+    }
+    // Git would read a leading dash as an option, also behind the spaces a text field
+    // trims away.
+    if source.trim_start().starts_with('-') || source.chars().any(char::is_control) {
+        return usage(NOT_AN_ADDRESS);
+    }
+    Launch::Clone {
+        source: source.to_owned(),
+    }
+}
+
+/// Settles an `Open` or a `Clone` against the terminal's folder, or `caller_dir` when
+/// `parsed` names none. The error is the message to show. Callers handle every other
+/// launch first; one that arrives here is refused.
+pub fn resolve(parsed: &Parsed, caller_dir: Option<&Path>) -> Result<Resolved, String> {
+    let base = parsed
+        .terminal_dir
+        .as_deref()
+        .or(caller_dir)
+        .filter(|dir| dir.is_absolute());
+    match &parsed.launch {
+        Launch::Open { folder } => {
+            let path = match (folder, base) {
+                (None, base) => base.ok_or(NO_BASE)?.to_path_buf(),
+                (Some(folder), Some(base)) => base.join(mended_folder(folder)),
+                (Some(folder), None) => mended_folder(folder),
+            };
+            let path = existing_folder(&path)?;
+            // Nothing reads the terminal's folder once `path` is absolute, so an
+            // unusable one never fails the request.
+            let terminal_dir = base.and_then(Path::to_str).unwrap_or(&path).to_owned();
+            Ok(Resolved::Open { path, terminal_dir })
+        }
+        Launch::Clone { source } => {
+            let base = base.ok_or(NO_BASE)?;
+            let terminal_dir = unicode(base)?;
+            let source = mended(source);
+            let source = match local_source(base, &source, Path::try_exists) {
+                Some(path) => unicode(&path)?,
+                None => source,
+            };
+            Ok(Resolved::Clone {
+                source,
+                terminal_dir,
+            })
+        }
+        Launch::Unusable(unusable) => Err(unusable.message()),
+        Launch::Mcp | Launch::Start | Launch::Help | Launch::Version => Err(NO_BASE.to_owned()),
+    }
+}
+
+/// The arguments that make another process read `resolved` and `asked_at` back
+/// unchanged.
+pub fn hand_over_args(resolved: &Resolved, asked_at: u64) -> Vec<OsString> {
+    let (terminal_dir, word, operand) = match resolved {
+        Resolved::Open { path, terminal_dir } => (terminal_dir, "open", path),
+        Resolved::Clone {
+            source,
+            terminal_dir,
+        } => (terminal_dir, "clone", source),
+    };
+    let asked_at = asked_at.to_string();
+    [FROM_TERMINAL, terminal_dir, &asked_at, word, "--", operand]
+        .map(OsString::from)
+        .into()
+}
+
+/// Windows programs read `"C:\My Folder\"` as `C:\My Folder"`: the closing quote was
+/// escaped. No Windows name can hold a quote, so a trailing one is dropped, and the
+/// backslash comes back where the path means something else without it (`C:`, or an
+/// empty rest).
+fn mended(text: &str) -> String {
+    match text.strip_suffix('"').filter(|_| cfg!(windows)) {
+        Some(rest) if rest.is_empty() || rest.ends_with(':') => format!("{rest}\\"),
+        Some(rest) => rest.to_owned(),
+        None => text.to_owned(),
+    }
+}
+
+fn mended_folder(folder: &OsStr) -> PathBuf {
+    match folder.to_str() {
+        Some(text) => mended(text).into(),
+        None => folder.into(),
+    }
+}
+
+/// `path` cleaned up, once it is known to be a folder. The absolute check comes before
+/// the clean-up, which would settle a leftover relative path (Windows' `C:folder`
+/// too) against this process's own folder.
+fn existing_folder(path: &Path) -> Result<String, String> {
+    if !path.is_absolute() {
+        return Err(NO_BASE.to_owned());
+    }
+    let path = std::path::absolute(path).map_err(|_| NO_BASE.to_owned())?;
+    let text = unicode(&path)?;
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_dir() => Ok(text),
+        Ok(_) => Err(format!("{} is a file, not a folder.", shown(&path))),
+        Err(e) if names_nothing(&e) => Err(format!("There's no folder at {}.", shown(&path))),
+        Err(e) => Err(format!("Couldn't read {}: {e}", shown(&path))),
+    }
+}
+
+/// The absolute path of the repository `source` names in `base`, if it names one. Git
+/// would look in the folder being cloned into instead, which the user can still change.
+fn local_source(
+    base: &Path,
+    source: &str,
+    exists: impl Fn(&Path) -> io::Result<bool>,
+) -> Option<PathBuf> {
+    let joined = base.join(source);
+    if Path::new(source).is_absolute() || !joined.is_absolute() {
+        return None;
+    }
+    // Git's own suffixes, in step with `expand_clone_shorthand` (git/repo.rs).
+    let found = ["", ".git", ".bundle"].into_iter().any(|suffix| {
+        exists(&base.join(format!("{source}{suffix}"))).unwrap_or_else(|e| {
+            // A folder that can't be read must not turn an address into a path.
+            !names_nothing(&e) && !source.contains(':')
+        })
+    });
+    if found {
+        std::path::absolute(joined).ok()
+    } else {
+        None
+    }
+}
+
+/// Whether a failed read means nothing has that name. Windows answers the `:` of an
+/// address with an invalid name rather than "not found".
+fn names_nothing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename | io::ErrorKind::NotADirectory
+    )
+}
+
+/// The hand-off to a running app replaces what isn't valid Unicode, so such a path
+/// would arrive naming another folder.
+fn unicode(path: &Path) -> Result<String, String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        format!(
+            "The name of {} isn't valid Unicode, so GitDesktop can't open it from here.",
+            shown(path)
+        )
+    })
+}
+
+/// Text a terminal can print: a control character in a name could drive it.
+fn shown(text: impl AsRef<OsStr>) -> String {
+    text.as_ref()
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// `mcp_works` is whether `gitdesktop mcp` runs the server from the program asking.
+pub fn help_text(mcp_works: bool) -> String {
+    let mcp = if mcp_works {
+        "  gitdesktop mcp               Run GitDesktop's MCP server\n"
+    } else {
+        ""
+    };
+    format!(
+        "\
+Usage:
+  gitdesktop                   Start GitDesktop, or bring it to the front
+  gitdesktop open              Open the repository in this folder
+  gitdesktop open <folder>     Open the repository in another folder
+  gitdesktop <folder>          Short for gitdesktop open <folder>
+  gitdesktop clone <address>   Clone an address or owner/name, after you confirm it
+{mcp}
+Options:
+  -h, --help                   Show this help
+  --version                    Show the version"
+    )
+}
+
+pub fn version_line() -> String {
+    format!("gitdesktop {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// What the record beside the Windows terminal launcher says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    Usable(PathBuf),
+    /// `gone` is the exe a well-formed record names when no file is there any more.
+    Unusable {
+        gone: Option<PathBuf>,
+    },
+}
+
+/// Reads and classifies the record beside `launcher`.
+pub fn read_record(launcher: &Path) -> Record {
+    let text = std::fs::read_to_string(launcher.with_file_name(RECORD_FILE)).ok();
+    classify_record(text.as_deref(), launcher)
+}
+
+/// Classifies a record's `text` (`None` when it can't be read). The launcher starts
+/// only a `Usable` one, and a refresh rewrites only an `Unusable` one.
+pub fn classify_record(text: Option<&str>, launcher: &Path) -> Record {
+    let text = text.unwrap_or_default();
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    let app = Path::new(line.strip_suffix('\r').unwrap_or(line));
+    let exe = app
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    if !app.is_absolute() || !exe {
+        return Record::Unusable { gone: None };
+    }
+    if !app.is_file() {
+        return Record::Unusable {
+            gone: Some(app.to_owned()),
+        };
+    }
+    // A launcher that starts itself never stops.
+    if same_file(app, launcher) {
+        return Record::Unusable { gone: None };
+    }
+    Record::Usable(app.to_owned())
+}
+
+/// Compares by what the filesystem answers, since Windows paths ignore case and `Path`
+/// equality doesn't. Some drives can't answer; there the text decides, ignoring case.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.as_os_str().eq_ignore_ascii_case(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    fn launch(words: &[&str]) -> Launch {
+        let parsed = parse(&args(words));
+        assert_eq!(parsed.terminal_dir, None, "{words:?}");
+        parsed.launch
+    }
+
+    fn open(folder: &str) -> Launch {
+        Launch::Open {
+            folder: Some(folder.into()),
+        }
+    }
+
+    fn clone_of(source: &str) -> Launch {
+        Launch::Clone {
+            source: source.into(),
+        }
+    }
+
+    fn unknown(option: &str) -> Launch {
+        Launch::Unusable(Unusable::UnknownOption(option.into()))
+    }
+
+    fn temp() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("gd-launch-")
+            .tempdir()
+            .unwrap()
+    }
+
+    const MOMENT: u64 = 1_766_400_000_123_456_789;
+    const MOMENT_TEXT: &str = "1766400000123456789";
+
+    /// An absolute folder on this platform; it need not exist.
+    fn far_dir() -> &'static str {
+        if cfg!(windows) {
+            r"C:\far\terminal"
+        } else {
+            "/far/terminal"
+        }
+    }
+
+    fn text(path: impl AsRef<Path>) -> String {
+        path.as_ref().to_str().unwrap().to_owned()
+    }
+
+    fn resolve_words(words: &[&str], caller_dir: Option<&Path>) -> Result<Resolved, String> {
+        resolve(&parse(&args(words)), caller_dir)
+    }
+
+    #[test]
+    fn a_moment_is_in_nanoseconds() {
+        let clock = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        };
+        let before = clock();
+        let moment = u128::from(now());
+        let after = clock();
+        assert!(
+            before <= moment && moment <= after,
+            "{before} <= {moment} <= {after}"
+        );
+    }
+
+    #[test]
+    fn mcp_wins_only_as_the_first_argument() {
+        for words in [
+            &["mcp"][..],
+            &["mcp", "--help"],
+            &["mcp", "--repo", ".", "--allow-write"],
+            &["mcp", "open", "--from-terminal"],
+        ] {
+            assert_eq!(launch(words), Launch::Mcp, "{words:?}");
+        }
+        assert_eq!(launch(&["./mcp"]), open("./mcp"));
+        assert_eq!(launch(&["open", "mcp"]), open("mcp"));
+        assert_eq!(launch(&["--", "mcp"]), open("mcp"));
+        assert_eq!(launch(&["--hepl", "mcp"]), unknown("--hepl"));
+    }
+
+    #[test]
+    fn every_typed_form_maps_to_its_launch() {
+        let here = || Launch::Open { folder: None };
+        for (words, want) in [
+            (&[][..], Launch::Start),
+            (&["--"], Launch::Start),
+            (&["-psn_0_1"], Launch::Start),
+            (&["open"], here()),
+            (&["open", "--"], here()),
+            (&["-psn_0_1", "open"], here()),
+            (&["open", "lib"], open("lib")),
+            (&["open", "--", "-x"], open("-x")),
+            (&["open", "open"], open("open")),
+            (&["."], open(".")),
+            (&["lib"], open("lib")),
+            (&["-"], open("-")),
+            (&["./open"], open("./open")),
+            (&["--", "open"], open("open")),
+            (&["--", "clone"], open("clone")),
+            (&["clone", "o/r"], clone_of("o/r")),
+            (&["clone", "--", "o/r"], clone_of("o/r")),
+            (&["clone", "open"], clone_of("open")),
+            (&["--help"], Launch::Help),
+            (&["-h"], Launch::Help),
+            (&["open", "a", "b", "--help"], Launch::Help),
+            (&["--version"], Launch::Version),
+            (&["--", "--help"], open("--help")),
+            (&["--hepl"], unknown("--hepl")),
+            (&["-x"], unknown("-x")),
+            (&["clone", "-b", "main", "o/r"], unknown("-b")),
+            (&["clone", "--upload-pack=x"], unknown("--upload-pack=x")),
+            (&["open", "a", "b"], usage(OPEN_USAGE)),
+            (&["a", "b"], usage(OPEN_USAGE)),
+            (&["--", "open", "a"], usage(OPEN_USAGE)),
+            (&["open", ""], usage(OPEN_USAGE)),
+            (&[""], usage(OPEN_USAGE)),
+            (&["clone"], usage(CLONE_USAGE)),
+            (&["clone", ""], usage(CLONE_USAGE)),
+            (&["clone", "  "], usage(CLONE_USAGE)),
+            (&["clone", "o/r", "dir"], usage(CLONE_USAGE)),
+            (&["clone", "-"], usage(NOT_AN_ADDRESS)),
+            (&["clone", "--", "--upload-pack=x"], usage(NOT_AN_ADDRESS)),
+            (&["clone", " --upload-pack=x"], usage(NOT_AN_ADDRESS)),
+            (&["clone", "https://x/\u{1b}[2J"], usage(NOT_AN_ADDRESS)),
+            (&["clone", "o/r\n"], usage(NOT_AN_ADDRESS)),
+        ] {
+            assert_eq!(launch(words), want, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_option_is_shown_without_its_control_characters() {
+        let Launch::Unusable(unusable) = launch(&["--a\u{1b}b"]) else {
+            panic!("an unknown option is unusable");
+        };
+        let want = format!("Unknown option --a{}b.", char::REPLACEMENT_CHARACTER);
+        assert_eq!(unusable.message(), want);
+    }
+
+    #[test]
+    fn the_handed_over_form_needs_an_absolute_folder_a_moment_and_a_command() {
+        for words in [
+            &[FROM_TERMINAL][..],
+            &[FROM_TERMINAL, "", MOMENT_TEXT, "open"],
+            &[FROM_TERMINAL, "here", MOMENT_TEXT, "open"],
+        ] {
+            assert_eq!(launch(words), usage(NO_BASE), "{words:?}");
+        }
+        let refused = |rest: &[&str], asked_at| {
+            let words = [&[FROM_TERMINAL, far_dir()], rest].concat();
+            assert_eq!(
+                parse(&args(&words)),
+                Parsed {
+                    launch: unknown(FROM_TERMINAL),
+                    terminal_dir: Some(far_dir().into()),
+                    asked_at,
+                },
+                "{words:?}"
+            );
+        };
+        for rest in [&[][..], &["mcp"], &["--help"], &["--", "open"], &["lib"]] {
+            refused(rest, None);
+            refused(&[&[MOMENT_TEXT], rest].concat(), Some(MOMENT));
+        }
+        for moment in [
+            "",
+            "-1",
+            "+1",
+            "1.5",
+            "0x10",
+            " 1",
+            "1_000",
+            "\u{661}",
+            "18446744073709551616",
+            "100000000000000000000",
+            "soon",
+            "open",
+        ] {
+            for word in ["open", "clone"] {
+                refused(&[moment, word, "--", "/a"], None);
+            }
+        }
+        assert_eq!(launch(&["open", FROM_TERMINAL]), unknown(FROM_TERMINAL));
+        assert_eq!(
+            parse(&args(&[
+                FROM_TERMINAL,
+                far_dir(),
+                MOMENT_TEXT,
+                "open",
+                "--",
+                "-x"
+            ])),
+            Parsed {
+                launch: open("-x"),
+                terminal_dir: Some(far_dir().into()),
+                asked_at: Some(MOMENT),
+            }
+        );
+    }
+
+    #[test]
+    fn the_handed_over_form_round_trips() {
+        for operand in [
+            "/a b/c",
+            r"C:\R&D\50%PATH%\it's",
+            "-lead",
+            "/trail/",
+            r"C:\trail\",
+            "/caf\u{e9}/\u{65e5}\u{672c}",
+            "open",
+        ] {
+            // An address never starts with a dash: `parse` refuses one.
+            let source = operand.trim_start_matches('-');
+            let terminal_dir = || far_dir().to_owned();
+            for asked_at in [0, MOMENT, u64::MAX] {
+                let handed = |launch| Parsed {
+                    launch,
+                    terminal_dir: Some(far_dir().into()),
+                    asked_at: Some(asked_at),
+                };
+                let folder = Resolved::Open {
+                    path: operand.into(),
+                    terminal_dir: terminal_dir(),
+                };
+                assert_eq!(
+                    parse(&hand_over_args(&folder, asked_at)),
+                    handed(open(operand))
+                );
+                let address = Resolved::Clone {
+                    source: source.into(),
+                    terminal_dir: terminal_dir(),
+                };
+                assert_eq!(
+                    parse(&hand_over_args(&address, asked_at)),
+                    handed(clone_of(source))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_resolves_against_the_terminals_folder() {
+        let dir = temp();
+        for name in ["lib", "R&D 50%", "it's", "-x", "caf\u{e9}"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            let want = Resolved::Open {
+                path: text(dir.path().join(name)),
+                terminal_dir: text(dir.path()),
+            };
+            let parsed = parse(&args(&["open", "--", name]));
+            assert_eq!(resolve(&parsed, Some(dir.path())), Ok(want.clone()));
+            // The handed-over folder outranks the caller's.
+            let handed = Parsed {
+                terminal_dir: Some(dir.path().into()),
+                ..parsed
+            };
+            assert_eq!(resolve(&handed, Some(Path::new(far_dir()))), Ok(want));
+        }
+        for words in [&["open"][..], &["."], &["open", "./."]] {
+            assert_eq!(
+                resolve_words(words, Some(dir.path())),
+                Ok(Resolved::Open {
+                    path: text(dir.path()),
+                    terminal_dir: text(dir.path()),
+                }),
+                "{words:?}"
+            );
+        }
+        // A full path needs no terminal folder.
+        assert_eq!(
+            resolve_words(&[&text(dir.path())], None),
+            Ok(Resolved::Open {
+                path: text(dir.path()),
+                terminal_dir: text(dir.path()),
+            })
+        );
+    }
+
+    /// `src` exists in this test process's own folder, so a resolver that falls back
+    /// to it would find a folder instead of refusing.
+    #[test]
+    fn a_folder_with_nothing_to_resolve_against_is_refused() {
+        assert!(Path::new("src").is_dir());
+        for (words, caller_dir) in [
+            (&["src"][..], None),
+            (&["open", "src"], None),
+            (&["open"], None),
+            (&["src"], Some(Path::new("."))),
+            (&["src"], Some(Path::new(""))),
+            (&["clone", "o/r"], None),
+        ] {
+            assert_eq!(
+                resolve_words(words, caller_dir),
+                Err(NO_BASE.to_owned()),
+                "{words:?} from {caller_dir:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_relative_folder_is_refused() {
+        let own = std::env::current_dir().unwrap();
+        let drive = &text(&own)[..2];
+        for folder in [format!("{drive}src"), drive.to_owned()] {
+            assert_eq!(
+                resolve_words(&["open", &folder], Some(&own)),
+                Err(NO_BASE.to_owned()),
+                "{folder}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_trailing_quote_from_an_escaped_backslash_is_dropped() {
+        let dir = temp();
+        std::fs::create_dir(dir.path().join("My Folder")).unwrap();
+        let want = text(dir.path().join("My Folder"));
+        for folder in ["My Folder\"".to_owned(), format!("{want}\"")] {
+            assert_eq!(
+                resolve_words(&["open", &folder], Some(dir.path())),
+                Ok(Resolved::Open {
+                    path: want.clone(),
+                    terminal_dir: text(dir.path()),
+                })
+            );
+            assert_eq!(
+                resolve_words(&["clone", &folder], Some(dir.path())),
+                Ok(Resolved::Clone {
+                    source: want.clone(),
+                    terminal_dir: text(dir.path()),
+                })
+            );
+        }
+        assert_eq!(mended("C:\""), r"C:\");
+        assert_eq!(mended("\""), r"\");
+        assert_eq!(mended("C:\\a\"b"), "C:\\a\"b");
+    }
+
+    #[test]
+    fn a_missing_folder_and_a_file_each_get_their_own_message() {
+        let dir = temp();
+        std::fs::write(dir.path().join("notes.txt"), "").unwrap();
+        let at = |name: &str| text(std::path::absolute(dir.path().join(name)).unwrap());
+        for missing in ["none", "https://github.com/o/r", "notes.txt/deeper"] {
+            assert_eq!(
+                resolve_words(&[missing], Some(dir.path())),
+                Err(format!("There's no folder at {}.", at(missing)))
+            );
+        }
+        assert_eq!(
+            resolve_words(&["open", "notes.txt"], Some(dir.path())),
+            Err(format!("{} is a file, not a folder.", at("notes.txt")))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_unicode_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = temp();
+        let name = OsString::from_vec(b"bad-\xff".to_vec());
+        std::fs::create_dir(dir.path().join(&name)).unwrap();
+        let shown = format!("{}/bad-{}", text(dir.path()), char::REPLACEMENT_CHARACTER);
+        let refused = Err(format!(
+            "The name of {shown} isn't valid Unicode, so GitDesktop can't open it from here."
+        ));
+        assert_eq!(
+            parse(std::slice::from_ref(&name)).launch,
+            Launch::Open {
+                folder: Some(name.clone())
+            }
+        );
+        assert_eq!(
+            resolve(&parse(std::slice::from_ref(&name)), Some(dir.path())),
+            refused
+        );
+        let inside = dir.path().join(&name);
+        assert_eq!(resolve_words(&["open"], Some(&inside)), refused);
+        assert_eq!(resolve_words(&["clone", "o/r"], Some(&inside)), refused);
+        assert_eq!(parse(&["clone".into(), name]).launch, usage(NOT_AN_ADDRESS));
+        // The path itself is fine, so the folder it was typed in doesn't matter.
+        let path = text(dir.path());
+        assert_eq!(
+            resolve_words(&["open", &path], Some(&inside)),
+            Ok(Resolved::Open {
+                path: path.clone(),
+                terminal_dir: path.clone(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_clone_source_in_the_terminals_folder_leaves_as_a_full_path() {
+        let dir = temp();
+        for name in ["lib", "owner/name", "owner/bare.git"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("owner/packed.bundle"), "").unwrap();
+        let caller = dir.path().file_name().unwrap().to_str().unwrap();
+        let via_parent = format!("../{caller}/lib");
+        let full = text(dir.path().join("lib"));
+        let source_of =
+            |source: &str| match resolve_words(&["clone", source], Some(dir.path())).unwrap() {
+                Resolved::Clone {
+                    source,
+                    terminal_dir,
+                } => {
+                    assert_eq!(terminal_dir, text(dir.path()));
+                    source
+                }
+                other => panic!("{source}: {other:?}"),
+            };
+        for source in [
+            "lib",
+            "./lib",
+            &via_parent,
+            ".",
+            "owner/name",
+            "owner/bare",
+            "owner/packed",
+        ] {
+            let want = text(std::path::absolute(dir.path().join(source)).unwrap());
+            assert_eq!(source_of(source), want, "{source}");
+        }
+        for source in [
+            "owner/none",
+            "lib/none",
+            "owner/packed.bundle/x",
+            "https://github.com/o/r",
+            "git@github.com:o/r.git",
+            "host:o/r",
+            "C:lib",
+            &full,
+        ] {
+            assert_eq!(source_of(source), source, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_never_turns_an_address_into_a_path() {
+        let base = Path::new(far_dir());
+        let failing = |kind: io::ErrorKind| {
+            move |source: &str| local_source(base, source, |_: &Path| Err(kind.into())).is_some()
+        };
+        let denied = failing(io::ErrorKind::PermissionDenied);
+        assert!(denied("owner/name"));
+        assert!(!denied("https://github.com/o/r"));
+        assert!(!denied("git@github.com:o/r.git"));
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::InvalidFilename,
+            io::ErrorKind::NotADirectory,
+        ] {
+            assert!(!failing(kind)("owner/name"), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn help_names_mcp_only_where_it_works() {
+        assert!(help_text(true).contains("gitdesktop mcp"));
+        assert!(!help_text(false).contains("mcp"));
+        for text in [help_text(true), help_text(false)] {
+            assert!(text.contains("gitdesktop open"), "{text}");
+            assert!(!text.contains("\n\n\n") && !text.ends_with('\n'), "{text}");
+        }
+        assert!(version_line().starts_with("gitdesktop "));
+    }
+
+    #[test]
+    fn a_record_is_usable_only_when_it_names_another_exe_that_exists() {
+        let dir = temp();
+        let app = dir.path().join("App.EXE");
+        let launcher = dir.path().join("gitdesktop.exe");
+        let plain = dir.path().join("app");
+        for file in [&app, &launcher, &plain] {
+            std::fs::write(file, "").unwrap();
+        }
+        let classify = |record: &str| classify_record(Some(record), &launcher);
+        for ending in ["", "\n", "\r\n"] {
+            assert_eq!(
+                classify(&format!("{}{ending}", text(&app))),
+                Record::Usable(app.clone())
+            );
+        }
+
+        let lost = Record::Unusable { gone: None };
+        assert_eq!(classify_record(None, &launcher), lost);
+        for record in [
+            "",
+            "\n",
+            "App.EXE",
+            &text(&plain),
+            &text(&launcher),
+            &text(dir.path().join(".").join("gitdesktop.exe")),
+        ] {
+            assert_eq!(classify(record), lost, "{record:?}");
+        }
+        #[cfg(windows)]
+        assert_eq!(classify(&text(&launcher).to_uppercase()), lost);
+
+        let gone = dir.path().join("gone.exe");
+        assert_eq!(
+            classify(&text(&gone)),
+            Record::Unusable { gone: Some(gone) }
+        );
+        // Only one line ending is dropped, so the rest is part of the name.
+        assert!(matches!(
+            classify(&format!("{}\n\n", text(&app))),
+            Record::Unusable { .. }
+        ));
+
+        assert_eq!(read_record(&launcher), lost);
+        std::fs::write(launcher.with_file_name(RECORD_FILE), text(&app)).unwrap();
+        assert_eq!(read_record(&launcher), Record::Usable(app));
+        std::fs::write(launcher.with_file_name(RECORD_FILE), b"C:\\\xff.exe").unwrap();
+        assert_eq!(read_record(&launcher), lost);
+    }
+}

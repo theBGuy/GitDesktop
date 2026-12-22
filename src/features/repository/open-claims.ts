@@ -42,6 +42,12 @@ export function createOpenClaims(getEpoch: () => number) {
       const epoch = getEpoch();
       return () => latest === seen && getEpoch() === epoch;
     },
+    /** Notes this request's place WITHOUT claiming it, ignoring the epoch: the
+     *  check fails only once an open requested later is claimed. */
+    orderWatermark: (): (() => boolean) => {
+      const place = issued;
+      return () => latest <= place;
+    },
     /** Claims an open at its REQUEST, ignoring the epoch: the check fails only
      *  once a newer open is claimed, for a caller whose wait a re-selection of
      *  its own row must not retire. */

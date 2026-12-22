@@ -1,6 +1,7 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useEffectEvent } from "react";
 import { toast } from "sonner";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -10,12 +11,23 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { useOpenRecordedRepo } from "@/features/repository/useOpenRepoByPath";
+import {
+  openFinishedRepo,
+  repoOpenOrderWatermark,
+  useOpenRecordedRepo,
+} from "@/features/repository/useOpenRepoByPath";
 import { required, useAppForm } from "@/lib/form";
 import { createRepo, validateRepo } from "@/lib/git/api";
 import { useGlobalDefaultBranch } from "@/lib/git/queries";
 import { toastError } from "@/lib/toast";
+import {
+  ARIA_DISABLED_CLASS,
+  useDisabledReason,
+} from "@/lib/use-disabled-reason";
+import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
+import { useLatestRef } from "@/lib/use-latest-ref";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
+import { cn } from "@/lib/utils";
 
 const NONE = "__none__";
 const GITIGNORE_TEMPLATES = ["Node", "Python", "Rust", "Go"];
@@ -43,6 +55,7 @@ export function CreateRepoDialog({
 }) {
   const openRecorded = useOpenRecordedRepo();
   const globalDefaultBranch = useGlobalDefaultBranch();
+  const openRef = useLatestRef(open);
 
   // The branch `git init` uses, from global git config; "main" when unset.
   const defaultBranch = (globalDefaultBranch.data ?? "").trim() || "main";
@@ -50,6 +63,8 @@ export function CreateRepoDialog({
   const form = useAppForm({
     defaultValues: DEFAULTS,
     onSubmit: async ({ value }) => {
+      const noNewerOpen = repoOpenOrderWatermark();
+      const run = createHold.begin();
       try {
         const root = await createRepo({
           name: value.name.trim(),
@@ -61,19 +76,40 @@ export function CreateRepoDialog({
           defaultBranch,
         });
         const info = await validateRepo(root);
-        // Closes and confirms even when a newer navigation superseded the
-        // switch: the repository exists either way.
-        await openRecorded(info);
-        onOpenChange(false);
-        toast.success(`Created ${info.name}`);
+        const opened = await openFinishedRepo(openRecorded, info, {
+          verb: "Created",
+          noNewerOpen,
+          ownDialogUp: openRef.current && createHold.holds(run.gen),
+        });
+        // Closes even when a newer request superseded the switch: the repository
+        // exists either way. Only its own dialog, though: one opened since keeps
+        // its text.
+        if (openRef.current && createHold.holds(run.gen)) onOpenChange(false);
+        if (opened) toast.success(`Created ${info.name}`);
       } catch (e) {
         toastError(e);
+      } finally {
+        run.end();
       }
     },
   });
+  /** Which opening the form serves and whether its own create runs: a close
+   *  during a create and a reopen put another one behind the same form. */
+  const createHold = useDraftCreateHold(form);
 
-  const seedOnOpen = useEffectEvent(() => form.reset(DEFAULTS));
+  const seedOnOpen = useEffectEvent(() => {
+    createHold.nextDraft();
+    form.reset(DEFAULTS);
+  });
   useSeedOnOpen(open, seedOnOpen);
+
+  // Held with a reason while it runs, so the button keeps the focus its press
+  // left on it.
+  const { blockedReason, reasonId, wrapperTitle, describedBy } =
+    useDisabledReason({
+      disabled: createHold.running,
+      reason: "Creating the repository…",
+    });
 
   async function pickParentDir() {
     const path = await openDialog({
@@ -88,8 +124,11 @@ export function CreateRepoDialog({
       <DialogContent>
         <form
           className="space-y-4"
+          onKeyDown={ignoreHeldEnter}
           onSubmit={(e) => {
             e.preventDefault();
+            // Form-core doesn't refuse a submit while one runs.
+            if (createHold.isRunning()) return;
             form.handleSubmit();
           }}
         >
@@ -164,7 +203,28 @@ export function CreateRepoDialog({
               Cancel
             </Button>
             <form.AppForm>
-              <form.SubmitButton>Create repository</form.SubmitButton>
+              <span
+                className={cn(
+                  "inline-flex max-sm:flex-col",
+                  blockedReason && "cursor-not-allowed",
+                )}
+                title={wrapperTitle}
+              >
+                <form.SubmitButton
+                  focusableWhenDisabled={!!blockedReason}
+                  disabled={createHold.running}
+                  pending={createHold.running}
+                  aria-describedby={describedBy}
+                  className={ARIA_DISABLED_CLASS}
+                >
+                  Create repository
+                </form.SubmitButton>
+                {blockedReason ? (
+                  <span id={reasonId} className="sr-only">
+                    {blockedReason}
+                  </span>
+                ) : null}
+              </span>
             </form.AppForm>
           </DialogFooter>
         </form>

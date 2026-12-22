@@ -1045,7 +1045,7 @@ function repoOpenedProblems(text) {
   );
   if (
     tracks.length !== 1 ||
-    !/onApplied: \(\) =>\s*$/.test(text.slice(0, tracks[0].index))
+    !/onApplied: \(\) => \{\s*$/.test(text.slice(0, tracks[0].index))
   )
     problems.push("repo_opened is no longer tracked once, at the landing");
   if ((masked.match(/(?<![\w$.])openRepo\(info, opts\);/g) ?? []).length !== 2)
@@ -1997,7 +1997,7 @@ test("repo_opened is tracked when the open lands", () => {
     repoOpenedProblems,
     source(OPEN_BY_PATH),
     once(
-      '    ) =>\n      openRecorded(info, stillCurrent, {\n        ...opts,\n        onApplied: () => track({ name: "repo_opened", properties: { source } }),\n      }),\n',
+      '    ) =>\n      openRecorded(info, stillCurrent, {\n        ...opts,\n        onApplied: () => {\n          track({ name: "repo_opened", properties: { source } });\n          opts?.onApplied?.(info);\n        },\n      }),\n',
       '    ) => {\n      const opened = await openRecorded(info, stillCurrent);\n      if (opened) track({ name: "repo_opened", properties: { source } });\n      return opened;\n    },\n',
     ),
     once("      openRepo(info, opts);\n", "      openRepo(info);\n"),

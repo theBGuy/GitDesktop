@@ -1360,6 +1360,20 @@ pub(crate) fn merged_shell_path() -> Option<String> {
     Some(merge_path_lists(shell, &inherited))
 }
 
+/// The login shell's own PATH, without the entries `merged_shell_path` adds from this
+/// process. None until a capture lands.
+#[cfg(unix)]
+pub(crate) fn captured_shell_path() -> Option<String> {
+    SHELL_PATH.get().cloned()
+}
+
+/// Asks the login shell for its PATH again, for a reader that must see a profile edit
+/// made since the first capture. The shared value stays as it is.
+#[cfg(unix)]
+pub(crate) async fn recapture_shell_path() -> Option<String> {
+    capture_shell_path().await
+}
+
 /// The PATH value an AppImage override plan sets, if it carries one.
 #[cfg(any(not(windows), test))]
 fn plan_path_entry<'a>(plan: &'a [(&'static str, Option<String>)]) -> Option<&'a str> {

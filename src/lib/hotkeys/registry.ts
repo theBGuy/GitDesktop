@@ -133,6 +133,12 @@ export const ACTIONS = [
     category: "Application",
     defaultBinding: null,
   },
+  {
+    id: "set-up-terminal-command",
+    label: "Set up the terminal command",
+    category: "Application",
+    defaultBinding: null,
+  },
 
   // Navigation
   {

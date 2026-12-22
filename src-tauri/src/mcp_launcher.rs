@@ -14,22 +14,25 @@
 //!
 //! Management is ACTIVE only on Windows release builds, or under the
 //! `GD_MCP_LAUNCHER_DIR` override (which exists so dev/live validation can
-//! exercise it). Otherwise the launcher path is simply `current_exe()`.
+//! exercise it). Otherwise the launcher path is simply `current_exe()`, or the
+//! AppImage file when the app runs from one.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
+use crate::launch::AppImage;
 
-/// Serializes the whole ensure/refresh path process-wide — three writers can
+/// Serializes the whole ensure/refresh path process-wide — several writers can
 /// reach it at once (the startup refresh, the launcher-path command, Add to
-/// PATH). Unserialized, `sweep_strays` deletes a concurrent writer's in-flight
-/// temp or just-moved-aside exe (Windows handles share DELETE), so the loser
-/// fails with a misleading error after a wasted ~50MB copy. Held only across
-/// synchronous fs work, never an `.await`; poison is ignored — a panicked
-/// writer leaves nothing the next one can't overwrite.
+/// PATH, the terminal command's own copy). Unserialized, `sweep_strays` deletes
+/// a concurrent writer's in-flight temp or just-moved-aside exe (Windows handles
+/// share DELETE), so the loser fails with a misleading error after a wasted ~50MB
+/// copy. Held only across synchronous work (fs, and the terminal command's PATH
+/// edit), never an `.await`; poison is ignored — a panicked writer leaves nothing
+/// the next one can't overwrite.
 static ENSURE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Env override for the managed bin directory. Set → that dir is used as the
@@ -44,15 +47,12 @@ const LAUNCHER_FILE: &str = "gitdesktop-mcp.exe";
 #[cfg(not(windows))]
 const LAUNCHER_FILE: &str = "gitdesktop-mcp";
 
-/// Staleness marker written beside the launcher after a successful copy.
-const MARKER_FILE: &str = "gitdesktop-mcp.version.json";
-
 /// Records the identity of the source exe that produced the current managed
 /// copy. Its presence at version N is the proof the copy completed — a crash
 /// mid-copy leaves no (or a stale) marker, so the next launch re-copies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Marker {
+pub(crate) struct Marker {
     /// The BUNDLE version (`app.package_info().version`), threaded in from the
     /// command/setup hook. Follows tauri.conf.json → package.json, NOT
     /// Cargo.toml (which can drift from the shipped bundle version).
@@ -69,7 +69,7 @@ struct Marker {
 enum Resolution {
     /// Management is active: the launcher is a managed copy in this bin dir.
     Managed(PathBuf),
-    /// Management is inactive: the "launcher" is just `current_exe()`.
+    /// Management is inactive: the "launcher" is [`unmanaged_program`].
     Inactive(PathBuf),
 }
 
@@ -92,11 +92,11 @@ pub(crate) fn managed_bin_dir() -> Option<PathBuf> {
 }
 
 /// Resolve the launcher location. Pure w.r.t. app state (no `AppHandle`): reads
-/// the env override / build config and `current_exe()` only.
+/// the env override / build config, `current_exe()` and the AppImage's variables only.
 fn resolve() -> AppResult<Resolution> {
     match managed_bin_dir() {
         Some(dir) => Ok(Resolution::Managed(dir.join(LAUNCHER_FILE))),
-        None => Ok(Resolution::Inactive(current_exe()?)),
+        None => Ok(Resolution::Inactive(unmanaged_program()?)),
     }
 }
 
@@ -104,9 +104,19 @@ fn current_exe() -> AppResult<PathBuf> {
     std::env::current_exe().map_err(AppError::Io)
 }
 
+/// The program an MCP client or link starts when there is no managed copy:
+/// `current_exe()`, except inside an AppImage, whose own files go away with the app.
+pub(crate) fn unmanaged_program() -> AppResult<PathBuf> {
+    Ok(unmanaged_program_from(AppImage::current(), current_exe()?))
+}
+
+fn unmanaged_program_from(image: Option<AppImage>, exe: PathBuf) -> PathBuf {
+    image.and_then(|image| image.file).unwrap_or(exe)
+}
+
 /// The resolved launcher path WITHOUT ensuring/creating the managed copy — for
 /// callers that only compare against it. Zero filesystem writes; equals
-/// `current_exe()` when management is inactive.
+/// [`unmanaged_program`] when management is inactive.
 pub(crate) fn resolved_launcher_path() -> AppResult<PathBuf> {
     match resolve()? {
         Resolution::Managed(dest) => Ok(dest),
@@ -126,7 +136,7 @@ fn mtime_ms(meta: &std::fs::Metadata) -> u64 {
 }
 
 /// Build the marker describing `source`'s current on-disk identity at `version`.
-fn marker_for(source: &Path, version: &str) -> AppResult<Marker> {
+pub(crate) fn marker_for(source: &Path, version: &str) -> AppResult<Marker> {
     let meta = std::fs::metadata(source).map_err(AppError::Io)?;
     Ok(Marker {
         version: version.to_string(),
@@ -143,8 +153,10 @@ fn read_marker(dest: &Path) -> Option<Marker> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn marker_path(dest: &Path) -> PathBuf {
-    dest.with_file_name(MARKER_FILE)
+/// The staleness marker beside `dest`, written after a successful copy. Named after the
+/// launcher, so each one keeps its own.
+pub(crate) fn marker_path(dest: &Path) -> PathBuf {
+    dest.with_extension("version.json")
 }
 
 /// Whether the managed copy at `dest` is stale relative to `want`. Stale ⇔ the
@@ -180,7 +192,7 @@ fn unique_sibling(base: &Path, suffix: &str) -> PathBuf {
 
 /// Best-effort sweep of `.*.tmp` / `.*.old` strays a prior crash left in `dir`.
 /// Mirrors `fsops::sweep_stale_temps`: advisory, all errors ignored.
-fn sweep_strays(dir: &Path) {
+pub(crate) fn sweep_strays(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -263,7 +275,7 @@ fn launcher_error(at: Option<&Path>, e: impl std::fmt::Display) -> AppError {
 }
 
 /// Ensure the managed launcher exists and is fresh for `version`, returning its
-/// absolute path (inactive ⇒ `current_exe()`; fresh ⇒ no writes; stale ⇒ copy).
+/// absolute path (inactive ⇒ [`unmanaged_program`]; fresh ⇒ no writes; stale ⇒ copy).
 ///
 /// On ANY failure while management is active, returns an actionable error —
 /// NEVER falls back to the installed exe's path, which would quietly
@@ -331,7 +343,21 @@ fn refresh_dest_if_stale(source: &Path, dest: &Path, want: &Marker) {
 /// waiter whose racer just finished the same copy returns without redoing it
 /// (callers' pre-lock checks are only a lock-free fast path).
 fn ensure_in_dir(source: &Path, dest: &Path, want: &Marker) -> AppResult<()> {
-    let _guard = ENSURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    ensure_under(&copy_lock(), source, dest, want)
+}
+
+/// The shared copy lock, for a caller whose copy is one step of a longer change.
+pub(crate) fn copy_lock() -> MutexGuard<'static, ()> {
+    ENSURE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// [`ensure_in_dir`] for a caller that already holds the lock, which isn't reentrant.
+pub(crate) fn ensure_under(
+    _held: &MutexGuard<'static, ()>,
+    source: &Path,
+    dest: &Path,
+    want: &Marker,
+) -> AppResult<()> {
     if !is_stale(dest, want) {
         return Ok(());
     }
@@ -377,6 +403,42 @@ mod tests {
         assert!(s.contains("\"sourceMtimeMs\""), "expected camelCase: {s}");
         let back: Marker = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back, m);
+    }
+
+    #[test]
+    fn each_launcher_keeps_a_marker_of_its_own_name() {
+        let dir = Path::new("bin");
+        assert_eq!(
+            marker_path(&dir.join(LAUNCHER_FILE)),
+            dir.join("gitdesktop-mcp.version.json")
+        );
+        assert_eq!(
+            marker_path(&dir.join("gitdesktop.exe")),
+            dir.join("gitdesktop.version.json")
+        );
+    }
+
+    #[test]
+    fn only_a_real_appimage_file_replaces_the_running_program() {
+        let (_guard, dir) = scratch_dir("appimage");
+        let mount = dir.join(".mount_GitDesAbC123");
+        let exe = mount.join("usr").join("gitdesktop");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        let file = dir.join("GitDesktop.AppImage");
+        std::fs::write(&file, "").unwrap();
+        let program = |appdir: &Path, appimage: Option<&Path>| {
+            let image =
+                AppImage::from_parts(Some(appdir.into()), appimage.map(|file| file.into()), &exe);
+            unmanaged_program_from(image, exe.clone())
+        };
+        assert_eq!(program(&mount, Some(&file)), file);
+        assert_eq!(program(&mount, None), exe);
+        assert_eq!(program(&mount, Some(Path::new("GitDesktop.AppImage"))), exe);
+        assert_eq!(program(&mount, Some(&dir.join("gone.AppImage"))), exe);
+        // Another AppImage's variables, inherited from its shell.
+        assert_eq!(program(&dir.join("other"), Some(&file)), exe);
+        assert_eq!(unmanaged_program_from(None, exe.clone()), exe);
     }
 
     #[test]

@@ -2285,3 +2285,96 @@ test("the shallow constant is the sentence the shallow hint shows", () => {
     noShared.SHALLOW_HISTORY_HINT,
   );
 });
+
+test("a failed clone gives git's reason, not the line naming its target", () => {
+  const url = "https://github.com/owner/nope.git/";
+  for (const [lines, summary] of [
+    [
+      [
+        "Cloning into 'nope'...",
+        "remote: Repository not found.",
+        `fatal: repository '${url}' not found`,
+      ],
+      "remote: Repository not found.",
+    ],
+    [
+      [
+        "Cloning into 'nope2'...",
+        "fatal: 'C:/no/such/place' does not appear to be a git repository",
+        "fatal: Could not read from remote repository.",
+      ],
+      "'C:/no/such/place' does not appear to be a git repository",
+    ],
+    [
+      ["Cloning into bare repository '/tmp/it's here'...", "fatal: no space"],
+      "no space",
+    ],
+    [
+      [
+        "Cloning into 'out1'...",
+        "Submodule 'lib' (file://C:/src/sub) registered for path 'lib'",
+        "Cloning into 'C:/work/out1/lib'...",
+        "fatal: 'C:/src/sub' does not appear to be a git repository",
+        "Failed to clone 'lib'. Retry scheduled",
+        "Failed to clone 'lib' a second time, aborting",
+      ],
+      "'C:/src/sub' does not appear to be a git repository",
+    ],
+    [
+      [
+        "Cloning into 'out2'...",
+        "done.",
+        "error: unable to read sha1 file of a (c1b0730e)",
+        "fatal: unable to checkout working tree",
+        "warning: Clone succeeded, but checkout failed.",
+      ],
+      "unable to read sha1 file of a (c1b0730e)",
+    ],
+    [
+      [
+        "Cloning into 'nope'...",
+        "Warning: Permanently added 'github.com' (ED25519) to the list of known hosts.",
+        "ERROR: Repository not found.",
+        "fatal: Could not read from remote repository.",
+      ],
+      "Repository not found.",
+    ],
+    // One line is all there is to say.
+    [["done."], "done."],
+    [
+      ["fatal: could not create work tree dir 'x'"],
+      "could not create work tree dir 'x'",
+    ],
+    [["Cloning into 'nope'..."], "Cloning into 'nope'..."],
+    // Prose that mentions the announcement is the reason itself.
+    [
+      ["fatal: stopped while Cloning into 'nope'...", "fatal: later"],
+      "stopped while Cloning into 'nope'...",
+    ],
+    [
+      ["Cloning into 'nope'... failed: disk full", "fatal: later"],
+      "Cloning into 'nope'... failed: disk full",
+    ],
+    [
+      [
+        "Submodule 'lib' (C:/sub) registered for path 'lib' is missing",
+        "fatal: later",
+      ],
+      "Submodule 'lib' (C:/sub) registered for path 'lib' is missing",
+    ],
+    [["Nothing was done.", "fatal: later"], "Nothing was done."],
+    [
+      [
+        "Warning: Permanently added 'h' to the list of known hosts. Host key changed",
+        "fatal: later",
+      ],
+      "Warning: Permanently added 'h' to the list of known hosts. Host key changed",
+    ],
+  ])
+    for (const eol of ["\n", "\r\n"]) {
+      const text = lines.join(eol);
+      const p = presentError(gitError(text));
+      assert.equal(p.summary, summary);
+      assert.equal(p.fullText, text, "Details keeps every line");
+    }
+});

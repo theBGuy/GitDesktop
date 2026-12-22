@@ -1,0 +1,1754 @@
+//! What the app does with the arguments it was started with: answer the terminal that
+//! typed them, start the app apart from it, or hold one request until the frontend
+//! takes it. `launch_args` decides what the words mean.
+
+use std::ffi::OsString;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::launch_args::{self, Launch, Parsed, Resolved, Unusable};
+
+/// Tells the frontend that a request is waiting. It carries nothing: whoever takes the
+/// request handles it, so an event and a mount can't both act on one.
+const LAUNCH_EVENT: &str = "launch-request";
+
+/// What a launch asks the frontend to do. `path` and `parent_dir` are absolute;
+/// `source` is as typed, or absolute when it names something in the terminal's folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum LaunchRequest {
+    Open {
+        path: String,
+    },
+    Clone {
+        source: String,
+        parent_dir: String,
+    },
+    /// A launch that skipped the terminal launcher and can't be used.
+    Invalid {
+        message: String,
+    },
+}
+
+/// The request in `args` (without the program's name), if they ask for anything, with
+/// the moment it was asked for: when it was typed, or `arrived` where nobody handed that
+/// over. An unknown option asks for nothing: nobody may have typed it.
+fn request_from(
+    args: &[OsString],
+    caller_dir: Option<&Path>,
+    arrived: u64,
+) -> Option<(u64, LaunchRequest)> {
+    let parsed = launch_args::parse(args);
+    let resolved = match &parsed.launch {
+        Launch::Open { .. } | Launch::Clone { .. } => launch_args::resolve(&parsed, caller_dir),
+        Launch::Unusable(Unusable::Usage(message)) => Err(message.clone()),
+        Launch::Unusable(Unusable::UnknownOption(_))
+        | Launch::Mcp
+        | Launch::Start
+        | Launch::Help
+        | Launch::Version => return None,
+    };
+    let request = match resolved {
+        Ok(Resolved::Open { path, .. }) => LaunchRequest::Open { path },
+        Ok(Resolved::Clone {
+            source,
+            terminal_dir,
+        }) => LaunchRequest::Clone {
+            source,
+            parent_dir: terminal_dir,
+        },
+        Err(message) => LaunchRequest::Invalid { message },
+    };
+    Some((parsed.asked_at.unwrap_or(arrived), request))
+}
+
+/// The one pending request. The command typed last wins, since the processes that carry
+/// two of them can reach this one in either order.
+#[derive(Default)]
+pub(crate) struct LaunchSlot {
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    /// When the newest stored request was asked for. Outlives a take, so an older launch
+    /// never lands after a newer one.
+    newest: u64,
+    request: Option<LaunchRequest>,
+}
+
+impl LaunchSlot {
+    /// Holds the request this process was started with.
+    pub(crate) fn for_this_start() -> Self {
+        let arrived = launch_args::now();
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        let caller_dir = std::env::current_dir().ok();
+        Self::started_with(&args, caller_dir.as_deref(), arrived, launch_args::now)
+    }
+
+    fn started_with(
+        args: &[OsString],
+        caller_dir: Option<&Path>,
+        arrived: u64,
+        clock: impl FnOnce() -> u64,
+    ) -> Self {
+        let slot = Self::default();
+        slot.accept(args, caller_dir, arrived, clock);
+        slot
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Stores the request in `args`; false when they ask for nothing or `store` ignores
+    /// it.
+    fn accept(
+        &self,
+        args: &[OsString],
+        caller_dir: Option<&Path>,
+        arrived: u64,
+        clock: impl FnOnce() -> u64,
+    ) -> bool {
+        request_from(args, caller_dir, arrived)
+            .is_some_and(|(asked_at, request)| self.store(asked_at, request, clock))
+    }
+
+    /// Whether `request` is now the pending one; one asked for before the newest stored
+    /// is ignored.
+    fn store(&self, asked_at: u64, request: LaunchRequest, clock: impl FnOnce() -> u64) -> bool {
+        let mut held = self.held();
+        // Read under the lock: a reading older than what another thread has just stored
+        // would make that one look ahead of the clock.
+        let now = clock();
+        // A clock set wrong, or back since, must not block commands: a moment ahead of it
+        // counts as now, and a stored one ahead of it no longer counts.
+        let asked_at = asked_at.min(now);
+        if held.newest <= now && asked_at < held.newest {
+            return false;
+        }
+        held.newest = asked_at;
+        held.request = Some(request);
+        true
+    }
+
+    fn take(&self) -> Option<LaunchRequest> {
+        self.held().request.take()
+    }
+}
+
+/// Reads AND clears the pending request.
+#[tauri::command]
+pub(crate) fn take_launch_request(slot: State<'_, LaunchSlot>) -> Option<LaunchRequest> {
+    slot.take()
+}
+
+/// The single-instance callback: a second start hands its arguments and folder to this
+/// process and exits. It runs on the UI thread while that process waits, so only the
+/// window work happens here; a typed network folder can take seconds to answer.
+#[cfg_attr(debug_assertions, allow(dead_code))] // registered in release builds only
+pub(crate) fn hand_off(app: &AppHandle, argv: Vec<String>, cwd: String) {
+    // Ahead of the window calls: they pump messages, so another hand-off can run in them.
+    let arrived = launch_args::now();
+    crate::tray::show_main_window(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let slot = app.state::<LaunchSlot>();
+        if receive(&slot, argv, &cwd, arrived, launch_args::now) {
+            let _ = app.emit(LAUNCH_EVENT, ());
+        }
+        // Last: a slow copy must not hold up the request.
+        #[cfg(windows)]
+        crate::terminal_command::refresh_if_present(&app);
+    });
+}
+
+/// Stores the request a second start forwarded; false when it asked for nothing (a
+/// pending request then stays) or one typed later is already stored. `argv` still starts
+/// with the program's name, and `cwd` is empty when the sender had none.
+fn receive(
+    slot: &LaunchSlot,
+    argv: Vec<String>,
+    cwd: &str,
+    arrived: u64,
+    clock: impl FnOnce() -> u64,
+) -> bool {
+    let args: Vec<OsString> = argv.into_iter().skip(1).map(OsString::from).collect();
+    let caller_dir = Some(Path::new(cwd)).filter(|dir| !dir.as_os_str().is_empty());
+    slot.accept(&args, caller_dir, arrived, clock)
+}
+
+/// `env` without the arguments after the program's own name. The first one stays: the
+/// updater slices from it.
+pub(crate) fn without_arguments(mut env: tauri::Env) -> tauri::Env {
+    env.args_os.truncate(1);
+    env
+}
+
+const NO_DESKTOP: &str = "There's no desktop session here, so GitDesktop can't open. Run the command in a terminal on your desktop.";
+
+/// What a start does before any window exists.
+#[derive(Debug, PartialEq, Eq)]
+enum FirstStep {
+    Print(String),
+    Refuse {
+        text: String,
+        code: i32,
+    },
+    /// Start the app apart from the terminal and return.
+    Detach(Resolved),
+    /// Go on to the app's own start.
+    Continue,
+}
+
+/// `on_terminal` is whether a person can read what this process prints. `windows` is
+/// where the app is a GUI program with no terminal to answer, so a mistake shows in
+/// the app instead. `on_desktop` is whether a window can open here.
+fn first_step(
+    parsed: &Parsed,
+    windows: bool,
+    on_terminal: bool,
+    on_desktop: bool,
+    caller_dir: impl FnOnce() -> Option<PathBuf>,
+) -> FirstStep {
+    match &parsed.launch {
+        Launch::Help => return FirstStep::Print(launch_args::help_text(true)),
+        Launch::Version => return FirstStep::Print(launch_args::version_line()),
+        _ if windows || parsed.terminal_dir.is_some() => return FirstStep::Continue,
+        _ => {}
+    }
+    let mistake = |unusable: &Unusable| FirstStep::Refuse {
+        text: format!("{}\n{}", unusable.message(), launch_args::HELP_HINT),
+        code: 2,
+    };
+    match &parsed.launch {
+        Launch::Open { .. } | Launch::Clone { .. } => {
+            match launch_args::resolve(parsed, caller_dir().as_deref()) {
+                Err(text) => FirstStep::Refuse { text, code: 1 },
+                // Refused here, since a detached start can't tell the terminal it failed.
+                Ok(_) if !on_desktop => FirstStep::Refuse {
+                    text: NO_DESKTOP.to_owned(),
+                    code: 1,
+                },
+                Ok(resolved) => FirstStep::Detach(resolved),
+            }
+        }
+        Launch::Unusable(unusable @ Unusable::Usage(_)) => mistake(unusable),
+        Launch::Unusable(unusable) if on_terminal => mistake(unusable),
+        // Finder, launchd or a desktop entry added the option: start normally.
+        Launch::Unusable(_) | Launch::Mcp | Launch::Start | Launch::Help | Launch::Version => {
+            FirstStep::Continue
+        }
+    }
+}
+
+/// Answers the terminal: `Some` is this process's exit code, `None` means go on and
+/// start the app.
+pub fn answer_terminal(parsed: &Parsed) -> Option<i32> {
+    #[cfg(unix)]
+    let asked_at = launch_args::now();
+    let on_terminal = std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal();
+    let step = first_step(
+        parsed,
+        cfg!(windows),
+        on_terminal,
+        on_a_desktop(),
+        terminal_folder,
+    );
+    match step {
+        // `println!` panics once the reader has closed the pipe.
+        FirstStep::Print(text) => {
+            let _ = writeln!(std::io::stdout(), "{text}");
+            Some(0)
+        }
+        FirstStep::Refuse { text, code } => {
+            let _ = writeln!(std::io::stderr(), "{text}");
+            Some(code)
+        }
+        #[cfg(unix)]
+        FirstStep::Detach(resolved) => Some(match start_detached(&resolved, asked_at) {
+            Ok(()) => 0,
+            Err(reason) => {
+                let _ = writeln!(std::io::stderr(), "Couldn't start GitDesktop: {reason}");
+                1
+            }
+        }),
+        #[cfg(not(unix))]
+        FirstStep::Detach(_) => None,
+        FirstStep::Continue => {
+            #[cfg(target_os = "macos")]
+            if parsed.launch == Launch::Start {
+                run_the_real_binary();
+            }
+            None
+        }
+    }
+}
+
+/// Only Linux names its display in the environment, so everywhere else this is true.
+fn on_a_desktop() -> bool {
+    !cfg!(target_os = "linux")
+        || names_a_display(
+            std::env::var_os("DISPLAY"),
+            std::env::var_os("WAYLAND_DISPLAY"),
+        )
+}
+
+fn names_a_display(x11: Option<OsString>, wayland: Option<OsString>) -> bool {
+    [x11, wayland].iter().flatten().any(|name| !name.is_empty())
+}
+
+/// The AppImage this process really runs from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AppImage {
+    /// `$APPDIR`, the folder the image is mounted or unpacked in.
+    mount: PathBuf,
+    /// `$APPIMAGE` when this image's runtime set it and it names an existing file. An
+    /// image unpacked by hand has none.
+    pub(crate) file: Option<PathBuf>,
+}
+
+impl AppImage {
+    /// `None` on every platform but Linux.
+    pub(crate) fn current() -> Option<Self> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        Self::from_parts(
+            std::env::var_os("APPDIR"),
+            std::env::var_os("APPIMAGE"),
+            &std::env::current_exe().ok()?,
+        )
+    }
+
+    /// `exe` decides, not the variables alone: a shell started inside another AppImage
+    /// exports that one's.
+    pub(crate) fn from_parts(
+        appdir: Option<OsString>,
+        appimage: Option<OsString>,
+        exe: &Path,
+    ) -> Option<Self> {
+        let mount = appdir.map(PathBuf::from).filter(|dir| dir.is_absolute())?;
+        let file = appimage
+            .map(PathBuf::from)
+            .filter(|file| file.is_absolute() && file.is_file())
+            .filter(|_| made_by_the_runtime(&mount));
+        let image = Self { mount, file };
+        image.holds(exe).then_some(image)
+    }
+
+    /// Compares both spellings of the mount: the system reports an exe or a current
+    /// folder with links resolved, and `$APPDIR` keeps a linked temp folder's name.
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        path.starts_with(&self.mount)
+            || self
+                .mount
+                .canonicalize()
+                .is_ok_and(|mount| path.starts_with(mount))
+    }
+}
+
+/// Whether an AppImage's runtime made `mount`: it mounts in `.mount_<name>` and unpacks into
+/// `appimage_extracted_<hash>`, in whatever temp folder. Elsewhere no runtime ran, so an
+/// `$APPIMAGE` or `$OWD` can only come from the AppImage whose terminal started this one.
+fn made_by_the_runtime(mount: &Path) -> bool {
+    mount.file_name().is_some_and(|name| {
+        [".mount_", "appimage_extracted_"]
+            .iter()
+            .any(|prefix| name.as_encoded_bytes().starts_with(prefix.as_bytes()))
+    })
+}
+
+/// `value` when it names an absolute, existing folder.
+fn folder_from(value: Option<OsString>) -> Option<PathBuf> {
+    value
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+}
+
+/// The process that started this one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux can ask
+struct Parent {
+    exe: PathBuf,
+    folder: PathBuf,
+}
+
+impl Parent {
+    /// `None` on every platform but Linux, and where the system won't say.
+    fn current() -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let id = std::os::unix::process::parent_id();
+            let read = |name| std::fs::read_link(format!("/proc/{id}/{name}")).ok();
+            Some(Self {
+                exe: read("exe")?,
+                folder: read("cwd")?,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+}
+
+/// The folder an AppImage was started from, as its runtime keeps it: one that unpacks the
+/// image first (`APPIMAGE_EXTRACT_AND_RUN`) waits there as this process's parent, and one
+/// that mounts it exports `$OWD`. An unpacking runtime passes on an `$OWD` it inherited,
+/// so its own folder is the only answer there. An image unpacked by hand has no runtime.
+fn callers_folder(
+    image: &AppImage,
+    owd: Option<OsString>,
+    parent: Option<Parent>,
+) -> Option<PathBuf> {
+    let file = image.file.as_ref()?.canonicalize().ok();
+    let unpacker = parent.filter(|parent| file.is_some() && parent.exe.canonicalize().ok() == file);
+    folder_from(match unpacker {
+        Some(unpacker) => Some(unpacker.folder.into_os_string()),
+        None => owd,
+    })
+}
+
+/// The folder a command was typed in. An AppImage start can leave the current folder
+/// inside the mount. An image unpacked by hand has no runtime to ask, so the shell's
+/// `$PWD` answers there.
+fn terminal_folder() -> Option<PathBuf> {
+    terminal_folder_from(
+        AppImage::current().as_ref(),
+        std::env::current_dir().ok(),
+        std::env::var_os("OWD"),
+        Parent::current(),
+        std::env::var_os("PWD"),
+    )
+}
+
+fn terminal_folder_from(
+    image: Option<&AppImage>,
+    current: Option<PathBuf>,
+    owd: Option<OsString>,
+    parent: Option<Parent>,
+    pwd: Option<OsString>,
+) -> Option<PathBuf> {
+    match image {
+        None => current,
+        Some(image) => callers_folder(image, owd, parent).or_else(|| folder_from(pwd)),
+    }
+}
+
+/// Moves an MCP server started from an AppImage back to its caller's folder, which a
+/// missing or relative `--repo` names. Every other process keeps its folder.
+pub fn leave_the_appimage_mount() {
+    let current = std::env::current_dir().ok();
+    let folder = mcp_folder_from(
+        AppImage::current().as_ref(),
+        current.as_deref(),
+        std::env::var_os("OWD"),
+        Parent::current(),
+    );
+    if let Some(folder) = folder {
+        // On failure the server starts in the mount and reports no repository there.
+        let _ = std::env::set_current_dir(folder);
+    }
+}
+
+/// `None` leaves the folder alone. `$PWD` is never used: a client that starts the
+/// server in a folder of its choice leaves `PWD` naming its own, and the server would
+/// quietly serve another repository.
+fn mcp_folder_from(
+    image: Option<&AppImage>,
+    current: Option<&Path>,
+    owd: Option<OsString>,
+    parent: Option<Parent>,
+) -> Option<PathBuf> {
+    let image = image?;
+    if !image.holds(current?) {
+        return None;
+    }
+    callers_folder(image, owd, parent)
+}
+
+/// What git exports to the programs it starts (hooks, `!` aliases, the commit editor) to
+/// point them at its repository: `git rev-parse --local-env-vars` on git 2.51.1, plus the
+/// namespace and quarantine names. `GIT_CONFIG_COUNT` stays out: a user sets that one for
+/// every git, and git itself keeps it when it moves to another repository.
+const CALLERS_REPOSITORY_VARS: [&str; 16] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_QUARANTINE_PATH",
+];
+
+const AUTHOR_VARS: [&str; 3] = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE"];
+
+/// Unties the app from the repository it was started in, and from the commit being made
+/// there: with these inherited, every git it runs would answer for that one. Call it while
+/// this process has a single thread.
+pub fn forget_the_callers_repository() {
+    for name in CALLERS_REPOSITORY_VARS {
+        std::env::remove_var(name);
+    }
+    // `git commit` hands its hooks and editor that commit's author, the date always as
+    // `@<seconds> <zone>`. Any other date, or none, means the user set the author.
+    let date = std::env::var_os("GIT_AUTHOR_DATE");
+    if date.is_some_and(|date| date.as_encoded_bytes().starts_with(b"@")) {
+        for name in AUTHOR_VARS {
+            std::env::remove_var(name);
+        }
+    }
+    // A commit that opens no editor tells its hooks so with this one.
+    if std::env::var_os("GIT_EDITOR").is_some_and(|editor| editor == ":") {
+        std::env::remove_var("GIT_EDITOR");
+    }
+}
+
+/// The program that starts this app again after this process is gone: what a detached
+/// start runs and what a link on PATH points at. `exe` is this process's own.
+#[cfg(unix)]
+pub(crate) fn app_program(image: Option<&AppImage>, exe: &Path) -> PathBuf {
+    if let Some(image) = image {
+        return match &image.file {
+            Some(file) => file.clone(),
+            None => image.mount.join("AppRun"),
+        };
+    }
+    let mut exe = exe.to_path_buf();
+    // Linux adds this to a running program's path once an update has replaced its file.
+    if !exe.exists() {
+        if let Some(path) = exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+            exe = path.into();
+        }
+    }
+    exe.canonicalize().unwrap_or(exe)
+}
+
+/// Starts the app so that it neither holds this terminal nor dies with it. The error
+/// is the reason to show.
+#[cfg(unix)]
+fn start_detached(resolved: &Resolved, asked_at: u64) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let app = app_program(AppImage::current().as_ref(), &exe);
+    let args = launch_args::hand_over_args(resolved, asked_at);
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = bundle_of(&app) {
+        return open_bundle(&bundle, args);
+    }
+    let home = dirs::home_dir()
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| "/".into());
+    // Not waited for: this process exits next.
+    detached_command(&app, args, &home)
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("{}: {e}", app.display()))
+}
+
+#[cfg(unix)]
+fn detached_command(app: &Path, args: Vec<OsString>, folder: &Path) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut cmd = std::process::Command::new(app);
+    crate::agent::sanitize_child_env(&mut cmd);
+    cmd.args(args)
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // A new session, so closing the terminal doesn't hang the app up. Never also a
+    // process group: std sets that first, and setsid then fails.
+    // SAFETY: the hook runs between fork and exec and makes only the system calls
+    // `setsid` and `close_range`, which are async-signal-safe: neither takes a lock or
+    // allocates.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The app would hold the rest of this terminal's open files as long as it runs:
+            // an AppImage's mount, a script's lock. Marked, not closed, since std reports a
+            // failed exec through one. A kernel older than 5.11 refuses and changes nothing.
+            #[cfg(target_os = "linux")]
+            libc::syscall(
+                libc::SYS_close_range,
+                3,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            );
+            Ok(())
+        });
+    }
+    cmd
+}
+
+/// The `X.app` that `exe` runs from.
+#[cfg(any(target_os = "macos", test))]
+fn bundle_of(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let bundle = macos.parent()?.parent()?;
+    let shaped =
+        macos.ends_with("Contents/MacOS") && bundle.extension().is_some_and(|ext| ext == "app");
+    shaped.then(|| bundle.to_path_buf())
+}
+
+/// `-n` starts a second process, which hands the arguments to a running app; without
+/// it `open` only brings the running one forward and drops them.
+#[cfg(any(target_os = "macos", test))]
+fn open_args(bundle: &Path, args: Vec<OsString>) -> Vec<OsString> {
+    let mut all: Vec<OsString> = vec!["-n".into(), bundle.into(), "--args".into()];
+    all.extend(args);
+    all
+}
+
+#[cfg(target_os = "macos")]
+fn open_bundle(bundle: &Path, args: Vec<OsString>) -> Result<(), String> {
+    let out = std::process::Command::new("/usr/bin/open")
+        .args(open_args(bundle, args))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    Err(if reason.is_empty() {
+        out.status.to_string()
+    } else {
+        reason
+    })
+}
+
+/// The link-free path of `exe`, when it was started through a link. macOS reports a
+/// program's path as launched, and Tauri refuses to update or relaunch a path with a
+/// link in it.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn behind_a_link(exe: &Path) -> Option<PathBuf> {
+    exe.ancestors()
+        .any(Path::is_symlink)
+        .then(|| exe.canonicalize().ok())
+        .flatten()
+}
+
+/// Replaces this process with the program behind the link it was started through, so
+/// the pid, the terminal and the standard streams stay. Returns when there is no link
+/// or the system refuses; the app then starts as it is.
+#[cfg(target_os = "macos")]
+fn run_the_real_binary() {
+    use std::os::unix::process::CommandExt;
+    if let Some(real) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| behind_a_link(&exe))
+    {
+        let _ = std::process::Command::new(real)
+            .args(std::env::args_os().skip(1))
+            .exec();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source_scan::{
+        first_failing, flips, fn_text, open_text, prepended, respell_first_callee, spliced, Scan,
+    };
+
+    fn args(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    fn temp() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("gd-launch-")
+            .tempdir()
+            .unwrap()
+    }
+
+    fn text(path: impl AsRef<Path>) -> String {
+        path.as_ref().to_str().unwrap().to_owned()
+    }
+
+    fn open(path: &str) -> LaunchRequest {
+        LaunchRequest::Open { path: path.into() }
+    }
+
+    #[test]
+    fn launch_requests_have_exactly_the_wire_keys() {
+        let wire = |request: LaunchRequest| serde_json::to_value(request).unwrap();
+        assert_eq!(
+            wire(open("/a")),
+            serde_json::json!({ "kind": "open", "path": "/a" })
+        );
+        assert_eq!(
+            wire(LaunchRequest::Clone {
+                source: "o/r".into(),
+                parent_dir: "/a".into(),
+            }),
+            serde_json::json!({ "kind": "clone", "source": "o/r", "parentDir": "/a" })
+        );
+        assert_eq!(
+            wire(LaunchRequest::Invalid {
+                message: "no".into()
+            }),
+            serde_json::json!({ "kind": "invalid", "message": "no" })
+        );
+    }
+
+    #[test]
+    fn a_launch_becomes_a_request_only_when_it_asks_for_something() {
+        let dir = temp();
+        std::fs::create_dir(dir.path().join("lib")).unwrap();
+        let request = |words: &[&str]| {
+            request_from(&args(words), Some(dir.path()), 7).map(|(asked_at, request)| {
+                assert_eq!(asked_at, 7, "{words:?}");
+                request
+            })
+        };
+        assert_eq!(request(&["lib"]), Some(open(&text(dir.path().join("lib")))));
+        assert_eq!(
+            request(&["clone", "https://github.com/o/r"]),
+            Some(LaunchRequest::Clone {
+                source: "https://github.com/o/r".into(),
+                parent_dir: text(dir.path()),
+            })
+        );
+        for words in [&["none"][..], &["open", "a", "b"], &["clone"]] {
+            assert!(
+                matches!(request(words), Some(LaunchRequest::Invalid { .. })),
+                "{words:?}"
+            );
+        }
+        let here = text(dir.path());
+        for words in [
+            &[][..],
+            &["mcp", "open"],
+            &["--help"],
+            &["--version"],
+            &["--hepl"],
+            &["--from-terminal", &here, "open", "--", &here],
+            &["--from-terminal", &here, "+1", "open", "--", &here],
+        ] {
+            assert_eq!(request(words), None, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn the_command_typed_last_wins_in_whatever_order_they_arrive() {
+        let slot = LaunchSlot::default();
+        let store = |asked_at, path: &str| slot.store(asked_at, open(path), || 100);
+        assert_eq!(slot.take(), None);
+
+        assert!(store(20, "newer"));
+        assert!(!store(10, "older"), "older, before a take");
+        assert_eq!(slot.take(), Some(open("newer")));
+        assert_eq!(slot.take(), None);
+        assert!(!store(10, "older"), "older, after a take");
+        assert_eq!(slot.take(), None);
+
+        assert!(store(30, "next"));
+        assert!(store(40, "last"));
+        assert_eq!(slot.take(), Some(open("last")));
+
+        assert!(store(50, "one"));
+        assert!(store(50, "other"), "typed at the same moment");
+        assert_eq!(slot.take(), Some(open("other")));
+    }
+
+    #[test]
+    fn a_first_start_and_a_forwarded_launch_are_ordered_by_when_they_were_typed() {
+        let dir = temp();
+        let clone = |source: &str| LaunchRequest::Clone {
+            source: source.into(),
+            parent_dir: text(dir.path()),
+        };
+        let handed = |source: &str, asked_at| {
+            let resolved = Resolved::Clone {
+                source: source.into(),
+                terminal_dir: text(dir.path()),
+            };
+            launch_args::hand_over_args(&resolved, asked_at)
+        };
+        let started = |args: &[OsString], arrived| {
+            LaunchSlot::started_with(args, Some(dir.path()), arrived, || 1000)
+        };
+        let forward = |slot: &LaunchSlot, args: Vec<OsString>, arrived| {
+            let argv = std::iter::once("gitdesktop".into())
+                .chain(args.into_iter().map(|arg| arg.into_string().unwrap()))
+                .collect();
+            receive(slot, argv, &text(dir.path()), arrived, || 1000)
+        };
+
+        let slot = started(&handed("o/first", 50), 60);
+        assert!(!forward(&slot, handed("o/older", 40), 70), "before a take");
+        assert_eq!(slot.take(), Some(clone("o/first")));
+        assert!(!forward(&slot, handed("o/older", 40), 70), "after a take");
+        // Typed after the first start's command, though before that start was up.
+        assert!(forward(&slot, handed("o/newer", 55), 70));
+        assert_eq!(slot.take(), Some(clone("o/newer")));
+
+        // Without a moment of its own, a launch counts from when it arrived.
+        let typed = |source: &str| args(&["clone", source]);
+        let slot = started(&typed("o/first"), 60);
+        assert!(!forward(&slot, handed("o/older", 55), 70));
+        assert!(forward(&slot, typed("o/newer"), 80));
+        assert!(!forward(&slot, handed("o/older", 75), 90));
+        assert_eq!(slot.take(), Some(clone("o/newer")));
+    }
+
+    #[test]
+    fn a_wrong_clock_never_blocks_the_next_command() {
+        const HOUR: u64 = 3_600_000_000_000;
+        // Typed with the clock an hour ahead, and corrected before it arrived.
+        let slot = LaunchSlot::default();
+        assert!(slot.store(HOUR + 10, open("ahead"), || 10));
+        assert!(slot.store(20, open("next"), || 21));
+        assert_eq!(slot.take(), Some(open("next")));
+
+        // It counts as typed when it arrived, so an older one stays too late.
+        let slot = LaunchSlot::default();
+        assert!(slot.store(HOUR + 10, open("ahead"), || 10));
+        assert!(!slot.store(5, open("older"), || 11), "typed before it");
+        // Nor does its own moment come back once the clock gets there.
+        assert!(
+            slot.store(HOUR + 5, open("hour later"), || HOUR + 11),
+            "typed an hour later"
+        );
+        assert_eq!(slot.take(), Some(open("hour later")));
+
+        // The clock was set back an hour after a command landed.
+        let slot = LaunchSlot::default();
+        assert!(slot.store(HOUR, open("before"), || HOUR));
+        assert!(slot.store(5, open("after"), || 6), "typed after the change");
+        assert!(!slot.store(4, open("older"), || 7), "ordered again");
+        assert_eq!(slot.take(), Some(open("after")));
+
+        // A clock read before the lock could be older than what is stored by then.
+        let slot = LaunchSlot::default();
+        slot.store(5, open("any"), || {
+            assert!(slot.held.try_lock().is_err(), "read under the lock");
+            6
+        });
+    }
+
+    #[test]
+    fn a_launchs_moment_is_read_before_anything_can_delay_it() {
+        let this = include_str!("launch.rs");
+        let launcher = include_str!("terminal_launcher.rs");
+        for (source, name, read) in [
+            // Its next statement is the window call.
+            (this, "hand_off", "let arrived = launch_args::now();"),
+            (this, "for_this_start", "let arrived = launch_args::now();"),
+            (
+                this,
+                "answer_terminal",
+                "let asked_at = launch_args::now();",
+            ),
+            (launcher, "run", "let asked_at = now();"),
+        ] {
+            let scan = Scan::body(name, &fn_text(name, source, name));
+            let check = |scan: &Scan| {
+                let first = scan.stmts().first();
+                first_failing(&[(first.is_some_and(|stmt| stmt.is(read)), "reads it first")])
+            };
+            assert_eq!(check(&scan), Ok(()), "{name}");
+            let first = scan.stmts().expect_first();
+            let second = first.next().unwrap();
+            let both = first.at().start..second.at().end;
+            let swapped = format!("{}\n{}", second.src(), first.src());
+            flips(
+                &check,
+                &scan,
+                &spliced(&open_text(&scan), both, &swapped),
+                "with its first two statements swapped",
+                "reads it first",
+            );
+        }
+
+        let scan = Scan::body("hand_off", &fn_text("launch.rs", this, "hand_off"));
+        let check = |scan: &Scan| {
+            let window = scan.stmts().iter().nth(1);
+            let receive = scan.calls("receive").expect_one();
+            first_failing(&[
+                (
+                    window.is_some_and(|stmt| stmt.is("crate::tray::show_main_window(app);")),
+                    "shows the window next",
+                ),
+                (
+                    receive.arg(3).is_some_and(|arg| arg.is("arrived")),
+                    "hands that moment on",
+                ),
+                (
+                    receive.arg(4).is_some_and(|arg| arg.is("launch_args::now")),
+                    "hands the live clock on",
+                ),
+            ])
+        };
+        assert_eq!(check(&scan), Ok(()));
+        let handed = scan.calls("receive").expect_one().arg(3).unwrap().at();
+        flips(
+            &check,
+            &scan,
+            &spliced(&open_text(&scan), handed, "launch_args::now()"),
+            "with the clock read once the request is handled",
+            "hands that moment on",
+        );
+        let clock = scan.calls("receive").expect_one().arg(4).unwrap().at();
+        flips(
+            &check,
+            &scan,
+            &spliced(&open_text(&scan), clock, "move || arrived"),
+            "with the moment standing in for the clock",
+            "hands the live clock on",
+        );
+    }
+
+    #[test]
+    fn a_forwarded_launch_stores_only_a_request() {
+        let dir = temp();
+        let cwd = text(dir.path());
+        let slot = LaunchSlot::default();
+        assert!(slot.store(1, open("pending"), || 1));
+        let forward = |words: &[&str], cwd: &str| {
+            let argv = [&["gitdesktop"], words].concat();
+            let argv = argv.into_iter().map(str::to_owned).collect();
+            receive(&slot, argv, cwd, 2, || 3)
+        };
+        for words in [&[][..], &["--hepl"], &["mcp"], &["--version"]] {
+            assert!(!forward(words, &cwd), "{words:?}");
+        }
+        assert_eq!(slot.take(), Some(open("pending")));
+
+        assert!(forward(&["open"], &cwd));
+        assert_eq!(slot.take(), Some(open(&cwd)));
+
+        // `src` exists beside this test process, which must never answer for the sender.
+        assert!(forward(&["src"], ""));
+        assert_eq!(
+            slot.take(),
+            Some(LaunchRequest::Invalid {
+                message: "Couldn't tell which folder to start from. Give the full path.".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_relaunch_replays_no_argument() {
+        let mut env = tauri::Env::default();
+        env.args_os = args(&["gitdesktop", "clone", "o/r"]);
+        assert_eq!(
+            without_arguments(env.clone()).args_os,
+            args(&["gitdesktop"])
+        );
+        env.args_os.clear();
+        assert!(without_arguments(env).args_os.is_empty());
+    }
+
+    #[test]
+    fn a_start_answers_the_terminal_only_where_it_can_be_read() {
+        let dir = temp();
+        let step = |words: &[&str], windows, on_terminal| {
+            first_step(
+                &launch_args::parse(&args(words)),
+                windows,
+                on_terminal,
+                true,
+                || Some(dir.path().to_path_buf()),
+            )
+        };
+        let refuse = |text: &str, code| FirstStep::Refuse {
+            text: text.to_owned(),
+            code,
+        };
+        let hint = "Run gitdesktop --help to see the commands.";
+
+        let hepl = format!("Unknown option --hepl.\n{hint}");
+        assert_eq!(step(&["--hepl"], false, true), refuse(&hepl, 2));
+        assert_eq!(step(&["--hepl"], false, false), FirstStep::Continue);
+        assert_eq!(step(&["--hepl"], true, false), FirstStep::Continue);
+        assert_eq!(step(&["--hepl"], true, true), FirstStep::Continue);
+
+        let clone = format!("gitdesktop clone needs one address or owner/name.\n{hint}");
+        let missing = format!("There's no folder at {}.", text(dir.path().join("none")));
+        let resolved = Resolved::Open {
+            path: text(dir.path()),
+            terminal_dir: text(dir.path()),
+        };
+        let handed: Vec<String> = launch_args::hand_over_args(&resolved, 1)
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect();
+        let handed: Vec<&str> = handed.iter().map(String::as_str).collect();
+        for on_terminal in [true, false] {
+            assert_eq!(step(&["clone"], false, on_terminal), refuse(&clone, 2));
+            assert_eq!(step(&["none"], false, on_terminal), refuse(&missing, 1));
+            assert_eq!(
+                step(&["open"], false, on_terminal),
+                FirstStep::Detach(resolved.clone())
+            );
+            for words in [&["clone"][..], &["none"], &["open"]] {
+                assert_eq!(
+                    step(words, true, on_terminal),
+                    FirstStep::Continue,
+                    "{words:?}"
+                );
+            }
+            for windows in [true, false] {
+                assert_eq!(step(&[], windows, on_terminal), FirstStep::Continue);
+                assert_eq!(step(&handed, windows, on_terminal), FirstStep::Continue);
+                assert_eq!(
+                    step(&["--help"], windows, on_terminal),
+                    FirstStep::Print(launch_args::help_text(true))
+                );
+                assert_eq!(
+                    step(&["--version"], windows, on_terminal),
+                    FirstStep::Print(launch_args::version_line())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_that_needs_a_window_says_when_no_desktop_is_there() {
+        let dir = temp();
+        let step = |words: &[&str], windows| {
+            let parsed = launch_args::parse(&args(words));
+            first_step(&parsed, windows, true, false, || {
+                Some(dir.path().to_path_buf())
+            })
+        };
+        let refuse = |text: String| FirstStep::Refuse { text, code: 1 };
+        let no_desktop = "There's no desktop session here, so GitDesktop can't open. Run the command in a terminal on your desktop.";
+        for words in [&["open"][..], &["."], &["clone", "o/r"]] {
+            assert_eq!(step(words, false), refuse(no_desktop.into()), "{words:?}");
+            assert_eq!(step(words, true), FirstStep::Continue, "{words:?}");
+        }
+        // A folder mistake is reported first.
+        let missing = format!("There's no folder at {}.", text(dir.path().join("none")));
+        assert_eq!(step(&["none"], false), refuse(missing));
+        assert_eq!(step(&[], false), FirstStep::Continue);
+        assert_eq!(
+            step(&["--version"], false),
+            FirstStep::Print(launch_args::version_line())
+        );
+    }
+
+    /// Off Linux the real answer is always true, so no run there would notice a constant.
+    #[test]
+    fn the_terminals_answer_asks_whether_a_window_can_open() {
+        let body = fn_text("launch.rs", include_str!("launch.rs"), "answer_terminal");
+        let answer = Scan::body("answer_terminal", &body);
+        let check = |scan: &Scan| {
+            let step = scan.calls("first_step");
+            first_failing(&[
+                (step.len() == 1, "takes one step"),
+                (
+                    step.first()
+                        .and_then(|step| step.arg(3))
+                        .is_some_and(|arg| arg.is("on_a_desktop()")),
+                    "hands over the desktop's own answer",
+                ),
+            ])
+        };
+        assert_eq!(check(&answer), Ok(()));
+        let asked = answer.calls("on_a_desktop").expect_one().at();
+        flips(
+            &check,
+            &answer,
+            &spliced(&open_text(&answer), asked, "true"),
+            "with a constant in its place",
+            "hands over the desktop's own answer",
+        );
+    }
+
+    #[test]
+    fn a_display_counts_only_when_it_is_named() {
+        let name = |value: &str| Some(OsString::from(value));
+        for (x11, wayland, named) in [
+            (None, None, false),
+            (name(""), None, false),
+            (name(""), name(""), false),
+            (name(":0"), None, true),
+            (name(":0"), name(""), true),
+            (None, name("wayland-0"), true),
+            (name(""), name("wayland-0"), true),
+        ] {
+            assert_eq!(
+                names_a_display(x11.clone(), wayland.clone()),
+                named,
+                "{x11:?} {wayland:?}"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(on_a_desktop());
+    }
+
+    /// Set by a parent test for the copy of this test binary it runs.
+    const FORGETTING_CHILD: &str = "GD_TEST_FORGETTING_CHILD";
+    /// `git rev-parse --local-env-vars` on git 2.51.1 without `GIT_CONFIG_COUNT`, then the
+    /// two names it leaves out.
+    const FORGOTTEN: [&str; 16] = [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_QUARANTINE_PATH",
+    ];
+    const KEPT: [&str; 4] = ["GIT_CONFIG_COUNT", "GIT_SSH_COMMAND", "GIT_EDITOR", "PATH"];
+
+    /// The child half: it changes its own process's environment, never the test run's.
+    #[test]
+    #[ignore = "run by the tests that call what_a_child_keeps"]
+    fn forgetting_child() {
+        if std::env::var_os(FORGETTING_CHILD).is_none() {
+            return;
+        }
+        let print_what_is_set = |when: &str| {
+            let set: Vec<&str> = [&FORGOTTEN[..], &AUTHOR_VARS[..], &KEPT[..]]
+                .concat()
+                .into_iter()
+                .filter(|name| std::env::var_os(name).is_some())
+                .collect();
+            println!("\n{when}: {}", set.join(" "));
+        };
+        print_what_is_set("before");
+        forget_the_callers_repository();
+        print_what_is_set("after");
+    }
+
+    /// The names set in a child process started with `vars`, before and after it forgets
+    /// its caller. PATH is inherited; an author or editor of this test run's is not.
+    fn what_a_child_keeps(vars: &[(&str, &str)]) -> [String; 2] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "launch::tests::forgetting_child",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(FORGETTING_CHILD, "1");
+        for name in [&FORGOTTEN[..], &AUTHOR_VARS[..], &KEPT[..3]].concat() {
+            child.env_remove(name);
+        }
+        child.envs(vars.iter().copied());
+        let out = child.output().unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let line = |when: &str| {
+            let found = printed.lines().find_map(|line| line.strip_prefix(when));
+            found.unwrap_or_else(|| panic!("no {when:?} line in: {printed}"))
+        };
+        [line("before: ").to_owned(), line("after: ").to_owned()]
+    }
+
+    #[test]
+    fn the_app_forgets_its_callers_repository_and_nothing_else() {
+        let vars: Vec<(&str, &str)> = FORGOTTEN
+            .iter()
+            .chain(&KEPT[..3])
+            .map(|name| (*name, "1"))
+            .collect();
+        let [before, after] = what_a_child_keeps(&vars);
+        assert_eq!(before, [&FORGOTTEN[..], &KEPT[..]].concat().join(" "));
+        assert_eq!(after, KEPT.join(" "));
+    }
+
+    #[test]
+    fn the_app_forgets_the_author_of_its_callers_commit_but_not_one_the_user_set() {
+        let (name, email) = (("GIT_AUTHOR_NAME", "A"), ("GIT_AUTHOR_EMAIL", "a@b"));
+        let date = |value| ("GIT_AUTHOR_DATE", value);
+        let all = "GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE PATH";
+        let kept = |vars: &[(&str, &str)]| what_a_child_keeps(vars);
+        assert_eq!(
+            kept(&[name, email, date("@1700000000 +0200")]),
+            [all, "PATH"]
+        );
+        for users in ["2023-11-14T22:13:20", "1700000000 +0200", " @1700000000"] {
+            assert_eq!(kept(&[name, email, date(users)]), [all, all], "{users:?}");
+        }
+        let undated = "GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL PATH";
+        assert_eq!(kept(&[name, email]), [undated, undated]);
+        // Windows matches a name in any case, for the read and the removal alike.
+        #[cfg(windows)]
+        assert_eq!(
+            kept(&[("git_author_name", "A"), ("Git_Author_Date", "@1 +0000")]),
+            ["GIT_AUTHOR_NAME GIT_AUTHOR_DATE PATH", "PATH"]
+        );
+    }
+
+    #[test]
+    fn the_app_forgets_only_the_editor_that_stands_for_none() {
+        let kept = |editor| what_a_child_keeps(&[("GIT_EDITOR", editor)]);
+        assert_eq!(kept(":"), ["GIT_EDITOR PATH", "PATH"]);
+        for users in ["vim", ": ", "::", "code --wait"] {
+            assert_eq!(kept(users), ["GIT_EDITOR PATH"; 2], "{users:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_apps_own_start_forgets_its_callers_repository() {
+        let body = fn_text("main.rs", include_str!("main.rs"), "main");
+        let main = Scan::body("main", &body);
+        let check = |scan: &Scan| {
+            let forget = scan.calls("gitdesktop_lib::forget_the_callers_repository");
+            let run = scan.stmts().last();
+            let before_run = run.as_ref().and_then(|run| run.prev());
+            first_failing(&[
+                (forget.len() == 1, "forgets once"),
+                (
+                    run.is_some_and(|stmt| stmt.is("gitdesktop_lib::run()"))
+                        && before_run.is_some_and(|stmt| {
+                            stmt.is("gitdesktop_lib::forget_the_callers_repository();")
+                        }),
+                    "as the last step before the app starts",
+                ),
+                (
+                    scan.ordered(&[
+                        &scan.calls("gitdesktop_lib::run_mcp_server"),
+                        &scan.calls("gitdesktop_lib::answer_terminal"),
+                        &forget,
+                    ]),
+                    "after the MCP server and the terminal's answers",
+                ),
+            ])
+        };
+        assert_eq!(check(&main), Ok(()));
+        let name = "forget_the_callers_repository";
+        let without = respell_first_callee("main", &body, name, "other");
+        flips(&check, &main, &without, "without the call", "forgets once");
+        flips(
+            &check,
+            &main,
+            &prepended("main", &without, &format!("gitdesktop_lib::{name}();")),
+            "with the call ahead of the MCP branch",
+            "as the last step before the app starts",
+        );
+        flips(
+            &check,
+            &main,
+            &respell_first_callee("main", &body, "run_mcp_server", "other"),
+            "with no MCP branch ahead of it",
+            "after the MCP server and the terminal's answers",
+        );
+    }
+
+    /// A running image's layout: the program in the runtime's folder, the image file
+    /// beside it, and the user's folder.
+    struct ImageDirs {
+        _root: tempfile::TempDir,
+        mount: PathBuf,
+        exe: PathBuf,
+        file: PathBuf,
+        user: PathBuf,
+    }
+
+    fn image_dirs() -> ImageDirs {
+        let root = temp();
+        let base = dunce::canonicalize(root.path()).unwrap();
+        let dirs = ImageDirs {
+            _root: root,
+            mount: base.join(".mount_GitDesAbC123"),
+            exe: base.join(".mount_GitDesAbC123/usr/bin/gitdesktop"),
+            file: base.join("GitDesktop.AppImage"),
+            user: base.join("user"),
+        };
+        std::fs::create_dir_all(dirs.exe.parent().unwrap()).unwrap();
+        std::fs::create_dir(&dirs.user).unwrap();
+        std::fs::write(&dirs.exe, "").unwrap();
+        std::fs::write(&dirs.file, "").unwrap();
+        dirs
+    }
+
+    fn os(path: &Path) -> Option<OsString> {
+        Some(path.into())
+    }
+
+    #[test]
+    fn an_appimage_counts_only_when_it_holds_this_program() {
+        let d = image_dirs();
+        assert_eq!(
+            AppImage::from_parts(os(&d.mount), os(&d.file), &d.exe),
+            Some(AppImage {
+                mount: d.mount.clone(),
+                file: Some(d.file.clone()),
+            })
+        );
+        for file in [
+            None,
+            Some("".into()),
+            Some("GitDesktop.AppImage".into()),
+            os(&d.mount),
+            os(&d.file.with_extension("gone")),
+        ] {
+            assert_eq!(
+                AppImage::from_parts(os(&d.mount), file.clone(), &d.exe),
+                Some(AppImage {
+                    mount: d.mount.clone(),
+                    file: None,
+                }),
+                "{file:?}"
+            );
+        }
+        for appdir in [None, Some("".into()), Some(".".into()), os(&d.user)] {
+            assert_eq!(
+                AppImage::from_parts(appdir.clone(), os(&d.file), &d.exe),
+                None,
+                "{appdir:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_image_file_counts_only_in_a_folder_the_runtime_made() {
+        let d = image_dirs();
+        let file_in = |name: &str| {
+            let mount = d.user.join(name);
+            let exe = mount.join("usr/bin/gitdesktop");
+            AppImage::from_parts(os(&mount), os(&d.file), &exe)
+                .unwrap()
+                .file
+        };
+        for name in [
+            ".mount_GitDesAbC123",
+            "appimage_extracted_0123456789abcdef",
+            "my tmp/.mount_GitDesAbC123",
+            "my tmp/appimage_extracted_0123456789abcdef",
+        ] {
+            assert_eq!(file_in(name).as_ref(), Some(&d.file), "{name}");
+        }
+        for name in [
+            "squashfs-root",
+            ".mount_GitDesAbC123/squashfs-root",
+            "appimage_extracted_0123456789abcdef/squashfs-root",
+            "my.mount_GitDesAbC123",
+            "my-appimage_extracted_0123456789abcdef",
+        ] {
+            assert_eq!(file_in(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_image_unpacked_by_hand_ignores_what_its_terminal_exported() {
+        let d = image_dirs();
+        let hand = d.mount.with_file_name("squashfs-root");
+        let exe = hand.join("usr/bin/gitdesktop");
+        let inherited = AppImage::from_parts(os(&hand), os(&d.file), &exe);
+        let clean = AppImage::from_parts(os(&hand), None, &exe);
+        assert!(clean.is_some());
+        assert_eq!(inherited, clean, "the program to start and to name");
+
+        let other = d.mount.parent().unwrap();
+        let inside = hand.join("usr");
+        for image in [&inherited, &clean] {
+            let image = image.as_ref();
+            for exe in [&d.exe, &d.file] {
+                let parent = || {
+                    Some(Parent {
+                        exe: exe.clone(),
+                        folder: d.user.clone(),
+                    })
+                };
+                assert_eq!(
+                    mcp_folder_from(image, Some(&inside), os(&d.user), parent()),
+                    None,
+                    "the server stays"
+                );
+                assert_eq!(
+                    terminal_folder_from(
+                        image,
+                        Some(inside.clone()),
+                        os(&d.user),
+                        parent(),
+                        os(other)
+                    ),
+                    Some(other.to_path_buf()),
+                    "a command asks the shell"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_typed_into_an_appimage_keeps_the_users_folder() {
+        let d = image_dirs();
+        let image = AppImage::from_parts(os(&d.mount), os(&d.file), &d.exe);
+        let foreign = AppImage::from_parts(os(&d.user), os(&d.file), &d.exe);
+        let other = d.mount.parent().unwrap();
+        let from = |image: &Option<AppImage>, owd, pwd| {
+            terminal_folder_from(image.as_ref(), Some(d.mount.clone()), owd, None, pwd)
+        };
+        assert_eq!(from(&image, os(&d.user), os(other)).as_ref(), Some(&d.user));
+        assert_eq!(from(&image, None, os(&d.user)).as_ref(), Some(&d.user));
+        for owd in [
+            Some("".into()),
+            Some("user".into()),
+            os(&d.file),
+            os(&d.user.join("gone")),
+        ] {
+            assert_eq!(from(&image, owd, os(other)), Some(other.to_path_buf()));
+        }
+        assert_eq!(from(&image, None, None), None);
+        assert_eq!(
+            from(&foreign, os(&d.user), os(&d.user)).as_ref(),
+            Some(&d.mount)
+        );
+    }
+
+    #[test]
+    fn an_mcp_server_leaves_the_mount_only_for_the_folder_its_runtime_saved() {
+        let d = image_dirs();
+        let image = AppImage::from_parts(os(&d.mount), os(&d.file), &d.exe);
+        let foreign = AppImage::from_parts(os(&d.user), os(&d.file), &d.exe);
+        let inside = d.mount.join("usr");
+        let folder = |image: &Option<AppImage>, current: &Path, owd| {
+            mcp_folder_from(image.as_ref(), Some(current), owd, None)
+        };
+        assert_eq!(folder(&image, &inside, os(&d.user)), Some(d.user.clone()));
+        assert_eq!(folder(&image, &d.mount, os(&d.user)), Some(d.user.clone()));
+        for owd in [None, Some("".into()), Some("user".into())] {
+            assert_eq!(folder(&image, &inside, owd), None);
+        }
+        assert_eq!(folder(&image, &d.user, os(&d.user)), None);
+        assert_eq!(folder(&foreign, &inside, os(&d.user)), None);
+        assert_eq!(folder(&None, &inside, os(&d.user)), None);
+        assert_eq!(
+            mcp_folder_from(image.as_ref(), None, os(&d.user), None),
+            None
+        );
+    }
+
+    #[test]
+    fn an_image_that_unpacks_itself_waits_in_the_users_folder() {
+        let d = image_dirs();
+        let image = AppImage::from_parts(os(&d.mount), os(&d.file), &d.exe);
+        let unpacked = AppImage::from_parts(os(&d.mount), None, &d.exe);
+        let other = d.mount.parent().unwrap();
+        let both = |image: &Option<AppImage>,
+                    current: &Path,
+                    owd: Option<OsString>,
+                    exe: &Path,
+                    folder: &Path| {
+            let parent = || {
+                Some(Parent {
+                    exe: exe.into(),
+                    folder: folder.into(),
+                })
+            };
+            let image = image.as_ref();
+            (
+                mcp_folder_from(image, Some(current), owd.clone(), parent()),
+                terminal_folder_from(image, Some(current.into()), owd, parent(), os(other)),
+            )
+        };
+        let users = (Some(d.user.clone()), Some(d.user.clone()));
+        // The server keeps its folder, and a typed command goes on to the shell's.
+        let no_answer = (None, Some(other.to_path_buf()));
+
+        let respelled = d.user.join("..").join("GitDesktop.AppImage");
+        for runtime in [&d.file, &respelled] {
+            assert_eq!(both(&image, &d.mount, None, runtime, &d.user), users);
+        }
+        for parent in [&d.exe, &d.file.with_extension("gone")] {
+            assert_eq!(
+                both(&image, &d.mount, None, parent, &d.user),
+                no_answer,
+                "{parent:?} is not the image"
+            );
+        }
+        assert_eq!(
+            both(&image, &d.mount, os(other), &d.file, &d.user),
+            users,
+            "an inherited OWD loses to the unpacking parent"
+        );
+        // `src` exists beside this test process, which must never answer for the parent.
+        for folder in [&d.user.join("gone"), Path::new("src")] {
+            for inherited in [None, os(&d.mount)] {
+                assert_eq!(
+                    both(&image, &d.mount, inherited, &d.file, folder),
+                    no_answer,
+                    "{folder:?}"
+                );
+            }
+        }
+        assert_eq!(
+            both(&image, &d.mount, os(&d.user), &d.exe, other),
+            users,
+            "a mounted image's OWD answers under any other parent"
+        );
+        assert_eq!(
+            both(&unpacked, &d.mount, None, &d.file, &d.user),
+            no_answer,
+            "an image unpacked by hand"
+        );
+        assert_eq!(
+            both(&None, &d.mount, None, &d.file, &d.user),
+            (None, Some(d.mount.clone())),
+            "outside an AppImage"
+        );
+        // A server started in a folder of its own keeps it.
+        assert_eq!(both(&image, other, None, &d.file, &d.user).0, None);
+    }
+
+    /// Set by its parent test for the copy of this test binary it runs.
+    #[cfg(target_os = "linux")]
+    const LEAVING_CHILD: &str = "GD_TEST_LEAVING_CHILD";
+
+    /// The child half: it changes its own process's folder, never the test run's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by a_server_asks_the_process_that_started_it"]
+    fn leaving_child() {
+        if std::env::var_os(LEAVING_CHILD).is_none() {
+            return;
+        }
+        // Ahead of the move, which changes the folder it is asked from.
+        println!("\ntyped in: {}", terminal_folder().unwrap().display());
+        leave_the_appimage_mount();
+        println!("folder: {}", std::env::current_dir().unwrap().display());
+    }
+
+    /// This test binary stands in for the image: it is the child's parent and its own
+    /// folder is the caller's. A typed command asks that parent too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_asks_the_process_that_started_it() {
+        let d = image_dirs();
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let mount = exe.parent().unwrap();
+        let unpacked = d.user.join("appimage_extracted_0");
+        std::os::unix::fs::symlink(mount, &unpacked).unwrap();
+        let folders = |image: &Path| {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "launch::tests::leaving_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .current_dir(mount)
+                .env(LEAVING_CHILD, "1")
+                .env("APPDIR", &unpacked)
+                .env("APPIMAGE", image)
+                .env("PWD", &d.user)
+                .env_remove("OWD")
+                .output()
+                .unwrap();
+            let printed = String::from_utf8_lossy(&out.stdout);
+            ["typed in: ", "folder: "].map(|label| {
+                let found = printed.lines().find_map(|line| line.strip_prefix(label));
+                PathBuf::from(found.unwrap_or_else(|| panic!("no {label:?} in: {printed}")))
+            })
+        };
+        let own = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_ne!(own, mount);
+        assert_eq!(folders(&exe), [own.clone(), own]);
+        assert_eq!(
+            folders(&d.file),
+            [d.user.clone(), mount.into()],
+            "started by another program"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mount_under_a_linked_temp_folder_still_counts() {
+        let d = image_dirs();
+        let link = d.mount.with_file_name("linked");
+        std::os::unix::fs::symlink(&d.mount, &link).unwrap();
+        let image = AppImage::from_parts(os(&link), None, &d.exe).unwrap();
+        assert!(image.holds(&link) && image.holds(&d.mount));
+        assert!(!image.holds(&d.user));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_program_to_start_outlives_this_process() {
+        let d = image_dirs();
+        let image = AppImage::from_parts(os(&d.mount), os(&d.file), &d.exe);
+        assert_eq!(app_program(image.as_ref(), &d.exe), d.file);
+        let unpacked = AppImage::from_parts(os(&d.mount), None, &d.exe);
+        assert_eq!(
+            app_program(unpacked.as_ref(), &d.exe),
+            d.mount.join("AppRun")
+        );
+
+        let link = d.user.join("gitdesktop");
+        std::os::unix::fs::symlink(&d.exe, &link).unwrap();
+        assert_eq!(app_program(None, &link), d.exe);
+        let marked = |path: &Path| PathBuf::from(format!("{} (deleted)", path.display()));
+        assert_eq!(app_program(None, &marked(&d.exe)), d.exe);
+        // A file really named that way keeps its name.
+        std::fs::write(marked(&d.exe), "").unwrap();
+        assert_eq!(app_program(None, &marked(&d.exe)), marked(&d.exe));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_start_through_a_link_has_a_program_behind_it() {
+        let d = image_dirs();
+        assert_eq!(behind_a_link(&d.exe), None);
+        let link = d.user.join("gitdesktop");
+        std::os::unix::fs::symlink(&d.exe, &link).unwrap();
+        assert_eq!(behind_a_link(&link).as_ref(), Some(&d.exe));
+        // A linked folder on the way counts too, and the answer is never a link itself.
+        let folder = d.mount.with_file_name("linked");
+        std::os::unix::fs::symlink(&d.mount, &folder).unwrap();
+        let real = behind_a_link(&folder.join("usr/bin/gitdesktop")).unwrap();
+        assert_eq!(real, d.exe);
+        assert_eq!(behind_a_link(&real), None);
+    }
+
+    #[test]
+    fn a_bundle_starts_through_open_with_a_new_process() {
+        let bundle = Path::new("/Applications/Git Desktop.app");
+        let exe = bundle.join("Contents/MacOS/gitdesktop");
+        assert_eq!(bundle_of(&exe).as_deref(), Some(bundle));
+        for exe in [
+            "/usr/local/bin/gitdesktop",
+            "/x/Contents/MacOS/gitdesktop",
+            "/x.app/Contents/Resources/gitdesktop",
+            "gitdesktop",
+        ] {
+            assert_eq!(bundle_of(Path::new(exe)), None, "{exe}");
+        }
+        assert_eq!(
+            open_args(bundle, args(&["open", "--", "/a b"])),
+            args(&[
+                "-n",
+                "/Applications/Git Desktop.app",
+                "--args",
+                "open",
+                "--",
+                "/a b"
+            ])
+        );
+    }
+
+    /// A script stands in for the app and records what the kernel says about it.
+    /// Its streams are read into a variable first: a shell can apply a command's redirect
+    /// to itself while the command runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_detached_start_leaves_the_terminal_behind() {
+        let dir = temp();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let home = root.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let app = root.join("app");
+        let out = |name: &str| std::fs::read(root.join(name)).unwrap();
+        crate::test_exec::write_executable(
+            &app,
+            &format!(
+                "#!/bin/sh\n\
+                 pwd -P > '{0}/cwd'\n\
+                 cd /proc/$$ || exit 1\n\
+                 cat cmdline > '{0}/argv'\n\
+                 cat environ > '{0}/environ'\n\
+                 cat stat > '{0}/stat'\n\
+                 fds=$(readlink fd/0 fd/1 fd/2)\n\
+                 echo \"$fds\" > '{0}/fds'\n",
+                root.display()
+            ),
+        );
+        let resolved = Resolved::Clone {
+            source: "a b & %PATH% $HOME 'q'".into(),
+            terminal_dir: text(&root),
+        };
+        let handed = launch_args::hand_over_args(&resolved, 1);
+        let mut cmd = detached_command(&app, handed.clone(), &home);
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == "PWD" && value.is_none()),
+            "PWD is dropped"
+        );
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+
+        let argv: Vec<OsString> = out("argv")
+            .split(|b| *b == 0)
+            .map(|arg| String::from_utf8(arg.to_vec()).unwrap().into())
+            .collect();
+        // The interpreter and the script come first, and a NUL ends the last argument.
+        assert_eq!(argv[2..argv.len() - 1], handed[..]);
+        assert_eq!(out("cwd"), format!("{}\n", home.display()).into_bytes());
+        assert!(!out("environ")
+            .split(|b| *b == 0)
+            .any(|var| var.starts_with(b"PWD=")));
+        assert_eq!(out("fds"), b"/dev/null\n/dev/null\n/dev/null\n");
+        let stat = String::from_utf8(out("stat")).unwrap();
+        // After the parenthesised name: state, parent, group, session.
+        let fields: Vec<&str> = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .collect();
+        assert_eq!(fields[3], pid.to_string(), "leads its own session: {stat}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_detached_start_takes_none_of_the_terminals_open_files() {
+        use std::os::fd::AsRawFd;
+        let dir = temp();
+        let root = dir.path();
+        let lock = std::fs::File::create(root.join("held-lock")).unwrap();
+        // A copy that every child inherits, as a shell's `exec 9>lock` makes one.
+        // SAFETY: duplicates a descriptor this test owns; closed below.
+        let held = unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_DUPFD, 200) };
+        assert!(held >= 200);
+        let app = root.join("app");
+        crate::test_exec::write_executable(
+            &app,
+            &format!(
+                "#!/bin/sh\nls -l /proc/$$/fd > '{}'/\"$1\"\n",
+                root.display()
+            ),
+        );
+        let takes_it = |mut cmd: std::process::Command, name: &str| {
+            cmd.status().unwrap();
+            let open = std::fs::read_to_string(root.join(name)).unwrap();
+            assert!(open.contains("-> "), "lists its files: {open}");
+            open.contains("held-lock")
+        };
+        let mut plain = std::process::Command::new(&app);
+        plain.arg("plain");
+        assert!(takes_it(plain, "plain"), "an ordinary start inherits it");
+        let detached = detached_command(&app, args(&["detached"]), root);
+        assert!(!takes_it(detached, "detached"), "a detached one doesn't");
+        // SAFETY: the copy made above, closed once.
+        unsafe { libc::close(held) };
+
+        let missing = detached_command(&root.join("none"), Vec::new(), root).spawn();
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+}

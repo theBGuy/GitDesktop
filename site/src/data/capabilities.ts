@@ -618,6 +618,12 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      "Terminal command — gitdesktop open brings up the repository in the current folder, and gitdesktop clone opens the Clone dialog filled in; add it with one button in Settings",
+    ai: false,
+  },
+  {
+    group: "Repository & workspace",
+    label:
       "Repository tabs — keep the repositories you work in as tabs above every screen, switch with a click or a shortcut, and open a My work row, board card, task run or notification in its repository's tab; while the app stays open, each tab comes back to where you left it, its lists' filters, searches and scroll positions included, and the first eight tabs you aren't on show how many files changed there and a dot for new notifications or finished tasks",
   },
   {

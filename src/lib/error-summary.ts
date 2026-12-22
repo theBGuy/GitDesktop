@@ -233,6 +233,15 @@ function isNoiseLine(line: string): boolean {
   // `git worktree add` (and gh's `--worktree` arm through it) announces itself
   // before failing; the reason is the line after.
   if (/^Preparing worktree \(.*\)$/.test(t)) return true;
+  // `git clone` announces its target first; the quotes hold a path that may
+  // itself contain one.
+  if (/^Cloning into (?:bare repository )?'.*'\.\.\.$/.test(t)) return true;
+  // Its submodule and checkout progress, and OpenSSH's first-contact notice, also
+  // come ahead of the reason.
+  if (/^Submodule '.*' \(.*\) registered for path '.*'$/.test(t)) return true;
+  if (/^done\.$/.test(t)) return true;
+  if (/^Warning: Permanently added .+ to the list of known hosts\.$/.test(t))
+    return true;
   if (PUSH_TRANSFER_HEADER.test(t)) return true;
   if (FETCH_TRANSFER_HEADER.test(t)) return true;
   if (TRANSFER_REF_LINE.test(line)) return true;

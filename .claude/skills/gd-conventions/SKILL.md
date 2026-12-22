@@ -1286,8 +1286,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   accepted edges: while a newer dialog plays its exit over an older one, the
   older one's shortcuts stay inert until the newer unmounts, and a tab-panel
   dialog opening by itself after a still-open app-level modal answers though
-  that modal paints above it. A native-menu route carrying no action id (File >
-  Open Recent) gates on `anyOpenModal()` itself. A dialog-local chord handler
+  that modal paints above it. A route carrying no action id (the native menu's
+  File > Open Recent, and a terminal's request in `useLaunchRequests`) gates on
+  `anyOpenModal()` itself. A dialog-local chord handler
   on a container ignores events from a nested modal through `fromOtherModal`
   (`src/lib/hotkeys/open-modal.ts`), because React bubbles synthetic events
   across portals; T3 in `scripts/hotkey-registry.test.mjs` is its tripwire.
@@ -1552,7 +1553,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   A submodule opens as a repository only through `useOpenSubmoduleAsRepo`
   (`src/features/repository/`), which claims before its probe, drops
   a press retired while the probe ran, and reports a bad folder by its
-  submodule-relative path.
+  submodule-relative path. A terminal's request lands only through
+  `useLaunchRequests` (`src/features/launch/`), which opens through
+  `useOpenRepoByPath` and claims before it shows the Clone dialog. A dialog
+  that opens its own result (Clone, Create, Explore's Clone) ends through
+  `openFinishedRepo` (useOpenRepoByPath.ts) with a `repoOpenOrderWatermark`
+  taken before its first await and `ownDialogUp`, so a newer open, or any
+  other open dialog, keeps the screen and the result is recorded with a toast
+  that offers Open.
 - **Repository tabs** — the kept list lives in `src/lib/repo-tabs/store.ts`
   (`repo-tabs.json`): one ordered list keyed by repository identity, each
   entry naming the main checkout. Every mutation is a pure change, applied to

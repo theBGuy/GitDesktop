@@ -687,7 +687,7 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
             </p>
           </div>
 
-          {/* Command-line launcher — make `gitdesktop` resolve in any terminal
+          {/* Command-line launcher — make `gitdesktop-mcp` resolve in any terminal
               so the bare command above works without a hardcoded path. */}
           <div className="mt-1 space-y-1.5 border-t pt-3">
             <div className="flex items-center justify-between gap-2">

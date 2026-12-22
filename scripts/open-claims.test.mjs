@@ -78,6 +78,29 @@ test("a watermark holds while nothing moves, and never retires a claim", () => {
   assert.equal(a(), true);
 });
 
+test("an order watermark falls only to an open requested after it", () => {
+  let epoch = 0;
+  const claims = createOpenClaims(() => epoch);
+  const older = claims.claim();
+  const olderReservation = claims.reserve();
+  const w = claims.orderWatermark();
+  assert.equal(w(), true, "an older claim");
+  olderReservation();
+  assert.equal(w(), true, "an older request that claims later");
+  epoch++;
+  assert.equal(w(), true, "an epoch move");
+  const newerReservation = claims.reserve();
+  assert.equal(w(), true, "a reservation never claimed");
+  newerReservation();
+  assert.equal(w(), false, "a newer reservation, claimed");
+  assert.equal(older(), false);
+
+  const again = claims.orderWatermark();
+  const newer = claims.claim();
+  assert.equal(again(), false, "a newer claim");
+  assert.equal(newer(), true, "which the watermark leaves standing");
+});
+
 test("an order claim ignores the epoch, retires older claims and falls to newer ones", () => {
   let epoch = 0;
   const claims = createOpenClaims(() => epoch);

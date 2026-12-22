@@ -15,6 +15,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { PathText } from "@/components/path-text";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -31,7 +32,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { groupByOwnerNamespace } from "@/features/explore/explore-utils";
-import { useOpenRecordedRepo } from "@/features/repository/useOpenRepoByPath";
+import {
+  openFinishedRepo,
+  repoOpenOrderWatermark,
+  useOpenRecordedRepo,
+} from "@/features/repository/useOpenRepoByPath";
 import { presentError } from "@/lib/error-summary";
 import { useAppForm } from "@/lib/form";
 import { cloneRepo, forgeClone, validateRepo } from "@/lib/git/api";
@@ -47,6 +52,8 @@ import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
 } from "@/lib/use-disabled-reason";
+import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
+import { useLatestRef } from "@/lib/use-latest-ref";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { nameFromUrl, parentDir } from "./clone-utils";
@@ -67,19 +74,39 @@ const REPO_LISTBOX_ID = "clone-repo-listbox";
 const repoOptionId = (fullName: string) =>
   `clone-repo-${fullName.replace(/[^\w-]/g, "_")}`;
 
+/** What an opening from outside the app fills in; nothing clones until the user
+ *  presses Clone. */
+export type ClonePrefill = { source: string; parentDir: string };
+
 export function CloneRepoDialog({
   open,
   onOpenChange,
+  prefill,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** For this opening only; null for one made by hand. */
+  prefill: ClonePrefill | null;
 }) {
   const openRecorded = useOpenRecordedRepo();
   const settings = useSettings();
+  const popupRef = useRef<HTMLDivElement>(null);
+  const openRef = useLatestRef(open);
 
   // Tab, selection, and filter are UI state; the URL and local path are form
   // fields so submission and its spinner come from the form.
-  const [tab, setTab] = useState<CloneTab>("github");
+  const [pickedTab, setTab] = useState<CloneTab>("github");
+  // The tab is decided at the open edge during render, not in the seed: for one
+  // frame the seed would leave the provider arm mounted, taking focus and
+  // reading that account's repositories, under a prefilled opening.
+  const openingTab: CloneTab = prefill ? "url" : "github";
+  const [wasOpen, setWasOpen] = useState(false);
+  const opening = open && !wasOpen;
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setTab(openingTab);
+  }
+  const tab = opening ? openingTab : pickedTab;
   const [selected, setSelected] = useState<ForgeRepo | null>(null);
   const [filter, setFilter] = useState("");
 
@@ -96,6 +123,8 @@ export function CloneRepoDialog({
       const cloneUrl =
         tab === "url" ? value.url.trim() : (selected?.cloneUrl ?? "");
       if (!cloneUrl || !dest) return;
+      const noNewerOpen = repoOpenOrderWatermark();
+      const run = createHold.begin();
       try {
         // GitHub + URL clone via plain git (gh's credential helper covers private
         // GitHub repos); GitLab routes through glab so its token authenticates a
@@ -119,15 +148,25 @@ export function CloneRepoDialog({
                 value.recurseSubmodules,
               );
         const info = await validateRepo(clonedPath);
-        // Closes even when a newer navigation superseded the switch: the clone
-        // landed either way.
-        await openRecorded(info);
-        onOpenChange(false);
+        await openFinishedRepo(openRecorded, info, {
+          verb: "Cloned",
+          noNewerOpen,
+          ownDialogUp: openRef.current && createHold.holds(run.gen),
+        });
+        // Closes even when a newer request superseded the switch: the clone
+        // landed either way. Only its own dialog, though: one opened since keeps
+        // its text, and one just asked for hasn't been seeded yet.
+        if (openRef.current && createHold.holds(run.gen)) onOpenChange(false);
       } catch (e) {
         toastError(e);
+      } finally {
+        run.end();
       }
     },
   });
+  /** Which opening the form serves and whether its own clone runs: a close
+   *  during a clone and a reopen put another one behind the same form. */
+  const createHold = useDraftCreateHold(form);
 
   // Default the destination near the user's other repos.
   const defaultPath = useEffectEvent(() => {
@@ -135,18 +174,22 @@ export function CloneRepoDialog({
     return recent ? parentDir(recent) : "";
   });
   const seedOnOpen = useEffectEvent(() => {
-    setTab("github");
+    createHold.nextDraft();
     setSelected(null);
     setFilter("");
     form.reset(
-      { url: "", destination: defaultPath(), recurseSubmodules: false },
+      {
+        url: prefill?.source ?? "",
+        destination: prefill?.parentDir ?? defaultPath(),
+        recurseSubmodules: false,
+      },
       { keepDefaultValues: true },
     );
   });
   useSeedOnOpen(open, seedOnOpen);
 
   const values = useSelector(form.store, (s) => s.values);
-  const isSubmitting = useSelector(form.store, (s) => s.isSubmitting);
+  const cloning = createHold.running;
 
   // Group by owner and flatten to rows for the virtualizer, sharing Explore's
   // ordering so the two surfaces list the same repos in the same order. Each group
@@ -203,6 +246,9 @@ export function CloneRepoDialog({
     (tab === "url" ? values.url.trim().length > 0 : selected !== null);
   const cloneDisabledReason = (() => {
     switch (true) {
+      // Reasoned, so the button keeps the focus its press left on it.
+      case cloning:
+        return "Cloning the repository…";
       case canClone:
         return undefined;
       case !values.destination.trim():
@@ -214,15 +260,28 @@ export function CloneRepoDialog({
     }
   })();
   const { blockedReason, reasonId, wrapperTitle, describedBy } =
-    useDisabledReason({ disabled: !canClone, reason: cloneDisabledReason });
+    useDisabledReason({
+      disabled: !canClone || cloning,
+      reason: cloneDisabledReason,
+    });
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      {/* A prefilled opening can arrive while the user still types in the
+          terminal, so its focus rests on the popup, where a stray key neither
+          edits the address nor starts the clone. */}
+      <DialogContent
+        ref={popupRef}
+        className="sm:max-w-lg"
+        initialFocus={prefill ? () => popupRef.current : undefined}
+      >
         <form
           className="space-y-4"
+          onKeyDown={ignoreHeldEnter}
           onSubmit={(e) => {
             e.preventDefault();
+            // Form-core doesn't refuse a submit while one runs.
+            if (createHold.isRunning()) return;
             form.handleSubmit();
           }}
         >
@@ -304,6 +363,7 @@ export function CloneRepoDialog({
                 <field.TextField
                   label="Repository URL or owner/name"
                   placeholder="https://github.com/user/repo.git"
+                  hint="Type owner/name to clone a GitHub repository without its full address."
                 />
               )}
             </form.AppField>
@@ -358,21 +418,22 @@ export function CloneRepoDialog({
               type="button"
               variant="outline"
               onClick={() => onOpenChange(false)}
-              disabled={isSubmitting}
+              disabled={cloning}
             >
               Cancel
             </Button>
             <form.AppForm>
               <span
                 className={cn(
-                  "inline-flex",
+                  "inline-flex max-sm:flex-col",
                   blockedReason && "cursor-not-allowed",
                 )}
                 title={wrapperTitle}
               >
                 <form.SubmitButton
                   focusableWhenDisabled={!!blockedReason}
-                  disabled={!canClone}
+                  disabled={!canClone || cloning}
+                  pending={cloning}
                   aria-describedby={describedBy}
                   className={ARIA_DISABLED_CLASS}
                 >

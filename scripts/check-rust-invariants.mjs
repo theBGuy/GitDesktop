@@ -368,9 +368,9 @@ const REFSPEC_ALLOWLIST = [
 // bodies, and no site pairs a `-f`-family flag with a secret-shaped key.
 const SECRET_ARGV_ALLOWLIST = [];
 
-// Check C. The 9 sync commands that predate the rule. Each is main-thread-safe
-// for its own reason; converting them is separate work, not a reason to widen
-// the gate. Entries are (file, fn), so app_menu's two cfg-twin declarations of
+// Check C. The commands allowed to stay sync. Each is main-thread-safe for its
+// own reason; one that blocks is converted, never listed. Entries are
+// (file, fn), so app_menu's two cfg-twin declarations of
 // `set_recent_repos_menu` share one.
 const SYNC_COMMAND_ALLOWLIST = [
   {
@@ -382,6 +382,11 @@ const SYNC_COMMAND_ALLOWLIST = [
     file: "github/issue.rs",
     fn: "read_issue_templates",
     rationale: "reads a handful of small template files from the repo dir",
+  },
+  {
+    file: "launch.rs",
+    fn: "take_launch_request",
+    rationale: "empties one in-memory slot behind a mutex",
   },
   {
     file: "path_launcher.rs",
