@@ -1875,14 +1875,15 @@ mod tests {
         PathBuf::from(git_text(&resolved(admin)))
     }
 
-    /// A repository whose `worktrees/w` names `wt`, which points back at it.
+    /// A repository whose `worktrees/w` names `wt`, which points back at it. git writes the
+    /// resolved path there; the temp folder's own can hold a link (macOS) or an 8.3 name.
     fn aim(admin: &Path, wt: &str) {
         std::fs::create_dir_all(admin).unwrap();
         let common = admin.parent().and_then(Path::parent).unwrap();
         std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(admin.join("commondir"), "../..\n").unwrap();
         std::fs::write(admin.join("gitdir"), format!("{}/.git\n", git_text(wt))).unwrap();
-        point(wt, &admin.to_string_lossy());
+        point(wt, &resolved(admin));
     }
 
     fn point(wt: &str, target: &str) {
@@ -2231,10 +2232,11 @@ mod tests {
         std::fs::write(entry.join("commondir"), "../..\n").unwrap();
         std::fs::write(entry.join("HEAD"), "ref: refs/heads/own\n").unwrap();
         std::fs::write(entry.join("gitdir"), format!("{}/.git\n", git_text(&s.wt))).unwrap();
-        #[cfg_attr(unix, allow(unused_mut))]
-        let mut targets = vec![entry.to_string_lossy().into_owned()];
-        #[cfg(windows)]
-        targets.push(over_the_network(&entry));
+        let targets = [
+            entry.to_string_lossy().into_owned(),
+            #[cfg(windows)]
+            over_the_network(&entry),
+        ];
         for (n, target) in targets.iter().enumerate() {
             point(&s.wt, target);
             // As at the app's start, for a session an older version made.
@@ -2244,9 +2246,15 @@ mod tests {
             let commit = worktree_commit_all(&state, &s.wt, "turn").await.unwrap();
             s.ran_nothing(target);
             assert_eq!(commit, Some(ok(&s.repo, &["rev-parse", "s"]).await));
-            // The network form may need git's leave for its owner; the marker says it ran.
-            plain(&s.wt, &["status", "--porcelain"]).await;
-            s.control(target);
+            // git may take the network form for another owner's, and a computer may not share
+            // its drive. Only where git can't open that form is there nothing to control.
+            let trusting = ["-c", "safe.directory=*", "status", "--porcelain"];
+            let opened = plain(&s.wt, &trusting).await;
+            if n == 0 || opened.code == 0 {
+                s.control(target);
+            } else {
+                println!("no control, git can't open {target}: {}", opened.stderr);
+            }
             assert!(prepare_workspace(&s.wt).is_ok(), "{target}");
             let status = plain(&s.wt, &["status", "--porcelain", "-b"]).await;
             assert!(status.stdout_lossy().starts_with("## s\n"), "{target}");
