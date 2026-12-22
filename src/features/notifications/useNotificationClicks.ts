@@ -40,7 +40,6 @@ export function useNotificationClicks({ ready }: { ready: boolean }) {
     openNotification(click, {
       queryClient,
       onClose: () => useUiStore.getState().setActivityOpen(false),
-      refused: () => refusedByDialog(click),
     });
   });
 

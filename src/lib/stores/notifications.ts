@@ -65,6 +65,10 @@ export type NotificationTarget =
        *  Absent on rows persisted before this field existed; a consumer narrows
        *  the hydrated value rather than trusting it. */
       lens?: RemoteLens;
+      /** The upstream pull request's project, "owner/name": an AI review gives it from
+       *  its start, the emit gate fills it otherwise. Absent when unread, without an
+       *  `upstream` remote and on older rows. Narrowed on read, as `lens` is. */
+      upstreamProject?: string;
       /** The review the event is about (a GitHub `PRR_` node id), so the landing
        *  view can scroll to that review's card. Absent for non-review events and
        *  off GitHub. */
@@ -104,12 +108,14 @@ export interface AppNotification {
   read: boolean;
   repoPath: string;
   repoName: string;
-  /** The repo's worktree-stable identity key (its common git dir) at emit time.
-   *  `repoPath` is one CHECKOUT, so a removed worktree leaves it dangling; this
-   *  key survives that and lets a click resolve some live checkout of the same
-   *  repository. Absent on rows emitted before the field existed, and omitted
-   *  when the resolver couldn't answer (it stands in the raw path, which would
-   *  read as an identity that matches nothing). */
+  /** The repo's worktree-stable identity key (its common git dir): what git answered
+   *  at emit time, an enclosing repository's answer refused while another identity was
+   *  still known, else the last one known. An automation result's row carries the
+   *  memoized key its result is saved under. `repoPath` is one CHECKOUT, so a removed
+   *  worktree leaves it dangling; this key survives that and lets a click resolve some
+   *  live checkout of the same repository. Absent on rows emitted before the field
+   *  existed, and omitted when nothing named an identity (the resolver stands in the
+   *  raw path, which would read as an identity that matches nothing). */
   repoId?: string;
   /** Author login for events that know one (e.g. a newly-opened PR) — shown with
    *  a small avatar on the row. Optional: most events have no author in scope. */

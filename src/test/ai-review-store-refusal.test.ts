@@ -1,6 +1,9 @@
 import { renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AiSettings } from "@/lib/ai/types";
+import { repoOriginPath } from "@/lib/git/api";
+import type { RepoOrigin } from "@/lib/git/types";
+import { emitNotification } from "@/lib/notifications/emit";
 import { saveReview } from "@/lib/pulls/reviews-history";
 import {
   type ReviewContext,
@@ -30,6 +33,7 @@ vi.mock("@/lib/git/api", () => ({
     commits: [],
   }),
   readRepoInstructions: async () => null,
+  repoOriginPath: vi.fn(),
 }));
 vi.mock("@/lib/settings/api", () => ({
   loadSettings: async () => ({ aiIgnorePatterns: [], globalInstructions: "" }),
@@ -133,5 +137,79 @@ describe("single-pass review store with an API provider", () => {
     expect(run.phase).toBe("done");
     expect(run.text).toBe("Looks good.");
     expect(saveReview).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the project a review's notice names", () => {
+  const upstream: ReviewTarget = { ...target, lens: "upstream" };
+  const at = (path: string) => ({ path }) as RepoOrigin;
+  const STOP: Part[] = [
+    ...text("Looks good."),
+    { type: "finish", finishReason: "stop" },
+  ];
+  const REFUSED: Part[] = [{ type: "finish", finishReason: "content-filter" }];
+  /** One run on `t`, the remote re-pointed to up/two while its diff loads; answers
+   *  the target its one notice carries. */
+  async function noticeOf(t: ReviewTarget, parts: Part[]) {
+    streamOf(parts);
+    await startReview(t, "t", settings, "general", {
+      ...context,
+      lens: t.lens,
+      loadDiff: async (...args) => {
+        if (vi.mocked(repoOriginPath).getMockImplementation() === answersOne)
+          vi.mocked(repoOriginPath).mockImplementation(async () =>
+            at("up/two"),
+          );
+        return context.loadDiff(...args);
+      },
+    });
+    expect(emitNotification).toHaveBeenCalledTimes(1);
+    return vi.mocked(emitNotification).mock.calls[0][0].row;
+  }
+  const answersOne = async () => at("up/one");
+
+  beforeEach(() => {
+    streamTextMock.mockReset();
+    vi.mocked(emitNotification).mockClear();
+    vi.mocked(repoOriginPath).mockReset().mockImplementation(answersOne);
+    resetReview(key);
+    resetReview(reviewKey(upstream));
+  });
+
+  it.each<[string, Part[]]>([
+    ["review-ready", STOP],
+    ["review-failed", REFUSED],
+  ])("is the one upstream named at the start, on %s", async (kind, parts) => {
+    const row = await noticeOf(upstream, parts);
+    expect(row.kind).toBe(kind);
+    expect(row.target).toEqual({
+      type: "pr",
+      kind: "remote",
+      ref: "7",
+      lens: "upstream",
+      upstreamProject: "up/one",
+    });
+    expect(repoOriginPath).toHaveBeenCalledExactlyOnceWith("/r", "upstream");
+  });
+
+  it.each<[string, () => Promise<RepoOrigin>]>([
+    ["fails", () => Promise.reject(new Error("git is locked"))],
+    ["never answers", () => new Promise(() => undefined)],
+    ["finds no remote", async () => at("")],
+  ])("is left to the emit gate when the read %s", async (_n, answer) => {
+    vi.mocked(repoOriginPath).mockImplementation(answer);
+    const row = await noticeOf(upstream, STOP);
+    expect(row.kind).toBe("review-ready");
+    expect(row.target).not.toHaveProperty("upstreamProject");
+  });
+
+  it.each<[string, ReviewTarget]>([
+    ["an origin pull request", target],
+    ["a local one", { ...upstream, kind: "local", ref: "local-1" }],
+  ])("isn't read for %s", async (_n, t) => {
+    resetReview(reviewKey(t));
+    const row = await noticeOf(t, STOP);
+    expect(row.target).not.toHaveProperty("upstreamProject");
+    expect(repoOriginPath).not.toHaveBeenCalled();
   });
 });

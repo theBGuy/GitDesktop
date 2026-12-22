@@ -10,16 +10,21 @@ import {
 } from "@/lib/git/queries";
 import type { ForgeStatus, RemoteLens } from "@/lib/git/types";
 import {
+  applyRepoLens,
   cachedLensGone,
   cachedLensInputsComplete,
   cachedLensVerdict,
   cachedRepoLens,
+  clearRepoLensCache,
   lensKey,
   refreshUpstreamLens,
   upstreamLensGap,
   useLensState,
+  useRepoLensRaw,
   useUpstreamRemoteGone,
 } from "@/lib/repo-lens/queries";
+import { loadRepoLens } from "@/lib/repo-lens/store";
+import { useUiStore } from "@/lib/stores/ui";
 
 // The hook's three reads refetch past their staleTime; a fetch that never
 // settles keeps each seeded value in place, so the hook reads only the seeds.
@@ -320,6 +325,146 @@ describe("refreshUpstreamLens", () => {
     vi.mocked(forgeStatus).mockImplementation(
       () => new Promise(() => undefined),
     );
+  });
+});
+
+describe("a lens write over the stored lens still being read", () => {
+  /** The stored lens read as it is by a mounted view, held open; `answer` settles
+   *  the read with what the store holds. */
+  function heldRead(cached?: RemoteLens) {
+    let answer!: (lens: RemoteLens) => void;
+    vi.mocked(loadRepoLens).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const client = seeded({ raw: cached });
+    const view = renderHook(() => useRepoLensRaw(REPO), {
+      wrapper: withClient(client),
+    });
+    return {
+      client,
+      view,
+      answer: (lens: RemoteLens) =>
+        act(async () => {
+          answer(lens);
+          // The second turn is the observer's own notification.
+          await new Promise((r) => setTimeout(r, 0));
+          await new Promise((r) => setTimeout(r, 0));
+        }),
+    };
+  }
+  const apply = (client: QueryClient, lens: RemoteLens) =>
+    act(() =>
+      applyRepoLens(client, REPO, lens, {
+        clearSelections: false,
+        persist: false,
+      }),
+    );
+  beforeEach(() => {
+    vi.mocked(loadRepoLens).mockClear();
+  });
+
+  it.each<[RemoteLens, RemoteLens]>([
+    ["origin", "upstream"],
+    ["upstream", "origin"],
+  ])("a stored %s never lands on an applied %s", async (stored, applied) => {
+    const { client, view, answer } = heldRead();
+    expect(loadRepoLens).toHaveBeenCalledTimes(1);
+    apply(client, applied);
+    expect(client.getQueryData(lensKey(REPO))).toBe(applied);
+    await answer(stored);
+    expect(client.getQueryData(lensKey(REPO))).toBe(applied);
+    expect(view.result.current).toMatchObject({
+      data: applied,
+      status: "success",
+      fetchStatus: "idle",
+      error: null,
+    });
+    expect(loadRepoLens).toHaveBeenCalledTimes(1);
+  });
+
+  it("nor on a re-read of the lens already cached", async () => {
+    const { client, view, answer } = heldRead("upstream");
+    act(() => void view.result.current.refetch());
+    expect(loadRepoLens).toHaveBeenCalledTimes(1);
+    apply(client, "upstream");
+    await answer("origin");
+    expect(client.getQueryData(lensKey(REPO))).toBe("upstream");
+    expect(view.result.current).toMatchObject({
+      data: "upstream",
+      error: null,
+    });
+  });
+
+  it("a stored upstream never comes back over a cleared lens", async () => {
+    const { client, view, answer } = heldRead();
+    act(() => clearRepoLensCache(client, REPO));
+    await answer("upstream");
+    expect(client.getQueryData(lensKey(REPO))).toBe("origin");
+    expect(view.result.current).toMatchObject({ data: "origin", error: null });
+  });
+});
+
+describe("a lens the cache already holds, applied again", () => {
+  const apply = (client: QueryClient, lens: RemoteLens, clear = false) =>
+    act(() =>
+      applyRepoLens(client, REPO, lens, {
+        clearSelections: clear,
+        persist: false,
+      }),
+    );
+  const mountReader = (client: QueryClient) =>
+    renderHook(() => useRepoLensRaw(REPO), { wrapper: withClient(client) });
+  const settle = () =>
+    act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+  beforeEach(() => {
+    vi.mocked(loadRepoLens)
+      .mockReset()
+      .mockImplementation(async () => "origin");
+  });
+
+  it("holds for the next view over an invalidation nothing observed", async () => {
+    const client = seeded({ raw: "upstream" });
+    await client.invalidateQueries();
+    expect(client.getQueryState(lensKey(REPO))?.isInvalidated).toBe(true);
+    apply(client, "upstream");
+    const view = mountReader(client);
+    await settle();
+    expect(loadRepoLens).not.toHaveBeenCalled();
+    expect(view.result.current.data).toBe("upstream");
+  });
+
+  it("holds for the next view over an invalidation a mounted reader is re-reading", async () => {
+    vi.mocked(loadRepoLens).mockImplementationOnce(
+      () => new Promise(() => undefined),
+    );
+    const client = seeded({ raw: "upstream" });
+    const first = mountReader(client);
+    act(() => void client.invalidateQueries());
+    expect(loadRepoLens).toHaveBeenCalledTimes(1);
+    apply(client, "upstream");
+    const second = mountReader(client);
+    await settle();
+    expect(loadRepoLens).toHaveBeenCalledTimes(1);
+    expect(first.result.current.data).toBe("upstream");
+    expect(second.result.current.data).toBe("upstream");
+  });
+
+  it.each<[string, RemoteLens | undefined, boolean]>([
+    ["keeps the selection under an equal lens", "upstream", true],
+    ["drops it under a different one", "origin", false],
+    ["drops it when the cached one is unknown", undefined, false],
+  ])("%s", (_name, cached, kept) => {
+    const selectedPr = { kind: "remote", id: "7" } as const;
+    act(() => useUiStore.setState({ selectedPr }));
+    apply(seeded({ raw: cached }), "upstream", true);
+    expect(useUiStore.getState().selectedPr).toEqual(kept ? selectedPr : null);
+    act(() => useUiStore.setState(useUiStore.getInitialState(), true));
   });
 });
 

@@ -9,9 +9,12 @@ import {
   repoOpenWatermark,
 } from "@/features/repository/useOpenRepoByPath";
 import { openAutomationResult } from "@/lib/automations/results";
-import { validateRepo } from "@/lib/git/api";
+import { repoOriginPath, validateRepo } from "@/lib/git/api";
 import { normPath } from "@/lib/git/path";
-import { repoIdentity, repoIdentityUnmemoized } from "@/lib/git/repo-identity";
+import {
+  peekRepoIdentity,
+  repoIdentityUnmemoized,
+} from "@/lib/git/repo-identity";
 import type { RemoteLens, RepoInfo } from "@/lib/git/types";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import { withDeadline } from "@/lib/local-landing/deadline";
@@ -89,24 +92,22 @@ function parentDir(p: string): string | null {
   return cut > 0 ? p.slice(0, cut) : null;
 }
 
-/** Whether a live checkout is the repository `stamp` names. Three-valued because
- *  `repoIdentity` answers from memory or with a path stand-in rather than
- *  rejecting, so that equality is UNKNOWN, never a mismatch. Resolve only paths
- *  `validateRepo` has proven live: a dead one's answer is not a fresh fact.
- *  A match needs both answers: the memo's, because every per-repo store keys on
- *  it, and git's own past the memo, because the memo outlives a folder another
- *  repository took over. Past a match the stand-in is a mismatch too: git no longer
- *  finds that repository there. Casefolded `normPath` is the app-wide path compare. */
+/** Whether a live checkout is the repository `stamp` names, on git's own answer: the
+ *  memo outlives a folder another repository took over, so it never settles a match.
+ *  Git answering the path itself found no repository there, a mismatch like any
+ *  other. Only a failed read is "unknown", and not even that where the memo last held
+ *  another repository. Casefolded `normPath` is the app-wide path compare. */
 async function identityVerdict(
   repoPath: string,
   stamp: string,
 ): Promise<"match" | "mismatch" | "unknown"> {
-  const id = await repoIdentity(repoPath);
-  if (normPath(id) === normPath(repoPath)) return "unknown";
-  if (normPath(id) !== normPath(stamp)) return "mismatch";
+  const names = (id: string, other: string) => normPath(id) === normPath(other);
   const fresh = await repoIdentityUnmemoized(repoPath).catch(() => null);
-  if (fresh === null) return "unknown";
-  return normPath(fresh) === normPath(stamp) ? "match" : "mismatch";
+  if (fresh !== null) return names(fresh, stamp) ? "match" : "mismatch";
+  const known = peekRepoIdentity(repoPath);
+  return known === undefined || names(known, stamp) || names(known, repoPath)
+    ? "unknown"
+    : "mismatch";
 }
 
 /**
@@ -156,9 +157,9 @@ async function resolveLiveTarget(
   // The repo on screen, retargeted in place: passing the ui store's own spelling
   // keeps the navigators' repo compare equal, so no CROSS_REPO_RESET fires and
   // the user's other selections survive. Validated first — it may ITSELF be the
-  // deleted worktree, and the resolver must only ever see a live path. It must be
-  // its own root: the store holds the root the open validated, so another answer
-  // is an enclosing repository, and landing here would keep the dead folder.
+  // deleted worktree. It must be its own root: the store holds the root the open
+  // validated, so another answer is an enclosing repository, and landing here would
+  // keep the dead folder.
   const cur = useUiStore.getState().repoPath;
   if (cur) {
     const info = await validateRepo(cur).catch(() => null);
@@ -256,11 +257,11 @@ export function refusedByHiddenAi(
   return true;
 }
 
-/** Whether an open dialog refuses `click`, saying so when it does. At a landing
- *  Settings' unsaved-changes prompt doesn't count: a jump it held resumes as the user
- *  answers it, while it is still open. Any other dialog does, whoever clicked: Settings
- *  also holds a jump in silence behind a write, and one opened meanwhile can hold a
- *  draft the landing would drop. */
+/** Whether an open dialog refuses `click`, the bell's or the OS's, saying so when it
+ *  does: one opened since the click can hold a draft the opening would drop. At a
+ *  landing Settings' unsaved-changes prompt doesn't count, since a jump it held
+ *  resumes as the user answers it, while it is still open. Any other does: Settings
+ *  also holds a jump in silence behind a write. */
 export function refusedByDialog(
   click: NotificationClick,
   atLanding = false,
@@ -279,15 +280,19 @@ export function refusedByDialog(
  *  click finds; the remotes are read again on every click. */
 const UPSTREAM_READ_BUDGET_MS = 5_000;
 
-/** How those reads ended: a failure keeps its error for the notice. */
-type UpstreamReads = "read" | "late" | { error: unknown };
+/** How those reads ended: `now` is the project the upstream remote names, read only
+ *  for a stamped click ("" without the remote), and a failure keeps its error for
+ *  the notice. */
+type UpstreamReads = { now?: string } | "late" | { error: unknown };
 
 /** Why an upstream pull request can't open in the checkout `name`; "late" is the
- *  spent {@link UPSTREAM_READ_BUDGET_MS}. */
+ *  spent {@link UPSTREAM_READ_BUDGET_MS}, "repointed" {@link refusedByProject}'s. */
 const UPSTREAM_REFUSAL: Record<
   UpstreamLensGap | "late",
   (name: string) => string
-> = {
+> & {
+  repointed: (name: string, project: string, now: string) => string;
+} = {
   noRemote: (name) =>
     `This pull request is in the upstream repository, and ${name} has no upstream remote now, so nothing was opened.`,
   notGitHub: (name) =>
@@ -300,7 +305,26 @@ const UPSTREAM_REFUSAL: Record<
     `This pull request is in the upstream repository, and ${name} has to be checked with GitHub again, so nothing was opened. Try again.`,
   late: (name) =>
     `This pull request is in the upstream repository, and ${name} couldn't be checked in time, so nothing was opened. Try again.`,
+  repointed: (name, project, now) =>
+    `This notification is about ${project}, and ${name}'s upstream remote now points to ${now}, so nothing was opened.`,
 };
+
+/** Whether `target`'s upstream remote, naming `now`, has left the `project` an
+ *  upstream pull request is in, saying so when it has. Only the path is compared:
+ *  the host changes with the address's form (an ssh alias), not the project. */
+function refusedByProject(
+  target: LiveTarget,
+  project: string,
+  now: string,
+): boolean {
+  if (now.toLowerCase() === project.toLowerCase()) return false;
+  toast.info(
+    now === ""
+      ? UPSTREAM_REFUSAL.noRemote(target.repoName)
+      : UPSTREAM_REFUSAL.repointed(target.repoName, project, now),
+  );
+  return true;
+}
 
 /** Whether `target`'s view would read an upstream pull request's number on the fork
  *  instead, saying why when it would. */
@@ -311,22 +335,19 @@ function refusedByLens(queryClient: QueryClient, target: LiveTarget): boolean {
   return true;
 }
 
-/** Opens what a notification is about, for a bell row and an OS click alike.
- *  `refused`, asked once a click that still stands has settled its awaits, opens
- *  nothing when true (the caller said why). Every landing asks for open dialogs
- *  itself, as it applies. */
+/** Opens what a notification is about, for a bell row and an OS click alike. A click
+ *  that still stands asks for open dialogs right before a stored result shows, or
+ *  once its awaits settle and again as its landing applies. */
 export function openNotification(
   n: NotificationClick,
   {
     queryClient,
     onClose,
     newTab = false,
-    refused,
   }: {
     queryClient: QueryClient;
     onClose: () => void;
     newTab?: boolean;
-    refused?: () => boolean;
   },
 ) {
   const { openPr, openRun, openAgentTab, openRepoView } = useUiStore.getState();
@@ -363,7 +384,8 @@ export function openNotification(
       typeof n.repoId === "string" ? n.repoId : undefined,
       () => {
         if (gen !== clickGen || !noNewerOpen()) return false;
-        if (refusedByHiddenAi(queryClient, n) || refused?.()) return false;
+        if (refusedByHiddenAi(queryClient, n) || refusedByDialog(n))
+          return false;
         // Only now: a click that was overtaken or refused keeps its row unread.
         markClickRead(n);
         return true;
@@ -387,14 +409,25 @@ export function openNotification(
   void (async () => {
     const target = await resolveLiveTarget(n, superseded);
     // Until the view's own gate holds, it shows the fork's pull request of the same
-    // number, so an upstream one waits here for the reads that gate rests on.
+    // number, so an upstream one waits here for the reads that gate rests on, and
+    // for the project the remote names now when its stamp (untrusted, as `repoId`)
+    // says which one the pull request is in.
     const needsUpstream =
       t.type === "pr" && t.kind === "remote" && t.lens === "upstream";
-    let reads: UpstreamReads = "read";
+    const project =
+      needsUpstream && typeof t.upstreamProject === "string"
+        ? t.upstreamProject
+        : "";
+    let reads: UpstreamReads = {};
     if (target !== null && needsUpstream && !superseded()) {
       reads = await withDeadline<UpstreamReads>(
-        refreshUpstreamLens(queryClient, target.repoPath).then(
-          () => "read" as const,
+        Promise.all([
+          project === ""
+            ? undefined
+            : repoOriginPath(target.repoPath, "upstream"),
+          refreshUpstreamLens(queryClient, target.repoPath),
+        ]).then(
+          ([remote]) => ({ now: remote?.path }),
           (error: unknown) => ({ error }),
         ),
         Date.now() + UPSTREAM_READ_BUDGET_MS,
@@ -402,7 +435,7 @@ export function openNotification(
       );
     }
     if (superseded()) return;
-    if (refusedByHiddenAi(queryClient, n) || refused?.()) return;
+    if (refusedByHiddenAi(queryClient, n) || refusedByDialog(n)) return;
     if (!target) {
       // Unread by design: the row is the retry affordance once the user has a
       // checkout of that repo open again.
@@ -411,14 +444,16 @@ export function openNotification(
       );
       return;
     }
-    if (typeof reads === "object") {
-      toastError(reads.error);
-      return;
-    }
     if (reads === "late") {
       toast.info(UPSTREAM_REFUSAL.late(target.repoName));
       return;
     }
+    if ("error" in reads) {
+      toastError(reads.error);
+      return;
+    }
+    if (project !== "" && refusedByProject(target, project, reads.now ?? ""))
+      return;
     if (needsUpstream && refusedByLens(queryClient, target)) return;
     // A new-tab jump adds the target's tab only past every refusal above; a late
     // or failed add opens nothing, and the check below covers its wait.

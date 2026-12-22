@@ -91,6 +91,19 @@ const readRows = () =>
     .filter((r) => r.read)
     .map((r) => r.title);
 
+/** An open dialog in the page. */
+function openModal() {
+  const el = document.createElement("div");
+  el.setAttribute("data-slot", "dialog-content");
+  el.setAttribute("data-open", "");
+  document.body.append(el);
+}
+const DIALOG_OPEN = [
+  [
+    "A dialog is open, so the notification wasn't opened. Close the dialog, then open it from the bell.",
+  ],
+];
+
 /** Holds the next disk reads; answers the release. */
 function holdDisk() {
   let release!: () => void;
@@ -115,6 +128,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.restoreAllMocks();
+  for (const el of document.querySelectorAll("body > [data-slot]")) el.remove();
   useAutomationResults.setState({ results: [], openId: null });
 });
 afterAll(() => expect(unmockedCommands).toEqual([]));
@@ -190,13 +204,13 @@ describe("a notification click whose result is still being read", () => {
     expect(inbox().map((r) => r.read)).toEqual([false, false, false]);
   });
 
-  const click = (id: string, refused?: () => boolean) => {
+  const click = (id: string) => {
     const row = inbox().find((r) => r.title === id);
     if (!row) throw new Error(`no row for ${id}`);
     act(() =>
       openNotification(
         { ...row, repoId: ID },
-        { queryClient: new QueryClient(), onClose: () => undefined, refused },
+        { queryClient: new QueryClient(), onClose: () => undefined },
       ),
     );
   };
@@ -228,17 +242,17 @@ describe("a notification click whose result is still being read", () => {
 
   it("is retired by a later click", async () => {
     const release = holdDisk();
-    const refused = vi.fn(() => true);
-    click("a", refused);
+    click("a");
     // Opens at once from this session's list, ahead of the pending read.
     useAutomationResults.setState({ results: [result("b")] });
     click("b");
     expect(openId()).toBe("b");
+    openModal();
     await release();
     expect(openId()).toBe("b");
     expect(readRows()).toEqual(["b"]);
-    // A retired click never reaches the caller's refusal, so it says nothing.
-    expect(refused).not.toHaveBeenCalled();
+    // A retired click never reaches the dialog's refusal, so it says nothing.
+    expect(info).not.toHaveBeenCalled();
   });
 
   it("is retired by a user action elsewhere", async () => {
@@ -268,14 +282,23 @@ describe("a notification click whose result is still being read", () => {
     expect(pending()).toBe(true);
   });
 
-  it("opens nothing when the caller refuses it", async () => {
+  it("opens nothing over a dialog opened during the read", async () => {
     const release = holdDisk();
-    const refused = vi.fn(() => true);
-    click("a", refused);
-    expect(refused).not.toHaveBeenCalled();
+    click("a");
+    openModal();
+    expect(info).not.toHaveBeenCalled();
     await release();
     expect(openId()).toBeNull();
-    expect(refused).toHaveBeenCalledTimes(1);
+    expect(info.mock.calls).toEqual(DIALOG_OPEN);
+    expect(readRows()).toEqual([]);
+  });
+
+  it("nor over an open one when this session holds the result", () => {
+    useAutomationResults.setState({ results: [result("a")] });
+    openModal();
+    click("a");
+    expect(openId()).toBeNull();
+    expect(info.mock.calls).toEqual(DIALOG_OPEN);
     expect(readRows()).toEqual([]);
   });
 });

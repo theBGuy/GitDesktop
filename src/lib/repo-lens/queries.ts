@@ -248,6 +248,13 @@ export function useRepoLens(repo: string): RemoteLens {
   return useLensState(repo).lens;
 }
 
+/** Stops a stored-lens read still running, or between retries, which would answer on
+ *  top of a cache write made meanwhile. The cancel and its revert take effect in this
+ *  call; the promise only reports the read's settle, so it isn't awaited. */
+function cancelLensRead(queryClient: QueryClient, repo: string): void {
+  void queryClient.cancelQueries({ queryKey: lensKey(repo), exact: true });
+}
+
 /**
  * Point a repo at `lens`: persist it to disk when asked (fire-and-forget with an
  * error toast), write the query cache synchronously so the UI flips instantly,
@@ -272,23 +279,23 @@ export function useRepoLens(repo: string): RemoteLens {
  * where disk still holds the other one — hence the unconditional write, which
  * is safe because `saveRepoLens` is idempotent.
  *
- * The cache write keeps its own short-circuit, and a cache MISS is unknown
- * there, never "origin": the cache is cold for any repo the window hasn't
- * opened this session (and after gc), while disk may hold "upstream" — so
- * defaulting the read would let a target of "origin" skip the write and leave
- * the stored value to win once it loads, opening the wrong pull request. A
- * cache-only write still settles the session — {@link lensKey} sits outside the
- * ["repo", …] subtree, so no repo mutation's invalidation can refetch it back
- * to the stored value.
+ * The cache is written even when it already holds `lens`: the write also drops
+ * an invalidation left on the entry (a GitHub account switch marks every query),
+ * which would have the next view to mount read the stored lens over this one.
+ *
+ * A cache-only write holds while the entry stays cached and until an account switch,
+ * after which a mounted view reads the stored lens again. No repo mutation refetches it
+ * ({@link lensKey}), nor does a read still running land on it ({@link cancelLensRead}).
  *
  * `clearSelections` drops any REMOTE PR/issue selection, and only when the
- * lens actually flips — it rides the cache short-circuit, so re-applying the
- * lens already showing never touches the user's selection. Pass true whenever
- * a sibling selection minted under the old lens would outlive the flip: the
- * switcher, and any navigation whose own selection lands after this call
- * (openPr/openIssue run `beforeSelect` inside the navigator's transition
- * callback, before its set(), so the clear can't fight the landing). False
- * only where nothing re-selects afterwards.
+ * lens actually flips, so re-applying the lens already showing never touches
+ * the user's selection. A cache MISS counts as a flip: it is unknown, never
+ * "origin", since the entry can be collected or never read while disk holds
+ * either lens. Pass true whenever a sibling selection minted under the old lens
+ * would outlive the flip: the switcher, and any navigation whose own selection
+ * lands after this call (openPr/openIssue run `beforeSelect` inside the
+ * navigator's transition callback, before its set(), so the clear can't fight
+ * the landing). False only where nothing re-selects afterwards.
  */
 export function applyRepoLens(
   queryClient: QueryClient,
@@ -296,8 +303,8 @@ export function applyRepoLens(
   lens: RemoteLens,
   { clearSelections, persist }: { clearSelections: boolean; persist: boolean },
 ): void {
-  // Ahead of the cache short-circuit, never behind it: an explicit choice has to
-  // reach disk even when the cache already shows that lens.
+  // Never decided by the cached lens: an explicit choice has to reach disk even
+  // when the cache already shows it.
   if (persist) {
     // `saveRepoLens` refuses to write under a transiently unknown identity, so the
     // toast names the state left behind: the cache write below keeps the lens for
@@ -309,10 +316,10 @@ export function applyRepoLens(
       );
     });
   }
+  cancelLensRead(queryClient, repo);
   const current = queryClient.getQueryData<RemoteLens>(lensKey(repo));
-  if (current !== undefined && current === lens) return;
   queryClient.setQueryData(lensKey(repo), lens);
-  if (!clearSelections) return;
+  if (!clearSelections || current === lens) return;
   // A remote number selected under the old lens would resolve against the
   // wrong repo — drop it. Local + Jira selections are lens-independent. A prune,
   // so it never bumps the interaction epoch: every caller bumps for itself (a
@@ -352,11 +359,13 @@ export function useSetRepoLens(repo: string) {
  *  `deleteRepoLens` for the detach path. Because {@link lensKey} sits outside
  *  the ["repo", …] subtree, no mutation's invalidation reconciles the cache with
  *  the deleted disk entry: without this, re-adding the upstream remote in the
- *  same session would resurrect the preference the delete dropped. */
+ *  same session would resurrect the preference the delete dropped. So would a read
+ *  begun before the delete, hence the cancel. */
 export function clearRepoLensCache(
   queryClient: QueryClient,
   repo: string,
 ): void {
+  cancelLensRead(queryClient, repo);
   queryClient.setQueryData<RemoteLens>(lensKey(repo), "origin");
 }
 

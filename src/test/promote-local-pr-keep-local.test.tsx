@@ -50,6 +50,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: async (repo: string) => repo,
+  repoIdentityUnmemoized: async (repo: string) => repo,
 }));
 // Spied through; a case overrides the predicate by identity, so no Rust sentence
 // is spelled here (its meaning is pinned where it is defined).

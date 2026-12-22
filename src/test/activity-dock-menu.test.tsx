@@ -8,6 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { toast } from "sonner";
 import {
   afterAll,
   afterEach,
@@ -530,6 +531,35 @@ describe("a refused jump adds no tab", () => {
     await flush();
     expect(nt.keep).not.toHaveBeenCalled();
     expect(navs.openAgentTab).not.toHaveBeenCalled();
+  });
+});
+
+describe("a dialog opened while a middle-click resolves", () => {
+  it.each(TYPES)("%s: no tab is added", async (_n, kind, target) => {
+    const info = vi.spyOn(toast, "info");
+    await mountDock([
+      { kind, title: "the beta event", target: target as NotificationTarget },
+    ]);
+    const check = deferred<RepoInfo>();
+    vi.mocked(validateRepo).mockImplementationOnce(() => check.promise);
+    middleClick(await notifRow("the beta event"));
+    const modal = document.createElement("div");
+    modal.setAttribute("data-slot", "dialog-content");
+    modal.setAttribute("data-open", "");
+    document.body.append(modal);
+    await act(async () =>
+      check.resolve({ root: OTHER, name: "beta" } as RepoInfo),
+    );
+    await flush();
+    modal.remove();
+    expect(nt.keep).not.toHaveBeenCalled();
+    for (const nav of NAVS) expect(navs[nav]).not.toHaveBeenCalled();
+    expect(info.mock.calls).toEqual([
+      [
+        "A dialog is open, so the notification wasn't opened. Close the dialog, then open it from the bell.",
+      ],
+    ]);
+    info.mockRestore();
   });
 });
 

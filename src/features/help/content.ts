@@ -5589,16 +5589,16 @@ Sections:
   checkout an entry points to has been removed, GitDesktop opens another copy of
   that repository when it knows one; with none left it says so and changes
   nothing. A pull-request entry from the upstream view opens nothing and says why when
-  the checkout no longer has an \`upstream\` remote, or GitDesktop can't confirm your
-  access to GitHub.{{ai}} A review still running shows a live **elapsed timer** so you
-  can see how long it's taken. When an **automated** review or security audit is
-  cancelled or fails, it stays in the popover under a **Stopped** group with **Re-run**
-  (re-fires exactly that run's mode) and **Dismiss**. A stopped row notes how long it ran
-  before it stopped, and a failed one expands in place to its full error, offering
-  **Open in Details** when it's long. A failed automated run also lands a *review failed*
-  row in the inbox (whenever the **Automation results** source keeps its in-app channel
-  on) that shows why it failed and offers a one-click **Re-run** right from the row,
-  matching manual-run failures (which show their reason too).{{/ai}}
+  the checkout's \`upstream\` remote is gone or now points to another project, or
+  GitDesktop can't confirm your access to GitHub.{{ai}} A review still running shows a
+  live **elapsed timer** so you can see how long it's taken. When an **automated** review
+  or security audit is cancelled or fails, it stays in the popover under a **Stopped**
+  group with **Re-run** (re-fires exactly that run's mode) and **Dismiss**. A stopped row
+  notes how long it ran before it stopped, and a failed one expands in place to its full
+  error, offering **Open in Details** when it's long. A failed automated run also lands a
+  *review failed* row in the inbox (whenever the **Automation results** source keeps its
+  in-app channel on) that shows why it failed and offers a one-click **Re-run** right
+  from the row, matching manual-run failures (which show their reason too).{{/ai}}
 - **Keyboard** — rebind any shortcut, with live key-capture, filterable by name, category,
   or key.
 - **Accounts** — your **GitHub** and **GitLab** sign-ins and your **Bitbucket**

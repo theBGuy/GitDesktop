@@ -22,19 +22,36 @@ import {
 import { ActivityDock } from "@/features/activity/ActivityDock";
 import { refusedByHiddenAi } from "@/features/activity/open-notification";
 import { useNotificationClicks } from "@/features/notifications/useNotificationClicks";
+import { OpenRepoLensKeeper } from "@/features/repository/OpenRepoLensKeeper";
 import { openAutomationResult } from "@/lib/automations/results";
 import {
   forgeStatus,
   gitRemotes,
   pathIsDir,
+  repoOriginPath,
   validateRepo,
 } from "@/lib/git/api";
 import { forgeStatusOptions, remotesOptions } from "@/lib/git/queries";
-import { repoIdentity, repoIdentityUnmemoized } from "@/lib/git/repo-identity";
-import type { ForgeStatus, RepoInfo } from "@/lib/git/types";
+import {
+  peekRepoIdentity,
+  repoIdentity,
+  repoIdentityUnmemoized,
+} from "@/lib/git/repo-identity";
+import type {
+  ForgeStatus,
+  RemoteLens,
+  RepoInfo,
+  RepoOrigin,
+} from "@/lib/git/types";
 import { LEAVE_PROMPT_ATTR } from "@/lib/hotkeys/open-modal";
 import { emitNotification } from "@/lib/notifications/emit";
-import { applyRepoLens, cachedRepoLens } from "@/lib/repo-lens/queries";
+import { overrideForRepo } from "@/lib/notifications/overrides";
+import {
+  applyRepoLens,
+  cachedRepoLens,
+  lensKey,
+} from "@/lib/repo-lens/queries";
+import { loadRepoLens } from "@/lib/repo-lens/store";
 import {
   type AppSettings,
   loadSettings,
@@ -98,10 +115,12 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeStatus: vi.fn(),
   gitRemotes: vi.fn(),
   pathIsDir: vi.fn(),
+  repoOriginPath: vi.fn(),
   validateRepo: vi.fn(),
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  peekRepoIdentity: vi.fn(),
   repoIdentity: vi.fn(),
   repoIdentityUnmemoized: vi.fn(),
 }));
@@ -120,11 +139,21 @@ vi.mock("@/lib/plugin-store", async (importOriginal) => {
     memoizedStoreLoader: () => async () => store,
   };
 });
+// A call-through spy: which key the settings were looked up under.
+vi.mock("@/lib/notifications/overrides", async (importOriginal) => {
+  const real =
+    await importOriginal<typeof import("@/lib/notifications/overrides")>();
+  return { ...real, overrideForRepo: vi.fn(real.overrideForRepo) };
+});
 // A call-through spy: the lens write still lands.
 vi.mock("@/lib/repo-lens/queries", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/lib/repo-lens/queries")>();
   return { ...real, applyRepoLens: vi.fn(real.applyRepoLens) };
 });
+vi.mock("@/lib/repo-lens/store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/repo-lens/store")>()),
+  loadRepoLens: vi.fn(),
+}));
 vi.mock("@/lib/automations/results", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/automations/results")>()),
   openAutomationResult: vi.fn(),
@@ -183,7 +212,7 @@ const flush = () =>
     await new Promise((r) => setTimeout(r, 0));
   });
 
-async function emit(row: RowSpec) {
+function send(row: RowSpec) {
   const route = ROUTE[row.kind];
   if (!route) throw new Error(`no source routed for ${row.kind}`);
   emitNotification({
@@ -199,6 +228,9 @@ async function emit(row: RowSpec) {
     },
     os: { title: row.title, body: "body", focus: row.focus ?? "always" },
   } as Parameters<typeof emitNotification>[0]);
+}
+async function emit(row: RowSpec) {
+  send(row);
   await flush();
 }
 
@@ -211,8 +243,9 @@ function Clicks({ ready }: { ready: boolean }) {
   return null;
 }
 
-/** The dock and the click listener mounted as App mounts them, alpha on screen
- *  and every navigator a spy, or the store's own under `realNavs`. */
+/** The dock, the click listener and the lens keeper mounted as App mounts them,
+ *  alpha on screen and every navigator a spy, or the store's own under
+ *  `realNavs`. */
 async function mount({ ready = true, realNavs = false } = {}) {
   act(() => {
     st().openRepo({ root: REPO, name: "alpha" });
@@ -227,6 +260,7 @@ async function mount({ ready = true, realNavs = false } = {}) {
       <ActivityDock />
       <Rows />
       <Clicks ready={ready} />
+      <OpenRepoLensKeeper />
     </QueryClientProvider>,
   );
   await flush();
@@ -267,6 +301,20 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+/** A read that never answers. It fails once its test is over, since the emit gate's
+ *  sends join a read of the same folder that is still running. */
+const hung = new Set<(e: Error) => void>();
+const never = () =>
+  new Promise<never>((_resolve, reject) => {
+    hung.add(reject);
+  });
+const upstreamAt = (path: string) =>
+  ({
+    host: "github.com",
+    path,
+    authority: "github.com",
+    provider: "github",
+  }) as RepoOrigin;
 const FORK = { provider: "github", authenticated: true } as ForgeStatus;
 
 /** An open dialog, Settings' unsaved-changes prompt when `leavePrompt`. */
@@ -374,6 +422,16 @@ beforeEach(() => {
   );
   vi.mocked(pathIsDir).mockImplementation(async () => false);
   vi.mocked(repoIdentity).mockImplementation(async (path: string) => path);
+  vi.mocked(peekRepoIdentity)
+    .mockReset()
+    .mockImplementation(() => undefined);
+  vi.mocked(loadRepoLens)
+    .mockReset()
+    .mockImplementation(async () => "origin");
+  vi.mocked(repoOriginPath)
+    .mockReset()
+    .mockImplementation(async () => upstreamAt("up/one"));
+  vi.mocked(overrideForRepo).mockClear();
   // Git agrees with the memo unless a case says otherwise.
   vi.mocked(repoIdentityUnmemoized)
     .mockReset()
@@ -399,6 +457,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const fail of hung) fail(new Error("the test is over"));
+  hung.clear();
   vi.useRealTimers();
   vi.restoreAllMocks();
   unregisterWarmup();
@@ -599,16 +659,14 @@ describe("a click opens only a folder git still says is that repository", () => 
     );
     await tap(os.sent[0]);
     expect(repoIdentityUnmemoized).toHaveBeenCalledWith(live);
-    // The folder on screen mismatched from the memo, which settles it.
-    expect(repoIdentityUnmemoized).not.toHaveBeenCalledWith(REPO);
     expect(navCalls()).toEqual([]);
     expect(info.mock.calls).toEqual([
       [expect.stringMatching(/^The checkout for beta no longer exists/)],
     ]);
     expect(rowOf("stamped")?.read).toBe(false);
     // The same folder opens while git still names the stamp, in either spelling.
-    vi.mocked(repoIdentityUnmemoized).mockImplementation(
-      async () => String.raw`C:\main\beta\.git`,
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(async (path) =>
+      path === REPO ? "C:/repos/alpha/.git" : String.raw`C:\main\beta\.git`,
     );
     await tap(os.sent[0]);
     expect(navs.openRun.mock.calls.map(([a]) => a.repoPath)).toEqual([live]);
@@ -630,6 +688,26 @@ describe("a click opens only a folder git still says is that repository", () => 
     expect(info).toHaveBeenCalledTimes(1);
   });
 
+  it.each<[string, string, Nav[]]>([
+    ["another repository there", "C:/someone/else/.git", []],
+    ["the stamp", STAMP, ["openRun"]],
+    ["only the folder itself", STORED, ["openRun"]],
+  ])(
+    "with git silent and the memo naming %s (%s), the stored folder opens: %j",
+    async (_n, known, opened) => {
+      await stampedAt(STORED);
+      vi.mocked(repoIdentityUnmemoized).mockRejectedValue(
+        new Error("git timed out"),
+      );
+      vi.mocked(peekRepoIdentity).mockImplementation((path) =>
+        path === STORED ? known : undefined,
+      );
+      await tap(os.sent[0]);
+      expect(navCalls().map(([n]) => n)).toEqual(opened);
+      expect(info).toHaveBeenCalledTimes(opened.length ? 0 : 1);
+    },
+  );
+
   it("a live main checkout takes the click when git finds no repository at the stored folder", async () => {
     await stampedAt(STORED);
     vi.mocked(repoIdentityUnmemoized).mockImplementation(async (path) => path);
@@ -647,6 +725,320 @@ describe("a click opens only a folder git still says is that repository", () => 
     expect(navs.openRun.mock.calls.map(([a]) => a.repoPath)).toEqual([
       "C:/main/beta",
     ]);
+  });
+});
+
+describe("what a notification is stamped with as it is sent", () => {
+  const FOLDER = "C:/wt/beta";
+  const MEMO = "C:/main/beta/.git";
+  const NOW = "C:/someone/else/.git";
+  const RUN: RowSpec = {
+    kind: "ci-run",
+    title: "sent",
+    target: { type: "run", runId: 9 },
+    repoPath: FOLDER,
+  };
+  const UPSTREAM: RowSpec = {
+    kind: "pr-opened",
+    title: "sent",
+    target: { type: "pr", kind: "remote", ref: "7", lens: "upstream" },
+    repoPath: FOLDER,
+  };
+
+  // The memo still answers the repository the folder held before.
+  beforeEach(() => {
+    vi.mocked(pathIsDir).mockImplementation(async () => true);
+    vi.mocked(repoIdentity).mockImplementation(async () => MEMO);
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(async () => NOW);
+  });
+
+  /** How often the settings had been looked up shortly before the budget's end. */
+  let settingsReads = 0;
+  /** The stamps the delivered row and the OS payload share. */
+  function stamps() {
+    const row = rowOf("sent");
+    const click = os.sent[0]?.extra?.click;
+    if (!row || !click) throw new Error("not delivered on both channels");
+    expect(click.repoId).toBe(row.repoId);
+    expect(click.target).toEqual(row.target);
+    return { repoId: row.repoId, target: row.target };
+  }
+  const sent = async (row: RowSpec) => {
+    await mount();
+    await emit(row);
+    return stamps();
+  };
+  /** Sends `row` with a read hanging: nothing ships before the budget is spent. */
+  async function sentAtTheBudget(row: RowSpec) {
+    await mount();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    send(row);
+    await act(() => vi.advanceTimersByTimeAsync(1_400));
+    settingsReads = vi.mocked(overrideForRepo).mock.calls.length;
+    expect(rowOf("sent")).toBeUndefined();
+    expect(os.sent).toEqual([]);
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    return stamps();
+  }
+
+  it("the repository git names now, its settings still the memo's", async () => {
+    expect((await sent(RUN)).repoId).toBe(NOW);
+    expect(overrideForRepo).toHaveBeenCalledExactlyOnceWith(FOLDER, MEMO);
+  });
+
+  it.each<[string, (path: string) => Promise<string>]>([
+    ["git's own read fails", () => Promise.reject(new Error("git timed out"))],
+    ["git finds no repository there", async (path) => path],
+  ])("the memo's when %s", async (_n, answer) => {
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(answer);
+    expect((await sent(RUN)).repoId).toBe(MEMO);
+  });
+
+  it("what the memo last held for a folder that is gone, read without git", async () => {
+    vi.mocked(pathIsDir).mockImplementation(async () => false);
+    vi.mocked(peekRepoIdentity).mockImplementation(() => MEMO);
+    expect(await sent(UPSTREAM)).toEqual({
+      repoId: MEMO,
+      target: UPSTREAM.target,
+    });
+    expect(repoIdentity).not.toHaveBeenCalled();
+    expect(repoIdentityUnmemoized).not.toHaveBeenCalled();
+    expect(repoOriginPath).not.toHaveBeenCalled();
+  });
+
+  it("what the memo last held once the budget is spent", async () => {
+    vi.mocked(pathIsDir).mockImplementation(never);
+    vi.mocked(peekRepoIdentity).mockImplementation(() => MEMO);
+    expect((await sentAtTheBudget(RUN)).repoId).toBe(MEMO);
+  });
+
+  it("git's answer without the project, when only the project is late", async () => {
+    vi.mocked(repoOriginPath).mockImplementation(never);
+    expect(await sentAtTheBudget(UPSTREAM)).toEqual({
+      repoId: NOW,
+      target: UPSTREAM.target,
+    });
+    expect(settingsReads).toBe(1);
+  });
+
+  it("the memo's with the project, when only git is late", async () => {
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(never);
+    expect(await sentAtTheBudget(UPSTREAM)).toEqual({
+      repoId: MEMO,
+      target: { ...UPSTREAM.target, upstreamProject: "up/one" },
+    });
+    expect(settingsReads).toBe(1);
+  });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ["an OS click", () => tap(os.sent[0])],
+    [
+      "a bell click",
+      async () => {
+        openBell();
+        fireEvent.click(await bellRow("sent"));
+        await flush();
+      },
+    ],
+  ])("so %s opens the folder, not the old main checkout", async (_n, click) => {
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(async (path) => {
+      if (path === FOLDER) return NOW;
+      return path === REPO ? "C:/repos/alpha/.git" : MEMO;
+    });
+    expect((await sent(RUN)).repoId).toBe(NOW);
+    await click();
+    expect(navs.openRun.mock.calls.map(([a]) => a.repoPath)).toEqual([FOLDER]);
+    expect(validateRepo).not.toHaveBeenCalledWith("C:/main/beta");
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  describe("where the memo held another repository before the send", () => {
+    const INSIDE = "C:/wt";
+    const rootAt = (root: string) => async () => ({ root, name: "x" });
+    beforeEach(() => {
+      vi.mocked(peekRepoIdentity).mockImplementation(() => MEMO);
+    });
+
+    it.each<[string, () => Promise<RepoInfo>, string]>([
+      ["an enclosing repository's", rootAt(INSIDE), MEMO],
+      ["its own", rootAt(FOLDER), NOW],
+      ["its own, spelled git's other way", rootAt(String.raw`c:\wt\BETA`), NOW],
+      ["unreadable", () => Promise.reject(new Error("not one")), MEMO],
+    ])("the folder's root being %s", async (_n, root, repoId) => {
+      vi.mocked(validateRepo).mockImplementation(root);
+      expect((await sent(RUN)).repoId).toBe(repoId);
+      expect(validateRepo).toHaveBeenCalledExactlyOnceWith(FOLDER);
+    });
+
+    it("compares with what it held before the send's own reads replaced it", async () => {
+      let memo = MEMO;
+      vi.mocked(peekRepoIdentity).mockImplementation(() => memo);
+      vi.mocked(repoIdentity).mockImplementation(async () => {
+        memo = NOW;
+        return NOW;
+      });
+      vi.mocked(validateRepo).mockImplementation(rootAt(INSIDE));
+      expect((await sent(RUN)).repoId).toBe(MEMO);
+      expect(memo).toBe(NOW);
+    });
+
+    it("keeps it when the root is late, at the same deadline", async () => {
+      vi.mocked(validateRepo).mockImplementation(never);
+      expect((await sentAtTheBudget(RUN)).repoId).toBe(MEMO);
+    });
+  });
+
+  it.each<[string, string | undefined, string]>([
+    ["git agrees with the memo", MEMO, MEMO],
+    ["git agrees in the other spelling", MEMO, String.raw`C:\main\beta\.git`],
+    ["the memo held nothing", undefined, NOW],
+  ])("asks for no root when %s", async (_n, held, now) => {
+    vi.mocked(peekRepoIdentity).mockImplementation(() => held);
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(async () => now);
+    expect((await sent(RUN)).repoId).toBe(now);
+    expect(validateRepo).not.toHaveBeenCalled();
+  });
+
+  it("one read, and the order sent, for two events in one tick with git slow", async () => {
+    await mount();
+    const first = deferred<string>();
+    vi.mocked(repoIdentityUnmemoized)
+      .mockReset()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementation(async () => NOW);
+    send({ ...RUN, title: "one" });
+    send({ ...RUN, title: "two" });
+    await flush();
+    expect(rows).toEqual([]);
+    expect(repoIdentityUnmemoized).toHaveBeenCalledExactlyOnceWith(FOLDER);
+    first.resolve(NOW);
+    await flush();
+    expect(os.sent.map((n) => n.title)).toEqual(["one", "two"]);
+    // The inbox lists the newest first.
+    expect(rows.map((r) => r.title)).toEqual(["two", "one"]);
+    expect(rows.map((r) => r.repoId)).toEqual([NOW, NOW]);
+    await emit({ ...RUN, title: "three" });
+    expect(repoIdentityUnmemoized).toHaveBeenCalledTimes(2);
+  });
+
+  it("the order sent as well when the first root answers slowly", async () => {
+    await mount();
+    vi.mocked(peekRepoIdentity).mockImplementation(() => MEMO);
+    const root = deferred<RepoInfo>();
+    vi.mocked(validateRepo).mockImplementationOnce(() => root.promise);
+    send({ ...RUN, title: "one" });
+    send({ ...RUN, title: "two" });
+    await flush();
+    root.resolve({ root: FOLDER, name: "beta" });
+    await flush();
+    expect(validateRepo).toHaveBeenCalledTimes(1);
+    expect(os.sent.map((n) => n.title)).toEqual(["one", "two"]);
+  });
+
+  it("one folder probe, and the order sent, when the first of two in one tick is slow", async () => {
+    await mount();
+    const first = deferred<boolean>();
+    vi.mocked(pathIsDir)
+      .mockReset()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementation(async () => true);
+    send({ ...RUN, title: "one" });
+    send({ ...RUN, title: "two" });
+    await flush();
+    first.resolve(true);
+    await flush();
+    expect(os.sent.map((n) => n.title)).toEqual(["one", "two"]);
+    expect(rows.map((r) => r.title)).toEqual(["two", "one"]);
+    expect(pathIsDir).toHaveBeenCalledExactlyOnceWith(FOLDER);
+    await emit({ ...RUN, title: "three" });
+    expect(pathIsDir).toHaveBeenCalledTimes(2);
+  });
+
+  it("no identity for either of two events sharing a probe that fails", async () => {
+    await mount();
+    vi.mocked(pathIsDir)
+      .mockReset()
+      .mockRejectedValueOnce(new Error("no answer"));
+    send({ ...RUN, title: "one" });
+    send({ ...RUN, title: "two" });
+    await flush();
+    expect(rows.map((r) => r.repoId)).toEqual([undefined, undefined]);
+    expect(pathIsDir).toHaveBeenCalledTimes(1);
+    expect(repoIdentityUnmemoized).not.toHaveBeenCalled();
+  });
+
+  it("a probe and a read of its own for each folder", async () => {
+    await mount();
+    vi.mocked(pathIsDir).mockClear();
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(
+      async (path) => `${path}/.git`,
+    );
+    send({ ...RUN, title: "one" });
+    send({ ...RUN, title: "two", repoPath: "C:/wt/gamma" });
+    await flush();
+    expect(rowOf("one")?.repoId).toBe("C:/wt/beta/.git");
+    expect(rowOf("two")?.repoId).toBe("C:/wt/gamma/.git");
+    expect(vi.mocked(pathIsDir).mock.calls).toEqual([
+      [FOLDER],
+      ["C:/wt/gamma"],
+    ]);
+  });
+
+  it("the memo's, within one budget, when the folder answers late and git never does", async () => {
+    vi.mocked(pathIsDir).mockImplementation(
+      () => new Promise((r) => setTimeout(() => r(true), 1_000)),
+    );
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(never);
+    expect((await sentAtTheBudget(RUN)).repoId).toBe(MEMO);
+  });
+
+  it("the memo's for an automation result, which is saved under it", async () => {
+    const { repoId } = await sent({
+      kind: "review-posted",
+      title: "sent",
+      target: { type: "automation-result", id: "r1" },
+      repoPath: FOLDER,
+    });
+    expect(repoId).toBe(MEMO);
+  });
+
+  it("the project its upstream remote names", async () => {
+    expect((await sent(UPSTREAM)).target).toEqual({
+      ...UPSTREAM.target,
+      upstreamProject: "up/one",
+    });
+    expect(repoOriginPath).toHaveBeenCalledExactlyOnceWith(FOLDER, "upstream");
+  });
+
+  it("the project its producer already named, the remote unread", async () => {
+    const target = {
+      ...UPSTREAM.target,
+      upstreamProject: "up/zero",
+    } as NotificationTarget;
+    expect((await sent({ ...UPSTREAM, target })).target).toEqual(target);
+    expect(repoOriginPath).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, () => Promise<RepoOrigin>]>([
+    ["there is no upstream remote", async () => upstreamAt("")],
+    ["the read fails", () => Promise.reject(new Error("git is locked"))],
+  ])("no project when %s", async (_n, answer) => {
+    vi.mocked(repoOriginPath).mockImplementation(answer);
+    const { target } = await sent(UPSTREAM);
+    expect(target).not.toHaveProperty("upstreamProject");
+    expect(target).toEqual(UPSTREAM.target);
+  });
+
+  it.each<[string, NotificationTarget]>([
+    [
+      "an origin pull request",
+      { type: "pr", kind: "remote", ref: "7", lens: "origin" },
+    ],
+    ["one with no lens", { type: "pr", kind: "remote", ref: "7" }],
+    ["a local one", { type: "pr", kind: "local", ref: "7", lens: "upstream" }],
+  ])("no project for %s, read or stamped", async (_n, target) => {
+    expect((await sent({ ...UPSTREAM, target })).target).toEqual(target);
+    expect(repoOriginPath).not.toHaveBeenCalled();
   });
 });
 
@@ -881,6 +1273,145 @@ describe("an upstream pull request opens only where its view resolves upstream",
     expect(vi.mocked(applyRepoLens).mock.calls.map((c) => c[2])).toEqual([
       "upstream",
     ]);
+  });
+
+  const stamped = (upstreamProject: unknown) =>
+    ({
+      ...UPSTREAM,
+      target: { ...UPSTREAM.target, upstreamProject },
+    }) as RowSpec;
+
+  it.each(clicks)("%s in the project it was sent for", async (_n, click) => {
+    await mount();
+    await emit(stamped("up/one"));
+    vi.mocked(repoOriginPath).mockImplementation(async () =>
+      upstreamAt("Up/ONE"),
+    );
+    await click();
+    expect(repoOriginPath).toHaveBeenCalledExactlyOnceWith(OTHER, "upstream");
+    expect(navCalls().map(([n]) => n)).toEqual(["openPr"]);
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it.each(clicks)("%s once the remote names another", async (_n, click) => {
+    await mount();
+    await emit(stamped("up/one"));
+    vi.mocked(repoOriginPath).mockImplementation(async () =>
+      upstreamAt("up/two"),
+    );
+    await click();
+    expect(navCalls()).toEqual([]);
+    expect(info.mock.calls).toEqual([
+      [
+        "This notification is about up/one, and beta's upstream remote now points to up/two, so nothing was opened.",
+      ],
+    ]);
+    expect(rowOf("upstream pr")?.read).toBe(false);
+  });
+
+  it.each([
+    ["no stamp", undefined],
+    ["an empty stamp", ""],
+    ["a stamp that is no string", 7],
+    ["a null stamp", null],
+  ])("a click with %s compares no project", async (_n, stamp) => {
+    await mount();
+    await emit(stamped(stamp));
+    vi.mocked(repoOriginPath).mockImplementation(async () =>
+      upstreamAt("up/two"),
+    );
+    await tap(os.sent[0]);
+    expect(navCalls().map(([n]) => n)).toEqual(["openPr"]);
+    expect(repoOriginPath).not.toHaveBeenCalled();
+  });
+
+  describe.each([
+    ["gone from the list too", ["origin"]],
+    ["still listed", ["origin", "upstream"]],
+  ])("stamped, with no upstream address and the remote %s", (_l, remotes) => {
+    it.each(clicks)("%s", async (_n, click) => {
+      await mount();
+      await emit(stamped("up/one"));
+      vi.mocked(gitRemotes).mockImplementation(async () => remotes);
+      vi.mocked(repoOriginPath).mockImplementation(async () => upstreamAt(""));
+      await click();
+      expect(navCalls()).toEqual([]);
+      expect(info.mock.calls).toEqual([[REFUSED.noRemote]]);
+      expect(rowOf("upstream pr")?.read).toBe(false);
+    });
+  });
+
+  it("gives up on a slow project read in the same five seconds", async () => {
+    await mount();
+    await emit(stamped("up/one"));
+    vi.mocked(repoOriginPath).mockImplementation(never);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    act(() => {
+      for (const cb of [...os.listeners])
+        cb({ actionId: "tap", inputValue: null, notification: os.sent[0] });
+    });
+    await act(() => vi.advanceTimersByTimeAsync(4_900));
+    expect(info).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(navCalls()).toEqual([]);
+    expect(info.mock.calls).toEqual([[REFUSED.late]]);
+    expect(rowOf("upstream pr")?.read).toBe(false);
+  });
+
+  it("refuses with the error when the project can't be read", async () => {
+    const error = vi.spyOn(toast, "error");
+    await mount();
+    await emit(stamped("up/one"));
+    vi.mocked(repoOriginPath).mockRejectedValue(new Error("git is locked"));
+    await tap(os.sent[0]);
+    expect(navCalls()).toEqual([]);
+    expect(info).not.toHaveBeenCalled();
+    expect(error.mock.calls.map(([title]) => title)).toEqual(["git is locked"]);
+    expect(rowOf("upstream pr")?.read).toBe(false);
+  });
+
+  it("keeps its lens when the stored one, still being read, answers later", async () => {
+    const error = vi.spyOn(toast, "error");
+    const stored = deferred<RemoteLens>();
+    vi.mocked(loadRepoLens).mockImplementation(() => stored.promise);
+    await mount({ realNavs: true });
+    await emit({ ...UPSTREAM, repoPath: REPO });
+    expect(loadRepoLens).toHaveBeenCalledExactlyOnceWith(REPO);
+    await tap(os.sent[0]);
+    expect(st().selectedPr).toEqual({ kind: "remote", id: "7" });
+    expect(cachedRepoLens(client, REPO)).toBe("upstream");
+    stored.resolve("origin");
+    await flush();
+    expect(cachedRepoLens(client, REPO)).toBe("upstream");
+    expect(st().selectedPr).toEqual({ kind: "remote", id: "7" });
+    expect(loadRepoLens).toHaveBeenCalledTimes(1);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("lands on upstream and stays there over a lens entry marked for a re-read", async () => {
+    await mount({ realNavs: true });
+    await emit(UPSTREAM);
+    client.setQueryData(lensKey(OTHER), "upstream");
+    vi.mocked(loadRepoLens).mockClear();
+    await act(() =>
+      client.invalidateQueries({ queryKey: lensKey(OTHER), exact: true }),
+    );
+    expect(client.getQueryState(lensKey(OTHER))?.isInvalidated).toBe(true);
+    await tap(os.sent[0]);
+    await flush();
+    expect(st()).toMatchObject({
+      repoPath: OTHER,
+      selectedPr: { kind: "remote", id: "7" },
+    });
+    // The keeper observes the entry as a mounted view does.
+    expect(
+      client
+        .getQueryCache()
+        .find({ queryKey: lensKey(OTHER) })
+        ?.getObserversCount(),
+    ).toBe(1);
+    expect(loadRepoLens).not.toHaveBeenCalled();
+    expect(cachedRepoLens(client, OTHER)).toBe("upstream");
   });
 
   it("says nothing for a click the user moved on from during the read", async () => {
@@ -1260,33 +1791,32 @@ describe("a dialog opened while a click is still resolving", () => {
     expect(info).not.toHaveBeenCalled();
   });
 
-  it("refuses a bell click only at its landing", async () => {
-    await mount({ realNavs: true });
+  it("refuses a bell click once as well, before any jump", async () => {
+    await mount();
     await emit(RUN);
     openBell();
     const row = await bellRow("a run");
     await dialogDuring(async () => fireEvent.click(row));
+    expect(navCalls()).toEqual([]);
     expect(info.mock.calls).toEqual(DIALOG_OPEN);
-    expect(st().repoPath).toBe(REPO);
     expect(rowOf("a run")?.read).toBe(false);
   });
 
-  it("lands a bell click whose dialog closed before the landing", async () => {
+  it("lands a bell click whose dialog opened and closed while its jump was held", async () => {
     await mount({ realNavs: true });
     await emit(RUN);
     const jumps = holdJumps();
     openBell();
-    const row = await bellRow("a run");
-    await dialogDuring(async () => fireEvent.click(row));
+    fireEvent.click(await bellRow("a run"));
+    await flush();
     expect(jumps.held()).toBe(1);
-    for (const el of document.querySelectorAll("body > [data-slot]"))
-      if (el.getAttribute("data-slot") === "dialog-content") el.remove();
+    openModal().remove();
     await jumps.release();
     expect(st().repoPath).toBe(OTHER);
     expect(info).not.toHaveBeenCalled();
   });
 
-  it("refuses an OS click's automation result, not a bell click's", async () => {
+  it("refuses an automation result, an OS click's and a bell click's", async () => {
     // Held on its disk read: the test asks for it.
     vi.mocked(openAutomationResult).mockImplementation(async () => undefined);
     await mount();
@@ -1296,7 +1826,7 @@ describe("a dialog opened while a click is still resolving", () => {
       target: { type: "automation-result", id: "r1" },
     });
     await tap(os.sent[0]);
-    openModal();
+    const modal = openModal();
     const shows = (i: number) => {
       let answer: boolean | undefined;
       act(() => {
@@ -1311,10 +1841,13 @@ describe("a dialog opened while a click is still resolving", () => {
     fireEvent.click(await bellRow("the result"));
     // The bell's click retired it, so it no longer reaches the dialog's toast.
     expect(shows(0)).toBe(false);
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(shows(1)).toBe(false);
+    expect(info.mock.calls).toEqual([...DIALOG_OPEN, ...DIALOG_OPEN]);
     expect(rowOf("the result")?.read).toBe(false);
+    modal.remove();
     expect(shows(1)).toBe(true);
     expect(rowOf("the result")?.read).toBe(true);
-    expect(info).toHaveBeenCalledTimes(1);
   });
 });
 

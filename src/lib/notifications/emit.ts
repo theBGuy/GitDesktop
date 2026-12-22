@@ -1,5 +1,11 @@
-import { pathIsDir } from "@/lib/git/api";
-import { peekRepoIdentity, repoIdentity } from "@/lib/git/repo-identity";
+import { pathIsDir, repoOriginPath, validateRepo } from "@/lib/git/api";
+import { normPath } from "@/lib/git/path";
+import {
+  peekRepoIdentity,
+  repoIdentity,
+  repoIdentityUnmemoized,
+} from "@/lib/git/repo-identity";
+import { withDeadline } from "@/lib/local-landing/deadline";
 import { notify, notifyIfUnfocused } from "@/lib/notify";
 import {
   DEFAULT_SETTINGS,
@@ -33,9 +39,33 @@ const lastEmit = new Map<string, number>();
  *  (insertion order tracks delivery time, since every write re-inserts). */
 const MAX_DEDUPE_KEYS = 500;
 
-/** How long the identity stamp may hold up a delivery before the row ships without
- *  one — the stamp is an optimization for the click-through, never a precondition. */
-const IDENTITY_STAMP_TIMEOUT_MS = 1_500;
+/** How long the reads behind a click's stamps may hold up a delivery before the row
+ *  ships without them: they make the click land right, never a precondition. */
+const STAMP_TIMEOUT_MS = 1_500;
+
+/** The stamp reads still running, by read and folder. */
+const running = new Map<string, Promise<unknown>>();
+
+/** Joins the `kind` of read still running for `repoPath`, else starts `read`:
+ *  notifications sent together for a folder wait on the same answers, so these
+ *  reads can't swap their rows. Nothing is kept past the settle. */
+function sharedRead<T>(
+  read: (repoPath: string) => Promise<T>,
+  kind: "live" | "identity" | "root",
+  repoPath: string,
+): Promise<T> {
+  const key = `${kind}:${repoPath}`;
+  const joined = running.get(key);
+  // Each kind names one read, so the entry holds what that read answers.
+  if (joined) return joined as Promise<T>;
+  const started = read(repoPath);
+  running.set(key, started);
+  const drop = () => running.delete(key);
+  started.then(drop, drop);
+  return started;
+}
+
+const rootOf = async (repoPath: string) => (await validateRepo(repoPath)).root;
 
 /** Check-and-set, synchronous by contract: two same-tick fires must not both pass
  *  the window. True = this key already holds the window and is suppressed. */
@@ -105,41 +135,85 @@ export function emitNotification(
   const claimedAt = Date.now();
   if (dedupeKey && seenRecently(dedupeKey, claimedAt)) return;
   void (async () => {
-    // Probe THEN resolve, bounded as a unit: the liveness check gates the resolve
-    // (resolving a DEAD path caches the raw-path fallback for the session, under
-    // the key every identity-keyed store reads), and both live on the timed side
-    // so a hung mount delays neither the inbox row nor the OS ping. Every arm that
-    // skips the resolver still PEEKS the memo — read-only, so no poisoning — because
+    // Before any read below, which can replace what the memo holds.
+    const held = peekRepoIdentity(row.repoPath);
+    // Probe THEN read: resolving a DEAD path caches the raw-path fallback under the
+    // key every identity-keyed store reads. All share one deadline, so a hung mount
+    // holds a delivery until then at most.
+    const { target } = row;
+    const inUpstream =
+      target?.type === "pr" &&
+      target.kind === "remote" &&
+      target.lens === "upstream";
+    const deadline = Date.now() + STAMP_TIMEOUT_MS;
+    const probe = sharedRead(pathIsDir, "live", row.repoPath).catch(
+      () => false,
+    );
+    const whileLive = (read: () => Promise<string>) =>
+      withDeadline<string | undefined>(
+        probe.then((live) => (live ? read() : undefined)),
+        deadline,
+        undefined,
+      );
+    // With no answer the memo is still PEEKED — read-only, so no poisoning — because
     // a repo muted under its identity key must stay muted once its checkout is gone.
-    let stampTimer: ReturnType<typeof setTimeout> | undefined;
-    const knownIdentity = () => peekRepoIdentity(row.repoPath) ?? row.repoPath;
-    const [settings, identity] = await Promise.all([
+    const keyed = whileLive(() => repoIdentity(row.repoPath)).then(
+      (id) => id ?? peekRepoIdentity(row.repoPath) ?? row.repoPath,
+    );
+    // An automation result stays on the memo's key, the one it is saved under.
+    const stamped =
+      target?.type === "automation-result"
+        ? keyed
+        : Promise.all([
+            keyed,
+            whileLive(() =>
+              sharedRead(repoIdentityUnmemoized, "identity", row.repoPath),
+            ),
+          ]).then(async ([known, fresh]) => {
+            // The click follows what git says now: the memo outlives a folder another
+            // repository took over. Git answering the path itself found no repository
+            // there, and the memo then still leads to the main checkout.
+            const now =
+              fresh === undefined || fresh === row.repoPath ? known : fresh;
+            if (held === undefined || normPath(now) === normPath(held))
+              return now;
+            if (now === row.repoPath) return held;
+            // Git walks up, so a folder that lost its own `.git` inside another
+            // repository answers with the enclosing one: only its own root counts.
+            const root = await whileLive(() =>
+              sharedRead(rootOf, "root", row.repoPath),
+            );
+            return root !== undefined &&
+              normPath(root) === normPath(row.repoPath)
+              ? now
+              : held;
+          });
+    const [settings, stamp, override, upstreamProject] = await Promise.all([
       loadSettings().catch(() => DEFAULT_SETTINGS),
-      Promise.race([
-        (async () => {
-          const live = await pathIsDir(row.repoPath).catch(() => false);
-          return live ? repoIdentity(row.repoPath) : knownIdentity();
-        })(),
-        new Promise<string>((resolve) => {
-          stampTimer = setTimeout(
-            () => resolve(knownIdentity()),
-            IDENTITY_STAMP_TIMEOUT_MS,
-          );
-        }),
-      ]).finally(() => clearTimeout(stampTimer)),
+      stamped,
+      // Always the memo's key, which every per-repo store is keyed by, never the
+      // fresh stamp. A raw path here reads the legacy override key only and never
+      // reaches the resolver, so on a cold memo a mute stored under the identity is
+      // missed for that one event, the price of never blocking delivery on a hung
+      // mount.
+      keyed
+        .then((id) => overrideForRepo(row.repoPath, id))
+        .catch(() => undefined),
+      // Never for origin, whose address a rename made in the app rewrites, nor
+      // over a project the producer read as its work began.
+      inUpstream && !target.upstreamProject
+        ? whileLive(async () => {
+            const { path } = await repoOriginPath(row.repoPath, "upstream");
+            return path;
+          })
+        : undefined,
     ]);
     // A cold-cache dead path, hung probe, or unresolvable repo all answer the raw
     // path, and an absent stamp is the honest answer for each: a checkout path
     // posing as an identity key would mislead the click-time ladder.
-    const repoId = identity === row.repoPath ? undefined : identity;
-    // Sequenced after the race so the lookup reuses that key instead of resolving a
-    // second time; a raw path here reads the legacy override key only and never
-    // reaches the resolver. Costs this read the race's bound, and — on a cold
-    // memo — the identity key itself: a mute stored under the identity is missed
-    // for that one event, the price of never blocking delivery on a hung mount.
-    const override = await overrideForRepo(row.repoPath, identity).catch(
-      () => undefined,
-    );
+    const repoId = stamp === row.repoPath ? undefined : stamp;
+    const clickTarget =
+      inUpstream && upstreamProject ? { ...target, upstreamProject } : target;
     // The kind rides along for every source; the seam scopes it to the one source
     // that carries a kind axis.
     const channels = deliveredChannels(
@@ -152,6 +226,7 @@ export function emitNotification(
     const rowId = channels.inApp
       ? pushNotification({
           ...row,
+          target: clickTarget,
           ...(dedupeKey ? { dedupeKey } : {}),
           ...(repoId ? { repoId } : {}),
         })
@@ -165,7 +240,7 @@ export function emitNotification(
       const click: NotificationClick = {
         id: rowId,
         kind: row.kind,
-        target: row.target,
+        target: clickTarget,
         repoPath: row.repoPath,
         repoName: row.repoName,
         repoId,
