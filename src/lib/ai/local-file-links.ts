@@ -32,6 +32,12 @@ const USER_URL =
   /file:(?:\/\/[\w.-]*)?(?:\/*[a-z](?::|%3a)[\\/]|\/+(?:users|home|root)\/)/iy;
 const HOME_FOLDER = /^(?:[a-z]:)?\/+(?:users|home)\/[^/]+$/i;
 const ABSOLUTE = /^(?:file:|[a-z]:[\\/]|\\\\|\/[^/\s]+\/)/i;
+/** An explicit line reference that ends a label (":5", "#L5-L8", "line 5"), or a
+ *  label that is only the number. A number in a file or folder name is none. */
+const LINE_REFERENCE =
+  /(?:^[\s*_~`(]*|:L?|#L|(?<![\w./\\-])(?:L|lines?\s*))[*_~`]*(\d+)(?:C\d+|:\d+)?(?:\s*(?:[-–—,&]|to|and)\s*L?\d+(?:C\d+|:\d+)?)*[\s*_~`)\]}"'.,;:!?]*$/i;
+/** The nesting cmark allows in a link destination. */
+const MAX_PAREN_DEPTH = 32;
 
 /** Whether a trimmed line closes a fence opened with `marks`. */
 const isClose = (line: string, marks: string) =>
@@ -70,11 +76,11 @@ function fileName(location: string): string {
 }
 
 /** A URL's `#L5` or `#L5-L8` anchor as `:5` / `:5-8`, unless `label` already
- *  names the start line. */
+ *  ends by naming the start line. */
 function lineSuffix(url: string, label = ""): string {
   const m = /#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i.exec(url);
   // Only the label's end is read, so nested labels stay cheap.
-  if (!m || label.slice(-200).match(/\d+/g)?.includes(m[1])) return "";
+  if (!m || LINE_REFERENCE.exec(label.slice(-200))?.[1] === m[1]) return "";
   return m[2] ? `:${m[1]}-${m[2]}` : `:${m[1]}`;
 }
 
@@ -88,16 +94,30 @@ function isOwnPath(label: string, url: string): boolean {
   );
 }
 
+/** Whether `inner` holds one of its wrapper's own delimiters, so the label is
+ *  several spans. An underscore inside a word is part of a name. */
+function splitsWrapper(inner: string, wrapper: string): boolean {
+  return [...new Set(wrapper.match(/\*+|_+|~~|`+/g))].some((run) => {
+    if (run[0] === "_") return /\s_|_\s/.test(inner);
+    return inner.includes(run[0] === "*" ? "*" : run);
+  });
+}
+
 /** The text a link leaves behind. */
 function labelFor(label: string, url: string): string {
   const trimmed = label.trim();
-  const ticks = /^`*/.exec(trimmed)?.[0] ?? "";
-  const inner = trimmed.slice(ticks.length, trimmed.length - ticks.length);
-  const whole = trimmed.endsWith(ticks) && !(ticks && inner.includes(ticks));
+  // Emphasis and code delimiters, closed by the same run mirrored. Capped, so a
+  // run that grows with each nested link isn't reread at every level.
+  const open = /^(?:[*_`]|~~){0,8}/.exec(trimmed)?.[0] ?? "";
+  const close = [...open].reverse().join("");
+  // Text after the wrapper ("**a.ts** (line 5)") stays as it is.
+  const end = trimmed.lastIndexOf(close);
+  const inner = trimmed.slice(open.length, end);
+  const whole = end >= open.length && !splitsWrapper(inner, open);
   let shown = label;
   if (!trimmed) shown = fileName(url);
   else if (whole && isOwnPath(inner.trim(), url))
-    shown = ticks + fileName(inner.trim()) + ticks;
+    shown = open + fileName(inner.trim()) + trimmed.slice(end);
   return shown + lineSuffix(url, shown);
 }
 
@@ -111,6 +131,8 @@ function inlineTarget(text: string, index: number): Target | null {
   const start = LINK_OPEN.lastIndex - "file:".length;
   let depth = 0;
   let spaced = false;
+  let nested = false;
+  let linked = false;
   for (let i = start; i < text.length; i++) {
     const c = text[i];
     if (angle) {
@@ -122,12 +144,17 @@ function inlineTarget(text: string, index: number): Target | null {
     }
     if (c === "\\" && /[()]/.test(text[i + 1] ?? "")) i++;
     else if (c === "(") {
-      // One level only: deeper nesting would rescan a run of unclosed links.
-      if (depth === 1) return null;
-      depth = 1;
+      // Every unclosed link in a run adds a level, so the limit bounds how often
+      // the text after it is rescanned.
+      if (depth === MAX_PAREN_DEPTH) return null;
+      nested ||= depth > 0;
+      linked ||= text[i - 1] === "]";
+      // An unbalanced destination has run into another link, not into a folder.
+      if (nested && linked) return null;
+      depth++;
     } else if (c === ")") {
       if (depth === 0) return { url: text.slice(start, i), end: i + 1 };
-      depth = 0;
+      depth--;
     } else if (/\s/.test(c)) {
       if (!spaced && depth === 0 && at(LINK_END, text, i))
         return { url: text.slice(start, i), end: LINK_END.lastIndex };
@@ -135,6 +162,8 @@ function inlineTarget(text: string, index: number): Target | null {
       if (c === "\n") return null;
     }
   }
+  // Nested groups after a space can be prose, which must not go with the link.
+  if (nested && spaced) return null;
   return { url: text.slice(start), end: text.length };
 }
 

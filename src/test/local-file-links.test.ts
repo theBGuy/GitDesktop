@@ -132,6 +132,145 @@ describe("withoutLocalFileLinks", () => {
     expect(withoutLocalFileLinks(text)).toBe(expected);
   });
 
+  const path = "C:/Users/Jo/my_repo/a_b.ts";
+  const wrappers = ["*", "**", "***", "_", "__", "~~", "`", "``"]
+    .concat("**`", "_**", "~~*`")
+    .map((open) => [open, [...open].reverse().join("")]);
+
+  it.each([
+    ...wrappers.flatMap(([open, close]) => [
+      [
+        `an absolute label in ${open}`,
+        `[${open}${path}${close}](file:///${path})`,
+        `${open}a_b.ts${close}`,
+      ],
+      [
+        `an absolute label in ${open} with a line`,
+        `[${open}${path}${close}](file:///${path}#L3)`,
+        `${open}a_b.ts${close}:3`,
+      ],
+    ]),
+    [
+      "a bold absolute label that holds its line",
+      `[**${path}:3**](file:///${path}#L3)`,
+      "**a_b.ts:3**",
+    ],
+    ...["**", "`", "**`", "_"].flatMap((open) =>
+      [":3", " (line 3)", "#L3-L9"].map((tail) => {
+        const close = [...open].reverse().join("");
+        return [
+          `an absolute label in ${open} followed by ${tail}`,
+          `[${open}${path}${close}${tail}](file:///${path}#L3)`,
+          `${open}a_b.ts${close}${tail}`,
+        ];
+      }),
+    ),
+    ["an unmatched wrapper", `[**${path}](file:///${path}#L3)`, `**${path}:3`],
+    [
+      "two bold paths in one label",
+      "[**/x/y/a** and **/x/y/b**](file:///x/y/b)",
+      "**/x/y/a** and **/x/y/b**",
+    ],
+    [
+      "two underscore paths in one label",
+      "[_/x/y/a_, _/x/y/b_](file:///x/y/b)",
+      "_/x/y/a_, _/x/y/b_",
+    ],
+    [
+      "a bold relative label",
+      "[**src/a.ts**](file:///x/src/a.ts)",
+      "**src/a.ts**",
+    ],
+    [
+      "a bold route label",
+      "[**/api/users**](file:///C:/Users/me/repo/src/a.ts)",
+      "**/api/users**",
+    ],
+    ...["v2.ts", "2024/notes-2.md", "step-2/run.sh", "html2", "src/L2"].flatMap(
+      (name) => [
+        [
+          `the number in ${name}`,
+          `[${name}](file:///x/${name}#L2)`,
+          `${name}:2`,
+        ],
+        [
+          `the number in ${name} with a range`,
+          `[${name}](file:///x/${name}#L2-L6)`,
+          `${name}:2-6`,
+        ],
+      ],
+    ),
+    [
+      "a column that equals the line",
+      "[a.ts:12:5](file:///x/a.ts#L5)",
+      "a.ts:12:5:5",
+    ],
+    ...[
+      "a.ts:5",
+      "`a.ts:5`",
+      "**a.ts**:5",
+      "a.ts:5-8",
+      "a.ts:5:3",
+      "a.ts#L5",
+      "a.ts#L5-L8",
+      "a.ts L5",
+      "L5",
+      "line 5",
+      "a.ts (line 5)",
+      "a.ts, lines 5–8",
+      "**lines 5 to 8**",
+      "5",
+    ].map((label) => [
+      `the line already in ${label}`,
+      `[${label}](file:///x/a.ts#L5-L8)`,
+      label,
+    ]),
+    [
+      "two levels of parentheses",
+      "[a](file:///C:/Users/Jo/repo/(one(two))/a.ts) z",
+      "a z",
+    ],
+    [
+      "two levels of parentheses with a line",
+      "[a](file:///C:/Users/Jo/repo/(one(two))/a.ts#L4) z",
+      "a:4 z",
+    ],
+    ["three levels of parentheses", "[a](file:///x/(b(c(d)))/a.ts) z", "a z"],
+    [
+      "three levels of parentheses with a line",
+      "[a](file:///x/(b(c(d)))/a.ts#L4) z",
+      "a:4 z",
+    ],
+    [
+      "a nested destination cut off by the end",
+      "See [a](file:///C:/Users/Jo/repo/(one(two",
+      "See a",
+    ],
+    [
+      "nested prose after an unclosed parenthesis",
+      "[a](file:///x/(b/a.ts) and (this (too)) stays",
+      "[a](file:///x/(b/a.ts) and (this (too)) stays",
+    ],
+  ])("cleans %s, and once is enough", (_name, text, expected) => {
+    const cleaned = withoutLocalFileLinks(text);
+    expect(cleaned).toBe(expected);
+    expect(withoutLocalFileLinks(cleaned)).toBe(cleaned);
+  });
+
+  it.each(["", " and "])("keeps a link after an unclosed one and %j", (gap) => {
+    const unclosed = `[a](file:///x/(b/a.ts)${gap}`;
+    expect(withoutLocalFileLinks(`${unclosed}[c](file:///x/(d)/c.ts)`)).toBe(
+      `${unclosed}c`,
+    );
+  });
+
+  it("reads parentheses up to the nesting limit", () => {
+    const nested = (depth: number) =>
+      `[a](file:///x/${"(".repeat(depth)}${")".repeat(depth)}/a.ts) z`;
+    expect(withoutLocalFileLinks(nested(32))).toBe("a z");
+    expect(withoutLocalFileLinks(nested(33))).toBe(nested(33));
+  });
+
   it.each([
     same("a code fence", "Text\n\n```ts\n[a](file:///x)\n```\n"),
     same("a tilde fence", "~~~\nfile:///C:/Users/me/a.ts\n```\n~~~"),
@@ -170,6 +309,8 @@ describe("withoutLocalFileLinks", () => {
     '[a](file:///x "',
     "[a](<file:///",
     "[a](file:///x (",
+    "[a](file:///C:/(",
+    "[a](file:///C:/((((",
     "<file:///C:/",
     "file:///C:/(",
     "` `` ``` ",
@@ -178,6 +319,13 @@ describe("withoutLocalFileLinks", () => {
     "- ",
   ])("stays linear on a 200 KB run of %j", (unit) => {
     const text = `file: ${unit.repeat(Math.ceil(200_000 / unit.length))}`;
+    const started = performance.now();
+    withoutLocalFileLinks(text);
+    expect(performance.now() - started).toBeLessThan(900);
+  });
+
+  it.each(["", "**", "`"])("stays fast on nested links in %j", (mark) => {
+    const text = `${`[${mark}`.repeat(4000)}a${`${mark}](file:///C:/a.ts#L1)`.repeat(4000)}`;
     const started = performance.now();
     withoutLocalFileLinks(text);
     expect(performance.now() - started).toBeLessThan(900);

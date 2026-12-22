@@ -3206,13 +3206,14 @@ forge, a local one's from its fork point to its head), so the files the prompt c
 left out stay in reach (each read is capped in size, and a remote diff too large for
 GitDesktop's read can still leave its last files out), read any file at any ref, search
 the repo, run history and, for a remote pull request, read its existing comments and
-threads; Codex and Antigravity reviews reach less, as described below. Automated reviews
-get none of these tools; a CLI agent there reads the files the prompt left out from its
-checkout. When even the tools' output is capped, the reviewer is asked to name what it
-couldn't read. It works two ways depending on your review model. **CLI agent
-models** (Claude, Copilot, opencode) get the tools through GitDesktop attaching to
-the run as a **read-only MCP server**. **HTTP/API models** (Anthropic, OpenAI,
-Google AI Studio, OpenAI-compatible, OpenRouter, Ollama) get a **native, read-only
+threads; Codex and Antigravity reviews reach less, as described below. These tools can't
+reach the diff or comments of a pull request opened under a fork's **Upstream** view.
+Automated reviews get none of these tools; a CLI agent there reads the files the prompt
+left out from its checkout. When even the tools' output is capped, the reviewer is asked
+to name what it couldn't read. It works two ways depending on your review model.
+**CLI agent models** (Claude, Copilot, opencode) get the tools through GitDesktop
+attaching to the run as a **read-only MCP server**. **HTTP/API models** (Anthropic,
+OpenAI, Google AI Studio, OpenAI-compatible, OpenRouter, Ollama) get a **native, read-only
 tool loop** instead — with **no review workspace to prepare**, so those reviews skip
 the "Preparing review workspace…" wait. A CLI agent review does prepare one, but
 only once per repository: a single review workspace is shared by all of that

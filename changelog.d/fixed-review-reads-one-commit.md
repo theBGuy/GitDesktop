@@ -8,4 +8,5 @@
   repository can read the diff unchecked when its pull request's full head
   commit can't be read, and so can an automated review whose event names no
   head commit when a read of the pull request fails or gives no full head
-  commit.
+  commit. Your project's `.gitdesktop/instructions.md` is still read from your
+  checkout.

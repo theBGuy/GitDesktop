@@ -310,7 +310,12 @@ describe("a preview card inside a dialog", () => {
     await waitFor(() => expect(second).toHaveFocus());
     // Base UI's close unmounts the focused guard before it moves focus on.
     expect(arrivedFrom).toBeNull();
-    expect(screen.queryByRole("button", { name: "Inside popover" })).toBeNull();
+    // The closed popover itself leaves the page a frame after focus moves.
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Inside popover" }),
+      ).toBeNull(),
+    );
     await waitFor(() => expect(card()).not.toBeNull());
   });
 
