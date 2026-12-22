@@ -46,6 +46,7 @@ import { openExternalUrl } from "@/lib/open-external-url";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { holdExitAnimations } from "@/test/hold-exit-animations";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -222,6 +223,7 @@ async function mountView() {
     client,
     user: userEvent.setup(),
     selectA: () => view.rerender(ui("PROJ-1")),
+    showB: () => view.rerender(ui("PROJ-2")),
     selectB: () => {
       view.rerender(ui("PROJ-2"));
       // The switch landed, and the first issue is still what's painted.
@@ -271,6 +273,36 @@ function mountRail() {
     user: userEvent.setup(),
     setStale: (stale: boolean) => view.rerender(ui(stale)),
   };
+}
+
+/** The view on the first issue, with the second's details and transitions
+ *  cached, so `showB` paints it at once and the closing menu keeps its items. */
+async function mountWithBCached() {
+  const view = await mountPaintedB();
+  cacheTransitions(view.client);
+  view.selectA();
+  await screen.findByRole("heading", { name: /Summary of PROJ-1/ });
+  return view;
+}
+function cacheTransitions(client: QueryClient) {
+  client.setQueryData(
+    ["repo", REPO, "jira-transitions", SITE, "PROJ-2"],
+    [{ id: "31", toStatusName: "Done", toStatusCategory: "done" }],
+  );
+}
+async function openStatusMenu(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(statusMenu());
+  return screen.findByRole("menuitem", { name: "Done" });
+}
+/** Once the last menu is gone, a fresh one writes to the second issue, once. */
+async function expectFreshPickOnB(user: ReturnType<typeof userEvent.setup>) {
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await user.click(await openStatusMenu(user));
+  await waitFor(() =>
+    expect(jiraIssueTransitionTo).toHaveBeenCalledWith(SITE, "PROJ-2", "31"),
+  );
+  await flush();
+  expect(jiraIssueTransitionTo).toHaveBeenCalledTimes(1);
 }
 
 const flush = () => act(() => new Promise((r) => setTimeout(r, 0)));
@@ -438,7 +470,7 @@ describe("a control already open when the switch starts", () => {
     await expectNoWrite();
   });
 
-  // Control: drop `apply`'s `stale` guard; red: the write.
+  // Control: drop `apply`'s guard; red: the write.
   it("a pick in the status menu while it animates out writes nothing", async () => {
     const { client, user, selectB } = await mountView();
     // The next issue's transitions are cached, so the closing menu keeps its
@@ -452,6 +484,77 @@ describe("a control already open when the switch starts", () => {
     selectB();
     expect(done.isConnected, "the closing menu is still up").toBe(true);
     fireEvent.click(done);
+    await expectNoWrite();
+  });
+
+  // Controls: compare without the identity; red: the menu's close. Drop
+  // `apply`'s guard; red: the write.
+  it("the status menu closes on a switch to a cached issue, and a pick while it fades writes nothing", async () => {
+    const { user, showB } = await mountWithBCached();
+    const done = await openStatusMenu(user);
+    const { release } = holdExitAnimations();
+    showB();
+    expect(
+      screen.getByRole("heading", { hidden: true, name: /PROJ/ }),
+    ).toHaveTextContent(/Summary of PROJ-2/);
+    expect(screen.getByRole("menu")).toHaveAttribute("data-closed");
+    expect(done.isConnected, "the closing menu is still up").toBe(true);
+    fireEvent.click(done);
+    await expectNoWrite();
+    await act(async () => release());
+    await expectFreshPickOnB(user);
+  });
+
+  // Control: drop `apply`'s guard; red: the write.
+  it("a pick in the fading status menu writes nothing once the next issue has landed", async () => {
+    const { client, user, selectB } = await mountView();
+    cacheTransitions(client);
+    const done = await openStatusMenu(user);
+    const { release } = holdExitAnimations();
+    selectB();
+    await paintB();
+    await screen.findByRole("heading", {
+      hidden: true,
+      name: /Summary of PROJ-2/,
+    });
+    expect(done.isConnected, "the closing menu is still up").toBe(true);
+    fireEvent.click(done);
+    await expectNoWrite();
+    await act(async () => release());
+    await expectFreshPickOnB(user);
+  });
+
+  // Control: leave the site out of the menu's identity; red: the menu's close.
+  it("the status menu closes when the repository is linked to another Jira site", async () => {
+    const { client, user } = await mountView();
+    const site = "other.atlassian.net";
+    const linkTo = async (siteHost: string) => {
+      await act(async () =>
+        client.setQueryData(["jira-link", REPO], { ...LINK, siteHost }),
+      );
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+    };
+    // Visited once, the other site's reads are cached and paint at once.
+    await linkTo(site);
+    await linkTo(SITE);
+    const trigger = statusMenu();
+    await openStatusMenu(user);
+    await linkTo(site);
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(statusMenu(), "the menu's owner stayed mounted").toBe(trigger);
+    await expectNoWrite();
+  });
+
+  // Control: drop the reset in StatusMenu; red: the menu reopens.
+  it("the status menu stays closed on a switch away and back", async () => {
+    const { user, selectA, showB } = await mountWithBCached();
+    await openStatusMenu(user);
+    showB();
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    selectA();
+    await flush();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(statusMenu()).toHaveAttribute("aria-expanded", "false");
     await expectNoWrite();
   });
 

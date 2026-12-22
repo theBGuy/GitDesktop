@@ -205,6 +205,7 @@ function StatusMenu({
   repoPath,
   link,
   issueKey,
+  identity,
   category,
   name,
   heldReason,
@@ -214,6 +215,9 @@ function StatusMenu({
   repoPath: string;
   link: JiraLink;
   issueKey: string;
+  /** The issue across repositories and Jira sites. The menu acts only for the
+   *  one it opened on: a switch closes it. */
+  identity: string;
   category: JiraStatusCategory;
   name: string;
   /** Why the picker is held (a write in flight or parked, offline, or the issue
@@ -224,8 +228,11 @@ function StatusMenu({
   stale: boolean;
   transitionTo: ReturnType<typeof useJiraTransitionTo>;
 }) {
-  const [open, setOpen] = useState(false);
-  if (stale && open) setOpen(false);
+  // No `key` per issue instead: a remount would drop the trigger's focus. The
+  // reset keeps a switch away and back from reopening the menu.
+  const [openFor, setOpenFor] = useState<string | null>(null);
+  const open = openFor === identity && !stale;
+  if (openFor !== null && !open) setOpenFor(null);
   const transitions = useJiraTransitions(repoPath, link, issueKey, open);
 
   async function apply(t: {
@@ -234,7 +241,7 @@ function StatusMenu({
     toStatusCategory: JiraStatusCategory;
   }) {
     // The items stay pressable while the menu animates out.
-    if (stale) return;
+    if (!open) return;
     // A transition held rather than parked, like a forge close: a parked one
     // would move the issue whenever the connection returns.
     if (refuseWhileOffline()) return;
@@ -254,7 +261,10 @@ function StatusMenu({
   }
 
   return (
-    <DropdownMenu open={open} onOpenChange={setOpen}>
+    <DropdownMenu
+      open={open}
+      onOpenChange={(next) => setOpenFor(next ? identity : null)}
+    >
       <DropdownMenuTrigger
         aria-label={`Status: ${name}. Change status`}
         render={
@@ -2210,6 +2220,7 @@ export function JiraIssueView({
                 repoPath={repoPath}
                 link={link.data}
                 issueKey={issueKey}
+                identity={`${link.data.siteHost}:${issueIdentity}`}
                 category={issue.statusCategory}
                 name={issue.statusName}
                 // The menu marks its current row by matching the rendered status,

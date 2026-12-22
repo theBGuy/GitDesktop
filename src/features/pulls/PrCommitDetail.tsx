@@ -492,8 +492,8 @@ export function PrCommitDetail({
                   <Skeleton className="h-32 w-full" />
                 </div>
               );
-            // The placeholder arms keep the content arm's minimum: a centered
-            // placeholder shrunk below its content would paint over the header.
+            // The placeholder arms keep the content arm's minimum, so the
+            // message has readable space before it starts to scroll.
             case "offline":
               return (
                 <div

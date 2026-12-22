@@ -3712,7 +3712,7 @@ test("NC0: with both roots unfixed the scan names exactly the two mounts", {
   );
 });
 
-test("NC1: PrCommitDetail's root back on h-full flags its RemotePrView mount", {
+test("NC1: PrCommitDetail's root back on h-full beside an in-flow sibling flags its RemotePrView mount", {
   skip: scanSkip,
 }, () => {
   assert.deepEqual(findingsOf(swapped(PR_ROOT, ...PR_MOUNT_SIBLING)), [
