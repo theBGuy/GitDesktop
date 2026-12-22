@@ -1,10 +1,10 @@
 ---
 // GitDesktop vs GitHub Desktop — the biggest winnable query for this site
-// ("github desktop alternative") against the slowest-moving competitor.
+// ("github desktop alternative").
 //
 // Every row below is distilled from the local competitive audit, re-grounded
-// 2026-11-05 against GitHub Desktop stable 3.6.10 (released 2026-10-26;
-// nothing since 3.6.0 has moved a row).
+// 2026-12-21 against GitHub Desktop stable 4.0.1 (released 2026-12-16; 3.7.0
+// added several accounts per host, 4.0.0 Copilot-assisted commits).
 // The verified-on stamp is rendered on the page; when a row changes upstream,
 // update verifiedOn["github-desktop"] in src/lib/compare.ts (and the meta
 // description's month) in the same edit. A stale comparison is worse than
@@ -20,7 +20,7 @@ const repo = "https://github.com/theBGuy/GitDesktop";
 const download = `${base}download/`;
 
 const VERIFIED_ON = verifiedOn["github-desktop"];
-const GHD_VERSION = "3.6.10";
+const GHD_VERSION = "4.0.1";
 
 // Distilled to the rows where the two clients genuinely diverge (plus a few
 // load-bearing parity rows). The full matrix behind this runs ~130 rows; both
@@ -49,9 +49,31 @@ const groups: Group[] = [
         gd: { state: "yes", note: "via gh, per-host accounts" },
       },
       {
+        label: "Several GitHub accounts on one host",
+        them: {
+          state: "yes",
+          note: "an account per repository, optionally with its own commit name & email",
+        },
+        gd: {
+          state: "partial",
+          note: "one active account per host, switched in Settings; commit identity per repository",
+        },
+      },
+      {
         label: "Jira",
         them: { state: "no" },
         gd: { state: "yes", note: "linked Jira Cloud project per repo" },
+      },
+      {
+        label: "Several repositories open as tabs",
+        them: {
+          state: "no",
+          note: "one repository at a time, picked from a list",
+        },
+        gd: {
+          state: "yes",
+          note: "a tab strip that comes back after a restart",
+        },
       },
     ],
   },
@@ -62,7 +84,7 @@ const groups: Group[] = [
         label: "Read & review a PR in-app",
         them: {
           state: "partial",
-          note: "checks view; hands off to the browser",
+          note: "checks, branch diff & review notifications; commenting and reviewing open the browser",
         },
         gd: {
           state: "yes",
@@ -80,7 +102,7 @@ const groups: Group[] = [
       {
         label: "Edit title, labels, reviewers",
         them: { state: "no" },
-        gd: { state: "yes" },
+        gd: { state: "yes", note: "labels on GitHub & GitLab" },
       },
       {
         label: "Stacked PRs",
@@ -106,7 +128,10 @@ const groups: Group[] = [
       {
         label: "PR checks rollup",
         them: { state: "yes" },
-        gd: { state: "yes", note: "with a failing job's log peeked inline" },
+        gd: {
+          state: "yes",
+          note: "with a failing job's log peeked inline (GitHub & GitLab)",
+        },
       },
       {
         label: "Browse all workflow runs",
@@ -119,7 +144,7 @@ const groups: Group[] = [
         gd: { state: "yes" },
       },
       {
-        label: "Failed-step logs in-app",
+        label: "Failed-job logs in-app",
         them: { state: "no" },
         gd: { state: "yes" },
       },
@@ -170,7 +195,66 @@ const groups: Group[] = [
         them: { state: "no" },
         gd: {
           state: "yes",
-          note: "a My work inbox: GitHub & GitLab PRs & issues account-wide, Bitbucket PRs from recent repos",
+          note: "a My work inbox you can filter to PRs awaiting your review: GitHub & GitLab PRs & issues account-wide, Bitbucket PRs from recent repos",
+        },
+      },
+    ],
+  },
+  {
+    title: "Day to day",
+    rows: [
+      {
+        label: "Search the code in a diff",
+        them: { state: "yes" },
+        gd: {
+          state: "no",
+          note: "find covers Markdown previews & comments, not the code lines",
+        },
+      },
+      {
+        label: "Push right after a commit",
+        them: { state: "yes", note: "a checkbox in the commit options" },
+        gd: { state: "no", note: "commit first, then press Push" },
+      },
+      {
+        label: "See which repositories have changes or commits to sync",
+        them: {
+          state: "yes",
+          note: "a changes dot & push/pull arrows in the repository list, refreshed in the background",
+        },
+        gd: {
+          state: "partial",
+          note: "a changed-file count on up to eight background tabs; ahead/behind only for the repository in view",
+        },
+      },
+      {
+        label: "Open a repository from a terminal or github.com",
+        them: {
+          state: "yes",
+          note: 'type "github" in a terminal (on a Mac, install the command from the app menu first), or press "Open with GitHub Desktop" on github.com',
+        },
+        gd: {
+          state: "no",
+          note: "clone, browse, or drop a folder in the app",
+        },
+      },
+      {
+        label: "Click a system notification to see what it's about",
+        them: {
+          state: "yes",
+          note: "reviews, comments & failed checks on PRs in the open repository",
+        },
+        gd: {
+          state: "no",
+          note: "the click opens nothing; find the same entry under the in-app bell",
+        },
+      },
+      {
+        label: "Resize the sidebar & file lists",
+        them: { state: "yes" },
+        gd: {
+          state: "no",
+          note: "you can collapse them, but not drag them wider",
         },
       },
     ],
@@ -184,11 +268,38 @@ const groups: Group[] = [
         gd: { state: "yes", note: "rename-following history, per-line blame" },
       },
       {
+        label: "Read several commits as one diff",
+        them: { state: "yes", note: "a run of consecutive commits" },
+        gd: {
+          state: "no",
+          note: "one commit at a time; the Compare tab shows a whole branch against another",
+        },
+      },
+      {
+        label: "Open a commit or branch on GitHub",
+        them: { state: "yes" },
+        gd: {
+          state: "no",
+          note: "links go to the repository, PRs, issues, runs & releases, but not to a commit or branch",
+        },
+      },
+      {
+        label: "Keep other branches current after a fetch",
+        them: {
+          state: "yes",
+          note: "fast-forwards local branches that are only behind",
+        },
+        gd: {
+          state: "partial",
+          note: "by hand: each branch's menu updates that branch without switching to it",
+        },
+      },
+      {
         label: "Interactive rebase",
         them: { state: "partial", note: "squash & reorder only" },
         gd: {
           state: "yes",
-          note: "pick / reword / squash / fixup / edit / drop",
+          note: "reorder, reword, squash, fixup, edit, drop & change dates, on unpushed commits",
         },
       },
       {
@@ -208,6 +319,17 @@ const groups: Group[] = [
         gd: { state: "yes", note: "a git fsck scan finds and restores them" },
       },
       {
+        label: "Restore a deleted branch",
+        them: {
+          state: "no",
+          note: 'its delete dialog says "This action cannot be undone."',
+        },
+        gd: {
+          state: "yes",
+          note: "a Restore button on delete, plus a list of branches you deleted in the app",
+        },
+      },
+      {
         label: "Force push",
         them: {
           state: "partial",
@@ -215,7 +337,7 @@ const groups: Group[] = [
         },
         gd: {
           state: "yes",
-          note: "--force-with-lease + --force-if-includes (Git 2.30+), behind divergence detection",
+          note: "--force-with-lease, plus --force-if-includes where your Git can check it (2.30+), behind divergence detection",
         },
       },
       {
@@ -240,7 +362,10 @@ const groups: Group[] = [
       {
         label: "Linked worktrees",
         them: { state: "yes", note: "since 3.6" },
-        gd: { state: "yes", note: "plus worktree-aware branch switching" },
+        gd: {
+          state: "yes",
+          note: "plus lock, and promote to the main workspace",
+        },
       },
     ],
   },
@@ -267,14 +392,28 @@ const groups: Group[] = [
         },
       },
       {
+        label: "Split your changes into commits with AI",
+        them: {
+          state: "yes",
+          note: "Copilot groups the selected changes and writes each message",
+        },
+        gd: {
+          state: "no",
+          note: "AI writes the message; you pick what goes in",
+        },
+      },
+      {
         label: "Keep files out of AI context",
         them: { state: "no" },
         gd: { state: "yes", note: "gitignore-style AI-ignore patterns" },
       },
       {
         label: "Hide every AI surface",
-        them: { state: "no" },
-        gd: { state: "yes", note: "one setting, nothing left behind" },
+        them: {
+          state: "partial",
+          note: 'turned off per account on github.com; the Copilot settings tab and the "Open in GitHub Copilot" menu item stay',
+        },
+        gd: { state: "yes", note: "one setting; automations pause with it" },
       },
     ],
   },
@@ -298,7 +437,7 @@ const groups: Group[] = [
 const faqs = [
   {
     q: "Is GitDesktop a GitHub Desktop alternative?",
-    a: "Yes. GitDesktop is a free, open-source (Apache-2.0) GitHub Desktop alternative for Windows, macOS, and Linux. GitDesktop covers the same daily loop (staging, branches, history, diffs, sync) and adds the parts GitHub Desktop hands to the browser: reading, reviewing, and merging pull requests, browsing CI runs, and working issues, across GitHub, GitLab, and Bitbucket (on Bitbucket, issues go through a linked Jira project).",
+    a: "Yes. GitDesktop is a free, open-source (Apache-2.0) GitHub Desktop alternative for Windows, macOS, and Linux. GitDesktop covers the same daily loop (staging, branches, history, diffs, sync) and adds the parts GitHub Desktop hands to the browser: pull-request conversations, reviews, and merges, CI runs and their logs, and issues, across GitHub, GitLab, and Bitbucket (on Bitbucket, issues go through a linked Jira project).",
   },
   {
     q: "Does GitHub Desktop work with GitLab or Bitbucket?",
@@ -306,18 +445,18 @@ const faqs = [
   },
   {
     q: "Do you need GitHub Copilot for AI features?",
-    a: "In GitHub Desktop, yes: its commit messages and conflict resolution are Copilot-powered and require Copilot access, even when bringing your own key. In GitDesktop, no. AI runs on your own Anthropic, OpenAI, Google AI Studio, OpenRouter, or Ollama Cloud key, an OpenAI-compatible endpoint, a local Ollama model, or a keyless CLI agent such as Claude Code or Codex, and one setting hides every AI surface entirely.",
+    a: "In GitHub Desktop, yes: its commit messages, automatic commit splitting, and conflict resolution are Copilot-powered and require Copilot access, even when bringing your own key. In GitDesktop, no. AI runs on your own Anthropic, OpenAI, Google AI Studio, OpenRouter, or Ollama Cloud key, an OpenAI-compatible endpoint, a local Ollama model, or a keyless CLI agent such as Claude Code or Codex, and one setting hides every AI surface entirely.",
   },
   {
     q: "What about the GitHub Copilot app?",
-    a: "The GitHub Copilot app is GitHub's second desktop product, built around agents. It has its own pull-request and issue views, a merge drawer, and a branch menu for committing and pushing a session's changes, but no staging you drive yourself, and it signs in with a GitHub account (Azure DevOps and Jira arrive through integrations). GitDesktop does both jobs in one window: a full manual Git client and agent delegation, on any of the three forges.",
+    a: "The GitHub Copilot app is GitHub's second desktop product, built around agents. It has its own pull-request and issue views, a merge drawer, commit history with diffs, and a branch menu for committing and pushing a session's changes, but no staging you drive yourself, and it signs in with a GitHub account (Azure DevOps and Jira arrive through integrations). GitDesktop does both jobs in one window: a full manual Git client and agent delegation, on any of the three forges.",
   },
 ];
 ---
 
 <SiteLayout
   title="GitDesktop vs GitHub Desktop — a verified comparison"
-  description="GitDesktop vs GitHub Desktop, verified November 2026: forges, the PR loop, CI, issues, recovery, and optional AI — plus what GitHub Desktop still does better."
+  description="GitDesktop vs GitHub Desktop, verified December 2026: forges, the PR loop, CI, issues, recovery, and optional AI — plus what GitHub Desktop still does better."
   ogTitle="GitDesktop vs GitHub Desktop"
   ogDescription="Forges, the PR loop, CI, issues, recovery tooling, and optional AI — a verified, dated comparison."
   breadcrumbs={[
@@ -397,9 +536,27 @@ const faqs = [
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
           <span class="mt-px select-none text-add" aria-hidden="true">+</span>
           <span>
-            <span class="text-ink">A decade of first-party trust.</span> It's made
-            by GitHub, battle-tested by millions, and if your org only blesses
-            first-party tooling, that settles it.
+            <span class="text-ink">Work and personal accounts side by side.</span>
+            GitHub Desktop lets you assign a GitHub account to each repository and
+            can commit under that account's name and email. GitDesktop keeps
+            one active account per host, and you switch it in Settings.
+          </span>
+        </li>
+        <li class="flex items-start gap-2.5 leading-relaxed text-body">
+          <span class="mt-px select-none text-add" aria-hidden="true">+</span>
+          <span>
+            <span class="text-ink">Small daily conveniences.</span> In GitHub
+            Desktop you can search the code in a diff, read several commits as
+            one diff, push as you commit, and open a repository from a terminal
+            or from github.com. GitDesktop does none of those today.
+          </span>
+        </li>
+        <li class="flex items-start gap-2.5 leading-relaxed text-body">
+          <span class="mt-px select-none text-add" aria-hidden="true">+</span>
+          <span>
+            <span class="text-ink">First-party trust.</span> It's made by GitHub,
+            open source since 2017, and if your org only blesses first-party
+            tooling, that settles it.
           </span>
         </li>
       </ul>
@@ -421,7 +578,7 @@ const faqs = [
 
       <p class="mt-6 max-w-[66ch] text-sm leading-relaxed text-muted">
         Distilled from a ~130-row working matrix, re-checked against GitHub
-        Desktop's release notes, changelog, and source code. Rows where both
+        Desktop's release notes, documentation, and source code. Rows where both
         clients are simply fine were left out on purpose. Also compared:
         <a
           href={`${base}compare/sourcetree/`}
@@ -452,8 +609,8 @@ const faqs = [
         </h2>
         <p data-reveal class="mt-5 leading-relaxed text-body">
           The single biggest daily difference: a pull request's conversation,
-          changed files, CI runs and logs, review actions, and the merge itself
-          all happen in the same window as your staging and history.
+          line comments, GitHub Actions logs, review actions, and the merge
+          itself all happen in the same window as your staging and history.
         </p>
       </div>
       <figure data-reveal style="transition-delay:120ms" class="window mt-10">

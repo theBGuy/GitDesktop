@@ -1,8 +1,8 @@
 ---
 // GitDesktop vs GitKraken — the strongest competitor in the set, and the
-// sharpest free-tier boundary: GitKraken Community covers public GitHub and
-// GitLab repos only, so every private-repo searcher for "gitkraken
-// alternative" is winnable. Re-grounded against GitKraken Desktop 12.6.2 on
+// sharpest free-tier boundary: GitKraken Community covers local repos and
+// public remotes only, so every private-repo searcher for "gitkraken
+// alternative" is winnable. Re-grounded against GitKraken Desktop 12.8.0 on
 // the date in VERIFIED_ON (current then; release date in GK_RELEASED) via:
 // help.gitkraken.com release notes and integration pages plus the
 // gitkraken.com/pricing plan matrix. That page's dollar figures don't render
@@ -21,18 +21,18 @@ const repo = "https://github.com/theBGuy/GitDesktop";
 const download = `${base}download/`;
 
 const VERIFIED_ON = verifiedOn.gitkraken;
-const GK_VERSION = "12.6.2";
-const GK_RELEASED = "November 4, 2026";
+const GK_VERSION = "12.8.0";
+const GK_RELEASED = "December 15, 2026";
 
 const groups: Group[] = [
   {
     title: "Where you can use it",
     rows: [
       {
-        label: "Private repositories on the free plan",
+        label: "Private remotes on the free plan",
         them: {
           state: "no",
-          note: "the Community plan covers public GitHub & GitLab repos only",
+          note: "the Community plan covers local repos and public remotes only",
         },
         gd: {
           state: "yes",
@@ -54,7 +54,7 @@ const groups: Group[] = [
         label: "Works without a vendor account",
         them: {
           state: "no",
-          note: "every plan on its pricing page runs through a GitKraken account; only the separate on-premise editions skip it",
+          note: "setup asks you to create a GitKraken account, and hosted forges connect through it; the separate on-premise editions need none",
         },
         gd: { state: "yes", note: "sign in only to the forges you use" },
       },
@@ -78,7 +78,7 @@ const groups: Group[] = [
         label: "Approve or request changes in-app",
         them: {
           state: "no",
-          note: "review happens on gitkraken.dev, in the browser",
+          note: "review opens on gitkraken.dev, in the browser, and covers GitHub, GitLab & Azure DevOps only",
         },
         gd: {
           state: "yes",
@@ -89,7 +89,7 @@ const groups: Group[] = [
         label: "Line-anchored review comments",
         them: {
           state: "no",
-          note: "line comments happen on gitkraken.dev, in the browser",
+          note: "a pull request comments feed only; code review opens on gitkraken.dev",
         },
         gd: {
           state: "yes",
@@ -119,7 +119,7 @@ const groups: Group[] = [
         label: "Stacked PRs",
         them: {
           state: "yes",
-          note: "GitHub.com only; stack a new PR as you create it",
+          note: "GitHub.com only; stack a new PR as you create it, then rebase the whole stack in one action",
         },
         gd: {
           state: "yes",
@@ -144,13 +144,13 @@ const groups: Group[] = [
         them: { state: "partial", note: "build status on PRs and branches" },
         gd: {
           state: "yes",
-          note: "an Actions tab: re-run, cancel, dispatch, failed-step logs inline",
+          note: "an Actions tab: re-run, cancel, dispatch, job logs inline",
         },
       },
       {
         label: "Debug a failed CI run with AI",
         them: { state: "no" },
-        gd: { state: "yes", note: "the failing step's log, explained in-app" },
+        gd: { state: "yes", note: "a failed job's log, explained in-app" },
       },
       {
         label: "Publish releases",
@@ -177,7 +177,7 @@ const groups: Group[] = [
         label: "Issue trackers",
         them: {
           state: "yes",
-          note: "GitHub, GitLab, Jira & Trello; on the free plan Jira & Trello are view-only and GitHub & GitLab issue edits cover public repos only",
+          note: "GitHub, GitLab, Jira & Trello, plus Azure DevOps in Launchpad (Pro+); free plan: Jira & Trello view-only, GitHub & GitLab edits on public repos only",
         },
         gd: {
           state: "yes",
@@ -195,6 +195,57 @@ const groups: Group[] = [
     ],
   },
   {
+    title: "Day to day",
+    rows: [
+      {
+        label: "Search the code in a diff",
+        them: { state: "yes", note: "Ctrl+F or ⌘F in an open diff" },
+        gd: {
+          state: "no",
+          note: "find covers Markdown previews & comments, not the code lines",
+        },
+      },
+      {
+        label: "Push right after a commit",
+        them: {
+          state: "yes",
+          note: 'a "Push after committing" option on the commit form',
+        },
+        gd: { state: "no", note: "commit first, then press Push" },
+      },
+      {
+        label: "See which repositories have changes or commits to sync",
+        them: {
+          state: "yes",
+          note: "for repositories you add to a Workspace: branch status & uncommitted changes",
+        },
+        gd: {
+          state: "partial",
+          note: "a changed-file count on up to eight background tabs; ahead/behind only for the repository in view",
+        },
+      },
+      {
+        label: "Open a repository from a terminal or a browser",
+        them: {
+          state: "yes",
+          note: '"gitkraken ." in a terminal; a browser extension adds a link on GitHub, GitLab, Bitbucket & Azure DevOps',
+        },
+        gd: {
+          state: "no",
+          note: "clone, browse, or drop a folder in the app",
+        },
+      },
+      {
+        label: "Resize the sidebar & file lists",
+        them: { state: "yes" },
+        gd: {
+          state: "no",
+          note: "you can collapse them, but not drag them wider",
+        },
+      },
+    ],
+  },
+  {
     title: "History & safety",
     rows: [
       {
@@ -203,10 +254,18 @@ const groups: Group[] = [
         gd: { state: "no", note: "history is a searchable list, by design" },
       },
       {
+        label: "Read several commits as one diff",
+        them: { state: "yes", note: "a run of consecutive commits" },
+        gd: {
+          state: "no",
+          note: "one commit at a time; the Compare tab shows a whole branch against another",
+        },
+      },
+      {
         label: "Predict a merge before running it",
         them: {
           state: "partial",
-          note: "conflict alerts vs a configured target branch (Pro+)",
+          note: "on paid plans, conflict alerts vs a configured target branch or your GitKraken organization's unmerged work",
         },
         gd: {
           state: "yes",
@@ -223,10 +282,13 @@ const groups: Group[] = [
       },
       {
         label: "Operation journal & crash recovery",
-        them: { state: "no", note: "single-step undo of the last action" },
+        them: {
+          state: "no",
+          note: "an activity log to read, and single-step undo of the last action",
+        },
         gd: {
           state: "yes",
-          note: "risky operations are journaled and recoverable",
+          note: "risky operations are journaled with the commit they started from; after a crash, a notice names the one interrupted",
         },
       },
       {
@@ -278,22 +340,39 @@ const groups: Group[] = [
       },
       {
         label: "AI code review & security audit in-app",
-        them: { state: "no", note: "AI review lives on gitkraken.dev" },
+        them: {
+          state: "no",
+          note: "AI review lives on gitkraken.dev and in GitLens",
+        },
         gd: {
           state: "yes",
-          note: "on a dedicated review model, postable as a PR comment",
+          note: "dedicated review model, postable as a PR comment",
+        },
+      },
+      {
+        label: "Split your changes into commits with AI",
+        them: {
+          state: "yes",
+          note: "AI Commit Composer, in preview, on paid plans",
+        },
+        gd: {
+          state: "no",
+          note: "AI writes the message; you pick what goes in",
         },
       },
       {
         label: "Keep files out of AI context",
-        them: { state: "no" },
+        them: {
+          state: "no",
+          note: "GitLens has AI ignore files; the desktop docs list none",
+        },
         gd: { state: "yes", note: "gitignore-style AI-ignore patterns" },
       },
       {
         label: "Hide every AI surface",
         them: {
           state: "partial",
-          note: "a local GitKraken AI disable; not a whole-app hide",
+          note: "one setting hides GitKraken AI's buttons and menus; the Agents view has its own toggle",
         },
         gd: { state: "yes", note: "one setting; automations pause with it" },
       },
@@ -316,7 +395,10 @@ const groups: Group[] = [
       {
         label: "Container-sandboxed agent sessions",
         them: { state: "no", note: "worktree isolation only" },
-        gd: { state: "yes", note: "opt-in Docker or Podman per session" },
+        gd: {
+          state: "yes",
+          note: "opt-in Docker or Podman per session (all but Antigravity)",
+        },
       },
     ],
   },
@@ -329,7 +411,7 @@ const faqs = [
   },
   {
     q: "Is GitKraken free for private repositories?",
-    a: "No. GitKraken's integration docs limit the free Community plan to public GitHub and GitLab repositories; self-hosted servers such as GitLab Self-Managed need a paid tier, and Jira and Trello issues are view-only. Working on private repositories means a per-seat subscription. GitDesktop has no repository-visibility restriction and no paid plan.",
+    a: "Not once they have a private remote. GitKraken's pricing page limits the free Community plan to local repositories and publicly hosted remotes; self-hosted servers such as GitLab Self-Managed need a paid tier, and Jira and Trello issues are view-only. Working with a private remote means a per-seat subscription. GitDesktop has no repository-visibility restriction and no paid plan.",
   },
   {
     q: "Does GitKraken AI work without a paid plan?",
@@ -337,14 +419,14 @@ const faqs = [
   },
   {
     q: "Can GitKraken approve pull requests in the desktop app?",
-    a: "No. Since version 12.3, GitKraken Desktop links out to gitkraken.dev for code review: its pull request docs send reviews, approvals, and line comments to GitKraken Code Review in the browser. GitDesktop runs the whole review in the app on GitHub, GitLab, and Bitbucket: line-anchored comments, suggestions applied to your working tree, approve or request changes, and the merge.",
+    a: "No. Since version 12.3, GitKraken Desktop links out to gitkraken.dev for code review: its pull request docs send GitHub, GitLab, and Azure DevOps reviews and approvals to GitKraken Code Review in the browser, while a comments feed and merging stay in the app. GitDesktop runs the whole review in the app on GitHub, GitLab, and Bitbucket: line-anchored comments, suggestions applied to your working tree, approve or request changes, and the merge.",
   },
 ];
 ---
 
 <SiteLayout
   title="GitDesktop vs GitKraken — a verified comparison"
-  description="GitDesktop vs GitKraken, verified November 2026: private repos on the free plan, the PR review loop in-app, unmetered AI on your own keys, sandboxed agents — plus what GitKraken still does better."
+  description="GitDesktop vs GitKraken, verified December 2026: private repos on the free plan, the PR review loop in-app, unmetered AI on your own keys, sandboxed agents — plus what GitKraken still does better."
   ogTitle="GitDesktop vs GitKraken"
   ogDescription="Free on private repos, review in-app, AI without a meter — a verified, dated comparison."
   breadcrumbs={[
@@ -370,8 +452,8 @@ const faqs = [
         class="mt-6 max-w-[62ch] text-base leading-relaxed text-body sm:text-lg"
       >
         GitDesktop is a free, open-source GitKraken alternative built for the
-        <span class="text-ink">private repositories</span> that GitKraken's free
-        plan locks out. No vendor account, no per-seat plan, no AI credit
+        <span class="text-ink">private remote repositories</span> that
+        GitKraken's free plan locks out. No vendor account, no per-seat plan, no AI credit
         meter. The pull-request loop (review, approve, merge, CI) stays in the
         app across <span class="text-ink">GitHub, GitLab, and Bitbucket</span>,
         and AI runs on your own keys, your own subscriptions, or your own
@@ -410,10 +492,19 @@ const faqs = [
             <span class="text-ink">Multi-repo Workspaces and Launchpad.</span>
             Named groups of repositories with cross-repo actions, and one board
             of PRs, issues, and WIP across forges and trackers. GitDesktop's My
-            work inbox gathers your open PRs and issues across repositories, but
-            has no repo groups, cross-repo actions, WIP, or Jira and Trello
-            items.
-            (Launchpad's Team View needs GitKraken's Advanced tier or higher.)
+            work inbox gathers your open PRs and issues across repositories and
+            flags what awaits your review, but it has no named repo groups,
+            cross-repo actions, WIP, or Jira and Trello items. (Launchpad's
+            Team View needs GitKraken's Advanced tier or higher.)
+          </span>
+        </li>
+        <li class="flex items-start gap-2.5 leading-relaxed text-body">
+          <span class="mt-px select-none text-add" aria-hidden="true">+</span>
+          <span>
+            <span class="text-ink">Small daily conveniences.</span> In GitKraken you
+            can search the code in a diff, read several commits as one diff,
+            push as you commit, and open a repository from a terminal.
+            GitDesktop does none of those today.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
@@ -472,8 +563,8 @@ const faqs = [
       <CompareTable competitor="GitKraken" groups={groups} />
 
       <p class="mt-6 max-w-[66ch] text-sm leading-relaxed text-muted">
-        Every GitKraken cell was checked against GitKraken's own release notes,
-        help center, and plan pages on the date above. Rows
+        Every GitKraken cell was checked against GitKraken's own website,
+        release notes, help center, and plan pages on the date above. Rows
         where both clients are simply fine were left out on purpose. Also
         compared:
         <a
