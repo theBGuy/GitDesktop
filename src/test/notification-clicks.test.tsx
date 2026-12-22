@@ -20,13 +20,21 @@ import {
   vi,
 } from "vitest";
 import { ActivityDock } from "@/features/activity/ActivityDock";
+import { refusedByHiddenAi } from "@/features/activity/open-notification";
 import { useNotificationClicks } from "@/features/notifications/useNotificationClicks";
 import { openAutomationResult } from "@/lib/automations/results";
-import { pathIsDir, validateRepo } from "@/lib/git/api";
-import { repoIdentity } from "@/lib/git/repo-identity";
-import type { RepoInfo } from "@/lib/git/types";
+import {
+  forgeStatus,
+  gitRemotes,
+  pathIsDir,
+  validateRepo,
+} from "@/lib/git/api";
+import { forgeStatusOptions, remotesOptions } from "@/lib/git/queries";
+import { repoIdentity, repoIdentityUnmemoized } from "@/lib/git/repo-identity";
+import type { ForgeStatus, RepoInfo } from "@/lib/git/types";
+import { LEAVE_PROMPT_ATTR } from "@/lib/hotkeys/open-modal";
 import { emitNotification } from "@/lib/notifications/emit";
-import { applyRepoLens } from "@/lib/repo-lens/queries";
+import { applyRepoLens, cachedRepoLens } from "@/lib/repo-lens/queries";
 import {
   type AppSettings,
   loadSettings,
@@ -45,7 +53,7 @@ import {
   type NotificationTarget,
   useNotifications,
 } from "@/lib/stores/notifications";
-import { useUiStore } from "@/lib/stores/ui";
+import { registerRepoShellWarmup, useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
 interface SentNotification {
@@ -87,12 +95,15 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  forgeStatus: vi.fn(),
+  gitRemotes: vi.fn(),
   pathIsDir: vi.fn(),
   validateRepo: vi.fn(),
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: vi.fn(),
+  repoIdentityUnmemoized: vi.fn(),
 }));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -109,10 +120,11 @@ vi.mock("@/lib/plugin-store", async (importOriginal) => {
     memoizedStoreLoader: () => async () => store,
   };
 });
-vi.mock("@/lib/repo-lens/queries", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/repo-lens/queries")>()),
-  applyRepoLens: vi.fn(),
-}));
+// A call-through spy: the lens write still lands.
+vi.mock("@/lib/repo-lens/queries", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/repo-lens/queries")>();
+  return { ...real, applyRepoLens: vi.fn(real.applyRepoLens) };
+});
 vi.mock("@/lib/automations/results", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/automations/results")>()),
   openAutomationResult: vi.fn(),
@@ -200,10 +212,11 @@ function Clicks({ ready }: { ready: boolean }) {
 }
 
 /** The dock and the click listener mounted as App mounts them, alpha on screen
- *  and every navigator a spy. */
-async function mount({ ready = true } = {}) {
+ *  and every navigator a spy, or the store's own under `realNavs`. */
+async function mount({ ready = true, realNavs = false } = {}) {
   act(() => {
     st().openRepo({ root: REPO, name: "alpha" });
+    if (realNavs) return;
     navs = Object.fromEntries(NAVS.map((n) => [n, vi.fn()])) as typeof navs;
     useUiStore.setState(
       navs as unknown as Parameters<typeof useUiStore.setState>[0],
@@ -254,13 +267,92 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function openModal() {
+const FORK = { provider: "github", authenticated: true } as ForgeStatus;
+
+/** An open dialog, Settings' unsaved-changes prompt when `leavePrompt`. */
+function openModal({ leavePrompt = false } = {}) {
   const el = document.createElement("div");
   el.setAttribute("data-slot", "dialog-content");
   el.setAttribute("data-open", "");
+  if (leavePrompt) el.setAttribute(LEAVE_PROMPT_ATTR, "");
   document.body.append(el);
   return el;
 }
+
+/** The user hiding AI features, as a Settings save leaves the cache. */
+const hideAi = () =>
+  act(() => {
+    client.setQueryData(settingsKeys.settings, {
+      ...structuredClone(settings),
+      hideAi: true,
+    });
+  });
+const AI_HIDDEN = [["AI features are hidden, so nothing was opened."]];
+const DIALOG_OPEN = [
+  [
+    "A dialog is open, so the notification wasn't opened. Close the dialog, then open it from the bell.",
+  ],
+];
+
+let unregisterWarmup: () => void = () => undefined;
+/** Registers a repository warm-up that holds every cross-repository jump, and
+ *  answers the release. */
+function holdJumps() {
+  const gates: (() => void)[] = [];
+  unregisterWarmup = registerRepoShellWarmup(() => ({
+    settled: new Promise<void>((r) => gates.push(r)),
+    stillCurrent: () => true,
+  }));
+  return {
+    held: () => gates.length,
+    release: async () => {
+      act(() => {
+        for (const open of gates.splice(0)) open();
+      });
+      await flush();
+    },
+  };
+}
+
+/** A click's jump, for the row titled "held", held by Settings' leave guard while
+ *  Settings is on screen; answers the resume. */
+async function heldBySettings(
+  kind: NotificationKind,
+  target: NotificationTarget | undefined,
+  click: "OS" | "bell" = "OS",
+) {
+  await mount({ realNavs: true });
+  await emit({ kind, title: "held", target });
+  await emit({ kind: "checks-failed", title: "no route" });
+  let resume: (() => void) | undefined;
+  act(() => {
+    st().openSettings();
+    st().setSettingsLeaveGuard((held) => {
+      resume = held;
+    });
+  });
+  if (click === "OS") await tap(os.sent[0]);
+  else {
+    openBell();
+    fireEvent.click(await bellRow("held"));
+    await flush();
+  }
+  expect(resume).toBeDefined();
+  expect(st().view).toBe("settings");
+  return () =>
+    act(() => {
+      st().setSettingsLeaveGuard(null);
+      resume?.();
+    });
+}
+
+/** One row per navigator, each for beta. */
+const JUMPS: [Nav, NotificationKind, NotificationTarget][] = [
+  ["openPr", "pr-opened", { type: "pr", kind: "remote", ref: "7" }],
+  ["openRun", "ci-run", { type: "run", runId: 42 }],
+  ["openAgentTab", "agent-done", { type: "agent" }],
+  ["openRepoView", "checks-passed", { type: "repo", tab: "issues" }],
+];
 
 beforeEach(() => {
   act(() => {
@@ -282,6 +374,16 @@ beforeEach(() => {
   );
   vi.mocked(pathIsDir).mockImplementation(async () => false);
   vi.mocked(repoIdentity).mockImplementation(async (path: string) => path);
+  // Git agrees with the memo unless a case says otherwise.
+  vi.mocked(repoIdentityUnmemoized)
+    .mockReset()
+    .mockImplementation((path: string) => repoIdentity(path));
+  vi.mocked(forgeStatus)
+    .mockReset()
+    .mockImplementation(async () => FORK);
+  vi.mocked(gitRemotes)
+    .mockReset()
+    .mockImplementation(async () => ["origin", "upstream"]);
   vi.mocked(validateRepo).mockReset();
   vi.mocked(validateRepo).mockImplementation(
     async (path: string) =>
@@ -299,6 +401,8 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  unregisterWarmup();
+  Reflect.deleteProperty(document, "startViewTransition");
   for (const el of document.querySelectorAll("body > [data-slot]")) el.remove();
   act(() => {
     useUiStore.setState(useUiStore.getInitialState(), true);
@@ -454,6 +558,375 @@ describe("an OS click makes the bell row's own jump", () => {
   });
 });
 
+describe("a click opens only a folder git still says is that repository", () => {
+  const STAMP = "C:/main/beta/.git";
+  const STORED = "C:/wt/beta";
+  const RUN: RowSpec = {
+    kind: "ci-run",
+    title: "stamped",
+    target: { type: "run", runId: 9 },
+    repoPath: STORED,
+  };
+
+  /** Mounts over a row stamped with {@link STAMP}, then leaves `live` the only
+   *  folder that validates besides the one on screen, the memo still answering
+   *  the stamp for it. */
+  async function stampedAt(live: string) {
+    settings.recentRepos = [
+      { path: "C:/clones/beta", name: "beta" },
+    ] as AppSettings["recentRepos"];
+    vi.mocked(pathIsDir).mockImplementation(async () => true);
+    vi.mocked(repoIdentity).mockImplementation(async (path: string) =>
+      path === REPO ? "C:/repos/alpha/.git" : STAMP,
+    );
+    await mount();
+    await emit(RUN);
+    expect(os.sent[0].extra?.click?.repoId).toBe(STAMP);
+    vi.mocked(validateRepo).mockImplementation(async (path: string) => {
+      if (path !== live && path !== REPO) throw new Error("not a directory");
+      return { root: path, name: path.split("/").pop() } as RepoInfo;
+    });
+  }
+
+  it.each([
+    ["the stored folder", STORED],
+    ["the main checkout", "C:/main/beta"],
+    ["a repository list entry", "C:/clones/beta"],
+  ])("not %s once another repository took it over", async (_n, live) => {
+    await stampedAt(live);
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(
+      async () => "C:/someone/else/.git",
+    );
+    await tap(os.sent[0]);
+    expect(repoIdentityUnmemoized).toHaveBeenCalledWith(live);
+    // The folder on screen mismatched from the memo, which settles it.
+    expect(repoIdentityUnmemoized).not.toHaveBeenCalledWith(REPO);
+    expect(navCalls()).toEqual([]);
+    expect(info.mock.calls).toEqual([
+      [expect.stringMatching(/^The checkout for beta no longer exists/)],
+    ]);
+    expect(rowOf("stamped")?.read).toBe(false);
+    // The same folder opens while git still names the stamp, in either spelling.
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(
+      async () => String.raw`C:\main\beta\.git`,
+    );
+    await tap(os.sent[0]);
+    expect(navs.openRun.mock.calls.map(([a]) => a.repoPath)).toEqual([live]);
+  });
+
+  it("when git's own read fails, only the stored folder still opens", async () => {
+    await stampedAt(STORED);
+    vi.mocked(repoIdentityUnmemoized).mockRejectedValue(
+      new Error("git timed out"),
+    );
+    await tap(os.sent[0]);
+    expect(navs.openRun.mock.calls.map(([a]) => a.repoPath)).toEqual([STORED]);
+    vi.mocked(validateRepo).mockImplementation(async (path: string) => {
+      if (path === STORED) throw new Error("not a directory");
+      return { root: path, name: path.split("/").pop() } as RepoInfo;
+    });
+    await tap(os.sent[0]);
+    expect(navs.openRun).toHaveBeenCalledTimes(1);
+    expect(info).toHaveBeenCalledTimes(1);
+  });
+
+  it("a live main checkout takes the click when git finds no repository at the stored folder", async () => {
+    await stampedAt(STORED);
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(async (path) => path);
+    await tap(os.sent[0]);
+    expect(navCalls()).toEqual([]);
+    expect(info).toHaveBeenCalledTimes(1);
+    vi.mocked(validateRepo).mockImplementation(
+      async (path: string) =>
+        ({ root: path, name: path.split("/").pop() }) as RepoInfo,
+    );
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(async (path) =>
+      path === "C:/main/beta" ? STAMP : path,
+    );
+    await tap(os.sent[0]);
+    expect(navs.openRun.mock.calls.map(([a]) => a.repoPath)).toEqual([
+      "C:/main/beta",
+    ]);
+  });
+});
+
+describe("an upstream pull request opens only where its view resolves upstream", () => {
+  const UPSTREAM: RowSpec = {
+    kind: "pr-opened",
+    title: "upstream pr",
+    target: { type: "pr", kind: "remote", ref: "7", lens: "upstream" },
+  };
+  const clicks: [string, () => Promise<unknown>][] = [
+    ["an OS click", () => tap(os.sent[0])],
+    [
+      "a bell click",
+      async () => {
+        openBell();
+        fireEvent.click(await bellRow("upstream pr"));
+        await flush();
+      },
+    ],
+  ];
+
+  it.each(clicks)("%s with the remote gone", async (_n, click) => {
+    await mount();
+    await emit(UPSTREAM);
+    // Cached before the remote was removed: only the fresh read can tell.
+    client.setQueryData(remotesOptions(OTHER).queryKey, ["origin", "upstream"]);
+    vi.mocked(gitRemotes).mockImplementation(async () => ["origin"]);
+    await click();
+    expect(gitRemotes).toHaveBeenCalledExactlyOnceWith(OTHER);
+    expect(navCalls()).toEqual([]);
+    expect(applyRepoLens).not.toHaveBeenCalled();
+    expect(info.mock.calls).toEqual([
+      [
+        "This pull request is in the upstream repository, and beta has no upstream remote now, so nothing was opened.",
+      ],
+    ]);
+    expect(rowOf("upstream pr")?.read).toBe(false);
+  });
+
+  const REFUSED = {
+    rateLimited:
+      "This pull request is in the upstream repository, and beta can't be checked while GitHub's API rate limit is in effect, so nothing was opened. Try again later.",
+    unconfirmed:
+      "This pull request is in the upstream repository, and GitDesktop couldn't confirm access to GitHub for beta, so nothing was opened. Check your GitHub sign-in.",
+    notGitHub:
+      "This pull request is in the upstream repository, and beta isn't a GitHub repository now, so nothing was opened.",
+    late: "This pull request is in the upstream repository, and beta couldn't be checked in time, so nothing was opened. Try again.",
+    noRemote:
+      "This pull request is in the upstream repository, and beta has no upstream remote now, so nothing was opened.",
+    unread:
+      "This pull request is in the upstream repository, and beta has to be checked with GitHub again, so nothing was opened. Try again.",
+  };
+
+  it("waits for a cold forge status, then lands with the view on upstream", async () => {
+    await mount({ realNavs: true });
+    await emit(UPSTREAM);
+    const status = deferred<ForgeStatus>();
+    vi.mocked(forgeStatus).mockImplementation(() => status.promise);
+    await tap(os.sent[0]);
+    expect(forgeStatus).toHaveBeenCalledExactlyOnceWith(OTHER);
+    expect(st()).toMatchObject({ repoPath: REPO, selectedPr: null });
+    expect(info).not.toHaveBeenCalled();
+    const atLanding: string[] = [];
+    const stop = useUiStore.subscribe((s, prev) => {
+      if (s.repoPath === OTHER && prev.repoPath !== OTHER)
+        atLanding.push(cachedRepoLens(client, OTHER));
+    });
+    status.resolve(FORK);
+    await flush();
+    stop();
+    expect(atLanding).toEqual(["upstream"]);
+    expect(st()).toMatchObject({
+      repoPath: OTHER,
+      selectedPr: { kind: "remote", id: "7" },
+    });
+    expect(rowOf("upstream pr")?.read).toBe(true);
+  });
+
+  it.each<[keyof typeof REFUSED, Partial<ForgeStatus>]>([
+    ["unconfirmed", { provider: "github", authenticated: false }],
+    ["unconfirmed", { provider: null, authenticated: false }],
+    ["unconfirmed", { provider: null, installed: false, authenticated: false }],
+    [
+      "rateLimited",
+      { provider: null, authenticated: true, probeError: "rateLimited" },
+    ],
+    ["notGitHub", { provider: "gitlab", authenticated: true }],
+  ])("refuses %s for a status of %j", async (reason, status) => {
+    await mount();
+    await emit(UPSTREAM);
+    vi.mocked(forgeStatus).mockResolvedValue(status as ForgeStatus);
+    await tap(os.sent[0]);
+    expect(navCalls()).toEqual([]);
+    expect(info.mock.calls).toEqual([[REFUSED[reason]]]);
+    expect(rowOf("upstream pr")?.read).toBe(false);
+  });
+
+  it("refuses with the error when the forge status can't be read", async () => {
+    const error = vi.spyOn(toast, "error");
+    await mount();
+    await emit(UPSTREAM);
+    vi.mocked(forgeStatus).mockRejectedValue(new Error("no route to host"));
+    await tap(os.sent[0]);
+    expect(navCalls()).toEqual([]);
+    expect(info).not.toHaveBeenCalled();
+    expect(error.mock.calls.map(([title]) => title)).toEqual([
+      "no route to host",
+    ]);
+    expect(rowOf("upstream pr")?.read).toBe(false);
+  });
+
+  it("gives up after five seconds, and a second click finds the late answer", async () => {
+    await mount();
+    await emit(UPSTREAM);
+    const status = deferred<ForgeStatus>();
+    vi.mocked(forgeStatus).mockImplementation(() => status.promise);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    act(() => {
+      for (const cb of [...os.listeners])
+        cb({ actionId: "tap", inputValue: null, notification: os.sent[0] });
+    });
+    await act(() => vi.advanceTimersByTimeAsync(4_900));
+    expect(forgeStatus).toHaveBeenCalledTimes(1);
+    expect(info).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(info.mock.calls).toEqual([[REFUSED.late]]);
+    vi.useRealTimers();
+    status.resolve(FORK);
+    await flush();
+    expect(navCalls()).toEqual([]);
+    expect(rowOf("upstream pr")?.read).toBe(false);
+    await tap(os.sent[0]);
+    expect(navCalls().map(([n]) => n)).toEqual(["openPr"]);
+    expect(forgeStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up on slow remotes too, with a passing status cached", async () => {
+    await mount();
+    await emit(UPSTREAM);
+    client.setQueryData(forgeStatusOptions(OTHER).queryKey, FORK);
+    vi.mocked(gitRemotes).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    act(() => {
+      for (const cb of [...os.listeners])
+        cb({ actionId: "tap", inputValue: null, notification: os.sent[0] });
+    });
+    await act(() => vi.advanceTimersByTimeAsync(5_100));
+    expect(forgeStatus).not.toHaveBeenCalled();
+    expect(navCalls()).toEqual([]);
+    expect(info.mock.calls).toEqual([[REFUSED.late]]);
+    expect(rowOf("upstream pr")?.read).toBe(false);
+  });
+
+  it("asks the forge again only when the cached status shuts the gate", async () => {
+    await mount();
+    await emit(UPSTREAM);
+    // Cached long ago: a passing status is used at any age.
+    client.setQueryData(forgeStatusOptions(OTHER).queryKey, FORK, {
+      updatedAt: 1,
+    });
+    await tap(os.sent[0]);
+    expect(navs.openPr).toHaveBeenCalledTimes(1);
+    expect(forgeStatus).not.toHaveBeenCalled();
+    client.setQueryData(forgeStatusOptions(OTHER).queryKey, {
+      ...FORK,
+      authenticated: false,
+    });
+    await tap(os.sent[0]);
+    expect(forgeStatus).toHaveBeenCalledExactlyOnceWith(OTHER);
+    expect(navs.openPr).toHaveBeenCalledTimes(2);
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it.each<["noRemote" | "unread", () => void]>([
+    [
+      "noRemote",
+      () => client.setQueryData(remotesOptions(OTHER).queryKey, ["origin"]),
+    ],
+    [
+      "unread",
+      () =>
+        client.removeQueries({ queryKey: forgeStatusOptions(OTHER).queryKey }),
+    ],
+  ])(
+    "refuses %s once when it changes while a warm-up holds the jump",
+    async (reason, change) => {
+      await mount({ realNavs: true });
+      await emit(UPSTREAM);
+      const jumps = holdJumps();
+      await tap(os.sent[0]);
+      expect(jumps.held()).toBe(1);
+      change();
+      await jumps.release();
+      expect(st()).toMatchObject({ repoPath: REPO, selectedPr: null });
+      expect(info.mock.calls).toEqual([[REFUSED[reason]]]);
+      expect(applyRepoLens).not.toHaveBeenCalled();
+      expect(rowOf("upstream pr")?.read).toBe(false);
+    },
+  );
+
+  it("refuses once when the remote goes while Settings holds the jump", async () => {
+    const resume = await heldBySettings("pr-opened", UPSTREAM.target);
+    client.setQueryData(remotesOptions(OTHER).queryKey, ["origin"]);
+    resume();
+    expect(st()).toMatchObject({ view: "settings", repoPath: REPO });
+    expect(info.mock.calls).toEqual([[REFUSED.noRemote]]);
+    expect(applyRepoLens).not.toHaveBeenCalled();
+    expect(rowOf("held")?.read).toBe(false);
+  });
+
+  it.each(clicks)("%s whose remotes read fails", async (_n, click) => {
+    const error = vi.spyOn(toast, "error");
+    await mount();
+    await emit(UPSTREAM);
+    vi.mocked(gitRemotes).mockRejectedValue(new Error("git is locked"));
+    await click();
+    expect(navCalls()).toEqual([]);
+    expect(info).not.toHaveBeenCalled();
+    expect(error.mock.calls.map(([title]) => title)).toEqual(["git is locked"]);
+    expect(rowOf("upstream pr")?.read).toBe(false);
+  });
+
+  it.each(clicks)("%s with the remote present lands", async (_n, click) => {
+    await mount();
+    await emit(UPSTREAM);
+    await click();
+    expect(gitRemotes).toHaveBeenCalledExactlyOnceWith(OTHER);
+    expect(navCalls().map(([n]) => n)).toEqual(["openPr"]);
+    navs.openPr.mock.calls[0][0].beforeSelect();
+    expect(vi.mocked(applyRepoLens).mock.calls.map((c) => c[2])).toEqual([
+      "upstream",
+    ]);
+  });
+
+  it("says nothing for a click the user moved on from during the read", async () => {
+    await mount();
+    await emit(UPSTREAM);
+    const held = deferred<string[]>();
+    vi.mocked(gitRemotes).mockImplementation(() => held.promise);
+    await tap(os.sent[0]);
+    expect(gitRemotes).toHaveBeenCalledTimes(1);
+    act(() => st().noteUserInteraction());
+    held.resolve(["origin"]);
+    await flush();
+    expect(navCalls()).toEqual([]);
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, NotificationKind, NotificationTarget]>([
+    [
+      "an origin pull request",
+      "pr-opened",
+      { type: "pr", kind: "remote", ref: "7", lens: "origin" },
+    ],
+    [
+      "a pull request with no lens",
+      "pr-opened",
+      { type: "pr", kind: "remote", ref: "7" },
+    ],
+    [
+      "a local pull request",
+      "pr-opened",
+      { type: "pr", kind: "local", ref: "7", lens: "upstream" },
+    ],
+    ...JUMPS.slice(1).map(
+      ([nav, kind, target]) =>
+        [nav, kind, target] as [string, NotificationKind, NotificationTarget],
+    ),
+  ])("%s reads neither the remotes nor the forge", async (_n, kind, target) => {
+    await mount();
+    await emit({ kind, title: "no read", target });
+    await tap(os.sent[0]);
+    expect(navCalls()).toHaveLength(1);
+    expect(gitRemotes).not.toHaveBeenCalled();
+    expect(forgeStatus).not.toHaveBeenCalled();
+  });
+});
+
 describe("the payload an OS notification carries", () => {
   it("names the row that was delivered, on both focus rules", async () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(false);
@@ -521,6 +994,35 @@ describe("the payload an OS notification carries", () => {
     act(() => navs.openRun.mock.calls[0][0].onApplied());
     expect(rows.map((r) => r.read)).toEqual([false]);
     expect(rows).toBe(inbox);
+  });
+
+  it("a click whose row is already read, or cleared, still navigates and leaves the inbox alone", async () => {
+    await mount();
+    await emit({ kind: "pr-opened", title: "a bystander row" });
+    await emit({
+      kind: "ci-run",
+      title: "clicked twice",
+      target: { type: "run", runId: 5 },
+    });
+    const land = async () => {
+      await tap(os.sent[1]);
+      act(() => navs.openRun.mock.lastCall?.[0].onApplied());
+    };
+    await land();
+    expect(rowOf("clicked twice")?.read).toBe(true);
+    const read = rows;
+    await land();
+    expect(rows).toBe(read);
+    const id = rowOf("clicked twice")?.id;
+    if (id === undefined) throw new Error("no row was delivered");
+    act(() => clearNotification(id));
+    const cleared = rows;
+    expect(cleared.map((r) => r.title)).toEqual(["a bystander row"]);
+    act(() => clearNotification(id));
+    expect(rows).toBe(cleared);
+    await land();
+    expect(rows).toBe(cleared);
+    expect(navs.openRun).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -758,13 +1260,29 @@ describe("a dialog opened while a click is still resolving", () => {
     expect(info).not.toHaveBeenCalled();
   });
 
-  it("lets a bell click land", async () => {
-    await mount();
+  it("refuses a bell click only at its landing", async () => {
+    await mount({ realNavs: true });
     await emit(RUN);
     openBell();
     const row = await bellRow("a run");
     await dialogDuring(async () => fireEvent.click(row));
-    expect(navCalls().map(([n]) => n)).toEqual(["openRun"]);
+    expect(info.mock.calls).toEqual(DIALOG_OPEN);
+    expect(st().repoPath).toBe(REPO);
+    expect(rowOf("a run")?.read).toBe(false);
+  });
+
+  it("lands a bell click whose dialog closed before the landing", async () => {
+    await mount({ realNavs: true });
+    await emit(RUN);
+    const jumps = holdJumps();
+    openBell();
+    const row = await bellRow("a run");
+    await dialogDuring(async () => fireEvent.click(row));
+    expect(jumps.held()).toBe(1);
+    for (const el of document.querySelectorAll("body > [data-slot]"))
+      if (el.getAttribute("data-slot") === "dialog-content") el.remove();
+    await jumps.release();
+    expect(st().repoPath).toBe(OTHER);
     expect(info).not.toHaveBeenCalled();
   });
 
@@ -800,7 +1318,231 @@ describe("a dialog opened while a click is still resolving", () => {
   });
 });
 
-describe("an OS click with nothing to open leaves an earlier click's jump alone", () => {
+describe("a dialog opened while the navigator holds a click's jump", () => {
+  it.each(JUMPS)("refuses %s once", async (_nav, kind, target) => {
+    await mount({ realNavs: true });
+    await emit({ kind, title: "held", target });
+    const jumps = holdJumps();
+    await tap(os.sent[0]);
+    expect(jumps.held()).toBe(1);
+    const modal = openModal();
+    await jumps.release();
+    expect(info.mock.calls).toEqual(DIALOG_OPEN);
+    expect(st().repoPath).toBe(REPO);
+    expect(rowOf("held")?.read).toBe(false);
+    // The same click lands with the dialog gone.
+    modal.remove();
+    await tap(os.sent[0]);
+    await jumps.release();
+    expect(st().repoPath).toBe(OTHER);
+    expect(rowOf("held")?.read).toBe(true);
+    expect(info).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses once when it opens between the hold and the landing", async () => {
+    await mount({ realNavs: true });
+    await emit({ kind: "ci-run", title: "held", target: JUMPS[1][2] });
+    const jumps = holdJumps();
+    const landings: (() => void)[] = [];
+    Object.assign(document, {
+      startViewTransition: (update: () => void) => {
+        landings.push(update);
+        return {
+          ready: Promise.resolve(),
+          finished: Promise.resolve(),
+          skipTransition: () => undefined,
+        };
+      },
+    });
+    await tap(os.sent[0]);
+    await jumps.release();
+    expect(landings).toHaveLength(1);
+    expect(info).not.toHaveBeenCalled();
+    openModal();
+    act(() => landings[0]());
+    expect(info.mock.calls).toEqual(DIALOG_OPEN);
+    expect(st().repoPath).toBe(REPO);
+    expect(rowOf("held")?.read).toBe(false);
+  });
+
+  it("says nothing for a jump the user moved on from", async () => {
+    await mount({ realNavs: true });
+    await emit({ kind: "ci-run", title: "held", target: JUMPS[1][2] });
+    const jumps = holdJumps();
+    await tap(os.sent[0]);
+    openModal();
+    act(() => st().noteUserInteraction());
+    await jumps.release();
+    expect(st().repoPath).toBe(REPO);
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it("refuses a bell click's jump once too", async () => {
+    await mount({ realNavs: true });
+    await emit({ kind: "ci-run", title: "held", target: JUMPS[1][2] });
+    const jumps = holdJumps();
+    openBell();
+    fireEvent.click(await bellRow("held"));
+    await flush();
+    openModal();
+    await jumps.release();
+    expect(st().repoPath).toBe(REPO);
+    expect(info.mock.calls).toEqual(DIALOG_OPEN);
+    expect(rowOf("held")?.read).toBe(false);
+  });
+});
+
+describe("a click's jump Settings held", () => {
+  // The prompt's answer resumes the jump in the tick it closes, so its element is
+  // still open as the jump lands.
+  it.each(JUMPS)(
+    "lands %s while the answered prompt is still on screen",
+    async (_nav, kind, target) => {
+      const resume = await heldBySettings(kind, target);
+      openModal({ leavePrompt: true });
+      resume();
+      expect(info).not.toHaveBeenCalled();
+      expect(st()).toMatchObject({ view: "repo", repoPath: OTHER });
+      expect(rowOf("held")?.read).toBe(true);
+    },
+  );
+
+  it("lands a bell click's as well", async () => {
+    const resume = await heldBySettings("ci-run", JUMPS[1][2], "bell");
+    openModal({ leavePrompt: true });
+    resume();
+    expect(info).not.toHaveBeenCalled();
+    expect(st()).toMatchObject({ view: "repo", repoPath: OTHER });
+  });
+
+  // Settings holds a jump in silence while a save is writing.
+  it.each<["OS" | "bell", string, boolean]>([
+    ["OS", "in silence, under another dialog", false],
+    ["bell", "in silence, under another dialog", false],
+    ["OS", "behind the prompt, with another dialog open too", true],
+  ])("refuses a jump from the %s once, %s", async (click, _n, leavePrompt) => {
+    const resume = await heldBySettings("ci-run", JUMPS[1][2], click);
+    if (leavePrompt) openModal({ leavePrompt });
+    openModal();
+    resume();
+    expect(info.mock.calls).toEqual(DIALOG_OPEN);
+    expect(st()).toMatchObject({ view: "settings", repoPath: REPO });
+    expect(rowOf("held")?.read).toBe(false);
+  });
+
+  it("outlives a later OS click with nothing to open", async () => {
+    const resume = await heldBySettings("ci-run", JUMPS[1][2]);
+    openModal({ leavePrompt: true });
+    await tap(os.sent[1]);
+    expect(rowOf("no route")?.read).toBe(true);
+    expect(info).not.toHaveBeenCalled();
+    resume();
+    expect(st().repoPath).toBe(OTHER);
+  });
+
+  it("opens nothing once the save it waited for hid AI features", async () => {
+    const resume = await heldBySettings("agent-done", { type: "agent" });
+    openModal({ leavePrompt: true });
+    hideAi();
+    resume();
+    expect(info.mock.calls).toEqual(AI_HIDDEN);
+    expect(st()).toMatchObject({ view: "settings", repoPath: REPO });
+    expect(rowOf("held")?.read).toBe(false);
+  });
+
+  it("a click made under the prompt is refused, at once or once it resolved", async () => {
+    await mount();
+    await emit({ kind: "ci-run", title: "held", target: JUMPS[1][2] });
+    const prompt = openModal({ leavePrompt: true });
+    await tap(os.sent[0]);
+    expect(info.mock.calls).toEqual(DIALOG_OPEN);
+    expect(validateRepo).not.toHaveBeenCalled();
+    prompt.remove();
+    const check = deferred<RepoInfo>();
+    vi.mocked(validateRepo).mockImplementationOnce(() => check.promise);
+    await tap(os.sent[0]);
+    openModal({ leavePrompt: true });
+    check.resolve({ root: OTHER, name: "beta" } as RepoInfo);
+    await flush();
+    expect(info.mock.calls).toEqual([...DIALOG_OPEN, ...DIALOG_OPEN]);
+    expect(navCalls()).toEqual([]);
+  });
+});
+
+describe("AI features hidden while a click waits", () => {
+  const AGENT: RowSpec = {
+    kind: "agent-done",
+    title: "agent",
+    target: { type: "agent" },
+  };
+  const clicks: [string, (title: string) => Promise<unknown>][] = [
+    ["an OS click", () => tap(os.sent[0])],
+    [
+      "a bell click",
+      async (title) => {
+        openBell();
+        fireEvent.click(await bellRow(title));
+        await flush();
+      },
+    ],
+  ];
+
+  it.each(clicks)("%s's folder check", async (_n, click) => {
+    await mount();
+    await emit(AGENT);
+    const held = deferred<RepoInfo>();
+    vi.mocked(validateRepo).mockImplementationOnce(() => held.promise);
+    await click("agent");
+    expect(validateRepo).toHaveBeenCalledTimes(1);
+    hideAi();
+    held.resolve({ root: OTHER, name: "beta" } as RepoInfo);
+    await flush();
+    expect(navCalls()).toEqual([]);
+    expect(info.mock.calls).toEqual(AI_HIDDEN);
+    expect(rowOf("agent")?.read).toBe(false);
+  });
+
+  it.each(clicks)("%s's result read", async (_n, click) => {
+    vi.mocked(openAutomationResult).mockImplementation(async () => undefined);
+    await mount();
+    await emit({
+      kind: "review-posted",
+      title: "the result",
+      target: { type: "automation-result", id: "r1" },
+    });
+    await click("the result");
+    hideAi();
+    expect(vi.mocked(openAutomationResult).mock.calls[0][3]?.()).toBe(false);
+    expect(info.mock.calls).toEqual(AI_HIDDEN);
+    expect(rowOf("the result")?.read).toBe(false);
+  });
+
+  it.each(clicks)("%s's jump on its way to landing", async (_n, click) => {
+    await mount({ realNavs: true });
+    await emit(AGENT);
+    const jumps = holdJumps();
+    await click("agent");
+    expect(jumps.held()).toBe(1);
+    hideAi();
+    await jumps.release();
+    expect(st().repoPath).toBe(REPO);
+    expect(info.mock.calls).toEqual(AI_HIDDEN);
+    expect(rowOf("agent")?.read).toBe(false);
+  });
+
+  it("reads nothing cached as not hidden", async () => {
+    await mount();
+    await emit(AGENT);
+    const click = os.sent[0].extra?.click;
+    if (!click) throw new Error("no click was sent");
+    expect(refusedByHiddenAi(new QueryClient(), click)).toBe(false);
+    hideAi();
+    expect(refusedByHiddenAi(client, click)).toBe(true);
+    expect(info.mock.calls).toEqual(AI_HIDDEN);
+  });
+});
+
+describe("a click with nothing to open leaves an earlier click's jump alone", () => {
   async function twoClicks() {
     await mount();
     await emit({
@@ -826,19 +1568,27 @@ describe("an OS click with nothing to open leaves an earlier click's jump alone"
     expect(navCalls().map(([n]) => n)).toEqual(["openRun"]);
   });
 
-  // The unsaved-changes prompt holds a jump here: the navigator has it and asks
-  // `stillValid` once the user answers.
-  it("while the navigator holds the jump under a dialog", async () => {
-    await twoClicks();
+  it.each<[string, NotificationTarget | undefined]>([
+    ["no target", undefined],
+    [
+      "a result with a malformed id",
+      { type: "automation-result", id: 5 } as unknown as NotificationTarget,
+    ],
+  ])("from the bell, on a row with %s", async (_n, target) => {
+    await mount();
+    await emit({ kind: "ci-run", title: "a run", target: JUMPS[1][2] });
+    await emit({ kind: "checks-failed", title: "bell only", target });
+    const held = deferred<RepoInfo>();
+    vi.mocked(validateRepo).mockImplementationOnce(() => held.promise);
     await tap(os.sent[0]);
-    const { stillValid } = navs.openRun.mock.calls[0][0] as {
-      stillValid: (epoch: number) => boolean;
-    };
-    openModal();
-    await tap(os.sent[1]);
-    expect(rowOf("no route")?.read).toBe(true);
-    expect(info).not.toHaveBeenCalled();
-    expect(stillValid(st().interactionEpoch)).toBe(true);
+    openBell();
+    fireEvent.click(await bellRow("bell only"));
+    expect(st().activityOpen).toBe(false);
+    expect(rowOf("bell only")?.read).toBe(true);
+    held.resolve({ root: OTHER, name: "beta" } as RepoInfo);
+    await flush();
+    expect(navCalls().map(([n]) => n)).toEqual(["openRun"]);
+    expect(openAutomationResult).not.toHaveBeenCalled();
   });
 });
 

@@ -1001,10 +1001,11 @@ function restoreHoldProblems(text, masked, obj, restore, holds) {
 }
 
 /** Problems with the notification read-marks, `[]` when pinned: inside
- *  openNotification(), only the two synchronous acks (automation result, no
- *  route) mark before the routed arm, and each of the four jump navigators marks
- *  through its `onApplied`, so a cancelled, refused or superseded jump leaves its
- *  row unread. */
+ *  openNotification(), only the arms that open no repository mark ahead of the
+ *  routed one (nothing to open, at the click; an automation result, in the
+ *  callback that shows it, which can wait for a disk read), and each of the four
+ *  jump navigators marks through its `onApplied`, so a cancelled, refused or
+ *  superseded jump leaves its row unread. */
 function markReadProblems(text) {
   const masked = maskNonCode(text, false);
   const at = /export function openNotification\(/.exec(masked);

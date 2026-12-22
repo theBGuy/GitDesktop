@@ -232,7 +232,7 @@ interface NotifState {
   clearAll: () => void;
 }
 
-const useNotifStore = create<NotifState>()((set) => ({
+const useNotifStore = create<NotifState>()((set, get) => ({
   items: [],
   hydrated: false,
   hydrate: (items) =>
@@ -244,10 +244,7 @@ const useNotifStore = create<NotifState>()((set) => ({
       hydrated: true,
     })),
   push: (n) => set((s) => ({ items: [n, ...s.items].slice(0, CAP) })),
-  markRead: (id) =>
-    set((s) => ({
-      items: s.items.map((i) => (i.id === id ? { ...i, read: true } : i)),
-    })),
+  markRead: (id) => get().markManyRead([id]),
   markAllRead: () =>
     set((s) =>
       s.items.some((i) => !i.read)
@@ -267,7 +264,7 @@ const useNotifStore = create<NotifState>()((set) => ({
           }
         : {};
     }),
-  remove: (id) => set((s) => ({ items: s.items.filter((i) => i.id !== id) })),
+  remove: (id) => get().removeMany([id]),
   removeMany: (ids) =>
     set((s) => {
       const wanted = new Set(ids);

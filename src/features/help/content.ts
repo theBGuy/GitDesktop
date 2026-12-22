@@ -5515,11 +5515,11 @@ Sections:
   source with both boxes clear records nothing, and a result outside a source's
   **Notify on** choice stays quiet too). OS notifications are sent only while the
   window isn't focused{{ai}}, apart from **Agent tasks finish**, which pings even while
-  you're working elsewhere in the app{{/ai}}. Clicking one brings the window forward and
-  opens what it is about, when there is something to open, as clicking its entry in the
-  bell does; while a dialog is open it only brings the window forward. This works until
-  you quit GitDesktop, and on Windows only while the pop-up is on screen. For a
-  notification from before you quit, or one that has moved to Action Center, open its
+  you're working elsewhere in the app{{/ai}}. Clicking one brings the window forward.
+  When it has something to open, the click opens that, as clicking its entry in the bell
+  does. If a dialog is open at that point, nothing opens and the app tells you so. Clicks
+  work until you quit GitDesktop, and on Windows only while the pop-up is on screen. For
+  a notification from before you quit, or one that has moved to Action Center, open its
   entry from the bell, if its source also lands there. On Linux with Wayland, the desktop
   may leave the window behind the others, with the right place already open. On Xfce,
   press the blank button in the pop-up, since clicking its text only closes it.
@@ -5562,16 +5562,17 @@ Sections:
   create's entry opens that repository's pull-request list. When the
   checkout an entry points to has been removed, GitDesktop opens another copy of
   that repository when it knows one; with none left it says so and changes
-  nothing.{{ai}} A review still running shows
-  a live **elapsed timer** so you can see how long it's taken. When an
-  **automated** review or security audit is cancelled or fails, it stays in the popover
-  under a **Stopped** group with **Re-run** (re-fires exactly that run's mode) and
-  **Dismiss**. A stopped row notes how long it ran before it stopped, and a failed one
-  expands in place to its full error, offering **Open in Details** when it's long. A
-  failed automated run also lands a *review failed* row in the inbox (whenever the
-  **Automation results** source keeps its in-app channel on) that shows why it failed and
-  offers a one-click **Re-run** right from the row, matching manual-run failures (which
-  show their reason too).{{/ai}}
+  nothing. A pull-request entry from the upstream view opens nothing and says why when
+  the checkout no longer has an \`upstream\` remote, or GitDesktop can't confirm your
+  access to GitHub.{{ai}} A review still running shows a live **elapsed timer** so you
+  can see how long it's taken. When an **automated** review or security audit is
+  cancelled or fails, it stays in the popover under a **Stopped** group with **Re-run**
+  (re-fires exactly that run's mode) and **Dismiss**. A stopped row notes how long it ran
+  before it stopped, and a failed one expands in place to its full error, offering
+  **Open in Details** when it's long. A failed automated run also lands a *review failed*
+  row in the inbox (whenever the **Automation results** source keeps its in-app channel
+  on) that shows why it failed and offers a one-click **Re-run** right from the row,
+  matching manual-run failures (which show their reason too).{{/ai}}
 - **Keyboard** — rebind any shortcut, with live key-capture, filterable by name, category,
   or key.
 - **Accounts** — your **GitHub** and **GitLab** sign-ins and your **Bitbucket**

@@ -11,13 +11,23 @@ import {
 import { openAutomationResult } from "@/lib/automations/results";
 import { validateRepo } from "@/lib/git/api";
 import { normPath } from "@/lib/git/path";
-import { repoIdentity } from "@/lib/git/repo-identity";
+import { repoIdentity, repoIdentityUnmemoized } from "@/lib/git/repo-identity";
 import type { RemoteLens, RepoInfo } from "@/lib/git/types";
+import { anyOpenModal } from "@/lib/hotkeys/open-modal";
+import { withDeadline } from "@/lib/local-landing/deadline";
 import type { PrSection } from "@/lib/pulls/pr-section";
-import { applyRepoLens } from "@/lib/repo-lens/queries";
-import { captureDeparture } from "@/lib/repo-tabs/store";
-import { loadSettings } from "@/lib/settings/api";
 import {
+  applyRepoLens,
+  refreshUpstreamLens,
+  type UpstreamLensGap,
+  upstreamLensGap,
+} from "@/lib/repo-lens/queries";
+import { captureDeparture } from "@/lib/repo-tabs/store";
+import { type AppSettings, loadSettings } from "@/lib/settings/api";
+import { settingsKeys } from "@/lib/settings/queries";
+import {
+  AI_NOTIFICATION_KINDS,
+  hasNotification,
   markNotificationRead,
   type NotificationClick,
   type NotificationKind,
@@ -53,7 +63,9 @@ export function opensRepository(
  *  result, or a target {@link opensRepository} routes. */
 export function opensSomething(
   target: NotificationTarget | undefined,
-): boolean {
+): target is
+  | RoutedTarget
+  | Extract<NotificationTarget, { type: "automation-result" }> {
   if (target?.type === "automation-result")
     return typeof target.id === "string";
   return opensRepository(target);
@@ -81,16 +93,20 @@ function parentDir(p: string): string | null {
  *  `repoIdentity` answers from memory or with a path stand-in rather than
  *  rejecting, so that equality is UNKNOWN, never a mismatch. Resolve only paths
  *  `validateRepo` has proven live: a dead one's answer is not a fresh fact.
- *  Casefolded `normPath` and the resolver's shared bounded memo are both the
- *  app-wide identity idiom — diverging from either navigates by an identity no
- *  store keys on. */
+ *  A match needs both answers: the memo's, because every per-repo store keys on
+ *  it, and git's own past the memo, because the memo outlives a folder another
+ *  repository took over. Past a match the stand-in is a mismatch too: git no longer
+ *  finds that repository there. Casefolded `normPath` is the app-wide path compare. */
 async function identityVerdict(
   repoPath: string,
   stamp: string,
 ): Promise<"match" | "mismatch" | "unknown"> {
   const id = await repoIdentity(repoPath);
   if (normPath(id) === normPath(repoPath)) return "unknown";
-  return normPath(id) === normPath(stamp) ? "match" : "mismatch";
+  if (normPath(id) !== normPath(stamp)) return "mismatch";
+  const fresh = await repoIdentityUnmemoized(repoPath).catch(() => null);
+  if (fresh === null) return "unknown";
+  return normPath(fresh) === normPath(stamp) ? "match" : "mismatch";
 }
 
 /**
@@ -140,20 +156,14 @@ async function resolveLiveTarget(
   // The repo on screen, retargeted in place: passing the ui store's own spelling
   // keeps the navigators' repo compare equal, so no CROSS_REPO_RESET fires and
   // the user's other selections survive. Validated first — it may ITSELF be the
-  // deleted worktree, and the resolver must only ever see a live path.
+  // deleted worktree, and the resolver must only ever see a live path. It must be
+  // its own root: the store holds the root the open validated, so another answer
+  // is an enclosing repository, and landing here would keep the dead folder.
   const cur = useUiStore.getState().repoPath;
-  // The first rung found the stored folder resolving to an enclosing repository,
-  // and the identity memo can still answer the stamp for that dead path, so the
-  // same folder on screen is not taken here (the stored folder only).
-  const storedFolderGone =
-    captured !== null &&
-    normPath(captured.root) !== normPath(n.repoPath) &&
-    cur !== null &&
-    normPath(cur) === normPath(n.repoPath);
-  if (cur && !storedFolderGone) {
+  if (cur) {
     const info = await validateRepo(cur).catch(() => null);
     if (superseded()) return null;
-    if (info) {
+    if (info && normPath(info.root) === normPath(cur)) {
       const verdict = await identityVerdict(cur, stamp);
       if (superseded()) return null;
       if (verdict === "match") {
@@ -232,9 +242,79 @@ export function markClickRead(n: NotificationClick) {
   if (n.id !== undefined) markNotificationRead(n.id);
 }
 
+/** Whether `n` is about an AI feature the user has hidden, saying so when it is.
+ *  Read from the settings cache at each ask, since a save can land while the click
+ *  waits; with no settings cached nothing counts as hidden. */
+export function refusedByHiddenAi(
+  queryClient: QueryClient,
+  n: NotificationClick,
+): boolean {
+  if (!AI_NOTIFICATION_KINDS.has(n.kind)) return false;
+  const settings = queryClient.getQueryData<AppSettings>(settingsKeys.settings);
+  if (!settings?.hideAi) return false;
+  toast.info("AI features are hidden, so nothing was opened.");
+  return true;
+}
+
+/** Whether an open dialog refuses `click`, saying so when it does. At a landing
+ *  Settings' unsaved-changes prompt doesn't count: a jump it held resumes as the user
+ *  answers it, while it is still open. Any other dialog does, whoever clicked: Settings
+ *  also holds a jump in silence behind a write, and one opened meanwhile can hold a
+ *  draft the landing would drop. */
+export function refusedByDialog(
+  click: NotificationClick,
+  atLanding = false,
+): boolean {
+  if (!anyOpenModal({ ignoreLeavePrompt: atLanding })) return false;
+  toast.info(
+    hasNotification(click.id)
+      ? "A dialog is open, so the notification wasn't opened. Close the dialog, then open it from the bell."
+      : "A dialog is open, so the notification wasn't opened.",
+  );
+  return true;
+}
+
+/** How long an upstream pull request's click waits for the reads its landing rests
+ *  on. They go on past it, and a forge status that answers late is what a second
+ *  click finds; the remotes are read again on every click. */
+const UPSTREAM_READ_BUDGET_MS = 5_000;
+
+/** How those reads ended: a failure keeps its error for the notice. */
+type UpstreamReads = "read" | "late" | { error: unknown };
+
+/** Why an upstream pull request can't open in the checkout `name`; "late" is the
+ *  spent {@link UPSTREAM_READ_BUDGET_MS}. */
+const UPSTREAM_REFUSAL: Record<
+  UpstreamLensGap | "late",
+  (name: string) => string
+> = {
+  noRemote: (name) =>
+    `This pull request is in the upstream repository, and ${name} has no upstream remote now, so nothing was opened.`,
+  notGitHub: (name) =>
+    `This pull request is in the upstream repository, and ${name} isn't a GitHub repository now, so nothing was opened.`,
+  rateLimited: (name) =>
+    `This pull request is in the upstream repository, and ${name} can't be checked while GitHub's API rate limit is in effect, so nothing was opened. Try again later.`,
+  unconfirmed: (name) =>
+    `This pull request is in the upstream repository, and GitDesktop couldn't confirm access to GitHub for ${name}, so nothing was opened. Check your GitHub sign-in.`,
+  unread: (name) =>
+    `This pull request is in the upstream repository, and ${name} has to be checked with GitHub again, so nothing was opened. Try again.`,
+  late: (name) =>
+    `This pull request is in the upstream repository, and ${name} couldn't be checked in time, so nothing was opened. Try again.`,
+};
+
+/** Whether `target`'s view would read an upstream pull request's number on the fork
+ *  instead, saying why when it would. */
+function refusedByLens(queryClient: QueryClient, target: LiveTarget): boolean {
+  const gap = upstreamLensGap(queryClient, target.repoPath);
+  if (gap === null) return false;
+  toast.info(UPSTREAM_REFUSAL[gap](target.repoName));
+  return true;
+}
+
 /** Opens what a notification is about, for a bell row and an OS click alike.
  *  `refused`, asked once a click that still stands has settled its awaits, opens
- *  nothing when true (the caller said why). A later navigator hold isn't covered. */
+ *  nothing when true (the caller said why). Every landing asks for open dialogs
+ *  itself, as it applies. */
 export function openNotification(
   n: NotificationClick,
   {
@@ -251,10 +331,18 @@ export function openNotification(
 ) {
   const { openPr, openRun, openAgentTab, openRepoView } = useUiStore.getState();
   const t = n.target;
-  // Claimed before the first await AND before every early return, so each click
-  // supersedes a pending one. The store's `interactionEpoch` is the other half of
-  // the guard: every user navigation or selection action bumps it, so a settled
-  // continuation strands instead of yanking the user off a newer choice of theirs.
+  // The click is still an acknowledgement, but it opens nothing, so it returns
+  // ahead of the generation and an earlier click still waiting keeps its jump.
+  if (!opensSomething(t)) {
+    onClose();
+    markClickRead(n);
+    return;
+  }
+  // Claimed before the first await and before either arm, so each click with
+  // something to open supersedes a pending one. The store's `interactionEpoch` is
+  // the other half of the guard: every user navigation or selection action bumps
+  // it, so a settled continuation strands instead of yanking the user off a newer
+  // choice of theirs.
   // The navigators bump only AFTER the final check below, so this click's own
   // landing can't strand itself — a popover click that goes on to navigate is one
   // user action, counted once.
@@ -263,31 +351,24 @@ export function openNotification(
   // Synchronous, ahead of the awaits: the popover closes on the click itself,
   // never a resolution later.
   onClose();
-  if (t?.type === "automation-result") {
-    if (typeof t.id === "string") {
-      // Not a claim: showing a result opens no repository, so it yields to a
-      // newer open without retiring a pending one.
-      const noNewerOpen = repoOpenWatermark();
-      // The stamped identity is the store key the result was written under, so
-      // a result stays readable after its checkout is gone.
-      void openAutomationResult(
-        n.repoPath,
-        t.id,
-        typeof n.repoId === "string" ? n.repoId : undefined,
-        () => {
-          if (gen !== clickGen || !noNewerOpen() || refused?.()) return false;
-          // Only now: a click that was overtaken or refused keeps its row unread.
-          markClickRead(n);
-          return true;
-        },
-      );
-    }
-    return;
-  }
-  if (!opensRepository(t)) {
-    // Nowhere to navigate (no target, or a kind this build doesn't route) —
-    // the click is still an acknowledgement, as it has always been.
-    markClickRead(n);
+  if (t.type === "automation-result") {
+    // Not a claim: showing a result opens no repository, so it yields to a
+    // newer open without retiring a pending one.
+    const noNewerOpen = repoOpenWatermark();
+    // The stamped identity is the store key the result was written under, so
+    // a result stays readable after its checkout is gone.
+    void openAutomationResult(
+      n.repoPath,
+      t.id,
+      typeof n.repoId === "string" ? n.repoId : undefined,
+      () => {
+        if (gen !== clickGen || !noNewerOpen()) return false;
+        if (refusedByHiddenAi(queryClient, n) || refused?.()) return false;
+        // Only now: a click that was overtaken or refused keeps its row unread.
+        markClickRead(n);
+        return true;
+      },
+    );
     return;
   }
   // Claimed here, before the first await but after the arms that never open
@@ -305,18 +386,23 @@ export function openNotification(
     !claimed();
   void (async () => {
     const target = await resolveLiveTarget(n, superseded);
-    // A new-tab jump adds the target's tab before the check below, which then
-    // also covers that wait; a late or failed add opens nothing.
-    let tabReady = true;
-    if (newTab && target !== null && !superseded()) {
-      const tab = await keepThenAddTab({
-        path: target.repoPath,
-        name: target.repoName,
-      });
-      tabReady = tab !== "late" && tab !== "failed";
+    // Until the view's own gate holds, it shows the fork's pull request of the same
+    // number, so an upstream one waits here for the reads that gate rests on.
+    const needsUpstream =
+      t.type === "pr" && t.kind === "remote" && t.lens === "upstream";
+    let reads: UpstreamReads = "read";
+    if (target !== null && needsUpstream && !superseded()) {
+      reads = await withDeadline<UpstreamReads>(
+        refreshUpstreamLens(queryClient, target.repoPath).then(
+          () => "read" as const,
+          (error: unknown) => ({ error }),
+        ),
+        Date.now() + UPSTREAM_READ_BUDGET_MS,
+        "late",
+      );
     }
     if (superseded()) return;
-    if (refused?.()) return;
+    if (refusedByHiddenAi(queryClient, n) || refused?.()) return;
     if (!target) {
       // Unread by design: the row is the retry affordance once the user has a
       // checkout of that repo open again.
@@ -325,16 +411,40 @@ export function openNotification(
       );
       return;
     }
+    if (typeof reads === "object") {
+      toastError(reads.error);
+      return;
+    }
+    if (reads === "late") {
+      toast.info(UPSTREAM_REFUSAL.late(target.repoName));
+      return;
+    }
+    if (needsUpstream && refusedByLens(queryClient, target)) return;
+    // A new-tab jump adds the target's tab only past every refusal above; a late
+    // or failed add opens nothing, and the check below covers its wait.
+    let tabReady = true;
+    if (newTab) {
+      const tab = await keepThenAddTab({
+        path: target.repoPath,
+        name: target.repoName,
+      });
+      tabReady = tab !== "late" && tab !== "failed";
+    }
+    if (superseded()) return;
     if (!tabReady) return;
-    // The check above covers SCHEDULING this landing; `stillValid` re-checks when
-    // the navigator applies it, which can be after the call returns (crossfaded
-    // or not) — generation for a later notification click, epoch for any OTHER
-    // user action in that window. The epoch is comparable only because
-    // the navigator hands back the value its own synchronous bump produced; this
-    // landing's beforeSelect (the lens apply) never bumps.
+    // The checks above cover SCHEDULING this landing; `stillValid` re-checks when
+    // the navigator applies it, which can be after the call returns (crossfaded,
+    // held on a warm-up or by Settings) — generation for a later notification
+    // click, epoch for any OTHER user action in that window. The epoch is
+    // comparable only because the navigator hands back the value its own
+    // synchronous bump produced; this landing's beforeSelect (the lens apply)
+    // never bumps. The refusals come last, so a stale landing says nothing.
     const stillValid = (epochAtRequest: number) =>
       gen === clickGen &&
-      useUiStore.getState().interactionEpoch === epochAtRequest;
+      useUiStore.getState().interactionEpoch === epochAtRequest &&
+      !refusedByHiddenAi(queryClient, n) &&
+      !refusedByDialog(n, true) &&
+      !(needsUpstream && refusedByLens(queryClient, target));
     // Every arm below marks the row read only through `onApplied`, so it
     // reads once its landing applies: a dirty Settings can hold the jump and
     // Keep editing cancel it, a superseded landing never applies, and an

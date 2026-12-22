@@ -17,8 +17,9 @@
 // open at that call; and EVERY navigator call, a store-qualified or optional
 // (`openIssue?.(`) one included, passes, as the shorthand property named once
 // with no spread after it, the one `stillValid`, which is exactly the click's
-// generation and the navigator's own epoch and declared once (a nested
-// `const stillValid` fails). Each also declares
+// generation and the navigator's own epoch, plus the refusals `openNotification`
+// alone re-asks as its landing applies (its `refusals` below), and declared once
+// (a nested `const stillValid` fails). Each also declares
 // `const departure = captureDeparture(useUiStore.getState().repoPath);` once,
 // as a top-level statement ahead of its first `await`, and every navigator call
 // passes that `departure` the way it passes `stillValid`, each shorthand a
@@ -81,6 +82,11 @@ const SITES = {
     head: /\bexport function openNotification\s*\(/g,
     params: true,
     generation: "clickGen",
+    refusals: [
+      "!refusedByHiddenAi(queryClient, n)",
+      "!refusedByDialog(n, true)",
+      "!(needsUpstream && refusedByLens(queryClient, target))",
+    ],
   },
   openTaskRun: {
     file: "src/features/activity/open-notification.ts",
@@ -357,15 +363,20 @@ function claimProblems(name, text) {
     if (firstAwait !== -1 && firstAwait < (depEnd === -1 ? dep : depEnd))
       problems.push(`${name} can await before it captures its departure`);
   }
+  const clauses = [
+    `gen === ${site.generation}`,
+    "useUiStore.getState().interactionEpoch === epochAtRequest",
+    ...(site.refusals ?? []),
+  ].map((clause) => clause.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   const predicate = new RegExp(
-    `(?<![\\w$.])const stillValid = \\(epochAtRequest: number\\) =>\\s*gen === ${site.generation} &&\\s*useUiStore\\.getState\\(\\)\\.interactionEpoch === epochAtRequest;`,
+    `(?<![\\w$.])const stillValid = \\(epochAtRequest: number\\) =>\\s*${clauses.join(" &&\\s*")};`,
   );
   if (
     !predicate.test(body) ||
     [...body.matchAll(/(?<![\w$.])const stillValid(?![\w$])/g)].length !== 1
   )
     problems.push(
-      `${name}'s stillValid isn't exactly its generation and the navigator's epoch`,
+      `${name}'s stillValid isn't exactly its generation, the navigator's epoch and its own refusals`,
     );
   return problems;
 }
@@ -376,6 +387,9 @@ const once = (from, to) => (s) => s.replace(from, () => to);
 const CLAIM = "    const claimed = claimRepoOpen();\n";
 /** The claim in open-notification.ts's two routes. */
 const DOCK_CLAIM = "  const claimed = claimRepoOpen();\n";
+/** openNotification's stillValid below its generation; openTaskRun has no refusals. */
+const NOTIFICATION_VALID =
+  "      useUiStore.getState().interactionEpoch === epochAtRequest &&\n      !refusedByHiddenAi(queryClient, n) &&\n      !refusedByDialog(n, true) &&\n      !(needsUpstream && refusedByLens(queryClient, target));\n";
 
 /** `anchor`'s `stillValid,` line passed through a ternary that can drop it. */
 const ternary = (anchor, cond) =>
@@ -686,8 +700,8 @@ const MUTANTS = {
     ),
     "the claim above the arms that never open a repo": (s) =>
       once(
-        '  onClose();\n  if (t?.type === "automation-result") {\n',
-        `${DOCK_CLAIM}    onClose();\n  if (t?.type === "automation-result") {\n`,
+        '  onClose();\n  if (t.type === "automation-result") {\n',
+        `${DOCK_CLAIM}    onClose();\n  if (t.type === "automation-result") {\n`,
       )(once(DOCK_CLAIM, "")(s)),
     "superseded no longer reads the claim": once(
       "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    !claimed();\n",
@@ -697,9 +711,11 @@ const MUTANTS = {
       "      gen === clickGen &&\n",
       "      gen === clickGen &&\n      claimed() &&\n",
     ),
-    "no superseded check after the resolve": once(
-      "    }\n    if (superseded()) return;\n    if (refused?.()) return;\n    if (!target) {",
-      "    }\n    if (refused?.()) return;\n    if (!target) {",
+    // The last await is the new-tab add's; the check ahead of the notices is
+    // not the one the navigators need.
+    "no superseded check after the last await": once(
+      "    }\n    if (superseded()) return;\n    if (!tabReady) return;\n    // The checks above",
+      "    }\n    if (!tabReady) return;\n    // The checks above",
     ),
     "an await just before openPr without a re-check": once(
       "    openPr({\n",
@@ -712,6 +728,38 @@ const MUTANTS = {
     "stillValid without the generation": once(
       "      gen === clickGen &&\n",
       "",
+    ),
+    "stillValid without the epoch": once(
+      NOTIFICATION_VALID,
+      NOTIFICATION_VALID.replace(
+        "      useUiStore.getState().interactionEpoch === epochAtRequest &&\n",
+        () => "",
+      ),
+    ),
+    "stillValid without the hidden-AI refusal": once(
+      NOTIFICATION_VALID,
+      NOTIFICATION_VALID.replace(
+        "      !refusedByHiddenAi(queryClient, n) &&\n",
+        () => "",
+      ),
+    ),
+    "stillValid without the dialog refusal": once(
+      NOTIFICATION_VALID,
+      NOTIFICATION_VALID.replace(
+        "      !refusedByDialog(n, true) &&\n",
+        () => "",
+      ),
+    ),
+    "stillValid asking for dialogs as at the click": once(
+      NOTIFICATION_VALID,
+      NOTIFICATION_VALID.replace("(n, true)", () => "(n)"),
+    ),
+    "stillValid without the upstream lens": once(
+      NOTIFICATION_VALID,
+      NOTIFICATION_VALID.replace(
+        " &&\n      !(needsUpstream && refusedByLens(queryClient, target));",
+        () => ";",
+      ),
     ),
     "openNotification renamed": once(
       "export function openNotification(",

@@ -20,7 +20,7 @@ import { ActivityDock } from "@/features/activity/ActivityDock";
 import { openAutomationResult } from "@/lib/automations/results";
 import { pathIsDir, validateRepo } from "@/lib/git/api";
 import { remotesOptions } from "@/lib/git/queries";
-import { repoIdentity } from "@/lib/git/repo-identity";
+import { repoIdentity, repoIdentityUnmemoized } from "@/lib/git/repo-identity";
 import type { RepoInfo } from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
 import { applyRepoLens, cachedRepoLens } from "@/lib/repo-lens/queries";
@@ -45,6 +45,7 @@ import { unmockedCommands } from "./setup";
 // cases flip it and answer repoIdentity (mocked below) themselves.
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitRemotes: vi.fn(async () => ["origin", "upstream"]),
   pathIsDir: vi.fn(async () => false),
   validateRepo: vi.fn(),
 }));
@@ -53,6 +54,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: vi.fn(async (path: string) => path),
+  repoIdentityUnmemoized: vi.fn(),
 }));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -126,6 +128,10 @@ beforeEach(() => {
   );
   vi.mocked(pathIsDir).mockImplementation(async () => false);
   vi.mocked(repoIdentity).mockImplementation(async (path: string) => path);
+  // Git agrees with the memo unless a case says otherwise.
+  vi.mocked(repoIdentityUnmemoized)
+    .mockReset()
+    .mockImplementation((path: string) => repoIdentity(path));
   vi.mocked(openAutomationResult).mockReset();
   vi.mocked(applyRepoLens).mockClear();
 });
@@ -405,6 +411,28 @@ describe("a stamped row opens its stored folder only as that repository", () => 
     info.mockRestore();
   });
 
+  it("leaves a repo on screen that another repository took over for the main checkout", async () => {
+    const stamp = "C:/main/.git";
+    const row = await stampedRow(stamp);
+    const wt = "C:/wt/beta";
+    act(() => st().openRepo({ root: wt, name: "beta" }));
+    // The one on screen is its own root and the memo still answers the stamp for
+    // it, but git names another repository there now.
+    vi.mocked(validateRepo).mockImplementation(async (path: string) => {
+      if (path === OTHER) throw new Error("not a directory");
+      return { root: path, name: path.split("/").pop() } as RepoInfo;
+    });
+    vi.mocked(repoIdentity).mockImplementation(async () => stamp);
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(async (path) =>
+      path === wt ? "C:/someone/else/.git" : stamp,
+    );
+    fireEvent.click(row);
+    await waitFor(() =>
+      expect(st().selectedPr).toEqual({ kind: "remote", id: "7" }),
+    );
+    expect(st()).toMatchObject({ repoPath: "C:/main", repoName: "main" });
+  });
+
   it("keeps another live checkout of the repository on screen", async () => {
     const info = vi.spyOn(toast, "info");
     const row = await stampedRow();
@@ -435,6 +463,24 @@ describe("a stamped row opens its stored folder only as that repository", () => 
     expect(st().repoPath).toBe(wt);
     expect(info).not.toHaveBeenCalled();
     info.mockRestore();
+  });
+
+  it("lands at the enclosing repository, not the plain folder of it on screen", async () => {
+    const stamp = "C:/main/.git";
+    const row = await stampedRow(stamp);
+    // The stored folder is gone; the one on screen lost its own git metadata and
+    // is a folder of the stamped repository now, which is what git answers there.
+    act(() => st().openRepo({ root: "C:/main/sub", name: "sub" }));
+    vi.mocked(validateRepo).mockImplementation(async (path: string) => {
+      if (path === OTHER) throw new Error("not a directory");
+      return { root: "C:/main", name: "main" } as RepoInfo;
+    });
+    vi.mocked(repoIdentity).mockImplementation(async () => stamp);
+    fireEvent.click(row);
+    await waitFor(() =>
+      expect(st().selectedPr).toEqual({ kind: "remote", id: "7" }),
+    );
+    expect(st()).toMatchObject({ repoPath: "C:/main", repoName: "main" });
   });
 
   it("lands a stale nested repository at the enclosing main checkout", async () => {

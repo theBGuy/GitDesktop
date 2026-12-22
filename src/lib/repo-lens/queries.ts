@@ -6,6 +6,7 @@ import {
 import { useCallback } from "react";
 import {
   forgeAwaitingFirstAnswer,
+  forgeStatusOptions,
   remotesOptions,
   useForgeStatus,
   useRemotes,
@@ -51,6 +52,12 @@ const lensReadSettled = (q: { isPending: boolean; isFetching: boolean }) =>
 const offersUpstream = (remotes: readonly string[] | undefined) =>
   Boolean(remotes?.includes("upstream"));
 
+/** The forge half of the gate. Signed out, the status still names a github.com
+ *  repo, but resolving the parent needs `gh repo view`, so the upstream lens can't
+ *  be offered. */
+const forgeOffersUpstream = (forge: ForgeStatus | undefined) =>
+  forge?.provider === "github" && Boolean(forge.authenticated);
+
 /** The gate and lens from the three reads' data, shared by {@link useLensState} and
  *  {@link cachedRepoLens} so the two can't drift. A read with no data counts as
  *  failing its gate input, so a cold cache yields "origin". */
@@ -59,12 +66,7 @@ export function lensFromReads(
   remotes: readonly string[] | undefined,
   raw: RemoteLens | undefined,
 ): { gate: boolean; lens: RemoteLens } {
-  // Signed out, the status still names a github.com repo, but resolving the
-  // parent needs `gh repo view`, so the upstream lens can't be offered.
-  const gate =
-    forge?.provider === "github" &&
-    Boolean(forge.authenticated) &&
-    offersUpstream(remotes);
+  const gate = forgeOffersUpstream(forge) && offersUpstream(remotes);
   return { gate, lens: gate && raw === "upstream" ? "upstream" : "origin" };
 }
 
@@ -119,10 +121,66 @@ export function cachedLensGone(
 }
 
 /** A remotes list that has answered without `upstream`: the one predicate behind
- *  {@link cachedLensGone} and {@link useUpstreamRemoteGone}, so the imperative and
- *  the subscribed reads can't drift. No data is not evidence. */
+ *  {@link cachedLensGone}, {@link upstreamLensGap} and
+ *  {@link useUpstreamRemoteGone}, so the imperative and the subscribed reads can't
+ *  drift. No data is not evidence. */
 const upstreamGoneFrom = (remotes: readonly string[] | undefined) =>
   remotes !== undefined && !offersUpstream(remotes);
+
+/** Brings the caches {@link upstreamLensGap} reads up to date for a landing under
+ *  the upstream lens. The remotes are always re-read, since one can have been removed
+ *  since the cached list; the forge status only when the cached one is missing or
+ *  shuts the gate, so a click into a repository in use waits for no network. Rejects
+ *  when a read the gap still depends on fails. */
+export async function refreshUpstreamLens(
+  queryClient: QueryClient,
+  repo: string,
+): Promise<void> {
+  const options = forgeStatusOptions(repo);
+  const forge = forgeOffersUpstream(queryClient.getQueryData(options.queryKey))
+    ? undefined
+    : queryClient.fetchQuery({ ...options, staleTime: 0 });
+  // Claimed now: the remotes can fail, or settle the gap, ahead of it. A status that
+  // failed with nothing loaded is dropped unless a view observes it, since
+  // `retryOnMount: false` would show the next visit this outage without asking.
+  forge?.catch(() =>
+    queryClient.removeQueries({
+      queryKey: options.queryKey,
+      exact: true,
+      predicate: (query) =>
+        query.state.data === undefined && query.getObserversCount() === 0,
+    }),
+  );
+  const remotes = await queryClient.fetchQuery({
+    ...remotesOptions(repo),
+    staleTime: 0,
+  });
+  if (!upstreamGoneFrom(remotes)) await forge;
+}
+
+/** Why {@link upstreamLensGap} says the upstream lens won't hold. "unread" is a cache
+ *  with no answer. "unconfirmed" is a status that shuts the gate without saying why:
+ *  a null provider is any repository lookup that didn't answer, never proof of
+ *  another host, and a signed-out one can be a failed check. */
+export type UpstreamLensGap =
+  "noRemote" | "notGitHub" | "rateLimited" | "unconfirmed" | "unread";
+
+/** What keeps `repo`'s view from resolving a lens of "upstream" now, or null when it
+ *  would: the gate {@link useRepoLens} applies, over the same caches. Without it the
+ *  view reads the number on the fork, which is another pull request. */
+export function upstreamLensGap(
+  queryClient: QueryClient,
+  repo: string,
+): UpstreamLensGap | null {
+  const [forge, remotes] = cachedLensInputs(queryClient, repo);
+  if (lensFromReads(forge, remotes, "upstream").lens === "upstream")
+    return null;
+  if (upstreamGoneFrom(remotes)) return "noRemote";
+  if (forge === undefined || remotes === undefined) return "unread";
+  if (forge.provider !== null && forge.provider !== "github")
+    return "notGitHub";
+  return forge.probeError === "rateLimited" ? "rateLimited" : "unconfirmed";
+}
 
 /** The subscribed twin of {@link cachedLensGone}'s remotes half: true once `repo`'s
  *  remotes list has answered without an `upstream` remote. Re-renders when the list
