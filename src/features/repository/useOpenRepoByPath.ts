@@ -146,7 +146,7 @@ registerRepoShellWarmup((root) => {
  * instead. Clone, create, and Explore's clone open their own result through
  * {@link openFinishedRepo}: they note the open order at the press and claim at
  * their completion, unless a newer open was requested in between or another
- * dialog is open; either one stops the switch up to the moment it is made.
+ * dialog is open; either one stops the switch until it is requested.
  */
 export function useOpenRecordedRepo() {
   const openRepo = useUiStore((s) => s.openRepo);
@@ -200,8 +200,8 @@ export function useOpenRecordedRepo() {
  * it or change the repository under it. `noNewerOpen` is a
  * {@link repoOpenOrderWatermark} taken before the caller's first await;
  * `ownDialogUp` answers whether the dialog this run was started from is on screen
- * now. Both dialog checks run again right before the switch, since a dialog can
- * open during the recents write and the warm-up.
+ * now. Both dialog checks run again when the switch is requested, since a dialog
+ * can open during the recents write and the warm-up.
  * Resolves whether the switch was requested.
  */
 export async function openFinishedRepo(

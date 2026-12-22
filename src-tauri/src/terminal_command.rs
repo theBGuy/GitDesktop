@@ -187,7 +187,7 @@ mod platform {
     use crate::launch_args::{read_record, Record, RECORD_FILE};
     use crate::mcp_launcher::{copy_lock, ensure_under, marker_for, marker_path, sweep_strays};
     use crate::path_launcher::platform::{
-        broadcast_env_change, edit_path_value, norm, path_with_dir_added, read_path_value,
+        broadcast_env_change, edit_path_value, norm, path_with_dir_added, read_path_value, unquoted,
     };
     use std::sync::MutexGuard;
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
@@ -463,7 +463,7 @@ mod platform {
             .flat_map(|value| {
                 expanded(value)
                     .split(';')
-                    .map(|entry| PathBuf::from(entry.trim().trim_matches('"')))
+                    .map(|entry| PathBuf::from(unquoted(entry)))
                     .collect::<Vec<_>>()
             })
             .filter(|dir| dir.is_absolute())
@@ -620,7 +620,7 @@ mod platform {
                 return Ok(TerminalCommandStatus {
                     state: TerminalCommandState::Packaged,
                     target: PACKAGED.to_owned(),
-                    on_path: Some(true),
+                    on_path: None,
                     shadowed_by: None,
                     warning: None,
                     note: None,
@@ -1195,6 +1195,15 @@ mod windows_tests {
         assert_eq!(
             seen("", &format!("\"{debug}\";{ours}")),
             (Some(true), hit(&debug, "gitdesktop.exe"))
+        );
+        // Neither half of an entry with a semicolon inside its quotes is a folder.
+        assert_eq!(
+            seen("", &format!("\"{ours};archive\";{debug}")),
+            (Some(false), hit(&debug, "gitdesktop.exe"))
+        );
+        assert_eq!(
+            seen("", &format!("\"none;{debug}\";{ours}")),
+            (Some(true), None)
         );
     }
 

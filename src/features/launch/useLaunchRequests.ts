@@ -42,8 +42,9 @@ function claimWaiting(): LaunchRequest | null {
 }
 
 /** Opens the folder unless a newer open or a navigation retires it (silently), or
- *  a dialog is open when it would switch: one can open while the folder validates
- *  and warms up, and the switch would close it or change the repository under it. */
+ *  a dialog is open when it requests the switch: one can open while the folder
+ *  validates and warms up, and the switch would close it or change the repository
+ *  under it. */
 async function openFromTerminal(
   openByPath: ReturnType<typeof useOpenRepoByPath>,
   path: string,
@@ -56,7 +57,7 @@ async function openFromTerminal(
   await openByPath(path, "terminal", stillCurrent, {
     onApplied: (opened) => announceApp(`Opened ${opened.name}.`),
   });
-  
+  if (refused) toast.info(DIALOG_OPEN_REFUSAL);
 }
 
 /**

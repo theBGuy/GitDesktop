@@ -1559,8 +1559,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   that opens its own result (Clone, Create, Explore's Clone) ends through
   `openFinishedRepo` (useOpenRepoByPath.ts) with a `repoOpenOrderWatermark`
   taken before its first await and `ownDialogUp`, a live read, so a newer
-  open, or any other dialog open by the time it switches, keeps the screen and
-  the result is recorded with a toast that offers Open.
+  open, or any other dialog open when it requests the switch, keeps the screen
+  and the result is recorded with a toast that offers Open.
 - **Repository tabs** — the kept list lives in `src/lib/repo-tabs/store.ts`
   (`repo-tabs.json`): one ordered list keyed by repository identity, each
   entry naming the main checkout. Every mutation is a pure change, applied to

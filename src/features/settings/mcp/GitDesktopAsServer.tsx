@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { copyText } from "@/lib/clipboard";
+import { presentError } from "@/lib/error-summary";
 import {
   mcpGlobalInstall,
   mcpGlobalRemove,
@@ -64,6 +65,8 @@ function tierLabel(installedFlags: string[]): string {
   return parts.length ? parts.join(" + ") : "read-only";
 }
 
+const PATH_STATUS_KEY = ["path-launcher-status"];
+
 /** Bottom-of-section disclosure: the inverse of the rest of this panel. Instead of consuming
  *  MCP servers, expose GitDesktop's own git/forge tools to external clients, which run the
  *  managed `gitdesktop-mcp` launcher as a stdio server. Read-only by default; four opt-in
@@ -112,8 +115,12 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
   // The command-line launcher: is `gitdesktop-mcp` on PATH, and did we put it there? Only
   // fetched while the disclosure is open (it reads the registry / $PATH).
   const queryClient = useQueryClient();
-  const { data: launcher, isLoading: launcherLoading } = useQuery({
-    queryKey: ["path-launcher-status"],
+  const {
+    data: launcher,
+    isLoading: launcherLoading,
+    error: launcherStatusError,
+  } = useQuery({
+    queryKey: PATH_STATUS_KEY,
     queryFn: pathLauncherStatus,
     enabled: open,
     // Local reads must not park on react-query's default "online" mode offline;
@@ -459,7 +466,9 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
     setPathBusy(true);
     try {
       const next = await action();
-      queryClient.setQueryData<PathLauncherStatus>(["path-launcher-status"], {
+      // A status read that began before the write must not land over its result.
+      await queryClient.cancelQueries({ queryKey: PATH_STATUS_KEY });
+      queryClient.setQueryData<PathLauncherStatus>(PATH_STATUS_KEY, {
         ...next,
         note: null,
       });
@@ -732,6 +741,12 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
                 </Button>
               )}
             </div>
+            {launcherStatusError !== null && (
+              <p className="text-xs text-destructive wrap-anywhere">
+                Couldn't check the command-line launcher.{" "}
+                {presentError(launcherStatusError).summary}
+              </p>
+            )}
             {!launcherLoading &&
               (launcher?.onPath ? (
                 <p className="flex items-center gap-1.5 text-xs text-success">

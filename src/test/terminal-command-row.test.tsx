@@ -47,10 +47,12 @@ vi.mock("sonner", async (importOriginal) => ({
   toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }),
 }));
 
+// Each status is one terminal_command.rs can send. Windows keeps the command in a
+// folder of its own; elsewhere it is a link, and only a link can meet another file.
 const ABSENT: TerminalCommandStatus = {
   state: "absent",
-  target: "C:\\Users\\Zoë Q\\bin\\",
-  onPath: null,
+  target: "C:\\Users\\Zoë Q\\AppData\\Local\\com.thebguy.gitdesktop\\cli",
+  onPath: false,
   shadowedBy: null,
   warning: null,
   note: null,
@@ -59,6 +61,44 @@ const MANAGED: TerminalCommandStatus = {
   ...ABSENT,
   state: "managed",
   onPath: true,
+};
+const LINK = "/home/me/.local/bin/gitdesktop";
+const LINK_OFF_PATH: TerminalCommandStatus = {
+  ...MANAGED,
+  target: LINK,
+  onPath: false,
+  warning:
+    "/home/me/.local/bin isn't on your PATH. Add it to your shell profile to use gitdesktop.",
+};
+const LINK_TAKEN: TerminalCommandStatus = {
+  ...ABSENT,
+  target: LINK,
+  onPath: true,
+  warning: `${LINK} already exists and GitDesktop didn't add it. Rename or delete it, then add the command to use this copy.`,
+};
+const PACKAGED: TerminalCommandStatus = {
+  ...ABSENT,
+  state: "packaged",
+  target: "/usr/bin/gitdesktop",
+  onPath: null,
+};
+const unavailable = (warning: string): TerminalCommandStatus => ({
+  ...ABSENT,
+  state: "unavailable",
+  target: "",
+  onPath: null,
+  warning,
+});
+const LOST_APP =
+  "The command has lost track of GitDesktop. Remove it and add it again.";
+// An install and a remove always answer with a note, a status read never does.
+const ADDED: TerminalCommandStatus = {
+  ...MANAGED,
+  note: "Added. Open a new terminal and run gitdesktop open.",
+};
+const REMOVED: TerminalCommandStatus = {
+  ...ABSENT,
+  note: "Removed the gitdesktop command.",
 };
 const ADD_LINE =
   "Adds a command for your terminal: gitdesktop open opens the repository in the current folder, and gitdesktop clone with an address clones one.";
@@ -77,8 +117,8 @@ let client: QueryClient;
 
 beforeEach(() => {
   read.mockReset().mockResolvedValue(ABSENT);
-  install.mockReset().mockResolvedValue(MANAGED);
-  remove.mockReset().mockResolvedValue(ABSENT);
+  install.mockReset().mockResolvedValue(ADDED);
+  remove.mockReset().mockResolvedValue(REMOVED);
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.error).mockClear();
   scrollIntoView.mockClear();
@@ -143,22 +183,15 @@ describe("the row's states", () => {
   });
 
   it.each([
-    { onPath: true, warning: null, line: ON_PATH },
-    {
-      onPath: true,
-      warning: "The command has lost track of GitDesktop.",
-      line: INSTALLED,
-    },
-    {
-      onPath: false,
-      warning: "~/.local/bin isn't on your PATH.",
-      line: INSTALLED,
-    },
-    { onPath: null, warning: null, line: INSTALLED },
+    { status: MANAGED, line: ON_PATH },
+    { status: { ...MANAGED, warning: LOST_APP }, line: INSTALLED },
+    { status: LINK_OFF_PATH, line: INSTALLED },
+    { status: { ...MANAGED, onPath: null }, line: INSTALLED },
   ])(
-    "managed claims the PATH only when all is well: onPath $onPath, warning $warning",
-    async ({ onPath, warning, line }) => {
-      await mountWith({ ...MANAGED, onPath, warning });
+    "managed claims the PATH only when all is well: onPath $status.onPath, warning $status.warning",
+    async ({ status, line }) => {
+      const { warning } = status;
+      await mountWith(status);
       expect(lines().textContent).toBe(USAGE_LINE + line + (warning ?? ""));
       // One icon at most: the check, or the one beside the warning.
       expect(lines().querySelectorAll("svg")).toHaveLength(
@@ -170,35 +203,39 @@ describe("the row's states", () => {
   );
 
   it("packaged has the usage line and no button", async () => {
-    await mountWith({ ...MANAGED, state: "packaged" });
+    await mountWith(PACKAGED);
     expect(lines().textContent).toBe(
       `${USAGE_LINE}Comes with your Linux package`,
     );
     expect(buttons()).toEqual([]);
   });
 
-  it.each([
-    {
-      warning: "This is a development build.",
-      line: "This is a development build.",
-    },
-    { warning: null, line: "This build can't add the terminal command." },
-  ])("unavailable says why once: $line", async ({ warning, line }) => {
-    await mountWith({ ...ABSENT, state: "unavailable", warning });
-    expect(lines().textContent).toBe(line);
+  it("unavailable says why once", async () => {
+    const why = "This is a development build, so it can't install the command.";
+    await mountWith(unavailable(why));
+    expect(lines().textContent).toBe(why);
     expect(buttons()).toEqual([]);
   });
 
   it.each([
-    { status: ABSENT, label: "Add to PATH", copy: ADD_LINE },
+    {
+      status: LINK_TAKEN,
+      path: "/opt/other tools/gitdesktop",
+      label: "Add to PATH",
+      copy: ADD_LINE,
+    },
     // Its folder is on PATH, yet a new terminal finds the other one first.
-    { status: MANAGED, label: "Remove", copy: USAGE_LINE + INSTALLED },
+    {
+      status: { ...MANAGED, warning: LOST_APP },
+      path: "C:\\other tools\\gitdesktop.exe",
+      label: "Remove",
+      copy: USAGE_LINE + INSTALLED,
+    },
   ])(
     "names the command that shadows ours beside $label",
-    async ({ status, label, copy }) => {
-      const path = "/opt/other tools/gitdesktop";
-      const warning = "PATH is very long.";
-      await mountWith({ ...status, shadowedBy: path, warning });
+    async ({ status, path, label, copy }) => {
+      const warning = status.warning ?? "";
+      await mountWith({ ...status, shadowedBy: path });
       const text = lines().textContent ?? "";
       expect(text.startsWith(copy + SHADOWED)).toBe(true);
       expect(text.endsWith(path + warning)).toBe(true);
@@ -211,7 +248,7 @@ describe("the row's states", () => {
   );
 
   it("a command that shadows ours takes back the PATH claim on its own", async () => {
-    const path = "/opt/other tools/gitdesktop";
+    const path = "C:\\other tools\\gitdesktop.exe";
     await mountWith({ ...MANAGED, shadowedBy: path });
     expect(screen.queryByText(ON_PATH)).toBeNull();
     const text = lines().textContent ?? "";
@@ -219,12 +256,11 @@ describe("the row's states", () => {
   });
 
   it("reopened, says it is checking only over an installed command off the PATH", async () => {
-    const offPath = { ...MANAGED, onPath: false, warning: "It isn't on PATH." };
     for (const { status, checking } of [
-      { status: offPath, checking: true },
+      { status: LINK_OFF_PATH, checking: true },
       { status: MANAGED, checking: false },
       { status: { ...MANAGED, onPath: null }, checking: false },
-      { status: { ...ABSENT, onPath: false }, checking: false },
+      { status: ABSENT, checking: false },
     ]) {
       const first = await mountWith(status);
       const [text, shown] = [lines().textContent, buttons()];
@@ -249,12 +285,13 @@ describe("the row's states", () => {
   });
 
   it("prints a warning under an absent command", async () => {
-    await mountWith({ ...ABSENT, warning: "PATH is very long." });
-    expect(lines().textContent).toBe(`${ADD_LINE}PATH is very long.`);
-    expectWarningIcon("PATH is very long.");
+    const warning = LINK_TAKEN.warning ?? "";
+    await mountWith(LINK_TAKEN);
+    expect(lines().textContent).toBe(ADD_LINE + warning);
+    expectWarningIcon(warning);
   });
 
-  it.each([ABSENT, MANAGED, { ...MANAGED, state: "packaged" as const }])(
+  it.each([ABSENT, MANAGED, PACKAGED])(
     "sets the words to type apart from the sentence: $state",
     async (status) => {
       await mountWith(status);
@@ -316,18 +353,19 @@ describe("Add and Remove", () => {
     await user.click(busy);
     expect(install).toHaveBeenCalledTimes(1);
 
-    const note = "Added. Open a new terminal to use it.";
-    await act(async () => adding.land({ ...MANAGED, note }));
+    await act(async () => adding.land(ADDED));
     expect(await screen.findByText(ON_PATH)).toBeInTheDocument();
     expect(button(/Remove/)).toHaveFocus();
-    expect(vi.mocked(toast.success).mock.calls).toEqual([[note]]);
+    expect(vi.mocked(toast.success).mock.calls).toEqual([[ADDED.note]]);
     expect(client.getQueryData(["terminal-command-status"])).toEqual(MANAGED);
 
     await user.click(button(/Remove/));
     expect(await screen.findByText(/^Adds a command/)).toBeInTheDocument();
     expect(button(/Add to PATH/)).toHaveFocus();
-    // No note, no toast.
-    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(toast.success).mock.calls).toEqual([
+      [ADDED.note],
+      [REMOVED.note],
+    ]);
   });
 
   it("an Enter still held after Add doesn't press Remove", async () => {
@@ -349,10 +387,12 @@ describe("Add and Remove", () => {
 
   it("a removal that leaves no button lands focus on the row", async () => {
     const user = userEvent.setup();
-    remove.mockResolvedValue({ ...MANAGED, state: "packaged" });
+    // A copy without the command's file can remove it but not add it again.
+    const why = "This copy of GitDesktop doesn't include the terminal command.";
+    remove.mockResolvedValue({ ...unavailable(why), note: REMOVED.note });
     await mountWith(MANAGED);
     await user.click(button(/Remove/));
-    await screen.findByText("Comes with your Linux package");
+    await screen.findByText(why);
     await waitFor(() => expect(buttons()).toEqual([]));
     expect(group()).toHaveFocus();
   });
@@ -390,7 +430,7 @@ describe("Add and Remove", () => {
     await user.click(button(/Add to PATH/));
     expect(install).toHaveBeenCalledTimes(2);
     expect(screen.queryByText(/^Couldn't add/)).toBeNull();
-    await act(async () => adding.land(MANAGED));
+    await act(async () => adding.land(ADDED));
     expect(await screen.findByText(ON_PATH)).toBeInTheDocument();
   });
 
@@ -426,7 +466,8 @@ describe("Add and Remove", () => {
       ]);
       // Back on the row, a second press is possible.
       await mountWith(from);
-      expect(button(label)).toBeEnabled();
+      await user.click(button(label));
+      expect(action).toHaveBeenCalledTimes(2);
     },
   );
 
@@ -452,9 +493,10 @@ describe("Add and Remove", () => {
     await act(async () => early.land(ABSENT));
     await waitFor(() => expect(client.isFetching()).toBe(0));
     expect(screen.getByText(line)).toBeInTheDocument();
-    expect(button(/Add to PATH/)).toBeEnabled();
     // Its path may be long and unbroken.
     expect(lines()).toHaveClass("wrap-anywhere");
+    await user.click(button(/Add/));
+    expect(install).toHaveBeenCalledTimes(2);
   });
 
   it("a failed Remove's line goes when a newer status arrives", async () => {

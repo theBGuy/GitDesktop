@@ -103,8 +103,8 @@ packages already include the command. *Set up the terminal command* in the comma
 palette goes straight to the setting.
 
 GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
-another repository in the meantime, or a dialog is open, you stay there, and a message
-offers to open the new one.
+another repository in the meantime, or another dialog is open, you stay there, and a
+message offers to open the new one.
 
 ## Finding your way around
 
@@ -440,7 +440,7 @@ and **last-updated** time, plus a **README preview** (loaded when you open the r
 From here:
 
 - **Clone** — pick a folder to clone into; GitDesktop opens the repo once it finishes, or
-  offers to open it if you've opened another repository since or have a dialog open.
+  offers to open it if you've opened another repository since or have another dialog open.
 - **Fork** — create a fork of the repository. On **GitHub** and **GitLab** it lands
   under your own account; on **Bitbucket** the host picks the destination workspace.
   The fork is created in the background, and you'll be told how it went even if you've

@@ -2314,7 +2314,7 @@ test("OpenSSH's post-quantum notice never hides the refusal after it", () => {
 });
 
 test("a clone's filter progress never hides the download that failed", () => {
-  // git 2.51 with git-lfs 3.7: the meter's CR joins git-lfs's first line to it.
+  // git 2.51 with git-lfs: the meter's CR joins git-lfs's first line to it.
   const reason =
     "Error downloading object: model.bin (4cbbd9b): Smudge error: Error downloading model.bin";
   const tail = [

@@ -88,7 +88,6 @@ pub(crate) mod platform {
     use super::*;
     use std::sync::Mutex;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ};
-    use winreg::types::FromRegValue;
     use winreg::{RegKey, RegValue};
 
     /// The directory we put on PATH: the managed MCP launcher's bin dir when
@@ -119,16 +118,20 @@ pub(crate) mod platform {
         (norm(&old) != norm(new_dir)).then_some(old)
     }
 
-    /// Normalize a PATH entry for case-insensitive comparison (Windows paths are
-    /// case-insensitive; a trailing separator is not significant). Only a pair of quotes
-    /// comes off: a lone one belongs to half of an entry with a `;` inside its quotes.
-    pub(crate) fn norm(p: &str) -> String {
-        let entry = p.trim();
-        let unquoted = entry
+    /// The folder a PATH `entry` names, without the quotes around it. Only a pair comes
+    /// off: a lone one belongs to half of an entry with a `;` inside its quotes.
+    pub(crate) fn unquoted(entry: &str) -> &str {
+        let entry = entry.trim();
+        entry
             .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'));
-        unquoted
+            .and_then(|rest| rest.strip_suffix('"'))
             .unwrap_or(entry)
+    }
+
+    /// Normalize a PATH entry for case-insensitive comparison (Windows paths are
+    /// case-insensitive; a trailing separator is not significant).
+    pub(crate) fn norm(p: &str) -> String {
+        unquoted(p)
             .trim_end_matches(['\\', '/'])
             .to_ascii_lowercase()
     }
@@ -177,19 +180,20 @@ pub(crate) mod platform {
 
     /// Read the PATH raw value from an opened Environment key, with its registry
     /// type so a write can preserve `REG_EXPAND_SZ` (keeping `%VAR%` entries
-    /// expandable). A missing value reads as empty + `REG_EXPAND_SZ`. Any other type is
-    /// refused: `winreg` reads a `REG_MULTI_SZ` as text too, and writing that back damages
-    /// it. Takes the key as a param so tests can round-trip a scratch key.
+    /// expandable). A missing value reads as empty + `REG_EXPAND_SZ`. A value whose text
+    /// or type `write_path_value` couldn't keep is refused. Takes the key as a param so
+    /// tests can round-trip a scratch key.
     pub(crate) fn read_path_value(env: &RegKey) -> AppResult<(String, winreg::enums::RegType)> {
         match env.get_raw_value("Path") {
             Ok(raw) => {
-                let text = if matches!(raw.vtype, REG_SZ | REG_EXPAND_SZ) {
-                    String::from_reg_value(&raw)
-                } else {
-                    Err(std::io::Error::other("it isn't stored as text"))
+                let text = match raw.vtype {
+                    REG_SZ | REG_EXPAND_SZ => exact_text(&raw.bytes),
+                    _ => None,
                 };
-                let text = text.map_err(|e| {
-                    AppError::Command(format!("reading PATH from the registry: {e}"))
+                let text = text.ok_or_else(|| {
+                    AppError::Command(
+                        "reading PATH from the registry: it isn't stored as text".into(),
+                    )
                 })?;
                 Ok((text, raw.vtype))
             }
@@ -198,6 +202,24 @@ pub(crate) mod platform {
             }
             Err(e) => Err(AppError::Io(e)),
         }
+    }
+
+    /// `bytes` as UTF-16LE text without its trailing NULs, or `None` where they aren't
+    /// valid UTF-16 (`winreg`'s own reader replaces what it can't decode) or the text
+    /// holds a NUL, behind which no program would read an added folder.
+    fn exact_text(bytes: &[u8]) -> Option<String> {
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        if !rest.is_empty() {
+            return None;
+        }
+        let mut units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+        while units.last() == Some(&0) {
+            units.pop();
+        }
+        if units.contains(&0) {
+            return None;
+        }
+        String::from_utf16(&units).ok()
     }
 
     /// Write the PATH value back to an opened Environment key, preserving the
@@ -568,25 +590,42 @@ use platform::{install_impl, remove_impl, status_impl};
 
 #[cfg(test)]
 mod tests {
-    use crate::source_scan::{first_failing, flips, fn_text, respell_first_callee, Scan};
+    use crate::source_scan::{
+        first_failing, flips, fn_text, open_text, prepended, respell_first_callee, spliced, Kind,
+        Scan,
+    };
 
     /// A command needs a live app to run, so the source is what is pinned.
     #[test]
     fn every_command_works_off_the_ui_thread() {
         let body = |name| fn_text("path_launcher.rs", include_str!("path_launcher.rs"), name);
-        for (name, callee) in [
-            ("path_launcher_status", "in_background"),
-            ("path_launcher_install", "in_background"),
-            ("path_launcher_remove", "in_background"),
-            ("in_background", "spawn_blocking"),
+        for (name, callee, work) in [
+            ("path_launcher_status", "in_background", "status_impl"),
+            ("path_launcher_install", "in_background", "install_impl"),
+            ("path_launcher_remove", "in_background", "remove_impl"),
+            ("in_background", "spawn_blocking", "work"),
         ] {
             let text = body(name);
             let scan = Scan::body(name, &text);
-            let check =
-                |scan: &Scan| first_failing(&[(scan.calls(callee).len() == 1, "hands over")]);
+            let check = |scan: &Scan| {
+                let over = scan.calls(callee);
+                let handed = over.first().and_then(|call| call.arg(0));
+                let unrun = handed.is_some_and(|handed| {
+                    let runs = scan.calls(work);
+                    let inside = runs.within(&handed).len();
+                    let closure = handed.kind() == Kind::Closure && inside > 0;
+                    (handed.is(work) || closure) && inside == runs.len()
+                });
+                first_failing(&[(over.len() == 1, "hands over"), (unrun, "the work unrun")])
+            };
             assert_eq!(check(&scan), Ok(()), "{name}");
             let without = respell_first_callee(name, &text, callee, "other");
             flips(&check, &scan, &without, name, "hands over");
+            let early = prepended(name, &text, &format!("let r = {work}();"));
+            flips(&check, &scan, &early, name, "the work unrun");
+            let handed = scan.calls(callee).expect_one().arg(0).unwrap().at();
+            let result = spliced(&open_text(&scan), handed, "move || r");
+            flips(&check, &scan, &result, name, "the work unrun");
         }
     }
 }
@@ -670,7 +709,8 @@ mod windows_registry_tests {
         edit_path_value, path_with_dir_added, read_path_value, write_path_value,
     };
     use winreg::enums::{
-        HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ,
+        RegType, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_EXPAND_SZ, REG_MULTI_SZ,
+        REG_SZ,
     };
     use winreg::{RegKey, RegValue};
 
@@ -682,24 +722,55 @@ mod windows_registry_tests {
         let (key, _) = hkcu
             .create_subkey_with_flags(SCRATCH, KEY_READ | KEY_WRITE)
             .unwrap();
-        let bytes: Vec<u8> = "C:\\One\0C:\\Two\0\0"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        for vtype in [REG_MULTI_SZ, REG_BINARY] {
+        let set = |bytes: &[u8], vtype: &RegType| {
             let value = RegValue {
-                bytes: bytes.clone().into(),
+                bytes: bytes.into(),
                 vtype: vtype.clone(),
             };
             key.set_raw_value("Path", &value).unwrap();
+        };
+        let utf16 = |text: &str| -> Vec<u8> {
+            let units = text.encode_utf16();
+            units.flat_map(u16::to_le_bytes).collect()
+        };
+        let list = utf16("C:\\One\0C:\\Two\0\0");
+        // Half of a surrogate pair, and half of a character at the end.
+        let unpaired = [utf16("C:\\"), vec![0x00, 0xd8], utf16("x\0")].concat();
+        let odd = [utf16("C:\\One"), vec![b'x']].concat();
+        for (bytes, vtype) in [
+            (&list, REG_MULTI_SZ),
+            (&list, REG_BINARY),
+            (&list, REG_SZ),
+            (&list, REG_EXPAND_SZ),
+            (&unpaired, REG_SZ),
+            (&unpaired, REG_EXPAND_SZ),
+            (&odd, REG_SZ),
+            (&odd, REG_EXPAND_SZ),
+        ] {
+            set(bytes, &vtype);
+            // An odd count reads back with its last byte cleared.
+            let stored = key.get_raw_value("Path").unwrap();
+            assert_eq!((stored.bytes.len(), &stored.vtype), (bytes.len(), &vtype));
             let refused = edit_path_value(&key, |now| format!("{now};C:\\Three"));
             assert_eq!(
                 refused.unwrap_err().to_string(),
                 "reading PATH from the registry: it isn't stored as text",
-                "{vtype:?}"
+                "{vtype:?} {bytes:?}"
             );
             let left = key.get_raw_value("Path").unwrap();
-            assert_eq!((left.bytes.as_ref(), left.vtype), (&bytes[..], vtype));
+            assert_eq!((left.bytes, left.vtype), (stored.bytes, vtype));
+        }
+        // However it ends, text is text.
+        for (stored, text) in [
+            ("C:\\caf\u{e9} \u{1f600}", "C:\\caf\u{e9} \u{1f600}"),
+            ("C:\\One\0", "C:\\One"),
+            ("C:\\One\0\0\0", "C:\\One"),
+            ("", ""),
+            ("\0", ""),
+        ] {
+            set(&utf16(stored), &REG_SZ);
+            let read = read_path_value(&key).unwrap();
+            assert_eq!(read, (text.to_owned(), REG_SZ), "{stored:?}");
         }
         hkcu.delete_subkey_all(SCRATCH).unwrap();
     }

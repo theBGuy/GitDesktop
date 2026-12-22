@@ -118,6 +118,12 @@ function expectHeld() {
     expect(button).toHaveAccessibleDescription("Cloning the repository…");
   }
 }
+/** `toBeEnabled` reads only the native attribute, which a reasoned hold leaves
+ *  off. */
+function expectFree(button: HTMLElement) {
+  expect(button).toBeEnabled();
+  expect(button).not.toHaveAttribute("aria-disabled");
+}
 /** The one open so far was for `info`, with nothing in the way of its switch.
  *  One only recorded passes a check that fails. */
 function expectOpens(info: RepoInfo) {
@@ -179,7 +185,7 @@ describe("a prefilled opening", () => {
     expect(
       screen.getByRole("checkbox", { name: "Clone submodules" }),
     ).not.toBeChecked();
-    expect(cloneButton()).toBeEnabled();
+    expectFree(cloneButton());
     expect(address()).toHaveAccessibleDescription(HINT);
     expect(h.cloneRepo).not.toHaveBeenCalled();
     expect(h.forgeClone).not.toHaveBeenCalled();
@@ -255,12 +261,11 @@ it("a clone that fails can be tried again with its text kept", async () => {
   failing.resolve(new Error("no such repository"));
   await flush();
   expect(toast.error).toHaveBeenCalledTimes(1);
-  expect(cloneButton()).toBeEnabled();
-  expect(cloneButton()).not.toHaveAttribute("aria-disabled");
+  expectFree(cloneButton());
   expect(focused(), "after the failure").toBe(cloneButton());
   const heldEnter = { key: "Enter", repeat: true };
   expect(fireEvent.keyDown(cloneButton(), heldEnter)).toBe(false);
-  expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  expectFree(screen.getByRole("button", { name: "Cancel" }));
   expect(address()).toHaveValue(HTTPS.source);
   expect(localPath()).toHaveValue(HTTPS.parentDir);
   expect(h.openRecorded).not.toHaveBeenCalled();
@@ -310,7 +315,7 @@ describe("a clone that outlives its dialog", () => {
     const { view, running } = await cloneThenClose();
     view.rerender(tree(true, HTTPS));
     await flush();
-    expect(cloneButton()).toBeEnabled();
+    expectFree(cloneButton());
 
     running.resolve("C:\\a\\first");
     await flush();
@@ -322,7 +327,7 @@ describe("a clone that outlives its dialog", () => {
     expect(onOpenChange).not.toHaveBeenCalled();
     expect(address()).toHaveValue(HTTPS.source);
     expect(localPath()).toHaveValue(HTTPS.parentDir);
-    expect(cloneButton()).toBeEnabled();
+    expectFree(cloneButton());
 
     expect(vi.mocked(toast.success).mock.calls).toEqual([
       [

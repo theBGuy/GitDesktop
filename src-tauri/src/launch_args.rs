@@ -196,16 +196,22 @@ fn is_a_process_serial_number(option: &[u8]) -> bool {
     })
 }
 
+/// `source` as the clone form will submit it: JavaScript's `trim` also takes a byte-order
+/// mark off. U+0085, which only Rust counts as whitespace, is refused as a control character.
+fn as_submitted(source: &str) -> &str {
+    source.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
 fn read_address(source: &OsStr) -> Launch {
     let Some(source) = source.to_str() else {
         return usage(NOT_AN_ADDRESS);
     };
-    if source.trim().is_empty() {
+    if as_submitted(source).is_empty() {
         return usage(CLONE_USAGE);
     }
     // Git would read a leading dash as an option, also behind the spaces a text field
     // trims away.
-    if source.trim_start().starts_with('-') || source.chars().any(char::is_control) {
+    if as_submitted(source).starts_with('-') || source.chars().any(char::is_control) {
         return usage(NOT_AN_ADDRESS);
     }
     Launch::Clone {
@@ -240,8 +246,9 @@ pub fn resolve(parsed: &Parsed, caller_dir: Option<&Path>) -> Result<Resolved, S
             let terminal_dir = unicode(base)?;
             let source = mended(source);
             // Windows' `C:repo` depends on a current folder, and git would read it from
-            // the folder being cloned into, which the user can still change.
-            if !base.join(&source).is_absolute() {
+            // the folder being cloned into, which the user can still change. Trimmed only
+            // here, as the clone form will: a local folder's name can start with a space.
+            if !base.join(as_submitted(&source)).is_absolute() {
                 return Err(NO_BASE.to_owned());
             }
             let source = match local_source(base, &source, Path::try_exists) {
@@ -581,10 +588,13 @@ mod tests {
             (&["clone"], usage(CLONE_USAGE)),
             (&["clone", ""], usage(CLONE_USAGE)),
             (&["clone", "  "], usage(CLONE_USAGE)),
+            (&["clone", "\u{feff}"], usage(CLONE_USAGE)),
             (&["clone", "o/r", "dir"], usage(CLONE_USAGE)),
             (&["clone", "-"], usage(NOT_AN_ADDRESS)),
             (&["clone", "--", "--upload-pack=x"], usage(NOT_AN_ADDRESS)),
             (&["clone", " --upload-pack=x"], usage(NOT_AN_ADDRESS)),
+            (&["clone", "\u{feff}-x"], usage(NOT_AN_ADDRESS)),
+            (&["clone", "\u{85}C:src"], usage(NOT_AN_ADDRESS)),
             (&["clone", "https://x/\u{1b}[2J"], usage(NOT_AN_ADDRESS)),
             (&["clone", "o/r\n"], usage(NOT_AN_ADDRESS)),
         ] {
@@ -780,6 +790,25 @@ mod tests {
                 );
             }
         }
+        for source in [
+            format!(" {drive}src"),
+            format!("\u{a0}{drive}none "),
+            format!("\u{feff}{drive}src"),
+        ] {
+            assert_eq!(
+                resolve_words(&["clone", &source], Some(&own)),
+                Err(NO_BASE.to_owned()),
+                "{source:?}"
+            );
+        }
+        let full = format!(r" {drive}\repo");
+        assert_eq!(
+            resolve_words(&["clone", &full], Some(&own)),
+            Ok(Resolved::Clone {
+                source: full.clone(),
+                terminal_dir: text(&own),
+            })
+        );
     }
 
     #[cfg(windows)]
@@ -865,7 +894,7 @@ mod tests {
     #[test]
     fn a_clone_source_in_the_terminals_folder_leaves_as_a_full_path() {
         let dir = temp();
-        for name in ["lib", "owner/name", "owner/bare.git"] {
+        for name in ["lib", " led", "owner/name", "owner/bare.git"] {
             std::fs::create_dir_all(dir.path().join(name)).unwrap();
         }
         std::fs::write(dir.path().join("owner/packed.bundle"), "").unwrap();
@@ -886,6 +915,7 @@ mod tests {
         for source in [
             "lib",
             "./lib",
+            " led",
             &via_parent,
             ".",
             "owner/name",
