@@ -2191,6 +2191,9 @@ export function Markdown({
           "[&_details]:my-2.5 [&_summary]:cursor-pointer [&_summary]:py-1 [&_summary]:font-medium [&_summary]:select-none",
           // Inline badges (compatibility score) and embedded previews (QR codes)
           "[&_img]:my-1 [&_img]:inline-block [&_img]:max-w-full",
+          // A `width` attribute sets a real width on these, and a `nobr` never
+          // wraps: BODY_CLIP hides the drawing, not the scroll range it gives the pane.
+          "[&_canvas]:max-w-full [&_hr]:max-w-full [&_marquee]:max-w-full [&_table]:max-w-full [&_nobr]:whitespace-normal",
           // The zoom affordance for an image the viewer will open, keyed on the
           // attribute the marking effect sets. Authored here rather than added to
           // the element's own class list so it shares a layer with the rules

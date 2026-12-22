@@ -349,6 +349,21 @@ describe("what a body draws", () => {
     expect(classList).toContain("after:block");
     expect(classList).toContain("after:clear-both");
   });
+
+  it.each(["canvas", "hr", "marquee", "table"])(
+    "keeps a %s with a width of its own no wider than its place",
+    (tag) => {
+      const root = body(`<${tag} width="4000"></${tag}>`);
+      expect(root.querySelector(tag)?.getAttribute("width")).toBe("4000");
+      expect(root.classList).toContain(`[&_${tag}]:max-w-full`);
+    },
+  );
+
+  it("wraps a text that asks never to be wrapped", () => {
+    const root = body("<nobr>text</nobr>");
+    expect(root.querySelector("nobr")).not.toBeNull();
+    expect(root.classList).toContain("[&_nobr]:whitespace-normal");
+  });
 });
 
 describe("telling our tags from the body's", () => {

@@ -5012,10 +5012,13 @@ Bring your own model:
   GitDesktop runs opencode 1.x and 2.x (2.x from 2.2.0,
   tested with opencode 2.2.0 to 2.3.2), and an opencode it can't run is named, with the
   version it reports, in **Settings → AI**, the PR review panel, and **Settings → About**
-  before any run. Google Antigravity runs on Windows only in this release and needs agy
-  1.5.20 or newer; an older agy, or another operating system, is named in the same
-  places. Each Antigravity run draws on your weekly Antigravity quota, and its effort
-  comes from the model you pick (one whose name ends in low, medium, high or xhigh).
+  before any run. On Windows, opencode doesn't start while the repository's top folder
+  holds a program file named like a tool opencode uses, such as \`git.exe\`, and the
+  message names the file to remove or rename; a session in a container still starts.
+  Google Antigravity runs on Windows only in this release and needs agy 1.5.20 or newer;
+  an older agy, or another operating system, is named in the same places. Each
+  Antigravity run draws on your weekly Antigravity quota, and its effort comes from the
+  model you pick (one whose name ends in low, medium, high or xhigh).
 
 You can set **separate models** for generation (commit/PR messages) versus review. Toggle
 **Use a different model for security audits** under the review model to give audits their own
