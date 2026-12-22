@@ -367,7 +367,7 @@ pub async fn run_git_raw_input_bytes(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> AppResult<GitOutput> {
-    run_git_spawn(repo_path, args, input, &[], timeout).await
+    git_call(repo_path, args, input, &[], timeout).await
 }
 
 /// [`run_git_raw`] with extra environment pairs set on the git process, after the
@@ -380,7 +380,7 @@ pub(crate) async fn run_git_raw_env(
     envs: &[(&str, &str)],
     timeout: Duration,
 ) -> AppResult<GitOutput> {
-    run_git_spawn(repo_path, args, None, envs, timeout).await
+    git_call(repo_path, args, None, envs, timeout).await
 }
 
 /// [`run_git_raw_input`] with extra environment pairs, set after the runner's own.
@@ -391,7 +391,26 @@ pub(crate) async fn run_git_raw_input_env(
     envs: &[(&str, &str)],
     timeout: Duration,
 ) -> AppResult<GitOutput> {
-    run_git_spawn(repo_path, args, input.map(str::as_bytes), envs, timeout).await
+    git_call(repo_path, args, input.map(str::as_bytes), envs, timeout).await
+}
+
+/// Every public runner's one way to [`run_git_spawn`]. A call on a container session's
+/// folder, which is untrusted input to git, takes [`container_worktree`]'s hardened form;
+/// any other runs with the caller's own arguments and nothing added.
+///
+/// [`container_worktree`]: crate::git::container_worktree
+async fn git_call(
+    repo_path: Option<&str>,
+    args: &[&str],
+    input: Option<&[u8]>,
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> AppResult<GitOutput> {
+    match crate::git::container_worktree::container_call(repo_path, args, envs)? {
+        None => run_git_spawn(repo_path, args, input, envs, timeout).await,
+        // Boxed so an ordinary call's future doesn't carry the hardened one's size.
+        Some(call) => Box::pin(call.run(input, timeout)).await,
+    }
 }
 
 /// Test builds panic before spawning a `config --global` write that `TEST_GIT_ENV`
@@ -508,8 +527,9 @@ fn writes_global_config(args: &[&str], envs: &[(&str, &str)]) -> bool {
 }
 
 /// The one spawn path under every raw runner. An abandoned run (a timeout, a failed
-/// wait) kills git's whole process tree on both platforms (`TreeGuard`).
-async fn run_git_spawn(
+/// wait) kills git's whole process tree on both platforms (`TreeGuard`). Only [`git_call`]
+/// and the hardened calls it hands over spawn through this.
+pub(super) async fn run_git_spawn(
     repo_path: Option<&str>,
     args: &[&str],
     input: Option<&[u8]>,

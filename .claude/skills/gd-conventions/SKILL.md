@@ -3183,6 +3183,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   the Merge dialog's merge, its stash route and Update in place refuse without
   reading it. Exempt: fresh throwaway checkouts. A caller of an argv builder
   runs the guard itself (guard: check-rust-invariants check H, per function).
+- **A container session's folder is untrusted input to git:** a container start
+  gets its workspace mounts only from `agent_sandbox::prepare_workspace`, and
+  production git runs only through `git_call`'s wrappers in `git/runner.rs`,
+  which harden a session folder a container has used
+  (`git/container_worktree.rs`). The folder's git folder is found from the
+  repository's side and kept on record (`session_made` where the app makes or
+  resumes a session), never read from the folder's own `.git`. A git
+  subcommand newly used on session folders is measured against a nested
+  repository, with submodule recursion on in the settings, before it joins
+  that module's table (`rule_of`). The same module puts a session's `.git` back
+  before every `worktree prune`, which would otherwise drop the session's entry.
 - Test-side update-marker holders under the process-wide root override use
   branch names no other test uses (guard: check-rust-invariants check I for
   `UpdateMarker::create_for` calls in test modules, following one level of

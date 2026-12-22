@@ -2169,8 +2169,19 @@ fn capture_command(req: &CaptureRequest<'_>) -> Command {
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(cwd) = req.cwd {
-        cmd.current_dir(cwd);
+    // After the request's pairs, so none of them can undo it.
+    crate::repo_programs::skip_working_folder_lookup(cmd.as_std_mut());
+    // opencode's own lookup ignores that variable, so on Windows a command with no folder of
+    // its own starts beside its program, not in the app's folder, which can be a repository.
+    let beside = req.program.parent().filter(|dir| dir.is_absolute());
+    match req.cwd {
+        Some(cwd) => {
+            cmd.current_dir(cwd);
+        }
+        None if cfg!(windows) => {
+            beside.map(|dir| cmd.current_dir(dir));
+        }
+        None => {}
     }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -2263,6 +2274,15 @@ fn turn_cancel_fired(cancel: &Notify) -> bool {
     std::pin::pin!(cancel.notified()).enable()
 }
 
+/// Refuses a host start of opencode in `cwd` while a file there could run in place of one
+/// of the user's own programs (see `repo_programs`).
+fn refuse_repo_programs(cwd: &str) -> AppResult<()> {
+    match crate::repo_programs::opencode_refusal(Path::new(cwd)) {
+        Some(refusal) => Err(AppError::Command(refusal)),
+        None => Ok(()),
+    }
+}
+
 /// Bound on one host read-back; measured read-backs take 2 to 3 s.
 const OPENCODE2_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -2289,7 +2309,31 @@ enum ProbeAnswer {
     },
     /// The spawn itself failed; the text says why.
     Failed(String),
+    /// Not started, since the repository holds a program opencode would run; the text is
+    /// the whole message.
+    RepoProgram(String),
     Cancelled,
+}
+
+/// One host read-back of `plan`, never started while `refuse_repo_programs` would refuse
+/// the run in the same folder.
+async fn opencode2_host_probe(binary: &Path, mut plan: SpawnPlan, cancel: &Notify) -> ProbeAnswer {
+    if let Some(refusal) = crate::repo_programs::opencode_refusal(Path::new(&plan.cwd)) {
+        return ProbeAnswer::RepoProgram(refusal);
+    }
+    let pathext = crate::repo_programs::opencode_pathext(Path::new(&plan.cwd), &plan.env);
+    plan.env.extend(pathext);
+    let captured = capture_tree(CaptureRequest {
+        program: binary,
+        args: plan.args,
+        cwd: Some(plan.cwd.as_str()),
+        env: plan.env,
+        stdin: None,
+        timeout: OPENCODE2_PROBE_TIMEOUT,
+        cancel: Some(cancel),
+    })
+    .await;
+    opencode2_probe_answer(captured, OPENCODE2_PROBE_TIMEOUT)
 }
 
 /// A read-back capture as the lock protocol reads it; `timeout` is the bound it ran
@@ -2333,6 +2377,7 @@ enum LockRefusal {
         secs: u64,
     },
     ProbeFailed(String),
+    RepoProgram(String),
 }
 
 impl LockRefusal {
@@ -2356,6 +2401,7 @@ impl LockRefusal {
             Self::ProbeFailed(text) => {
                 format!("{lead} opencode's check command could not be started ({text}).")
             }
+            Self::RepoProgram(text) => text.clone(),
         }
     }
 }
@@ -2408,6 +2454,7 @@ where
                 }
                 ProbeAnswer::TimedOut { secs } => return Err(LockRefusal::ProbeTimedOut { secs }),
                 ProbeAnswer::Failed(text) => return Err(LockRefusal::ProbeFailed(text)),
+                ProbeAnswer::RepoProgram(text) => return Err(LockRefusal::RepoProgram(text)),
                 ProbeAnswer::Cancelled => return Ok(LockOutcome::Cancelled),
             };
             if attempt == 2 {
@@ -2967,6 +3014,8 @@ pub(crate) async fn run_capture_parts(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // It inherits the app's working folder, a repository when the app was started in one.
+    crate::repo_programs::skip_working_folder_lookup(cmd.as_std_mut());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.kill_on_drop(true);
@@ -6273,6 +6322,18 @@ async fn stream_agent(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // A container's opencode is a Linux program, which never looks in its working folder.
+    let host_opencode = kind == AgentKind::Opencode && container_kill.is_none();
+    // Both after `extra_env`, so no caller's pair can undo them.
+    if host_opencode {
+        cmd.envs(crate::repo_programs::opencode_pathext(
+            Path::new(cwd),
+            extra_env,
+        ));
+    }
+    if crate::repo_programs::holds_stand_in(Path::new(cwd), extra_env) {
+        crate::repo_programs::skip_working_folder_lookup(cmd.as_std_mut());
+    }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
@@ -6281,6 +6342,9 @@ async fn stream_agent(
     crate::proc_tree::TreeGuard::prepare(&mut cmd);
     cmd.kill_on_drop(true);
 
+    if host_opencode {
+        refuse_repo_programs(cwd)?;
+    }
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
             AppError::Command(format!("{} CLI not found.", kind.label()))
@@ -6986,6 +7050,8 @@ pub async fn agent_session(
                 kind.label()
             ))
         })?;
+        // Ahead of both arms: a refused turn writes nothing and starts no new conversation.
+        refuse_repo_programs(&worktree_path)?;
         match opencode_cli(&binary).await? {
             (crate::opencode2::Cli::V2(version), identity) => {
                 return Box::pin(opencode2_host_session(
@@ -7298,6 +7364,7 @@ pub async fn agent_session(
         else {
             return Ok(None);
         };
+        let workspace = crate::agent_sandbox::ready_workspace(&worktree_path).await?;
         // A container opencode turn always leaves here: the image gate admits only an
         // image labelled for opencode 2, so the opencode arms further down this branch are
         // never reached.
@@ -7313,6 +7380,7 @@ pub async fn agent_session(
                 &system_prompt,
                 stdin_text,
                 worktree_path,
+                workspace,
                 session_id,
                 resume,
                 read_only,
@@ -7381,7 +7449,7 @@ pub async fn agent_session(
         let args = crate::agent_sandbox::build_run_args(
             &runtime_name,
             agent_name,
-            &worktree_path,
+            &workspace,
             &home,
             &name,
             &image,
@@ -7534,18 +7602,8 @@ async fn opencode2_review(
                 Some(notify),
             )
         };
-        let plan = opencode2_compose(&inputs, variant, |plan: SpawnPlan| async move {
-            let captured = capture_tree(CaptureRequest {
-                program: binary,
-                args: plan.args,
-                cwd: Some(plan.cwd.as_str()),
-                env: plan.env,
-                stdin: None,
-                timeout: OPENCODE2_PROBE_TIMEOUT,
-                cancel: Some(notify),
-            })
-            .await;
-            opencode2_probe_answer(captured, OPENCODE2_PROBE_TIMEOUT)
+        let plan = opencode2_compose(&inputs, variant, |plan: SpawnPlan| {
+            opencode2_host_probe(binary, plan, notify)
         })
         .await
         .map_err(|refusal| AppError::Command(refusal.message()))?;
@@ -7670,18 +7728,8 @@ async fn opencode2_host_session(
             Some(notify),
         )
     };
-    let plan = opencode2_compose(&inputs, variant, |plan: SpawnPlan| async move {
-        let captured = capture_tree(CaptureRequest {
-            program: binary,
-            args: plan.args,
-            cwd: Some(plan.cwd.as_str()),
-            env: plan.env,
-            stdin: None,
-            timeout: OPENCODE2_PROBE_TIMEOUT,
-            cancel: Some(notify),
-        })
-        .await;
-        opencode2_probe_answer(captured, OPENCODE2_PROBE_TIMEOUT)
+    let plan = opencode2_compose(&inputs, variant, |plan: SpawnPlan| {
+        opencode2_host_probe(binary, plan, notify)
     })
     .await
     .map_err(|refusal| AppError::Command(refusal.message()))?;
@@ -7754,6 +7802,7 @@ async fn opencode2_container_session(
     system_prompt: &str,
     stdin_text: String,
     worktree_path: String,
+    workspace: crate::agent_sandbox::Workspace,
     session_id: String,
     resume: bool,
     read_only: bool,
@@ -7853,7 +7902,7 @@ async fn opencode2_container_session(
                     &runtime,
                     crate::agent_sandbox::auth_import_run_args(
                         &runtime_name,
-                        &worktree_path,
+                        &workspace,
                         &home,
                         &session_id,
                         &image,
@@ -7899,7 +7948,7 @@ async fn opencode2_container_session(
     };
     let runtime_bin: &Path = &runtime;
     let runtime_kind: &str = &runtime_name;
-    let worktree: &str = &worktree_path;
+    let mounted: &crate::agent_sandbox::Workspace = &workspace;
     let home_dir: &Path = &home;
     let image_tag: &str = &image;
     let probe_container: &str = &probe_name;
@@ -7923,7 +7972,7 @@ async fn opencode2_container_session(
         let probe_args = crate::agent_sandbox::build_run_args_full(
             runtime_kind,
             "opencode",
-            worktree,
+            mounted,
             home_dir,
             probe_container,
             image_tag,
@@ -7970,7 +8019,7 @@ async fn opencode2_container_session(
     let run_args = crate::agent_sandbox::build_run_args_full(
         &runtime_name,
         "opencode",
-        &worktree_path,
+        &workspace,
         &home,
         &name,
         &image,
@@ -12860,7 +12909,7 @@ opencode/x-preview-f-free
             let wrapped = crate::agent_sandbox::build_run_args(
                 "docker",
                 "claude",
-                "C:/wt",
+                &crate::agent_sandbox::Workspace::at("C:/wt"),
                 Path::new("C:/home"),
                 "gd-session",
                 "gd-image",
@@ -15239,7 +15288,7 @@ opencode/x-preview-f-free
             crate::agent_sandbox::build_run_args_full(
                 "docker",
                 "opencode",
-                "/worktree",
+                &crate::agent_sandbox::Workspace::at("/worktree"),
                 Path::new("/data/agent-home/s1/opencode"),
                 "gd-agent-s1",
                 "gitdesktop-agent:test",
@@ -20149,6 +20198,9 @@ opencode/x-preview-f-free
     }
 
     const CONTAINER_WAIT: &str = "letSome(_container_hold)=wait_for_session_container(&state,&session_id,&cancel.notify).awaitelse{returnOk(None);};";
+    /// Under the hold: a previous turn's container could change `.git` after the check.
+    const FOLDER_CHECK: &str =
+        "letworkspace=crate::agent_sandbox::ready_workspace(&worktree_path).await?;";
     const OPENCODE_CONTAINER_DISPATCH: &str =
         "ifkind==AgentKind::Opencode{returnBox::pin(opencode2_container_session(";
 
@@ -20167,6 +20219,8 @@ opencode/x-preview-f-free
         const ONE_HOLD: &str = "one `_container_hold` mention";
         const AFTER_PARENT: &str = "the wait after the `..` refusal";
         const BEFORE_DISPATCH: &str = "the wait ahead of the opencode dispatch";
+        const ONE_CHECK: &str = "one check of the session's folder";
+        const CHECK_HELD: &str = "the folder's check between the wait and the dispatch";
         let pinned = |b: &str| {
             let Some(at) = b.find(CONTAINER_WAIT) else {
                 return Err(WAIT.to_string());
@@ -20186,9 +20240,23 @@ opencode/x-preview-f-free
                 (b.matches("_container_hold").count() == 1, ONE_HOLD),
                 (parent < at, AFTER_PARENT),
                 (at < dispatch, BEFORE_DISPATCH),
+                (b.matches(FOLDER_CHECK).count() == 1, ONE_CHECK),
+                (
+                    b.find(FOLDER_CHECK)
+                        .is_some_and(|check| at < check && check < dispatch),
+                    CHECK_HELD,
+                ),
             ])
         };
         assert_eq!(pinned(&body), Ok(()), "{body}");
+        let checked_first = body.replacen(FOLDER_CHECK, "", 1).replacen(
+            CONTAINER_WAIT,
+            &format!("{FOLDER_CHECK}{CONTAINER_WAIT}"),
+            1,
+        );
+        fails_on(pinned(&checked_first), CHECK_HELD, &checked_first);
+        let unchecked = body.replacen(FOLDER_CHECK, "", 1);
+        fails_on(pinned(&unchecked), ONE_CHECK, &unchecked);
         let seed = "lethome=crate::agent_sandbox::seed_session_home(";
         let host = "letbinary=matchopencode_v1_binary";
         assert!(body.contains(seed) && body.contains(host));
@@ -21492,5 +21560,539 @@ mod login_shell_tests {
             .get(name)
             .copied();
         assert_eq!(kept, None, "the forget kept the miss");
+    }
+}
+
+/// Starts in a folder that may hold programs of its own: no agent may run one of them, and
+/// an ordinary repository's own scripts keep working.
+#[cfg(test)]
+mod repo_program_tests {
+    use super::*;
+    use crate::source_scan::{first_failing, flips, open_text, Kind, Scan};
+
+    #[cfg(windows)]
+    const LOOKUP_VAR: &str = "NoDefaultCurrentDirectoryInExePath";
+
+    #[cfg(windows)]
+    #[test]
+    fn a_capture_request_cannot_undo_the_lookup_variable() {
+        let cmd = capture_command(&CaptureRequest {
+            program: Path::new("inert"),
+            args: Vec::new(),
+            cwd: None,
+            env: vec![(LOOKUP_VAR, String::new())],
+            stdin: None,
+            timeout: Duration::from_secs(1),
+            cancel: None,
+        });
+        let value = cmd
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| key.eq_ignore_ascii_case(LOOKUP_VAR))
+            .and_then(|(_, value)| value);
+        assert_eq!(value, Some(std::ffi::OsStr::new("1")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_capture_without_a_folder_starts_beside_its_program() {
+        let folder_of = |program: &str, cwd: Option<&str>| {
+            let cmd = capture_command(&CaptureRequest {
+                program: Path::new(program),
+                args: Vec::new(),
+                cwd,
+                env: Vec::new(),
+                stdin: None,
+                timeout: Duration::from_secs(1),
+                cancel: None,
+            });
+            cmd.as_std().get_current_dir().map(Path::to_path_buf)
+        };
+        let own = Path::new("C:/tools/opencode");
+        let program = "C:/tools/opencode/opencode.exe";
+        assert_eq!(folder_of(program, None).as_deref(), Some(own));
+        let given = folder_of(program, Some("C:/repo"));
+        assert_eq!(given.as_deref(), Some(Path::new("C:/repo")));
+        assert_eq!(folder_of("sort", None), None);
+    }
+
+    const SKIP: &str = "    crate::repo_programs::skip_working_folder_lookup(cmd.as_std_mut());\n";
+
+    /// The app's own fixed commands inherit its working folder, which can be a repository.
+    #[test]
+    fn fixed_commands_take_the_lookup_variable_always() {
+        fn always(scan: &Scan) -> Result<(), String> {
+            let set = scan.reach("skip_working_folder_lookup");
+            let conditional = scan
+                .nodes()
+                .kind(Kind::If)
+                .iter()
+                .any(|outer| !set.within(&outer).is_empty());
+            first_failing(&[
+                (set.len() == 1, "sets the lookup variable once"),
+                (!conditional, "on every run"),
+                (
+                    scan.ordered(&[&scan.reach("sanitize_child_env"), &set]),
+                    "after the shared environment",
+                ),
+            ])
+        }
+        for (file, source, name) in [
+            ("agent.rs", include_str!("agent.rs"), "capture_command"),
+            ("agent.rs", include_str!("agent.rs"), "run_capture_parts"),
+            ("mcp.rs", include_str!("mcp.rs"), "run_client_cli"),
+        ] {
+            let scan = Scan::of_fn(file, source, name);
+            assert_eq!(always(&scan), Ok(()), "{name}");
+            let open = open_text(&scan);
+            assert_eq!(open.matches(SKIP).count(), 1, "{name}");
+            flips(
+                &always,
+                &scan,
+                &open.replace(SKIP, ""),
+                "the statement deleted",
+                "sets the lookup variable once",
+            );
+            flips(
+                &always,
+                &scan,
+                &open.replace(SKIP, &format!("    if cfg!(test) {{\n    {SKIP}    }}\n")),
+                "the statement under a condition",
+                "on every run",
+            );
+        }
+    }
+
+    /// One refusal, ahead of both major versions' arms and of everything a turn writes or
+    /// tells before its start.
+    #[test]
+    fn a_host_session_is_refused_before_anything_is_written_or_told() {
+        fn refused_first(scan: &Scan) -> Result<(), String> {
+            let refusal = scan.calls("refuse_repo_programs");
+            let first = |later: &crate::source_scan::Nodes| scan.ordered(&[&refusal, later]);
+            let writes = scan
+                .nodes()
+                .filter(|node| node.kind() == Kind::Call && node.name().starts_with("write_"));
+            first_failing(&[
+                (refusal.len() == 1, "refuses once"),
+                (first(&scan.calls("opencode_cli")), "before the version"),
+                (
+                    first(&scan.calls("opencode2_host_session")),
+                    "before the 2.x arm",
+                ),
+                (
+                    first(&scan.paths("NOTICE_SESSION_RESET")),
+                    "before the notes",
+                ),
+                (first(&writes), "before the settings files"),
+            ])
+        }
+        let source = include_str!("agent.rs");
+        let scan = Scan::of_fn("agent.rs", source, "agent_session");
+        assert_eq!(refused_first(&scan), Ok(()));
+        let open = open_text(&scan);
+        let refusal = "        refuse_repo_programs(&worktree_path)?;\n";
+        assert_eq!(open.matches(refusal).count(), 1);
+        let without = open.replace(refusal, "");
+        flips(
+            &refused_first,
+            &scan,
+            &without,
+            "the refusal deleted",
+            "refuses once",
+        );
+        let note = "    if opencode_v1_restart {\n";
+        assert_eq!(without.matches(note).count(), 1);
+        flips(
+            &refused_first,
+            &scan,
+            &without.replace(note, &format!("{refusal}{note}")),
+            "the refusal after the arms",
+            "before the version",
+        );
+    }
+
+    #[test]
+    fn a_refused_read_back_shows_the_refusal_alone() {
+        let text = "opencode wasn't started".to_string();
+        assert_eq!(LockRefusal::RepoProgram(text.clone()).message(), text);
+    }
+
+    /// The lock protocol hands the refusal on as it is, after one read-back.
+    #[tokio::test]
+    async fn the_lock_protocol_hands_a_read_backs_refusal_on_unchanged() {
+        for pin in [
+            crate::opencode2::Pin::DiffOnly,
+            crate::opencode2::Pin::ReadOnly,
+            crate::opencode2::Pin::Research,
+        ] {
+            let mut probes = 0;
+            let refused = opencode2_lock(
+                pin,
+                &[],
+                None,
+                crate::opencode2::MatchCase::Insensitive,
+                false,
+                |_| {
+                    probes += 1;
+                    async { ProbeAnswer::RepoProgram("the sentence".to_string()) }
+                },
+            )
+            .await
+            .expect_err("no lock without a read-back");
+            assert_eq!(refused.message(), "the sentence");
+            assert_eq!(probes, 1);
+        }
+    }
+
+    /// Whether this is the test `name`'s process of its own, without the lookup variable: a
+    /// shell that has it (Claude Code's tools set it) would hide whether the app set it.
+    /// Elsewhere it runs the test in such a process and answers false.
+    #[cfg(windows)]
+    fn in_its_own_process(name: &str) -> bool {
+        const MARKER: &str = "GD_TEST_REPO_PROGRAMS_CHILD";
+        const SENTINEL: &str = "repo programs test in its own process";
+        if std::env::var_os(MARKER).is_some() {
+            assert!(
+                std::env::var_os(LOOKUP_VAR).is_none(),
+                "the variable is set"
+            );
+            println!("{SENTINEL}");
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", &format!("agent::repo_program_tests::{name}")])
+            .args(["--test-threads=1", "--nocapture"])
+            .env(MARKER, "1")
+            .env_remove(LOOKUP_VAR)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the test on its own");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // libtest also exits 0 when its filter matches nothing.
+        assert!(
+            out.status.success() && stdout.contains(SENTINEL),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
+    #[cfg(windows)]
+    struct Nowhere;
+
+    #[cfg(windows)]
+    impl EventSink for Nowhere {
+        fn send(&self, _: ReviewEvent) {}
+    }
+
+    /// The PATHEXT every child of these tests is handed.
+    #[cfg(windows)]
+    const PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.PY";
+
+    /// How a tree's launcher is started.
+    #[cfg(windows)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Start {
+        Codex,
+        Opencode1,
+        Opencode2,
+        ReadBack,
+        Container,
+    }
+
+    /// A folder tree of inert batch files: `repo` (the working folder), `npm/tool.cmd` (a
+    /// launcher in npm's shape, with no `node.exe` beside it) and `own/node.cmd`, the
+    /// user's own node. A batch file that runs leaves `<name>-ran` in the tree's root, with
+    /// the lookup variable's value on one line and PATHEXT on the next.
+    #[cfg(windows)]
+    struct Tree(tempfile::TempDir);
+
+    #[cfg(windows)]
+    impl Tree {
+        fn new(repo: &[&str]) -> Self {
+            let tree = Self(tempfile::tempdir().expect("fixture tree"));
+            for folder in ["repo", "npm", "own"] {
+                std::fs::create_dir(tree.0.path().join(folder)).expect("fixture folder");
+            }
+            for file in repo {
+                std::fs::write(tree.0.path().join("repo").join(file), "inert").expect("a file");
+            }
+            tree.batch("own/node.cmd", "own-node", "");
+            tree.batch(
+                "npm/tool.cmd",
+                "launcher",
+                "@IF EXIST \"%~dp0node.exe\" (SET \"_prog=%~dp0node.exe\") ELSE (SET \"_prog=node\")\r\n@\"%_prog%\" \"%~dp0tool.js\" %*\r\n",
+            );
+            tree
+        }
+
+        fn batch(&self, at: &str, name: &str, then: &str) {
+            let mark = self.0.path().join(format!("{name}-ran"));
+            let mark = mark.display();
+            std::fs::write(
+                self.0.path().join(at),
+                format!(
+                    "@echo [%{LOOKUP_VAR}%]> \"{mark}\"\r\n@echo %PATHEXT%>> \"{mark}\"\r\n{then}"
+                ),
+            )
+            .expect("fixture batch file");
+        }
+
+        fn ran(&self, name: &str) -> bool {
+            self.0.path().join(format!("{name}-ran")).exists()
+        }
+
+        /// What the launcher ran with: whether the lookup variable was set, and PATHEXT.
+        fn launched_with(&self) -> (bool, String) {
+            let mark = self.0.path().join("launcher-ran");
+            let text = std::fs::read_to_string(mark).expect("the launcher ran");
+            let mut lines = text.lines().map(str::trim);
+            let set = match lines.next() {
+                Some("[1]") => true,
+                Some("[]") => false,
+                other => panic!("the variable reads {other:?}"),
+            };
+            (set, lines.next().expect("PATHEXT").to_string())
+        }
+
+        fn at(&self, folder: &str) -> String {
+            let path = self.0.path().join(folder);
+            path.to_str().expect("utf-8 temp dir").to_string()
+        }
+
+        fn launcher(&self) -> PathBuf {
+            self.0.path().join("npm").join("tool.cmd")
+        }
+
+        /// The user's own folder and the system's, so the machine's programs stay out.
+        fn path_var(&self) -> String {
+            let system = std::env::var("SystemRoot").expect("Windows sets SystemRoot");
+            format!("{};{system}\\System32", self.at("own"))
+        }
+
+        async fn start(&self, how: Start) -> Result<(), String> {
+            self.start_with(how, &[]).await
+        }
+
+        /// Starts the launcher with the caller's `pairs` after the tree's own. Its stream
+        /// holds no result, so only a refusal, which is the error here, says anything.
+        async fn start_with(
+            &self,
+            how: Start,
+            pairs: &[(&'static str, String)],
+        ) -> Result<(), String> {
+            let launcher = self.launcher();
+            let mut env = vec![("PATH", self.path_var()), ("PATHEXT", PATHEXT.to_string())];
+            env.extend_from_slice(pairs);
+            if how == Start::ReadBack {
+                let plan = SpawnPlan {
+                    args: vec!["debug".to_string()],
+                    cwd: self.at("repo"),
+                    env,
+                };
+                return match opencode2_host_probe(&launcher, plan, &Notify::new()).await {
+                    ProbeAnswer::RepoProgram(refusal) => Err(refusal),
+                    ProbeAnswer::Failed(error) => panic!("{error}"),
+                    _ => Ok(()),
+                };
+            }
+            let result = stream_agent(
+                Arc::new(Notify::new()),
+                if how == Start::Codex {
+                    AgentKind::Codex
+                } else {
+                    AgentKind::Opencode
+                },
+                &launcher,
+                vec!["run".to_string()],
+                String::new(),
+                &self.at("repo"),
+                Duration::from_secs(60),
+                "review",
+                false,
+                (how == Start::Container).then(|| (launcher.clone(), "gd-inert".to_string())),
+                true,
+                &env,
+                &Nowhere,
+                (how == Start::Opencode2).then(|| Opencode2Stream {
+                    parser: crate::opencode2::StreamParser::new(None),
+                    native: None,
+                }),
+                None,
+            )
+            .await;
+            match result {
+                Err(AppError::Command(text)) if text.starts_with("opencode wasn't") => Err(text),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn refusal(file: &str) -> String {
+        format!("opencode wasn't started: the files it would work on include {file}, which could run instead of your own program. Use another agent, or remove or rename that file on this branch.")
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_ordinary_repository_gets_its_environment_unchanged() {
+        if !in_its_own_process("an_ordinary_repository_gets_its_environment_unchanged") {
+            return;
+        }
+        for how in [
+            Start::Codex,
+            Start::Opencode1,
+            Start::Opencode2,
+            Start::Container,
+        ] {
+            let tree = Tree::new(&["gradlew.bat", "run.py", "make.bat"]);
+            tree.batch("repo/build.bat", "build", "@call helper.bat\r\n");
+            tree.batch("repo/helper.bat", "helper", "");
+            tree.batch("npm/tool.cmd", "launcher", "@call \"%CD%\\build.bat\"\r\n");
+            assert_eq!(tree.start(how).await, Ok(()), "{how:?}");
+            let want = (false, PATHEXT.to_string());
+            assert_eq!(tree.launched_with(), want, "{how:?}");
+            assert!(tree.ran("build"), "{how:?}");
+            assert!(
+                tree.ran("helper"),
+                "{how:?}: build.bat can't call helper.bat"
+            );
+        }
+        // The read-back is a fixed command, so it keeps the variable; PATHEXT stays whole.
+        let tree = Tree::new(&["build.bat", "run.py", "make.bat"]);
+        assert_eq!(tree.start(Start::ReadBack).await, Ok(()));
+        assert_eq!(tree.launched_with(), (true, PATHEXT.to_string()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_program_on_the_childs_path_switches_the_variable_on() {
+        if !in_its_own_process("a_program_on_the_childs_path_switches_the_variable_on") {
+            return;
+        }
+        let tree = Tree::new(&["make.bat"]);
+        std::fs::write(tree.0.path().join("own").join("make.exe"), "inert").expect("own make");
+        assert_eq!(tree.start(Start::Codex).await, Ok(()));
+        assert_eq!(tree.launched_with(), (true, PATHEXT.to_string()));
+
+        // The only make on PATH lies in the run's folder.
+        let tree = Tree::new(&["make.bat", "make.exe"]);
+        let path = format!("{};{}", tree.at("repo"), tree.path_var());
+        let pairs = [("Path", path)];
+        assert_eq!(tree.start_with(Start::Codex, &pairs).await, Ok(()));
+        assert_eq!(tree.launched_with(), (false, PATHEXT.to_string()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stand_in_switches_on_what_its_type_needs() {
+        if !in_its_own_process("a_stand_in_switches_on_what_its_type_needs") {
+            return;
+        }
+        let without = |kind: &str| PATHEXT.replace(&format!(";{kind}"), "");
+        for (file, opencodes) in [
+            ("Git.EXE", None),
+            ("pwsh.exe", None),
+            ("node.js", Some(without(".JS"))),
+            ("git.vbs", Some(without(".VBS"))),
+        ] {
+            let tree = Tree::new(&[file]);
+            assert_eq!(tree.start(Start::Codex).await, Ok(()), "{file}");
+            let want = (true, PATHEXT.to_string());
+            assert_eq!(tree.launched_with(), want, "Codex, {file}");
+
+            for how in [Start::Opencode1, Start::Opencode2, Start::ReadBack] {
+                let tree = Tree::new(&[file]);
+                // A caller's own pairs, in any spelling, undo neither.
+                let pairs = [
+                    ("PathExt", PATHEXT.to_string()),
+                    (LOOKUP_VAR, String::new()),
+                ];
+                let started = tree.start_with(how, &pairs).await;
+                match &opencodes {
+                    Some(pathext) => {
+                        assert_eq!(started, Ok(()), "{how:?}, {file}");
+                        let want = (true, pathext.clone());
+                        assert_eq!(tree.launched_with(), want, "{how:?}, {file}");
+                    }
+                    None => {
+                        assert_eq!(started, Err(refusal(file)), "{how:?}, {file}");
+                        assert!(!tree.ran("launcher"), "{how:?}, {file}: started");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_container_start_is_neither_refused_nor_given_another_pathext() {
+        let tree = Tree::new(&["git.exe"]);
+        assert_eq!(tree.start(Start::Container).await, Ok(()), "refused");
+        assert!(tree.ran("launcher"));
+
+        let tree = Tree::new(&["node.js", "git.vbs"]);
+        assert_eq!(tree.start(Start::Container).await, Ok(()));
+        let (_, pathext) = tree.launched_with();
+        assert_eq!(pathext, PATHEXT, "the container client's PATHEXT");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn look_alikes_do_not_stop_opencode() {
+        let tree = Tree::new(&["git-helper.exe", "gitignore.cmd"]);
+        std::fs::create_dir(tree.0.path().join("repo").join("git.exe")).expect("folder");
+        for how in [Start::Opencode1, Start::Opencode2, Start::ReadBack] {
+            assert_eq!(tree.start(how).await, Ok(()), "{how:?}");
+            std::fs::remove_file(tree.0.path().join("launcher-ran")).expect("the launcher ran");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_npm_launcher_runs_the_users_own_node() {
+        if !in_its_own_process("an_npm_launcher_runs_the_users_own_node") {
+            return;
+        }
+        // The fixture is live: started plainly, the launcher runs the planted file.
+        let plain = Tree::new(&[]);
+        plain.batch("repo/node.cmd", "planted", "");
+        let status = std::process::Command::new(plain.launcher())
+            .current_dir(plain.at("repo"))
+            .env("PATH", plain.path_var())
+            .status()
+            .expect("start the launcher");
+        assert!(status.success());
+        assert!(plain.ran("planted") && !plain.ran("own-node"));
+
+        let streamed = Tree::new(&[]);
+        streamed.batch("repo/node.cmd", "planted", "");
+        assert_eq!(streamed.start(Start::Codex).await, Ok(()));
+        assert!(
+            !streamed.ran("planted"),
+            "stream_agent: the planted one ran"
+        );
+        assert!(streamed.ran("own-node"), "stream_agent: no node ran");
+
+        let captured = Tree::new(&[]);
+        captured.batch("repo/node.cmd", "planted", "");
+        let cwd = captured.at("repo");
+        capture_tree(CaptureRequest {
+            program: &captured.launcher(),
+            args: Vec::new(),
+            cwd: Some(&cwd),
+            env: vec![("PATH", captured.path_var())],
+            stdin: None,
+            timeout: Duration::from_secs(60),
+            cancel: None,
+        })
+        .await
+        .expect("the capture starts");
+        assert!(
+            !captured.ran("planted"),
+            "capture_tree: the planted one ran"
+        );
+        assert!(captured.ran("own-node"), "capture_tree: no node ran");
     }
 }

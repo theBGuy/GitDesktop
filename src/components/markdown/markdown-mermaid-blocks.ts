@@ -4,9 +4,10 @@
  * carrying `MERMAID_SOURCE_ATTR`; this module swaps an accepted block for an
  * image of its drawing once one exists, and otherwise leaves it as parsed.
  *
- * The attribute authenticates nothing (a body's raw HTML keeps `data-*`), so a
- * placeholder is accepted only in its exact shape, its source is read as text,
- * and every later step keys on nodes this module created, never on an attribute.
+ * The sanitizer leaves the attribute on that renderer's fences alone, but a
+ * body's raw HTML can still wrap one, so a placeholder is accepted only in its
+ * exact shape, its source is read as text, and every later step keys on nodes
+ * this module created, never on an attribute.
  */
 import {
   type RefObject,
@@ -66,7 +67,7 @@ const NOTE_TEXT = "Diagram · couldn't be drawn";
 
 /** Ancestors that own every click or toggle beneath them, so a fence inside
  *  one stays code. */
-const REFUSING_ANCESTORS = new Set(["a", "summary", "button", "label"]);
+const REFUSING_ANCESTORS = new Set(["a", "summary"]);
 
 /** A fence's source when `pre` is exactly the parse side's placeholder, else
  *  null. Nothing is read from an attribute value. */
@@ -212,8 +213,7 @@ function markIfLoaded(inst: Instance, img: HTMLImageElement) {
     inst.markImage(img);
 }
 
-/** Diagram images this module created, for the body's image viewer. Never an
- *  attribute: a body's raw HTML can forge one. */
+/** Diagram images this module created, for the body's image viewer. */
 const diagramImages = new WeakSet<HTMLImageElement>();
 
 /** Whether `img` is a diagram image this module drew. */
@@ -337,7 +337,7 @@ function focusOn(el: Element | null): boolean {
 }
 
 /** The live block control `target` is or sits inside below `root`, with its
- *  block: a body's raw HTML can give a source's inner `code` a tab stop. */
+ *  block. */
 function controlAt(
   inst: Instance,
   target: EventTarget | null,
@@ -364,20 +364,15 @@ function controlOf(block: Block, el: Element | null): FocusControl {
 
 /** Where focus that `control` held goes once a mutation removed it, in order:
  *  a source to the block's current `pre` while that stands in the document as
- *  code, then to that `pre`'s first descendant carrying a `tabindex` attribute
- *  (a body's raw HTML can give the inner `code` the only tab stop; read without
- *  layout, so it can't see focusability any other way), a source or a diagram
- *  to the diagram while the image viewer's marks make it focusable, then the
- *  button. */
+ *  code, a source or a diagram to the diagram while the image viewer's marks
+ *  make it focusable, then the button. */
 function successors(block: Block, control: FocusControl): (Element | null)[] {
   const asCode = !block.shown || block.view === "source";
   const viewerImage = block.img?.hasAttribute("data-lightbox")
     ? block.img
     : null;
-  const sourceAsCode = control === "source" && asCode;
   return [
-    sourceAsCode ? block.pre : null,
-    sourceAsCode ? block.pre.querySelector("[tabindex]") : null,
+    control === "source" && asCode ? block.pre : null,
     control === "button" ? null : viewerImage,
     block.button,
   ];
@@ -437,7 +432,7 @@ function restorePre(
   const { element, pre } = block;
   if (!block.shown || element === null) return;
   // Read before the removal, which moves focus to the document first; resolved
-  // as `focusin` does, so focus on a source's inner `code` counts as the source.
+  // as `focusin` does.
   const active = document.activeElement;
   const focused = element.contains(active);
   const held = controlAt(inst, active, root)?.node ?? active;

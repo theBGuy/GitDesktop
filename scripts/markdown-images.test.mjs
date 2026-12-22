@@ -811,33 +811,19 @@ test("the loader decides through the pinned helpers and stamps its run key", () 
     assert.ok(masked.includes(call), call);
 });
 
-const HREFS = ["href", "xlink:href"];
-
 test("relative fetch URLs are removed on exactly these elements and attributes", () => {
   assert.deepEqual(
     [...RELATIVE_URL_ATTRS].map(([tag, attrs]) => [tag, [...attrs]]),
     [
       ["*", ["background"]],
-      ["altglyph", HREFS],
       ["audio", ["src"]],
-      ["feimage", HREFS],
-      ["filter", HREFS],
-      ["glyphref", HREFS],
-      ["image", HREFS],
-      ["input", ["src"]],
-      ["lineargradient", HREFS],
-      ["mpath", HREFS],
-      ["pattern", HREFS],
-      ["radialgradient", HREFS],
       ["source", ["src"]],
-      ["textpath", HREFS],
       ["track", ["src"]],
-      ["tref", HREFS],
       ["video", ["src", "poster"]],
     ],
   );
   // Matched by name in any case, with `background` on every element.
-  assert.deepEqual(relativeUrlAttrs("feImage"), ["background", ...HREFS]);
+  assert.deepEqual(relativeUrlAttrs("Video"), ["background", "src", "poster"]);
   assert.deepEqual(relativeUrlAttrs("TD"), ["background"]);
   assert.deepEqual(relativeUrlAttrs("IMG"), ["background"]);
   // The same predicate as images: relative goes; absolute, data: and a

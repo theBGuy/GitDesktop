@@ -4899,7 +4899,9 @@ the other agents' commands to the worktree. Optionally, run a session inside a
 **Docker or Podman container**, which confines the agent and its commands to the
 container; its built-in **terminal** ({{kbd:agent-toggle-terminal}}) runs *inside* the
 container too, where you choose which dev-server port(s) to publish before it starts.
-Set the default in **Settings → AI**.
+Once an agent has worked in a container session's folder, GitDesktop doesn't run your
+repository's Git hooks there, because the agent can edit hook files. Set the default in
+**Settings → AI**.
 
 **Antigravity runs on this computer only.** An Antigravity session can't use a container,
 and GitDesktop passes it no MCP servers yet. Antigravity's Plan and Research runs start
@@ -5029,10 +5031,13 @@ Bring your own model:
   GitDesktop runs opencode 1.x and 2.x (2.x from 2.2.0,
   tested with opencode 2.2.0 to 2.3.2), and an opencode it can't run is named, with the
   version it reports, in **Settings → AI**, the PR review panel, and **Settings → About**
-  before any run. Google Antigravity runs on Windows only in this release and needs agy
-  1.5.20 or newer; an older agy, or another operating system, is named in the same
-  places. Each Antigravity run draws on your weekly Antigravity quota, and its effort
-  comes from the model you pick (one whose name ends in low, medium, high or xhigh).
+  before any run. On Windows, opencode doesn't start while the repository's top folder
+  holds a program file named like a tool opencode uses, such as \`git.exe\`, and the
+  message names the file to remove or rename; a session in a container still starts.
+  Google Antigravity runs on Windows only in this release and needs agy 1.5.20 or newer;
+  an older agy, or another operating system, is named in the same places. Each
+  Antigravity run draws on your weekly Antigravity quota, and its effort comes from the
+  model you pick (one whose name ends in low, medium, high or xhigh).
 
 You can set **separate models** for generation (commit/PR messages) versus review. Toggle
 **Use a different model for security audits** under the review model to give audits their own

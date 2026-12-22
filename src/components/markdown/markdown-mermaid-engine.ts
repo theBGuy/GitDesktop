@@ -314,8 +314,7 @@ function loadMermaid(palette: MermaidPalette): Promise<Mermaid> {
   loading ??= import("mermaid").then((mod) => {
     const mermaid = mod.default;
     // Importing mermaid registers a window `load` listener that renders every
-    // `.mermaid` element in the page in place when both of these are on, and a
-    // body's raw HTML can carry that class.
+    // `.mermaid` element in the page in place when both of these are on.
     mermaid.startOnLoad = false;
     mermaid.initialize(mermaidSiteConfig(palette));
     sentKey = palette.key;
@@ -369,7 +368,7 @@ async function draw(
   palette: MermaidPalette,
 ): Promise<string> {
   // The architecture renderer draws into the first `#cy` in the document. Markdown
-  // bodies can never carry that id (their sanitizer drops it), so this covers the
+  // bodies can never carry that id (their sanitizer prefixes it), so this covers the
   // rest of the page, which is only stripped once: an element gaining the id
   // while mermaid awaits is outside it.
   const hidden = Array.from(document.querySelectorAll('[id="cy"]'));
