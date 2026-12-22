@@ -59,7 +59,6 @@ import {
 } from "@/lib/git/diff-split";
 import { useSessionFileDiff } from "@/lib/git/queries";
 import type { FileDiff } from "@/lib/git/types";
-import { folderName } from "@/lib/repo-tabs/list";
 import { useSetHideWhitespace } from "@/lib/settings/hide-whitespace";
 import { useSettings } from "@/lib/settings/queries";
 import { useContainerWidth } from "@/lib/use-container-width";
@@ -518,31 +517,22 @@ function createSegmentCleaner(folders: UserFolders) {
     });
 }
 
-/** `segments` as they are shown, unchanged unless `hideFolders`, and the folder names
- *  that paths of other checkouts then start with. */
+/** `segments` as they are shown, unchanged unless `hideFolders`. */
 function useShownSegments(
   segments: TranscriptSegment[],
   baseDir: string,
   hideFolders: boolean,
-): { shown: TranscriptSegment[]; otherCheckouts?: string[] } {
+): TranscriptSegment[] {
   // The folders become known late. A snapshot is read on every render, where the
   // React Compiler would cache a plain call, and as text it compares by value.
   const folders = useSyncExternalStore(subscribeOwnFolders, () =>
     hideFolders ? JSON.stringify(ownFolders(baseDir)) : "",
   );
-  const hidden = useMemo(() => {
-    if (!folders) return null;
-    const own: UserFolders = JSON.parse(folders);
-    return {
-      clean: createSegmentCleaner(own),
-      otherCheckouts: own.checkouts?.map(folderName),
-    };
-  }, [folders]);
-  if (!hidden) return { shown: segments };
-  return {
-    shown: hidden.clean(segments),
-    otherCheckouts: hidden.otherCheckouts,
-  };
+  const clean = useMemo(
+    () => (folders ? createSegmentCleaner(JSON.parse(folders)) : null),
+    [folders],
+  );
+  return clean ? clean(segments) : segments;
 }
 
 /**
@@ -582,11 +572,7 @@ export function AgentTranscript({
    *  drawn from an unchanged fence stays drawn. */
   streaming?: boolean;
 }) {
-  const { shown, otherCheckouts } = useShownSegments(
-    segments,
-    baseDir ?? "",
-    hideFolders,
-  );
+  const shown = useShownSegments(segments, baseDir ?? "", hideFolders);
   if (shown.length === 0) return null;
   return (
     <div className="flex flex-col gap-2">
@@ -598,7 +584,6 @@ export function AgentTranscript({
               key={i}
               text={seg.text}
               baseDir={baseDir ?? ""}
-              otherCheckouts={otherCheckouts}
               streaming={streaming}
             />
           ) : (

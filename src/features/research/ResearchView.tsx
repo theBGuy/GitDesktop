@@ -10,7 +10,6 @@ import {
 } from "@phosphor-icons/react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
-import { Markdown } from "@/components/markdown/markdown";
 import { PathText } from "@/components/path-text";
 import { SizedLabel } from "@/components/sized-label";
 import { Button } from "@/components/ui/button";
@@ -418,15 +417,17 @@ function ResearchHistoryTurnView({
       {turn.prompt && (
         <UserMessage text={turn.prompt} switchedTo={switchedTo} />
       )}
-      {turn.segments?.length ? (
+      {turn.segments?.length || turn.text ? (
         <AgentTranscript
-          segments={turn.segments}
+          segments={
+            turn.segments?.length
+              ? turn.segments
+              : [{ type: "text", text: turn.text }]
+          }
           baseDir={baseDir}
           fileLinks={false}
           hideFolders
         />
-      ) : turn.text ? (
-        <Markdown>{turn.text}</Markdown>
       ) : null}
     </div>
   );
@@ -622,17 +623,17 @@ function ResearchResult({ run }: { run: ResearchRun }) {
                 <WarningIcon className="mt-0.5 size-4 shrink-0" />
                 <span>{error}</span>
               </div>
-            ) : run.segments?.length ? (
+            ) : run.segments?.length || text ? (
               <AgentTranscript
-                segments={run.segments}
+                // A run saved without segments has only its prose.
+                segments={
+                  run.segments?.length ? run.segments : [{ type: "text", text }]
+                }
                 baseDir={run.repoPath}
                 fileLinks={false}
                 hideFolders
                 streaming={generating}
               />
-            ) : text ? (
-              // A run saved without segments has only its prose.
-              <Markdown streaming={generating}>{text}</Markdown>
             ) : (
               <p className="text-xs text-muted-foreground">Starting…</p>
             )}

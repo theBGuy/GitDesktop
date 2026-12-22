@@ -14,7 +14,7 @@ import {
   type TranscriptSegment,
 } from "@/lib/ai/agent";
 import { HOST_HOME_CLEANUP } from "@/lib/ai/agent-capabilities";
-import { createRunCleaner, ownFolders } from "@/lib/ai/own-folders";
+import { createRunCleaner, foldersKnown } from "@/lib/ai/own-folders";
 import {
   buildPlanPrompt,
   extractPlanDraft,
@@ -26,7 +26,6 @@ import { presentError } from "@/lib/error-summary";
 import { gitListTracked, readRepoInstructions } from "@/lib/git/api";
 import { emitNotification } from "@/lib/notifications/emit";
 import { norm } from "@/lib/repo-key";
-import { folderName } from "@/lib/repo-tabs/list";
 import { loadSettings } from "@/lib/settings/api";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { loadPersistedPlans, savePersistedPlans } from "./persistence";
@@ -251,10 +250,13 @@ export const usePlanStore = create<PlanState>((set, get) => {
         turnOwners.get(id) !== token || !cur || cur.sessionId !== run0.sessionId
       );
     };
-    const tracked = await gitListTracked(run0.repoPath).then(
-      (rows) => rows.map((row) => row.path),
-      () => [] as string[],
-    );
+    const [tracked] = await Promise.all([
+      gitListTracked(run0.repoPath).then(
+        (rows) => rows.map((row) => row.path),
+        () => [] as string[],
+      ),
+      foldersKnown(run0.repoPath),
+    ]);
     // Last await before the process starts: a turn stopped or replaced during it starts
     // nothing.
     if (superseded()) return;
@@ -440,11 +442,7 @@ export const usePlanStore = create<PlanState>((set, get) => {
       draft: {
         title,
         body,
-        unverified: validatePlanPaths(
-          body,
-          new Set(tracked),
-          ownFolders(run0.repoPath).checkouts?.map(folderName),
-        ),
+        unverified: validatePlanPaths(body, new Set(tracked)),
       },
     });
     notifyDone(false, /\[NEEDS\s+CLARIFICATION/i.test(body));

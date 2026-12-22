@@ -6,8 +6,10 @@ import {
   type AutomationEvent,
   triggerAutomations,
 } from "@/lib/automations/runner";
+import { repoIdentityStrict } from "@/lib/git/repo-identity";
 import { saveReview } from "@/lib/pulls/reviews-history";
 import { type Part, streamResult, text } from "./ai-stream-parts";
+import { holdHome, settled } from "./learn-home";
 
 const streamTextMock = vi.hoisted(() => vi.fn());
 /** The comments written to the local pull request. */
@@ -129,6 +131,7 @@ vi.mock("@/lib/analytics", () => ({ track: vi.fn() }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: async (p: string) => p,
+  repoIdentityStrict: vi.fn(async (p: string) => p),
 }));
 
 const streamOf = (parts: Part[]) =>
@@ -213,6 +216,37 @@ describe("automation review over an API provider", () => {
     await vi.waitFor(() => expect(saveReview).toHaveBeenCalledTimes(1));
     const [, saved] = vi.mocked(saveReview).mock.calls[0];
     expect(saved.text).toBe("See a:5 and `src/b.ts`.");
+  });
+
+  it("asks the model once the user's folders are known", async () => {
+    const home = await holdHome();
+    streamOf([
+      ...text("See C:/Users/jo/a.ts."),
+      { type: "finish", finishReason: "stop" },
+    ]);
+    const done = settle();
+    await settled();
+    expect(repoIdentityStrict).toHaveBeenCalledWith("/r");
+    expect(streamTextMock).not.toHaveBeenCalled();
+    await home.known("C:/Users/jo");
+    await done;
+    expect(add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ text: "See ~/a.ts." }),
+    );
+  });
+
+  it("runs as before when neither lookup answers", async () => {
+    const home = await holdHome();
+    vi.mocked(repoIdentityStrict).mockRejectedValueOnce(new Error("no git"));
+    streamOf([
+      ...text("Looks good."),
+      { type: "finish", finishReason: "stop" },
+    ]);
+    const done = settle();
+    await home.fail();
+    await done;
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(add).toHaveBeenCalledTimes(1);
   });
 
   it("blurs the toast's View before it opens the result", async () => {

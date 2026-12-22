@@ -173,7 +173,8 @@ function answer(random: () => number, shape: Shape): Answer {
   const ownPath = (): Piece => {
     const own = pick([home, home, project, project, checkout]);
     const [at, separator] = spell(own);
-    const short = own === home ? "~" : at.slice(-3);
+    const name = at.slice(-3);
+    const short = own === home ? "~" : own === checkout ? `.../${name}` : name;
     const marks = ["", ".", "_", "@", "$"].map((mark) => mark + id("t"));
     const starts = [...marks, `(${id("t")})`];
     const tail = [pick(starts), ...times(2, folder)].join(separator);
@@ -200,6 +201,14 @@ function answer(random: () => number, shape: Shape): Answer {
     const isInside = owned.some((path) => own.startsWith(`${path}/`));
     const stays = !shape.loose && !isInside;
     return pick([inside, inside, inside, alone, stays ? other : alone]);
+  };
+
+  /** A path in an own folder in that folder's form, any other as its last name. */
+  const shortOf = ({ base, names }: Target): string => {
+    const path = names.join("/");
+    if (base === home) return `~/${path}`;
+    if (base === checkout) return `.../web/${path}`;
+    return base === project ? path : (names.at(-1) ?? "");
   };
 
   const target = (bare: boolean): Target => {
@@ -266,13 +275,14 @@ function answer(random: () => number, shape: Shape): Answer {
   };
 
   const link = (): Piece => {
-    const { scheme, base, names, isFolder } = target(false);
+    const to = target(false);
+    const { scheme, base, names, isFolder } = to;
     const [line, , shown] = isFolder ? LINES[0] : pick(LINES);
     const isPlain = scheme === "" && isDrive(base) && maybe(0.5);
     const path = isPlain
       ? back(`${base}/${names.join("/")}`)
       : `${base}/${names.join("/")}`;
-    const name = names.at(-1) ?? "";
+    const name = shortOf(to);
     const spaced = names.findIndex((part) => part.includes(" "));
     const encoded = scheme !== "" && maybe(0.3);
     const url = scheme + (encoded ? encodeURI(path) : path) + line;
@@ -310,22 +320,22 @@ function answer(random: () => number, shape: Shape): Answer {
   };
 
   const bareUrl = (): Piece => {
-    const { scheme, base, names, isFolder } = target(true);
+    const to = target(true);
+    const { scheme, base, names, isFolder } = to;
     const [line, shown] = isFolder ? LINES[0] : pick(LINES);
     const path = `${base}/${names.join("/")}`;
+    const name = shortOf(to);
     if (maybe(0.2))
       return {
         text: scheme + encodeURI(path) + line,
-        cleaned: names.at(-1) + shown,
+        cleaned: name + shown,
       };
     // What stands after a space is no path any more, and neither is its line.
     const spaced = names.findIndex((part) => part.includes(" "));
+    const cut = owned.includes(base) ? name : names.slice(spaced).join("/");
     return {
       text: scheme + path + line,
-      cleaned:
-        spaced === -1
-          ? names.at(-1) + shown
-          : names.slice(spaced).join("/") + line,
+      cleaned: spaced === -1 ? name + shown : cut + line,
     };
   };
 
@@ -364,6 +374,12 @@ function answer(random: () => number, shape: Shape): Answer {
       () => row`“${ownPath()}”`,
       () => row`(${ownPath()})`,
       () => row`[${id("l")} ${ownPath()}](https://e.test/x)`,
+      () => row`[${id("l")}](docs/${id("w")}.md "${ownPath()}")`,
+      () => {
+        const label = id("l");
+        const link = `[${label}](C:/x/${id("d")}.ts)`;
+        return row`${{ text: link, cleaned: label }}${ownPath()}`;
+      },
       () => row`<b title="${ownPath()}">x</b>`,
       () => ({ text: `[](<${home}>)`, cleaned: "~" }),
     ])();

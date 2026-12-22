@@ -1,5 +1,5 @@
 import { homeDir } from "@tauri-apps/api/path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   type UserFolders,
   withoutLocalFileLinks,
@@ -159,7 +159,7 @@ describe("ownFolders", () => {
     expect(own.checkouts).toEqual(["C:/Work/shop"]);
     expect(
       withoutLocalFileLinks("D:/wt/a/x.ts C:\\Work\\shop\\x.ts", own),
-    ).toBe("x.ts shop\\x.ts");
+    ).toBe("x.ts .../shop\\x.ts");
   });
 
   it("lists a main checkout that the run works in as a project only", async () => {
@@ -207,6 +207,109 @@ describe("ownFolders", () => {
   );
 });
 
+describe("foldersKnown", () => {
+  /** Whether `wait` has settled by now. */
+  async function isOver(wait: Promise<void>) {
+    let over = false;
+    void wait.then(() => {
+      over = true;
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    return over;
+  }
+
+  /** A lookup that the test answers. */
+  function held() {
+    let answer!: (folder: string) => void;
+    const promise = new Promise<string>((resolve) => {
+      answer = resolve;
+    });
+    return { promise, answer };
+  }
+
+  it.each(["home", "identity"] as const)(
+    "waits for the home folder and the identity (%s first)",
+    async (first) => {
+      const home = held();
+      const identity = held();
+      vi.mocked(homeDir).mockReturnValue(home.promise);
+      vi.mocked(invoke).mockReturnValue(identity.promise);
+      const { foldersKnown, loadHomeFolder, ownFolders } = await started();
+      void loadHomeFolder();
+      const wait = foldersKnown("D:/wt/shop-2");
+      expect(await isOver(wait)).toBe(false);
+      const answers = [
+        () => home.answer("C:/Users/jo"),
+        () => identity.answer("C:/Work/shop/.git"),
+      ];
+      if (first === "identity") answers.reverse();
+      answers[0]();
+      expect(await isOver(wait)).toBe(false);
+      answers[1]();
+      expect(await isOver(wait)).toBe(true);
+      expect(ownFolders("D:/wt/shop-2")).toEqual({
+        projects: ["D:/wt/shop-2"],
+        checkouts: ["C:/Work/shop"],
+        home: "C:/Users/jo",
+      });
+    },
+  );
+
+  it("asks git for nothing while the identity is fresh", async () => {
+    const { foldersKnown } = await knowing({ [REPO]: `${REPO}/.git` });
+    await foldersKnown(REPO);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("asks again for an expired identity, and the run uses the new one", async () => {
+    // Only the memo's clock: `isOver` needs real timers.
+    vi.useFakeTimers({ toFake: ["performance"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const path = "D:/wt/shop-2";
+    const { createRunCleaner, foldersKnown } = await knowing({
+      [path]: "C:/Work/old/.git",
+    });
+    const { IDENTITY_TTL_MS } = await import("@/lib/git/repo-identity");
+    vi.advanceTimersByTime(IDENTITY_TTL_MS);
+    const identity = held();
+    vi.mocked(invoke).mockReturnValue(identity.promise);
+    const wait = foldersKnown(path);
+    expect(await isOver(wait)).toBe(false);
+    identity.answer("C:/Work/shop/.git");
+    await wait;
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(createRunCleaner(path)("C:/Work/shop/a.ts C:/Work/old/a.ts")).toBe(
+      ".../shop/a.ts C:/Work/old/a.ts",
+    );
+  });
+
+  it("settles when a lookup throws at once", async () => {
+    vi.mocked(invoke).mockImplementation(() => {
+      throw new Error("no bridge");
+    });
+    const { foldersKnown } = await started();
+    await expect(foldersKnown(REPO)).resolves.toBeUndefined();
+  });
+
+  it("waits for no home folder that nothing reads", async () => {
+    vi.mocked(invoke).mockResolvedValue(REPO);
+    const { foldersKnown } = await started();
+    await foldersKnown(REPO);
+    expect(homeDir).not.toHaveBeenCalled();
+  });
+
+  it("settles when both lookups fail", async () => {
+    vi.mocked(homeDir).mockRejectedValue(new Error("no home"));
+    vi.mocked(invoke).mockRejectedValue(new Error("no git"));
+    const { foldersKnown, loadHomeFolder, ownFolders } = await started();
+    void loadHomeFolder();
+    await expect(foldersKnown(REPO)).resolves.toBeUndefined();
+    expect(ownFolders(REPO)).toEqual(only(REPO));
+  });
+});
+
 describe("createRunCleaner", () => {
   const TEXT = "D:/wt/shop-2/a.ts C:/Work/shop/a.ts C:/Users/jo/a.ts";
 
@@ -220,7 +323,7 @@ describe("createRunCleaner", () => {
     const { repoIdentityStrict } = await import("@/lib/git/repo-identity");
     vi.mocked(invoke).mockResolvedValueOnce("C:/Work/shop/.git");
     await repoIdentityStrict("D:/wt/shop-2");
-    expect(clean(TEXT)).toBe("a.ts shop/a.ts ~/a.ts");
+    expect(clean(TEXT)).toBe("a.ts .../shop/a.ts ~/a.ts");
   });
 
   it("keeps its work while the folders stay the same", async () => {

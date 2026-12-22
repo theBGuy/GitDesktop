@@ -10,10 +10,12 @@ import {
   type ReviewEvent,
   runAgentSession,
 } from "@/lib/ai/agent";
+import { validatePlanPaths } from "@/lib/ai/prompt";
 import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { gitListTracked, readRepoInstructions } from "@/lib/git/api";
+import { repoIdentityStrict } from "@/lib/git/repo-identity";
 import { useUiStore } from "@/lib/stores/ui";
-import { learnHome } from "./learn-home";
+import { holdHome, learnHome, settled } from "./learn-home";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
@@ -47,6 +49,7 @@ const gitFolders = vi.hoisted(() => new Map<string, string>());
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   peekRepoIdentity: (path: string) => gitFolders.get(path),
+  repoIdentityStrict: vi.fn(async (path: string) => path),
 }));
 
 const RESET =
@@ -859,6 +862,89 @@ describe("plan store: the run's own folders", () => {
     expect(JSON.stringify(draft)).not.toContain("C:/");
   });
 
+  it("are known before the turn starts, so no text ever holds one", async () => {
+    const home = await holdHome();
+    usePlanStore.setState({ runs: [plan("a")] });
+    const texts: string[] = [];
+    onTestFinished(
+      usePlanStore.subscribe(() => texts.push(find("a")?.text ?? "")),
+    );
+    const starting = startTurn("a");
+    await settled();
+    expect(runs).toEqual([]);
+    await home.known("C:/Users/jo");
+    const turn = await starting;
+    const text = `\`\`\`git\n${HEAD}\n\n${READ}\n\`\`\``;
+    turn.emit({ kind: "delta", text: READ });
+    expect(find("a")?.text).toBe("I read ~/.config/a.json and src/a.ts.");
+    turn.emit({ kind: "done", text, costUsd: null, isError: false });
+    await turn.finish();
+    expect(texts.join()).not.toContain("C:/");
+    expect(find("a")?.draft?.body).toContain(
+      "I read ~/.config/a.json and src/a.ts.",
+    );
+  });
+
+  it("hold no turn back when neither lookup answers", async () => {
+    const home = await holdHome();
+    vi.mocked(repoIdentityStrict).mockRejectedValueOnce(new Error("no git"));
+    usePlanStore.setState({ runs: [plan("a")] });
+    const starting = startTurn("a");
+    await home.fail();
+    const turn = await starting;
+    turn.emit({ kind: "delta", text: "C:/repo/a.ts C:/Users/jo/b.ts" });
+    expect(find("a")?.text).toBe("a.ts C:/Users/jo/b.ts");
+    await turn.finish();
+  });
+
+  it.each(["cancel", "remove"] as const)(
+    "start nothing after a %s while they are looked up",
+    async (act) => {
+      const home = await holdHome();
+      usePlanStore.setState({ runs: [plan("a")] });
+      usePlanStore.getState().sendFollowUp("a", "More");
+      await settled();
+      usePlanStore.getState()[act]("a");
+      await home.known("C:/Users/jo");
+      await settled();
+      expect(runs).toEqual([]);
+      if (act === "cancel")
+        expect(find("a")).toMatchObject({
+          generating: false,
+          stopped: true,
+          status: "",
+          error: null,
+        });
+    },
+  );
+
+  it("are named by a label that is only the end of a path in one", async () => {
+    gitFolders.set("D:/wt/feat", "C:/Work/main/.git");
+    onTestFinished(() => gitFolders.clear());
+    await learnHome("C:/Users/jo");
+    usePlanStore.setState({
+      runs: [{ ...plan("a"), repoPath: "D:/wt/feat" }],
+    });
+    const turn = await startTurn("a");
+    const cited = [
+      "[`main/src/a.ts`](C:/Work/main/src/a.ts#L5)",
+      "[`src/b.ts`](C:/Work/main/src/b.ts)",
+      "[`docs/notes.md`](C:/Users/jo/docs/notes.md)",
+      "[`src/c.ts`](D:/wt/feat/src/c.ts)",
+    ];
+    turn.emit({
+      kind: "done",
+      text: `Title: T\n\nSee ${cited.join(", ")}.`,
+      costUsd: null,
+      isError: false,
+    });
+    await turn.finish();
+    expect(find("a")?.draft?.body).toContain(
+      "See `.../main/src/a.ts`:5, `.../main/src/b.ts`, `~/docs/notes.md`, `src/c.ts`.",
+    );
+    expect(find("a")?.draft?.unverified).toEqual(["src/c.ts"]);
+  });
+
   it("are no unmatched path when they are another checkout's", async () => {
     vi.mocked(gitListTracked).mockResolvedValue([
       { path: "src/app.ts", undecodable: false },
@@ -876,6 +962,7 @@ describe("plan store: the run's own folders", () => {
       "C:/Work/Next.js",
       "D:/wt/feat/src/app.ts",
       "D:/wt/feat/src/gone.ts",
+      "D:/wt/feat/Next.js/gone.ts",
       "next.json",
     ];
     turn.emit({
@@ -885,7 +972,20 @@ describe("plan store: the run's own folders", () => {
       isError: false,
     });
     await turn.finish();
-    expect(find("a")?.draft?.body).toContain("See `Next.js/src/app.ts`, ");
-    expect(find("a")?.draft?.unverified).toEqual(["src/gone.ts", "next.json"]);
+    expect(find("a")?.draft?.body).toContain("See `.../Next.js/src/app.ts`, ");
+    expect(find("a")?.draft?.unverified).toEqual([
+      "src/gone.ts",
+      "Next.js/gone.ts",
+      "next.json",
+    ]);
+  });
+});
+
+describe("validatePlanPaths", () => {
+  it("checks a folder of the repository, and no path outside it", () => {
+    const tracked = new Set(["docs/guide.ts", "src/a.ts"]);
+    const body =
+      "`docs/guide.ts` `docs/missing.ts` `.../docs/missing.ts` `.../docs` `~/missing.ts:3` `~`";
+    expect(validatePlanPaths(body, tracked)).toEqual(["docs/missing.ts"]);
   });
 });

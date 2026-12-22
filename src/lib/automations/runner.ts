@@ -25,7 +25,7 @@ import {
   type OwnCommentsContext,
   resolveOwnCommentsContext,
 } from "@/lib/ai/own-context";
-import { createRunCleaner } from "@/lib/ai/own-folders";
+import { createRunCleaner, foldersKnown } from "@/lib/ai/own-folders";
 import { type PriorContext, resolvePriorContext } from "@/lib/ai/prior-context";
 import { buildReviewPrompt } from "@/lib/ai/prompt";
 import { isCliProvider, isLocalProvider } from "@/lib/ai/providers";
@@ -2160,7 +2160,11 @@ async function generateReviewText(
     return { text: progress.text, thoughts, notices };
   }
 
-  const client = await createAiClient(ai);
+  const [client] = await Promise.all([
+    createAiClient(ai),
+    foldersKnown(event.repoPath),
+  ]);
+  if (signal.aborted) return null;
   let buffer = "";
   for await (const chunk of client.stream({
     system,

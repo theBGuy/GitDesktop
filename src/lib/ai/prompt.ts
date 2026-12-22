@@ -2466,13 +2466,10 @@ function hasFileExtension(p: string): boolean {
  * and aren't proposed as new. Hallucinated paths are the #1 plan pitfall; the result
  * feeds a human-gate warning, so it's a soft high-precision signal, not a block —
  * matching is lenient (bare `main.ts` resolves to `src/main.ts`, `(create)` excluded).
- * `otherCheckouts` are the folder names of other checkouts: a cited path that is or
- * starts with one says nothing about this repo, so it is never returned.
  */
 export function validatePlanPaths(
   body: string,
   tracked: Set<string>,
-  otherCheckouts: readonly string[] = [],
 ): string[] {
   // Every ancestor directory of a tracked file — so a cited dir counts as real.
   const dirs = new Set<string>();
@@ -2503,12 +2500,6 @@ export function validatePlanPaths(
     created.has(p) ||
     trackedArr.some((f) => f === p || f.endsWith(`/${p}`));
 
-  // Ignoring case, since a Windows path keeps the spelling the plan gave it.
-  const inOtherCheckout = (p: string) =>
-    otherCheckouts.some((name) =>
-      `${p}/`.toLowerCase().startsWith(`${name}/`.toLowerCase()),
-    );
-
   // Is this token even *trying* to name a repo file? Structural first (path chars, no
   // traversal, sane length), then either a real file extension or a lead segment that
   // is a real tracked dir. That directory gate is what keeps branch names
@@ -2527,7 +2518,7 @@ export function validatePlanPaths(
     const raw = m[1];
     if (raw.includes("://")) continue; // a URL, not a repo path
     const p = normalizePlanPath(raw);
-    if (!isPathish(p) || isReal(p) || inOtherCheckout(p)) continue;
+    if (!isPathish(p) || isReal(p)) continue;
     unverified.add(p);
   }
   return [...unverified];

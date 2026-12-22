@@ -178,6 +178,37 @@ describe("AI prose on screen", () => {
   });
 });
 
+describe("a run saved without segments", () => {
+  const RAW_TEXT = `${RAW}\n\nAfter pnpm build. After: ${REPO}/src/c.ts`;
+
+  it("a plan shows its prose without folders and with its file links", () => {
+    for (const segments of [undefined, []]) {
+      const run = { ...PLAN, text: RAW_TEXT, segments };
+      usePlanStore.setState({ runs: [run], activePlanId: run.id });
+      renderWithClient(<PlanView repoPath={REPO} />);
+      expectClean();
+      expect(document.querySelector("[data-gd-file='src/b.ts']")).toBeTruthy();
+      expect(usePlanStore.getState().runs[0].text).toBe(RAW_TEXT);
+      cleanup();
+    }
+  });
+
+  it("research shows neither turn's folders, and no file links", () => {
+    const run: ResearchRun = {
+      ...RESEARCH,
+      text: `Now ${REPO}/src/now.ts and ${HOME}/now.ts`,
+      segments: undefined,
+      history: [{ prompt: "", text: RAW_TEXT, report: null, costUsd: null }],
+    };
+    useResearchStore.setState({ runs: [run], activeResearchId: run.id });
+    renderWithClient(<ResearchView />);
+    expectClean();
+    expect(text()).toContain("Now src/now.ts and ~/now.ts");
+    expect(document.querySelector("[data-gd-file]")).toBeNull();
+    expect(useResearchStore.getState().runs[0]).toEqual(run);
+  });
+});
+
 describe("AgentTranscript with hideFolders", () => {
   const show = (body: string, streaming = false) => (
     <AgentTranscript
@@ -236,7 +267,7 @@ describe("AgentTranscript with hideFolders", () => {
     vi.mocked(invoke).mockResolvedValueOnce(`${main}/.git`);
     await repoIdentityStrict(REPO);
     view.rerender(show(body));
-    expect(text()).toContain("Open shop/x.ts");
+    expect(text()).toContain("Open .../shop/x.ts");
     expect(text()).not.toContain(main);
   });
 
@@ -259,7 +290,7 @@ describe("AgentTranscript with hideFolders", () => {
 describe("a path of another checkout", () => {
   const TREE = "D:/wt/feat";
   const MAIN = "D:/main/Shop";
-  const body = `\`${MAIN}/src/a.ts\` \`D:\\main\\Shop\\b.ts:3\` \`shop/c.ts\` \`${TREE}/src/d.ts\` \`shopping/e.ts\``;
+  const body = `\`${MAIN}/src/a.ts\` \`D:\\main\\Shop\\b.ts:3\` \`Shop/src/a.ts\` \`${TREE}/Shop/d.ts\` \`file:///${MAIN}/e.ts#L4\` \`${HOME}/notes.txt\``;
   const show = (baseDir: string, hideFolders: boolean, text = body) => (
     <AgentTranscript
       segments={[{ type: "text", text }]}
@@ -283,28 +314,24 @@ describe("a path of another checkout", () => {
     await learnMain(TREE);
     renderWithClient(show(TREE, true));
     expect(marks()).toEqual([
-      ["Shop/src/a.ts", null, null],
-      ["Shop\\b.ts:3", null, null],
-      ["shop/c.ts", null, null],
-      ["src/d.ts", "src/d.ts", "button"],
-      ["shopping/e.ts", "shopping/e.ts", "button"],
+      [".../Shop/src/a.ts", null, null],
+      [".../Shop\\b.ts:3", null, null],
+      ["Shop/src/a.ts", "Shop/src/a.ts", "button"],
+      ["Shop/d.ts", "Shop/d.ts", "button"],
+      [".../Shop/e.ts:4", null, null],
+      ["~/notes.txt", null, null],
     ]);
   });
 
-  it("loses its link when the checkout becomes known", async () => {
+  it("is no link before or after the checkout becomes known", async () => {
     const tree = "D:/wt/late";
-    const text = "Open `Shop/src/a.ts` and `src/b.ts`";
+    const text = `Open \`${MAIN}/src/a.ts\` and \`Shop/src/b.ts\``;
+    const kept = ["Shop/src/b.ts", "Shop/src/b.ts", "button"];
     const view = renderWithClient(show(tree, true, text));
-    expect(marks()).toEqual([
-      ["Shop/src/a.ts", "Shop/src/a.ts", "button"],
-      ["src/b.ts", "src/b.ts", "button"],
-    ]);
+    expect(marks()).toEqual([[`${MAIN}/src/a.ts`, null, null], kept]);
     await learnMain(tree);
     view.rerender(show(tree, true, text));
-    expect(marks()).toEqual([
-      ["Shop/src/a.ts", null, null],
-      ["src/b.ts", "src/b.ts", "button"],
-    ]);
+    expect(marks()).toEqual([[".../Shop/src/a.ts", null, null], kept]);
   });
 
   it("is no link when it is the checkout's own folder", async () => {
@@ -312,14 +339,33 @@ describe("a path of another checkout", () => {
     vi.mocked(invoke).mockResolvedValueOnce("D:/main/Next.js/.git");
     await repoIdentityStrict(tree);
     const body =
-      "`D:/main/Next.js` `next.js:3` `Next.js/` `Next.json` `src/Next.js`";
+      "`D:/main/Next.js` `d:/MAIN/next.js:3` `D:/main/Next.js/` `Next.js` `src/Next.js`";
     renderWithClient(show(tree, true, body));
     expect(marks()).toEqual([
-      ["Next.js", null, null],
-      ["next.js:3", null, null],
-      ["Next.js/", null, null],
-      ["Next.json", "Next.json", "button"],
+      [".../Next.js", null, null],
+      [".../next.js:3", null, null],
+      [".../Next.js/", null, null],
+      ["Next.js", "Next.js", "button"],
       ["src/Next.js", "src/Next.js", "button"],
+    ]);
+  });
+
+  it("is no link when a removed link's label names only its end", async () => {
+    await learnMain(TREE);
+    const body = [
+      `[\`Shop/src/a.ts\`](${MAIN}/src/a.ts#L5)`,
+      `[\`src/a.ts:5\`](${MAIN}/src/a.ts#L5)`,
+      `[\`./src/a.ts\`](${MAIN}/src/a.ts)`,
+      `[\`notes/b.md\`](${HOME}/notes/b.md)`,
+      `[\`src/a.ts\`](${TREE}/src/a.ts)`,
+    ].join(" ");
+    renderWithClient(show(TREE, true, body));
+    expect(marks()).toEqual([
+      [".../Shop/src/a.ts", null, null],
+      [".../Shop/src/a.ts:5", null, null],
+      [".../Shop/src/a.ts", null, null],
+      ["~/notes/b.md", null, null],
+      ["src/a.ts", "src/a.ts", "button"],
     ]);
   });
 

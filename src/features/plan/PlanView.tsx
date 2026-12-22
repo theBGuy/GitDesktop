@@ -9,7 +9,6 @@ import {
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useFindScope } from "@/features/find/use-find-scope";
-import { AgentNarration } from "@/features/sessions/AgentNarration";
 import {
   AgentPicker,
   COMPOSER_CONTAINER_CLASS,
@@ -405,22 +404,16 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
               <WarningIcon className="mt-0.5 size-4 shrink-0" />
               <span>{error}</span>
             </div>
-          ) : run.segments?.length ? (
+          ) : run.segments?.length || text ? (
             <AgentTranscript
-              segments={run.segments}
+              // A plan saved without segments has only its prose.
+              segments={
+                run.segments?.length ? run.segments : [{ type: "text", text }]
+              }
               baseDir={repoPath}
               hideFolders
               streaming={generating}
             />
-          ) : text ? (
-            // A plan saved without segments has only its prose.
-            <div className="text-xs leading-relaxed">
-              <AgentNarration
-                text={text}
-                baseDir={repoPath}
-                streaming={generating}
-              />
-            </div>
           ) : (
             <p className="text-xs text-muted-foreground">Starting…</p>
           )}

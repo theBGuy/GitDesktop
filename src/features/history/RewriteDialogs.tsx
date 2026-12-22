@@ -21,7 +21,7 @@ import {
   type HiddenCause,
   hiddenCause,
 } from "@/lib/ai/ignore";
-import { createRunCleaner } from "@/lib/ai/own-folders";
+import { createRunCleaner, foldersKnown } from "@/lib/ai/own-folders";
 import { buildCommitPrompt } from "@/lib/ai/prompt";
 import { required, useAppForm } from "@/lib/form";
 import {
@@ -181,7 +181,10 @@ export function useGenerateSquashMessage(
         repoInstructions,
         globalInstructions: settings.globalInstructions,
       });
-      const client = await createAiClient(settings.ai);
+      const [client] = await Promise.all([
+        createAiClient(settings.ai),
+        foldersKnown(repoPath),
+      ]);
       // Stopped while the client was built: the paid request never opens.
       if (stopped()) return;
       let buffer = "";

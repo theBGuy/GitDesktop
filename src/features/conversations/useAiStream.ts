@@ -8,7 +8,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { createAiClient, MissingApiKeyError } from "@/lib/ai/client";
-import { createRunCleaner } from "@/lib/ai/own-folders";
+import { createRunCleaner, foldersKnown } from "@/lib/ai/own-folders";
 import { normPath } from "@/lib/git/path";
 import { loadSettings } from "@/lib/settings/api";
 import { repoNameFromPath } from "@/lib/stores/notifications";
@@ -72,7 +72,12 @@ export function useAiStream(repoPath: string) {
         const settings = await loadSettings();
         const request = await buildRequest(settings, abort.signal);
         if (!request) return null;
-        const client = await createAiClient(settings.ai);
+        const [client] = await Promise.all([
+          createAiClient(settings.ai),
+          request.verbatim ? undefined : foldersKnown(repoPath),
+        ]);
+        // Stopped during the wait: no request opens.
+        if (abort.signal.aborted) return null;
         let buffer = "";
         // The whole buffer each time: a link can be split across chunks.
         const clean = request.verbatim ? null : createRunCleaner(repoPath);

@@ -14,10 +14,11 @@ import { useAnalyzeScript } from "@/features/scripts/useAnalyzeScript";
 import { useGenerateScript } from "@/features/scripts/useGenerateScript";
 import { type ReviewEvent, runAgentReview } from "@/lib/ai/agent";
 import { aiExcludePatterns } from "@/lib/ai/ignore";
-import { runCliStream, streamAi } from "@/lib/ai/stream";
+import { runCliStream, streamAi, useAiTextStream } from "@/lib/ai/stream";
 import type { AiSettings } from "@/lib/ai/types";
 import {
   getSecret,
+  gitRemoveWorktree,
   gitReviewWorktree,
   readRepoInstructions,
 } from "@/lib/git/api";
@@ -27,13 +28,14 @@ import {
   diffContents,
   resolveConflict,
 } from "@/lib/git/conflict";
+import { repoIdentityStrict } from "@/lib/git/repo-identity";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { useUiStore } from "@/lib/stores/ui";
 import { type Part, streamResult, text } from "./ai-stream-parts";
-import { learnHome } from "./learn-home";
+import { holdHome, learnHome, settled } from "./learn-home";
 import { unmockedCommands } from "./setup";
 
 const streamTextMock = vi.hoisted(() => vi.fn());
@@ -71,6 +73,10 @@ vi.mock("@/lib/git/conflict", async (importOriginal) => ({
 vi.mock("@/lib/ai/ignore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/ignore")>()),
   aiExcludePatterns: vi.fn(),
+}));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: vi.fn(async (path: string) => path),
 }));
 
 const REPO = "C:/repos/demo";
@@ -240,6 +246,220 @@ describe("a prose generation loses its links to local files", () => {
     );
     expect(onChunk.mock.calls[0]).toEqual(["Fix C:/Users/late/a.ts"]);
     expect(text).toBe("Fix ~/a.ts now");
+  });
+});
+
+describe("a run asked for before the app knows the user's folders", () => {
+  const LATE = "Fix C:/Users/late/a.ts";
+  /** Starts one run. `texts` takes what it publishes. */
+  type Start = (
+    texts: string[],
+    verbatim?: boolean,
+  ) => { done: Promise<unknown>; stop: () => void };
+
+  const cliRun: Start = (texts, verbatim) => {
+    let cancelled = false;
+    const done = runCliStream({
+      ai: SETTINGS.reviewAi,
+      system: "",
+      prompt: "p",
+      repoPath: REPO,
+      setText: (t) => texts.push(t),
+      setStatus: vi.fn(),
+      registerId: vi.fn(),
+      isCancelled: () => cancelled,
+      verbatim,
+    });
+    return {
+      done,
+      stop: () => {
+        cancelled = true;
+      },
+    };
+  };
+  const apiRun =
+    (reviewTools?: Record<string, never>): Start =>
+    (texts, verbatim) => {
+      let abort!: AbortController;
+      const done = streamAi({
+        ai: { provider: "openai", model: "m" } as AiSettings,
+        system: "",
+        prompt: "p",
+        repoPath: REPO,
+        reviewTools,
+        setText: (t) => texts.push(t),
+        setStatus: vi.fn(),
+        onAbort: (a) => {
+          abort = a;
+        },
+        onCliId: vi.fn(),
+        verbatim,
+      });
+      return { done, stop: () => abort.abort() };
+    };
+  const draftRun: Start = (texts, verbatim) => {
+    const { result } = renderHook(() => useAiStream(REPO));
+    let done!: Promise<unknown>;
+    act(() => {
+      done = result.current.run(
+        async () => ({ system: "", prompt: "p", verbatim }),
+        { onChunk: (t) => texts.push(t) },
+      );
+    });
+    return { done, stop: () => result.current.cancel() };
+  };
+
+  /** The processes and requests that were started. */
+  const started = () =>
+    vi.mocked(runAgentReview).mock.calls.length +
+    streamTextMock.mock.calls.length;
+
+  describe.each<[string, Start]>([
+    ["a CLI draft", draftRun],
+    [
+      "an API draft",
+      (texts, verbatim) => {
+        vi.mocked(loadSettings).mockResolvedValue({
+          ...SETTINGS,
+          ai: { ...SETTINGS.ai, provider: "openai" },
+        });
+        return draftRun(texts, verbatim);
+      },
+    ],
+    ["a CLI run", cliRun],
+    ["an API run", apiRun()],
+    ["an API review with tools", apiRun({})],
+  ])("%s", (_name, start) => {
+    beforeEach(() => {
+      vi.mocked(runAgentReview).mockClear();
+      streamOf(LATE);
+      streamTextMock.mockReset();
+      streamTextMock.mockReturnValue(
+        streamResult([...text(LATE), { type: "finish", finishReason: "stop" }]),
+      );
+      vi.mocked(getSecret).mockResolvedValue("test-key");
+      vi.mocked(repoIdentityStrict).mockClear();
+    });
+
+    it("starts once they are known and never shows one", async () => {
+      const home = await holdHome();
+      const texts: string[] = [];
+      const run = start(texts);
+      await act(settled);
+      expect(started()).toBe(0);
+      await act(async () => {
+        await home.known("C:/Users/late");
+        await run.done;
+      });
+      expect(started()).toBe(1);
+      expect(texts[0]).toBe("Fix ~/a.ts");
+      expect(texts.join()).not.toContain("late");
+    });
+
+    it("waits for the repository's identity too", async () => {
+      let know!: (identity: string) => void;
+      vi.mocked(repoIdentityStrict).mockReturnValueOnce(
+        new Promise((resolve) => {
+          know = resolve;
+        }),
+      );
+      const run = start([]);
+      await act(settled);
+      expect(repoIdentityStrict).toHaveBeenCalledExactlyOnceWith(REPO);
+      expect(started()).toBe(0);
+      await act(async () => {
+        know(REPO);
+        await run.done;
+      });
+      expect(started()).toBe(1);
+    });
+
+    it("runs as before when neither lookup answers", async () => {
+      const home = await holdHome();
+      vi.mocked(repoIdentityStrict).mockRejectedValueOnce(new Error("no git"));
+      const texts: string[] = [];
+      const run = start(texts);
+      await act(async () => {
+        await home.fail();
+        await run.done;
+      });
+      expect(started()).toBe(1);
+      expect(texts.at(-1)).toBe(LATE);
+    });
+
+    it("starts nothing when it is stopped meanwhile", async () => {
+      const home = await holdHome();
+      const texts: string[] = [];
+      const run = start(texts);
+      await act(settled);
+      await act(async () => {
+        run.stop();
+        await home.known("C:/Users/late");
+        await run.done;
+      });
+      expect(started()).toBe(0);
+      expect(texts).toEqual([]);
+    });
+
+    it("doesn't wait when its output is data", async () => {
+      await holdHome();
+      const texts: string[] = [];
+      const run = start(texts, true);
+      await act(async () => {
+        await run.done;
+      });
+      expect(started()).toBe(1);
+      expect(texts.at(-1)).toBe(LATE);
+      expect(repoIdentityStrict).not.toHaveBeenCalled();
+    });
+  });
+
+  it("starts only the newer run after a cancel and another press", async () => {
+    vi.mocked(runAgentReview).mockClear();
+    streamOf(LATE);
+    const home = await holdHome();
+    const { result } = renderHook(() => useAiTextStream());
+    const press = (prompt: string) =>
+      result.current.run(SETTINGS.ai, { system: "", prompt, repoPath: REPO });
+    await act(async () => {
+      const first = press("first");
+      await settled();
+      result.current.cancel();
+      const second = press("second");
+      await settled();
+      await home.known("C:/Users/late");
+      expect(await first).toBeNull();
+      expect(await second).toBe("Fix ~/a.ts");
+    });
+    expect(
+      vi.mocked(runAgentReview).mock.calls.map(([args]) => args.userPrompt),
+    ).toEqual(["second"]);
+  });
+
+  it("gives the review worktree back when it is stopped meanwhile", async () => {
+    vi.mocked(gitReviewWorktree).mockResolvedValue("D:/reviews/wt-1");
+    vi.mocked(gitRemoveWorktree).mockClear();
+    vi.mocked(runAgentReview).mockClear();
+    const home = await holdHome();
+    let cancelled = false;
+    const done = runCliStream({
+      ai: { ...SETTINGS.reviewAi, cliRepoAware: true },
+      system: "",
+      prompt: "p",
+      repoPath: REPO,
+      headSha: "0123456789abcdef0123456789abcdef01234567",
+      setText: vi.fn(),
+      setStatus: vi.fn(),
+      registerId: vi.fn(),
+      isCancelled: () => cancelled,
+    });
+    await settled();
+    expect(gitReviewWorktree).toHaveBeenCalled();
+    cancelled = true;
+    await home.known("C:/Users/late");
+    await done;
+    expect(runAgentReview).not.toHaveBeenCalled();
+    expect(gitRemoveWorktree).toHaveBeenCalledWith(REPO, "D:/reviews/wt-1");
   });
 });
 

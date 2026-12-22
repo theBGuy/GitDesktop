@@ -2,8 +2,9 @@
   request descriptions, reviews, plans and research reports, a path inside your
   project starts at the project (`C:/Work/shop/src/cart.ts` reads `src/cart.ts`)
   and your home folder reads `~` with the rest of the path after it, so these
-  paths leave out your account name and the folders above your project. This
-  covers plain text and inline code. A link to a file on a Windows drive, in your
-  home folder or in your project becomes plain text with its line number, and a
-  link that is missing its closing parenthesis is cleaned up too. Code blocks
-  normally stay as the AI wrote them.
+  paths leave out your account name and the folders above your project. A path in
+  another checkout of the repository reads `.../shop/src/cart.ts`. This covers
+  plain text and inline code. A link to a file on a Windows drive, in your home
+  folder or in your project becomes plain text with its line number, and a link
+  that is missing its closing parenthesis is cleaned up too. Code blocks normally
+  stay as the AI wrote them.

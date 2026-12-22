@@ -15,7 +15,7 @@ import {
 } from "./agent";
 import { ALWAYS_READS_REPO } from "./agent-capabilities";
 import { createAiClient, ModelRefusalError, runAgenticStream } from "./client";
-import { createRunCleaner } from "./own-folders";
+import { createRunCleaner, foldersKnown } from "./own-folders";
 import { isCliProvider } from "./providers";
 import { type CliSettleOutcome, createCliSettle } from "./stream-settle";
 import type { AiSettings } from "./types";
@@ -175,6 +175,7 @@ export async function runCliStream({
   }
 
   try {
+    if (!verbatim) await foldersKnown(repoPath);
     // Inside the try, so a cancel during preparation still releases the worktree.
     if (isCancelled?.()) return;
     await new Promise<void>((resolve, reject) => {
@@ -352,6 +353,9 @@ export async function streamAi({
   }
   const abort = new AbortController();
   onAbort(abort);
+  if (!verbatim) await foldersKnown(repoPath);
+  // Stopped during the wait: neither branch opens a request.
+  if (abort.signal.aborted) return;
   const clean = verbatim ? (text: string) => text : createRunCleaner(repoPath);
   // HTTP-provider agentic review: drive a native tool loop instead of the plain
   // text stream. The tools read at the PR head ref (no worktree), so best-effort
@@ -465,7 +469,8 @@ export function useAiTextStream() {
           verbatim: args.verbatim,
           setText: putText,
           setStatus: putStatus,
-          isCancelled: () => cancelledRef.current,
+          // A newer run resets the shared flag while this one can still be waiting.
+          isCancelled: () => cancelledRef.current || !isCurrent(),
           onCliId: (id) => {
             if (isCurrent()) cliIdRef.current = id;
           },

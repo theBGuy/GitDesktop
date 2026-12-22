@@ -20,7 +20,7 @@ import {
   READS_REPO_BY_PATH,
   WEB_PAGE_READS,
 } from "@/lib/ai/agent-capabilities";
-import { createRunCleaner } from "@/lib/ai/own-folders";
+import { createRunCleaner, foldersKnown } from "@/lib/ai/own-folders";
 import {
   buildResearchDistillPrompt,
   buildResearchFollowUp,
@@ -425,6 +425,10 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         turnOwners.get(id) !== token || !cur || cur.sessionId !== run0.sessionId
       );
     };
+    await foldersKnown(run0.repoPath);
+    // Last await before the process starts: a turn stopped or replaced during it starts
+    // nothing.
+    if (superseded()) return;
     let finalText = "";
     let errored = false;
     const clean = createRunCleaner(run0.repoPath);
@@ -791,6 +795,9 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       // ownership, so evaluating it after the release would discard every distill.
       let wasSuperseded = true;
       try {
+        await foldersKnown(run0.repoPath);
+        // Stopped or dismissed during the wait: nothing starts, hand off raw.
+        if (superseded()) return null;
         result = await runAgentSession({
           binPath: null,
           agent: run0.agent,

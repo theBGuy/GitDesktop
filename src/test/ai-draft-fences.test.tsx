@@ -11,7 +11,7 @@ import { createAiClient } from "@/lib/ai/client";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
-import { learnHome } from "./learn-home";
+import { holdHome, learnHome, settled } from "./learn-home";
 import { unmockedCommands } from "./setup";
 
 const DIFF = vi.hoisted(() => ({
@@ -43,6 +43,10 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   readIssueTemplates: vi.fn(async () => []),
   readRepoInstructions: vi.fn(async () => null),
   readTextFile: vi.fn(async () => "# Shop"),
+}));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: vi.fn(async (path: string) => path),
 }));
 
 const REPO = "/repos/shop";
@@ -138,6 +142,26 @@ describe.each(WRAPPED)(
       );
       const { result } = renderHook(() => useGenerateCommitMessage(REPO));
       await act(() => result.current.generate());
+      stop();
+      expectClean(drafts, wanted);
+      expectStreamed(drafts, wanted);
+    });
+
+    it("in a commit message asked for before the home folder is known", async () => {
+      const home = await holdHome();
+      answerWith(wrap(TITLE, PROSE));
+      const drafts: Draft[] = [];
+      const stop = useUiStore.subscribe((s) =>
+        drafts.push({ title: s.commitTitle, body: s.commitBody }),
+      );
+      const { result } = renderHook(() => useGenerateCommitMessage(REPO));
+      await act(async () => {
+        const done = result.current.generate();
+        await settled();
+        expect(drafts.some((d) => d.title || d.body)).toBe(false);
+        await home.known(HOME);
+        await done;
+      });
       stop();
       expectClean(drafts, wanted);
       expectStreamed(drafts, wanted);
