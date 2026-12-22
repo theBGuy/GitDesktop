@@ -73,6 +73,7 @@ import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { invoke } from "@/lib/tauri/invoke";
 import { stubCanvas } from "./canvas-stub";
+import { holdExitAnimations } from "./hold-exit-animations";
 
 // A pull request's detail view at a short window: the header, its strips and
 // the active section's body form one scrolling column, the footer rows stay
@@ -1408,12 +1409,14 @@ describe("a pull request painted for another one selected offline", () => {
       const confirm = await screen.findByRole("button", {
         name: "Discard review",
       });
+      const exit = holdExitAnimations();
       await select();
       expect(confirm.isConnected, "the closing confirm is still up").toBe(true);
       await act(async () => {
         fireEvent.click(confirm);
       });
       expect(writes(c)).toEqual([]);
+      await act(async () => exit.release());
 
       await land(c);
       await openDiscard();
@@ -1460,6 +1463,7 @@ describe("a pull request painted for another one selected offline", () => {
         seedDrafts(c, 8, ["Draft for eight"]);
       });
       const confirm = await pressDiscard();
+      const exit = holdExitAnimations();
       await show(8);
       expect(
         screen.getByRole("heading", { hidden: true, name: /Merge request 8/ }),
@@ -1469,6 +1473,7 @@ describe("a pull request painted for another one selected offline", () => {
         fireEvent.click(confirm);
       });
       expect(writes(c)).toEqual([]);
+      await act(async () => exit.release());
 
       // No store answers here, so each clear fails and leaves its confirm open.
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -1495,6 +1500,7 @@ describe("a pull request painted for another one selected offline", () => {
       const form = (
         await screen.findByRole("button", { name: /^Save/ })
       ).closest("form") as HTMLFormElement;
+      const exit = holdExitAnimations();
       await select();
       expect(form.isConnected, "the closing dialog is still up").toBe(true);
       await act(async () => {
@@ -1505,6 +1511,7 @@ describe("a pull request painted for another one selected offline", () => {
         "Your edit wasn't saved because another merge request was opened meanwhile.",
       );
       expect(writes(c)).toEqual([]);
+      await act(async () => exit.release());
 
       await land(c);
       await user.click(await screen.findByRole("button", { name: "Edit" }));

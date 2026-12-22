@@ -372,7 +372,7 @@ test("the notice is degraded exactly on content-degraded", () => {
   assert.match(
     masked.slice(0, m.index),
     /\breturn\s+shell\s*\(\s*<>\s*<div\s+ref=\{\s*detailColumnRef\s*\}\s+className=\{\s*DETAIL_SCROLL_CLASS\s*\}\s*>\s*$/,
-    "<DegradedListNotice must be the detail column's direct first child, the column the content fragment's",
+    "<DegradedListNotice must be the detail column's direct first child, and the column the content fragment's first child",
   );
   const end = tagEnd(masked, m.index);
   assert.ok(end > m.index, "the <DegradedListNotice tag never closes");

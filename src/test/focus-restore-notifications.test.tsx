@@ -22,6 +22,7 @@ import {
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
+import { holdExitAnimations } from "./hold-exit-animations";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/notifications/overrides", async (importOriginal) => ({
@@ -79,29 +80,6 @@ function renderSection({ withHost = false } = {}) {
     </QueryClientProvider>,
   );
   return client;
-}
-
-/** Holds every element's exit animation open until `release`, so the confirm
- *  dialog keeps focus through its close the way a real 100 ms exit does. */
-function holdExitAnimations() {
-  const hold = deferred();
-  const original = Element.prototype.getAnimations;
-  const animation = {
-    finished: hold.promise,
-    pending: false,
-    playState: "running",
-    effect: { getTiming: () => ({ duration: 100, iterations: 1 }) },
-  };
-  Element.prototype.getAnimations = () => [animation as unknown as Animation];
-  return {
-    release: () => {
-      Element.prototype.getAnimations = original;
-      hold.resolve();
-    },
-    restore: () => {
-      Element.prototype.getAnimations = original;
-    },
-  };
 }
 
 const keyOf = (name: string) => `C:/repos/${name}/.git`;
@@ -178,22 +156,18 @@ describe("NotificationsSection clear-overrides focus restore", () => {
       name: "Clear overrides",
     });
     const exit = holdExitAnimations();
-    try {
-      await user.click(confirm);
-      await waitFor(() => expect(clearNotificationOverride).toHaveBeenCalled());
-      // The fast ordering: the dialog is still closing and holds focus.
-      expect(screen.getByRole("dialog", { hidden: true })).toBeTruthy();
-      expect(document.activeElement).toBe(confirm);
-      await act(async () => gate.resolve());
-      await waitFor(() => expect(screen.queryByText("alpha")).toBeNull());
-      await act(async () => exit.release());
-      await waitFor(() =>
-        expect(screen.queryByRole("dialog", { hidden: true })).toBeNull(),
-      );
-      await waitFor(() => expect(document.activeElement).toBe(rowOf("beta")));
-    } finally {
-      exit.restore();
-    }
+    await user.click(confirm);
+    await waitFor(() => expect(clearNotificationOverride).toHaveBeenCalled());
+    // The fast ordering: the dialog is still closing and holds focus.
+    expect(screen.getByRole("dialog", { hidden: true })).toBeTruthy();
+    expect(document.activeElement).toBe(confirm);
+    await act(async () => gate.resolve());
+    await waitFor(() => expect(screen.queryByText("alpha")).toBeNull());
+    await act(async () => exit.release());
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { hidden: true })).toBeNull(),
+    );
+    await waitFor(() => expect(document.activeElement).toBe(rowOf("beta")));
   });
 
   it("moves the arrow cursor to the row the user focused during the clear", async () => {

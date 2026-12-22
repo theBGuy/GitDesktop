@@ -36,6 +36,7 @@ import { type LocalPr, listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { holdExitAnimations } from "./hold-exit-animations";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -244,6 +245,7 @@ describe.each([
     onTestFinished(() => error.mockRestore());
     const { c, show, openEdit } = await open();
     const form = await openEdit();
+    holdExitAnimations();
     await show("8");
     expect(form.isConnected, "the closing dialog is still up").toBe(true);
     await act(async () => {
@@ -351,6 +353,7 @@ describe.each([
   it("deletes nothing when Delete is pressed while it animates out", async () => {
     const { show, openDelete, deletes } = await open();
     const confirm = await openDelete();
+    holdExitAnimations();
     await show("8");
     expect(confirm.isConnected, "the closing dialog is still up").toBe(true);
     await act(async () => {

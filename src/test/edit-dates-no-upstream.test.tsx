@@ -24,6 +24,7 @@ import {
 import type { CommitDetails, CommitSummary, RepoStatus } from "@/lib/git/types";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
+import { holdExitAnimations } from "./hold-exit-animations";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -141,29 +142,6 @@ function renderHost() {
       <Host />
     </QueryClientProvider>,
   );
-}
-
-/** Holds every exit animation until released, so a closing dialog keeps its
- *  content mounted the way a real fade does. */
-function holdExitAnimations() {
-  let finish!: () => void;
-  const finished = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
-  const original = Element.prototype.getAnimations;
-  const animation = {
-    finished,
-    pending: false,
-    playState: "running",
-    effect: { getTiming: () => ({ duration: 100, iterations: 1 }) },
-  };
-  Element.prototype.getAnimations = () => [animation as unknown as Animation];
-  return {
-    release: () => {
-      Element.prototype.getAnimations = original;
-      finish();
-    },
-  };
 }
 
 /** Lets the status and count reads answer and their renders land. */

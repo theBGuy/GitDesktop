@@ -1967,7 +1967,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   a prompt holds focus captures `captureSuccessorLanding(node)` before it
   asks and calls the result once the prompt closed on a row that is gone,
   wherever the close put focus (Base UI can return it to an earlier opener),
-  so it lands where a confirmed delete would. A row whose safe control is a
+  so it lands where a confirmed delete would, unless a newer prompt is open:
+  that prompt owns focus, so nothing lands (`deleteRecord` in
+  `src/features/pulls/ReviewHistory.tsx`). A row whose safe control is a
   component that takes no DOM props marks it with `markSwapStop(selector)` on
   the row ref. The act button holds by reason while pending, so it keeps
   focus through the write. A swap between two host elements of the same type
