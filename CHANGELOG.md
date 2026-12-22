@@ -12,6 +12,332 @@ under `changelog.d/` (see its README); those are assembled here at release time 
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-22
+
+### Added
+
+- **Google Antigravity as an agent CLI.** Pick Google Antigravity (CLI) in
+  Settings → AI for commit messages, branch names, pull request descriptions and
+  reviews, or as the agent for sessions, Plan and Research, signed in with your
+  Google account and no API key. It runs on Windows with agy 1.5.20 or newer, on
+  this computer only. Effort comes from the model you pick (models whose
+  names end in low, medium, high or xhigh), and each run draws on your weekly
+  Antigravity quota. When a permission rule blocks a review's step, or
+  Antigravity skips one it lacks permission for, the finished review keeps a
+  warning line saying so, in Previous reviews and in what an automation posts. A
+  review that isn't agentic can't read your files, so a file read blocked there
+  adds no warning.
+- **Create labels from the label picker.** In the **Labels** picker of a pull
+  request, issue or GitHub discussion, and in **Create issue** and **Create
+  pull request** (**Create merge request** on GitLab), type a name no label has
+  yet and pick **Create label**: choose one of eight colors or enter a hex, add
+  an optional description, and the new label comes back already checked. Works
+  on GitHub and GitLab, and agents can create labels over MCP when remote
+  writes are on.
+- **Tree view for the file list beside a diff.** Group a commit's, comparison's,
+  stash's or pull request's changed files, or an agent session's changes, by
+  directory and fold the folders you're done with, using the mouse or the arrow
+  keys. One toggle covers every such list, and *Toggle directory tree view in
+  file lists* is in the command palette.
+- **Find in page.** Search the text you're reading in a release's notes on the
+  **Tags** tab, in pull request, issue and discussion conversations (local and
+  Jira ones included), in the comments listed under a commit, a project's
+  status update history, a README in Explore, the description of a Dependabot
+  alert, a security advisory or a GitLab finding, the AI review you run on a
+  pull request and the saved reviews you expand under Previous reviews, an
+  agent's replies in a session, plan or research run, and in the user guide,
+  the same way on Windows, macOS and Linux. In a diff it searches a Markdown
+  file's rendered Preview and the review threads and commit comments drawn on
+  its lines, on Changes, History, Compare, pull requests, stashes, **Recover
+  lost work**, a file's history and an agent session's changes. Every match is
+  highlighted with a count such as "2 of 13", **Match case** and **Match whole
+  word** narrow the search, and `Enter` / `Shift`+`Enter` in the find field, or
+  `F3` / `Shift`+`F3` outside a text box, step through the matches. Open it
+  with `Ctrl`+`Alt`+`F` (`⌘`+`⌥`+`F` on macOS), or press the filter shortcut
+  (`Ctrl`/`⌘`+`F`) anywhere in the pane you're reading, its comment box
+  included (a diff counts while it shows a Markdown Preview), or a second time
+  in a list or file filter. On a screen with no list or file filter, you can
+  use the shortcut anywhere but a Raw diff to search the text you're reading.
+  On a pane with no text to search, find stays out of the way and the shortcut
+  does its usual job, focusing the list or file filter where the screen has
+  one. Outside a text box, `F3` opens find on your last search.
+- The MCP server's `diff_refs` tool takes an optional `path` and returns only
+  that file's or folder's diff between the two refs. Renames come back paired
+  when the read can include each renamed file's other side, and as separate
+  halves otherwise.
+- The MCP server's `pull_request_diff` tool takes an optional `path` and returns
+  only that file's part of the pull request's diff, matched on either side of a
+  rename.
+- **Mermaid flowcharts in rendered Markdown.** A fenced `mermaid` block that
+  describes a flowchart shows as a diagram wherever GitDesktop renders
+  Markdown: pull request and issue descriptions, comments, READMEs and the
+  diff's Markdown preview. It is drawn in your theme's colors and keeps the
+  colors the diagram gives its own nodes and links. Click it, or move to it
+  with `Tab` and press `Enter`, and it opens in the image viewer; **Show
+  source** under it shows the block's text. A block that can't be drawn stays
+  a code block with a note.
+- **Tab bar down the side.** Set **Settings → Appearance → Sidebar tabs →
+  Position** to **Side** and the repository sidebar lists every tab down its
+  left edge: your chosen tabs first, then the rest in groups, each one click
+  away. Turn off **Show tab names** for a slim icon bar; in a narrow window the
+  names step aside by themselves.
+- **Choose your sidebar tabs.** Pick which three tabs sit in the repository
+  sidebar's row, and in what order, under **Settings → Appearance → Sidebar
+  tabs**; the rest stay in the row's **More ▾** menu, and each tab keeps its
+  shortcut wherever it sits. A repository opens on the first of your three tabs
+  (or, when that tab is hidden along with AI features, on the tab that takes its
+  place), unless GitDesktop remembers where you left it; opening a pull request,
+  issue, run or task still takes you to its own tab. **Customize tabs…** in the
+  More menu goes straight to the setting.
+
+### Changed
+
+- **The collapsed sidebar shows every tab.** Its icon strip lists every tab,
+  your chosen tabs first and the rest in groups, with a **Customize sidebar
+  tabs** button at the foot, where it used to show three tabs and a More button.
+  On the strip, selecting any of your chosen tabs keeps the sidebar collapsed;
+  any other tab reopens it. The arrow keys move along the strip without
+  switching tabs, and **Enter** or **Space** opens the one you land on.
+- The **Labels** picker now searches as you type, scrolls long lists inside the
+  popover, and lists the labels already applied first. From the keyboard, the
+  arrow keys move through the labels and Enter checks or unchecks the one you're
+  on. Typing highlights the first label that matches, so Enter checks or
+  unchecks it straight away; when none matches, the **Create label** row is
+  highlighted. Everything you type goes to the search, spaces included. Tab
+  stays inside the picker. The pickers in **Create issue** and **Create pull
+  request** (**Create merge request** on GitLab) take the same keys.
+- Deleting a saved AI review, or kept partial output, from a pull request's
+  **Previous reviews** now asks you to confirm first.
+- **Pull, Merge and Update from stop under a subtree merge setting.** When
+  your Git settings choose a subtree merge (`pull.twohead`, or a subtree
+  strategy or option in the branch's merge options), GitDesktop can't tell
+  which ignored files that merge would replace, so it stops instead of running
+  it. **Pull with rebase**, **Merge** and **Update from** on the branch you
+  have checked out stop whenever the setting is on, and so does a pull Git has
+  to run whole. Other pulls, **Update from** on a branch checked out in
+  another worktree, and the fast-forward that finishes a local pull request's
+  merge or brings a GitLab or Bitbucket pull request's branch up to date stop
+  when there are changes to bring in. Each says why. Run the operation with
+  Git in a terminal when you want the subtree merge.
+- **Find on Windows.** The webview's built-in find box no longer opens.
+  GitDesktop's own find bar replaces it in the panes it covers. Everywhere
+  else, such as in Settings or a diff that shows only code, `Ctrl`+`F` and `F3`
+  no longer open a find box.
+
+### Fixed
+
+- The Agent tab's composers now keep every control in reach in a narrow
+  window: for a task, a plan or research, the pickers fold onto extra lines,
+  and in a very short window the panel scrolls so the submit button can
+  always be reached. The follow-up box under a plan or a research report
+  keeps its **Send** in reach the same way, and the buttons above it move
+  onto further lines instead of running off the edge. In a session, the
+  terminal panel gives the reply box its room, shrinking down to its title
+  bar if it has to, and the reply box scrolls by itself only in a window too
+  short for it. Notifications in a session sit above the reply box, so they
+  never cover **Send**, and a container terminal's title bar stays on one
+  line, with the ports it was asked to publish one click away under
+  **Terminal · container**. The **@** file and **/** command lists stay
+  inside the window too, opening below the composer when there isn't room
+  above it.
+- A new agent session that follows your saved isolation setting no longer starts
+  outside a container when loading your settings reports an error. The session
+  doesn't start, and you're told and can try again.
+- A session you stop while it is starting or while its agent is working stays
+  cancelled with no failure notice, even if its start-up then fails or an error
+  arrives afterward.
+- An agentic review you start from the panel, of a remote or a local pull
+  request, can pull each file the prompt cut or left out, one file at a time
+  (except Codex and Antigravity reviews, and pull requests opened under a
+  fork's **Upstream** view). A file past GitDesktop's read limit for a remote
+  pull request's diff can still be read as a whole file.
+- Switching AI provider in Settings or in the pull request review panel no
+  longer hands the new provider the previous one's CLI path, and switching back
+  before you leave that page brings back the path you had set.
+- AI conflict resolution now stays within the width of a narrow pane: its view
+  switcher wraps, and a long model name shortens so the file path stays visible.
+  In a pull request's conflict views, long paths and lines stay inside the
+  editor.
+- AI conflict resolution now opens the proposed file for your review when the
+  agent sends its whole answer at once, as Codex does.
+- **AI label suggestions on GitLab keep each label's own capitalization**, so a
+  project with both `bug` and `Bug` gets the one the draft named.
+- An Anthropic API key now works for generation, reviews, **Test connection**
+  and the live model list.
+- When a remote pull request's diff is too large to read in full, an automated
+  review of it now takes the changed files from the pull request where it can
+  read them, so files past the cut stay on the list it reviews, and the review
+  is told when that list may be incomplete. A review that reads only the diff
+  still leaves off the files your AI ignore rules hide. Automated agentic
+  reviews run by a CLI agent are also told to read the files the diff left
+  out, as reviews from the panel are.
+- Best-of-N keeps your prompt in the composer when none of its sessions could
+  start, so you can adjust and run it again.
+- Closing a file's menu in the Changes list after that file was staged,
+  unstaged or folded away keeps keyboard focus in the Changes panel, so you can
+  carry on from the keyboard without a click.
+- Staging an untracked nested repository in the Changes list moves on to the
+  next file, the way staging any other file does.
+- In the Changes list's directory tree view, an untracked nested repository
+  shows as one row named for its folder, with a trailing slash.
+- A CLI agent review that reads your repository, Codex reviews included, works
+  from the commit it reviews, checked out for the agent when your checkout is
+  at another commit, and stops with a message when GitDesktop can't tell which
+  commit that is or can't prepare it; an agentic review by an API model stops
+  the same way when GitDesktop can't tell which commit it reads.
+- Closing the command palette with Escape puts keyboard focus back where you
+  were, when that control is still there and can take it, and a command run
+  from it starts from there too, so the arrow keys keep working without a click.
+- Collapsing the comment box with the "Collapse or expand the comment box"
+  command while you work elsewhere, such as in a sidebar list, leaves keyboard
+  focus where you were; from inside the box, focus moves to the folded strip.
+- Jumping to the next or previous conflict now brings the start of its header
+  back into view when the file is scrolled sideways.
+- Resolving a pull request's conflicts in a narrow window now stacks the
+  conflicted files above the editor, so the editor keeps the full width of
+  the pane and the file list scrolls on its own.
+- **Labels with double quotes in their names apply when you create a pull
+  request on GitHub**, along with the other labels and assignees you picked
+  for it.
+- **Detail views fit short windows.** In a short window, the details of a pull
+  request, issue, discussion, workflow run or commit now scroll as one column,
+  header included, and the content under the header keeps room to read.
+  A pull request's merge, close and draft buttons stay pinned at the bottom,
+  and Insights and the detail views no longer give the whole window its own
+  scrollbar.
+- Diffs keep their room in a narrow window: hunk headers stay on one line
+  (hover one to read it in full) beside a compact Stage or Unstage button,
+  the line-staging hint folds to a single line with a More button, the
+  line-selection row keeps every action on screen, and line numbers take
+  only the columns the file needs.
+- The MCP server's `commit_diff` and `working_diff` tools, and AI branch
+  names drafted from uncommitted work, now work in a repository that holds a
+  file or folder named like a branch or `HEAD`.
+- **Edits stay with the pull request or issue on screen.** When you select
+  another one, the controls that would change it now wait until it has loaded:
+  deleting a saved AI review, GitLab time tracking, submitting or discarding a
+  pending review, and a Jira issue's fields. Edit and delete dialogs act only on
+  the item they were opened for.
+- **A fast-forward-only pull never merges a diverged branch.** When your
+  branch and its upstream have diverged, **Pull** refuses the way
+  `git pull --ff-only` does and makes no merge commit, even when the repository
+  configures a merge strategy that would merge anyway (`pull.twohead`, or
+  `-s ours` / `-s subtree` in the branch's merge options). Re-syncing a GitLab
+  or Bitbucket pull request's worktree with its branch refuses a diverged
+  branch the same way.
+- Typing in the author and label filter (the funnel) on the **Pull Requests**
+  and **Issues** lists highlights the first matching author or label and lists
+  its group first. When nothing matches, it highlights the row that filters by
+  that exact name as an author. Enter picks the highlighted row unless that row
+  is unavailable, and the filter stays open with your search in place for the
+  next pick.
+- Opening the author and label filter (the funnel) on the **Pull Requests** and
+  **Issues** lists from the keyboard starts on the first author or label you
+  have selected, the row Enter acts on.
+- **Pulls check freshly fetched commits for ignored files in more setups.** A
+  pull that merges or fast-forwards also checks the commits it has just
+  fetched when `submodule.recurse` or `pull.ff` is set, when the remote also
+  fetches tags or custom refs, and when the branch lists more than one
+  upstream branch. A remote set up to fetch straight into your local branches
+  is the exception: Git runs that pull itself.
+- **Creating a GitHub issue with a label the repository doesn't have stops
+  before anything is created.** The message names the label, for example one
+  an agent passed over MCP, and neither the issue nor a new label is made.
+- The **Labels** pickers on GitHub and GitLab list a repository's labels past
+  the first 100, up to 1,000, and GitLab merge requests and issues show those
+  labels in their own colors. Agents listing labels over MCP get the same
+  longer list.
+- **The label picker on a pull request or issue applies only the labels you
+  checked or unchecked**, so a label a teammate adds or removes while the
+  picker is open is left alone.
+- The MCP server's `commit_diff`, `working_diff` and `diff_refs` tools name
+  files from the repository root and include changes outside the server's
+  folder when that folder is a subfolder of a repository with git's
+  `diff.relative` on.
+- **Merge commits from a merging pull or Update from follow Git's wording.**
+  With `merge.log` on, the message lists the merged commits once and carries
+  no credit lines. **Update from** on a branch checked out in another worktree
+  titles its merge the way an in-place update does. On Windows, a pull that
+  merges completes however long that message grows.
+- **Large merges and rebases get time to finish.** A merge, a rebase or
+  **Change base…**, the rebase behind a pull with rebase, continuing or
+  aborting a rebase, **Edit history** and the other rewrites that replay
+  commits, a local pull request's update or merge (except **Rebase and
+  merge**), **Update from** and a fast-forward of a checked-out branch all get
+  at least the ten-minute allowance other working-tree operations have. Most
+  had 30 seconds.
+- **Branches with no shared history are named, with a next step.** When Git
+  refuses a pull without rebase, a merge or **Update from** another branch
+  because the two histories have no commit in common, the toast names both
+  branches and says what to do: fix the remote's URL when it's the wrong
+  repository (**Change remote URL…** in the repository menu covers `origin`),
+  or merge in a terminal with `--allow-unrelated-histories` to join the two on
+  purpose. In a shallow clone it points to `git fetch --unshallow` instead,
+  since the missing history can hold the shared commit. Git's own message
+  stays under **Details**, and the **Merge** dialog shows the verdict before
+  you run it. A few pulls that Git has to run whole show only Git's own
+  message.
+- In a narrow window the header's **Publish repository…** button folds to an
+  icon, and a long repository name shows more of itself wherever the header
+  has room to spare. The button keeps its name for screen readers and still
+  explains itself on hover. At a raised interface zoom, the smallest window
+  now leaves the header more room for its badges and sync controls.
+- A pull stops with Git's own error when `pull.autoStash` or `rebase.autoStash`
+  holds a value that is not a boolean, before anything is fetched or stashed.
+- **Keep skips commits the rewritten upstream already holds.** When a pull
+  with rebase asks whether to keep or drop commits a rewritten upstream left
+  out, **Keep** now replays only what the upstream is missing. A commit whose
+  change already landed there under another id is skipped, so the pull no
+  longer stops on a conflict over work that is already upstream. The MCP
+  server's `pull` tool keeps the same way.
+- **The conflict banner finishes a rebase that stops while recreating
+  a merge.** When Git is set to keep merges during a rebase
+  (`rebase.rebaseMerges`) and one of them conflicts, **Continue
+  rebase** and **Abort** now act on the rebase. The recreated merge
+  keeps its author and date, and its commits stay on the branch.
+- **Pull with rebase asks before replaying your branch onto an unrelated
+  history.** When the upstream shares no commit with your branch and Git has no
+  record of where your work started on it, the pull stops before your branch
+  changes and names the upstream, its remote URL when it has one, and how many
+  local commits it would replay. **Cancel** has the focus and **Replay N
+  commits** goes ahead, and the **Rebase** dialog asks the same way before
+  rebasing onto a branch with no shared history. When Git can still trace where
+  your work started, the pull replays only your own commits, as before. That
+  also holds when your branch lists two upstream branches and the first was
+  deleted on a remote that fetches only branches: only your own commits move
+  onto the one that remains. Remotes that also fetch tags or custom refs get
+  this question, and the keep-or-drop question for a rewritten upstream, too.
+- The **Repository files** confirmations are clearer about what an action
+  changes: removing an ignore rule notes that a rule in your global Git excludes
+  file stops applying in every repository that uses it, and force-adding a
+  folder says its ignored files aren't listed one by one.
+- A Research run keeps its earlier answers after a restart, even when its last
+  follow-up was stopped before it produced any text.
+- Cancelling a review while its workspace is being prepared stops it before the
+  agent starts.
+- An AI review pins the commit it reads whenever GitDesktop can name it: its
+  diff, the repository files it reads and the saved review come from that
+  commit, and a review stops with a message when its pull request keeps moving
+  while it loads or its diff can't be tied to that commit. An agentic review's
+  pull request tools still read the pull request as it is on the forge, a CLI
+  agent review run in a checkout already at that commit also reads its
+  uncommitted edits, a review you start from the panel that doesn't read your
+  repository can read the diff unchecked when its pull request's full head
+  commit can't be read, and so can an automated review that doesn't read your
+  repository, when its event names no head commit and a read of the pull
+  request fails or gives no full head commit. Your project's
+  `.gitdesktop/instructions.md` is still read from your checkout.
+- A review of a large pull request is asked to report partial coverage even
+  when your AI ignore patterns trim its diff enough to fit the prompt. When
+  the part of a diff within the size limit for what a review reads has
+  nothing to review, GitDesktop says the diff reached that limit.
+- An agent session's **Working changes** list shows each file once, even after
+  its deletion was staged and the file was created again.
+- **Stash and reapply** stops a pull or merge, and puts your changes back, when
+  stashing them would change the Git settings the operation runs with: a file
+  in your working tree that your Git config includes has uncommitted changes.
+  Commit or discard those changes, then try again.
+
 ## [0.17.1] - 2026-12-12
 
 ### Changed
@@ -6983,7 +7309,8 @@ built on Tauri 2; every GitHub feature runs through the GitHub CLI (`gh`).
 - Diff-renderer exceptions are caught by an error boundary instead of taking
   down the whole app.
 
-[Unreleased]: https://github.com/theBGuy/GitDesktop/compare/v0.17.1...HEAD
+[Unreleased]: https://github.com/theBGuy/GitDesktop/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/theBGuy/GitDesktop/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/theBGuy/GitDesktop/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/theBGuy/GitDesktop/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/theBGuy/GitDesktop/compare/v0.15.0...v0.16.0
