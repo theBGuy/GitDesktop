@@ -1,5 +1,5 @@
 import { homeDir } from "@tauri-apps/api/path";
-import { cleanup } from "@testing-library/react";
+import { act, cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PlanView } from "@/features/plan/PlanView";
 import { type PlanRun, usePlanStore } from "@/features/plan/store";
@@ -8,12 +8,18 @@ import { type ResearchRun, useResearchStore } from "@/features/research/store";
 import { AgentTranscript } from "@/features/sessions/AgentTranscript";
 import type { TranscriptSegment } from "@/lib/ai/agent";
 import { loadHomeFolder } from "@/lib/ai/own-folders";
+import { repoIdentityStrict } from "@/lib/git/repo-identity";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { invoke } from "@/lib/tauri/invoke";
 import { renderWithClient } from "./markdown-mermaid-fixtures";
 
 vi.mock("@tauri-apps/api/path", () => ({ homeDir: vi.fn() }));
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/tauri/invoke")>();
+  return { ...real, invoke: vi.fn(real.invoke) };
+});
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
@@ -212,15 +218,26 @@ describe("AgentTranscript with hideFolders", () => {
     expect(text()).toContain("Edit src/a.ts:5 and src/b.ts:3.");
   });
 
-  it("applies a home folder that becomes known between two renders", async () => {
+  it("applies a home folder that becomes known after the reply is drawn", async () => {
     await homeIs("");
     const body = `Open ${HOME}/x.ts`;
-    const view = renderWithClient(show(body));
+    renderWithClient(show(body));
     expect(text()).toContain(body);
-    await homeIs(HOME);
-    view.rerender(show(body));
+    await act(() => homeIs(HOME));
     expect(text()).toContain("Open ~/x.ts");
     expect(text()).not.toContain(HOME);
+  });
+
+  it("applies a main checkout that becomes known between two renders", async () => {
+    const main = "D:/main/shop";
+    const body = `Open ${main}/x.ts`;
+    const view = renderWithClient(show(body));
+    expect(text()).toContain(body);
+    vi.mocked(invoke).mockResolvedValueOnce(`${main}/.git`);
+    await repoIdentityStrict(REPO);
+    view.rerender(show(body));
+    expect(text()).toContain("Open shop/x.ts");
+    expect(text()).not.toContain(main);
   });
 
   it("opens project files only, from the project down", () => {
@@ -236,6 +253,64 @@ describe("AgentTranscript with hideFolders", () => {
       ["~/x/run.py", null],
       ["~\\notes\\todo.md", null],
     ]);
+  });
+});
+
+describe("a path of another checkout", () => {
+  const TREE = "D:/wt/feat";
+  const MAIN = "D:/main/Shop";
+  const body = `\`${MAIN}/src/a.ts\` \`D:\\main\\Shop\\b.ts:3\` \`shop/c.ts\` \`${TREE}/src/d.ts\` \`shopping/e.ts\``;
+  const show = (baseDir: string, hideFolders: boolean, text = body) => (
+    <AgentTranscript
+      segments={[{ type: "text", text }]}
+      baseDir={baseDir}
+      hideFolders={hideFolders}
+    />
+  );
+  /** Tells the app that `path` is a linked worktree of MAIN. */
+  async function learnMain(path: string) {
+    vi.mocked(invoke).mockResolvedValueOnce(`${MAIN}/.git`);
+    await repoIdentityStrict(path);
+  }
+  const marks = () =>
+    [...document.querySelectorAll("code")].map((el) => [
+      el.textContent,
+      el.getAttribute("data-gd-file"),
+      el.getAttribute("role"),
+    ]);
+
+  it("is no link, and one of the worktree still is", async () => {
+    await learnMain(TREE);
+    renderWithClient(show(TREE, true));
+    expect(marks()).toEqual([
+      ["Shop/src/a.ts", null, null],
+      ["Shop\\b.ts:3", null, null],
+      ["shop/c.ts", null, null],
+      ["src/d.ts", "src/d.ts", "button"],
+      ["shopping/e.ts", "shopping/e.ts", "button"],
+    ]);
+  });
+
+  it("loses its link when the checkout becomes known", async () => {
+    const tree = "D:/wt/late";
+    const text = "Open `Shop/src/a.ts` and `src/b.ts`";
+    const view = renderWithClient(show(tree, true, text));
+    expect(marks()).toEqual([
+      ["Shop/src/a.ts", "Shop/src/a.ts", "button"],
+      ["src/b.ts", "src/b.ts", "button"],
+    ]);
+    await learnMain(tree);
+    view.rerender(show(tree, true, text));
+    expect(marks()).toEqual([
+      ["Shop/src/a.ts", null, null],
+      ["src/b.ts", "src/b.ts", "button"],
+    ]);
+  });
+
+  it("stays a link without hideFolders", async () => {
+    await learnMain(TREE);
+    renderWithClient(show(TREE, false, "`Shop/src/a.ts`"));
+    expect(marks()).toEqual([["Shop/src/a.ts", "Shop/src/a.ts", "button"]]);
   });
 });
 

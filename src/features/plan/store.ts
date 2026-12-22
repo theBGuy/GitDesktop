@@ -14,11 +14,7 @@ import {
   type TranscriptSegment,
 } from "@/lib/ai/agent";
 import { HOST_HOME_CLEANUP } from "@/lib/ai/agent-capabilities";
-import {
-  createLocalLinkCleaner,
-  withoutLocalFileLinks,
-} from "@/lib/ai/local-file-links";
-import { ownFolders } from "@/lib/ai/own-folders";
+import { createRunCleaner } from "@/lib/ai/own-folders";
 import {
   buildPlanPrompt,
   extractPlanDraft,
@@ -114,16 +110,17 @@ export interface PlanRun {
   /** The user stopped this run mid-turn (Stop). Idle but restartable; tells the
    *  result view to offer Restart instead of treating partial output as a draft. */
   stopped: boolean;
-  /** The latest streamed plan markdown (replaced each turn — a refine re-outputs
-   *  the full updated plan), without links to local files or the user's own
-   *  folders; `segments` keep both. */
+  /** The latest turn's streamed prose, cleaned (replaced each turn — a refine
+   *  re-outputs the full updated plan); empty after a run whose CLI sent its
+   *  answer whole. `segments` keep the links to local files and the user's own
+   *  folders. */
   text: string;
   /** Transient tool-activity note (e.g. "Reading files…"). */
   status: string;
   /** The interleaved render of the latest turn — prose runs + tool steps in order
-   *  (`text` is the same prose, concatenated, kept for parsing the draft).
-   *  Persisted with the run (absent only on runs saved before this field existed →
-   *  the transcript falls back to `text`). */
+   *  (`text` is the streamed prose, cleaned; empty after a run whose CLI sent its
+   *  answer whole). Persisted with the run (absent only on runs saved before this
+   *  field existed → the transcript falls back to `text`). */
   segments?: TranscriptSegment[];
   /** Parsed + path-validated result, set when the turn completes. */
   draft: PlanDraft | null;
@@ -260,8 +257,7 @@ export const usePlanStore = create<PlanState>((set, get) => {
     // nothing.
     if (superseded()) return;
     let finalText = "";
-    const folders = ownFolders(run0.repoPath);
-    const clean = createLocalLinkCleaner(folders);
+    const clean = createRunCleaner(run0.repoPath);
     let errored = false;
     // Set by a reset/re-key notice: this run's next `nativeSession` replaces the
     // stored id. Run-local on purpose: a failed reset turn must not leave it armed
@@ -417,10 +413,10 @@ export const usePlanStore = create<PlanState>((set, get) => {
       return;
     }
     const parsed = extractPlanDraft(finalText);
-    // Cleaned after the parse, which unwraps a fence around the whole answer: links
-    // inside a fence are code, and left alone.
-    const title = withoutLocalFileLinks(parsed.title, folders);
-    const body = withoutLocalFileLinks(parsed.body, folders);
+    // Cleaned after the parse, which drops a fence around the whole answer
+    // whatever its label: the cleaner leaves a fence labelled as code alone.
+    const title = clean(parsed.title);
+    const body = clean(parsed.body);
     if (!body.trim()) {
       patch(id, {
         generating: false,

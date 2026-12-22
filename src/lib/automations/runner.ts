@@ -25,6 +25,7 @@ import {
   type OwnCommentsContext,
   resolveOwnCommentsContext,
 } from "@/lib/ai/own-context";
+import { createRunCleaner } from "@/lib/ai/own-folders";
 import { type PriorContext, resolvePriorContext } from "@/lib/ai/prior-context";
 import { buildReviewPrompt } from "@/lib/ai/prompt";
 import { isCliProvider, isLocalProvider } from "@/lib/ai/providers";
@@ -2173,7 +2174,11 @@ async function generateReviewText(
     buffer += chunk;
   }
   // The plain HTTP text path has no tool narration and no notices.
-  return { text: buffer, thoughts: "", notices: [] };
+  return {
+    text: createRunCleaner(event.repoPath)(buffer),
+    thoughts: "",
+    notices: [],
+  };
 }
 
 /** Delivers one finished review to wherever its event's output belongs. `resultId` is

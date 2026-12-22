@@ -138,7 +138,16 @@ function answer(random: () => number, shape: Shape): Answer {
     usual: () => `${users}/${secret()}`,
     unusual: () => `${pick([users, root])}/${id("uu")}/${secret()}`,
   }[shape.own ?? "usual"]();
-  const project = `${pick([`${root}/${id("uu")}`, `${root}/${id("uu")}_a`, home])}/${secret()}/app`;
+  const above = pick([`${root}/${id("uu")}`, `${root}/${id("uu")}_a`, home]);
+  const single = `${above}/${secret()}/app`;
+  // Another checkout of the project's repository: anywhere, around it or inside it.
+  const [project, checkout] = pick([
+    [single, `${root}/${id("uu")}/${secret()}/web`],
+    [single, `${home}/${secret()}/web`],
+    [single, `${single}/${id("uu")}/web`],
+    [`${above}/${secret()}/web/${id("uu")}/app`, ""],
+  ]).map((path, _, [own]) => path || own.slice(0, own.indexOf("/web/") + 4));
+  const owned = [home, project, checkout];
 
   /** An own folder and the separator it is written with. */
   const spell = (path: string): [at: string, separator: string] => {
@@ -162,9 +171,9 @@ function answer(random: () => number, shape: Shape): Answer {
   };
   /** An own folder in prose or code: only the folder itself changes. */
   const ownPath = (): Piece => {
-    const isHome = maybe(0.4);
-    const [at, separator] = spell(isHome ? home : project);
-    const short = isHome ? "~" : at.slice(-3);
+    const own = pick([home, home, project, project, checkout]);
+    const [at, separator] = spell(own);
+    const short = own === home ? "~" : at.slice(-3);
     const marks = ["", ".", "_", "@", "$"].map((mark) => mark + id("t"));
     const starts = [...marks, `(${id("t")})`];
     const tail = [pick(starts), ...times(2, folder)].join(separator);
@@ -178,7 +187,7 @@ function answer(random: () => number, shape: Shape): Answer {
     ]);
     const inside = {
       text: at + separator + tail + end,
-      cleaned: (isHome ? short + separator : "") + tail + end,
+      cleaned: (own === project ? "" : short + separator) + tail + end,
     };
     // An escape or a glob after the folder is no name in it.
     const after = pick(["", "", separator, `${separator}**`, ":12", "'s"]);
@@ -188,7 +197,8 @@ function answer(random: () => number, shape: Shape): Answer {
       cleaned: short + (after || newline),
     };
     const other = same(at + pick(["2", "-old", "_x", ".bak", "é"]) + separator);
-    const stays = !shape.loose && (isHome || !project.startsWith(home));
+    const isInside = owned.some((path) => own.startsWith(`${path}/`));
+    const stays = !shape.loose && !isInside;
     return pick([inside, inside, inside, alone, stays ? other : alone]);
   };
 
@@ -197,7 +207,7 @@ function answer(random: () => number, shape: Shape): Answer {
     const last = maybe(shape.space) ? `${id("d")} ${id("d")}` : id("d");
     const names = [...times(3, folder), isFolder ? last : file()];
     if (shape.own && maybe(0.7)) {
-      const base = pick([project, home]);
+      const base = pick(owned);
       const ours = isDrive(base) ? "file:///" : "file://";
       const editor = `vscode://file${isDrive(base) ? "/" : ""}`;
       const scheme = base.startsWith("//") ? "file:" : pick([ours, editor]);
@@ -404,14 +414,14 @@ function answer(random: () => number, shape: Shape): Answer {
     ])();
   const { text, cleaned } = joined([sentence(), ...times(2, block)], "\n\n");
   const crlf = (part: string) => part.replaceAll("\n", "\r\n");
-  const given = root ? back(project) : project;
+  const given = (path: string) => (root ? back(path) : path);
   return {
     ...(maybe(0.15)
       ? { text: crlf(text), cleaned: crlf(cleaned) }
       : { text, cleaned }),
     // Folders that are in no text change nothing.
     own: shape.own
-      ? { projects: [given], home }
+      ? { projects: [given(project)], checkouts: [given(checkout)], home }
       : pick([
           undefined,
           { projects: ["E:/work/other"], home: "/home/some one" },

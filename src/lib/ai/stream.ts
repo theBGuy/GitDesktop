@@ -15,8 +15,7 @@ import {
 } from "./agent";
 import { ALWAYS_READS_REPO } from "./agent-capabilities";
 import { createAiClient, ModelRefusalError, runAgenticStream } from "./client";
-import { createLocalLinkCleaner } from "./local-file-links";
-import { ownFolders } from "./own-folders";
+import { createRunCleaner } from "./own-folders";
 import { isCliProvider } from "./providers";
 import { type CliSettleOutcome, createCliSettle } from "./stream-settle";
 import type { AiSettings } from "./types";
@@ -182,9 +181,7 @@ export async function runCliStream({
       const run = createCliSettle({
         setText,
         setStatus,
-        clean: verbatim
-          ? undefined
-          : createLocalLinkCleaner(ownFolders(repoPath, cwd)),
+        clean: verbatim ? undefined : createRunCleaner(repoPath, cwd),
         onNotice: onNotice
           ? (code, text) => {
               const { note } = noticeEffect({ code, text });
@@ -248,7 +245,7 @@ export interface StreamAiOpts {
   ai: AiSettings;
   system: string;
   prompt: string;
-  /** Working directory / repo root (CLI providers only). */
+  /** The run's repo root. Prose output has it shortened outside fenced code. */
   repoPath: string;
   /** Commit under review, for a CLI review worktree; omit for non-review flows. */
   headSha?: string;
@@ -291,7 +288,7 @@ export interface StreamAiOpts {
   isCancelled?: () => boolean;
   /** Receives each shown notice sentence the run sends. CLI path only. */
   onNotice?: (text: string) => void;
-  /** See `CliStreamOpts.verbatim`. CLI path only; HTTP text is never rewritten. */
+  /** See `CliStreamOpts.verbatim`; it holds for both paths. */
   verbatim?: boolean;
   /** CLI path: receives the agent review id (cancel via `cancelAgentReview`). */
   onCliId: (id: string) => void;
@@ -355,6 +352,7 @@ export async function streamAi({
   }
   const abort = new AbortController();
   onAbort(abort);
+  const clean = verbatim ? (text: string) => text : createRunCleaner(repoPath);
   // HTTP-provider agentic review: drive a native tool loop instead of the plain
   // text stream. The tools read at the PR head ref (no worktree), so best-effort
   // fetch that commit first — a fork PR's head may not be a local object yet
@@ -372,9 +370,10 @@ export async function streamAi({
       prompt,
       tools: reviewTools,
       abortSignal: abort.signal,
-      setText,
+      // Cleaned out here, since the loop splits its raw text by position.
+      setText: (text) => setText(clean(text)),
       setStatus,
-      onThoughts,
+      onThoughts: (text) => onThoughts?.(clean(text)),
     });
     return;
   }
@@ -391,7 +390,7 @@ export async function streamAi({
       rejectRefusal,
     })) {
       buffer += chunk;
-      setText(buffer);
+      setText(clean(buffer));
     }
   } catch (e) {
     // The refusal text already streamed; clear it so a failed-run partial can't keep it.
@@ -411,10 +410,9 @@ export interface RunStreamArgs {
 /**
  * Generic streaming-AI hook: routes a system+prompt to an HTTP provider (Vercel
  * AI SDK) or a CLI agent subprocess, accumulating the response into `text`.
- * `repoPath` is only used by CLI providers. `run` resolves with the final text of a
- * run that completed, and null for one that failed, was cancelled or was superseded.
- * A caller consuming the result reads that, never `text`: a run can settle before
- * React commits its last update.
+ * `run` resolves with the final text of a run that completed, and null for one that
+ * failed, was cancelled or was superseded. A caller consuming the result reads that,
+ * never `text`: a run can settle before React commits its last update.
  */
 export function useAiTextStream() {
   const [generating, setGenerating] = useState(false);

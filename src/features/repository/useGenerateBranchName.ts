@@ -15,6 +15,7 @@ import {
   filterPathsByAiIgnore,
   lossyListingRows,
 } from "@/lib/ai/ignore";
+import { createRunCleaner } from "@/lib/ai/own-folders";
 import { buildBranchNamePrompt, extractBranchName } from "@/lib/ai/prompt";
 import {
   gitBranchDiff,
@@ -250,7 +251,9 @@ export function useGenerateBranchName(repoPath: string) {
       });
 
       if (buffer === null) return;
-      const name = sanitizeRefName(extractBranchName(buffer));
+      // The parse drops a fence the stream's own clean read as code.
+      const parsed = createRunCleaner(repoPath)(extractBranchName(buffer));
+      const name = sanitizeRefName(parsed);
       if (name) opts.onName(name, used.source);
       else toast.error("Couldn't generate a branch name — try again.");
     },

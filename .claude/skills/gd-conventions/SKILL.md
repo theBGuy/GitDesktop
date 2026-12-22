@@ -2552,6 +2552,21 @@ one grep away on the named symbol. Grows via Conventions-sync.
   review text; a manual post (the panel or Previous reviews) leaves them out of
   the body, and an automated post carries them on one `Reviewer warnings:`
   line, written by `buildAiCommentBody` (`src/lib/ai/comment-branding.ts`).
+- **AI prose and the user's folders** — every AI stream whose output is prose
+  goes through `createRunCleaner(repoPath)` (`src/lib/ai/own-folders.ts`)
+  before it is shown, saved or posted, API providers included. It takes every
+  folder of the user's that the run reads, its repository and its review
+  worktree: `repoPath` is the run's, never the open repository's, and a run in a
+  worktree passes that folder too, `createRunCleaner(repoPath, cwd)`. Make one
+  per run and give it the whole text each time, the finished text included: it
+  asks `ownFolders` again on every call, since the home folder or a main checkout
+  can become known mid-run, so no run keeps a folder list of its own. Text that is
+  unwrapped or parsed afterwards is cleaned again after the parse, since a parser
+  can drop a fence the cleaner read as code. Output that is file content or data (a
+  merged file, a script, JSON) passes `verbatim`. A stored transcript keeps
+  its raw `segments`, so a view that shows them passes `AgentTranscript` its
+  `hideFolders` (Plan and Research do); agent-session transcripts are raw on
+  purpose.
 - **Review reads the repository** — review preparation and the head
   requirement read the effective repository access, `cliReadsRepo`
   (`src/lib/ai/stream.ts`: the user's `cliRepoAware` or the agent's

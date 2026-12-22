@@ -3,6 +3,7 @@
   project starts at the project (`C:/Work/shop/src/cart.ts` reads `src/cart.ts`)
   and your home folder reads `~` with the rest of the path after it, so these
   paths leave out your account name and the folders above your project. This
-  covers plain text and inline code. A link to a file on your computer becomes
-  plain text with its line number, also when the link is missing its closing
-  parenthesis. Code blocks stay as the AI wrote them.
+  covers plain text and inline code. A link to a file on a Windows drive, in your
+  home folder or in your project becomes plain text with its line number, and a
+  link that is missing its closing parenthesis is cleaned up too. Fenced code
+  blocks stay as the AI wrote them.

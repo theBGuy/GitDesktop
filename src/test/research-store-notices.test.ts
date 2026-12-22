@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  assembleSessionReport,
   distillPhase,
   type ResearchGenerateArgs,
   type ResearchRun,
@@ -15,6 +16,7 @@ import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { readRepoInstructions } from "@/lib/git/api";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
+import { learnHome } from "./learn-home";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
@@ -692,6 +694,18 @@ describe("distill", () => {
     expect(find("a")?.costUsd).toBe(0.2);
   });
 
+  it("D3a a brief leaves out the run's own folders and links into them", async () => {
+    useUiStore.setState({ repoPath: "C:/other" });
+    const p = store().distillPlanBrief("a");
+    const ev = done(
+      "narr C:/repo/n.ts\n\n## Brief\n\nEdit [a](C:/repo/a.ts#L5) and `C:/repo/b.ts`.",
+      null,
+    );
+    runs[0].emit(ev);
+    runs[0].settle(ev);
+    expect(await p).toBe("## Brief\n\nEdit a:5 and `b.ts`.");
+  });
+
   it("D3b an error event or a rejected invoke returns null without throwing", async () => {
     const p1 = store().distillPlanBrief("a");
     // Text already streamed, so only the error event itself makes this null.
@@ -978,6 +992,25 @@ describe("research store: Antigravity's session folder", () => {
 });
 
 describe("research store: the run's own folders", () => {
+  it("are shortened in the session report of turns with no parsed report", () => {
+    const text = "narr\n\n# T\n\nSee `C:/repo/src/a.ts` and C:/repo.";
+    const report = assembleSessionReport({
+      ...research("a"),
+      text,
+      history: [
+        {
+          prompt: "Q",
+          text: text.replace("a.ts", "b.ts"),
+          report: null,
+          costUsd: null,
+        },
+      ],
+    });
+    expect(report).toContain("See `src/a.ts` and repo.");
+    expect(report).toContain("See `src/b.ts` and repo.");
+    expect(report).not.toContain("C:/repo");
+  });
+
   it("are shortened after another repository was opened", async () => {
     useResearchStore.setState({ runs: [research("a")] });
     useUiStore.setState({ repoPath: "C:/repo" });
@@ -991,5 +1024,21 @@ describe("research store: the run's own folders", () => {
       "See src/a.ts in `repo`, not C:/other/b.ts.",
     );
     expect(JSON.stringify(find("a")?.report)).not.toContain("C:/repo");
+  });
+
+  it("are shortened when the home folder becomes known mid-run", async () => {
+    useResearchStore.setState({ runs: [research("a")] });
+    const turn = await startTurn("a");
+    turn.emit({
+      kind: "delta",
+      text: "# T C:/Users/late\n\nC:/Users/late/a.ts",
+    });
+    expect(find("a")?.text).toContain("C:/Users/late");
+    await learnHome("C:/Users/late");
+    turn.emit({ kind: "delta", text: " in C:/repo." });
+    await turn.finish();
+    expect(find("a")?.text).toBe("# T ~\n\n~/a.ts in repo.");
+    expect(find("a")?.report?.report).toContain("~/a.ts in repo.");
+    expect(JSON.stringify(find("a")?.report)).not.toContain("late");
   });
 });

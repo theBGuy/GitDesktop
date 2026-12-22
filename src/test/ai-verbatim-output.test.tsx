@@ -14,7 +14,8 @@ import { useAnalyzeScript } from "@/features/scripts/useAnalyzeScript";
 import { useGenerateScript } from "@/features/scripts/useGenerateScript";
 import { type ReviewEvent, runAgentReview } from "@/lib/ai/agent";
 import { aiExcludePatterns } from "@/lib/ai/ignore";
-import { runCliStream } from "@/lib/ai/stream";
+import { runCliStream, streamAi } from "@/lib/ai/stream";
+import type { AiSettings } from "@/lib/ai/types";
 import {
   getSecret,
   gitReviewWorktree,
@@ -31,7 +32,16 @@ import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { useUiStore } from "@/lib/stores/ui";
+import { type Part, streamResult, text } from "./ai-stream-parts";
+import { learnHome } from "./learn-home";
 import { unmockedCommands } from "./setup";
+
+const streamTextMock = vi.hoisted(() => vi.fn());
+vi.mock("ai", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("ai")>()),
+  streamText: streamTextMock,
+}));
+vi.mock("@/lib/ai/model-factory", () => ({ createModel: () => ({}) }));
 
 // The backend is the seam: the hooks, both stream engines and the CLI client stay
 // real, so each test covers every hop the flag crosses.
@@ -205,6 +215,32 @@ describe("a prose generation loses its links to local files", () => {
     );
     expect(text).toBe("Fix `src/a.ts` in demo.");
   });
+
+  it("and the home folder when it becomes known mid-run", async () => {
+    vi.mocked(runAgentReview).mockImplementation(async (args) => {
+      args.onEvent({ kind: "delta", text: "Fix C:/Users/late/a.ts" });
+      await learnHome("C:/Users/late");
+      args.onEvent({ kind: "delta", text: " now" });
+      const text = "Fix C:/Users/late/a.ts now";
+      const done = {
+        kind: "done",
+        text,
+        isError: false,
+        costUsd: null,
+      } as const;
+      args.onEvent(done);
+      return done;
+    });
+    const onChunk = vi.fn();
+    const { result } = renderHook(() => useAiStream(REPO));
+    const text = await act(() =>
+      result.current.run(async () => ({ system: "", prompt: "p" }), {
+        onChunk,
+      }),
+    );
+    expect(onChunk.mock.calls[0]).toEqual(["Fix C:/Users/late/a.ts"]);
+    expect(text).toBe("Fix ~/a.ts now");
+  });
 });
 
 describe("a CLI run's texts and thoughts", () => {
@@ -261,5 +297,98 @@ describe("a CLI run's texts and thoughts", () => {
       registerId: vi.fn(),
     });
     expect(setText).toHaveBeenLastCalledWith("See src/a.ts:5 and b.ts.");
+  });
+});
+
+describe("an API provider's texts and thoughts", () => {
+  const RAW =
+    "See [src/a.ts](file:///C:/repos/demo/src/a.ts#L5), `C:/repos/demo/b.ts` and C:/repos/demo.";
+  const CLEAN = "See src/a.ts:5, `b.ts` and demo.";
+
+  /** One streamed block, a few characters at a time. */
+  const typed = (whole: string): Part[] => [
+    { type: "text-start", id: "1" },
+    ...(whole.match(/.{1,3}/gs) ?? []).map((part) => ({
+      type: "text-delta",
+      id: "1",
+      text: part,
+    })),
+    { type: "text-end", id: "1" },
+  ];
+  const TOOL: Part = { type: "tool-call", toolName: "read_file", input: {} };
+  const STOP: Part = { type: "finish", finishReason: "stop" };
+
+  async function run(parts: Part[], agentic: boolean, verbatim?: boolean) {
+    vi.mocked(getSecret).mockResolvedValue("test-key");
+    streamTextMock.mockReturnValue(streamResult(parts));
+    const texts: string[] = [];
+    const onThoughts = vi.fn();
+    await streamAi({
+      ai: { provider: "openai", model: "m" } as AiSettings,
+      system: "",
+      prompt: "p",
+      repoPath: REPO,
+      reviewTools: agentic ? {} : undefined,
+      setText: (t) => texts.push(t),
+      setStatus: vi.fn(),
+      onThoughts,
+      onAbort: vi.fn(),
+      onCliId: vi.fn(),
+      verbatim,
+    });
+    return { texts, onThoughts };
+  }
+
+  it.each([false, true])(
+    "never show the project's folder (agentic: %s)",
+    async (agentic) => {
+      const { texts } = await run([...typed(RAW), STOP], agentic);
+      for (const shown of texts) expect(shown).not.toContain(REPO);
+      expect(texts.at(-1)).toBe(CLEAN);
+    },
+  );
+
+  it("an agentic run's narration is clean too", async () => {
+    const parts = [...typed(`First ${RAW}`), TOOL, ...typed(RAW), STOP];
+    const { texts, onThoughts } = await run(parts, true);
+    for (const shown of texts) expect(shown).not.toContain(REPO);
+    expect(texts.at(-1)).toBe(CLEAN);
+    expect(onThoughts).toHaveBeenCalledExactlyOnceWith(`First ${CLEAN}`);
+  });
+
+  it("stay byte for byte when verbatim", async () => {
+    const plain = await run([...typed(RAW), STOP], false, true);
+    expect(plain.texts.at(-1)).toBe(RAW);
+    const parts = [...text(`First ${RAW}`), TOOL, ...text(RAW), STOP];
+    const { texts, onThoughts } = await run(parts, true, true);
+    expect(texts).toEqual([`First ${RAW}`, `First ${RAW}\n\n${RAW}`, RAW]);
+    expect(onThoughts).toHaveBeenCalledExactlyOnceWith(`First ${RAW}`);
+  });
+
+  it("a merged file is written as the model gave it", async () => {
+    const file = "# A\n[a](file:///x)\nC:/repos/demo/a\n";
+    vi.mocked(getSecret).mockResolvedValue("test-key");
+    streamTextMock.mockReturnValue(streamResult([...typed(file), STOP]));
+    const http = { provider: "openai", model: "m" } as const;
+    const settings = {
+      ...SETTINGS,
+      ai: { ...SETTINGS.ai, ...http },
+      reviewAi: { ...SETTINGS.reviewAi, ...http },
+    };
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    client.setQueryData(settingsKeys.settings, settings);
+    vi.mocked(loadSettings).mockResolvedValue(settings);
+    render(
+      <QueryClientProvider client={client}>
+        <ConflictResolveView repoPath={REPO} path={PATH} />
+      </QueryClientProvider>,
+    );
+    await userEvent
+      .setup()
+      .click(await screen.findByRole("button", { name: "Accept & stage" }));
+    await waitFor(() => expect(resolveConflict).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(resolveConflict).mock.calls[0][2]).toBe(file);
   });
 });

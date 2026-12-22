@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { Markdown } from "@/components/markdown/markdown";
 import { hljsUpgradeStore } from "@/components/markdown/markdown-hljs";
+import { normPath } from "@/lib/git/path";
 import { hasChordModifier } from "@/lib/hotkeys/binding";
 import { useOpenFile } from "./useOpenFile";
 
@@ -91,13 +92,21 @@ function filePathOf(raw: string): string {
   return raw.trim().replace(/[:#].*$/, "");
 }
 
-function isFilePath(raw: string): boolean {
+/** `otherCheckouts` are the folder names of checkouts besides the base folder. */
+function isFilePath(
+  raw: string,
+  otherCheckouts: readonly string[] = [],
+): boolean {
   const t = raw.trim();
   if (!t || t.length > 200 || /\s/.test(t) || t.includes("://")) return false;
   const core = filePathOf(t);
   if (!core || core.startsWith("-")) return false;
   // A click opens the path below `baseDir`, where a home path has no file.
   if (/^~[\\/]/.test(core)) return false;
+  // Nor has a path of another checkout, which starts with that checkout's name.
+  const path = normPath(core);
+  if (otherCheckouts.some((name) => path.startsWith(`${normPath(name)}/`)))
+    return false;
   if (core.includes("/")) return true;
   const dot = core.lastIndexOf(".");
   if (dot <= 0) return false;
@@ -113,10 +122,14 @@ function isFilePath(raw: string): boolean {
 export function AgentNarration({
   text,
   baseDir,
+  otherCheckouts,
   streaming = false,
 }: {
   text: string;
   baseDir: string;
+  /** Folder names of other checkouts that `text` was shortened to. A path from one
+   *  isn't below `baseDir`, so it is no link. */
+  otherCheckouts?: readonly string[];
   /** The text may still change: a new or changed mermaid fence is held as
    *  code until it can't, while one already drawn and unchanged stays drawn. */
   streaming?: boolean;
@@ -136,10 +149,10 @@ export function AgentNarration({
   // real, keyboard-operable links (button role + tab stop) — using a layout
   // effect so the styling lands before paint (no flicker while streaming) and
   // without modifying the shared Markdown renderer. Marking is two-directional
-  // for symmetry: an identical re-parse preserves these nodes, so a future
-  // non-DOM input to the decision could otherwise strand marks.
-  // Neither dep is read inside the effect — `text` and `hljsVersion` are
-  // deliberate re-walk triggers for the DOM they rebuild.
+  // since an identical re-parse preserves these nodes: a checkout that becomes
+  // known later has to unmark them.
+  // The effect doesn't read `text` or `hljsVersion`: they are deliberate
+  // re-walk triggers for the DOM they rebuild.
   // biome-ignore lint/correctness/useExhaustiveDependencies: text and hljsVersion are intentional re-walk triggers
   useLayoutEffect(() => {
     const root = ref.current;
@@ -148,7 +161,10 @@ export function AgentNarration({
       // A fenced block isn't a file ref, and a code span inside a link label
       // belongs to the link — marking it would double-dispatch on activation.
       // The `||` short-circuits past the text read for both.
-      if (el.closest("pre, a") || !isFilePath(el.textContent ?? "")) {
+      if (
+        el.closest("pre, a") ||
+        !isFilePath(el.textContent ?? "", otherCheckouts)
+      ) {
         if (el.hasAttribute("data-gd-file")) {
           for (const attr of MARK_ATTRS) el.removeAttribute(attr);
           el.classList.remove(...MARK_CLASSES);
@@ -162,7 +178,7 @@ export function AgentNarration({
       el.setAttribute("aria-label", `Open ${path}`);
       el.classList.add(...MARK_CLASSES);
     }
-  }, [text, hljsVersion]);
+  }, [text, hljsVersion, otherCheckouts]);
 
   const activate = (target: EventTarget | null) => {
     const el = (target as HTMLElement | null)?.closest<HTMLElement>(

@@ -8,8 +8,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { createAiClient, MissingApiKeyError } from "@/lib/ai/client";
-import { createLocalLinkCleaner } from "@/lib/ai/local-file-links";
-import { ownFolders } from "@/lib/ai/own-folders";
+import { createRunCleaner } from "@/lib/ai/own-folders";
 import { normPath } from "@/lib/git/path";
 import { loadSettings } from "@/lib/settings/api";
 import { repoNameFromPath } from "@/lib/stores/notifications";
@@ -39,9 +38,11 @@ export interface AiStreamRequest {
  *
  * `buildRequest` does its own context fetch + prompt build (handed the run's
  * abort signal) and may return null to bail silently (after toasting itself).
- * `onChunk` fires with the cumulative buffer per delta for live previews. `run`
- * resolves with the final buffer, or null if it bailed / aborted / errored, so
- * the caller can parse the result.
+ * `onChunk` fires with the cumulative text per delta for live previews. `run`
+ * resolves with the final text, or null if it bailed / aborted / errored, so the
+ * caller can parse the result. Both are cleaned unless the request is `verbatim`.
+ * A caller whose parse can drop a fence cleans what it parsed again, since the
+ * cleaner leaves text it reads as code alone.
  *
  * The one-shot generator path (`createAiClient`): HTTP providers stream over the
  * AI SDK, CLI providers stream from an agent-CLI subprocess through
@@ -74,9 +75,7 @@ export function useAiStream(repoPath: string) {
         const client = await createAiClient(settings.ai);
         let buffer = "";
         // The whole buffer each time: a link can be split across chunks.
-        const clean = request.verbatim
-          ? null
-          : createLocalLinkCleaner(ownFolders(repoPath));
+        const clean = request.verbatim ? null : createRunCleaner(repoPath);
         const cleaned = () => clean?.(buffer) ?? buffer;
         for await (const chunk of client.stream({
           system: request.system,

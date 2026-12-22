@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import { toast } from "sonner";
 import { useAiStream } from "@/features/conversations/useAiStream";
+import { createRunCleaner } from "@/lib/ai/own-folders";
 import {
   buildRepoDescriptionPrompt,
   extractRepoDetails,
@@ -57,8 +58,10 @@ export function useGenerateRepoDescription(repoPath: string) {
       });
 
       if (buffer === null) return;
-      const details = extractRepoDetails(buffer);
-      if (details.description || details.topics.length) opts.onResult(details);
+      const { description: parsed, topics } = extractRepoDetails(buffer);
+      // The parse drops a fence the stream's own clean read as code.
+      const description = createRunCleaner(repoPath)(parsed);
+      if (description || topics.length) opts.onResult({ description, topics });
       else toast.error("Couldn't generate a description — try again.");
     },
     [repoPath, run],

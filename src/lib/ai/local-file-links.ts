@@ -18,12 +18,17 @@ interface Source {
 export interface UserFolders {
   /** The folders a run works in. */
   projects: readonly string[];
+  /** Other checkouts the run's text can name. A plain path in one keeps the
+   *  checkout's own name, or it would read like the same path in a project. A
+   *  link or URL into one is shortened like any other. */
+  checkouts?: readonly string[];
   /** The home folder, or null when it isn't known. */
   home: string | null;
 }
 
 /** The user's own folders in every spelling, the longest first. A project folder
- *  captures its last separator and its last name; a home folder captures nothing. */
+ *  captures its last separator and its last name, another checkout only its last
+ *  name, and a home folder nothing. */
 interface FolderPatterns {
   /** One at a position. */
   path: RegExp;
@@ -93,7 +98,8 @@ const DESTINATION_OPEN = /\(\s*(<?)/y;
 const LINK_END =
   /\s*(?:(?:"[^"]{0,999}"|'[^']{0,999}'|\([^()]{0,999}\))\s*)?\)/y;
 const ANGLE_END = /[^<>\n]*>/y;
-const TITLE = /\s+(?:"[^"]*"|'[^']*')\s*$/;
+/** Starts at a run's first space only, since each further one would reread the run. */
+const TITLE = /(?<!\s)\s+(?:"[^"]*"|'[^']*')\s*$/;
 /** What the end of the text can leave after a destination without a word lost. */
 const UNFINISHED_END = /^(?:[#L.,;:!?*_~-]*|\s+["'(]?)$/;
 
@@ -108,6 +114,10 @@ const ACCOUNT_SPACE =
 const AND_OR = /\s[*_~]*and\/or(?![\w\\/])/i;
 const NEXT_LINK = /\[[^\][\n]{0,200}\]\(/y;
 const UNDERSCORE_CLOSE = /_+(?=$|[\s,)\]*~`])/y;
+
+/** A last name, then its query or anchor. It starts at a name, since a start at
+ *  every mark would reread the marks after it. */
+const QUERY = /(?<![^\\/])([^\\/?#]*)[?#][^\\/]*$/;
 
 const LINE_ANCHOR = /#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i;
 const LINE_NUMBER = /:L?(\d+)(?::\d+)?(?:[-–]L?(\d+)(?::\d+)?)?$/i;
@@ -138,8 +148,8 @@ const OWN_GOES_ON = /_*(?:[a-z0-9\\/-]|\.\w)/iy;
 /** How far a `/`-led label path is read before it is compared with the link's. */
 const MAX_ROUTE = 500;
 
-/** A folder too general to be the user's own: a drive, a root, a host, or the
- *  parent of every account. */
+/** A folder too general to be the user's own: a drive, a root, a host, the parent
+ *  of every account, or any single folder under `/` except `/root`. */
 const SHARED_FOLDER =
   /^(?:(?:[a-z]:|(?:\/mnt|\/cygdrive)?\/[a-z]|\/var|\/\/[^/]+\/[^/]+)\/(?:users|home)|[a-z]:|(?:\/mnt|\/cygdrive)\/[a-z]|\/(?!root$)[^/]+|\/\/[^/]+)$/i;
 const ABSOLUTE = /^(?:[a-z]:\/|\/)./i;
@@ -149,9 +159,13 @@ const SEPARATOR = String.raw`[\\/]+`;
  *  spaces, or with particles joined on, touch a path that has ended. Unicode
  *  lists a few accents of Latin letters with them. */
 const NAME_CHAR = String.raw`(?:[\u{300}-\u{36f}]|(?![\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Hangul}])[\p{L}\p{N}\p{M}])`;
-/** Not after a letter or digit, and a folder written from a separator not where that
- *  goes on from a path, `~`, `${HOME}` or `%HOME%`; `~~` is strikethrough. */
-const FOLDER_START = String.raw`(?<!${NAME_CHAR})(?!(?<=[/\\.}%]|(?<!~)~)[\\/])`;
+/** Right behind a compiler option that starts a word and takes its folder without a
+ *  space, as in `-I/x`. The `/IC:/x` form needs the drive, since `/I/x` is a path. */
+const AFTER_OPTION = String.raw`(?<=(?<!${NAME_CHAR}|[_./\\~}%@+\-])(?:-(?:[a-zA-Z]|isystem|iquote|idirafter)|\/[a-zA-Z](?=[a-zA-Z]:)))`;
+/** Not after a letter or digit unless that is an option's, and a folder written from
+ *  a separator not where that goes on from a path, `~`, `${HOME}` or `%HOME%`;
+ *  `~~` is strikethrough. */
+const FOLDER_START = String.raw`(?:(?<!${NAME_CHAR})|${AFTER_OPTION})(?!(?<=[/\\.}%]|(?<!~)~)[\\/])`;
 /** Where a path or web address ends whatever stands in it. A mark such as "—" or
  *  "。" belongs to the sentence. */
 const PATH_STOP = /[ <>"`|,;]|[^ -~\p{L}\p{N}\p{M}]/uy;
@@ -179,14 +193,19 @@ const AFTER_FOLDER = /^[\\/]*(?:[?#&][^\\/]*|:[\d:-]+)?$/;
 
 const FENCE =
   /^[\s>]*(?:(?:[-*+]|\d{1,9}[.)])\s+)*(`{3,}|~{3,})[^\S\r\n]*([^\r\n]*)/;
-const WHOLE_OPEN = /^\s*(`{3,})[^\S\r\n]*([^\r\n`]*)\r?\n/;
-/** A fence label that marks prose; an answer wrapped in one is unwrapped later. */
-const PROSE_INFO = /^(?:md|markdown|text)?$/i;
+/** Its label keeps the spaces around it: a run of them that two parts could take
+ *  would be reread from every place it can be split. */
+const WHOLE_OPEN = /^\s*(`{3,})([^\r\n`]*)\r?\n/;
+/** A fence label that marks prose, so a fence around a whole answer is only a
+ *  wrapper. */
+const PROSE_INFO = /^(?:md|markdown|text|plaintext|txt|(?:git)?commit)?$/i;
 /** A reference definition ends after its destination and an optional title; a line
  *  that goes on is prose. */
 const DEFINITION =
   /^[\s>]*\[(?!\^)([^\][]{1,999})\]:[^\S\n]*(?:<([^<>\n]+)>|([^\s<>]+))(?:[^\S\n]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\s*$/;
+const NO_DEFINITIONS: ReadonlyMap<string, string> = new Map();
 const BLANK = /^[\s>]*$/;
+const QUOTED = /^\s*>/;
 /** A line that starts its own block, so no inline span reaches it from above. */
 const BLOCK_START = /^[\s>]*(?:[-*+]\s|\d{1,9}[.)]\s|#{1,6}\s|\|)/;
 /** Text without any of these holds nothing to clean. */
@@ -227,7 +246,10 @@ function nameSource(name: string, anyCase: boolean): string {
 }
 
 /** The spellings of one absolute folder, given with `/` between its names. */
-function folderSource(folder: string, isHome: boolean): string {
+function folderSource(
+  folder: string,
+  kind: "home" | "project" | "checkout",
+): string {
   const drive = /^([a-z]):/i.exec(folder)?.[1];
   const share = folder.startsWith("//");
   const names = folder
@@ -244,32 +266,40 @@ function folderSource(folder: string, isHome: boolean): string {
     root = String.raw`(?:(?:[\\/]{2,4}[?.][\\/]{1,2})?${letter}:|(?:\/mnt|\/cygdrive|(?<!:)\/)?\/${letter})`;
     first = SEPARATOR;
   }
+  // macOS links these two into `/private`, and git prints where they lead.
+  if (/^\/(?:var|tmp)\//.test(folder)) root = String.raw`(?:\/private)?`;
   const spelled = names.map((name, i) => {
     const before = i === 0 ? first : SEPARATOR;
     const source = nameSource(name, !!drive || share);
-    return isHome || i < names.length - 1
-      ? before + source
-      : `(${before})(${source})`;
+    if (kind === "home" || i < names.length - 1) return before + source;
+    return kind === "project"
+      ? `(${before})(${source})`
+      : `${before}(${source})`;
   });
   return root + spelled.join("");
 }
 
 function compileFolders({
   projects,
+  checkouts = [],
   home,
 }: UserFolders): FolderPatterns | null {
-  // Home comes first and the sort is stable, so it wins over a project that is the
-  // same folder.
-  const own = [home ?? "", ...projects]
-    .map((path, i) => {
+  // The sort is stable, so of one folder given twice the first kind here counts.
+  const given = [
+    { path: home ?? "", kind: "home" as const },
+    ...projects.map((path) => ({ path, kind: "project" as const })),
+    ...checkouts.map((path) => ({ path, kind: "checkout" as const })),
+  ];
+  const own = given
+    .map(({ path, kind }) => {
       const folder = path.replaceAll("\\", "/").replace(/\/$/, "");
-      return { folder, isHome: i === 0 || HOME_FOLDER.test(folder) };
+      return { folder, kind: HOME_FOLDER.test(folder) ? "home" : kind };
     })
     .filter(
       ({ folder }) => ABSOLUTE.test(folder) && !SHARED_FOLDER.test(folder),
     )
     .sort((a, b) => b.folder.length - a.folder.length)
-    .map(({ folder, isHome }) => folderSource(folder, isHome));
+    .map(({ folder, kind }) => folderSource(folder, kind));
   if (own.length === 0) return null;
   const folder = `(?:${own.join("|")})${FOLDER_END}`;
   return {
@@ -306,7 +336,7 @@ function ownFolderEnd(
 function isOwnHome(destination: string, folders: FolderPatterns | null) {
   const url = decoded(destination);
   const m = ownFolderAt(folders, url, 0);
-  // Only a project's folder captures anything.
+  // Every other folder captures its name.
   const isHome = !!m && !m.slice(1).some(Boolean);
   return isHome && AFTER_FOLDER.test(url.slice(m[0].length));
 }
@@ -338,7 +368,7 @@ function pathOf(destination: string): string {
         url,
       )?.[0] ?? url;
   }
-  path = path.replace(/[?#][^\\/]*$/, "").replace(LINE_NUMBER, "");
+  path = path.replace(QUERY, "$1").replace(LINE_NUMBER, "");
   // In a path written with backslashes they are separators, never escapes.
   if (!/^(?:[a-z]:|\\)\\/i.test(path))
     path = path.replace(/\\(?=[_*()[\]~])/g, "");
@@ -518,7 +548,7 @@ function readsAsPath(
   if (AND_OR.test(rest)) return false;
   if (HOME_FOLDER.test(pathOf(read)) && !/\s\S*\s/.test(rest)) return true;
   if (EXTENSION.test(read)) return false;
-  if (EXTENSION.test(whole) || /[\\/]\S*$/.test(whole)) return true;
+  if (EXTENSION.test(whole) || /[\\/][^\s\\/]*$/.test(whole)) return true;
   return (
     isComplete && /^\S*(?:\s+\S+){1,3}$/.test(rest) && !/[,;:!?]\s/.test(rest)
   );
@@ -720,9 +750,9 @@ function shortenUrls(
   }
 }
 
-/** `text` with the user's own folders shortened: a home folder is `~`, a project
- *  goes with the separator before a name inside it and is its own last name
- *  otherwise. Everything else stays byte for byte. */
+/** `text` with the user's own folders shortened: a home folder is `~`, another
+ *  checkout its own last name, and so is a project, except that it goes with the
+ *  separator before a name inside it. Everything else stays byte for byte. */
 function shortenOwnFolders(text: string, folders: FolderPatterns): string {
   let out = "";
   let pos = 0;
@@ -732,7 +762,7 @@ function shortenOwnFolders(text: string, folders: FolderPatterns): string {
     out += text.slice(pos, m.index);
     pos = m.index + m[0].length;
     // Any other separator than the folder's own is an escape after it, as in `\n`.
-    const [separator, name = "~"] = m.slice(1).filter(Boolean);
+    const [name = "~", separator] = m.slice(1).filter(Boolean).reverse();
     if (
       separator &&
       text.startsWith(separator, pos) &&
@@ -881,70 +911,79 @@ function cleanProse(
 }
 
 /** Splits text that is one backtick fence from its first line to its last, or
- *  null. Content with a labelled fence of its own still counts: CommonMark would
- *  end the outer fence at that inner fence's close, but the parsers that unwrap an
- *  answer take the first and last fence lines. */
+ *  null. A fence of prose counts before its closing line is there, with an empty
+ *  `close`: the answer still grows, or its run stopped early. Content with a labelled
+ *  fence of its own still counts: CommonMark would end the outer fence at that inner
+ *  fence's close, but the parsers that unwrap an answer take the first and last
+ *  fence lines. */
 function wholeFence(text: string) {
   const open = WHOLE_OPEN.exec(text);
   if (!open) return null;
-  const last = text.trimEnd().lastIndexOf("\n") + 1;
-  const close = text.slice(last).trim();
-  if (last < open[0].length || !isClose(close, open[1])) return null;
+  const info = open[2].trim();
+  let last = text.trimEnd().lastIndexOf("\n") + 1;
+  if (last < open[0].length || !isClose(text.slice(last).trim(), open[1])) {
+    if (!PROSE_INFO.test(info)) return null;
+    last = text.length;
+  }
   const inner = text.slice(open[0].length, last);
   for (const line of inner.split("\n")) {
+    // A quoted fence line belongs to the content.
+    if (QUOTED.test(line)) continue;
     const fence = FENCE.exec(line);
     if (!fence?.[1].startsWith(open[1]) || fence[2].includes("`")) continue;
     if (fence[2]) break;
     // An unlabelled line closes the first fence, so the text holds separate ones.
     return null;
   }
-  return {
-    open: open[0],
-    info: open[2].trim(),
-    inner,
-    close: text.slice(last),
-  };
+  return { open: open[0], info, inner, close: text.slice(last) };
 }
 
 interface Block {
-  code: boolean;
+  kind: "prose" | "code" | "definition";
   text: string;
 }
 
-/** Markdown block by block, its fenced code apart, and the local reference
- *  definitions, which leave the text. */
+/** Markdown block by block, its fenced code and reference definitions apart. Local
+ *  definitions leave the text, and one is returned only when no other came before it
+ *  under the same key, since the first one counts. */
 function blocksOf(text: string, folders: FolderPatterns | null) {
   const blocks: Block[] = [];
   const definitions = new Map<string, string>();
+  const defined = new Set<string>();
   let prose = "";
   const flush = () => {
-    if (prose) blocks.push({ code: false, text: prose });
+    if (prose) blocks.push({ kind: "prose", text: prose });
     prose = "";
   };
   let fence: { marks: string; quoted: boolean } | null = null;
   for (const line of text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
-    const quoted = /^\s*>/.test(line);
+    const quoted = QUOTED.test(line);
     // Leaving a blockquote closes the fence it holds.
     if (fence?.quoted && !quoted) fence = null;
     if (fence) {
-      blocks.push({ code: true, text: line });
-      const mark = line.replace(/^[\s>]*/, "").trimEnd();
+      blocks.push({ kind: "code", text: line });
+      // Outside a quote, `>` is part of the code.
+      const lead = fence.quoted ? /^[\s>]*/ : /^\s*/;
+      const mark = line.replace(lead, "").trimEnd();
       if (isClose(mark, fence.marks)) fence = null;
       continue;
     }
     const opened = FENCE.exec(line);
     if (opened && !(opened[1][0] === "`" && opened[2].includes("`"))) {
       flush();
-      blocks.push({ code: true, text: line });
+      blocks.push({ kind: "code", text: line });
       fence = { marks: opened[1], quoted };
       continue;
     }
     const definition = DEFINITION.exec(line);
     const url = definition?.[2] ?? definition?.[3];
-    if (definition && url && isLocal(url, folders)) {
+    if (definition && url) {
       flush();
       const key = referenceKey(definition[1]);
-      if (!definitions.has(key)) definitions.set(key, url);
+      if (!isLocal(url, folders))
+        blocks.push({ kind: "definition", text: line });
+      else if (!defined.has(key)) definitions.set(key, url);
+      defined.add(key);
       continue;
     }
     if (BLANK.test(line) || BLOCK_START.test(line)) flush();
@@ -957,7 +996,8 @@ function blocksOf(text: string, folders: FolderPatterns | null) {
 /**
  * A `withoutLocalFileLinks` for one streamed run. Each call takes the whole text
  * so far, since a link can be split across chunks, and cleans only the blocks that
- * are new or changed. Its result is always the one-shot function's.
+ * are new or changed, or all of them when a local reference definition is added or
+ * changed. Its result is always the one-shot function's.
  */
 export function createLocalLinkCleaner(
   userFolders?: UserFolders,
@@ -975,17 +1015,20 @@ export function createLocalLinkCleaner(
     if (key !== doneDefinitions) done = [];
     doneDefinitions = key;
     done = blocks.map((block, i) => {
-      const last = !whole && i === blocks.length - 1;
+      const last = !whole?.close && i === blocks.length - 1;
       const before = done[i];
       if (
         before?.text === block.text &&
-        before.code === block.code &&
+        before.kind === block.kind &&
         before.last === last
       )
         return before;
-      const cleaned = block.code
-        ? block.text
-        : cleanProse(block.text, definitions, folders, last);
+      // The `[id]` of a definition is no reference to a local one.
+      const known = block.kind === "prose" ? definitions : NO_DEFINITIONS;
+      const cleaned =
+        block.kind === "code"
+          ? block.text
+          : cleanProse(block.text, known, folders, last);
       return { ...block, last, cleaned };
     });
     const body = done.map((b) => b.cleaned).join("");
@@ -996,14 +1039,16 @@ export function createLocalLinkCleaner(
 /**
  * `text` without its links to local files. A link keeps its label, whose own local
  * paths become file names, and its start line stays as `:5` or `:5-8`. A bare
- * `file:` or editor URL under a drive or home folder becomes the file's name.
+ * `file:` or editor URL under a drive or home folder becomes the file's name; in a
+ * code span only one under `folders` does.
  *
  * `folders` are shortened in plain text and code spans too, and a link into one is
  * local wherever it is; any other plain path is left as written.
  *
- * Fenced code is never changed, except that a fence around the whole text labelled
- * as prose, or not at all, is a wrapper whose content is cleaned. An indented code
- * block is read as prose, since nested list text has the same shape.
+ * Fenced code is not changed, except that a backtick fence around the whole text
+ * labelled as prose, or not at all, is a wrapper whose content is cleaned, also
+ * while its closing line is missing. A closing line counts at any indentation. An
+ * indented code block is read as prose, since nested list text has the same shape.
  */
 export function withoutLocalFileLinks(
   text: string,

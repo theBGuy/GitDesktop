@@ -13,6 +13,7 @@ import {
 import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { gitListTracked, readRepoInstructions } from "@/lib/git/api";
 import { useUiStore } from "@/lib/stores/ui";
+import { learnHome } from "./learn-home";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
@@ -736,5 +737,21 @@ describe("plan store: the run's own folders", () => {
       "See src/a.ts in `repo`, not C:/other/b.ts.",
     );
     expect(JSON.stringify(find("a")?.draft)).not.toContain("C:/repo");
+  });
+
+  it("are shortened when the home folder becomes known mid-run", async () => {
+    usePlanStore.setState({ runs: [plan("a")] });
+    const turn = await startTurn("a");
+    turn.emit({
+      kind: "delta",
+      text: "# T C:/Users/late\n\nC:/Users/late/a.ts",
+    });
+    expect(find("a")?.text).toContain("C:/Users/late");
+    await learnHome("C:/Users/late");
+    turn.emit({ kind: "delta", text: " in C:/repo." });
+    await turn.finish();
+    expect(find("a")?.text).toBe("# T ~\n\n~/a.ts in repo.");
+    expect(find("a")?.draft?.body).toContain("~/a.ts in repo.");
+    expect(JSON.stringify(find("a")?.draft)).not.toContain("late");
   });
 });

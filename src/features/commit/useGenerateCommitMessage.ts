@@ -6,6 +6,7 @@ import {
   type HiddenCause,
   hiddenCause,
 } from "@/lib/ai/ignore";
+import { createRunCleaner } from "@/lib/ai/own-folders";
 import { buildCommitPrompt, splitCommitMessage } from "@/lib/ai/prompt";
 import {
   gitRecentCommits,
@@ -66,6 +67,10 @@ export function useGenerateCommitMessage(repoPath: string) {
     // Publish this run's abort while the flag is up, so either surface's Cancel
     // reaches it — including after the starting surface unmounts.
     liveCancel = cancelOwn;
+    // The parse drops a fence the stream's own clean read as code. One cleaner
+    // each, since it remembers one text.
+    const cleanTitle = createRunCleaner(repoPath);
+    const cleanBody = createRunCleaner(repoPath);
     const buffer = await run(
       async (settings) => {
         const exclude = await aiExcludePatterns(
@@ -109,7 +114,7 @@ export function useGenerateCommitMessage(repoPath: string) {
             return;
           }
           const { title, body } = splitCommitMessage(buffer);
-          setCommitDraft(title, body);
+          setCommitDraft(cleanTitle(title), cleanBody(body));
         },
       },
     );

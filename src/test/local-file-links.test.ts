@@ -1038,6 +1038,43 @@ describe("withoutLocalFileLinks", () => {
       "C:/ProjectRepos/app\r\n- C:/ProjectRepos/app/x\r\n",
       "app\r\n- x\r\n",
     ],
+    [
+      "text after a fence that holds a quoted fence line",
+      "~~~sh\n> ~~~\ncd C:/ProjectRepos/app/x\n~~~\nafter C:/ProjectRepos/app/y",
+      "~~~sh\n> ~~~\ncd C:/ProjectRepos/app/x\n~~~\nafter y",
+    ],
+    [
+      "text after a backtick fence that holds one",
+      "```sh\n> ```\ncd C:/ProjectRepos/app/x\n```\nafter C:/ProjectRepos/app/y",
+      "```sh\n> ```\ncd C:/ProjectRepos/app/x\n```\nafter y",
+    ],
+    [
+      "text after a quoted fence and after one in a list",
+      "> ~~~sh\n> cd C:/ProjectRepos/app/x\n> ~~~\n> C:/ProjectRepos/app/y\n\n- a\n  ~~~sh\n  cd C:/ProjectRepos/app/x\n  ~~~\n  C:/ProjectRepos/app/y",
+      "> ~~~sh\n> cd C:/ProjectRepos/app/x\n> ~~~\n> y\n\n- a\n  ~~~sh\n  cd C:/ProjectRepos/app/x\n  ~~~\n  y",
+    ],
+    [
+      "a wrapped answer that quotes a fence",
+      "```md\n> ```\n> C:/ProjectRepos/app/x\n> ```\nC:/ProjectRepos/app/y\n```",
+      "```md\n> ```\n> C:/ProjectRepos/app/x\n> ```\ny\n```",
+    ],
+    [
+      "a macOS temp folder in git's spelling and in its own",
+      "/private/var/folders/x/gd-review-1/src/a.ts `/private/var/folders/x/gd-review-1` [b](file:///private/var/folders/x/gd-review-1/b.ts#L3) /var/folders/x/gd-review-1/c.ts",
+      "src/a.ts `gd-review-1` b:3 c.ts",
+      project("/var/folders/x/gd-review-1"),
+    ],
+    [
+      "a project in /tmp in git's spelling",
+      "/private/tmp/shop/src/a.ts, /private/srv/app",
+      "src/a.ts, /private/srv/app",
+      project("/tmp/shop", "/srv/app"),
+    ],
+    [
+      "a web definition's label and leaves its address",
+      "[C:/ProjectRepos/app/a.ts]\n\n[C:/ProjectRepos/app/a.ts]: https://e.test/?u=C:/ProjectRepos/app/a.ts\n",
+      "[a.ts]\n\n[a.ts]: https://e.test/?u=C:/ProjectRepos/app/a.ts\n",
+    ],
   ])("shortens %s, and once is enough", (_name, text, expected, own) => {
     const folders = own ?? windows;
     const cleaned = withoutLocalFileLinks(text, folders);
@@ -1309,6 +1346,43 @@ describe("withoutLocalFileLinks", () => {
     }
   });
 
+  it.each([
+    ["a.ts", " ", "the rest"],
+    ["a.ts", " ", '"t" x'],
+    ["a.ts", ' "t"', " x"],
+    ["src", " ", "x"],
+    ["", "x/", " b"],
+    ["", "#", "/a"],
+    ["", "?a", "/a b"],
+  ])(
+    "stays linear on one link to %j, 200 KB of %j and %j",
+    { timeout: 30_000 },
+    (path, unit, end) => {
+      const run = unit.repeat(Math.ceil(200_000 / unit.length));
+      const started = performance.now();
+      withoutLocalFileLinks(`[a](C:/ProjectRepos/app/${path}${run}${end})`);
+      expect(performance.now() - started).toBeLessThan(3000);
+    },
+  );
+
+  it.each([
+    ["```", " "],
+    ["```md", " "],
+    ["```", "\t"],
+    ["~~~", " "],
+  ])(
+    "stays linear on %j and 200 KB of %j on the text's first line",
+    { timeout: 30_000 },
+    (open, unit) => {
+      const line = open + unit.repeat(200_000);
+      for (const text of [`${line}C:/ProjectRepos/app/a.ts`, line]) {
+        const started = performance.now();
+        withoutLocalFileLinks(text, windows);
+        expect(performance.now() - started).toBeLessThan(3000);
+      }
+    },
+  );
+
   it.each(["", "**", "`"])(
     "stays fast on nested links in %j",
     {
@@ -1323,8 +1397,340 @@ describe("withoutLocalFileLinks", () => {
   );
 });
 
+/** `text` cleaned as it grows, one character at a time, each time as the one-shot
+ *  function cleans it. */
+function grown(text: string, own?: UserFolders): string[] {
+  const clean = createLocalLinkCleaner(own);
+  return Array.from(text, (_, i) => {
+    const so = text.slice(0, i + 1);
+    const cleaned = clean(so);
+    expect(cleaned).toBe(withoutLocalFileLinks(so, own));
+    return cleaned;
+  });
+}
+
+describe("an answer wrapped in a fence that isn't closed yet", () => {
+  const own = { projects: ["C:/Work/shop"], home: "C:/Users/jo" };
+  const RAW = /C:.(?:Work.shop|Users.jo)/;
+  const PROSE = [
+    "",
+    "md",
+    "markdown",
+    "text",
+    "plaintext",
+    "txt",
+    "commit",
+    "gitcommit",
+    "Markdown",
+  ];
+
+  describe.each(PROSE)("labelled %j", (label) => {
+    const open = `\`\`\`${label}\n`;
+    it.each([
+      [
+        "in a line",
+        "Edit C:/Work/shop/a.ts and C:/Users/jo/b.ts\nthen more",
+        "Edit a.ts and ~/b.ts\nthen more",
+      ],
+      ["after a line", "Edit C:\\Work\\shop\\a.ts\n", "Edit a.ts\n"],
+      ["in a link", "See [a](C:/Work/shop/src/a.t", "See a"],
+      ["in a link's line", "- x\n- [a](C:/Work/shop/src/a.ts#L5", "- x\n- a"],
+      [
+        "after code of its own",
+        "Run\n\n```ts\n// C:/Work/shop\n```\nin C:/Work/shop.",
+        "Run\n\n```ts\n// C:/Work/shop\n```\nin shop.",
+      ],
+    ])("stopped %s is clean", (_where, content, expected) => {
+      const cleaned = withoutLocalFileLinks(open + content, own);
+      expect(cleaned).toBe(open + expected);
+      expect(withoutLocalFileLinks(cleaned, own)).toBe(cleaned);
+      expect(grown(open + content, own).at(-1)).toBe(cleaned);
+    });
+
+    it("shows no own folder at any point until it is closed", () => {
+      const text = `${open}Edit C:/Work/shop/a.ts, [b](C:/Users/jo/b.ts:5)\nand C:/Work/shop.\n\`\`\`\n`;
+      const shown = grown(text, own);
+      expect(shown.filter((cleaned) => RAW.test(cleaned))).toEqual([]);
+      expect(shown.at(-1)).toBe(`${open}Edit a.ts, b:5\nand shop.\n\`\`\`\n`);
+    });
+  });
+
+  it.each([
+    ["code", "```ts\n// C:/Work/shop\n[a](C:/x/a.ts)"],
+    ["a shell script", "```sh\ncd C:/Work/shop"],
+    ["a tilde fence", "~~~\ncd C:/Work/shop"],
+  ])("leaves %s raw", (_name, text) => {
+    for (const [i, cleaned] of grown(text, own).entries())
+      expect(cleaned).toBe(text.slice(0, i + 1));
+  });
+
+  it.each([
+    [
+      "an unlabelled fence",
+      "```\ncd C:/Work/shop\n```\nThen C:/Work/shop/a.ts",
+      "```\ncd C:/Work/shop\n```\nThen a.ts",
+    ],
+    [
+      "a code fence",
+      "```js\na\n```\nThen C:/Work/shop/a.ts",
+      "```js\na\n```\nThen a.ts",
+    ],
+    [
+      "a code fence that holds a labelled line",
+      "```ts\n// C:/Work/shop\n```js\nb\n```\nThen C:/Work/shop/a.ts",
+      "```ts\n// C:/Work/shop\n```js\nb\n```\nThen a.ts",
+    ],
+  ])(
+    "cleans the text after %s and leaves its code",
+    (_name, text, expected) => {
+      expect(grown(text, own).at(-1)).toBe(expected);
+    },
+  );
+});
+
+describe("a compiler option right in front of a folder", () => {
+  const posix = { projects: ["/home/jo/code/shop"], home: "/home/jo" };
+  const drive = { projects: ["C:/Work/shop"], home: "C:/Users/jo" };
+  it.each<[string, string, string, UserFolders]>([
+    [
+      "one letter",
+      "gcc -I/home/jo/code/shop/include -L/home/jo/lib -F/home/jo/code/shop",
+      "gcc -Iinclude -L~/lib -Fshop",
+      posix,
+    ],
+    [
+      "one letter in code, in quotes and in a list",
+      '`-I/home/jo/code/shop/include` "-L/home/jo/lib" (-I/home/jo/x,-I/home/jo/y)',
+      '`-Iinclude` "-L~/lib" (-I~/x,-I~/y)',
+      posix,
+    ],
+    [
+      "a drive",
+      "-IC:/Work/shop/include -LC:/Users/jo/lib `-IC:\\Work\\shop\\include`",
+      "-Iinclude -L~/lib `-Iinclude`",
+      drive,
+    ],
+    [
+      "a drive as Git Bash spells it",
+      "-I/c/Work/shop/include",
+      "-Iinclude",
+      drive,
+    ],
+    [
+      "MSVC's form",
+      "cl /IC:/Work/shop/include `/IC:\\Users\\jo\\inc`",
+      "cl /Iinclude `/I~\\inc`",
+      drive,
+    ],
+    [
+      "a word",
+      "-isystem/home/jo/x -iquote/home/jo/code/shop/a -idirafter/home/jo/y",
+      "-isystem~/x -iquotea -idirafter~/y",
+      posix,
+    ],
+    [
+      "a mark that is no option",
+      "well-/home/jo/x --prefix=/home/jo/x",
+      "well-~/x --prefix=~/x",
+      posix,
+    ],
+    ...[
+      "x-I/home/jo2",
+      "x-I/home/jo/x",
+      "-I/home/jo2/x",
+      "--I/home/jo/x",
+      "-xI/home/jo/x",
+      "-isys/home/jo/x",
+      "/srv/-I/home/jo/x",
+      "I/home/jo/x",
+    ].map((text): [string, string, string, UserFolders] => [
+      `nothing in ${text}`,
+      text,
+      text,
+      posix,
+    ]),
+    ...[
+      "/srv/IC:/Work/shop/x",
+      "x/IC:/Work/shop/x",
+      "-IC:/Work/shop2/x",
+      "/ISC:/Work/shop/x",
+      "/I/c/Work/shop/x",
+    ].map((text): [string, string, string, UserFolders] => [
+      `nothing in ${text}`,
+      text,
+      text,
+      drive,
+    ]),
+  ])("%s", (_name, text, expected, own) => {
+    const cleaned = withoutLocalFileLinks(text, own);
+    expect(cleaned).toBe(expected);
+    expect(withoutLocalFileLinks(cleaned, own)).toBe(cleaned);
+    expect(grown(text, own).at(-1)).toBe(expected);
+  });
+});
+
+describe("another checkout of the run's repository", () => {
+  const worktree = {
+    projects: ["C:/wt/shop/feat"],
+    checkouts: ["C:\\Work\\shop"],
+    home: "C:/Users/jo",
+  };
+  const submodule = {
+    projects: ["C:/Work/shop/vendor/lib"],
+    checkouts: ["C:/Work/shop"],
+    home: null,
+  };
+  it.each<[string, string, string, UserFolders]>([
+    [
+      "a path in each",
+      "Main has C:/Work/shop/src/a.ts, the worktree C:/wt/shop/feat/src/a.ts",
+      "Main has shop/src/a.ts, the worktree src/a.ts",
+      worktree,
+    ],
+    [
+      "code spans",
+      "`C:/Work/shop/README.md` `cd C:/Work/shop && ls`",
+      "`shop/README.md` `cd shop && ls`",
+      worktree,
+    ],
+    [
+      "backslashes",
+      "C:\\Work\\shop\\src\\a.ts and `C:\\\\Work\\\\shop\\\\b.ts`",
+      "shop\\src\\a.ts and `shop\\\\b.ts`",
+      worktree,
+    ],
+    [
+      "the folder alone",
+      "In C:/Work/shop, C:/Work/shop/ and C:/Work/shop/**.",
+      "In shop, shop/ and shop/**.",
+      worktree,
+    ],
+    [
+      "a project in it",
+      "`C:/Work/shop/README.md` `C:/Work/shop/vendor/lib/README.md` C:/Work/shop/vendor/lib C:/Work/shop/vendor/lib2/a",
+      "`shop/README.md` `README.md` lib shop/vendor/lib2/a",
+      submodule,
+    ],
+    [
+      "one in a project",
+      "D:/all/a.ts D:/all/x/shop/a.ts D:/all/x/b.ts",
+      "a.ts shop/a.ts x/b.ts",
+      { projects: ["D:/all"], checkouts: ["D:/all/x/shop"], home: null },
+    ],
+    [
+      "one in the home folder",
+      "/home/jo/x/shop/a.ts /home/jo/x/b.ts /home/jo/x/shop",
+      "shop/a.ts ~/x/b.ts shop",
+      {
+        projects: ["/srv/wt"],
+        checkouts: ["/home/jo/x/shop"],
+        home: "/home/jo",
+      },
+    ],
+    [
+      "one that is the home folder",
+      "/home/jo/a.ts /home/jo",
+      "~/a.ts ~",
+      { projects: ["/srv/wt"], checkouts: ["/home/jo"], home: "/home/jo" },
+    ],
+    [
+      "one that is a project too",
+      "C:/Work/shop/src/a.ts C:/Work/shop",
+      "src/a.ts shop",
+      {
+        projects: ["C:/Work/shop"],
+        checkouts: ["c:\\work\\Shop\\"],
+        home: null,
+      },
+    ],
+    [
+      "links and URLs into it",
+      "[cart](C:/Work/shop/src/a.ts#L5-L8) [](C:/Work/shop) file:///C:/Work/shop/src/a.ts:5",
+      "cart:5-8 shop a.ts:5",
+      worktree,
+    ],
+    [
+      "a label with the link's own path, and one with another",
+      "[C:/Work/shop/src/a.ts](C:/Work/shop/src/a.ts#L5) [C:/Work/shop/src/a.ts](https://e.test)",
+      "a.ts:5 [shop/src/a.ts](https://e.test)",
+      worktree,
+    ],
+    [
+      "other spellings of the drive",
+      "`Read(//c/Work/shop/**)` /c/Work/shop/a.ts /mnt/c/Work/shop/a.ts",
+      "`Read(shop/**)` shop/a.ts shop/a.ts",
+      worktree,
+    ],
+    [
+      "names that only start like it",
+      "C:/Work/shop2/a.ts C:/Work/shop-old C:/Work/shop.bak/x",
+      "C:/Work/shop2/a.ts C:/Work/shop-old C:/Work/shop.bak/x",
+      worktree,
+    ],
+  ])("%s", (_name, text, expected, own) => {
+    const cleaned = withoutLocalFileLinks(text, own);
+    expect(cleaned).toBe(expected);
+    expect(withoutLocalFileLinks(cleaned, own)).toBe(cleaned);
+    expect(grown(text, own).at(-1)).toBe(expected);
+  });
+
+  it("never shows the folders above it once it is written", () => {
+    const text =
+      "In `C:/Work/shop/a.ts`, C:\\Work\\shop\\b.ts and [c](C:/Work/shop/c.ts";
+    for (const cleaned of grown(text, worktree))
+      expect(cleaned).not.toMatch(/Work.shop/);
+  });
+});
+
+const WEB_FIRST = [
+  "[guide][r]\n\n[r]: https://example.test/guide\n[r]: C:/repo/private.md",
+  "[guide][r]\n\n[r]: https://example.test/guide\n",
+];
+const LOCAL_FIRST = [
+  "[guide][r]\n\n[r]: C:/repo/private.md\n[r]: https://example.test/guide",
+  "guide\n\n[r]: https://example.test/guide",
+];
+
+describe("two reference definitions with one key", () => {
+  it.each([
+    ["the web one first", ...WEB_FIRST],
+    ["the local one first", ...LOCAL_FIRST],
+    [
+      "the web one first, with more text",
+      `${WEB_FIRST[0]}\n\nEnd [r].`,
+      `${WEB_FIRST[1]}\nEnd [r].`,
+    ],
+    [
+      "the local one first, with more text",
+      `${LOCAL_FIRST[0]}\n\nEnd [r].`,
+      `${LOCAL_FIRST[1]}\n\nEnd r.`,
+    ],
+    [
+      "the local one far below, in another case",
+      "[A B]: <https://e.test> 'T'\nSee [x][a b].\n\n> [a  b]: C:/x/a.ts\n",
+      "[A B]: <https://e.test> 'T'\nSee [x][a b].\n\n",
+    ],
+    [
+      "a relative one after the local one",
+      "[a][r]\n\n[r]: C:/x/a.ts\n\n[r]: src/a.ts\n",
+      "a\n\n\n[r]: src/a.ts\n",
+    ],
+  ])(
+    "%s: the first counts and only the local one goes",
+    (_, text, expected) => {
+      const cleaned = withoutLocalFileLinks(text);
+      expect(cleaned).toBe(expected);
+      expect(withoutLocalFileLinks(cleaned)).toBe(cleaned);
+    },
+  );
+});
+
 describe("createLocalLinkCleaner", () => {
   it.each([
+    WEB_FIRST[0],
+    LOCAL_FIRST[0],
+    `${LOCAL_FIRST[0]}\n\nEnd [r].`,
+    "~~~sh\n> ~~~\n[a](C:/x)\n~~~\n[a](C:/x)",
     "- [a](C:/x)\n- [a](C:/x)\n",
     "[a][1] and [b][2]\n\n[1]: C:/x/a.ts\n\n[2]: C:/x/b.ts:4\n",
     "```md\n- [a](C:/x)\n- [a](C:/x)\n```",

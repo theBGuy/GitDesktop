@@ -21,8 +21,7 @@ import {
   type HiddenCause,
   hiddenCause,
 } from "@/lib/ai/ignore";
-import { createLocalLinkCleaner } from "@/lib/ai/local-file-links";
-import { ownFolders } from "@/lib/ai/own-folders";
+import { createRunCleaner } from "@/lib/ai/own-folders";
 import { buildCommitPrompt } from "@/lib/ai/prompt";
 import { required, useAppForm } from "@/lib/form";
 import {
@@ -186,7 +185,7 @@ export function useGenerateSquashMessage(
       // Stopped while the client was built: the paid request never opens.
       if (stopped()) return;
       let buffer = "";
-      const clean = createLocalLinkCleaner(ownFolders(repoPath));
+      const clean = createRunCleaner(repoPath);
       for await (const chunk of client.stream({
         system,
         prompt,

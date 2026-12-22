@@ -20,11 +20,7 @@ import {
   READS_REPO_BY_PATH,
   WEB_PAGE_READS,
 } from "@/lib/ai/agent-capabilities";
-import {
-  createLocalLinkCleaner,
-  withoutLocalFileLinks,
-} from "@/lib/ai/local-file-links";
-import { ownFolders } from "@/lib/ai/own-folders";
+import { createRunCleaner } from "@/lib/ai/own-folders";
 import {
   buildResearchDistillPrompt,
   buildResearchFollowUp,
@@ -77,7 +73,8 @@ export interface ResearchHistoryTurn {
   /** Interleaved render (persisted; absent only on turns saved before this field
    *  existed → falls back to `text`). */
   segments?: TranscriptSegment[];
-  /** Full prose of the turn (persisted, so the session survives a reload). */
+  /** The turn's streamed prose, cleaned; empty after a run whose CLI sent its answer
+   *  whole. Persisted, so the session survives a reload. */
   text: string;
   report: ResearchReport | null;
   costUsd: number | null;
@@ -154,14 +151,16 @@ export interface ResearchRun {
   /** The user stopped this run mid-turn (Stop). Idle but restartable; tells the
    *  canvas to offer Restart instead of treating partial output as a report. */
   stopped: boolean;
-  /** The latest streamed report markdown (replaced each turn), without links to
-   *  local files; `segments` keep them. */
+  /** The latest turn's streamed prose, cleaned (replaced each turn); empty after a
+   *  run whose CLI sent its answer whole. `segments` keep the links to local files
+   *  and the user's own folders. */
   text: string;
   /** Transient tool-activity note (e.g. "Searching the web…"). */
   status: string;
-  /** The interleaved render of the latest turn — prose runs + tool steps in order (`text` is
-   *  the same prose, kept for parsing the report). Persisted; absent only on runs saved
-   *  before this field existed → the transcript falls back to `text`. */
+  /** The interleaved render of the latest turn — prose runs + tool steps in order
+   *  (`text` is the streamed prose, cleaned; empty after a run whose CLI sent its
+   *  answer whole). Persisted; absent only on runs saved before this field existed →
+   *  the transcript falls back to `text`. */
   segments?: TranscriptSegment[];
   /** Parsed report (title + markdown), set when the turn completes. */
   report: ResearchReport | null;
@@ -256,10 +255,7 @@ function cleanReportText(text: string, repoPath: string): string {
     .replace(/```\s*$/g, "")
     .trim();
   const at = t.search(/^#{1,6}\s+\S/m);
-  return withoutLocalFileLinks(
-    at > 0 ? t.slice(at).trim() : t,
-    ownFolders(repoPath),
-  );
+  return createRunCleaner(repoPath)(at > 0 ? t.slice(at).trim() : t);
 }
 
 /**
@@ -418,8 +414,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
     };
     let finalText = "";
     let errored = false;
-    const folders = ownFolders(run0.repoPath);
-    const clean = createLocalLinkCleaner(folders);
+    const clean = createRunCleaner(run0.repoPath);
     // Set by a reset/re-key notice: this run's next `nativeSession` replaces the
     // stored id. Run-local on purpose: a failed reset turn must not leave it armed
     // for the next run, and another run's notice must never arm this one.
@@ -563,10 +558,10 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       return;
     }
     const parsed = extractResearchReport(finalText);
-    // Cleaned after the parse, which unwraps a fence around the whole answer: links
-    // inside a fence are code, and left alone.
-    const title = withoutLocalFileLinks(parsed.title, folders);
-    const report = withoutLocalFileLinks(parsed.report, folders);
+    // Cleaned after the parse, which drops a fence around the whole answer
+    // whatever its label: the cleaner leaves a fence labelled as code alone.
+    const title = clean(parsed.title);
+    const report = clean(parsed.report);
     if (!report.trim()) {
       patch(id, {
         generating: false,

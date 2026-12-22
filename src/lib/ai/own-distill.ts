@@ -1,5 +1,6 @@
 import { loadSettings } from "@/lib/settings/api";
 import { createAiClient } from "./client";
+import { createRunCleaner } from "./own-folders";
 import { isCliProvider } from "./providers";
 import {
   capBody,
@@ -240,5 +241,6 @@ export async function distillOwnComments(input: {
     text += chunk;
   }
 
-  return text.trim() ? text.trim() : null;
+  // The digest is saved and goes into later review prompts.
+  return createRunCleaner(input.repoPath)(text).trim() || null;
 }
