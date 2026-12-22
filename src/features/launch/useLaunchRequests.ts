@@ -1,5 +1,5 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { useEffect, useEffectEvent } from "react";
+import { useEffect, useEffectEvent, useRef } from "react";
 import { toast } from "sonner";
 import {
   claimRepoOpen,
@@ -41,10 +41,29 @@ function claimWaiting(): LaunchRequest | null {
   return request;
 }
 
+/** Opens the folder unless a newer open or a navigation retires it (silently), or
+ *  a dialog is open when it would switch: one can open while the folder validates
+ *  and warms up, and the switch would close it or change the repository under it. */
+async function openFromTerminal(
+  openByPath: ReturnType<typeof useOpenRepoByPath>,
+  path: string,
+) {
+  let refused = false;
+  const stillCurrent = claimRepoOpen(() => {
+    refused = anyOpenModal();
+    return !refused;
+  });
+  await openByPath(path, "terminal", stillCurrent, {
+    onApplied: (opened) => announceApp(`Opened ${opened.name}.`),
+  });
+  
+}
+
 /**
  * Lands what a terminal asked for (`gitdesktop open`, `gitdesktop clone`), from
- * a first launch or handed over by a second one. A request waits until `ready`
- * and a newer one replaces it. Mounted once, in App.
+ * a first launch or handed over by a second one. A request waits until `ready`,
+ * and for the takes in flight then, and a newer one replaces it. Mounted once, in
+ * App.
  */
 export function useLaunchRequests({
   ready,
@@ -54,9 +73,10 @@ export function useLaunchRequests({
   onClone: (prefill: ClonePrefill) => void;
 }) {
   const openByPath = useOpenRepoByPath();
+  const caughtUpRef = useRef(false);
 
   const land = useEffectEvent(() => {
-    if (!ready) return;
+    if (!ready || !caughtUpRef.current) return;
     const request = claimWaiting();
     if (request === null) return;
     if (request.kind === "invalid") {
@@ -71,9 +91,7 @@ export function useLaunchRequests({
     }
     switch (request.kind) {
       case "open":
-        void openByPath(request.path, "terminal", undefined, {
-          onApplied: (opened) => announceApp(`Opened ${opened.name}.`),
-        });
+        void openFromTerminal(openByPath, request.path);
         return;
       case "clone":
         // Retires an open still on its way, whose landing would change the view
@@ -93,11 +111,6 @@ export function useLaunchRequests({
       landings.delete(onDeposit);
     };
   }, []);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `ready` turning true lands a waiting request; the event reads it live
-  useEffect(() => {
-    land();
-  }, [ready]);
 
   useEffect(() => {
     // `listen` subscribes asynchronously, so a StrictMode double-mount can tear
@@ -121,4 +134,21 @@ export function useLaunchRequests({
       unlisten?.();
     };
   }, []);
+
+  // Nothing lands until the takes in flight at readiness have answered, or an
+  // older request's Clone dialog would refuse the newer one. Runs after the mount
+  // take above, so it waits for that one too; `takes` never rejects.
+  useEffect(() => {
+    if (!ready) return;
+    let cancelled = false;
+    void takes.then(() => {
+      if (cancelled) return;
+      caughtUpRef.current = true;
+      land();
+    });
+    return () => {
+      cancelled = true;
+      caughtUpRef.current = false;
+    };
+  }, [ready]);
 }

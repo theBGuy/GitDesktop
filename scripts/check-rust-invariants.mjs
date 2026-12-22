@@ -389,16 +389,6 @@ const SYNC_COMMAND_ALLOWLIST = [
     rationale: "empties one in-memory slot behind a mutex",
   },
   {
-    file: "path_launcher.rs",
-    fn: "path_launcher_status",
-    rationale: "stats one shim path",
-  },
-  {
-    file: "path_launcher.rs",
-    fn: "path_launcher_remove",
-    rationale: "removes one shim file",
-  },
-  {
     file: "pty.rs",
     fn: "pty_write",
     rationale: "writes to an in-memory PTY handle behind a mutex",

@@ -222,6 +222,30 @@ const TRANSFER_REF_LINE =
  *  end-anchored on that single token. */
 const TRANSFER_DELETED_LINE = /^ - \[deleted\] +\S+\r?$/;
 
+/** What OpenSSH 10.1+ prints before the server's answer when the key exchange
+ *  isn't post-quantum (sshconnect.c, `warn_nonpq_kex`). Whole lines, never the
+ *  bare `** ` lead: another program's such line can be the reason. */
+const SSH_KEX_NOTICE = new Set([
+  "** WARNING: connection is not using a post-quantum key exchange algorithm.",
+  '** This session may be vulnerable to "store now, decrypt later" attacks.',
+  "** The server may need to be upgraded. See https://openssh.com/pq.html",
+]);
+
+/** Git's meter for filtered files, then git-lfs's announcement of the file it
+ *  fetches. Whole and sized, since prose that starts the same is a reason. */
+const FILTER_PROGRESS =
+  /^Filtering content: +\d+% \(\d+\/\d+\)(?:, [\d.]+ (?:bytes?|[KMG]iB) \| [\d.]+ (?:bytes?|[KMG]iB)\/s)?(?:, done\.)?$/;
+const LFS_DOWNLOAD = /^Downloading .+ \(\d+(?:\.\d+)? (?:[KMGTPE]?B)\)$/;
+
+/** Git redraws its meter behind a bare CR and git-lfs writes on after one, so one
+ *  `\n`-ended line can hold several of either. */
+function isFilterProgress(line: string): boolean {
+  return line.split("\r").every((part) => {
+    const p = part.trim();
+    return FILTER_PROGRESS.test(p) || LFS_DOWNLOAD.test(p);
+  });
+}
+
 /** Trimmed blanks, ERROR banners, git hints, progress and transfer metadata
  *  carry no summary signal. Per-ref shapes require the original indent, so they
  *  test the raw line and must absorb a trailing CRLF `\r` themselves. */
@@ -242,6 +266,8 @@ function isNoiseLine(line: string): boolean {
   if (/^done\.$/.test(t)) return true;
   if (/^Warning: Permanently added .+ to the list of known hosts\.$/.test(t))
     return true;
+  if (SSH_KEX_NOTICE.has(t)) return true;
+  if (isFilterProgress(t)) return true;
   if (PUSH_TRANSFER_HEADER.test(t)) return true;
   if (FETCH_TRANSFER_HEADER.test(t)) return true;
   if (TRANSFER_REF_LINE.test(line)) return true;

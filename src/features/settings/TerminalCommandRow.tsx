@@ -23,6 +23,7 @@ import {
   terminalCommandStatus,
 } from "@/lib/git/api";
 import { useUiStore } from "@/lib/stores/ui";
+import { toastComposedError } from "@/lib/toast";
 
 const STATUS_KEY = ["terminal-command-status"];
 
@@ -155,8 +156,8 @@ export function TerminalCommandRow() {
 
   // A deep link lands here once: a frame after the scroll (a closing palette's
   // focus return would steal an earlier focus) the group takes focus, never the
-  // button, so a held Enter presses nothing. Clearing the anchor re-runs this
-  // effect, so only the unmount cleanup below may cancel that frame.
+  // button, so a held Enter presses nothing. No cleanup is returned here: clearing
+  // the anchor re-runs this effect, which would cancel the frame.
   useLayoutEffect(() => {
     if (settingsAnchor !== "terminal-command") return;
     groupRef.current?.scrollIntoView({ block: "start", behavior: "instant" });
@@ -200,10 +201,18 @@ export function TerminalCommandRow() {
       });
       if (note) toast.success(note);
     } catch (e) {
-      setFailure({
-        text: `${ACTIONS[next].failure} ${presentError(e).summary}`,
-        at: queryClient.getQueryState(STATUS_KEY)?.dataUpdatedAt ?? 0,
-      });
+      const text = `${ACTIONS[next].failure} ${presentError(e).summary}`;
+      // React clears the ref on unmount, and a line in a gone row shows nowhere.
+      if (groupRef.current === null)
+        toastComposedError({ title: text, errors: [e] });
+      else {
+        // A status read that began before the action would retire the line.
+        await queryClient.cancelQueries({ queryKey: STATUS_KEY });
+        setFailure({
+          text,
+          at: queryClient.getQueryState(STATUS_KEY)?.dataUpdatedAt ?? 0,
+        });
+      }
     } finally {
       setBusy(null);
     }
@@ -266,7 +275,8 @@ export function TerminalCommandRow() {
                 >
                   {busy !== null ? (
                     <>
-                      <Spinner className="size-3" /> {ACTIONS[busy].busyLabel}
+                      <Spinner data-icon="inline-start" />
+                      {ACTIONS[busy].busyLabel}
                     </>
                   ) : (
                     ACTIONS[action].label
@@ -276,7 +286,8 @@ export function TerminalCommandRow() {
             ) : null}
           </div>
         </div>
-        <div role="status" className="space-y-1.5">
+        {/* A warning or a failure can hold a path with nowhere to break. */}
+        <div role="status" className="space-y-1.5 wrap-anywhere">
           {isError ? (
             <p className="text-xs text-destructive">
               Couldn't check the terminal command. {presentError(error).summary}

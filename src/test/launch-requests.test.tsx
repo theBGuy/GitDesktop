@@ -1,7 +1,7 @@
 // The landing of a terminal's launch request: when it is taken, when it lands,
 // and what refuses it.
 import { act, render, screen } from "@testing-library/react";
-import { StrictMode } from "react";
+import { type ReactNode, StrictMode } from "react";
 import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -18,7 +18,7 @@ import type { RepoInfo } from "@/lib/git/types";
 type OpenByPath = (
   path: string,
   source: string,
-  stillCurrent: undefined,
+  stillCurrent: () => boolean,
   opts: { onApplied: (opened: RepoInfo) => void },
 ) => Promise<boolean>;
 
@@ -27,7 +27,13 @@ const h = vi.hoisted(() => ({
   listen: vi.fn<(name: string, cb: () => void) => Promise<() => void>>(),
   unlisten: vi.fn(),
   openByPath: vi.fn<OpenByPath>(),
-  claim: vi.fn(() => () => true),
+  /** Whether a claim still holds, apart from the condition added to it. */
+  claimHolds: true,
+  claim: vi.fn(
+    (mayLand: () => boolean = () => true) =>
+      () =>
+        h.claimHolds && mayLand(),
+  ),
   onClone: vi.fn(),
   emit: undefined as (() => void) | undefined,
 }));
@@ -103,6 +109,7 @@ beforeEach(() => {
   });
   h.openByPath.mockReset().mockResolvedValue(true);
   h.claim.mockClear();
+  h.claimHolds = true;
   h.onClone.mockReset();
   vi.mocked(announceApp).mockClear();
   vi.mocked(toast).mockClear();
@@ -119,7 +126,7 @@ describe("taking a request", () => {
       [
         "C:\\my repos\\café\\",
         "terminal",
-        undefined,
+        expect.any(Function),
         { onApplied: expect.any(Function) },
       ],
     ]);
@@ -156,6 +163,55 @@ describe("taking a request", () => {
     expect(h.onClone.mock.calls).toEqual([
       [{ source: "owner/name", parentDir: "/code" }],
     ]);
+  });
+
+  it.each([
+    ["the hook", ({ children }: { children: ReactNode }) => children],
+    ["StrictMode's double mount", StrictMode],
+  ])(
+    "at readiness, lands the newest of the requests still being taken, under %s",
+    async (_name, wrapper) => {
+      h.take.mockResolvedValueOnce(clone("older"));
+      const view = render(<Host ready={false} />, { wrapper });
+      await flush();
+      const second = deferred<LaunchRequest | null>();
+      const third = deferred<LaunchRequest | null>();
+      h.take
+        .mockReturnValueOnce(second.promise)
+        .mockReturnValueOnce(third.promise);
+      h.emit?.();
+      h.emit?.();
+      view.rerender(<Host ready />);
+      await flush();
+      expect(h.onClone, "the first, stored").not.toHaveBeenCalled();
+      second.resolve(clone("newer"));
+      await flush();
+      expect(h.onClone, "the second, just answered").not.toHaveBeenCalled();
+      third.resolve(clone("newest"));
+      await flush();
+      expect(h.onClone.mock.calls).toEqual([
+        [{ source: "newest", parentDir: "C:\\code" }],
+      ]);
+    },
+  );
+
+  it("lands the stored request when the take in flight at readiness fails", async () => {
+    h.take.mockResolvedValueOnce(clone("owner/name"));
+    const view = render(<Host ready={false} />);
+    await flush();
+    let fail: (e: Error) => void = () => undefined;
+    h.take.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        fail = reject;
+      }),
+    );
+    h.emit?.();
+    view.rerender(<Host ready />);
+    await flush();
+    expect(h.onClone).not.toHaveBeenCalled();
+    fail(new Error("no transport"));
+    await flush();
+    expect(h.onClone).toHaveBeenCalledTimes(1);
   });
 
   it("lands once when the take answers after StrictMode's first cleanup", async () => {
@@ -279,6 +335,35 @@ describe("landing a request", () => {
     expect(toasts()).toEqual([[REFUSAL]]);
     expect(screen.getByRole("dialog")).toBeVisible();
   });
+
+  it.each([
+    { claimHolds: true, dialog: true, lands: false, shown: [[REFUSAL]] },
+    { claimHolds: true, dialog: false, lands: true, shown: [] },
+    // Retired by a newer open or a navigation: silent, dialog or not.
+    { claimHolds: false, dialog: true, lands: false, shown: [] },
+  ])(
+    "at the switch: claim holds $claimHolds, dialog open $dialog",
+    async ({ claimHolds, dialog, lands, shown }) => {
+      const switching = deferred<void>();
+      const landed = vi.fn();
+      h.openByPath.mockImplementationOnce(async (_path, _source, current) => {
+        await switching.promise;
+        const ok = current();
+        landed(ok);
+        return ok;
+      });
+      h.take.mockResolvedValueOnce(open("/repo"));
+      const view = render(<Host />);
+      await flush();
+      expect(h.claim, "claimed at the request").toHaveBeenCalledTimes(1);
+      view.rerender(<Host dialog={dialog} />);
+      h.claimHolds = claimHolds;
+      switching.resolve();
+      await flush();
+      expect(landed.mock.calls).toEqual([[lands]]);
+      expect(toasts()).toEqual(shown);
+    },
+  );
 
   it("counts an open drawer as a dialog, and an open menu as none", async () => {
     const node = document.createElement("div");

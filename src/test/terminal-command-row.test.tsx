@@ -210,6 +210,14 @@ describe("the row's states", () => {
     },
   );
 
+  it("a command that shadows ours takes back the PATH claim on its own", async () => {
+    const path = "/opt/other tools/gitdesktop";
+    await mountWith({ ...MANAGED, shadowedBy: path });
+    expect(screen.queryByText(ON_PATH)).toBeNull();
+    const text = lines().textContent ?? "";
+    expect(text.startsWith(USAGE_LINE + INSTALLED + SHADOWED)).toBe(true);
+  });
+
   it("reopened, says it is checking only over an installed command off the PATH", async () => {
     const offPath = { ...MANAGED, onPath: false, warning: "It isn't on PATH." };
     for (const { status, checking } of [
@@ -299,6 +307,10 @@ describe("Add and Remove", () => {
     await mountWith(ABSENT);
     await user.click(button(/Add to PATH/));
     const busy = button(/Adding…/);
+    expect(busy.querySelector("svg")).toHaveAttribute(
+      "data-icon",
+      "inline-start",
+    );
     expect(busy).toHaveAttribute("aria-disabled", "true");
     expect(busy).toHaveAccessibleDescription("Adding gitdesktop to your PATH…");
     await user.click(busy);
@@ -380,6 +392,69 @@ describe("Add and Remove", () => {
     expect(screen.queryByText(/^Couldn't add/)).toBeNull();
     await act(async () => adding.land(MANAGED));
     expect(await screen.findByText(ON_PATH)).toBeInTheDocument();
+  });
+
+  it.each([
+    {
+      label: /Add to PATH/,
+      from: ABSENT,
+      action: install,
+      failure: "Couldn't add gitdesktop to your PATH.",
+    },
+    {
+      label: /Remove/,
+      from: MANAGED,
+      action: remove,
+      failure: "Couldn't remove gitdesktop from your PATH.",
+    },
+  ])(
+    "$failure is one toast once the row is gone",
+    async ({ label, from, action, failure }) => {
+      const user = userEvent.setup();
+      let fail: (e: Error) => void = () => undefined;
+      action.mockReturnValue(
+        new Promise((_, reject) => {
+          fail = reject;
+        }),
+      );
+      const view = await mountWith(from);
+      await user.click(button(label));
+      view.unmount();
+      await act(async () => fail(new Error("access denied")));
+      expect(vi.mocked(toast.error).mock.calls.map(([text]) => text)).toEqual([
+        `${failure} access denied`,
+      ]);
+      // Back on the row, a second press is possible.
+      await mountWith(from);
+      expect(button(label)).toBeEnabled();
+    },
+  );
+
+  it("a status read begun before a failed action doesn't take its line away", async () => {
+    const user = userEvent.setup();
+    let fail: (e: Error) => void = () => undefined;
+    install.mockReturnValue(
+      new Promise((_, reject) => {
+        fail = reject;
+      }),
+    );
+    await mountWith(ABSENT);
+    const early = held();
+    read.mockReturnValue(early.promise);
+    act(() => void client.refetchQueries());
+    expect(client.isFetching(), "the early read is in flight").toBe(1);
+    await user.click(button(/Add to PATH/));
+    await act(async () => fail(new Error("access denied")));
+    const line = "Couldn't add gitdesktop to your PATH. access denied";
+    expect(screen.getByText(line)).toBeInTheDocument();
+    // The next answer's timestamp must differ from the first's.
+    await act(() => new Promise((r) => setTimeout(r, 5)));
+    await act(async () => early.land(ABSENT));
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(screen.getByText(line)).toBeInTheDocument();
+    expect(button(/Add to PATH/)).toBeEnabled();
+    // Its path may be long and unbroken.
+    expect(lines()).toHaveClass("wrap-anywhere");
   });
 
   it("a failed Remove's line goes when a newer status arrives", async () => {

@@ -1014,7 +1014,7 @@ pub struct McpGlobalStatus {
 /// `/` vs `\` insensitive (both sides folded, so it's compare-safe everywhere). Case
 /// folding is gated to case-insensitive filesystems (Windows, macOS) — on Linux two
 /// paths differing only in case are genuinely distinct. Mirrors `path_launcher::norm`
-/// (Windows-only) plus the interior-separator fold.
+/// (Windows-only) plus the interior-separator fold, less the quotes only PATH entries take.
 fn norm_launcher_path(p: &str) -> String {
     let normalized = p.trim().trim_end_matches(['\\', '/']).replace('/', "\\");
     #[cfg(any(windows, target_os = "macos"))]

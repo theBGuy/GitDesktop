@@ -107,11 +107,22 @@ const focused = () =>
   document.activeElement?.matches(":disabled")
     ? document.body
     : document.activeElement;
-/** Clone is held for its run, says so, and keeps focus. */
+/** Clone and Cancel are held for the run and say so; Clone keeps focus. */
 function expectHeld() {
   expect(focused(), "during the run").toBe(cloneButton());
-  expect(cloneButton()).toHaveAttribute("aria-disabled", "true");
-  expect(cloneButton()).toHaveAccessibleDescription("Cloning the repository…");
+  for (const button of [
+    cloneButton(),
+    screen.getByRole("button", { name: "Cancel" }),
+  ]) {
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAccessibleDescription("Cloning the repository…");
+  }
+}
+/** The one open so far was for `info`, with nothing in the way of its switch.
+ *  One only recorded passes a check that fails. */
+function expectOpens(info: RepoInfo) {
+  expect(h.openRecorded.mock.calls.map(([opened]) => opened)).toEqual([info]);
+  expect(h.openRecorded.mock.calls[0]?.[1]?.()).toBe(true);
 }
 const filter = () =>
   screen.queryByRole("combobox", { name: "Filter your repositories" });
@@ -226,10 +237,7 @@ describe("a prefilled opening", () => {
     expect(h.cloneRepo.mock.calls).toEqual([
       [HTTPS.source, HTTPS.parentDir, undefined, false],
     ]);
-    // A lone argument is an open that switches; one only recorded has a second.
-    expect(h.openRecorded.mock.calls).toEqual([
-      [{ root: "C:\\my code\\name", name: "name" }],
-    ]);
+    expectOpens({ root: "C:\\my code\\name", name: "name" });
     expect(toast.success).not.toHaveBeenCalled();
     expect(onOpenChange.mock.calls).toEqual([[false]]);
   });
@@ -293,7 +301,6 @@ describe("a clone that outlives its dialog", () => {
     await userEvent.click(cloneButton());
     await flush();
     expectHeld();
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
     view.rerender(tree(false, null));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     return { view, running };
@@ -357,9 +364,7 @@ describe("a clone that outlives its dialog", () => {
     const { running } = await cloneThenClose();
     running.resolve("C:\\a\\first");
     await flush();
-    expect(h.openRecorded.mock.calls).toEqual([
-      [{ root: "C:\\a\\first", name: "first" }],
-    ]);
+    expectOpens({ root: "C:\\a\\first", name: "first" });
     // A launch may have asked for a new opening that isn't on screen yet, which
     // a close sent now would cancel.
     expect(onOpenChange).not.toHaveBeenCalled();

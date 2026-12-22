@@ -103,8 +103,8 @@ packages already include the command. *Set up the terminal command* in the comma
 palette goes straight to the setting.
 
 GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
-another repository or dialog in the meantime, you stay there, and a message offers to
-open the new one.
+another repository in the meantime, or a dialog is open, you stay there, and a message
+offers to open the new one.
 
 ## Finding your way around
 
@@ -440,7 +440,7 @@ and **last-updated** time, plus a **README preview** (loaded when you open the r
 From here:
 
 - **Clone** — pick a folder to clone into; GitDesktop opens the repo once it finishes, or
-  offers to open it if you've opened another repository or dialog since.
+  offers to open it if you've opened another repository since or have a dialog open.
 - **Fork** — create a fork of the repository. On **GitHub** and **GitLab** it lands
   under your own account; on **Bitbucket** the host picks the destination workspace.
   The fork is created in the background, and you'll be told how it went even if you've
@@ -4776,8 +4776,8 @@ issues too — the tools resolve the repo's stored link themselves, so an agent 
 a site or project. The app itself runs as a stdio server, so an agent can understand a repo
 without changing it: on macOS and Linux that's the app binary directly, or the AppImage
 file when you run GitDesktop from one (a Personal config embeds its absolute path), and on
-Windows a dedicated update-safe \`gitdesktop-mcp\` copy (so running servers never block app
-updates).
+Windows a dedicated update-safe \`gitdesktop-mcp\` copy (so running servers never block
+app updates).
 **Copy** the snippet and paste it into your client's config, or hit **Write to
 .mcp.json** to merge the \`gitdesktop\` entry into the open repo's \`.mcp.json\` for you —
 existing servers are preserved, and you're asked before an existing GitDesktop entry is

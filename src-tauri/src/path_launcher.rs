@@ -7,8 +7,8 @@
 //! * **Windows** — append the managed launcher's bin dir to the *user* `PATH`
 //!   (`HKCU\Environment`, no admin) and broadcast `WM_SETTINGCHANGE` so new
 //!   terminals pick it up without a logout.
-//! * **macOS / Linux** — symlink `gitdesktop-mcp` → the app binary into
-//!   `~/.local/bin`.
+//! * **macOS / Linux** — symlink `gitdesktop-mcp` → the app binary, or the AppImage
+//!   file, into `~/.local/bin`.
 //!
 //! Windows also migrates away the pre-rename install: the install-dir PATH entry, in
 //! the same write. A `gitdesktop` link or folder belongs to the terminal command
@@ -43,17 +43,27 @@ pub struct PathLauncherStatus {
     pub note: Option<String>,
 }
 
-#[tauri::command]
-pub fn path_launcher_status() -> AppResult<PathLauncherStatus> {
-    status_impl()
+/// Runs `work` off the UI thread: a link or a PATH folder can sit on a network drive that
+/// no longer answers, and a PATH edit can wait for another one.
+async fn in_background(
+    work: impl FnOnce() -> AppResult<PathLauncherStatus> + Send + 'static,
+) -> AppResult<PathLauncherStatus> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?
 }
 
-/// Installs the launcher off the main thread: on Windows the install
-/// materializes the managed MCP copy first, which is a ~50MB file copy.
+#[tauri::command]
+pub async fn path_launcher_status() -> AppResult<PathLauncherStatus> {
+    in_background(status_impl).await
+}
+
+/// On Windows the install materializes the managed MCP copy first, which is a ~50MB file
+/// copy.
 #[tauri::command]
 pub async fn path_launcher_install(app: tauri::AppHandle) -> AppResult<PathLauncherStatus> {
     let _version = app.package_info().version.to_string();
-    tauri::async_runtime::spawn_blocking(move || {
+    in_background(move || {
         #[cfg(windows)]
         {
             install_impl(&_version)
@@ -64,12 +74,11 @@ pub async fn path_launcher_install(app: tauri::AppHandle) -> AppResult<PathLaunc
         }
     })
     .await
-    .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?
 }
 
 #[tauri::command]
-pub fn path_launcher_remove() -> AppResult<PathLauncherStatus> {
-    remove_impl()
+pub async fn path_launcher_remove() -> AppResult<PathLauncherStatus> {
+    in_background(remove_impl).await
 }
 
 // ── Windows ─────────────────────────────────────────────────────────────────
@@ -78,7 +87,7 @@ pub fn path_launcher_remove() -> AppResult<PathLauncherStatus> {
 pub(crate) mod platform {
     use super::*;
     use std::sync::Mutex;
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ};
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ};
     use winreg::types::FromRegValue;
     use winreg::{RegKey, RegValue};
 
@@ -111,9 +120,17 @@ pub(crate) mod platform {
     }
 
     /// Normalize a PATH entry for case-insensitive comparison (Windows paths are
-    /// case-insensitive; a trailing separator is not significant).
+    /// case-insensitive; a trailing separator is not significant). Only a pair of quotes
+    /// comes off: a lone one belongs to half of an entry with a `;` inside its quotes.
     pub(crate) fn norm(p: &str) -> String {
-        p.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase()
+        let entry = p.trim();
+        let unquoted = entry
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'));
+        unquoted
+            .unwrap_or(entry)
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
     }
 
     /// Whether `dir` is already present among the `;`-separated `current` PATH.
@@ -139,9 +156,8 @@ pub(crate) mod platform {
         })
     }
 
-    /// `current` PATH with every entry equal to `dir` removed. All other segments —
-    /// including a pre-existing empty one — are kept verbatim, so install+remove
-    /// round-trips the user's PATH byte-for-byte.
+    /// `current` PATH with every entry equal to `dir` removed. All other segments,
+    /// including a pre-existing empty one, are kept verbatim.
     pub(crate) fn path_with_dir_removed(current: &str, dir: &str) -> String {
         let target = norm(dir);
         current
@@ -161,15 +177,21 @@ pub(crate) mod platform {
 
     /// Read the PATH raw value from an opened Environment key, with its registry
     /// type so a write can preserve `REG_EXPAND_SZ` (keeping `%VAR%` entries
-    /// expandable). A missing value reads as empty + `REG_EXPAND_SZ`. Takes the key
-    /// as a param so tests can round-trip a scratch key.
+    /// expandable). A missing value reads as empty + `REG_EXPAND_SZ`. Any other type is
+    /// refused: `winreg` reads a `REG_MULTI_SZ` as text too, and writing that back damages
+    /// it. Takes the key as a param so tests can round-trip a scratch key.
     pub(crate) fn read_path_value(env: &RegKey) -> AppResult<(String, winreg::enums::RegType)> {
         match env.get_raw_value("Path") {
             Ok(raw) => {
-                let s = String::from_reg_value(&raw).map_err(|e| {
+                let text = if matches!(raw.vtype, REG_SZ | REG_EXPAND_SZ) {
+                    String::from_reg_value(&raw)
+                } else {
+                    Err(std::io::Error::other("it isn't stored as text"))
+                };
+                let text = text.map_err(|e| {
                     AppError::Command(format!("reading PATH from the registry: {e}"))
                 })?;
-                Ok((s, raw.vtype))
+                Ok((text, raw.vtype))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Ok((String::new(), REG_EXPAND_SZ))
@@ -203,8 +225,9 @@ pub(crate) mod platform {
         .map_err(AppError::Io)
     }
 
-    /// Held across every read, edit and write of a PATH value: two Settings controls
-    /// edit the same one from worker threads, and interleaved, one edit is lost.
+    /// Held across each read-edit-write of a PATH value: two Settings controls edit the
+    /// same one from worker threads, and interleaved, one edit is lost. Status reads don't
+    /// take it.
     static PATH_EDIT: Mutex<()> = Mutex::new(());
 
     /// Replaces the PATH value of `env` with what `edit` makes of it, keeping its type.
@@ -257,11 +280,9 @@ pub(crate) mod platform {
     /// Tell Explorer (and terminals launched afterward) that the environment
     /// changed, so the edited PATH applies without a logout.
     ///
-    /// Runs on a **detached thread**, deliberately: `path_launcher_remove` runs on
-    /// Tauri's main (UI) thread, and `SendMessageTimeoutW` to `HWND_BROADCAST` blocks
-    /// until every top-level window acknowledges — including our own, whose UI
-    /// thread is the caller. Inline, that froze the app for the full timeout.
-    /// Best-effort.
+    /// Runs on a **detached thread**, deliberately: `SendMessageTimeoutW` to
+    /// `HWND_BROADCAST` blocks until every top-level window acknowledges, so inline one
+    /// hung window would hold the caller's answer back. Best-effort.
     pub(crate) fn broadcast_env_change() {
         std::thread::spawn(|| {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -545,6 +566,31 @@ mod platform {
 
 use platform::{install_impl, remove_impl, status_impl};
 
+#[cfg(test)]
+mod tests {
+    use crate::source_scan::{first_failing, flips, fn_text, respell_first_callee, Scan};
+
+    /// A command needs a live app to run, so the source is what is pinned.
+    #[test]
+    fn every_command_works_off_the_ui_thread() {
+        let body = |name| fn_text("path_launcher.rs", include_str!("path_launcher.rs"), name);
+        for (name, callee) in [
+            ("path_launcher_status", "in_background"),
+            ("path_launcher_install", "in_background"),
+            ("path_launcher_remove", "in_background"),
+            ("in_background", "spawn_blocking"),
+        ] {
+            let text = body(name);
+            let scan = Scan::body(name, &text);
+            let check =
+                |scan: &Scan| first_failing(&[(scan.calls(callee).len() == 1, "hands over")]);
+            assert_eq!(check(&scan), Ok(()), "{name}");
+            let without = respell_first_callee(name, &text, callee, "other");
+            flips(&check, &scan, &without, name, "hands over");
+        }
+    }
+}
+
 #[cfg(all(test, windows))]
 mod windows_path_tests {
     use super::platform::{norm, path_contains, path_with_dir_added, path_with_dir_removed};
@@ -555,6 +601,30 @@ mod windows_path_tests {
     fn norm_is_case_and_trailing_slash_insensitive() {
         assert_eq!(norm(r"C:\Foo\Bar\"), norm(r"c:\foo\bar"));
         assert_eq!(norm("  C:\\Foo/  "), r"c:\foo");
+    }
+
+    #[test]
+    fn a_quoted_entry_is_the_folder_inside_the_quotes() {
+        for quoted in [
+            format!(r#""{DIR}""#),
+            format!(r#" "{}\" "#, DIR.to_uppercase()),
+        ] {
+            let current = format!(r"C:\Windows;{quoted};;C:\Tools");
+            assert!(path_contains(&current, DIR), "{quoted}");
+            assert_eq!(path_with_dir_added(&current, DIR), None, "{quoted}");
+            assert_eq!(
+                path_with_dir_removed(&current, DIR),
+                r"C:\Windows;;C:\Tools",
+                "{quoted}"
+            );
+        }
+        // Another folder's quotes stay as they are written.
+        let other = format!(r#""C:\My Tools";{DIR}"#);
+        assert_eq!(path_with_dir_removed(&other, DIR), r#""C:\My Tools""#);
+        // Neither half of a quoted name with a semicolon in it is our folder.
+        let halves = format!(r#""{DIR};{DIR}""#);
+        assert!(!path_contains(&halves, DIR));
+        assert_eq!(path_with_dir_removed(&halves, DIR), halves);
     }
 
     #[test]
@@ -581,8 +651,7 @@ mod windows_path_tests {
 
     #[test]
     fn remove_drops_only_the_dir_preserving_other_segments() {
-        // Our dir goes; a pre-existing empty segment (the `;;`) stays put, so an
-        // install+remove round-trips a real PATH byte-for-byte.
+        // Our dir goes; a pre-existing empty segment (the `;;`) stays put.
         let current = format!(r"C:\Windows;{DIR};;C:\Tools");
         assert_eq!(
             path_with_dir_removed(&current, DIR),
@@ -597,9 +666,43 @@ mod windows_path_tests {
 
 #[cfg(all(test, windows))]
 mod windows_registry_tests {
-    use super::platform::{path_with_dir_added, read_path_value, write_path_value};
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ};
-    use winreg::RegKey;
+    use super::platform::{
+        edit_path_value, path_with_dir_added, read_path_value, write_path_value,
+    };
+    use winreg::enums::{
+        HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ,
+    };
+    use winreg::{RegKey, RegValue};
+
+    #[test]
+    fn a_path_value_that_is_not_text_is_refused_and_left_as_it_is() {
+        const SCRATCH: &str = r"Software\GitDesktopTest\PathLauncherNotText";
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let _ = hkcu.delete_subkey_all(SCRATCH);
+        let (key, _) = hkcu
+            .create_subkey_with_flags(SCRATCH, KEY_READ | KEY_WRITE)
+            .unwrap();
+        let bytes: Vec<u8> = "C:\\One\0C:\\Two\0\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for vtype in [REG_MULTI_SZ, REG_BINARY] {
+            let value = RegValue {
+                bytes: bytes.clone().into(),
+                vtype: vtype.clone(),
+            };
+            key.set_raw_value("Path", &value).unwrap();
+            let refused = edit_path_value(&key, |now| format!("{now};C:\\Three"));
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                "reading PATH from the registry: it isn't stored as text",
+                "{vtype:?}"
+            );
+            let left = key.get_raw_value("Path").unwrap();
+            assert_eq!((left.bytes.as_ref(), left.vtype), (&bytes[..], vtype));
+        }
+        hkcu.delete_subkey_all(SCRATCH).unwrap();
+    }
 
     /// Round-trips the *real* registry read/write helpers against a throwaway key
     /// under `HKCU\Software`, validating the UTF-16LE encoding and — critically —

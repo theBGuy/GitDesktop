@@ -2,7 +2,7 @@
 //! typed them, start the app apart from it, or hold one request until the frontend
 //! takes it. `launch_args` decides what the words mean.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -80,7 +80,7 @@ pub(crate) struct LaunchSlot {
 #[derive(Default)]
 struct Held {
     /// When the newest stored request was asked for. Outlives a take, so an older launch
-    /// never lands after a newer one.
+    /// doesn't land after a newer one while the clock holds.
     newest: u64,
     request: Option<LaunchRequest>,
 }
@@ -359,8 +359,8 @@ impl AppImage {
 }
 
 /// Whether an AppImage's runtime made `mount`: it mounts in `.mount_<name>` and unpacks into
-/// `appimage_extracted_<hash>`, in whatever temp folder. Elsewhere no runtime ran, so an
-/// `$APPIMAGE` or `$OWD` can only come from the AppImage whose terminal started this one.
+/// `appimage_extracted_<hash>`, in whatever temp folder. Elsewhere no runtime ran, so
+/// `$APPIMAGE` and `$OWD` are another's, usually the AppImage whose terminal started this one.
 fn made_by_the_runtime(mount: &Path) -> bool {
     mount.file_name().is_some_and(|name| {
         [".mount_", "appimage_extracted_"]
@@ -507,10 +507,9 @@ pub fn forget_the_callers_repository() {
     for name in CALLERS_REPOSITORY_VARS {
         std::env::remove_var(name);
     }
-    // `git commit` hands its hooks and editor that commit's author, the date always as
-    // `@<seconds> <zone>`. Any other date, or none, means the user set the author.
-    let date = std::env::var_os("GIT_AUTHOR_DATE");
-    if date.is_some_and(|date| date.as_encoded_bytes().starts_with(b"@")) {
+    // `git commit` hands its hooks and editor that commit's author, the date always in
+    // one form. Any other date, or none, means the user set the author.
+    if std::env::var_os("GIT_AUTHOR_DATE").is_some_and(|date| is_gits_own_date(&date)) {
         for name in AUTHOR_VARS {
             std::env::remove_var(name);
         }
@@ -519,6 +518,17 @@ pub fn forget_the_callers_repository() {
     if std::env::var_os("GIT_EDITOR").is_some_and(|editor| editor == ":") {
         std::env::remove_var("GIT_EDITOR");
     }
+}
+
+/// Whether `date` is `@<seconds> <zone>`, the zone as a sign and four digits.
+fn is_gits_own_date(date: &OsStr) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    date.to_str()
+        .and_then(|date| date.strip_prefix('@')?.split_once(' '))
+        .is_some_and(|(seconds, zone)| {
+            let zone = zone.strip_prefix(['+', '-']);
+            digits(seconds) && zone.is_some_and(|zone| zone.len() == 4 && digits(zone))
+        })
 }
 
 /// The program that starts this app again after this process is gone: what a detached
@@ -1187,12 +1197,27 @@ mod tests {
         let date = |value| ("GIT_AUTHOR_DATE", value);
         let all = "GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE PATH";
         let kept = |vars: &[(&str, &str)]| what_a_child_keeps(vars);
-        assert_eq!(
-            kept(&[name, email, date("@1700000000 +0200")]),
-            [all, "PATH"]
-        );
-        for users in ["2023-11-14T22:13:20", "1700000000 +0200", " @1700000000"] {
+        for gits in ["@1700000000 +0200", "@0 -0730"] {
+            assert_eq!(kept(&[name, email, date(gits)]), [all, "PATH"], "{gits:?}");
+        }
+        for users in ["2023-11-14T22:13:20", "@1700000000"] {
             assert_eq!(kept(&[name, email, date(users)]), [all, all], "{users:?}");
+        }
+        for users in [
+            "",
+            "@",
+            "1700000000 +0200",
+            " @1700000000 +0200",
+            "@ +0200",
+            "@17x +0200",
+            "@1700000000 ",
+            "@1700000000 0200",
+            "@1700000000 +200",
+            "@1700000000 +02:00",
+            "@1700000000 +0200 ",
+            "@1700000000  +0200",
+        ] {
+            assert!(!is_gits_own_date(users.as_ref()), "{users:?}");
         }
         let undated = "GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL PATH";
         assert_eq!(kept(&[name, email]), [undated, undated]);

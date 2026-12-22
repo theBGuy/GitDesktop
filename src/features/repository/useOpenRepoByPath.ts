@@ -71,9 +71,11 @@ const claimedDepartures = new WeakMap<() => boolean, DepartureCell>();
 
 /** Claims an open at its REQUEST; the check fails once a newer open or any
  *  navigation arrives. It also captures the departing tab's cell then, so a
- *  re-point is judged against the tab on screen at the request. */
-export const claimRepoOpen = (): (() => boolean) => {
-  const stillCurrent = openClaims.claim();
+ *  re-point is judged against the tab on screen at the request. `mayLand` adds a
+ *  condition the check also reads, only while the claim itself still holds. */
+export const claimRepoOpen = (mayLand?: () => boolean): (() => boolean) => {
+  const claimed = openClaims.claim();
+  const stillCurrent = mayLand ? () => claimed() && mayLand() : claimed;
   claimedDepartures.set(
     stillCurrent,
     captureDeparture(useUiStore.getState().repoPath),
@@ -143,7 +145,8 @@ registerRepoShellWarmup((root) => {
  * worktree lookups) takes {@link repoOpenWatermark} and yields to a newer open
  * instead. Clone, create, and Explore's clone open their own result through
  * {@link openFinishedRepo}: they note the open order at the press and claim at
- * their completion, unless a newer open was requested in between.
+ * their completion, unless a newer open was requested in between or another
+ * dialog is open; either one stops the switch up to the moment it is made.
  */
 export function useOpenRecordedRepo() {
   const openRepo = useUiStore((s) => s.openRepo);
@@ -193,11 +196,12 @@ export function useOpenRecordedRepo() {
 /**
  * Opens what a finished clone or create made, unless a newer request took over
  * or another dialog is open: then the repository is only recorded, and a toast
- * names it and offers Open. Any open dialog counts, because the switch changes
- * the view, which closes every one of them and drops what was typed there.
- * `noNewerOpen` is a {@link repoOpenOrderWatermark} taken before the caller's
- * first await; `ownDialogUp` says the dialog this run was started from is still
- * on screen. The toast also covers an open retired during its own warm-up.
+ * names it and offers Open. Any open dialog counts, because the switch can close
+ * it or change the repository under it. `noNewerOpen` is a
+ * {@link repoOpenOrderWatermark} taken before the caller's first await;
+ * `ownDialogUp` answers whether the dialog this run was started from is on screen
+ * now. Both dialog checks run again right before the switch, since a dialog can
+ * open during the recents write and the warm-up.
  * Resolves whether the switch was requested.
  */
 export async function openFinishedRepo(
@@ -210,13 +214,14 @@ export async function openFinishedRepo(
   }: {
     verb: "Cloned" | "Created";
     noNewerOpen: () => boolean;
-    ownDialogUp: boolean;
+    ownDialogUp: () => boolean;
   },
 ): Promise<boolean> {
+  const noOtherDialog = () => ownDialogUp() || !anyOpenModal();
   let opened = false;
-  if (!noNewerOpen() || (!ownDialogUp && anyOpenModal()))
-    await openRecorded(info, () => false);
-  else opened = await openRecorded(info);
+  // Yielding claims nothing: a claim would retire the newer open.
+  if (!noNewerOpen() || !noOtherDialog()) await openRecorded(info, () => false);
+  else opened = await openRecorded(info, claimRepoOpen(noOtherDialog));
   if (!opened)
     toast.success(`${verb} ${info.name}.`, {
       // It ends a wait of minutes and can hold the only way back.

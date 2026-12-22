@@ -12,6 +12,7 @@ import {
 import { track } from "@/lib/analytics";
 import type { RepoInfo } from "@/lib/git/types";
 import type { LastCheckoutEntry } from "@/lib/last-checkout/store";
+import type { DepartureCell, RetargetPlan } from "@/lib/repo-tabs/store";
 import { useUiStore } from "@/lib/stores/ui";
 
 const h = vi.hoisted(() => ({
@@ -20,7 +21,13 @@ const h = vi.hoisted(() => ({
   validate: vi.fn<(path: string) => Promise<RepoInfo>>(),
   addRecent: vi.fn<(row: { path: string; name: string }) => Promise<void>>(),
   openRepo:
-    vi.fn<(info: RepoInfo, opts?: { onApplied?: () => void }) => void>(),
+    vi.fn<
+      (
+        info: RepoInfo,
+        opts?: { onApplied?: () => void; retarget?: RetargetPlan },
+      ) => void
+    >(),
+  plan: vi.fn<(from: DepartureCell | string | null) => RetargetPlan | null>(),
 }));
 
 vi.mock("sonner", async (importOriginal) => ({
@@ -40,6 +47,10 @@ vi.mock("@/lib/last-checkout/store", () => ({
   lastCheckoutReady: () => h.ready(),
   refreshLastCheckout: async () => undefined,
   subscribeLastCheckout: () => () => undefined,
+}));
+vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/repo-tabs/store")>()),
+  planRetarget: h.plan,
 }));
 vi.mock("@/lib/settings/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/queries")>()),
@@ -97,6 +108,7 @@ beforeEach(() => {
   });
   h.addRecent.mockReset().mockResolvedValue(undefined);
   h.openRepo.mockReset();
+  h.plan.mockReset().mockReturnValue(null);
   vi.mocked(track).mockClear();
   vi.mocked(toast.error).mockClear();
   useUiStore.setState({ repoPath: null, openRepo: h.openRepo });
@@ -116,6 +128,39 @@ it("reports the repository opened, only once the switch lands", async () => {
   expect(vi.mocked(track).mock.calls).toEqual([
     [{ name: "repo_opened", properties: { source: "terminal" } }],
   ]);
+});
+
+it("re-points the tab on screen at a conditional claim, and still reports", async () => {
+  const plan: RetargetPlan = {
+    settled: Promise.resolve(),
+    entry: () => null,
+    land: () => false,
+  };
+  h.plan.mockReturnValue(plan);
+  useUiStore.setState({ repoPath: OTHER.root });
+  const onApplied = vi.fn();
+  const validated = deferred<RepoInfo>();
+  h.validate.mockImplementationOnce(() => validated.promise);
+  const pending = renderOpen()(
+    REPO.root,
+    "terminal",
+    claimRepoOpen(() => true),
+    { onApplied },
+  );
+  // Another folder is on screen by the time it validates.
+  useUiStore.setState({ repoPath: "C:\\elsewhere" });
+  validated.resolve(REPO);
+  await expect(pending).resolves.toBe(true);
+  expect(h.plan.mock.calls).toEqual([
+    [
+      expect.objectContaining({ path: OTHER.root }),
+      { path: REPO.root, name: REPO.name },
+      "open",
+    ],
+  ]);
+  expect(h.openRepo.mock.calls[0]?.[1]?.retarget).toBe(plan);
+  landAll();
+  expect(onApplied.mock.calls).toEqual([[REPO]]);
 });
 
 it("reports nothing for an open a newer claim retired", async () => {

@@ -16,6 +16,7 @@ import {
   useState,
 } from "react";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { PathText } from "@/components/path-text";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -151,7 +152,7 @@ export function CloneRepoDialog({
         await openFinishedRepo(openRecorded, info, {
           verb: "Cloned",
           noNewerOpen,
-          ownDialogUp: openRef.current && createHold.holds(run.gen),
+          ownDialogUp: () => openRef.current && createHold.holds(run.gen),
         });
         // Closes even when a newer request superseded the switch: the clone
         // landed either way. Only its own dialog, though: one opened since keeps
@@ -414,14 +415,16 @@ export function CloneRepoDialog({
           </div>
 
           <DialogFooter>
-            <Button
+            <DisabledReasonButton
               type="button"
               variant="outline"
+              wrapperClassName="max-sm:flex-col"
               onClick={() => onOpenChange(false)}
               disabled={cloning}
+              reason={cloneDisabledReason}
             >
               Cancel
-            </Button>
+            </DisabledReasonButton>
             <form.AppForm>
               <span
                 className={cn(

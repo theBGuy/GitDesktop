@@ -15,7 +15,7 @@
 //! Management is ACTIVE only on Windows release builds, or under the
 //! `GD_MCP_LAUNCHER_DIR` override (which exists so dev/live validation can
 //! exercise it). Otherwise the launcher path is simply `current_exe()`, or the
-//! AppImage file when the app runs from one.
+//! AppImage file when its runtime started this process.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -92,7 +92,8 @@ pub(crate) fn managed_bin_dir() -> Option<PathBuf> {
 }
 
 /// Resolve the launcher location. Pure w.r.t. app state (no `AppHandle`): reads
-/// the env override / build config, `current_exe()` and the AppImage's variables only.
+/// the env override / build config, `current_exe()` and the AppImage's variables, and
+/// checks that the AppImage file exists.
 fn resolve() -> AppResult<Resolution> {
     match managed_bin_dir() {
         Some(dir) => Ok(Resolution::Managed(dir.join(LAUNCHER_FILE))),
@@ -104,8 +105,9 @@ fn current_exe() -> AppResult<PathBuf> {
     std::env::current_exe().map_err(AppError::Io)
 }
 
-/// The program an MCP client or link starts when there is no managed copy:
-/// `current_exe()`, except inside an AppImage, whose own files go away with the app.
+/// The program an MCP client or link starts when there is no managed copy: the AppImage
+/// file when its runtime started this process, whose own files go away with the app, else
+/// `current_exe()`, also in an image unpacked by hand.
 pub(crate) fn unmanaged_program() -> AppResult<PathBuf> {
     Ok(unmanaged_program_from(AppImage::current(), current_exe()?))
 }

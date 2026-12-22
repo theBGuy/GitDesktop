@@ -79,7 +79,7 @@ export function CreateRepoDialog({
         const opened = await openFinishedRepo(openRecorded, info, {
           verb: "Created",
           noNewerOpen,
-          ownDialogUp: openRef.current && createHold.holds(run.gen),
+          ownDialogUp: () => openRef.current && createHold.holds(run.gen),
         });
         // Closes even when a newer request superseded the switch: the repository
         // exists either way. Only its own dialog, though: one opened since keeps

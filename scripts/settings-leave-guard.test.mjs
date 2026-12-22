@@ -1036,7 +1036,8 @@ function markReadProblems(text) {
 
 /** Problems with the repo-open event, `[]` when pinned: `repo_opened` is
  *  tracked once, from the `onApplied` the open hands `openRepo`, and both the
- *  recorded and the worktree open forward their opts to the navigator. */
+ *  recorded and the worktree open forward their opts to the navigator. What those
+ *  opts hold is behaviour: src/test/open-by-path-applied.test.tsx. */
 function repoOpenedProblems(text) {
   const masked = maskNonCode(text, false);
   const problems = [];

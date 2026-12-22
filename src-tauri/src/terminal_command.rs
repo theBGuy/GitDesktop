@@ -6,7 +6,7 @@
 //! * **macOS / Linux**: a `gitdesktop` link to the app in `~/.local/bin`.
 //!
 //! PATH and the link change only when the user presses that button; a refresh rewrites
-//! nothing but the launcher and its record.
+//! only the launcher, its version marker and its record.
 
 use std::path::{Path, PathBuf};
 
@@ -194,7 +194,7 @@ mod platform {
     use winreg::RegKey;
 
     /// The terminal launcher as the installer puts it, beside the app.
-    const SOURCE_FILE: &str = "gitdesktop-cli.exe";
+    pub(super) const SOURCE_FILE: &str = "gitdesktop-cli.exe";
     const LAUNCHER_FILE: &str = "gitdesktop.exe";
     const MACHINE_ENV: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
     const DEFAULT_EXTENSIONS: &str = ".COM;.EXE;.BAT;.CMD";
@@ -875,7 +875,9 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::platform::{extensions, new_terminal_dirs, UserEnv, LOST_APP, NOT_INCLUDED};
+    use super::platform::{
+        extensions, new_terminal_dirs, UserEnv, LOST_APP, NOT_INCLUDED, SOURCE_FILE,
+    };
     use super::*;
     use crate::launch_args::RECORD_FILE;
     use crate::mcp_launcher::marker_path;
@@ -974,6 +976,36 @@ mod windows_tests {
         path.as_ref().to_str().unwrap().to_owned()
     }
 
+    /// A Windows bundle holds the launcher only while three files agree, and a build
+    /// without it still passes.
+    #[test]
+    fn a_windows_bundle_builds_the_launcher_the_installer_looks_for() {
+        let manifest = include_str!("../Cargo.toml");
+        let table = |header: &str| {
+            let at = manifest.find(&format!("\n{header}\n"))? + header.len() + 2;
+            let rest = &manifest[at..];
+            Some(&rest[..rest.find("\n[").unwrap_or(rest.len())])
+        };
+        let bin = table("[[bin]]").unwrap();
+        let bin_has = |line: String| bin.lines().any(|have| have == line);
+        let name = SOURCE_FILE.strip_suffix(".exe").unwrap();
+        assert!(bin_has(format!("name = \"{name}\"")), "{bin}");
+
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.windows.conf.json")).unwrap();
+        let features = config["build"]["features"].as_array().unwrap();
+        let [feature] = &features[..] else {
+            panic!("one feature: {features:?}");
+        };
+        let feature = feature.as_str().unwrap();
+        assert!(
+            bin_has(format!("required-features = [\"{feature}\"]")),
+            "{bin}"
+        );
+        let declared = table("[features]").unwrap();
+        assert!(declared.contains(&format!("{feature} = ")), "{declared}");
+    }
+
     #[test]
     fn an_install_and_a_remove_leave_every_other_entry_alone() {
         let p = place(r"Software\GitDesktopTest\TerminalInstall");
@@ -1055,6 +1087,8 @@ mod windows_tests {
         p.setup.install().unwrap();
         p.setup.version = "2.0.0".into();
         p.setup.refresh();
+        let marker = std::fs::read_to_string(marker_path(&p.setup.launcher())).unwrap();
+        assert!(marker.contains(r#""version":"2.0.0""#), "{marker}");
         assert_eq!(p.setup.status().unwrap().warning, None);
         p.setup.remove().unwrap();
         assert!(!p.setup.dir.exists());
@@ -1213,7 +1247,7 @@ mod windows_tests {
     }
 
     #[test]
-    fn an_entry_spelled_through_a_variable_is_the_commands_own() {
+    fn an_entry_in_quotes_or_through_a_variable_is_the_commands_own() {
         let p = place(r"Software\GitDesktopTest\TerminalVariable");
         let ours = text(&p.setup.dir);
         let spelled = through_a_variable(&ours);
@@ -1223,7 +1257,12 @@ mod windows_tests {
             r"%GD_UNSET_NAME%\cli;C:\Tools\;",
         );
         let with = |entry: &str| format!("{before};{entry};{after}");
-        for entry in [spelled.clone(), format!(r" {}\ ", spelled.to_uppercase())] {
+        for entry in [
+            spelled.clone(),
+            format!(r" {}\ ", spelled.to_uppercase()),
+            format!(r#""{ours}""#),
+            format!(r#""{spelled}\""#),
+        ] {
             p.key.set(&with(&entry));
             let added = p.setup.install().unwrap();
             assert_eq!(added.state, TerminalCommandState::Managed);
@@ -1834,7 +1873,7 @@ mod unix_tests {
         let status = p.setup.status().unwrap();
         assert_eq!(status.state, TerminalCommandState::Packaged);
         assert_eq!(status.target, "/usr/bin/gitdesktop");
-        assert_eq!(status.on_path, Some(true));
+        assert_eq!(status.on_path, None, "nothing looked");
         assert_eq!(message(p.setup.install()), FROM_THE_PACKAGE);
         assert_eq!(message(p.setup.remove()), FROM_THE_PACKAGE);
         assert!(!p.setup.dir.exists());

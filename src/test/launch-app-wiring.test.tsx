@@ -9,7 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState, useSyncExternalStore } from "react";
+import { Fragment, StrictMode, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
@@ -283,11 +283,13 @@ const settings = (patch: Partial<AppSettings> = {}): AppSettings => ({
   ...patch,
 });
 
-function mountApp() {
+function mountApp(Mode: typeof StrictMode = Fragment) {
   return render(
-    <QueryClientProvider client={client}>
-      <App />
-    </QueryClientProvider>,
+    <Mode>
+      <QueryClientProvider client={client}>
+        <App />
+      </QueryClientProvider>
+    </Mode>,
   );
 }
 
@@ -297,8 +299,8 @@ const flush = () =>
   });
 
 /** Mounts a started-up App with nothing pending. */
-async function mountStarted() {
-  mountApp();
+async function mountStarted(Mode?: typeof StrictMode) {
+  mountApp(Mode);
   await screen.findByTestId("welcome");
   await waitFor(() =>
     expect(client.getQueryState(settingsKeys.settings)?.status).toBe("success"),
@@ -460,6 +462,13 @@ async function requestX() {
   return () => gate.settle();
 }
 const toasts = () => vi.mocked(toast.success).mock.calls.map(([text]) => text);
+/** The terminal's open met a dialog at its switch. */
+function expectRefused() {
+  expect(useUiStore.getState().repoPath).toBeNull();
+  expect(vi.mocked(toast.info).mock.calls).toEqual([
+    ["Close the open dialog, then run the command again."],
+  ]);
+}
 /** Presses the first toast's action. */
 async function pressToast() {
   const action = vi.mocked(toast.success).mock.calls[0]?.[1]?.action;
@@ -474,6 +483,31 @@ async function pressEscape() {
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 }
 const localPath = () => screen.getByRole("textbox", { name: "Local path" });
+const nameField = () => screen.getByRole("textbox", { name: "Name" });
+/** Opens the New repository dialog by hand. */
+async function openCreate() {
+  act(() => {
+    dispatchAction("new-repository");
+  });
+  await screen.findByRole("dialog");
+  await flush();
+}
+/** Holds the next recents write, which an open waits for before it switches;
+ *  the returned call fails it. */
+function holdRecents() {
+  const write = held<void>();
+  vi.mocked(addRecentRepo).mockImplementationOnce(async () => {
+    await write.promise;
+    throw new Error("recents are not under test");
+  });
+  return () => write.settle();
+}
+/** The run finished without switching: one toast, one recorded row. */
+function expectOffered(text: string) {
+  expect(useUiStore.getState().repoPath).toBeNull();
+  expect(toasts()).toEqual([text]);
+  expect(recorded()).toEqual([FIRST]);
+}
 /** `button` is held for a run and says why; then submits its form past it. */
 async function expectHeld(button: HTMLElement, reason: string) {
   expect(button).toHaveAttribute("aria-disabled", "true");
@@ -485,6 +519,29 @@ async function expectHeld(button: HTMLElement, reason: string) {
 }
 const fill = (field: HTMLElement, value: string) =>
   fireEvent.change(field, { target: { value } });
+
+describe("a terminal's open still validating", () => {
+  it("is refused by a dialog opened by hand meanwhile", async () => {
+    await mountStarted();
+    const land = await requestX();
+    await openCreate();
+    fill(nameField(), "typed");
+    await land();
+    expectRefused();
+    expect(nameField()).toHaveValue("typed");
+  });
+
+  it("is retired silently by a navigation, a dialog open or not", async () => {
+    await mountStarted();
+    const land = await requestX();
+    act(() => useUiStore.getState().openSettings());
+    await openCreate();
+    await land();
+    expect(useUiStore.getState().repoPath).toBeNull();
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+});
 
 describe("a clone still running when its dialog closed", () => {
   const pressClone = () =>
@@ -587,24 +644,161 @@ describe("a clone still running when its dialog closed", () => {
   });
 });
 
-describe("an Explore clone still running when its dialog closed", () => {
-  const get = (name: string) =>
-    userEvent.click(screen.getByRole("button", { name: `get ${name}` }));
+const get = (name: string) =>
+  userEvent.click(screen.getByRole("button", { name: `get ${name}` }));
 
+/** Starts Explore's clone of "first" and leaves its dialog up. */
+async function startExploreClone(Mode?: typeof StrictMode) {
+  const running = held<string>();
+  h.realCloneDialog = true;
+  h.forgeClone.mockReturnValueOnce(running.promise);
+  await mountStarted(Mode);
+  act(() => useUiStore.getState().openExplore());
+  await get("first");
+  fill(localPath(), "/code");
+  await userEvent.click(screen.getByRole("button", { name: "Clone" }));
+  await flush();
+  expect(h.forgeClone).toHaveBeenCalledTimes(1);
+  return () => running.settle(FIRST);
+}
+
+describe.each([
+  {
+    run: "a clone",
+    toastText: "Cloned first.",
+    openedToasts: [],
+    start: async () => {
+      const running = held<string>();
+      h.realCloneDialog = true;
+      h.cloneRepo.mockReturnValueOnce(running.promise);
+      await mountStarted();
+      await handOff({ kind: "clone", source: "o/first", parentDir: "/code" });
+      await userEvent.click(screen.getByRole("button", { name: "Clone" }));
+      await flush();
+      return () => running.settle(FIRST);
+    },
+  },
+  {
+    run: "a create",
+    toastText: "Created first.",
+    openedToasts: ["Created first"],
+    start: async () => {
+      const running = held<string>();
+      h.createRepo.mockReturnValueOnce(running.promise);
+      await mountStarted();
+      await openCreate();
+      fill(nameField(), "first");
+      fill(localPath(), "/code");
+      await userEvent.click(
+        screen.getByRole("button", { name: "Create repository" }),
+      );
+      await flush();
+      return () => running.settle(FIRST);
+    },
+  },
+  {
+    run: "an Explore clone",
+    toastText: "Cloned first.",
+    openedToasts: [],
+    start: () => startExploreClone(),
+  },
+])(
+  "$run that finished, its own open still on its way",
+  ({ toastText, openedToasts, start }) => {
+    /** Finishes under the run's own dialog; the returned call lets the open on. */
+    async function finishHeld() {
+      const finish = await start();
+      const land = holdRecents();
+      await finish();
+      expect(recorded(), "on its way").toEqual([FIRST]);
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+      expect(toast.success).not.toHaveBeenCalled();
+      return land;
+    }
+
+    it("opens, and closes its own dialog", async () => {
+      const land = await finishHeld();
+      await land();
+      expect(useUiStore.getState().repoPath).toBe(FIRST);
+      expect(toasts()).toEqual(openedToasts);
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    });
+
+    it("opens when its own dialog was closed meanwhile", async () => {
+      const land = await finishHeld();
+      await pressEscape();
+      await land();
+      expect(useUiStore.getState().repoPath).toBe(FIRST);
+      expect(toasts()).toEqual(openedToasts);
+    });
+
+    it("yields to a dialog opened by hand, and leaves its text", async () => {
+      const land = await finishHeld();
+      await pressEscape();
+      await openCreate();
+      fill(nameField(), "typed");
+      await land();
+      expectOffered(toastText);
+      expect(nameField()).toHaveValue("typed");
+      await pressToast();
+      expect(useUiStore.getState().repoPath).toBe(FIRST);
+    });
+
+    it("yields to a newer open", async () => {
+      const land = await finishHeld();
+      await pressEscape();
+      const landX = await requestX();
+      await land();
+      expectOffered(toastText);
+      await landX();
+      expect(useUiStore.getState().repoPath).toBe(X);
+    });
+
+    it("yields to a navigation", async () => {
+      const land = await finishHeld();
+      act(() => useUiStore.getState().openSettings());
+      await land();
+      expectOffered(toastText);
+      expect(useUiStore.getState().view).toBe("settings");
+    });
+  },
+);
+
+describe("an Explore clone still running when its dialog closed", () => {
   async function cloneThenClose() {
-    const running = held<string>();
-    h.realCloneDialog = true;
-    h.forgeClone.mockReturnValueOnce(running.promise);
-    await mountStarted();
-    act(() => useUiStore.getState().openExplore());
-    await get("first");
-    fill(localPath(), "/code");
-    await userEvent.click(screen.getByRole("button", { name: "Clone" }));
-    await flush();
-    expect(h.forgeClone).toHaveBeenCalledTimes(1);
+    const finish = await startExploreClone();
     await pressEscape();
-    return () => running.settle(FIRST);
+    return finish;
   }
+
+  it("yields to a newer open with no dialog up", async () => {
+    const finish = await cloneThenClose();
+    const land = await requestX();
+    await finish();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expectOffered("Cloned first.");
+    await land();
+    expect(useUiStore.getState().repoPath).toBe(X);
+  });
+
+  it("yields to another dialog once Explore was left with its own up", async () => {
+    const finish = await startExploreClone();
+    act(() => useUiStore.getState().openSettings());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await openCreate();
+    fill(nameField(), "typed");
+    await finish();
+    expectOffered("Cloned first.");
+    expect(nameField()).toHaveValue("typed");
+  });
+
+  it("knows its own dialog is up under StrictMode's double mount", async () => {
+    const finish = await startExploreClone(StrictMode);
+    await finish();
+    expect(useUiStore.getState().repoPath).toBe(FIRST);
+    expect(toast.success).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
 
   it("opens its repository when nothing newer was asked for", async () => {
     const finish = await cloneThenClose();
@@ -628,7 +822,9 @@ describe("an Explore clone still running when its dialog closed", () => {
     expect(screen.getByRole("dialog")).toHaveTextContent("Clone other");
     expect(localPath()).toHaveValue("/else");
     await land();
-    expect(useUiStore.getState().repoPath).toBe(X);
+    expectRefused();
+    expect(screen.getByRole("dialog")).toHaveTextContent("Clone other");
+    expect(localPath()).toHaveValue("/else");
   });
 
   it("leaves a Clone dialog a terminal opened, and its edits, alone", async () => {
@@ -686,7 +882,9 @@ describe("an Explore clone still running when its dialog closed", () => {
     expect(vi.mocked(toast.error).mock.calls[0]?.[0]).toBe("no such place");
     await expectHeld(button(), "Cloning the repository…");
     expect(h.forgeClone).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    expect(cancel).toHaveAttribute("aria-disabled", "true");
+    expect(cancel).toHaveAccessibleDescription("Cloning the repository…");
     expect(screen.getByRole("dialog")).toHaveTextContent("Clone other");
 
     // The newer run's own dialog is up, so it opens and that dialog closes.
@@ -697,15 +895,6 @@ describe("an Explore clone still running when its dialog closed", () => {
 });
 
 describe("a create still running when its dialog closed", () => {
-  const nameField = () => screen.getByRole("textbox", { name: "Name" });
-  async function openCreate() {
-    act(() => {
-      dispatchAction("new-repository");
-    });
-    await screen.findByRole("dialog");
-    await flush();
-  }
-
   async function createThenClose() {
     const running = held<string>();
     h.createRepo.mockReturnValueOnce(running.promise);
@@ -732,6 +921,16 @@ describe("a create still running when its dialog closed", () => {
     expect(vi.mocked(toast.success).mock.calls).toEqual([["Created first"]]);
   });
 
+  it("yields to a newer open with no dialog up", async () => {
+    const finish = await createThenClose();
+    const land = await requestX();
+    await finish();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expectOffered("Created first.");
+    await land();
+    expect(useUiStore.getState().repoPath).toBe(X);
+  });
+
   it("yields to a newer open, and leaves a newer dialog up", async () => {
     const finish = await createThenClose();
     const land = await requestX();
@@ -743,7 +942,8 @@ describe("a create still running when its dialog closed", () => {
     expect(recorded()).toEqual([FIRST]);
     expect(nameField()).toHaveValue("second");
     await land();
-    expect(useUiStore.getState().repoPath).toBe(X);
+    expectRefused();
+    expect(nameField()).toHaveValue("second");
     await pressToast();
     expect(useUiStore.getState().repoPath).toBe(FIRST);
   });

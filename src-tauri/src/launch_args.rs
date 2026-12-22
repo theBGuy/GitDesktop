@@ -154,7 +154,7 @@ fn read_command(args: &[OsString]) -> Launch {
                 b"--help" | b"-h" => return Launch::Help,
                 b"--version" => return Launch::Version,
                 // macOS adds a process serial number to some starts from Finder.
-                _ if bytes.starts_with(b"-psn_") => {}
+                _ if is_a_process_serial_number(bytes) => {}
                 _ => return Launch::Unusable(Unusable::UnknownOption(shown(arg))),
             }
         } else if !only_operands
@@ -183,6 +183,17 @@ fn read_command(args: &[OsString]) -> Launch {
         },
         _ => usage(OPEN_USAGE),
     }
+}
+
+/// Whether `option` is `-psn_<digits>_<digits>`.
+fn is_a_process_serial_number(option: &[u8]) -> bool {
+    let number = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    option.strip_prefix(b"-psn_").is_some_and(|rest| {
+        let mut parts = rest.split(|byte| *byte == b'_');
+        parts.next().is_some_and(number)
+            && parts.next().is_some_and(number)
+            && parts.next().is_none()
+    })
 }
 
 fn read_address(source: &OsStr) -> Launch {
@@ -228,6 +239,11 @@ pub fn resolve(parsed: &Parsed, caller_dir: Option<&Path>) -> Result<Resolved, S
             let base = base.ok_or(NO_BASE)?;
             let terminal_dir = unicode(base)?;
             let source = mended(source);
+            // Windows' `C:repo` depends on a current folder, and git would read it from
+            // the folder being cloned into, which the user can still change.
+            if !base.join(&source).is_absolute() {
+                return Err(NO_BASE.to_owned());
+            }
             let source = match local_source(base, &source, Path::try_exists) {
                 Some(path) => unicode(&path)?,
                 None => source,
@@ -301,8 +317,7 @@ fn local_source(
     source: &str,
     exists: impl Fn(&Path) -> io::Result<bool>,
 ) -> Option<PathBuf> {
-    let joined = base.join(source);
-    if Path::new(source).is_absolute() || !joined.is_absolute() {
+    if Path::new(source).is_absolute() {
         return None;
     }
     // Git's own suffixes, in step with `expand_clone_shorthand` (git/repo.rs).
@@ -313,7 +328,7 @@ fn local_source(
         })
     });
     if found {
-        std::path::absolute(joined).ok()
+        std::path::absolute(base.join(source)).ok()
     } else {
         None
     }
@@ -529,6 +544,14 @@ mod tests {
             (&["open"], here()),
             (&["open", "--"], here()),
             (&["-psn_0_1", "open"], here()),
+            (&["open", "-psn_0_1234567"], here()),
+            (&["open", "-psn_backup"], unknown("-psn_backup")),
+            (&["-psn_"], unknown("-psn_")),
+            (&["-psn_0"], unknown("-psn_0")),
+            (&["-psn_0_"], unknown("-psn_0_")),
+            (&["-psn__1"], unknown("-psn__1")),
+            (&["-psn_0_1x"], unknown("-psn_0_1x")),
+            (&["-psn_0_1_2"], unknown("-psn_0_1_2")),
             (&["open", "lib"], open("lib")),
             (&["open", "--", "-x"], open("-x")),
             (&["open", "open"], open("open")),
@@ -740,15 +763,22 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_drive_relative_folder_is_refused() {
+    fn a_drive_relative_folder_or_clone_source_is_refused() {
         let own = std::env::current_dir().unwrap();
         let drive = &text(&own)[..2];
-        for folder in [format!("{drive}src"), drive.to_owned()] {
-            assert_eq!(
-                resolve_words(&["open", &folder], Some(&own)),
-                Err(NO_BASE.to_owned()),
-                "{folder}"
-            );
+        for path in [
+            format!("{drive}src"),
+            drive.to_owned(),
+            format!("{drive}none"),
+            format!("{drive}src\""),
+        ] {
+            for word in ["open", "clone"] {
+                assert_eq!(
+                    resolve_words(&[word, &path], Some(&own)),
+                    Err(NO_BASE.to_owned()),
+                    "{word} {path}"
+                );
+            }
         }
     }
 
@@ -871,12 +901,15 @@ mod tests {
             "owner/packed.bundle/x",
             "https://github.com/o/r",
             "git@github.com:o/r.git",
+            "ssh://git@host:22/o/r",
             "host:o/r",
-            "C:lib",
             &full,
         ] {
             assert_eq!(source_of(source), source, "{source}");
         }
+        // One letter and a colon is a drive only on Windows.
+        #[cfg(not(windows))]
+        assert_eq!(source_of("C:lib"), "C:lib");
     }
 
     #[test]

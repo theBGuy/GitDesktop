@@ -1,6 +1,12 @@
 import { useSelector } from "@tanstack/react-store";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { type ComponentProps, useEffectEvent, useState } from "react";
+import {
+  type ComponentProps,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { PathText } from "@/components/path-text";
@@ -90,6 +96,15 @@ export function ExploreCloneDialog({
   const openRecorded = useOpenRecordedRepo();
   const settings = useSettings();
   const targetRef = useLatestRef(target);
+  // `targetRef` is written in render, so it still names the target after the
+  // screen unmounts with this dialog open, when no dialog is up.
+  const mountedRef = useRef(false);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const isReview = review !== undefined;
   const cloning = review?.cloning === true;
 
@@ -122,7 +137,7 @@ export function ExploreCloneDialog({
         await openFinishedRepo(openRecorded, info, {
           verb: "Cloned",
           noNewerOpen,
-          ownDialogUp: targetRef.current === target,
+          ownDialogUp: () => mountedRef.current && targetRef.current === target,
         });
         // Closes even when a newer request superseded the switch: the clone
         // landed either way. A dialog opened since for another target stays.
@@ -169,6 +184,8 @@ export function ExploreCloneDialog({
   }
 
   const canClone = values.destination.trim().length > 0;
+  const plainRunReason =
+    running && !isReview ? "Cloning the repository…" : undefined;
   const { blockedReason, reasonId, wrapperTitle, describedBy } =
     useDisabledReason({
       disabled: !canClone || cloning || running,
@@ -176,8 +193,8 @@ export function ExploreCloneDialog({
         switch (true) {
           case cloning:
             return CLONE_RUNNING_REASON;
-          case running && !isReview:
-            return "Cloning the repository…";
+          case plainRunReason !== undefined:
+            return plainRunReason;
           case !canClone:
             return "Choose a local path to clone into";
           default:
@@ -341,16 +358,18 @@ export function ExploreCloneDialog({
             )}
             {/* While a review clone runs this only dismisses: the clone carries
                 on and reports through a toast. */}
-            <Button
+            <DisabledReasonButton
               type="button"
               variant="outline"
+              wrapperClassName="max-sm:flex-col"
               onClick={() => onOpenChange(false)}
-              disabled={!review && running}
+              disabled={plainRunReason !== undefined}
+              reason={plainRunReason}
               // Apart from the dialog's X, which is also named "Close".
               aria-label={cloning ? "Close, the clone continues" : undefined}
             >
               {cloning ? "Close" : "Cancel"}
-            </Button>
+            </DisabledReasonButton>
             <form.AppForm>
               <span
                 className={cn(
