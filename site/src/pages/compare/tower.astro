@@ -237,12 +237,50 @@ const groups: Group[] = [
     ],
   },
   {
+    title: "Day to day",
+    rows: [
+      {
+        label: "Open a repository from a terminal",
+        them: {
+          state: "yes",
+          note: '"gittower ." on Mac, once you install it from Tower\'s settings; "Tower.exe -o <path>" on Windows',
+        },
+        gd: {
+          state: "no",
+          note: "clone, browse, or drop a folder in the app",
+        },
+      },
+      {
+        label: "Resize the sidebar & file lists",
+        them: {
+          state: "yes",
+          note: "it keeps the widths you set: the sidebar & lists on Mac, the lists on Windows",
+        },
+        gd: {
+          state: "no",
+          note: "you can collapse them, but not drag them wider",
+        },
+      },
+    ],
+  },
+  {
     title: "History & safety",
     rows: [
       {
         label: "Commit graph",
         them: { state: "yes", note: "a tree graph in the commit history" },
         gd: { state: "no", note: "history is a searchable list, by design" },
+      },
+      {
+        label: "Read several commits as one diff",
+        them: {
+          state: "partial",
+          note: "on Windows, select several for one combined diff; its Mac help covers comparing two commits, in an external diff tool",
+        },
+        gd: {
+          state: "no",
+          note: "one commit at a time; the Compare tab shows a whole branch against another",
+        },
       },
       {
         label: "Git-flow",
@@ -428,6 +466,14 @@ const faqs = [
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
           <span class="mt-px select-none text-add" aria-hidden="true">+</span>
           <span>
+            <span class="text-ink">Small daily conveniences.</span> Tower opens a
+            repository from a terminal and, on Windows, shows several commits as
+            one diff. GitDesktop does neither today.
+          </span>
+        </li>
+        <li class="flex items-start gap-2.5 leading-relaxed text-body">
+          <span class="mt-px select-none text-add" aria-hidden="true">+</span>
+          <span>
             <span class="text-ink">Hosting-service breadth.</span> Azure
             DevOps, Gitea, Forgejo, Codeberg, and Beanstalk, on Mac and
             Windows, alongside the big three (Forgejo and self-hosted servers
@@ -474,8 +520,9 @@ const faqs = [
 
       <p class="mt-6 max-w-[66ch] text-sm leading-relaxed text-muted">
         Every Tower cell was checked against Tower's own website, release
-        notes, and help center on the date above, per platform. Rows where both
-        clients are simply fine were left out on purpose. Also compared:
+        notes, and help center, or the apps themselves, on the date above, per
+        platform. Rows where both clients are simply fine were left out on
+        purpose. Also compared:
         <a
           href={`${base}compare/github-desktop/`}
           class="text-mint underline-offset-4 hover:underline"

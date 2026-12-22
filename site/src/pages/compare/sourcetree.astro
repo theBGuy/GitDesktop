@@ -142,6 +142,44 @@ const groups: Group[] = [
         gd: { state: "yes", note: "plus drag-to-stage line selection" },
       },
       {
+        label: "Push right after a commit",
+        them: {
+          state: "yes",
+          note: 'a "Push changes immediately" checkbox on the commit form',
+        },
+        gd: { state: "no", note: "commit first, then press Push" },
+      },
+      {
+        label: "See which repositories have changes or commits to sync",
+        them: {
+          state: "yes",
+          note: "changed-file & incoming/outgoing counts in the repository list",
+        },
+        gd: {
+          state: "partial",
+          note: "a changed-file count on up to eight background tabs; ahead/behind only for the repository in view",
+        },
+      },
+      {
+        label: "Open a repository from a terminal or Bitbucket",
+        them: {
+          state: "yes",
+          note: '"stree" on Mac, once you install it from the app menu; "Sourcetree.exe -f <path>" on Windows; a "Clone in Sourcetree" button on Bitbucket',
+        },
+        gd: {
+          state: "no",
+          note: "clone, browse, or drop a folder in the app",
+        },
+      },
+      {
+        label: "Resize the sidebar & file lists",
+        them: { state: "yes", note: "drag the dividers between panes" },
+        gd: {
+          state: "no",
+          note: "you can collapse them, but not drag them wider",
+        },
+      },
+      {
         label: "Interactive rebase",
         them: { state: "yes", note: "squash, reword, edit, reorder, delete" },
         gd: {
@@ -153,6 +191,17 @@ const groups: Group[] = [
         label: "Commit graph",
         them: { state: "yes", note: "detailed branching diagrams" },
         gd: { state: "no", note: "history is a searchable list, by design" },
+      },
+      {
+        label: "Read several commits as one diff",
+        them: {
+          state: "partial",
+          note: "compares the oldest & newest you select; users report that the oldest one's own changes are left out",
+        },
+        gd: {
+          state: "no",
+          note: "one commit at a time; the Compare tab shows a whole branch against another",
+        },
       },
       {
         label: "Git-flow",
@@ -348,6 +397,16 @@ const faqs = [
             <span class="text-ink">A commit graph.</span> Sourcetree draws your
             branches as a diagram. GitDesktop shows history as a searchable
             list instead.
+          </span>
+        </li>
+        <li class="flex items-start gap-2.5 leading-relaxed text-body">
+          <span class="mt-px select-none text-add" aria-hidden="true">+</span>
+          <span>
+            <span class="text-ink">Small daily conveniences.</span> Sourcetree can push
+            as you commit, show in its repository list which ones have changes
+            or commits to sync, and open a repository from a terminal.
+            GitDesktop does neither the first nor the last today, and shows
+            changed-file counts only on up to eight background tabs.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">

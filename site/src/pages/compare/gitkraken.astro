@@ -195,12 +195,71 @@ const groups: Group[] = [
     ],
   },
   {
+    title: "Day to day",
+    rows: [
+      {
+        label: "Search the code in a diff",
+        them: { state: "yes", note: "Ctrl+F or ⌘F in an open diff" },
+        gd: {
+          state: "no",
+          note: "find covers Markdown previews & comments, not the code lines",
+        },
+      },
+      {
+        label: "Push right after a commit",
+        them: {
+          state: "yes",
+          note: 'a "Push after committing" option on the commit form',
+        },
+        gd: { state: "no", note: "commit first, then press Push" },
+      },
+      {
+        label: "See which repositories have changes or commits to sync",
+        them: {
+          state: "yes",
+          note: "for repositories you add to a Workspace: branch status & uncommitted changes",
+        },
+        gd: {
+          state: "partial",
+          note: "a changed-file count on up to eight background tabs; ahead/behind only for the repository in view",
+        },
+      },
+      {
+        label: "Open a repository from a terminal or a browser",
+        them: {
+          state: "yes",
+          note: '"gitkraken ." in a terminal; a browser extension adds a link on GitHub, GitLab, Bitbucket & Azure DevOps',
+        },
+        gd: {
+          state: "no",
+          note: "clone, browse, or drop a folder in the app",
+        },
+      },
+      {
+        label: "Resize the sidebar & file lists",
+        them: { state: "yes" },
+        gd: {
+          state: "no",
+          note: "you can collapse them, but not drag them wider",
+        },
+      },
+    ],
+  },
+  {
     title: "History & safety",
     rows: [
       {
         label: "Commit graph",
         them: { state: "yes", note: "the signature feature" },
         gd: { state: "no", note: "history is a searchable list, by design" },
+      },
+      {
+        label: "Read several commits as one diff",
+        them: { state: "yes", note: "a run of consecutive commits" },
+        gd: {
+          state: "no",
+          note: "one commit at a time; the Compare tab shows a whole branch against another",
+        },
       },
       {
         label: "Predict a merge before running it",
@@ -442,6 +501,15 @@ const faqs = [
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
           <span class="mt-px select-none text-add" aria-hidden="true">+</span>
           <span>
+            <span class="text-ink">Small daily conveniences.</span> In GitKraken you
+            can search the code in a diff, read several commits as one diff,
+            push as you commit, and open a repository from a terminal.
+            GitDesktop does none of those today.
+          </span>
+        </li>
+        <li class="flex items-start gap-2.5 leading-relaxed text-body">
+          <span class="mt-px select-none text-add" aria-hidden="true">+</span>
+          <span>
             <span class="text-ink">It reaches into your editor.</span> GitLens
             puts GitKraken inside VS Code, Cursor, Windsurf, Trae, and Kiro.
             GitDesktop is its own window.
@@ -495,8 +563,8 @@ const faqs = [
       <CompareTable competitor="GitKraken" groups={groups} />
 
       <p class="mt-6 max-w-[66ch] text-sm leading-relaxed text-muted">
-        Every GitKraken cell was checked against GitKraken's own release notes,
-        help center, and plan pages on the date above. Rows
+        Every GitKraken cell was checked against GitKraken's own website,
+        release notes, help center, and plan pages on the date above. Rows
         where both clients are simply fine were left out on purpose. Also
         compared:
         <a
