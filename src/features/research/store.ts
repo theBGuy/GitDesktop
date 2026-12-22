@@ -161,11 +161,22 @@ export interface ResearchRun {
   segments?: TranscriptSegment[];
   /** Parsed report (title + markdown), set when the turn completes. */
   report: ResearchReport | null;
-  /** The latest turn's reported cost (USD); null if unreported. */
+  /** The latest turn's reported cost (USD), its plan-brief distills included; null if
+   *  unreported. {@link researchCost} is the whole run's. */
   costUsd: number | null;
   /** Repo-relative path of the saved report file once saved (null = unsaved). */
   reportPath: string | null;
   error: string | null;
+}
+
+/** A research run's total cost: every turn's own, not just the latest. */
+export function researchCost(
+  run: Pick<ResearchRun, "history" | "costUsd">,
+): number {
+  return (run.history ?? []).reduce(
+    (sum, t) => sum + (t.costUsd ?? 0),
+    run.costUsd ?? 0,
+  );
 }
 
 /** Where a run's "Turn into a Plan" distill stands; "stopping" is a Stop waiting for
@@ -542,13 +553,17 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       });
     } catch (e) {
       if (superseded()) return;
-      patch(id, { generating: false, error: presentError(e).summary });
+      patch(id, {
+        generating: false,
+        status: "",
+        error: presentError(e).summary,
+      });
       notifyDone(true);
       return;
     }
     if (superseded()) return;
     if (errored) {
-      patch(id, { generating: false });
+      patch(id, { generating: false, status: "" });
       notifyDone(true);
       return;
     }
@@ -560,6 +575,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
     if (!report.trim()) {
       patch(id, {
         generating: false,
+        status: "",
         error: "The research agent returned nothing — try again.",
       });
       notifyDone(true);
@@ -567,6 +583,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
     }
     patch(id, {
       generating: false,
+      status: "",
       report: { title, report },
     });
     notifyDone(false);
@@ -796,11 +813,15 @@ export const useResearchStore = create<ResearchState>((set, get) => {
               // synthesized report — the terminal event's text is the authoritative answer.
               // Adopt it whenever present (deltas only for a degenerate empty terminal event).
               if (ev.text.trim()) finalText = ev.text;
-              // The distill IS the latest turn, so its cost is the run's latest cost; a
+              // The distill reports only its own cost, so it adds to the current turn's; a
               // distill stopped before this event has its cost dropped, like a stopped
               // turn's.
               if (ev.costUsd != null && !superseded())
-                patch(id, { costUsd: ev.costUsd });
+                patch(id, {
+                  costUsd:
+                    (get().runs.find((r) => r.id === id)?.costUsd ?? 0) +
+                    ev.costUsd,
+                });
               if (ev.isError) errored = true;
             } else if (ev.kind === "error") {
               // A killed distill's `partialText` is deliberately dropped: the errored
@@ -880,6 +901,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         generating: true,
         status: "",
         stopped: false,
+        costUsd: null,
         error: null,
       });
       void runFirstTurn(id, {

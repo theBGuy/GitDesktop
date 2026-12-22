@@ -35,6 +35,7 @@ mod oplog;
 mod path_launcher;
 mod proc_tree;
 mod pty;
+mod repo_programs;
 mod research;
 mod review_notes;
 mod secrets;

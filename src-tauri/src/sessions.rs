@@ -4,9 +4,10 @@
 //! (beside `worktrees/`, so a session's transcript and its throwaway worktree
 //! share the same app-data isolation). Line 1 is the immutable `session` header;
 //! a turn appends a `turn` line (the prompt) when it starts and a `result` line
-//! (status + narration + the checkpoint commit) when it ends. Mutable session
-//! fields (model, kept) are appended as `meta`/`status` events and folded
-//! last-wins on read.
+//! (status + narration + the checkpoint commit) when it ends, with a second
+//! `result` line if leftover edits are committed later (the fold keeps the newest
+//! result). Mutable session fields (model, kept) are appended as `meta`/`status`
+//! events and folded last-wins on read.
 //!
 //! Nothing is ever rewritten — appends are O(1), so a long, resumable
 //! conversation never re-serializes its whole history (the failure mode of the
@@ -373,11 +374,19 @@ fn fold(events: &[Event]) -> Option<LoadedSession> {
                 });
             }
             Event::Result(r) => {
-                // The head follows the result lines' log order, wherever each lands.
-                if let Some(h) = &r.commit_hash {
+                let at = turn_seqs.iter().rposition(|&seq| seq == r.seq);
+                // The head follows the result lines' log order, wherever each lands. A
+                // line that repeats its turn's commit landed nothing new.
+                let repeated = match at {
+                    Some(i) => turns[i].commit_hash == r.commit_hash,
+                    None => held
+                        .iter()
+                        .any(|h| h.seq == r.seq && h.commit_hash == r.commit_hash),
+                };
+                if let Some(h) = r.commit_hash.as_ref().filter(|_| !repeated) {
                     head_hash = h.clone();
                 }
-                match turn_seqs.iter().rposition(|&seq| seq == r.seq) {
+                match at {
                     Some(i) => apply_result(&mut turns[i], r),
                     None => held.push(r),
                 }
@@ -463,6 +472,67 @@ fn load_dir(dir: &Path) -> Vec<LoadedSession> {
     }
     sessions.sort_by_key(|(created, _)| *created);
     sessions.into_iter().map(|(_, s)| s).collect()
+}
+
+/// A log's header wherever its line sits (see [`header_of`]), reading no further.
+fn find_header(path: &Path) -> Option<Header> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    std::io::BufReader::new(file)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .find_map(|line| match serde_json::from_slice::<Event>(&line) {
+            Ok(Event::Session(header)) => Some(header),
+            _ => None,
+        })
+}
+
+/// Tells the git layer of every persisted session, kept ones included, so it treats the
+/// folder of a container session an older version started as a container's too.
+pub(crate) fn mark_container_sessions(dir: &Path) {
+    use crate::git::container_worktree::{mark_known, LoggedSession};
+    let Ok(logs) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let sessions: Vec<LoggedSession> = logs
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|log| log.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+        .filter_map(|log| find_header(&log))
+        .map(|header| LoggedSession {
+            container: header.isolation == "container",
+            worktree: header.worktree_path,
+            repo: header.repo_path,
+        })
+        .collect();
+    mark_known(&sessions);
+}
+
+/// The sessions in `dir`, with the container ones on record before any caller can run git
+/// on their folders.
+fn load_sessions(dir: &Path) -> Vec<LoadedSession> {
+    mark_container_sessions(dir);
+    load_dir(dir)
+}
+
+/// Deletes a session's log and, when its folder is gone too, its container record: a
+/// folder that is still there, or only out of reach, still holds what the agent wrote.
+fn remove_from_dir(dir: &Path, id: &str) -> AppResult<()> {
+    validate_id(id)?;
+    let path = dir.join(format!("{id}.jsonl"));
+    let header = find_header(&path);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if let Some(folder) = header.map(|h| h.worktree_path) {
+        use crate::git::container_worktree::{is_gone, unmark};
+        if is_gone(Path::new(&folder)) {
+            unmark(&folder);
+        }
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------------------- legacy migration
@@ -590,7 +660,8 @@ fn migrate_legacy_if_needed(app: &AppHandle) -> AppResult<()> {
 #[tauri::command]
 pub async fn transcript_load_all(app: AppHandle) -> AppResult<Vec<LoadedSession>> {
     migrate_legacy_if_needed(&app)?;
-    Ok(load_dir(&sessions_dir(&app)?))
+    let dir = sessions_dir(&app)?;
+    crate::store_lock::locked_store_task(move || Ok(load_sessions(&dir))).await
 }
 
 /// Writes a new session's header line (call once, when the session is created).
@@ -710,13 +781,8 @@ pub async fn transcript_set_kept(app: AppHandle, id: String, kept: bool) -> AppR
 /// Deletes a session's transcript (on discard / record removal). No-op if absent.
 #[tauri::command]
 pub async fn transcript_remove(app: AppHandle, id: String) -> AppResult<()> {
-    validate_id(&id)?;
-    let path = sessions_dir(&app)?.join(format!("{id}.jsonl"));
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    let dir = sessions_dir(&app)?;
+    crate::store_lock::locked_store_task(move || remove_from_dir(&dir, &id)).await
 }
 
 #[cfg(test)]
@@ -884,8 +950,38 @@ mod tests {
         assert_eq!(s.turns[0].commit_hash.as_deref(), Some("c0"));
         assert_eq!(s.turns[1].narration, "answer 1");
         assert_eq!(s.turns[1].commit_hash.as_deref(), Some("c1"));
-        // Log order: the later-written result's commit is the later one on the branch.
+        // Log order decides: the last written result's commit, which can be the older
+        // of the two on the branch.
         assert_eq!(s.head_hash, "c0");
+    }
+
+    #[test]
+    fn fold_never_moves_the_head_back_for_a_repeated_result() {
+        let folded = |events: &[Event]| fold(events).unwrap().head_hash;
+        // The next turn's start wrote turn 0's commit; its own late end writes it again.
+        assert_eq!(
+            folded(&[
+                header("s5", 1),
+                turn_event(0),
+                turn_event(1),
+                result_event(0),
+                result_event(1),
+                result_event(0),
+            ]),
+            "c1"
+        );
+        // The same, with both of turn 0's results ahead of its turn line.
+        assert_eq!(
+            folded(&[
+                header("s6", 1),
+                result_event(0),
+                turn_event(1),
+                result_event(1),
+                result_event(0),
+                turn_event(0),
+            ]),
+            "c1"
+        );
     }
 
     #[test]
@@ -1054,5 +1150,137 @@ mod tests {
         let events = read_events(&path);
         assert_eq!(events.len(), 1); // header survived, torn line dropped
         assert!(fold(&events).is_some());
+    }
+}
+
+#[cfg(test)]
+mod container_record_tests {
+    use super::*;
+    use crate::git::container_worktree::{base_dir, is_container};
+
+    /// A log in `dir` for a session folder with this `id`; returns the folder's path.
+    fn log(dir: &Path, id: &str, isolation: &str, before: &str, after: &str) -> String {
+        let base = base_dir().unwrap();
+        assert!(base.starts_with(std::env::temp_dir()), "{}", base.display());
+        let folder = base.join("worktrees/00000000005e5510").join(id);
+        let folder = folder.to_string_lossy().into_owned();
+        let header = serde_json::json!({
+            "t": "session", "v": 1, "id": id, "createdAt": 1, "repoPath": "C:/repo",
+            "worktreePath": folder, "branch": "b", "base": "c", "claudeSessionId": "u",
+            "model": "m", "isolation": isolation,
+        });
+        std::fs::write(
+            dir.join(format!("{id}.jsonl")),
+            format!("{before}{header}\n{after}"),
+        )
+        .unwrap();
+        folder
+    }
+
+    #[test]
+    fn loading_records_every_container_session() {
+        let logs = tempfile::tempdir().unwrap();
+        let turn = "{\"t\":\"turn\",\"seq\":0,\"ts\":1,\"prompt\":\"p\",\"model\":\"m\"}\n";
+        let kept = "{\"t\":\"status\",\"ts\":2,\"status\":\"kept\"}\n";
+        let marked = [
+            ("active", log(logs.path(), "ab01", "container", "", "")),
+            ("kept", log(logs.path(), "ab02", "container", "", kept)),
+            (
+                "turn first",
+                log(logs.path(), "ab03", "container", turn, ""),
+            ),
+        ];
+        let host = log(logs.path(), "ab04", "worktree", "", "");
+        for (what, folder) in &marked {
+            assert!(!is_container(folder), "control: {what} before the load");
+        }
+        assert_eq!(load_sessions(logs.path()).len(), 4);
+        for (what, folder) in &marked {
+            assert!(is_container(folder), "{what}");
+        }
+        assert!(!is_container(&host), "a host session");
+
+        for id in ["ab01", "ab02", "ab03", "ab04"] {
+            remove_from_dir(logs.path(), id).unwrap();
+        }
+        for (what, folder) in &marked {
+            assert!(!is_container(folder), "{what}, deleted");
+        }
+        assert!(load_sessions(logs.path()).is_empty());
+        assert!(remove_from_dir(logs.path(), "ab01").is_ok(), "already gone");
+        assert!(remove_from_dir(logs.path(), "../ab01").is_err());
+    }
+
+    #[test]
+    fn a_loaded_session_finds_its_git_folder_through_its_repository() {
+        let logs = tempfile::tempdir().unwrap();
+        let folder = log(logs.path(), "ab06", "container", "", "");
+        std::fs::create_dir_all(&folder).unwrap();
+        let slashes = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let git = logs.path().join("repo/.git");
+        let entry = git.join("worktrees/w");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let named = format!("{}/.git\n", slashes(Path::new(&folder)));
+        std::fs::write(entry.join("gitdir"), named).unwrap();
+        let entry = dunce::canonicalize(&entry).unwrap();
+        let pointer = format!("gitdir: {}\n", slashes(&entry));
+        std::fs::write(Path::new(&folder).join(".git"), pointer).unwrap();
+        mark_container_sessions(logs.path());
+        let start = || crate::agent_sandbox::prepare_workspace(&folder).is_ok();
+        assert!(!start(), "control: a repository that isn't there");
+
+        let path = logs.path().join("ab06.jsonl");
+        let header = std::fs::read_to_string(&path).unwrap();
+        let repo = slashes(&logs.path().join("repo"));
+        std::fs::write(&path, header.replace("C:/repo", &repo)).unwrap();
+        mark_container_sessions(logs.path());
+        assert!(start());
+        std::fs::remove_dir_all(&folder).unwrap();
+        remove_from_dir(logs.path(), "ab06").unwrap();
+        assert!(!is_container(&folder));
+    }
+
+    #[test]
+    fn a_deleted_log_keeps_the_record_of_a_folder_that_is_still_there() {
+        let logs = tempfile::tempdir().unwrap();
+        let folder = log(logs.path(), "ab05", "container", "", "");
+        std::fs::create_dir_all(&folder).unwrap();
+        mark_container_sessions(logs.path());
+        remove_from_dir(logs.path(), "ab05").unwrap();
+        assert!(is_container(&folder));
+        std::fs::remove_dir(&folder).unwrap();
+        crate::git::container_worktree::unmark(&folder);
+    }
+
+    #[test]
+    fn a_deleted_log_keeps_the_record_of_a_folder_out_of_reach() {
+        use crate::git::container_worktree::{cut_off, restore_reach};
+        let logs = tempfile::tempdir().unwrap();
+        let folder = log(logs.path(), "ab07", "container", "", "");
+        // A place of its own, since everything in it goes out of reach.
+        let own = folder.replace("00000000005e5510", "00000000005e5511");
+        let path = logs.path().join("ab07.jsonl");
+        let header = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            header.replace("00000000005e5510", "00000000005e5511"),
+        )
+        .unwrap();
+        mark_container_sessions(logs.path());
+        assert!(is_container(&own));
+        let parent = Path::new(&own).parent().unwrap();
+        cut_off(parent);
+        remove_from_dir(logs.path(), "ab07").unwrap();
+        restore_reach(parent);
+        assert!(is_container(&own));
+
+        std::fs::write(
+            &path,
+            header.replace("00000000005e5510", "00000000005e5511"),
+        )
+        .unwrap();
+        remove_from_dir(logs.path(), "ab07").unwrap();
+        assert!(!is_container(&own), "control: gone");
     }
 }

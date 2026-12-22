@@ -55,9 +55,9 @@ const BLOCK_TAGS: ReadonlySet<string> = new Set([
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-/** Elements whose text is not prose on screen, in any namespace. A sanitized
- *  body can carry each of them: DOMPurify's default allowlist keeps style,
- *  template, option and textarea (a form control's text, never prose). */
+/** Elements whose text is not prose on screen, in any namespace. A Markdown body
+ *  can carry `template` alone; the rest are the app's own (a form control's text
+ *  is never prose). */
 const UNRENDERED_TAGS: ReadonlySet<string> = new Set([
   "script",
   "style",
@@ -119,8 +119,8 @@ function hiddenByClosedDetails(node: Node, parent: Element | null): boolean {
   return true;
 }
 
-/** The element's inline style, or null without a `style` attribute: DOMPurify
- *  keeps the attribute, and reading it never touches layout. */
+/** The element's inline style, or null without a `style` attribute: only the
+ *  app's own elements carry one, and reading it never touches layout. */
 function inlineStyle(el: Element): CSSStyleDeclaration | null {
   if (!el.hasAttribute("style")) return null;
   return (el as Partial<ElementCSSInlineStyle>).style ?? null;

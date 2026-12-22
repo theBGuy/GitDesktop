@@ -11,7 +11,8 @@ import type { AgentSession } from "./store";
  *  - error    — the latest turn failed for real (a user Cancel is benign, so it
  *               falls through to review/idle rather than reading as a failure)
  *  - review   — there are checkpoint commits to keep/discard (filled dot)
- *  - idle     — nothing to review yet (hollow dot)
+ *  - idle     — no checkpoint commits: nothing changed yet, or the latest turn
+ *               was stopped, possibly with edits still uncommitted (hollow dot)
  */
 export type SessionStatusKind =
   "working" | "error" | "review" | "idle" | "kept";
@@ -27,6 +28,8 @@ export function sessionStatus(s: AgentSession): {
     return { kind: "error", label: "Failed" };
   if (s.headHash !== s.base)
     return { kind: "review", label: "Ready to review" };
+  // A stopped turn can leave edits git refused to commit, so no claim about changes.
+  if (last?.status === "error") return { kind: "idle", label: "Stopped" };
   return { kind: "idle", label: "No changes yet" };
 }
 

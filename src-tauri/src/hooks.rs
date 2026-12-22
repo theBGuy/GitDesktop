@@ -459,6 +459,11 @@ pub async fn git_run_hook_manager(
             )));
         }
     };
+    if crate::git::container_worktree::is_container(Path::new(&repo_path)) {
+        return Err(AppError::Command(format!(
+            "{manager} can't run in a container session's folder, because the agent can edit its settings there. Run it in the main checkout."
+        )));
+    }
     let not_installed =
         || AppError::Command(format!("{manager} isn't installed or isn't on your PATH."));
     // Retries a failed startup capture here, where a stale PATH would show as
