@@ -40,8 +40,7 @@ GitDesktop works with services you choose, under their own terms, not ours:
 - **GitHub** — accessed through the GitHub CLI (`gh`) with your own credentials,
   subject to GitHub's Terms of Service.
 - **AI providers** — if you enable AI features, your requests go to the provider
-  you configure (such as Anthropic, OpenAI, or OpenRouter) under their terms, or
-  stay local with Ollama.
+  you configure (such as Anthropic, OpenAI, or OpenRouter) under their terms.
 
 You are responsible for complying with those services' terms and for any API
 costs you incur.
