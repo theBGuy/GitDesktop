@@ -2,6 +2,7 @@
 title: "How to revert a merge commit (and re-merge the branch later)"
 description: "git revert refuses a merge commit until -m picks a parent. What the numbers mean, why re-merging the branch brings nothing back, and the Reapply escape."
 pubDate: 2026-10-07
+updatedDate: 2026-12-21
 author: theBGuy
 pillar: git-safety
 tags: ["git", "merge", "recovery"]
@@ -269,10 +270,13 @@ confirm that spells out exactly what it abandons. Because Git
 records which operation is paused, the strip calls a revert a revert
 rather than a generic conflict.
 
-For ordinary commits the app starts the revert itself: right-click a
-commit in History, "Revert changes in commit", and a confirm that is
-this post in one sentence — "history keeps both and nothing already
-recorded is rewritten." A merge commit keeps you in the terminal
-with `-m`, and the strip meets you there if it goes sideways.
+The app can start the revert too: right-click a commit in History and
+pick "Revert changes in commit". For an ordinary commit it asks you to
+confirm and says why the undo is safe to share: "history keeps both
+and nothing already recorded is rewritten." For a merge commit it asks
+for the `-m` number instead. The dialog lists the merge's parents in
+order, each with its short hash and subject, and Parent 1 is already
+selected. If the revert conflicts, it pauses in Changes under the
+strip described above.
 
 Undo, in Git, is more history. The next merge will read all of it.

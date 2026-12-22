@@ -3,9 +3,10 @@
 // and Sourcetree ships Windows+macOS only, so every Linux searcher is
 // winnable. Windows and Mac Sourcetree are SEPARATE apps on separate release
 // lines; rows say which platform a fact applies to when they differ.
-// Re-grounded 2026-11-05 against Windows 3.4.33 (2026-10-31) and Mac 4.2.20
-// (2026-11-01) via primary Atlassian sources (release notes, support KBs,
-// jira.atlassian.com tickets). When a row changes upstream, update
+// Re-grounded 2026-12-21 against Windows 3.4.33 (2026-10-31) and Mac 4.2.21
+// (2026-11-19 in its update feed; the archive page lists 2026-12-01) via
+// primary Atlassian sources (release notes, support KBs, jira.atlassian.com
+// tickets, the shipped apps). When a row changes upstream, update
 // verifiedOn.sourcetree in src/lib/compare.ts (plus the ST_* constants, the
 // meta description's month, and the maintenance FAQ's release months) in
 // the same edit — a stale comparison is worse than none.
@@ -21,7 +22,7 @@ const download = `${base}download/`;
 
 const VERIFIED_ON = verifiedOn.sourcetree;
 const ST_WIN_VERSION = "3.4.33";
-const ST_MAC_VERSION = "4.2.20";
+const ST_MAC_VERSION = "4.2.21";
 
 const groups: Group[] = [
   {
@@ -31,14 +32,6 @@ const groups: Group[] = [
         label: "Linux",
         them: { state: "no", note: "Windows & macOS only" },
         gd: { state: "yes", note: "Windows, macOS & Linux" },
-      },
-      {
-        label: "Works without a vendor account",
-        them: {
-          state: "no",
-          note: "first-launch registration asks for an Atlassian or Bitbucket Server login",
-        },
-        gd: { state: "yes", note: "sign in only to the forges you use" },
       },
       {
         label: "Forges with full PR / CI / issue support",
@@ -114,7 +107,7 @@ const groups: Group[] = [
         them: { state: "no" },
         gd: {
           state: "yes",
-          note: "a My work inbox: GitHub & GitLab PRs & issues account-wide, Bitbucket PRs from recent repos",
+          note: "a My work inbox you can filter to PRs awaiting your review: GitHub & GitLab PRs & issues account-wide, Bitbucket PRs from recent repos",
         },
       },
     ],
@@ -126,7 +119,7 @@ const groups: Group[] = [
         label: "CI status in-app",
         them: {
           state: "partial",
-          note: "Bitbucket Pipelines per-commit status — macOS only",
+          note: "macOS only: Bitbucket Pipelines status & run details per commit; logs open the browser",
         },
         gd: {
           state: "yes",
@@ -153,8 +146,13 @@ const groups: Group[] = [
         them: { state: "yes", note: "squash, reword, edit, reorder, delete" },
         gd: {
           state: "yes",
-          note: "pick / reword / squash / fixup / edit / drop",
+          note: "reorder, reword, squash, fixup, edit, drop & change dates, on unpushed commits",
         },
+      },
+      {
+        label: "Commit graph",
+        them: { state: "yes", note: "detailed branching diagrams" },
+        gd: { state: "no", note: "history is a searchable list, by design" },
       },
       {
         label: "Git-flow",
@@ -191,7 +189,7 @@ const groups: Group[] = [
         },
         gd: {
           state: "yes",
-          note: "add, remove, update, track branches, edit URLs, open as repo",
+          note: "add, remove, update, track branches, pick a commit, edit URLs, open as repo",
         },
       },
       {
@@ -263,7 +261,7 @@ const groups: Group[] = [
 const faqs = [
   {
     q: "Is GitDesktop a good Sourcetree alternative?",
-    a: "For Git work, yes. GitDesktop covers the fundamentals Sourcetree is loved for (staging by file, hunk, or line, interactive rebase, stashes, submodules) and adds what Sourcetree hands to the browser: creating, reviewing, and merging pull requests, CI runs and their step logs, and issues, across GitHub, GitLab, and Bitbucket. On Bitbucket, issues go through a linked Jira project. It's free, open source (Apache-2.0), and needs no vendor account. If you rely on Mercurial or git-flow, Sourcetree keeps those, and the table above says so.",
+    a: "For Git work, yes. GitDesktop covers the fundamentals Sourcetree is loved for (staging by file, hunk, or line, interactive rebase, stashes, submodules) and adds what Sourcetree hands to the browser: creating, reviewing, and merging pull requests, CI step logs, and issues, across GitHub, GitLab, and Bitbucket. On Bitbucket, issues go through a linked Jira project. It's free and open source (Apache-2.0). If you rely on Mercurial or git-flow, Sourcetree keeps those, and the table above says so.",
   },
   {
     q: "Is there a Sourcetree for Linux?",
@@ -271,7 +269,7 @@ const faqs = [
   },
   {
     q: "Do you need an Atlassian account to use Sourcetree?",
-    a: "Usually. Atlassian's install documentation says you need an Atlassian account to use Sourcetree, and the app asks you to register at first launch; a company Bitbucket Server login can register it instead. GitDesktop has no vendor account at all: you sign in only to the forges you actually use (GitHub via gh, GitLab via glab, Bitbucket with an API token), and none of it is needed for local-only work.",
+    a: 'No. Setup offers a Bitbucket sign-in, and you can skip it: the Mac app says "registration is not required," and Atlassian closed a request for corporate licenses on its Windows tracker in 2024 by saying people can use Sourcetree without creating an account or logging in. Its install guide, last updated in 2018, still says you need one. GitDesktop has no vendor account at all: you sign in only to the forges you actually use (GitHub via gh, GitLab via glab, Bitbucket with an API token), and none of it is needed for local-only work.',
   },
   {
     q: "Is Sourcetree still maintained?",
@@ -282,9 +280,9 @@ const faqs = [
 
 <SiteLayout
   title="GitDesktop vs Sourcetree — a verified comparison"
-  description="GitDesktop vs Sourcetree, verified November 2026: Linux support, the in-app PR loop, CI, issues, optional AI, and no vendor account — plus what Sourcetree still does better."
+  description="GitDesktop vs Sourcetree, verified December 2026: Linux support, the in-app PR loop, CI, issues, worktrees, and optional AI — plus what Sourcetree still does better."
   ogTitle="GitDesktop vs Sourcetree"
-  ogDescription="Linux support, the in-app PR loop, CI, issues, optional AI, and no vendor account — a verified, dated comparison."
+  ogDescription="Linux support, the in-app PR loop, CI, issues, worktrees, and optional AI — a verified, dated comparison."
   breadcrumbs={[
     { name: "Compare", path: "/compare/" },
     { name: "GitDesktop vs Sourcetree", path: "/compare/sourcetree/" },
@@ -308,9 +306,9 @@ const faqs = [
         class="mt-6 max-w-[62ch] text-base leading-relaxed text-body sm:text-lg"
       >
         GitDesktop is a free, open-source Sourcetree alternative that runs on
-        <span class="text-ink">Linux as well as Windows and macOS</span>, needs
-        no vendor account, and keeps the pull-request loop (create, review,
-        merge, CI) in the app instead of the browser, across
+        <span class="text-ink">Linux as well as Windows and macOS</span>, and
+        keeps the pull-request loop (create, review, merge, CI) in the app
+        instead of the browser, across
         <span class="text-ink">GitHub, GitLab, and Bitbucket</span>, with
         issues in-app too (via a linked Jira project on Bitbucket). AI is
         optional: your own models, or hidden entirely.
@@ -342,6 +340,14 @@ const faqs = [
             <code class="text-ink">glab</code> for GitHub and GitLab features
             (Bitbucket skips the CLI and signs in with an API token). Sign-in
             is guided from inside the app, but it's still a real first-run step.
+          </span>
+        </li>
+        <li class="flex items-start gap-2.5 leading-relaxed text-body">
+          <span class="mt-px select-none text-add" aria-hidden="true">+</span>
+          <span>
+            <span class="text-ink">A commit graph.</span> Sourcetree draws your
+            branches as a diagram. GitDesktop shows history as a searchable
+            list instead.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
@@ -406,10 +412,10 @@ const faqs = [
       <CompareTable competitor="Sourcetree" groups={groups} />
 
       <p class="mt-6 max-w-[66ch] text-sm leading-relaxed text-muted">
-        Every Sourcetree cell traces to a primary Atlassian source (release
-        notes, support documentation, or its public issue tracker), checked on
-        the date above. Rows where both clients are simply fine were left out
-        on purpose. Also compared:
+        Every Sourcetree cell traces to a primary Atlassian source (its site
+        and blog, release notes, support documentation, public issue tracker,
+        or the apps themselves), checked on the date above. Rows where both
+        clients are simply fine were left out on purpose. Also compared:
         <a
           href={`${base}compare/github-desktop/`}
           class="text-mint underline-offset-4 hover:underline"

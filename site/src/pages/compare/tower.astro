@@ -1,9 +1,10 @@
 ---
 // GitDesktop vs Tower — the priciest client in the set and the sharpest
-// terms contrast: subscription-only ($69–149/user/yr) vs free, and no Linux
-// build. Re-grounded against Tower for Mac/Windows (versions in the stamps)
-// via git-tower.com release notes, the help center (the working-with-prs
-// pages define the PR verb set), and the pricing and feature pages. Tower's
+// terms contrast: a subscription to change anything ($69–149/user/yr) vs free,
+// and no Linux build. Re-grounded against Tower for Mac/Windows (versions in
+// the stamps) via git-tower.com release notes, the help center (the
+// working-with-prs pages define the PR verb set), and the pricing (plus /free
+// and /education, where the free terms live) and feature pages. Tower's
 // Mac and Windows apps are separate release streams — never quote one as
 // "Tower's version"; several rows are per-platform. When a row changes
 // upstream, update the stamps (verifiedOn.tower in src/lib/compare.ts, the
@@ -20,10 +21,10 @@ const repo = "https://github.com/theBGuy/GitDesktop";
 const download = `${base}download/`;
 
 const VERIFIED_ON = verifiedOn.tower;
-const TOWER_MAC_VERSION = "18.0";
-const TOWER_MAC_RELEASED = "October 6, 2026";
-const TOWER_WIN_VERSION = "15.0";
-const TOWER_WIN_RELEASED = "November 2, 2026";
+const TOWER_MAC_VERSION = "18.6";
+const TOWER_MAC_RELEASED = "December 15, 2026";
+const TOWER_WIN_VERSION = "16.0";
+const TOWER_WIN_RELEASED = "November 27, 2026";
 const TOWER_MAC_MAJOR = TOWER_MAC_VERSION.split(".")[0];
 const TOWER_WIN_MAJOR = TOWER_WIN_VERSION.split(".")[0];
 
@@ -34,8 +35,8 @@ const groups: Group[] = [
       {
         label: "Free to use",
         them: {
-          state: "no",
-          note: "subscription tiers from $69 to $149 per user per year; free for students, educators & non-profits",
+          state: "partial",
+          note: "$69 to $149 per user per year to make changes; a free read-only mode after the trial on Mac; free licenses for non-profits & accredited universities",
         },
         gd: {
           state: "yes",
@@ -46,7 +47,7 @@ const groups: Group[] = [
         label: "Works after the subscription ends",
         them: {
           state: "no",
-          note: "its pricing page: access ends with the last paid period",
+          note: "its pricing page: access ends with the last paid period; on Mac, Tower documents read-only mode only for ended trials",
         },
         gd: { state: "yes", note: "nothing to license or renew" },
       },
@@ -59,18 +60,18 @@ const groups: Group[] = [
         label: "Same features on every platform",
         them: {
           state: "no",
-          note: `separate apps on separate tracks — Mac sits at v${TOWER_MAC_MAJOR}, Windows at v${TOWER_WIN_MAJOR}; several features differ by platform, such as AI commit messages (Mac only) and Gitea, Forgejo & Codeberg (Windows only)`,
+          note: `separate apps on separate tracks (Mac v${TOWER_MAC_MAJOR}, Windows v${TOWER_WIN_MAJOR}); some features differ, such as the agent skill & free read-only mode (Mac only)`,
         },
         gd: {
-          state: "yes",
-          note: "one codebase, one release cycle across all three platforms",
+          state: "partial",
+          note: "one codebase, one release cycle across all three platforms; the Antigravity agent runs on Windows only",
         },
       },
       {
         label: "Hosting services",
         them: {
           state: "yes",
-          note: "GitHub, GitLab, Bitbucket, Azure DevOps, Beanstalk & Perforce GitSwarm, plus Gitea, Forgejo & Codeberg on Windows",
+          note: "GitHub, GitLab, Bitbucket, Azure DevOps, Gitea, Forgejo, Codeberg & Beanstalk; Forgejo & self-hosted servers need Tower Pro or Enterprise",
         },
         gd: {
           state: "yes",
@@ -95,7 +96,10 @@ const groups: Group[] = [
       },
       {
         label: "Line-anchored review comments",
-        them: { state: "no", note: "one flat conversation per pull request" },
+        them: {
+          state: "no",
+          note: "one conversation per pull request; no comments on code lines",
+        },
         gd: {
           state: "yes",
           note: "single lines or dragged ranges (ranges on GitHub & GitLab); drafts batch and survive a restart",
@@ -110,7 +114,7 @@ const groups: Group[] = [
         label: "Create, comment & merge in-app",
         them: {
           state: "yes",
-          note: "on GitHub, GitLab, Bitbucket & Azure DevOps (Azure DevOps comments read-only)",
+          note: "on hosts such as GitHub, GitLab, Bitbucket, Azure DevOps & Gitea (Azure DevOps comments read-only)",
         },
         gd: {
           state: "yes",
@@ -121,7 +125,7 @@ const groups: Group[] = [
         label: "Stacked branches, locally",
         them: {
           state: "yes",
-          note: "Tower Pro, Mac & Windows; the Mac app stores parent-child links in Git config",
+          note: "Tower Pro, Mac & Windows; one action restacks the chain; the Mac app stores parent-child links in Git config",
         },
         gd: {
           state: "no",
@@ -132,7 +136,7 @@ const groups: Group[] = [
         label: "Stacked PRs on the forge",
         them: {
           state: "partial",
-          note: "through the Graphite integration — Pro tier, plus a Graphite account & CLI, built on GitHub",
+          note: "one pull request per stacked branch, with no merge-order protection; the full workflow needs a separate Graphite account & CLI (built on GitHub); both need Tower Pro",
         },
         gd: {
           state: "yes",
@@ -154,7 +158,10 @@ const groups: Group[] = [
     rows: [
       {
         label: "See & control CI runs",
-        them: { state: "no", note: "no documented CI view or controls" },
+        them: {
+          state: "no",
+          note: "its Pro page mentions reviewing CI, but its help center documents no CI view or controls",
+        },
         gd: {
           state: "yes",
           note: "runs, jobs & logs; re-run, cancel & dispatch (GitHub, GitLab & Bitbucket)",
@@ -177,7 +184,7 @@ const groups: Group[] = [
         label: "Security findings in-app",
         them: {
           state: "no",
-          note: "a pre-commit secret-scan hook in its hooks library; no forge findings surface",
+          note: "its website offers a pre-commit secret-scan script to install yourself; no forge findings surface",
         },
         gd: {
           state: "yes",
@@ -193,7 +200,7 @@ const groups: Group[] = [
         label: "Work with issues in-app",
         them: {
           state: "no",
-          note: "issue numbers in commit messages become links out to your tracker",
+          note: "no issue views; commit messages autocomplete issue numbers and, on Mac, link them out to your tracker",
         },
         gd: {
           state: "yes",
@@ -202,7 +209,7 @@ const groups: Group[] = [
       },
       {
         label: "Jira",
-        them: { state: "no", note: "referenced keys link out" },
+        them: { state: "no", note: "on Mac, referenced keys link out" },
         gd: {
           state: "yes",
           note: "browse, create, comment, transition & log work on a linked Jira Cloud project",
@@ -224,7 +231,7 @@ const groups: Group[] = [
         },
         gd: {
           state: "yes",
-          note: "a My work inbox: GitHub & GitLab PRs & issues account-wide, Bitbucket PRs from recent repos",
+          note: "a My work inbox you can filter to PRs awaiting your review: GitHub & GitLab PRs & issues account-wide, Bitbucket PRs from recent repos",
         },
       },
     ],
@@ -233,6 +240,21 @@ const groups: Group[] = [
     title: "History & safety",
     rows: [
       {
+        label: "Commit graph",
+        them: { state: "yes", note: "a tree graph in the commit history" },
+        gd: { state: "no", note: "history is a searchable list, by design" },
+      },
+      {
+        label: "Git-flow",
+        them: { state: "yes", note: "built in" },
+        gd: { state: "no" },
+      },
+      {
+        label: "Git LFS UI",
+        them: { state: "yes", note: "enable LFS & track files from the app" },
+        gd: { state: "no", note: "system git-lfs works; no dedicated UI" },
+      },
+      {
         label: "Undo the last operation with one keystroke",
         them: {
           state: "yes",
@@ -240,7 +262,7 @@ const groups: Group[] = [
         },
         gd: {
           state: "partial",
-          note: "the last unpushed commit, ⌘Z / Ctrl+Z in the History tab; riskier operations are journaled for recovery, not one-key undone",
+          note: "the last unpushed commit, ⌘Z / Ctrl+Z in the History tab; deleted branches get a Restore button; riskier operations are journaled, not one-key undone",
         },
       },
     ],
@@ -251,8 +273,8 @@ const groups: Group[] = [
       {
         label: "AI commit messages",
         them: {
-          state: "partial",
-          note: "Mac only, via a locally installed Claude Code or Codex CLI, with prompt presets",
+          state: "yes",
+          note: "through your installed agent CLI, with prompt presets: Claude Code or Codex, plus Antigravity, opencode & Copilot on Mac, Gemini on Windows",
         },
         gd: {
           state: "yes",
@@ -301,7 +323,7 @@ const groups: Group[] = [
 const faqs = [
   {
     q: "Is GitDesktop a free Tower alternative?",
-    a: "For the daily Git loop and the forge loop, yes. GitDesktop is free and open source (Apache-2.0), runs on Windows, macOS, and Linux, and keeps pull-request review, CI, and issues in the app across GitHub, GitLab, and Bitbucket (on Bitbucket, issues go through a linked Jira project), with releases on GitHub and GitLab. It does not have Tower's one-keystroke undo for every operation, its local stacked branches, or its Azure DevOps and Beanstalk support — the sections above count both directions.",
+    a: "For the daily Git loop and the forge loop, yes. GitDesktop is free and open source (Apache-2.0), runs on Windows, macOS, and Linux, and keeps pull-request review, CI, and issues in the app across GitHub, GitLab, and Bitbucket (on Bitbucket, issues go through a linked Jira project), with releases on GitHub and GitLab. It does not have Tower's one-keystroke undo for every operation, its local stacked branches, or its support for Azure DevOps, Gitea, Forgejo, Codeberg, and Beanstalk — the sections above count both directions.",
   },
   {
     q: "Can Tower approve pull requests?",
@@ -309,18 +331,18 @@ const faqs = [
   },
   {
     q: "Does Tower run on Linux?",
-    a: "No. Tower ships for macOS and Windows only, and one subscription covers both. GitDesktop ships the same free app on Windows, macOS, and Linux.",
+    a: "No. Tower ships for macOS and Windows only, and one subscription covers both. GitDesktop is free on Windows, macOS, and Linux.",
   },
   {
     q: "Is Tower the same app on Windows and on a Mac?",
-    a: `They are separate products on separate release tracks: as of the date above, Tower for Mac is at version ${TOWER_MAC_VERSION} while Tower for Windows is at ${TOWER_WIN_VERSION}. AI commit messages (Tower 16) exist only in the Mac app, and Gitea, Forgejo, and Codeberg accounts only in the Windows app. GitDesktop ships from one codebase, so releases land on Windows, macOS, and Linux at once.`,
+    a: `They are separate products on separate release tracks: as of the date above, Tower for Mac is at version ${TOWER_MAC_VERSION} while Tower for Windows is at ${TOWER_WIN_VERSION}. The agent skill, which teaches a coding agent to open its work in Tower, and the free read-only mode exist only in the Mac app, and the two apps support different sets of AI agents for commit messages. GitDesktop ships from one codebase, so releases land on Windows, macOS, and Linux at once, though its Google Antigravity agent runs on Windows only.`,
   },
 ];
 ---
 
 <SiteLayout
   title="GitDesktop vs Tower — a verified comparison"
-  description="GitDesktop vs Tower, verified November 2026: free vs subscription, Linux support, PR review with approval in-app, CI, issues, releases & unmetered AI — plus what Tower still does better."
+  description="GitDesktop vs Tower, verified December 2026: free vs subscription, Linux support, PR review with approval in-app, CI, issues, releases & unmetered AI — plus what Tower still does better."
   ogTitle="GitDesktop vs Tower"
   ogDescription="Free on three platforms, review in-app, no subscription — a verified, dated comparison."
   breadcrumbs={[
@@ -379,8 +401,8 @@ const faqs = [
             <span class="text-ink">Undo, everywhere.</span> ⌘Z on a Mac, Ctrl+Z
             on Windows, across commits, merges, rebases, branch operations, and
             stashes. GitDesktop journals risky operations, restores dropped
-            stashes, and undoes the last unpushed commit; it has no
-            one-keystroke undo for every operation.
+            stashes and deleted branches, and undoes the last unpushed commit;
+            it has no one-keystroke undo for every operation.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
@@ -388,19 +410,29 @@ const faqs = [
           <span>
             <span class="text-ink">Local stacked branches.</span> Tower Pro's
             Stacked Branches track parent-child branch relationships on Mac and
-            Windows (the Mac app keeps them in Git config). GitDesktop stacks
-            pull requests on the forge instead; local chains are yours to
-            rebase.
+            Windows (the Mac app keeps them in Git config) and restack the
+            whole chain in one action. GitDesktop stacks pull requests on the
+            forge instead; local chains are yours to rebase.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
           <span class="mt-px select-none text-add" aria-hidden="true">+</span>
           <span>
-            <span class="text-ink">Hosting-service breadth.</span> Azure DevOps
-            (its Server variant on Tower Pro), Beanstalk, Perforce GitSwarm,
-            and Gitea, Forgejo, and Codeberg on Windows, alongside the big
-            three. GitDesktop stops at GitHub, GitLab, and Bitbucket Cloud,
-            with Jira Cloud for issues.
+            <span class="text-ink">Commit graph, git-flow, and Git LFS.</span> A
+            tree graph in the commit history, git-flow built in, and LFS you
+            enable and track from the app. GitDesktop shows history as a
+            searchable list, has no git-flow support, and relies on system
+            <code class="text-ink">git-lfs</code> with no dedicated UI.
+          </span>
+        </li>
+        <li class="flex items-start gap-2.5 leading-relaxed text-body">
+          <span class="mt-px select-none text-add" aria-hidden="true">+</span>
+          <span>
+            <span class="text-ink">Hosting-service breadth.</span> Azure
+            DevOps, Gitea, Forgejo, Codeberg, and Beanstalk, on Mac and
+            Windows, alongside the big three (Forgejo and self-hosted servers
+            need Tower Pro or Enterprise). GitDesktop stops at GitHub, GitLab,
+            and Bitbucket Cloud, with Jira Cloud for issues.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
@@ -408,17 +440,18 @@ const faqs = [
           <span>
             <span class="text-ink">Years of polish on the Git craft.</span>
             The drag-and-drop interactive rebase and the conflict wizard are
-            the product's spine, and user reviews consistently credit Tower
-            with making complex operations approachable.
+            the product's spine, and users quoted on Tower's own site single
+            out how easy it makes rebasing.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
           <span class="mt-px select-none text-add" aria-hidden="true">+</span>
           <span>
-            <span class="text-ink">Free for students, educators, and
-            non-profits.</span> With an academic or non-profit affiliation, the
-            subscription drops to zero. GitDesktop is free for everyone either
-            way.
+            <span class="text-ink">Free licenses for non-profits and
+            universities.</span> Registered non-profits can ask for free
+            licenses, and accredited colleges and universities can request free
+            multi-seat ones. Enrolled college students get six months of Tower
+            Pro free, then 70% off. GitDesktop is free for everyone either way.
           </span>
         </li>
       </ul>
@@ -440,9 +473,9 @@ const faqs = [
       <CompareTable competitor="Tower" groups={groups} />
 
       <p class="mt-6 max-w-[66ch] text-sm leading-relaxed text-muted">
-        Every Tower cell was checked against Tower's own release notes, help
-        center, and pricing pages on the date above, per platform. Rows where
-        both clients are simply fine were left out on purpose. Also compared:
+        Every Tower cell was checked against Tower's own website, release
+        notes, and help center on the date above, per platform. Rows where both
+        clients are simply fine were left out on purpose. Also compared:
         <a
           href={`${base}compare/github-desktop/`}
           class="text-mint underline-offset-4 hover:underline"

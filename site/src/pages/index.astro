@@ -94,7 +94,7 @@ const forges = [
           style="transition-delay:120ms"
           class="mt-7 max-w-[58ch] text-base leading-relaxed text-body sm:text-lg"
         >
-          Everything <a href={`${base}compare/github-desktop/`} class="whitespace-nowrap text-ink underline decoration-line-2 underline-offset-4 transition-colors hover:decoration-mint">GitHub Desktop</a> does (staging, branches, diffs, history,
+          The daily loop you know from <a href={`${base}compare/github-desktop/`} class="whitespace-nowrap text-ink underline decoration-line-2 underline-offset-4 transition-colors hover:decoration-mint">GitHub Desktop</a> (staging, branches, diffs, history,
           sync), now across <span class="text-ink">GitHub, GitLab &amp; Bitbucket</span>,
           with the full pull-request loop, CI, and issues in one window. Then AI that
           drafts commits and PR descriptions from your diff, reviews code, and takes
@@ -183,7 +183,7 @@ const forges = [
           style="transition-delay:120ms"
           class="mt-7 max-w-[58ch] text-base leading-relaxed text-body sm:text-lg"
         >
-          Everything you expect from <a href={`${base}compare/github-desktop/`} class="whitespace-nowrap text-ink underline decoration-line-2 underline-offset-4 transition-colors hover:decoration-mint">GitHub Desktop</a> (staging, branches, diffs,
+          The fundamentals you expect from <a href={`${base}compare/github-desktop/`} class="whitespace-nowrap text-ink underline decoration-line-2 underline-offset-4 transition-colors hover:decoration-mint">GitHub Desktop</a> (staging, branches, diffs,
           history, sync), now across <span class="text-ink">GitHub, GitLab &amp;
           Bitbucket</span>, with the full pull-request loop, CI, issues, and branch
           protection in one fast window. Built to be trusted with uncommitted
@@ -449,9 +449,9 @@ const forges = [
           then linked straight back to the issue in the Issues tab.
         </p>
         <p class="mt-4 max-w-[56ch] leading-relaxed text-muted">
-          Especially handy for Bitbucket, whose native tracker Atlassian retires on
+          Especially handy for Bitbucket, whose native tracker Atlassian removed on
           August 20, 2026.
-          <a href={`${base}bitbucket-issues-sunset/`} class="text-mint underline-offset-4 hover:underline">What that means for your repos →</a>
+          <a href={`${base}bitbucket-issues-sunset/`} class="text-mint underline-offset-4 hover:underline">What you can still do →</a>
         </p>
         <p class="mt-6 text-sm">
           <a href={`${base}integrations/`} class="text-mint underline-offset-4 hover:underline">More on Jira &amp; forges →</a>
@@ -751,9 +751,9 @@ const forges = [
           <div class="min-w-0">
             <h3 class="text-ink">An operation journal.</h3>
             <p class="mt-2 max-w-[48ch] text-sm leading-relaxed text-muted">
-              Risky compound ops (merges, cherry-picks, rebases, history edits) are
-              recorded, so an interrupted one surfaces a calm recovery notice with the
-              exact state it started from.
+              Risky compound ops (local PR merges, cherry-picks, interactive rebases,
+              history edits) are recorded, so an interrupted one surfaces a calm
+              recovery notice with the exact state it started from.
             </p>
           </div>
           <div id="recover" class="min-w-0 scroll-mt-20">
@@ -900,8 +900,9 @@ const forges = [
       </h2>
       <p data-reveal style="transition-delay:80ms" class="mx-auto mt-6 max-w-[48ch] leading-relaxed text-body">
         Free, open source, and local. Fast enough to live in, careful enough to trust
-        with your work: discards are recoverable and pushes use
-        <code class="text-ink">--force-with-lease --force-if-includes</code> by default.
+        with your work: discards are recoverable, and force pushes use
+        <code class="text-ink">--force-with-lease</code>, plus
+        <code class="text-ink">--force-if-includes</code> where your Git can check it.
       </p>
       <div
         data-reveal
