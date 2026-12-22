@@ -193,12 +193,11 @@ const AFTER_FOLDER = /^[\\/]*(?:[?#&][^\\/]*|:[\d:-]+)?$/;
 
 const FENCE =
   /^[\s>]*(?:(?:[-*+]|\d{1,9}[.)])\s+)*(`{3,}|~{3,})[^\S\r\n]*([^\r\n]*)/;
-/** Its label keeps the spaces around it: a run of them that two parts could take
- *  would be reread from every place it can be split. */
-const WHOLE_OPEN = /^\s*(`{3,})([^\r\n`]*)\r?\n/;
 /** A fence label that marks prose, so a fence around a whole answer is only a
  *  wrapper. */
 const PROSE_INFO = /^(?:md|markdown|text|plaintext|txt|(?:git)?commit)?$/i;
+/** The labels of a first fence that is a wrapper whatever it holds. */
+const MARKDOWN_INFO = /^(?:md|markdown)$/i;
 /** A reference definition ends after its destination and an optional title; a line
  *  that goes on is prose. */
 const DEFINITION =
@@ -910,42 +909,66 @@ function cleanProse(
     .join("");
 }
 
-/** Splits text that is one backtick fence from its first line to its last, or
- *  null. A fence of prose counts before its closing line is there, with an empty
- *  `close`: the answer still grows, or its run stopped early. Content with a labelled
- *  fence of its own still counts: CommonMark would end the outer fence at that inner
- *  fence's close, but the parsers that unwrap an answer take the first and last
- *  fence lines. */
-function wholeFence(text: string) {
-  const open = WHOLE_OPEN.exec(text);
-  if (!open) return null;
-  const info = open[2].trim();
-  let last = text.trimEnd().lastIndexOf("\n") + 1;
-  if (last < open[0].length || !isClose(text.slice(last).trim(), open[1])) {
-    if (!PROSE_INFO.test(info)) return null;
-    last = text.length;
-  }
-  const inner = text.slice(open[0].length, last);
-  for (const line of inner.split("\n")) {
-    // A quoted fence line belongs to the content.
-    if (QUOTED.test(line)) continue;
-    const fence = FENCE.exec(line);
-    if (!fence?.[1].startsWith(open[1]) || fence[2].includes("`")) continue;
-    if (fence[2]) break;
-    // An unlabelled line closes the first fence, so the text holds separate ones.
-    return null;
-  }
-  return { open: open[0], info, inner, close: text.slice(last) };
-}
-
 interface Block {
   kind: "prose" | "code" | "definition";
   text: string;
 }
 
+/** One line of Markdown, with the fence it could open: its marks and its label. */
+interface Line {
+  text: string;
+  quoted: boolean;
+  fence: { marks: string; label: string } | null;
+  /** The next line with a fence outside a quote. */
+  next: Line | null;
+}
+
+const isBlank = (line: Line) => !line.text.trim();
+
+function linesOf(text: string): Line[] {
+  const lines = (text.match(/[^\n]*\n|[^\n]+$/g) ?? []).map((line): Line => {
+    const [, marks, label = ""] = FENCE.exec(line) ?? [];
+    const opens = marks && !(marks[0] === "`" && label.includes("`"));
+    return {
+      text: line,
+      quoted: QUOTED.test(line),
+      fence: opens ? { marks, label: label.trim() } : null,
+      next: null,
+    };
+  });
+  let next: Line | null = null;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    lines[i].next = next;
+    if (lines[i].fence && !lines[i].quoted) next = lines[i];
+  }
+  return lines;
+}
+
+/** Whether the backtick fence that line `at` opens only wraps prose and blocks. A
+ *  labelled fence line that comes next is read as a nested block's, so a code block
+ *  whose closing line is missing before one is cleaned as prose. A fence that starts
+ *  the text (`first`) is a wrapper too when its label is Markdown's, or when a prose
+ *  label's only closing line ends the text or is still missing. */
+function isWrapper(lines: Line[], at: number, first: boolean): boolean {
+  const { text, fence } = lines[at];
+  // Not one that is quoted, of tildes or behind a list marker.
+  if (!fence || !text.trimStart().startsWith("`")) return false;
+  let next = lines[at].next;
+  while (next && !next.fence?.marks.startsWith(fence.marks)) next = next.next;
+  if (next?.fence?.label) return true;
+  if (!first || !PROSE_INFO.test(fence.label)) return false;
+  return (
+    MARKDOWN_INFO.test(fence.label) ||
+    !next ||
+    (isClose(next.text.trim(), fence.marks) &&
+      lines.slice(lines.indexOf(next) + 1).every(isBlank))
+  );
+}
+
 /** Markdown block by block, its fenced code and reference definitions apart. Local
  *  definitions leave the text, and one is returned only when no other came before it
- *  under the same key, since the first one counts. */
+ *  under the same key, since the first one counts. The line that opens a wrapper, and
+ *  every unlabelled one after it that could close it, ends a block and opens none. */
 function blocksOf(text: string, folders: FolderPatterns | null) {
   const blocks: Block[] = [];
   const definitions = new Map<string, string>();
@@ -956,8 +979,11 @@ function blocksOf(text: string, folders: FolderPatterns | null) {
     prose = "";
   };
   let fence: { marks: string; quoted: boolean } | null = null;
-  for (const line of text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
-    const quoted = QUOTED.test(line);
+  /** The shortest marks of a wrapper so far. */
+  let wrapper = "";
+  const lines = linesOf(text);
+  const first = lines.findIndex((line) => !isBlank(line));
+  for (const [i, { text: line, quoted, fence: opened }] of lines.entries()) {
     // Leaving a blockquote closes the fence it holds.
     if (fence?.quoted && !quoted) fence = null;
     if (fence) {
@@ -968,11 +994,17 @@ function blocksOf(text: string, folders: FolderPatterns | null) {
       if (isClose(mark, fence.marks)) fence = null;
       continue;
     }
-    const opened = FENCE.exec(line);
-    if (opened && !(opened[1][0] === "`" && opened[2].includes("`"))) {
+    if (wrapper && isClose(line.trim(), wrapper)) {
       flush();
       blocks.push({ kind: "code", text: line });
-      fence = { marks: opened[1], quoted };
+      continue;
+    }
+    if (opened) {
+      flush();
+      blocks.push({ kind: "code", text: line });
+      const { marks } = opened;
+      if (!isWrapper(lines, i, i === first)) fence = { marks, quoted };
+      else if (!wrapper || wrapper.startsWith(marks)) wrapper = marks;
       continue;
     }
     const definition = DEFINITION.exec(line);
@@ -1008,14 +1040,12 @@ export function createLocalLinkCleaner(
   return (text) => {
     if (!MAY_HOLD_LOCAL.test(text) && !(folders && /[\\/]/.test(text)))
       return text;
-    const whole = wholeFence(text);
-    if (whole && !PROSE_INFO.test(whole.info)) return text;
-    const { blocks, definitions } = blocksOf(whole?.inner ?? text, folders);
+    const { blocks, definitions } = blocksOf(text, folders);
     const key = JSON.stringify([...definitions]);
     if (key !== doneDefinitions) done = [];
     doneDefinitions = key;
     done = blocks.map((block, i) => {
-      const last = !whole?.close && i === blocks.length - 1;
+      const last = i === blocks.length - 1;
       const before = done[i];
       if (
         before?.text === block.text &&
@@ -1031,8 +1061,7 @@ export function createLocalLinkCleaner(
           : cleanProse(block.text, known, folders, last);
       return { ...block, last, cleaned };
     });
-    const body = done.map((b) => b.cleaned).join("");
-    return whole ? whole.open + body + whole.close : body;
+    return done.map((b) => b.cleaned).join("");
   };
 }
 
@@ -1045,10 +1074,15 @@ export function createLocalLinkCleaner(
  * `folders` are shortened in plain text and code spans too, and a link into one is
  * local wherever it is; any other plain path is left as written.
  *
- * Fenced code is not changed, except that a backtick fence around the whole text
- * labelled as prose, or not at all, is a wrapper whose content is cleaned, also
- * while its closing line is missing. A closing line counts at any indentation. An
- * indented code block is read as prose, since nested list text has the same shape.
+ * Fenced code is not changed, but a backtick fence can be a wrapper, whose content
+ * is cleaned: one whose next fence line is a labelled one, and one around the whole
+ * text labelled as prose, or not at all, also while its closing line is missing. A
+ * `md` or `markdown` fence that starts the text always is one. After a wrapper's first
+ * line, an unlabelled fence line that could close it opens no code: nothing tells a
+ * nested block from its end, so an unlabelled block there is cleaned as well.
+ *
+ * A closing line counts at any indentation. An indented code block is read as prose,
+ * since nested list text has the same shape.
  */
 export function withoutLocalFileLinks(
   text: string,

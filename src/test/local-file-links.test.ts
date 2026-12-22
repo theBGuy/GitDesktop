@@ -4,6 +4,11 @@ import {
   type UserFolders,
   withoutLocalFileLinks,
 } from "@/lib/ai/local-file-links";
+import {
+  extractPlanDraft,
+  extractResearchReport,
+  splitCommitMessage,
+} from "@/lib/ai/prompt";
 
 const same = (name: string, text: string) => [name, text, text] as const;
 
@@ -116,6 +121,11 @@ describe("withoutLocalFileLinks", () => {
       "a Markdown file with its own fence in one fence",
       "```md\n[a](file:///x)\n```sh\nls file:///C:/Users/me/a\n```\n[b](file:///x)\n```",
       "```md\na\n```sh\nls file:///C:/Users/me/a\n```\nb\n```",
+    ],
+    [
+      "a whole text in a fence with a code label and a nested one",
+      "```mdx\n```sh\nls file:///C:/Users/me/a\n```\n[a](file:///x)\n```",
+      "```mdx\n```sh\nls file:///C:/Users/me/a\n```\na\n```",
     ],
     [
       "only the prose between two fences",
@@ -639,10 +649,6 @@ describe("withoutLocalFileLinks", () => {
     same("an inline code span", "Use `[a](file:///x)` here"),
     same("a double-backtick span", "``a ` [a](file:///C:/x)``"),
     same("a whole text fenced as code", "```ts\n[a](file:///x)\n```"),
-    same(
-      "a code-labelled whole fence with a nested one",
-      "```mdx\n```sh\nls\n```\n[a](file:///x)\n```",
-    ),
     same(
       "a File: line shaped like a definition",
       "[P1]: File: src/a.ts leaks the handle.\nNext line.",
@@ -1475,17 +1481,342 @@ describe("an answer wrapped in a fence that isn't closed yet", () => {
       "```js\na\n```\nThen C:/Work/shop/a.ts",
       "```js\na\n```\nThen a.ts",
     ],
-    [
-      "a code fence that holds a labelled line",
-      "```ts\n// C:/Work/shop\n```js\nb\n```\nThen C:/Work/shop/a.ts",
-      "```ts\n// C:/Work/shop\n```js\nb\n```\nThen a.ts",
-    ],
   ])(
     "cleans the text after %s and leaves its code",
     (_name, text, expected) => {
       expect(grown(text, own).at(-1)).toBe(expected);
     },
   );
+});
+
+describe("an answer that starts with a Markdown fence", () => {
+  const own = { projects: ["C:/Work/shop"], home: "C:/Users/jo" };
+  const fence = "```";
+  it.each([
+    [
+      "an unlabelled block between two sentences",
+      "```markdown\nSee C:/Work/shop/a.ts.\n\n```  \ngit -C C:/Work/shop status\n```\n\nThen C:/Users/jo/b.ts.\n```",
+      "```markdown\nSee a.ts.\n\n```  \ngit -C shop status\n```\n\nThen ~/b.ts.\n```",
+    ],
+    [
+      "one in CRLF text, under a label in upper case",
+      "```MD\r\nSee C:/Work/shop/a.ts.\r\n```\r\ncd C:/Work/shop\r\n```\r\nThen C:/Users/jo/b.ts.\r\n```\r\n",
+      "```MD\r\nSee a.ts.\r\n```\r\ncd shop\r\n```\r\nThen ~/b.ts.\r\n```\r\n",
+    ],
+    [
+      "one as its last part",
+      "```md\nRun:\n\n```\ncd C:/Work/shop/x\n```\n```",
+      "```md\nRun:\n\n```\ncd x\n```\n```",
+    ],
+    [
+      "one as its last part, without the wrapper's end",
+      "```md\nRun:\n\n```\ncd C:/Work/shop/x\n```",
+      "```md\nRun:\n\n```\ncd x\n```",
+    ],
+    [
+      "one it stops in",
+      "```md\nRun:\n\n```\ncd C:/Work/shop/x",
+      "```md\nRun:\n\n```\ncd x",
+    ],
+    [
+      "an indented and a longer unlabelled block",
+      "```md\n1. Run\n\n   ```\n   cd C:/Work/shop/x\n   ```\n\n````\ncd C:/Work/shop/y\n````\n```",
+      "```md\n1. Run\n\n   ```\n   cd x\n   ```\n\n````\ncd y\n````\n```",
+    ],
+    [
+      "an example, then prose and a labelled block",
+      "```markdown\n# T\n```\nSee C:/Work/shop/a.ts.\n\n```sh\ncd C:/Work/shop\n```\nThen C:/Users/jo/b.ts.",
+      "```markdown\n# T\n```\nSee a.ts.\n\n```sh\ncd C:/Work/shop\n```\nThen ~/b.ts.",
+    ],
+    [
+      "a labelled block after an unlabelled one",
+      "```md\n```\ncd C:/Work/shop/x\n```\n```ts title=a\n// C:/Work/shop\n```\nThen C:/Work/shop/a.ts.\n```",
+      "```md\n```\ncd x\n```\n```ts title=a\n// C:/Work/shop\n```\nThen a.ts.\n```",
+    ],
+    [
+      "a block of fewer backticks",
+      "````md\nSee C:/Work/shop/a.ts.\n```\ncd C:/Work/shop\n```\nThen C:/Work/shop/b.ts.\n````",
+      "````md\nSee a.ts.\n```\ncd C:/Work/shop\n```\nThen b.ts.\n````",
+    ],
+    [
+      "a tilde block",
+      "```md\n~~~\ncd C:/Work/shop\n```\n~~~\nThen C:/Work/shop/b.ts.\n```",
+      "```md\n~~~\ncd C:/Work/shop\n```\n~~~\nThen b.ts.\n```",
+    ],
+    [
+      "a quoted block",
+      "```md\n> ```\n> cd C:/Work/shop\n> ```\nThen C:/Work/shop/b.ts.\n```",
+      "```md\n> ```\n> cd C:/Work/shop\n> ```\nThen b.ts.\n```",
+    ],
+    [
+      "a block behind a list marker",
+      "```md\n- ```\n  cd C:/Work/shop\n  ```\n- Then C:/Work/shop/b.ts.\n```",
+      "```md\n- ```\n  cd C:/Work/shop\n  ```\n- Then b.ts.\n```",
+    ],
+  ])("with %s", (_name, text, expected) => {
+    const cleaned = withoutLocalFileLinks(text, own);
+    expect(cleaned).toBe(expected);
+    expect(withoutLocalFileLinks(cleaned, own)).toBe(cleaned);
+    expect(grown(text, own).at(-1)).toBe(expected);
+  });
+
+  it.each(["", "text", "plaintext", "txt", "commit", "gitcommit", "sh"])(
+    "is not what a first fence labelled %j is, whose code stays",
+    (label) => {
+      const code = `${fence}${label}\ncd C:/Work/shop\n${fence}\n`;
+      expect(grown(`${code}Then C:/Work/shop/a.ts.`, own).at(-1)).toBe(
+        `${code}Then a.ts.`,
+      );
+    },
+  );
+
+  it("is cleaned line by line, whatever blocks it holds", () => {
+    let seed = 843;
+    const below = (n: number) => {
+      seed = (seed * 48271) % 2147483647;
+      return seed % n;
+    };
+    const pick = <T>(items: T[]) => items[below(items.length)];
+    const SENTENCES = [
+      ["See C:/Work/shop/src/a.ts and more.", "See src/a.ts and more."],
+      ["- `C:/Users/jo/b.ts` is read.", "- `~/b.ts` is read."],
+      ["Open [the cart](C:/Work/shop/c.ts#L5) now.", "Open the cart:5 now."],
+      ["Plain words only.", "Plain words only."],
+    ];
+    const COMMANDS = [
+      ["git -C C:/Work/shop status", "git -C shop status"],
+      ["cat C:/Users/jo/x.json", "cat ~/x.json"],
+      ["make", "make"],
+    ];
+    const plain = (line: string) => [line, line];
+    const several = <T>(make: () => T) =>
+      Array.from({ length: 1 + below(3) }, make);
+    const block = (): string[][] => {
+      const label = pick(["", "", "sh", "ts"]);
+      const code = several(() => pick(COMMANDS));
+      return [
+        plain(fence + label),
+        ...(label ? code.map(([line]) => plain(line)) : code),
+        plain(fence),
+      ];
+    };
+    for (let n = 0; n < 60; n++) {
+      const lines = [
+        plain(fence + pick(["md", "markdown"])),
+        ...several(() => [
+          ...several(() => pick(SENTENCES)),
+          plain(""),
+          ...(below(3) ? block() : []),
+        ]).flat(),
+        ...(below(3) ? [plain(fence)] : []),
+      ];
+      const text = lines.map(([line]) => line).join("\n");
+      const shown = grown(text, own);
+      let raw = "";
+      let cleaned = "";
+      for (const [line, wanted] of lines) {
+        raw += line;
+        cleaned += wanted;
+        expect(shown[raw.length - 1]).toBe(cleaned);
+        raw += "\n";
+        cleaned += "\n";
+        if (raw.length <= text.length)
+          expect(shown[raw.length - 1]).toBe(cleaned);
+      }
+    }
+  });
+});
+
+describe("a fence whose next fence line is a labelled one", () => {
+  const own = { projects: ["C:/Work/shop"], home: "C:/Users/jo" };
+  const SH = "```sh\ncd C:/Work/shop\n```";
+  it.each([
+    ...["", "ts", "text", "git"].map((label) => [
+      `labelled "${label}", with paths before, in and after it`,
+      `At C:/Work/shop/a.ts.\n\n\`\`\`${label}\nIn C:/Work/shop/b.ts.\n${SH}\nAnd C:/Users/jo/c.\n\`\`\`\n\nThen C:/Work/shop/d.ts.`,
+      `At a.ts.\n\n\`\`\`${label}\nIn b.ts.\n${SH}\nAnd ~/c.\n\`\`\`\n\nThen d.ts.`,
+    ]),
+    [
+      "around the whole text, under a code label",
+      `\`\`\`git\nFix C:/Work/shop/a.ts\n\n${SH}\n\`\`\`\n`,
+      `\`\`\`git\nFix a.ts\n\n${SH}\n\`\`\`\n`,
+    ],
+    [
+      "with unlabelled blocks after it",
+      `\`\`\`\n${SH}\n\n\`\`\`\ncat C:/Work/shop/x\n\`\`\`\nSee C:/Work/shop/y.\n\`\`\``,
+      `\`\`\`\n${SH}\n\n\`\`\`\ncat x\n\`\`\`\nSee y.\n\`\`\``,
+    ],
+    [
+      "with other blocks that stay code",
+      `\`\`\`\n${SH}\n~~~\nC:/Work/shop/1\n~~~\n> \`\`\`\n> C:/Work/shop/2\n> \`\`\`\n- \`\`\`\n  C:/Work/shop/3\n  \`\`\`\n\`\`\``,
+      `\`\`\`\n${SH}\n~~~\nC:/Work/shop/1\n~~~\n> \`\`\`\n> C:/Work/shop/2\n> \`\`\`\n- \`\`\`\n  C:/Work/shop/3\n  \`\`\`\n\`\`\``,
+    ],
+    [
+      "with shorter blocks that stay code",
+      "````\nIn C:/Work/shop/a.ts.\n```\nC:/Work/shop/1\n```\n````sh\nC:/Work/shop/2\n````\nAnd C:/Work/shop/b.ts.\n````",
+      "````\nIn a.ts.\n```\nC:/Work/shop/1\n```\n````sh\nC:/Work/shop/2\n````\nAnd b.ts.\n````",
+    ],
+    [
+      "a longer one",
+      "```\nIn C:/Work/shop/a.ts.\n````sh\nC:/Work/shop/2\n````\nAnd C:/Work/shop/b.ts.\n```",
+      "```\nIn a.ts.\n````sh\nC:/Work/shop/2\n````\nAnd b.ts.\n```",
+    ],
+    [
+      "in a list",
+      "Do:\n\n```\n- ```sh\n  cd C:/Work/shop\n  ```\n- see C:/Work/shop/a.ts\n```\nThen C:/Work/shop/b.ts.",
+      "Do:\n\n```\n- ```sh\n  cd C:/Work/shop\n  ```\n- see a.ts\n```\nThen b.ts.",
+    ],
+    [
+      "in CRLF text",
+      "Do:\r\n```\r\nIn C:/Work/shop/a.ts.\r\n```sh\r\ncd C:/Work/shop\r\n```\r\n```\r\nThen C:/Work/shop/b.ts.\r\n",
+      "Do:\r\n```\r\nIn a.ts.\r\n```sh\r\ncd C:/Work/shop\r\n```\r\n```\r\nThen b.ts.\r\n",
+    ],
+  ])("is a wrapper: %s", (_name, text, expected) => {
+    const cleaned = withoutLocalFileLinks(text, own);
+    expect(cleaned).toBe(expected);
+    expect(withoutLocalFileLinks(cleaned, own)).toBe(cleaned);
+    expect(grown(text, own).at(-1)).toBe(expected);
+  });
+
+  it.each([
+    ["two labelled blocks in a row", `Run:\n\n${SH}\n\n${SH}\n`],
+    [
+      "an unlabelled block before one",
+      `Run:\n\n\`\`\`\ncd C:/Work/shop\n\`\`\`\n${SH}`,
+    ],
+    [
+      "a longer fence around labelled ones",
+      `Run:\n\n\`\`\`\`md\nC:/Work/shop/a.ts\n${SH}\nC:/Work/shop/b.ts\n\`\`\`\`\n`,
+    ],
+    [
+      "a fence that holds a quoted labelled line",
+      "Run:\n\n```\nC:/Work/shop/a.ts\n> ```sh\nC:/Work/shop/b.ts\n```\n",
+    ],
+    [
+      "a tilde fence that holds a labelled line",
+      `Run:\n\n~~~\nC:/Work/shop/a.ts\n${SH}\nC:/Work/shop/b.ts\n~~~\n`,
+    ],
+    [
+      "a backtick fence that holds a labelled tilde line",
+      "Run:\n\n```\nC:/Work/shop/a.ts\n~~~sh\nC:/Work/shop/b.ts\n```\n",
+    ],
+    [
+      "a quoted fence that holds a labelled line",
+      "Run:\n\n> ```\n> C:/Work/shop/a.ts\n> ```sh\n> C:/Work/shop/b.ts\n> ```\n",
+    ],
+    [
+      "a fence behind a list marker that holds a labelled line",
+      "Run:\n\n- ```\n  C:/Work/shop/a.ts\n  ```sh\n  C:/Work/shop/b.ts\n  ```\n",
+    ],
+  ])("leaves %s as code", (_name, text) => {
+    expect(grown(text, own).at(-1)).toBe(text);
+  });
+
+  it("stays fast on 80,000 characters of fence lines", () => {
+    for (const unit of ["```\n", "```sh\n", "````sh\n```\n", "- ```\n"]) {
+      const text = `\`\`\`\n${unit.repeat(80_000 / unit.length)}C:/Work/shop/a`;
+      const started = performance.now();
+      withoutLocalFileLinks(text, own);
+      expect(performance.now() - started).toBeLessThan(1500);
+    }
+  });
+});
+
+describe("every answer of a few parts, cleaned around its parse", () => {
+  const own = { projects: ["C:/Work/shop"], home: "C:/Users/jo" };
+  const clean = (text: string) => withoutLocalFileLinks(text, own);
+  /** `text` with the own folders shortened everywhere, in code too. */
+  const short = (text: string) =>
+    text
+      .replaceAll("C:/Users/jo", "~")
+      .replaceAll("C:/Work/shop/", "")
+      .replaceAll("C:/Work/shop", "shop");
+  type Part = "prose" | "labelled" | "unlabelled";
+  const PARTS: Part[] = ["prose", "labelled", "unlabelled"];
+  const upToTwo: Part[][] = [
+    [],
+    ...PARTS.map((a) => [a]),
+    ...PARTS.flatMap((a) => PARTS.map((b) => [a, b])),
+  ];
+  const SITES: [string, string, (text: string) => string[]][] = [
+    [
+      "plan",
+      "Title: Fix it\n\n## Goal\n\n",
+      (text) => Object.values(extractPlanDraft(text)),
+    ],
+    [
+      "report",
+      "# Findings\n\n",
+      (text) => Object.values(extractResearchReport(text)),
+    ],
+    [
+      "commit message",
+      "Fix it\n\n",
+      (text) => Object.values(splitCommitMessage(text)),
+    ],
+  ];
+
+  const TITLE =
+    "shortens folders in the prose of a %s and changes no other word";
+  it.each(SITES)(TITLE, (site, head, parse) => {
+    const wrong: string[] = [];
+    let count = 0;
+    const check = (
+      label: string | null,
+      narration: boolean,
+      body: Part[],
+      closed: boolean,
+      remark: Part[],
+    ) => {
+      const code: [Part, string][] = [];
+      let n = 0;
+      const part = (kind: Part) => {
+        n++;
+        if (kind === "prose")
+          return `Note ${n}: C:/Users/jo/n${n}.json and C:/Work/shop/n${n}.ts.`;
+        const line = `git -C C:/Work/shop log n${n}`;
+        code.push([kind, line]);
+        return `\`\`\`${kind === "labelled" ? "sh" : ""}\n${line}\n\`\`\``;
+      };
+      const text = [
+        narration ? `${part("prose")}\n\n` : "",
+        label === null ? "" : `\`\`\`${label}\n`,
+        head,
+        body.map(part).join("\n\n"),
+        closed ? "\n```" : "",
+        remark.map((kind) => `\n\n${part(kind)}`).join(""),
+      ].join("");
+      const result = parse(clean(text)).map(clean).join("\n");
+      count++;
+      if (short(result) !== short(parse(text).join("\n")))
+        wrong.push(`words: ${text}`);
+      const commit = site === "commit message";
+      // The commit parser doesn't unwrap a fence that comes after narration.
+      const stillWrapped = commit && narration && label !== null;
+      // It cuts a closing line at the end, so a body that is one unlabelled block
+      // reads as a wrapper that isn't closed yet.
+      const cutOpen = commit && !narration && body.join() === "unlabelled";
+      if (!stillWrapped && /C:.(?:Users.jo|Work.shop).n\d/.test(result))
+        wrong.push(`prose: ${text}`);
+      for (const [kind, line] of code)
+        if (
+          (kind === "labelled" || (label === null && !cutOpen)) &&
+          !result.includes(line)
+        )
+          wrong.push(`${kind} code: ${text}`);
+    };
+    for (const narration of [false, true])
+      for (const body of upToTwo.slice(1)) {
+        check(null, narration, body, false, []);
+        for (const label of ["", "markdown", "text", "git"]) {
+          check(label, narration, body, false, []);
+          for (const remark of upToTwo)
+            check(label, narration, body, true, remark);
+        }
+      }
+    expect(count).toBe(1368);
+    expect(wrong).toEqual([]);
+  });
 });
 
 describe("a compiler option right in front of a folder", () => {

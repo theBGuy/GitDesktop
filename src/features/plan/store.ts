@@ -14,7 +14,7 @@ import {
   type TranscriptSegment,
 } from "@/lib/ai/agent";
 import { HOST_HOME_CLEANUP } from "@/lib/ai/agent-capabilities";
-import { createRunCleaner } from "@/lib/ai/own-folders";
+import { createRunCleaner, ownFolders } from "@/lib/ai/own-folders";
 import {
   buildPlanPrompt,
   extractPlanDraft,
@@ -26,6 +26,7 @@ import { presentError } from "@/lib/error-summary";
 import { gitListTracked, readRepoInstructions } from "@/lib/git/api";
 import { emitNotification } from "@/lib/notifications/emit";
 import { norm } from "@/lib/repo-key";
+import { folderName } from "@/lib/repo-tabs/list";
 import { loadSettings } from "@/lib/settings/api";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { loadPersistedPlans, savePersistedPlans } from "./persistence";
@@ -412,9 +413,10 @@ export const usePlanStore = create<PlanState>((set, get) => {
       notifyDone(true);
       return;
     }
-    const parsed = extractPlanDraft(finalText);
-    // Cleaned after the parse, which drops a fence around the whole answer
-    // whatever its label: the cleaner leaves a fence labelled as code alone.
+    // Cleaned before the parse, which can drop only an opening fence: its closing
+    // one would then make the text after it read as code. Cleaned after it too,
+    // since the cleaner leaves alone what a fence labelled as code holds.
+    const parsed = extractPlanDraft(clean(finalText));
     const title = clean(parsed.title);
     const body = clean(parsed.body);
     if (!body.trim()) {
@@ -430,7 +432,11 @@ export const usePlanStore = create<PlanState>((set, get) => {
       draft: {
         title,
         body,
-        unverified: validatePlanPaths(body, new Set(tracked)),
+        unverified: validatePlanPaths(
+          body,
+          new Set(tracked),
+          ownFolders(run0.repoPath).checkouts?.map(folderName),
+        ),
       },
     });
     notifyDone(false, /\[NEEDS\s+CLARIFICATION/i.test(body));

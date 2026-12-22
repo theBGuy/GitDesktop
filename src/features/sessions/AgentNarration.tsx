@@ -103,8 +103,8 @@ function isFilePath(
   if (!core || core.startsWith("-")) return false;
   // A click opens the path below `baseDir`, where a home path has no file.
   if (/^~[\\/]/.test(core)) return false;
-  // Nor has a path of another checkout, which starts with that checkout's name.
-  const path = normPath(core);
+  // Nor has another checkout, or a path of one, which starts with its name.
+  const path = `${normPath(core)}/`;
   if (otherCheckouts.some((name) => path.startsWith(`${normPath(name)}/`)))
     return false;
   if (core.includes("/")) return true;

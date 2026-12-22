@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   type GenerateArgs,
   type PlanRun,
@@ -40,6 +40,13 @@ vi.mock("@/lib/ai/sandbox", async (importOriginal) => ({
 vi.mock("@/lib/notifications/emit", () => ({ emitNotification: vi.fn() }));
 vi.mock("@/features/sessions/watching", () => ({
   isWatchingAgentSurface: () => true,
+}));
+
+/** The common git folder of each linked worktree the app knows. */
+const gitFolders = vi.hoisted(() => new Map<string, string>());
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  peekRepoIdentity: (path: string) => gitFolders.get(path),
 }));
 
 const RESET =
@@ -753,5 +760,59 @@ describe("plan store: the run's own folders", () => {
     expect(find("a")?.text).toBe("# T ~\n\n~/a.ts in repo.");
     expect(find("a")?.draft?.body).toContain("~/a.ts in repo.");
     expect(JSON.stringify(find("a")?.draft)).not.toContain("late");
+  });
+
+  const READ = "I read C:/Users/jo/.config/a.json and C:/repo/src/a.ts.";
+  const HEAD = "Title: Fix it\n\n## Goal";
+  it.each([
+    [
+      "a fence, then a remark",
+      `\`\`\`markdown\n${HEAD}\n\nUse it.\n\`\`\`\n\n${READ}`,
+    ],
+    [
+      "narration, a fence, then a remark",
+      `Here it is.\n\n\`\`\`markdown\n${HEAD}\n\nUse it.\n\`\`\`\n\n${READ}`,
+    ],
+    ["a fence labelled as code", `\`\`\`git\n${HEAD}\n\n${READ}\n\`\`\``],
+  ])("are shortened in the draft of %s", async (_how, text) => {
+    await learnHome("C:/Users/jo");
+    usePlanStore.setState({ runs: [plan("a")] });
+    const turn = await startTurn("a");
+    turn.emit({ kind: "done", text, costUsd: null, isError: false });
+    await turn.finish();
+    const draft = find("a")?.draft;
+    expect(draft?.title).toBe("Fix it");
+    expect(draft?.body).toContain("I read ~/.config/a.json and src/a.ts.");
+    expect(JSON.stringify(draft)).not.toContain("C:/");
+  });
+
+  it("are no unmatched path when they are another checkout's", async () => {
+    vi.mocked(gitListTracked).mockResolvedValue([
+      { path: "src/app.ts", undecodable: false },
+    ]);
+    usePlanStore.setState({
+      runs: [{ ...plan("a"), repoPath: "D:/wt/feat" }],
+    });
+    const turn = await startTurn("a");
+    // Known only once the turn is under way.
+    gitFolders.set("D:/wt/feat", "C:/Work/Next.js/.git");
+    onTestFinished(() => gitFolders.clear());
+    const cited = [
+      "C:/Work/Next.js/src/app.ts",
+      "c:/work/next.js/src/old.ts:3",
+      "C:/Work/Next.js",
+      "D:/wt/feat/src/app.ts",
+      "D:/wt/feat/src/gone.ts",
+      "next.json",
+    ];
+    turn.emit({
+      kind: "done",
+      text: `Title: T\n\nSee ${cited.map((p) => `\`${p}\``).join(", ")}.`,
+      costUsd: null,
+      isError: false,
+    });
+    await turn.finish();
+    expect(find("a")?.draft?.body).toContain("See `Next.js/src/app.ts`, ");
+    expect(find("a")?.draft?.unverified).toEqual(["src/gone.ts", "next.json"]);
   });
 });

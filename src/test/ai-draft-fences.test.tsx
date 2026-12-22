@@ -48,22 +48,33 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 const REPO = "/repos/shop";
 const HOME = "/home/alice";
 
-/** Answers whose fence the stream's cleaner reads as code and the parser drops. */
-const WRAPPED: [string, (title: string, prose: string) => string][] = [
+/** Answers with a fence the parser drops, each with the body it leaves. */
+const WRAPPED: [
+  string,
+  (title: string, prose: string) => string,
+  (prose: string) => string,
+][] = [
   [
     "a fence labelled git",
     (title, prose) => `\`\`\`git\n${title}\n\n${prose}\n\`\`\``,
+    (prose) => prose,
   ],
   [
     "a markdown fence that holds a code block",
     (title, prose) =>
       `\`\`\`markdown\n${title}\n\n\`\`\`\nmake\n\`\`\`\n\n${prose}\n\`\`\``,
+    (prose) => `\`\`\`\nmake\n\`\`\`\n\n${prose}`,
+  ],
+  [
+    "a fence that ends before a remark",
+    (title, prose) => `\`\`\`git\n${title}\n\nUse it.\n\`\`\`\n\n${prose}`,
+    (prose) => `Use it.\n\`\`\`\n\n${prose}`,
   ],
 ];
 const TITLE = `Fix ${HOME}/a.ts`;
 const PROSE = `Read ${HOME}/.config/shop.json and ${REPO}/src/b.ts.`;
 const CLEAN_TITLE = "Fix ~/a.ts";
-const CLEAN_PROSE = /Read ~\/\.config\/shop\.json and src\/b\.ts\.$/;
+const CLEAN_PROSE = "Read ~/.config/shop.json and src/b.ts.";
 
 /** The model streams `answer`, three characters at a time. */
 function answerWith(answer: string) {
@@ -80,14 +91,21 @@ interface Draft {
   body: string;
 }
 
-function expectClean(drafts: Draft[], last: Draft | null | undefined) {
-  expect(drafts.length).toBeGreaterThan(0);
-  for (const { title, body } of drafts) {
-    expect(title).not.toContain(HOME);
-    expect(body).not.toContain(HOME);
+/** Every preview hides both folders, and the last one is the wanted draft. */
+function expectClean(previews: Draft[], wanted: Draft) {
+  for (const { title, body } of previews) {
+    for (const folder of [HOME, REPO]) {
+      expect(title).not.toContain(folder);
+      expect(body).not.toContain(folder);
+    }
   }
-  expect(last?.title).toBe(CLEAN_TITLE);
-  expect(last?.body).toMatch(CLEAN_PROSE);
+  expect(previews.at(-1)).toMatchObject(wanted);
+}
+
+/** The draft was also shown while it was being written. */
+function expectStreamed(previews: Draft[], wanted: Draft) {
+  const unfinished = previews.filter((p) => p.body && p.body !== wanted.body);
+  expect(unfinished).not.toEqual([]);
 }
 
 function wrapper({ children }: { children: ReactNode }) {
@@ -109,7 +127,9 @@ afterAll(() => expect(unmockedCommands).toEqual([]));
 
 describe.each(WRAPPED)(
   "a draft inside %s hides the user's folders",
-  (_, wrap) => {
+  (_, wrap, bodyOf) => {
+    const wanted = { title: CLEAN_TITLE, body: bodyOf(CLEAN_PROSE) };
+
     it("in a commit message, at every chunk", async () => {
       answerWith(wrap(TITLE, PROSE));
       const drafts: Draft[] = [];
@@ -119,7 +139,8 @@ describe.each(WRAPPED)(
       const { result } = renderHook(() => useGenerateCommitMessage(REPO));
       await act(() => result.current.generate());
       stop();
-      expectClean(drafts, drafts.at(-1));
+      expectClean(drafts, wanted);
+      expectStreamed(drafts, wanted);
     });
 
     it("in a pull request description, at every chunk", async () => {
@@ -135,10 +156,12 @@ describe.each(WRAPPED)(
           async () => ({ availableLabels: [] }),
         ),
       );
-      expectClean(drafts, final);
+      expectClean(drafts, wanted);
+      expectStreamed(drafts, wanted);
+      expect(final).toMatchObject(wanted);
     });
 
-    it("in an issue draft", async () => {
+    it("in an issue draft, shown once it is finished", async () => {
       answerWith(wrap(`Title: ${TITLE}`, PROSE));
       const drafts: Draft[] = [];
       const { result } = renderHook(() => useGenerateIssueDraft(REPO));
@@ -149,7 +172,7 @@ describe.each(WRAPPED)(
           onResult: (draft) => drafts.push(draft),
         }),
       );
-      expectClean(drafts, drafts.at(-1));
+      expectClean(drafts, wanted);
     });
 
     it("in a repository description", async () => {

@@ -307,6 +307,22 @@ describe("a path of another checkout", () => {
     ]);
   });
 
+  it("is no link when it is the checkout's own folder", async () => {
+    const tree = "D:/wt/named";
+    vi.mocked(invoke).mockResolvedValueOnce("D:/main/Next.js/.git");
+    await repoIdentityStrict(tree);
+    const body =
+      "`D:/main/Next.js` `next.js:3` `Next.js/` `Next.json` `src/Next.js`";
+    renderWithClient(show(tree, true, body));
+    expect(marks()).toEqual([
+      ["Next.js", null, null],
+      ["next.js:3", null, null],
+      ["Next.js/", null, null],
+      ["Next.json", "Next.json", "button"],
+      ["src/Next.js", "src/Next.js", "button"],
+    ]);
+  });
+
   it("stays a link without hideFolders", async () => {
     await learnMain(TREE);
     renderWithClient(show(TREE, false, "`Shop/src/a.ts`"));

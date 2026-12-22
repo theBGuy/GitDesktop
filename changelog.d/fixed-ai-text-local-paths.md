@@ -5,5 +5,5 @@
   paths leave out your account name and the folders above your project. This
   covers plain text and inline code. A link to a file on a Windows drive, in your
   home folder or in your project becomes plain text with its line number, and a
-  link that is missing its closing parenthesis is cleaned up too. Fenced code
-  blocks stay as the AI wrote them.
+  link that is missing its closing parenthesis is cleaned up too. Code blocks
+  normally stay as the AI wrote them.

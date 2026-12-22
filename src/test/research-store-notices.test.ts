@@ -1041,4 +1041,50 @@ describe("research store: the run's own folders", () => {
     expect(find("a")?.report?.report).toContain("~/a.ts in repo.");
     expect(JSON.stringify(find("a")?.report)).not.toContain("late");
   });
+
+  const READ = "I read C:/Users/jo/.config/a.json and C:/repo/src/a.ts.";
+  const HEAD = "# Findings";
+  it.each([
+    [
+      "a fence, then a remark",
+      `\`\`\`markdown\n${HEAD}\n\nUse it.\n\`\`\`\n\n${READ}`,
+    ],
+    [
+      "narration, a fence, then a remark",
+      `Here it is.\n\n\`\`\`markdown\n${HEAD}\n\nUse it.\n\`\`\`\n\n${READ}`,
+    ],
+    ["a fence labelled as code", `\`\`\`git\n${HEAD}\n\n${READ}\n\`\`\``],
+  ])("are shortened in the report and the brief of %s", async (_how, text) => {
+    await learnHome("C:/Users/jo");
+    const clean = "I read ~/.config/a.json and src/a.ts.";
+    const done: ReviewEvent = {
+      kind: "done",
+      text,
+      costUsd: null,
+      isError: false,
+    };
+    useResearchStore.setState({
+      runs: [{ ...research("a"), agent: "claude" }],
+    });
+    const turn = await startTurn("a");
+    turn.emit(done);
+    await turn.finish();
+    const report = find("a")?.report;
+    expect(report?.title).toBe("Findings");
+    expect(report?.report).toContain(clean);
+    expect(JSON.stringify(report)).not.toContain("C:/");
+
+    const pending = useResearchStore.getState().distillPlanBrief("a");
+    await vi.waitFor(() => expect(runs).toHaveLength(2));
+    runs[1].emit(done);
+    runs[1].settle(done);
+    const brief = await pending;
+    expect(brief).toContain(clean);
+    expect(brief).not.toContain("C:/");
+
+    // A turn with no parsed report goes through the same unwrap.
+    const session = assembleSessionReport({ ...research("b"), text });
+    expect(session).toContain(clean);
+    expect(session).not.toContain("C:/");
+  });
 });

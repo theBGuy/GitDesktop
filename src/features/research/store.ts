@@ -250,12 +250,14 @@ function slugify(title: string): string {
  *  the fallback for a turn with no parsed report (stopped, failed or reloaded), and
  *  the distilled brief. `repoPath` is the run's. */
 function cleanReportText(text: string, repoPath: string): string {
-  const t = text
+  const clean = createRunCleaner(repoPath);
+  // Before and after the unwrap, as a settled report is.
+  const t = clean(text)
     .replace(/^\s*```[a-z]*\n?/i, "")
     .replace(/```\s*$/g, "")
     .trim();
   const at = t.search(/^#{1,6}\s+\S/m);
-  return createRunCleaner(repoPath)(at > 0 ? t.slice(at).trim() : t);
+  return clean(at > 0 ? t.slice(at).trim() : t);
 }
 
 /**
@@ -557,9 +559,10 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       notifyDone(true);
       return;
     }
-    const parsed = extractResearchReport(finalText);
-    // Cleaned after the parse, which drops a fence around the whole answer
-    // whatever its label: the cleaner leaves a fence labelled as code alone.
+    // Cleaned before the parse, which can drop only an opening fence: its closing
+    // one would then make the text after it read as code. Cleaned after it too,
+    // since the cleaner leaves alone what a fence labelled as code holds.
+    const parsed = extractResearchReport(clean(finalText));
     const title = clean(parsed.title);
     const report = clean(parsed.report);
     if (!report.trim()) {
