@@ -19,16 +19,23 @@ import {
   binaryRowPaths,
   binarySizeSummary,
   classifyHeaderOnlyDiff,
+  DIFF_SECTION_BOUNDARY,
+  decodeQuotedPath,
   diffLines,
   diffSectionStats,
   HEADER_ONLY_MESSAGE,
   headerOnlyMessage,
   isTypechangeDiff,
   MODE_CHANGE,
+  markerLabel,
+  nameLabel,
   parseModeChange,
   patchLines,
+  quoteCStyle,
+  resolveRequestedPath,
   sectionFilePath,
   sectionIsBinary,
+  sectionNames,
   sectionOldPath,
   splitUnifiedDiff,
   typechangeHalves,
@@ -1005,6 +1012,44 @@ for (const { name, text } of notHeaderOnly) {
     assert.equal(classifyHeaderOnlyDiff(text), null);
   });
 }
+
+// A byte cap (the forge read limit) can end a text inside a name; only a move
+// line ended by LF names anything.
+const cutMoves = [
+  [
+    "a cut rename destination",
+    "diff --git a/docs/old.md b/docs/new.md\nsimilarity index 100%\nrename from docs/old.md\nrename to docs/ne",
+  ],
+  [
+    "a cut copy destination",
+    "diff --git a/lib/orig.rs b/lib/copy.rs\nsimilarity index 100%\ncopy from lib/orig.rs\ncopy to lib/co",
+  ],
+  [
+    "a cut CRLF rename destination",
+    "diff --git a/a.txt b/b.txt\r\nsimilarity index 100%\r\nrename from a.txt\r\nrename to b.t",
+  ],
+  [
+    "a cut rename source after its destination",
+    "diff --git a/docs/old.md b/docs/new.md\nrename to docs/new.md\nrename from docs/ol",
+  ],
+];
+
+for (const [name, text] of cutMoves) {
+  test(`classifyHeaderOnlyDiff: ${name} names nothing`, () => {
+    assert.equal(classifyHeaderOnlyDiff(text), null);
+    // The same lines ended by LF classify, so the cut alone decides.
+    assert.notEqual(classifyHeaderOnlyDiff(`${text}\n`), null);
+  });
+}
+
+test("classifyHeaderOnlyDiff: a quiet final line without LF keeps the rename", () => {
+  assert.deepEqual(
+    classifyHeaderOnlyDiff(
+      "diff --git a/e.txt b/f.txt\nsimilarity index 100%\nrename from e.txt\nrename to f.txt\nindex e69de29..e69de29 100644",
+    ),
+    { kind: "rename", oldPath: "e.txt", newPath: "f.txt" },
+  );
+});
 
 test("header-only copy: total Records, sentence case, no trailing period", () => {
   assert.deepEqual(Object.keys(MODE_CHANGE).sort(), [
@@ -2324,4 +2369,214 @@ test("Apply's expected lines drop the BOM only from line 1, as the backend reads
 test("the suggestion pre-fill drops the BOM only from line 1", () => {
   assert.deepEqual(extractNewSideLines(BOM_SECTION, 1, 2), ["a", `${BOM}b`]);
   assert.deepEqual(extractNewSideLines(BOM_SECTION, 2, 3), [`${BOM}b`, "c"]);
+});
+
+// ------------------------------------------------- request decoding and labels
+
+const cc = (...codes) => String.fromCharCode(...codes);
+
+test("the strict decoder reads git's nine named escapes and three-digit octals", () => {
+  const rows = [
+    ['"a\\tb"', `a${cc(9)}b`],
+    ['"\\a\\b\\f\\n\\r\\t\\v\\"\\\\"', cc(7, 8, 12, 10, 13, 9, 11, 34, 92)],
+    ['"\\101"', "A"],
+    ['"caf\\303\\251.txt"', "café.txt"],
+    ['"\\357\\273\\277lead.txt"', `${cc(0xfeff)}lead.txt`],
+    [
+      `"${String.fromCodePoint(0x1f600)}\\t"`,
+      `${String.fromCodePoint(0x1f600)}${cc(9)}`,
+    ],
+    ['""', ""],
+  ];
+  for (const [request, name] of rows) {
+    assert.equal(decodeQuotedPath(request), name, request);
+    assert.equal(resolveRequestedPath(request), name, request);
+  }
+});
+
+test("the strict decoder leaves every other spelling literal", () => {
+  const literal = [
+    '"\\401"',
+    '"\\1"',
+    '"\\12"',
+    '"\\q"',
+    '"a\\"',
+    '"a"b"',
+    '"\\000"',
+    '"\\377"',
+    '"',
+    '"abc',
+    'abc"',
+    "a\\tb",
+    "src/caf\\303\\251.txt",
+  ];
+  for (const request of literal) {
+    assert.equal(decodeQuotedPath(request), undefined, request);
+    assert.equal(resolveRequestedPath(request), request, request);
+  }
+});
+
+test("git's quoting escapes quotes, backslashes and controls and keeps the rest raw", () => {
+  const rows = [
+    ['a"b\\c', '"a\\"b\\\\c"'],
+    [cc(7, 8, 9, 10, 11, 12, 13), '"\\a\\b\\t\\n\\v\\f\\r"'],
+    [`x${cc(1)}y${cc(27)}z${cc(127)}`, '"x\\001y\\033z\\177"'],
+    ["café ü.txt", '"café ü.txt"'],
+  ];
+  for (const [name, quoted] of rows)
+    assert.equal(quoteCStyle(name), quoted, name);
+});
+
+test("a quoted name decodes back to itself unless it holds a NUL", () => {
+  const names = [
+    '"q"',
+    'in"ner.txt',
+    "back\\slash.txt",
+    `t${cc(9)}ab.txt`,
+    `new${cc(10)}line.txt`,
+    `${cc(0xfeff)}lead.txt`,
+    `del${cc(127)}.txt`,
+    "café.txt",
+  ];
+  for (const name of names)
+    assert.equal(decodeQuotedPath(quoteCStyle(name)), name, name);
+  assert.equal(decodeQuotedPath(quoteCStyle(`a${cc(0)}b`)), undefined);
+});
+
+test("a section's label is its decoded name, quoted only when quote-led, holding a control or blank", () => {
+  const rows = [
+    ["diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n", "x.txt"],
+    [
+      'diff --git "a/\\"q\\"" "b/\\"q\\""\nnew file mode 100644\n--- /dev/null\n+++ "b/\\"q\\""\n',
+      '"\\"q\\""',
+    ],
+    [
+      'diff --git "a/in\\"ner.txt" "b/in\\"ner.txt"\n--- "a/in\\"ner.txt"\n+++ "b/in\\"ner.txt"\n',
+      'in"ner.txt',
+    ],
+    [
+      'diff --git "a/t\\tab.txt" "b/t\\tab.txt"\n--- "a/t\\tab.txt"\n+++ "b/t\\tab.txt"\n',
+      '"t\\tab.txt"',
+    ],
+    [
+      'diff --git "a/back\\\\slash.txt" "b/back\\\\slash.txt"\n--- "a/back\\\\slash.txt"\n+++ "b/back\\\\slash.txt"\n',
+      "back\\slash.txt",
+    ],
+    [
+      "diff --git a/p b/n.txt b/p b/n.txt\nsimilarity index 100%\nrename from p b/n.txt b/p\nrename to n.txt\n",
+      "n.txt",
+    ],
+    [
+      "diff --git a/p b/n.txt b/p b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/p b/n.txt\t\n",
+      "p b/n.txt",
+    ],
+    [
+      "diff --git a/cut/old name.txt b/cut/new.txt\nsimilarity index 90%\n",
+      "cut/new.txt",
+    ],
+    // git's own output for files named one and two spaces: a blank name is
+    // quoted, since the path tools refuse a blank request.
+    [
+      "diff --git a/  b/ \nnew file mode 100644\nindex 0000000..587be6b\n--- /dev/null\n+++ b/ \t\n@@ -0,0 +1 @@\n+x\n",
+      '" "',
+    ],
+    [
+      "diff --git a/   b/  \nnew file mode 100644\nindex 0000000..975fbec\n--- /dev/null\n+++ b/  \t\n@@ -0,0 +1 @@\n+y\n",
+      '"  "',
+    ],
+    // Only a wholly blank name is quoted: one led by a space stays raw.
+    [
+      "diff --git a/ lead.txt b/ lead.txt\n--- a/ lead.txt\t\n+++ b/ lead.txt\t\n",
+      " lead.txt",
+    ],
+    ["diff --git nonsense\n", undefined],
+  ];
+  for (const [section, label] of rows)
+    assert.equal(markerLabel(section), label, section);
+});
+
+test("a name's label is the name raw unless it needs git's quoting", () => {
+  const rows = [
+    ["a.txt", "a.txt"],
+    ["café.txt", "café.txt"],
+    [" lead.txt", " lead.txt"],
+    ["old\\name", "old\\name"],
+    ['"all"', '"\\"all\\""'],
+    ["t\tb.txt", '"t\\tb.txt"'],
+    ["del\x7f.txt", '"del\\177.txt"'],
+    [" ", '" "'],
+  ];
+  for (const [name, label] of rows)
+    assert.equal(nameLabel(name), label, JSON.stringify(name));
+});
+
+test("a blank name's quoted label resolves back to the name", () => {
+  for (const name of [" ", "  "])
+    assert.equal(decodeQuotedPath(quoteCStyle(name)), name);
+});
+
+test("a section's names are its file and, for a rename, its old name", () => {
+  assert.deepEqual(
+    sectionNames(
+      "diff --git a/p b/n.txt b/p b/n.txt\nsimilarity index 100%\nrename from p b/n.txt b/p\nrename to n.txt\n",
+    ),
+    { file: "n.txt", old: "p b/n.txt b/p" },
+  );
+  assert.deepEqual(sectionNames("diff --git a/x.txt b/x.txt\n"), {
+    file: "x.txt",
+    old: undefined,
+  });
+  assert.deepEqual(sectionNames("diff --git nonsense\n"), {
+    file: undefined,
+    old: undefined,
+  });
+});
+
+// The case file's `cuts` texts, each joined with no final LF, as the forge read
+// limit leaves one; read_forge.rs and generate.rs read the same rows.
+const CASE_FILE = "../src-tauri/src/mcp_server/pr_diff_path_cases.json";
+const CUTS = JSON.parse(
+  readFileSync(new URL(CASE_FILE, import.meta.url), "utf8"),
+).cuts;
+
+test("a cut final line names no file row and keys no section", () => {
+  assert.equal(CUTS.length, 21);
+  for (const cut of CUTS) {
+    const text = cut.diff.join("\n");
+    const files = cut.sections.flatMap((row) => row.file ?? []);
+    assert.deepEqual(
+      diffSectionStats(text).map((s) => s.path),
+      files,
+      text,
+    );
+    // A Map key per name: parts sharing one (a U+FFFD decode) share a key.
+    assert.deepEqual(
+      [...splitUnifiedDiff(text).keys()],
+      [...new Set(files)],
+      text,
+    );
+    assert.deepEqual(
+      text
+        .split(DIFF_SECTION_BOUNDARY)
+        .map((part) => sectionOldPath(part) ?? null),
+      cut.sections.map((row) => row.old),
+      text,
+    );
+  }
+});
+
+test("a final line ended by LF is still a name source", () => {
+  for (const cut of CUTS) {
+    const whole = `${cut.diff.join("\n")}\n`;
+    assert.deepEqual(
+      whole.split(DIFF_SECTION_BOUNDARY).map((part) => {
+        const { file, old } = sectionNames(part);
+        return { file: file ?? null, old: old ?? null };
+      }),
+      cut.restored,
+      whole,
+    );
+  }
+  assert.equal(sectionFilePath("diff --git a/x.txt b/x.txt\n"), "x.txt");
+  assert.equal(sectionFilePath("diff --git a/x.txt b/x.txt"), undefined);
 });

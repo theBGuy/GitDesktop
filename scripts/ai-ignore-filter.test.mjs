@@ -228,7 +228,9 @@ test("an emptied diff names its true cause", { skip }, async () => {
   for (const [label, text, exclude, cause, names] of cases) {
     const out = await run(text, exclude);
     assert.equal(out.text.trim(), "", label);
-    assert.equal(emptyDiffCause(out), cause, label);
+    assert.equal(emptyDiffCause(out, false), cause, label);
+    // A cut diff names the read limit, whatever the part read hid.
+    assert.equal(emptyDiffCause(out, true), "cut", `${label}, cut`);
     assert.equal(unreadableNameCount(out), names, label);
     assert.ok(unreadableNameCount(out) <= out.excludedFiles, label);
   }
@@ -428,5 +430,20 @@ test("both-causes empty-review copy is pinned per surface", { skip }, () => {
       `"unreadable-and-excluded": { toast: "${rest}", detail: "Skipped — ${rest}", }`,
     ),
     "EMPTY_DIFF_COPY",
+  );
+  // The cut-diff row shares one sentence core across both surfaces.
+  const cut =
+    "the diff reached the size limit for what a review reads, and the part within that limit has no reviewable changes";
+  assert.ok(
+    record(src("src/lib/stores/reviews.ts"), "EMPTY_REVIEW_COPY").includes(
+      `cut: "Nothing to review — ${cut}."`,
+    ),
+    "EMPTY_REVIEW_COPY cut",
+  );
+  assert.ok(
+    record(src("src/lib/automations/runner.ts"), "EMPTY_DIFF_COPY").includes(
+      `cut: { toast: "${cut}", detail: "Skipped — ${cut}", }`,
+    ),
+    "EMPTY_DIFF_COPY cut",
   );
 });

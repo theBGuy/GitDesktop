@@ -11,8 +11,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { ReviewNotices } from "@/features/pulls/ReviewHistory";
 import { useAutomationResults } from "@/lib/automations/results";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { reviewNotices } from "@/lib/pulls/reviews-history";
 import { parseableDate } from "@/lib/time";
 import { useRetained } from "@/lib/use-retained";
 
@@ -123,6 +125,7 @@ export function AutomationResultDialog() {
             )}
           </div>
         )}
+        {shownResult && <ReviewNotices notices={reviewNotices(shownResult)} />}
         <ScrollArea className={DIALOG_SCROLL_AREA_FILL}>
           {/* pe-3 clears the overlay scrollbar (10px, hit-testable). */}
           {shownResult && (

@@ -77,6 +77,14 @@ const TOOL_META: Record<
     auth: false,
     role: "Agent sessions + review; keyless via opencode's free hosted models.",
   },
+  antigravity: {
+    name: "Google Antigravity CLI",
+    install: "https://antigravity.google/docs/cli",
+    // Sign-in sits in the OS keyring and no status command is wired, so login
+    // state stays Unknown.
+    auth: false,
+    role: "Keyless agent sessions, review and generation via your Google account.",
+  },
 };
 
 /** Sign-in line per status; `null` renders nothing. `unreachable` names no host:
@@ -143,19 +151,20 @@ const TOOL_STATE: Record<ToolState, { word: string; icon: ReactNode }> = {
   },
 };
 
+// A platform refusal comes with found false; it reads as unsupported, not missing.
 function toolState(tool: ToolStatus, unsupported: string | null): ToolState {
-  if (!tool.found) return "missing";
   if (unsupported) return "unsupported";
+  if (!tool.found) return "missing";
   return "installed";
 }
 
 function ToolRow({ tool }: { tool: ToolStatus }) {
   const meta = TOOL_META[tool.id];
   if (!meta) return null;
-  // The backend's sentence for a binary it won't run, shown as sent (presence test
-  // only). It carries its own remedy, so the row offers no Install/Update link.
-  const unsupported =
-    tool.found && tool.unsupported?.trim() ? tool.unsupported : null;
+  // The backend's sentence for a tool it won't run, shown as sent (presence test
+  // only), found or not. It carries its own remedy, so the row offers no
+  // Install/Update link.
+  const unsupported = tool.unsupported?.trim() ? tool.unsupported : null;
   // An installed-but-too-old tool gets the same install link as a missing one,
   // since the fix is the same download.
   const floorWarning =
@@ -195,7 +204,7 @@ function ToolRow({ tool }: { tool: ToolStatus }) {
         )}
         {warning ? <p className="text-[11px] text-warning">{warning}</p> : null}
       </div>
-      {!tool.found || floorWarning ? (
+      {(!tool.found && !unsupported) || floorWarning ? (
         <Button
           variant="outline"
           size="xs"

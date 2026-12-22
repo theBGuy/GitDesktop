@@ -164,7 +164,10 @@ more):
   GitHub Actions (`actions.rs`).
 - `src-tauri/src/{hooks,secrets,instructions}.rs` — git-hook management, OS
   keychain storage, repo instruction/rule files.
-- `src-tauri/src/agent.rs` — drives local coding-agent CLIs (Claude Code / Codex / GitHub Copilot / opencode).
+- `src-tauri/src/agent.rs` — drives local coding-agent CLIs (Claude Code /
+  Codex / GitHub Copilot / opencode / Google Antigravity).
+- `src-tauri/src/agy.rs` — the Google Antigravity CLI: its version and
+  platform checks, run folders and settings, and stream parser.
 - `src/lib/` — invoke bindings + TanStack Query hooks (`git/`, `github/`), the AI
   layer (`ai/`), settings, and the hotkey registry.
 - `src/features/` — the screens: repository, changes/diff, commit, history,

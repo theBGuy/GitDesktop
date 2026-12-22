@@ -213,9 +213,11 @@ const DIFF_CHAR_BUDGET: usize = 80_000;
 /// mirrors `PER_FILE_CAP` in truncate.ts.
 const PER_FILE_CAP: usize = 6_000;
 
-/// A single `diff --git` file section: the `b/`-side path and the section text.
+/// A single `diff --git` file section: the label its truncation markers print (the
+/// section's marker label, else its header line), its decoded name, and its text.
 struct DiffFileSection<'a> {
     path: String,
+    name: Option<String>,
     text: &'a str,
 }
 
@@ -251,39 +253,12 @@ fn is_low_value_path(path: &str) -> bool {
         || path.ends_with(".snap")
 }
 
-/// The b-side path of a `diff --git` header. Mirrors `headerNewPath` in
-/// src/lib/ai/truncate.ts. KEEP IN SYNC.
-///
-/// git quotes each side independently when one needs escaping
-/// (`diff --git a/x "b/caf\303\251.txt"`), so both spellings must be accepted or a
-/// quoted header yields the whole header line as the "path". Inner escapes stay
-/// encoded on purpose: this value is only matched against low-value paths and
-/// listed in the file summary, never used as a lookup key.
-fn header_new_path(header: &str) -> Option<String> {
-    let at = header
-        .rfind(" \"b/")
-        .into_iter()
-        .chain(header.rfind(" b/"))
-        .max()?;
-    let mut token = &header[at + 1..];
-    if let Some(rest) = token.strip_prefix('"') {
-        token = match rest.rfind('"') {
-            Some(close) => &rest[..close],
-            None => rest,
-        };
-    } else if let Some(rest) = token.strip_suffix('\r') {
-        // A CRLF-terminated diff leaves the CR on the bare token, and it would
-        // then defeat the `ends_with` low-value checks — the lockfile ships
-        // whole. The quoted branch can't carry one: git escapes CR as `\r`.
-        token = rest;
-    }
-    token.strip_prefix("b/").map(str::to_string)
-}
-
-/// Split a diff into `diff --git` file sections, mirroring `splitIntoFileSections`
-/// in truncate.ts: split so each section starts at a `diff --git ` header, drop
-/// whitespace-only parts, and resolve the b-side via [`header_new_path`], which
-/// accepts the bare and C-quoted spellings, falling back to the whole header line.
+/// Split a diff into `diff --git` file sections, mirroring `splitIntoFileSections` in
+/// truncate.ts: split so each section starts at a `diff --git ` header and drop
+/// whitespace-only parts. A section's label is read_forge.rs's `name_label` of its
+/// decoded new name, else its old name (C-quoted when it begins with `"`, holds a C0
+/// control or DEL, or is blank), the spelling the `pull_request_diff` lookup finds,
+/// else the whole header line; the low-value filter reads the decoded name.
 fn split_into_file_sections(diff_text: &str) -> Vec<DiffFileSection<'_>> {
     let mut starts: Vec<usize> = Vec::new();
     let bytes = diff_text.as_bytes();
@@ -309,8 +284,16 @@ fn split_into_file_sections(diff_text: &str) -> Vec<DiffFileSection<'_>> {
             continue;
         }
         let header = part.split('\n').next().unwrap_or(part);
-        let path = header_new_path(header).unwrap_or_else(|| header.to_string());
-        sections.push(DiffFileSection { path, text: part });
+        let (file, old) = super::read_forge::section_names(part);
+        let name = file.or(old);
+        let path = name
+            .as_deref()
+            .map_or_else(|| header.to_string(), super::read_forge::name_label);
+        sections.push(DiffFileSection {
+            path,
+            name,
+            text: part,
+        });
     }
     sections
 }
@@ -355,7 +338,7 @@ fn budget_diff(diff_text: &str) -> BudgetedDiff {
     // 1. Drop low-value sections.
     let mut kept: Vec<(String, String)> = Vec::new();
     for s in sections {
-        if is_low_value_path(&s.path) {
+        if is_low_value_path(s.name.as_deref().unwrap_or(&s.path)) {
             continue;
         }
         kept.push((s.path, s.text.to_string()));
@@ -2462,40 +2445,109 @@ mod tests {
         assert_eq!(out.iter().map(|c| c.number).collect::<Vec<_>>(), [3, 4, 5]);
     }
 
-    /// Pins the KEEP IN SYNC contract with `headerNewPath` in truncate.ts: both
-    /// take the LAST separator and accept a quoted b-side, and both leave inner
-    /// escapes encoded (this path is filtered and displayed, never a lookup key).
+    /// The splitter labels each part of the shared case file's `diff` as its
+    /// `sections` row does, and the low-value filter reads the decoded name: a lockfile
+    /// whose label is quoted (its folder holds a tab) is still dropped first.
     #[test]
-    fn header_new_path_accepts_both_quotings() {
+    fn section_labels_follow_the_shared_rows() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("pr_diff_path_cases.json"))
+                .expect("case file parses");
+        let lines: Vec<&str> = cases["diff"]
+            .as_array()
+            .expect("diff")
+            .iter()
+            .map(|l| l.as_str().expect("diff line"))
+            .collect();
+        let diff = lines.join("\n") + "\n";
+        let rows = cases["sections"].as_array().expect("sections");
+        let sections = split_into_file_sections(&diff);
+        assert_eq!(sections.len(), rows.len());
+        for (section, row) in sections.iter().zip(rows) {
+            assert_eq!(Some(section.path.as_str()), row["label"].as_str());
+            let name = row["file"].as_str().or(row["old"].as_str());
+            assert_eq!(section.name.as_deref(), name);
+        }
+
+        let lock = "diff --git \"a/web\\tapp/pnpm-lock.yaml\" \"b/web\\tapp/pnpm-lock.yaml\"\n--- \"a/web\\tapp/pnpm-lock.yaml\"\n+++ \"b/web\\tapp/pnpm-lock.yaml\"\n@@ -1 +1 @@\n";
+        let lock = format!("{lock}{}", "+lock\n".repeat(DIFF_CHAR_BUDGET / 6));
+        let keep = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n+kept\n";
+        let labels: Vec<String> = split_into_file_sections(&lock)
+            .into_iter()
+            .map(|s| s.path)
+            .collect();
+        assert_eq!(labels, ["\"web\\tapp/pnpm-lock.yaml\""]);
+        let budgeted = budget_diff(&format!("{lock}{keep}"));
+        assert!(budgeted.text.contains("+kept"), "{}", budgeted.text);
+        assert!(!budgeted.text.contains("+lock"), "{}", budgeted.text);
+    }
+
+    /// The case file's `cuts` texts, each joined with no final LF as the read limit
+    /// leaves one: a section is labelled as its row, and a part whose header the cut
+    /// reached has no name and keeps its whole header line as its label.
+    #[test]
+    fn a_cut_final_line_labels_no_section() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("pr_diff_path_cases.json"))
+                .expect("case file parses");
+        let cuts = cases["cuts"].as_array().expect("cuts");
+        assert_eq!(cuts.len(), 21);
+        for cut in cuts {
+            let lines: Vec<&str> = cut["diff"]
+                .as_array()
+                .expect("cut diff")
+                .iter()
+                .map(|l| l.as_str().expect("cut line"))
+                .collect();
+            let diff = lines.join("\n");
+            let rows = cut["sections"].as_array().expect("sections");
+            let sections = split_into_file_sections(&diff);
+            assert_eq!(sections.len(), rows.len(), "{diff:?}");
+            for (section, row) in sections.iter().zip(rows) {
+                let header = section.text.split('\n').next().unwrap_or_default();
+                let label = row["label"].as_str().unwrap_or(header);
+                assert_eq!(section.path, label, "{diff:?}");
+                let name = row["file"].as_str().or(row["old"].as_str());
+                assert_eq!(section.name.as_deref(), name, "{diff:?}");
+            }
+        }
+    }
+
+    /// The same literal section as truncate.ts's suites: a bare rename header whose
+    /// last-separator label (`tail.txt`) names no file is labelled by its decoded new
+    /// name, which the `pull_request_diff` lookup finds.
+    #[test]
+    fn a_bare_rename_section_is_labelled_by_its_decoded_new_name() {
+        const RENAME: &str = "diff --git a/odd/r1.txt b/odd/r b/tail.txt\nsimilarity index 90%\nrename from odd/r1.txt\nrename to odd/r b/tail.txt\n";
+        let labels = |diff: &str| -> Vec<String> {
+            split_into_file_sections(diff)
+                .into_iter()
+                .map(|s| s.path)
+                .collect()
+        };
+        assert_eq!(labels(RENAME), ["odd/r b/tail.txt"]);
         assert_eq!(
-            header_new_path("diff --git a/src/a.ts b/src/a.ts").as_deref(),
-            Some("src/a.ts")
+            labels("diff --git a/lib/before.rs b/lib/after.rs\n--- a/lib/before.rs\n+++ b/lib/after.rs\n"),
+            ["lib/after.rs"]
         );
-        // Mixed: plain a-side, quoted b-side — the real GitHub rename shape.
+        // With no name line to fix the split, the rename's two-candidate header names no
+        // file, and the label falls back to the header line.
         assert_eq!(
-            header_new_path("diff --git a/.gitignore \"b/.gitignore\\r\"").as_deref(),
-            Some(".gitignore\\r")
+            labels("diff --git a/odd/r1.txt b/odd/r b/tail.txt\nsimilarity index 90%\n"),
+            ["diff --git a/odd/r1.txt b/odd/r b/tail.txt"]
         );
-        // Both quoted.
-        assert_eq!(
-            header_new_path("diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"")
-                .as_deref(),
-            Some("caf\\303\\251.txt")
+
+        // The truncation marker prints that label.
+        let hunk = format!("@@ -1,9000 +1,9000 @@\n{}", "+line\n".repeat(9_000));
+        let big = format!("{RENAME}{hunk}{}", "x".repeat(DIFF_CHAR_BUDGET));
+        let out = budget_diff(&big);
+        assert!(out.truncated);
+        assert!(
+            out.text
+                .contains("[... rest of odd/r b/tail.txt truncated]"),
+            "{}",
+            head_slice(&out.text, 400)
         );
-        // A path containing " b/" resolves on the LAST separator — a pinned
-        // convention, not correctness: the bare header is inherently ambiguous
-        // for such names, and the contract here is TS/Rust agreement.
-        assert_eq!(
-            header_new_path("diff --git a/x b/y.txt b/x b/y.txt").as_deref(),
-            Some("y.txt")
-        );
-        // A CRLF-terminated diff leaves the CR on the bare token; keeping it
-        // would defeat the `$`-anchored low-value checks downstream.
-        assert_eq!(
-            header_new_path("diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\r").as_deref(),
-            Some("pnpm-lock.yaml")
-        );
-        assert_eq!(header_new_path("diff --git nonsense"), None);
     }
 
     fn file(path: &str, added: u32, deleted: u32, is_binary: bool) -> DiffStatEntry {

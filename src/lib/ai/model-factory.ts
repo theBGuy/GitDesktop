@@ -71,6 +71,7 @@ export function createModel(
     case "codex-cli":
     case "copilot-cli":
     case "opencode-cli":
+    case "antigravity-cli":
       // CLI agents run as a subprocess, not through the AI SDK. Callers must
       // route these through the agent-CLI path before reaching createModel.
       throw new Error("CLI providers do not use the AI SDK model path");

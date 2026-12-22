@@ -16,11 +16,18 @@ import {
   type TranscriptSegment,
 } from "@/lib/ai/agent";
 import {
+  HOST_HOME_CLEANUP,
+  READS_REPO_BY_PATH,
+  WEB_PAGE_READS,
+} from "@/lib/ai/agent-capabilities";
+import { withoutLocalFileLinks } from "@/lib/ai/local-file-links";
+import {
   buildResearchDistillPrompt,
   buildResearchFollowUp,
   buildResearchPrompt,
   extractResearchReport,
 } from "@/lib/ai/prompt";
+import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { terminalErrorMessage } from "@/lib/ai/terminal-error";
 import { presentError } from "@/lib/error-summary";
 import { readRepoInstructions } from "@/lib/git/api";
@@ -36,6 +43,15 @@ import { loadPersistedResearch, savePersistedResearch } from "./persistence";
  *  `.gitdesktop/` metadata folder, so it shows in Changes and is the user's to commit — we
  *  never commit it. */
 const RESEARCH_REPORT_DIR = ".gitdesktop/research";
+
+/** Fire-and-forget removal of a run's per-session agent folder (the agents in
+ *  `HOST_HOME_CLEANUP`), logging a failure: it never blocks a removal or restart. */
+function cleanUpHostHome(run: { agent: AgentKind; sessionId: string }) {
+  if (!HOST_HOME_CLEANUP[run.agent]) return;
+  void cleanupHostAgentHome(run.sessionId).catch((e) =>
+    console.error("[research] session folder cleanup failed", e),
+  );
+}
 
 /** Which research persona drives a turn. "brainstorm" diverges (breadth, options);
  *  "deep" investigates one direction (depth, cited). Set at creation, but the user
@@ -134,7 +150,8 @@ export interface ResearchRun {
   /** The user stopped this run mid-turn (Stop). Idle but restartable; tells the
    *  canvas to offer Restart instead of treating partial output as a report. */
   stopped: boolean;
-  /** The latest streamed report markdown (replaced each turn). */
+  /** The latest streamed report markdown (replaced each turn), without links to
+   *  local files; `segments` keep them. */
   text: string;
   /** Transient tool-activity note (e.g. "Searching the web…"). */
   status: string;
@@ -226,16 +243,15 @@ function slugify(title: string): string {
   );
 }
 
-/** Drop any pre-report narration (the streamed report is already cleaned by
- *  `extractResearchReport`; this is the fallback for a turn we only have raw text
- *  for, e.g. reloaded). */
+/** Drop any pre-report narration and links to local files: the fallback for a turn
+ *  with no parsed report (stopped, failed or reloaded), and the distilled brief. */
 function cleanReportText(text: string): string {
   const t = text
     .replace(/^\s*```[a-z]*\n?/i, "")
     .replace(/```\s*$/g, "")
     .trim();
   const at = t.search(/^#{1,6}\s+\S/m);
-  return at > 0 ? t.slice(at).trim() : t;
+  return withoutLocalFileLinks(at > 0 ? t.slice(at).trim() : t);
 }
 
 /**
@@ -465,7 +481,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
             finalText += ev.text;
             const cur = get().runs.find((r) => r.id === id);
             patch(id, {
-              text: finalText,
+              text: withoutLocalFileLinks(finalText),
               segments: appendTranscriptText(cur?.segments ?? [], ev.text),
               status: "",
             });
@@ -516,7 +532,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
               finalText = ev.partialText;
               const cur = get().runs.find((r) => r.id === id);
               patch(id, {
-                text: finalText,
+                text: withoutLocalFileLinks(finalText),
                 segments: ensureTranscriptText(cur?.segments ?? [], finalText),
               });
             }
@@ -536,7 +552,11 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       notifyDone(true);
       return;
     }
-    const { title, report } = extractResearchReport(finalText);
+    const parsed = extractResearchReport(finalText);
+    // Cleaned after the parse, which unwraps a fence around the whole answer: links
+    // inside a fence are code, and left alone.
+    const title = withoutLocalFileLinks(parsed.title);
+    const report = withoutLocalFileLinks(parsed.report);
     if (!report.trim()) {
       patch(id, {
         generating: false,
@@ -574,6 +594,8 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       repoName: repoNameFromPath(repoPath),
       repoInstructions,
       globalInstructions: settings?.globalInstructions ?? "",
+      webPageReads: WEB_PAGE_READS[args.agent],
+      readsRepoByPath: READS_REPO_BY_PATH[args.agent],
     });
     await runTurn(id, system, prompt, false, token);
   };
@@ -685,6 +707,8 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         message: text,
         depth,
         switched,
+        webPageReads: WEB_PAGE_READS[run.agent],
+        readsRepoByPath: READS_REPO_BY_PATH[run.agent],
       });
       void runTurn(id, "", userPrompt, true);
     },
@@ -843,6 +867,8 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       const run = get().runs.find((r) => r.id === id);
       if (!run || run.generating || run.distilling) return;
       turnOwners.delete(id);
+      // The old conversation's folder goes under the id it ran as, before a new one is minted.
+      cleanUpHostHome(run);
       // Fresh conversation (the stopped one was killed): a new session id so a still-resolving
       // old turn is detected as stale and bails, then re-run turn 1 from the original topic +
       // persona (a mid-session persona switch doesn't carry into a restart).
@@ -876,6 +902,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         d.cancelled = true;
         void cancelAgentSession(d.runId);
       }
+      if (run) cleanUpHostHome(run);
       turnOwners.delete(id);
       distillOwners.delete(id);
       clearResearchFollowUpDraft(id);

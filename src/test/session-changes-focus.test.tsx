@@ -225,6 +225,27 @@ describe("SessionChanges focus landing", () => {
     // A later turn: the branch diff's list is already cached.
     const { update } = renderChanges(session({ running: false }));
     await waitFor(() => expect(field().value).toBe(""));
+    // The session's base is a commit id: every read takes it pinned, and the
+    // header shows it bare.
+    expect(gitBranchDiffFiles).toHaveBeenCalledWith(
+      "/worktree",
+      "base0^{commit}",
+      "feature",
+    );
+    expect(gitMergeBase).toHaveBeenCalledWith(
+      "/worktree",
+      "base0^{commit}",
+      "feature",
+    );
+    await waitFor(() =>
+      expect(vi.mocked(gitBranchFileDiff).mock.calls[0]?.slice(0, 3)).toEqual([
+        "/worktree",
+        "base0^{commit}",
+        "feature",
+      ]),
+    );
+    expect(document.body.textContent).toContain("feature vs base0");
+    expect(document.body.textContent).not.toContain("^{commit}");
     update(session({ running: true }));
     await waitFor(() =>
       expect(

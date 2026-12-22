@@ -345,8 +345,8 @@ test("P6 mutation control: -w in the MCP reader goes red", () => {
   const t = sources();
   const mutant = mutate(
     t[READ_GIT],
-    'let content = ["show", "--no-show-signature", "--no-color", sha];',
-    'let content = ["show", "--no-show-signature", "--no-color", "-w", sha];',
+    '        "--no-relative",\n        sha,\n',
+    '        "--no-relative",\n        "-w",\n        sha,\n',
   );
   assert.ok(red(mcpProblems, mutant));
 });

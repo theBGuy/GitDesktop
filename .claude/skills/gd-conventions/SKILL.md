@@ -2167,6 +2167,121 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (`src/lib/automations/run-reads.ts`): single-flight, rejection-evicting, and
   entries the run's own delivery can change are evicted after each action that
   ran. Consumers never mutate a shared result.
+- **Forge diff read limit** — whether a forge pull request diff was cut
+  at the backends' read limit is decided in one TypeScript place,
+  `reachedForgeReadLimit` beside `FORGE_DIFF_READ_LIMIT_BYTES`
+  (`src/lib/ai/forge-diff-limit.ts`, KEEP IN SYNC with read_forge.rs's const
+  and the `reached_limit` check in `pr_diff_for_path`): a forge diff's
+  `truncated` flag and the review tools' read-limit notes read it, never an
+  inline byte count.
+- **PR diff by file** — both `pull_request_diff` tools (the HTTP one in
+  `src/lib/ai/review-tools.ts`, the MCP one in
+  `src-tauri/src/mcp_server/read_forge.rs`) take an optional `path` and return
+  the sections it matches, deciding in one split of the diff (`matchingParts`
+  / `matching_parts`). One naming rule serves labels and lookups, so the file
+  a marker names is the file a lookup returns. A section's names are
+  `sectionNames` / `section_names` (`src/lib/git/diff-split.ts`,
+  `src-tauri/src/mcp_server/read_forge.rs`): its decoded new name
+  (`sectionFilePath`: its `+++ b/` line, else its `rename to` / `copy to`
+  line, else its header) and its decoded old name (`sectionOldPath`). Both
+  read complete lines only (`completeLines` / `complete_lines`): git ends
+  every line with `\n`, so a final line without one is a fragment the forge
+  read limit cut, and no name is read from it. A cut `+++`, `rename to`,
+  `copy to` or old-name line leaves the section named by its complete lines;
+  a cut header leaves the fragment no name, so it gets no file row and no
+  lookup match, and the budgeters label it by its header line. With no
+  complete destination line, a complete `rename from` / `copy from` line
+  fixes where the header's a-side field ends, else a complete `---` line's
+  name does (cut at its first TAB; `/dev/null` fixes nothing); without
+  either, a bare header with several space-led `b/` candidates names no file
+  when a complete line shows a rename or copy (which never keeps its name,
+  so the equal-name split is no answer either) or when the header is the
+  section's only complete line (the cut may have taken the `similarity index`
+  line that would show one) or, lacking an equal-name split, only `old mode`
+  / `new mode` lines follow it (git writes a rename's mode lines before its
+  similarity line, and only a rename or copy has differing names; with the
+  split, those lines are also a whole pure mode change, which keeps the
+  split), since any choice of separator there would be a guess. Both splitters
+  (`splitIntoFileSections` / `split_into_file_sections`) read those
+  names once and carry the label built from them (`nameLabel` / `name_label`;
+  `markerLabel` / `marker_label` is the same label for a whole section) into
+  the budgeters' truncation markers (and truncate.ts's omitted-file list; the
+  Rust recipes list no omitted files). The label is the new name, else the old
+  one, else the header line: printed raw, or in git's C-quoted form
+  (`quoteCStyle` / `c_quote`, the `core.quotePath=false` shape) when the name
+  begins with `"`, holds a C0 control or DEL, or is blank (only space, TAB,
+  LF, CR, VT or FF), so a raw label is never read as a quoted request or a
+  refused one. For a file whose own name is a fully quoted string, or blank,
+  that quoted form is the form to use (not the only one: a quoted name that
+  doesn't decode strictly is also reached plain, and `diff_refs` reaches
+  `"all"` as `./"all"` too), and the tools' path parameter, tool description
+  and missing text say so in both twins and the case file. Both `diff_refs`
+  twins state the quoted rule too, without the blank clause, since
+  `diff_refs` refuses a blank resolved name. The low-value filter reads the
+  decoded name. A request resolves through `resolveRequestedPath` /
+  `resolve_requested_path`: a fully quoted request that `decodeQuotedPath` /
+  `strict_unquote` decodes under git's strict `unquote_c_style` escape set to
+  UTF-8 without a NUL becomes that name, and anything else is matched
+  literally; a part matches when its new or old name equals the resolved
+  request, an empty one matches nothing, and a miss names the request as sent.
+  A C-quoted name whose bytes are not UTF-8 matches nothing, though the part's
+  other name still can (`strictSectionNames` / `strict_section_names`).
+  There is no header alias and no retry. The permissive `unescapeCQuoted` /
+  `unescape_c_quoted` stays for diff text only (private to its module). Both
+  `diff_refs` tools take an optional `path` too: `refusedDiffRefsPath` /
+  `refused_refs_diff_path` (git/compare.rs) refuse it before any IPC or git
+  call, the tool layer refuses its resolved name again when resolving changed
+  it, then always asks the Windows backslash rule of the resolved name
+  (below), and reads once.
+  Both routes read through `pinned_path_diff` (same file) with the resolved
+  path and revisions already pinned, so its reads see one snapshot of each
+  side however a ref moves meanwhile. `refs_path_diff`, the MCP tool's entry,
+  pins each side to the object id it names (one `rev-parse` each; a side that
+  names none passes as given); the `git_diff_between_refs` command hands over
+  the commit ids it peeled, and answers `missing` when a side names no
+  commit. It runs up to three reads, each ending its revisions with `--`: a
+  selection listing that asks git which changed paths the literal pathspec
+  selects (an empty one ends the call there, after the pinning reads and this
+  one), a full `--name-status -z -M` listing for the rename pairs (a pathspec
+  limits the diff before rename detection, so one read can't do both), and
+  the content read over
+  `path_diff_specs`: the request's own pathspec, the out-of-selection side of
+  each rename it touches (its partner), and an `:(exclude,literal)` spec for
+  every other changed path under a partner, one neither selected nor a
+  partner, so a file-and-folder swap adds no unrequested file. A partner is
+  left out when a name it needs is not UTF-8 or, on Windows, holds a
+  backslash; when an exclusion would hide a selected path or a partner; or
+  when its specs would take the content read's whole argument list past
+  `CONTENT_ARGV_BUDGET_BYTES` (each argument, the fixed options and revision
+  ids included, counted by `quoted_arg_bytes` at its worst-case Windows
+  quoting, under the command-line limit with a margin). When any partner is
+  left out, the content read takes `--no-renames`, so every rename in that
+  answer comes back unpaired rather than paired by git over the narrowed set.
+  On Windows git reads a backslash in a pathspec as a separator (so `old\name`
+  would select `old/name`), so both `diff_refs` tools refuse a resolved name
+  holding a backslash there, telling the agent to use `/`
+  (`refused_backslash_name` / `refusedBackslashName`, a predicate apart from
+  the platform-neutral one, run by `git_diff_between_refs` before its reads
+  and in `refs_path_diff` too). The MCP server is bound to its `--repo`, or
+  the folder it started in when none is given, and keeps a subfolder:
+  `diff_refs`, `commit_diff` and `working_diff` take `path` relative to that
+  folder and answer with repository-root names, so a rename from outside the
+  folder reads as an add. Each of their content reads passes `--no-relative`,
+  so a user's `diff.relative=true` neither names the answer's files from
+  the folder nor drops the files outside it; their explicit `--relative`
+  probes already outrank that setting. `read_file`'s working-tree arm joins
+  onto the bound folder while its `ref` arm reads `rev:path` from the root,
+  except that git resolves a path starting `./` there from the bound folder
+  (`read_file` refuses a path with a `..` segment before git sees it);
+  `file_history`
+  names entries from the bound folder; `toplevel()` (mcp_server/mod.rs)
+  anchors the root where a tool needs it. One convention for every path tool
+  is a recorded limit with a backlog entry. Both suites read one case file
+  (`src-tauri/src/mcp_server/pr_diff_path_cases.json`, keys including `diff`,
+  `sections`, `lookups`, `requests`, `generated`, `oversized`, `diffRefs` and
+  `cuts`; `generated` is real git output that a Rust test checks against a
+  repository built by fast-import), so a change to a decoder, a label or the
+  refusal set moves its twin and that file in the same change.
 - **Mutation identity pinning** — every mutation is constructed through
   `useMutation` from `@/lib/started-mutation`, never react-query's own (guard:
   `raw-react-query-mutation`, with `started-mutation-present` pinning the
@@ -2402,8 +2517,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   gitrevisions resolves a same-named tag first. Resolve it via
   `git::branches::branch_first_rev` (once per side for a pair; inside
   compare.rs, `local_branch_revs`) or read the tip sha via
-  `git::branches::branch_tip_sha`; frontend composes pass `refs/heads/…` /
-  `refs/remotes/…` as the rev and keep the short name for display.
+  `git::branches::branch_tip_sha`. A caller holding a FULL commit id passes
+  `<id>^{commit}` (on the frontend, `commitRev` in
+  `src/lib/git/ref-name.ts`): no ref name can match it, so it passes through
+  as that commit, while a short id can still read a same-named tag. Frontend
+  composes pass `refs/heads/…` / `refs/remotes/…` as the rev and keep the
+  short name for display.
   `<branch>@{upstream}` stays bare — git looks that name up as a branch and
   refuses the `refs/heads/` spelling (measured, git 2.51.1)
   (guard: check-rust-invariants check G).
@@ -2418,7 +2537,71 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `replaceNativeSession` a run-local flag that lets the next `nativeSession`
   of that run replace the stored id under the store's ownership gate, while
   the notice alone never drops the id. The conversation-id token is opaque and
-  never parsed.
+  never parsed. A review run takes notices through `onNotice`, the panel's
+  through `streamAi` and an automated review's through `runCliStream`
+  (`src/lib/automations/runner.ts`); either forwards only a notice whose
+  `noticeEffect` note is non-null. The `agent_review` command also returns the
+  run's notices beside its terminal, and `runAgentReview` passes them to the
+  channel gate's `finish`, which first delivers any the channel did not when
+  it replays a returned terminal (`src/lib/ai/stream-settle.ts`). The
+  review store keeps the distinct sentences as `ReviewEntry.notices`
+  (`src/lib/stores/reviews.ts`), saves them with a completed review
+  (`PersistedReview.notices`, read through `reviewNotices`), and the panel and
+  Previous reviews render them through `ReviewNotices`
+  (`src/features/pulls/ReviewHistory.tsx`) as warning paragraphs above the
+  review text; a manual post (the panel or Previous reviews) leaves them out of
+  the body, and an automated post carries them on one `Reviewer warnings:`
+  line, written by `buildAiCommentBody` (`src/lib/ai/comment-branding.ts`).
+- **Review reads the repository** — review preparation and the head
+  requirement read the effective repository access, `cliReadsRepo`
+  (`src/lib/ai/stream.ts`: the user's `cliRepoAware` or the agent's
+  `ALWAYS_READS_REPO`), never `cliRepoAware` alone (the prompt and the
+  AI-ignore filter still follow the setting alone); a review caller opts into
+  the head requirement with `requireHead`, and a run that reads the repository
+  with no head stops with `REVIEW_HEAD_UNKNOWN` before anything is spawned
+  (`streamAi` stops an HTTP review's tool loop the same way, and `startReview`
+  stops an agentic or repository-reading run before its diff read).
+- **One review, one commit** — a review reads its head before its diff
+  and takes its diff, fork point, workspace and saved record from that
+  commit: `startReview` reads it with `readReviewAt` and pins the view's
+  `loadDiff(at)`; a remote PINNED read goes through `readPinnedForgeDiff`
+  (`src/lib/stores/reviews.ts`), never the shared `prDiffOptions`
+  query, whose settle gate answers moved for a second after a move;
+  an unproven pinned answer re-runs the diff read (and its proof read)
+  once after `waitPrDiffRecheck`, and a second unproven answer throws
+  `REVIEW_DIFF_UNPROVEN`, panel and automations alike. An automated pass shares
+  one `resolveSnapshot` read across its actions; `forgeSnapshot` compares every
+  event-named head, full or abbreviated, with a forge read (remote pr-open
+  included), rechecks once after `waitPrDiffRecheck` when that read disagrees,
+  fails or names no head, then skips a readable mismatch as head-moved, fails
+  the action with a failed recheck's error, or with `REVIEW_HEAD_UNKNOWN`
+  when the recheck names no head; in its moved retry a failed re-read keeps
+  the pin and the pinned read decides. A second move stops the run with
+  `REVIEW_HEAD_MOVING`. Not pinned: the forge PR tools (`pull_request_diff`,
+  `get_pull_request`, `list_pull_request_comments`) read the pull request by
+  number while the review runs; a run that reads the repository uses the live
+  checkout, uncommitted edits included, when `gitReviewWorktree` answers null
+  because it is already at the commit (`runCliStream`, `src/lib/ai/stream.ts`);
+  `startReview`'s diff-only run with no `readReviewAt` answer (its read
+  failed or named no full head) calls `loadDiff()` with no `at`, and
+  `remoteReviewDiff` then reads the shared `prDiffOptions` query unchecked
+  (`prDiffText` refuses only a moved entry); and the runner's one by-number
+  `forgePrDiff` arm (an event naming no head whose read fails or names no full
+  head) reads the diff unchecked. An event-named head that no read gives in
+  full (an abbreviated head the forge names only abbreviated) throws
+  `REVIEW_DIFF_UNPROVEN`.
+- **Review aborts** — a review read that must not outlive the run's abort goes
+  through `unlessAborted(signal, read)` (`src/lib/stores/reviews.ts`): it
+  rejects with the signal's reason the moment the signal aborts (at once,
+  without calling `read`, when it already has), and the read's late answer is
+  dropped and its late failure observed, since the read itself can't be
+  stopped.
+- **Per-agent capabilities** — a new difference between agents is gated on a
+  capability `Record` in `src/lib/ai/agent-capabilities.ts`, total over
+  `AgentKind`, in place of a list of agent names or a `!== "codex"` test (the
+  name tests still in `src/` predate the Records and move over when their
+  code is next changed); a module such as `prompt.ts` takes the answer as an
+  input from its caller.
 - **Per-model effort levels** — every effort picker renders from
   `useEffortControl` (`src/lib/ai/effort-levels.ts`) with the kind, binary
   path, model and isolation its run will pass. Unavailable levels stay listed
@@ -2869,9 +3052,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   the git runner (`run_git_spawn`), the gh and glab runners, host-mode agent
   runs, the opencode 2.x captured commands (agent.rs `capture_tree`: the lock
   read-back, the model listing and catalog, the sign-in export, and the
-  container probe and import clients), and the login-shell probes, which arm
-  their `setsid` child and never call `prepare`. Unarmed on purpose: the
-  gh/glab sign-in child in forge/session.rs, the two console launchers, and
+  container probe and import clients), the Antigravity model listing (also
+  `capture_tree`), and the login-shell probes, which arm their `setsid` child
+  and never call `prepare`. Unarmed on purpose:
+  the gh/glab sign-in child in forge/session.rs, the two console launchers, and
   the PTY children (pty.rs `start_kill`): a teardown kills only the live tree,
   reached before the root's kill (Windows: a waited `taskkill /T`; macOS and
   Linux: a parent-pid walk snapshotted before the first signal, hung up, then
@@ -2922,6 +3106,22 @@ one grep away on the named symbol. Grows via Conventions-sync.
   Anything else, including `--quiet`, `--exit-code`, `--binary` and patch
   flags, needs `--no-ext-diff`; `--ext-diff` is refused before `--` in any
   argv-shaped group (guard: check-rust-invariants check K).
+- **A read that takes a typed revision ends its revisions with `--`:** a
+  revision that is also a file or folder name is otherwise ambiguous, and git
+  exits 128. Converted so far: the diff tools' reads and the two helpers below
+  with their callers; a crate census is in the backlog. An argv array handed
+  to `diff_with_rename_pairing` (git/diff.rs) or `filtered_diff`
+  (git/ai_ignore.rs) carries options and revisions only, never `--`: the
+  function ends the revisions once and a `debug_assert!` refuses an array that
+  holds one, since a second `--` is a pathspec named `--`, which selects a
+  real file named `--` when one exists and nothing otherwise. A new direct
+  read that takes such a revision ends with `--` itself. Reads elsewhere that
+  take a commit id, a full ref name or an `a...b` range of those are not yet
+  converted (a backlog census, since only a file named like the whole argument
+  trips them). Exceptions, not a complete list: `rev-parse`, `merge-base` and
+  `cat-file -e` answer beside a same-named path, and an object-name read
+  (`show <rev>:<path>`) stays bare, where `--` turns git's missing-path answer
+  into a bad-revision one.
 - **Merges into a checkout check for ignored files first:** git's merge
   default silently replaces an ignored file the incoming side tracks, and
   merge-ort ignores `--no-overwrite-ignore` on 3-way merges (measured, git

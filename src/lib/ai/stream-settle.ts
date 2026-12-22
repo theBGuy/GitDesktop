@@ -3,6 +3,7 @@
 // drives. Free of `@/` aliases and runtime tauri imports so
 // scripts/stream-settle.test.mjs loads it under Node's type stripping.
 import type { AgentToolKind, ReviewEvent } from "./agent.ts";
+import { withoutLocalFileLinks } from "./local-file-links.ts";
 import { terminalErrorMessage } from "./terminal-error.ts";
 
 const isTerminal = (event: ReviewEvent) =>
@@ -21,9 +22,34 @@ export interface ChannelGateOptions {
 export interface ChannelGate {
   /** The channel's `onmessage`. */
   onMessage: (event: ReviewEvent) => void;
-  /** Feeds the command's return value. Settles once a terminal has reached
+  /** Feeds the command's return value: its terminal and the text of every
+   *  notice the run sent, in send order. Settles once a terminal has reached
    *  `deliver`, or at once for a `null` (cancelled) return. */
-  finish: (returned: ReviewEvent | null) => Promise<void>;
+  finish: (
+    returned: ReviewEvent | null,
+    notices?: readonly string[],
+  ) => Promise<void>;
+}
+
+/** The code a notice recovered from the command's return carries: the return
+ *  holds text only, and `noticeEffect` shows an unknown code's text and changes
+ *  nothing else. */
+export const RETURNED_NOTICE_CODE = "returned";
+
+/** The returned texts left after removing, one for one, those the channel
+ *  delivered; a sentence can legitimately repeat, so this is a multiset match. */
+function undelivered(
+  returned: readonly string[],
+  delivered: readonly string[],
+): string[] {
+  const owed = new Map<string, number>();
+  for (const text of delivered) owed.set(text, (owed.get(text) ?? 0) + 1);
+  return returned.filter((text) => {
+    const left = owed.get(text) ?? 0;
+    if (left === 0) return true;
+    owed.set(text, left - 1);
+    return false;
+  });
 }
 
 /**
@@ -33,12 +59,18 @@ export interface ChannelGate {
  * channel's copy (a lost large-payload fetch leaves an index gap that never
  * fills), then is replayed. The latch is set before `deliver` runs, so a
  * throwing consumer can't earn a second terminal.
+ *
+ * The channel delivers by index and holds everything behind a gap, so a
+ * delivered channel terminal means every earlier event was delivered: a notice
+ * can be missing only at a replay, which therefore first delivers each returned
+ * notice the channel did not.
  */
 export function createChannelGate({
   deliver,
   boundMs,
 }: ChannelGateOptions): ChannelGate {
   let sawTerminal = false;
+  const channelNotices: string[] = [];
   let waiting: {
     timer: ReturnType<typeof setTimeout>;
     release: () => void;
@@ -54,17 +86,32 @@ export function createChannelGate({
       pending?.release();
     }
   };
+  const replay = (returned: ReviewEvent, notices: readonly string[]) => {
+    for (const text of undelivered(notices, channelNotices)) {
+      try {
+        deliver({ kind: "notice", code: RETURNED_NOTICE_CODE, text });
+      } catch {
+        // A consumer that throws on a recovered notice must not cost the run
+        // its terminal, so the throw is dropped here.
+      }
+    }
+    deliverTerminal(returned);
+  };
   return {
     onMessage: (event) => {
       if (sawTerminal) return;
-      if (isTerminal(event)) deliverTerminal(event);
-      else deliver(event);
+      if (isTerminal(event)) {
+        deliverTerminal(event);
+        return;
+      }
+      if (event.kind === "notice") channelNotices.push(event.text);
+      deliver(event);
     },
-    finish: (returned) => {
+    finish: (returned, notices = []) => {
       if (returned === null || sawTerminal) return Promise.resolve();
       return new Promise<void>((release) => {
         waiting = {
-          timer: setTimeout(() => deliverTerminal(returned), boundMs),
+          timer: setTimeout(() => replay(returned, notices), boundMs),
           release,
         };
       });
@@ -90,6 +137,11 @@ export type CliSettleOutcome =
 export interface CliSettleCallbacks {
   setText: (text: string) => void;
   setStatus: (status: string) => void;
+  /** Receives each `notice` event; a notice settles nothing and touches neither
+   *  the text nor the status. */
+  onNotice?: (code: string, text: string) => void;
+  /** The output is file content or data, so nothing in it is rewritten. */
+  verbatim?: boolean;
 }
 
 /** A short, human status line for a tool step, from the normalized kind + target
@@ -130,18 +182,26 @@ export interface CliSettle {
 export function createCliSettle({
   setText,
   setStatus,
+  onNotice,
+  verbatim,
 }: CliSettleCallbacks): CliSettle {
+  // Raw: narration is peeled by comparing it with the terminal event's raw text.
   let buffer = "";
   let settled = false;
+  const clean = (text: string) =>
+    verbatim ? text : withoutLocalFileLinks(text);
+  const show = (text: string) => setText(clean(text));
   const onEvent = (event: ReviewEvent): CliSettleOutcome | null => {
     if (settled) return null;
     if (event.kind === "delta") {
       buffer += event.text;
-      setText(buffer);
+      show(buffer);
     } else if (event.kind === "status") {
       setStatus(event.text);
     } else if (event.kind === "tool") {
       setStatus(toolStatusLine(event.tool, event.target));
+    } else if (event.kind === "notice") {
+      onNotice?.(event.code, event.text);
     } else if (event.kind === "done") {
       settled = true;
       // An errored run keeps whatever streamed — partial text plus the error, no strip.
@@ -161,7 +221,7 @@ export function createCliSettle({
       // — so the final answer wins (buffer only as a fallback for a degenerate empty
       // terminal event) and the narration is peeled off as separate "thoughts".
       const final = event.text.trim() ? event.text : buffer;
-      setText(final);
+      show(final);
       // Peel narration ONLY on a genuine suffix match (deltas may prepend a separator
       // before the final answer). A mismatched buffer is NOT narration — it's a
       // fallen-short delta stream or a drifted wire format, and a spurious "thoughts"
@@ -172,7 +232,9 @@ export function createCliSettle({
         buffer !== event.text &&
         buffer.endsWith(event.text)
       ) {
-        thoughts = buffer.slice(0, buffer.length - event.text.length).trim();
+        thoughts = clean(
+          buffer.slice(0, buffer.length - event.text.length).trim(),
+        );
       }
       return { kind: "done", costUsd: event.costUsd, thoughts };
     } else if (event.kind === "error") {
@@ -183,7 +245,7 @@ export function createCliSettle({
       const partial = event.partialText?.trim() ? event.partialText : "";
       if (partial && !buffer) {
         buffer = partial;
-        setText(buffer);
+        show(buffer);
       }
       return {
         kind: "failed",

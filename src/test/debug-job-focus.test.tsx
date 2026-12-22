@@ -38,11 +38,11 @@ vi.mock("@/lib/ai/stream", () => ({
       run: () => {
         stream.runs++;
         setGenerating(true);
-        return new Promise<boolean>((resolve) => {
+        return new Promise<string | null>((resolve) => {
           stream.finish = (t: string) => {
             setText(t);
             setGenerating(false);
-            resolve(true);
+            resolve(t);
           };
         });
       },

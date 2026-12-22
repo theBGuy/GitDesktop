@@ -42,8 +42,9 @@ pub struct ToolStatus {
     /// Login state for tools that have one (git is always `Unknown` = N/A).
     authed: AuthStatus,
     /// Why GitDesktop will not run this binary, as the sentence a run would be refused
-    /// with. `None` when it is supported, is not opencode, or the `--version` check could
-    /// not run.
+    /// with. `None` when it is supported, is neither opencode nor Antigravity, or the
+    /// `--version` check could not run. Off Windows the Antigravity row always carries its
+    /// platform sentence, found or not.
     unsupported: Option<String>,
 }
 
@@ -172,6 +173,16 @@ async fn glab_cli_auth(binary: &Path) -> AuthStatus {
 /// Detect one CLI: resolve it, read `--version`, and (when it has a login) its
 /// auth state.
 async fn detect(id: &str, names: &[&str], auth: AuthProbe) -> ToolStatus {
+    // Off Windows the Antigravity row reports its platform refusal whether or not a binary
+    // resolves, so it is answered before any lookup.
+    if id == "antigravity" {
+        if let Some(refusal) = crate::agy::platform_refusal(cfg!(windows)) {
+            return ToolStatus {
+                unsupported: Some(refusal.to_string()),
+                ..undetected(id)
+            };
+        }
+    }
     let Some(binary) = resolve_named(names, None).await else {
         return undetected(id);
     };
@@ -180,6 +191,9 @@ async fn detect(id: &str, names: &[&str], auth: AuthProbe) -> ToolStatus {
     // `--version` observation.
     let (printed, unsupported) = if id == "opencode" {
         let detection = Box::pin(crate::agent::opencode_detection(&binary)).await;
+        (detection.printed, detection.unsupported)
+    } else if id == "antigravity" {
+        let detection = Box::pin(crate::agy::agy_detection(&binary)).await;
         (detection.printed, detection.unsupported)
     } else {
         let printed = run_capture(&binary, &["--version"], DETECT_TIMEOUT)
@@ -219,8 +233,9 @@ type Probe = (&'static str, &'static [&'static str], AuthProbe);
 
 /// Every CLI the About screen reports on, in the order it displays them. Copilot
 /// has no non-interactive auth-status command (it authenticates via the OS
-/// credential store / a token env var), so its login state stays Unknown.
-static PROBES: [Probe; 7] = [
+/// credential store / a token env var), so its login state stays Unknown; Antigravity
+/// keeps its sign-in in the OS keyring with no status command wired, so its stays Unknown too.
+static PROBES: [Probe; 8] = [
     ("git", &["git"], AuthProbe::None),
     ("gh", &["gh"], AuthProbe::Gh),
     ("glab", &["glab"], AuthProbe::Glab),
@@ -236,6 +251,7 @@ static PROBES: [Probe; 7] = [
     ),
     ("copilot", &["copilot"], AuthProbe::None),
     ("opencode", &["opencode"], AuthProbe::None),
+    ("antigravity", &["agy"], AuthProbe::None),
 ];
 
 /// OS/app info + the status of every external CLI, for Settings → About. The
@@ -261,7 +277,7 @@ pub async fn system_health(fresh: Option<bool>) -> AppResult<SystemHealth> {
             (id, handle)
         })
         // collect() drives every spawn before the first await below; awaiting
-        // inside one loop would serialize seven probes, each up to three timed
+        // inside one loop would serialize the probes, each up to three timed
         // subprocess legs (resolve, version, sign-in).
         .collect();
 
@@ -295,6 +311,87 @@ mod tests {
         assert!(
             size < 16 * 1024,
             "system_health() future is {size} bytes (debug layout); keep per-tool detections spawned so it stays under 16 KiB"
+        );
+    }
+
+    #[test]
+    fn antigravity_is_probed_by_its_binary_name() {
+        let (index, &(_, names, auth)) = PROBES
+            .iter()
+            .enumerate()
+            .find(|(_, (id, _, _))| *id == "antigravity")
+            .expect("an antigravity row");
+        assert_eq!(names, ["agy"]);
+        assert!(matches!(auth, AuthProbe::None));
+        assert_eq!(index, PROBES.len() - 1, "the antigravity row is the last");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn antigravity_row_reports_the_platform_refusal_without_a_binary() {
+        let status = detect("antigravity", &["gd-agy-missing-binary"], AuthProbe::None).await;
+        assert!(!status.found);
+        assert_eq!(
+            status.unsupported.as_deref(),
+            Some(crate::agy::AGY_WINDOWS_ONLY)
+        );
+    }
+
+    const AGY_ID_COND: &str = "id == \"antigravity\"";
+
+    fn agy_detect_arm(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        use crate::source_scan::{first_failing, Kind};
+        let calls = scan.calls("agy_detection");
+        let in_arm = scan.nodes().kind(Kind::If).iter().any(|i| {
+            i.cond().is_some_and(|c| c.is(AGY_ID_COND))
+                && i.body().is_some_and(|then| calls.within(&then).len() == 1)
+        });
+        first_failing(&[(
+            calls.len() == 1 && in_arm,
+            "the Antigravity arm reads its row through one `agy_detection` call",
+        )])
+    }
+
+    #[test]
+    fn antigravity_row_reads_one_agy_detection() {
+        use crate::source_scan::{flips, open_text, respell_first_callee, Kind, Scan};
+        let scan = Scan::of_fn("health.rs", include_str!("health.rs"), "detect");
+        assert_eq!(agy_detect_arm(&scan), Ok(()));
+        let clause = "the Antigravity arm reads its row through one `agy_detection` call";
+        let open = open_text(&scan);
+        let respelled =
+            respell_first_callee(scan.label(), &open, "agy_detection", "opencode_detection");
+        flips(
+            &agy_detect_arm,
+            &scan,
+            &respelled,
+            "callee respelled",
+            clause,
+        );
+        let swapped = crate::agent::tests::then_else_swapped(&scan, &open, AGY_ID_COND);
+        flips(
+            &agy_detect_arm,
+            &scan,
+            &swapped,
+            "then and else swapped",
+            clause,
+        );
+        let call = scan.calls("agy_detection").expect_one();
+        let arm_cond = scan
+            .nodes()
+            .kind(Kind::If)
+            .iter()
+            .filter(|i| i.at().start <= call.at().start && call.at().end <= i.at().end)
+            .filter_map(|i| i.cond())
+            .find(|c| c.is(AGY_ID_COND))
+            .expect("the arm's condition")
+            .at();
+        flips(
+            &agy_detect_arm,
+            &scan,
+            &spliced(&open, arm_cond, "id == \"codex\""),
+            "arm condition respelled",
+            clause,
         );
     }
 

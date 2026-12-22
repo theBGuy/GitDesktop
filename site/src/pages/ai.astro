@@ -23,14 +23,18 @@ const providers = [
     name: "GitHub Copilot / opencode",
     note: "keyless — opencode's hosted models need no key; opencode 1.x and 2.x (from 2.2.0)",
   },
+  {
+    name: "Google Antigravity",
+    note: "keyless, via your Google account; Windows, agy 1.5.20 or newer",
+  },
 ];
 
 const agentAbilities = [
-  "Delegate a task to a Claude, Codex, Copilot, or opencode agent — in an isolated worktree, so your checkout is never touched",
+  "Delegate a task to a Claude, Codex, Copilot, opencode, or Antigravity agent (Antigravity on Windows) — it starts in a separate worktree on its own branch",
   "Follow every file it reads and edits; expand any edit to its diff inline",
   "Keep the result as a branch, open a local PR from it, or discard it",
   "Best-of-N — fan one task across 2–5 arms, each with its own agent, model & effort, and keep the winner (with an upfront cost estimate)",
-  "Sandbox writes in a Docker/Podman container, and add per-repo tools (e.g. Playwright) via a committed agent Dockerfile",
+  "Sandbox writes in a Docker/Podman container (every agent but Antigravity), and add per-repo tools (e.g. Playwright) via a committed agent Dockerfile",
   "An integrated terminal in every session — a real shell in the worktree or inside the container",
   "Research (Brainstorm & Deep research, web-enabled, cited) upstream of Plan; Plan drafts an agent-ready issue; Implement hands it to a write-capable session",
   "Sessions organized into Active & Kept tabs, searchable, with a completion alert — drive each turn with slash commands, skills, and @file mentions",
@@ -111,10 +115,12 @@ const agentAbilities = [
         <div class="min-w-0">
           <h3 class="text-ink">Agentic, and read-only.</h3>
           <p class="mt-2 max-w-[48ch] text-sm leading-relaxed text-muted">
-            Pull the full diff past the prompt budget, read any file at any ref, search
-            the repo, and run history — end to end read-only. Works with CLI agent
-            models (over a read-only MCP server) and with API models through a native
-            tool loop that needs no workspace, so it starts instantly.
+            In a review you start from the panel, pull the diff file by file past what the
+            prompt budget holds, read any file at any ref,
+            search the repo, and run history — end to end read-only. Works with Claude,
+            Copilot and opencode CLI models (over a read-only MCP server) and with API
+            models through a native tool loop with no workspace to prepare.
+            Codex and Antigravity reviews reach less.
           </p>
         </div>
         <div class="min-w-0">
@@ -207,8 +213,9 @@ const agentAbilities = [
         <p class="mt-4 max-w-[52ch] leading-relaxed text-muted">
           It also hands a connected agent GitDesktop's own generation recipes (the fully
           assembled commit-message, PR-description, and branch-name prompts) as tools and
-          as MCP prompts. And you can bring your own MCP servers into a session, or browse
-          the official registry to add new ones.
+          as MCP prompts. And you can bring your own MCP servers into a session (Codex in
+          container sessions only, not Antigravity), or browse the official registry to
+          add new ones.
         </p>
       </div>
 

@@ -6,6 +6,7 @@ import {
   CopyIcon,
   PencilSimpleIcon,
   TrashIcon,
+  WarningIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -61,6 +62,7 @@ import {
   isPartialReview,
   type PersistedReview,
   partialReviewReason,
+  reviewNotices,
   reviewPostedAt,
   reviewText,
 } from "@/lib/pulls/reviews-history";
@@ -99,6 +101,37 @@ function promptClosed(before: number): Promise<void> {
       setTimeout(resolve, 0);
     });
   });
+}
+
+/**
+ * A review's warning sentences (steps the run skipped or was refused), one row per
+ * distinct sentence, rendered as received. Shared by the live panel, the history
+ * rows and the automated commit-review viewer. A review posted from the panel never
+ * carries them; an automated review's comment discloses them on one line. In a
+ * history row it sits outside the row's scrolling box, so it stays in view while
+ * that text scrolls.
+ */
+export function ReviewNotices({
+  notices,
+  className,
+}: {
+  notices: readonly string[];
+  className?: string;
+}) {
+  if (notices.length === 0) return null;
+  return (
+    <div className={cn("space-y-1", className)}>
+      {[...new Set(notices)].map((notice) => (
+        <p
+          key={notice}
+          className="flex items-start gap-1.5 text-xs text-warning"
+        >
+          <WarningIcon className="mt-0.5 size-3.5 shrink-0" />
+          <span>{notice}</span>
+        </p>
+      ))}
+    </div>
+  );
 }
 
 /**
@@ -731,6 +764,10 @@ export function ReviewHistory({
                       </div>
                     ) : (
                       <>
+                        <ReviewNotices
+                          notices={reviewNotices(r)}
+                          className="mb-1"
+                        />
                         {/* Capped + self-scrolling: an expanded review is arbitrarily long,
                             and this disclosure sits in the panel's header, which shares
                             the panel's height with the review output. A short pane

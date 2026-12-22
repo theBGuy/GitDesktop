@@ -10,6 +10,7 @@ import {
   type ReviewEvent,
   runAgentSession,
 } from "@/lib/ai/agent";
+import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { gitListTracked, readRepoInstructions } from "@/lib/git/api";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
@@ -29,6 +30,10 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/features/plan/persistence", () => ({
   loadPersistedPlans: vi.fn(async () => []),
   savePersistedPlans: vi.fn(async () => undefined),
+}));
+vi.mock("@/lib/ai/sandbox", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/sandbox")>()),
+  cleanupHostAgentHome: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/notifications/emit", () => ({ emitNotification: vi.fn() }));
 vi.mock("@/features/sessions/watching", () => ({
@@ -584,6 +589,42 @@ describe("plan store: notices and the stored conversation id", () => {
   );
 });
 
+describe("plan store: links to local files", () => {
+  const LINK = "[`src/a.ts`](file:///C:/Users/me/repo/src/a.ts#L5)";
+  const MD = `Title: Fix ${LINK}\n\n## Goal\n\nChange ${LINK}.`;
+
+  it.each([
+    ["plain", MD],
+    ["wrapped in a fence", `\`\`\`markdown\n${MD}\n\`\`\``],
+  ])("never reach the draft (%s answer)", async (_how, text) => {
+    usePlanStore.setState({ runs: [plan("a")] });
+    const run = await startTurn("a");
+    run.emit({ kind: "done", text, costUsd: null, isError: false });
+    await run.finish();
+    expect(find("a")?.draft).toMatchObject({
+      title: "Fix `src/a.ts`:5",
+      body: "## Goal\n\nChange `src/a.ts`:5.",
+    });
+  });
+
+  it("never reach the stored text, streamed or left by a killed run", async () => {
+    usePlanStore.setState({ runs: [plan("a"), plan("b")] });
+    const a = await startTurn("a");
+    a.emit({ kind: "delta", text: `Change ${LINK}.` });
+    expect(find("a")?.text).toBe("Change `src/a.ts`:5.");
+    await a.finish();
+    const b = await startTurn("b");
+    b.emit({
+      kind: "error",
+      message: "timed out",
+      partialText: `Change ${LINK}.`,
+      timedOut: true,
+    });
+    await b.finish();
+    expect(find("b")?.text).toBe("Change `src/a.ts`:5.");
+  });
+});
+
 describe("plan store: every Stop and Dismiss cancels its own turn's run id", () => {
   const cancelCalls = () => vi.mocked(cancelAgentSession).mock.calls;
 
@@ -626,5 +667,56 @@ describe("plan store: every Stop and Dismiss cancels its own turn's run id", () 
     expect(runs[1].args.sessionId).toBe(find("a")?.sessionId);
     runs[1].settle();
     await flush();
+  });
+});
+
+describe("plan store: Antigravity's session folder", () => {
+  const cleanups = () => vi.mocked(cleanupHostAgentHome).mock.calls;
+  const agy = (id: string): PlanRun => ({ ...plan(id), agent: "antigravity" });
+
+  beforeEach(() => vi.mocked(cleanupHostAgentHome).mockClear());
+
+  it("remove cleans the run's folder under its session id", () => {
+    usePlanStore.setState({ runs: [agy("a")] });
+    usePlanStore.getState().remove("a");
+    expect(cleanups()).toEqual([["sid-a"]]);
+  });
+
+  it("restart cleans under the id the run had before", async () => {
+    usePlanStore.setState({ runs: [agy("a")] });
+    usePlanStore.getState().restart("a");
+    expect(cleanups()).toEqual([["sid-a"]]);
+    expect(find("a")?.sessionId).not.toBe("sid-a");
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    runs[0].settle();
+    await flush();
+  });
+
+  it("a removal mid-turn sends the cleanup once, after the cancel, while the turn still runs", async () => {
+    usePlanStore.setState({ runs: [agy("a")] });
+    const turn = await startTurn("a");
+    usePlanStore.getState().remove("a");
+    expect(cleanups()).toEqual([["sid-a"]]);
+    const [cancelled] = vi.mocked(cancelAgentSession).mock.invocationCallOrder;
+    const [cleaned] = vi.mocked(cleanupHostAgentHome).mock.invocationCallOrder;
+    expect(cancelled).toBeLessThan(cleaned);
+    await turn.settleStale();
+    expect(cleanups()).toEqual([["sid-a"]]);
+    expect(find("a")).toBeUndefined();
+  });
+
+  it("a Claude run calls nothing", async () => {
+    usePlanStore.setState({
+      runs: [
+        { ...plan("a"), agent: "claude" },
+        { ...plan("b"), agent: "claude" },
+      ],
+    });
+    usePlanStore.getState().restart("a");
+    usePlanStore.getState().remove("b");
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    runs[0].settle();
+    await flush();
+    expect(cleanups()).toEqual([]);
   });
 });

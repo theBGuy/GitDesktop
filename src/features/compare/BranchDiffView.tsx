@@ -68,12 +68,17 @@ function useListLeaveRescue(listShown: boolean) {
 export function BranchDiffView({
   repoPath,
   base,
+  baseRev = base,
   compare,
   filterSurface,
   revealInScrollHost = false,
 }: {
   repoPath: string;
+  /** The base as the view shows it. */
   base: string;
+  /** The rev the reads take, when it is not `base` itself: a host whose base
+   *  is a commit id passes it pinned by `commitRev`. */
+  baseRev?: string;
   compare: string;
   /** The host pane whose file-filter text this view shares. */
   filterSurface: FileFilterSurface;
@@ -81,7 +86,7 @@ export function BranchDiffView({
    *  this view inside a scrolling detail column. */
   revealInScrollHost?: boolean;
 }) {
-  const files = useBranchDiffFiles(repoPath, base, compare);
+  const files = useBranchDiffFiles(repoPath, baseRev, compare);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   // Reset the manual selection when the comparison changes — a render-time
   // state adjustment, not an effect.
@@ -138,7 +143,7 @@ export function BranchDiffView({
   // query's own placeholder flag proves both revs belong to this (base, compare);
   // the converse — a stale DIFF paired with fresh revs — is DiffContent's refusal
   // via `dataIsPlaceholder`.
-  const mergeBase = useMergeBase(repoPath, base, compare);
+  const mergeBase = useMergeBase(repoPath, baseRev, compare);
   const sides =
     mergeBase.data !== undefined && !mergeBase.isPlaceholderData
       ? mergeBase.data
@@ -386,7 +391,7 @@ export function BranchDiffView({
               view.kind === "file" ? (
                 <BranchFileDiffSlot
                   repoPath={repoPath}
-                  base={base}
+                  baseRev={baseRev}
                   compare={compare}
                   path={view.file}
                   enabled={diffEnabledFor(view.file)}
@@ -408,7 +413,7 @@ export function BranchDiffView({
 /** One file's diff in the comparison's pane slot, on its own read. */
 function BranchFileDiffSlot({
   repoPath,
-  base,
+  baseRev,
   compare,
   path,
   enabled,
@@ -417,7 +422,7 @@ function BranchFileDiffSlot({
   revealInScrollHost,
 }: {
   repoPath: string;
-  base: string;
+  baseRev: string;
   compare: string;
   path: string;
   enabled: boolean;
@@ -427,7 +432,7 @@ function BranchFileDiffSlot({
   reportRead: (read: SlotRead) => void;
   revealInScrollHost: boolean;
 }) {
-  const diff = useBranchFileDiff(repoPath, base, compare, path, enabled);
+  const diff = useBranchFileDiff(repoPath, baseRev, compare, path, enabled);
   useSlotRead(reportRead, diff);
   return (
     <DiffSurface

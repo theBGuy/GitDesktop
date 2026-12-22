@@ -65,7 +65,6 @@ import {
 import { isAppError } from "@/lib/tauri/invoke";
 import { toastError } from "@/lib/toast";
 import { useContainerWidth } from "@/lib/use-container-width";
-import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
 import { conflictPathRefusal, PANE_SCROLL_KEYS } from "./conflict-banner-state";
@@ -233,7 +232,6 @@ export function ConflictResolveView({
   // start() still before its stream reads it after every await and stops: its
   // view is gone (unmount) or hidden, and a show restarts it fresh.
   const interruptedRef = useRef(false);
-  const textRef = useLatestRef(text);
   // Accept's live re-read runs before `resolve.isPending` turns on, so it holds
   // the action bar itself: the ref refuses a second press inside the same
   // frame, the state disables Skip/Discard/Regenerate and Escape for the read.
@@ -378,13 +376,18 @@ export function ConflictResolveView({
       globalInstructions: settings.data?.globalInstructions ?? "",
     });
     setPhase("streaming");
-    const completed = await run(reviewAi, { system, prompt, repoPath });
+    const answer = await run(reviewAi, {
+      system,
+      prompt,
+      repoPath,
+      verbatim: true,
+    });
     if (gen !== genRef.current) return;
     runningRef.current = false;
     // A failed or cancelled run leaves a partial (or provider-error) buffer behind;
     // proposing a "resolution" from it would corrupt the file. The hook already
     // toasted a failure (cancels stay silent by design) — just let the user retry.
-    if (!completed) {
+    if (answer === null) {
       setPhase("idle");
       return;
     }
@@ -392,7 +395,7 @@ export function ConflictResolveView({
     // The diff's own reference side decides the trailing newline; a modify/delete
     // with no OURS falls back to the surviving file on disk.
     const merged = withReferenceTrailingNewline(
-      extractResolvedContent(textRef.current),
+      extractResolvedContent(answer),
       resolved.ours ?? resolved.working,
     );
     if (!merged.trim()) {

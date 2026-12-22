@@ -61,9 +61,11 @@ pub(crate) async fn head_is_unborn(repo_path: &str) -> AppResult<bool> {
 /// Anything that names no local branch (a remote-tracking ref, sha, rev expression)
 /// passes through, as does a failed read, leaving each command's own error to surface.
 /// An input already spelled as a full ref (`refs/...`) is returned untouched, so a
-/// branch literally named `refs/heads/x` can never capture it. Callers validate `name`
-/// first. Not for inputs that may legitimately be TAGS: a tag sharing a branch's name
-/// would lose to the branch.
+/// branch literally named `refs/heads/x` can never capture it. A caller holding a FULL
+/// commit id passes `<id>^{commit}`, always that commit: no ref name can hold a `^`, and
+/// git reads a full id before any ref.
+/// Callers validate `name` first. Not for inputs that may legitimately be TAGS: a tag
+/// sharing a branch's name would lose to the branch.
 pub(crate) async fn branch_first_rev(repo_path: &str, name: &str) -> String {
     if name.starts_with("refs/") {
         return name.to_string();
@@ -363,6 +365,163 @@ mod tests {
                 "refs/heads/plain"
             ]
         );
+    }
+
+    /// A repository holding the seed commit and a second commit on top of it, HEAD on
+    /// the second: the dir guard, the repo path and both ids.
+    async fn seed_and_moved(tag: &str) -> (tempfile::TempDir, String, String, String) {
+        let (base, base_dir) = temp_base(tag);
+        let repo = base_dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "a.txt").await;
+        let id = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("a.txt"), "moved\n").unwrap();
+        run(&repo_s, &["commit", "-qam", "moved"]).await;
+        let moved = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        assert_ne!(id, moved);
+        (base, repo_s, id, moved)
+    }
+
+    /// Branches named exactly with a full id, the seed commit's and one of its width
+    /// that names no object, pointing elsewhere. The read answers as git resolves the
+    /// name alone (the bare name, which git reads as an object id), and the branch's
+    /// full ref once a same-named tag makes it ambiguous.
+    #[tokio::test]
+    async fn full_id_branch_names_read_branch_first() {
+        let (_g, repo, id, elsewhere) = seed_and_moved("full-id-names").await;
+        let last = if id.ends_with('0') { "1" } else { "0" };
+        let absent = format!("{}{last}", &id[..id.len() - 1]);
+        let held = run_git_raw(
+            Some(&repo),
+            &["cat-file", "-e", &absent],
+            crate::git::runner::TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_ne!(held.code, 0, "fixture sanity: no object is named {absent}");
+        for name in [&id, &absent] {
+            run(
+                &repo,
+                &["update-ref", &format!("refs/heads/{name}"), &elsewhere],
+            )
+            .await;
+        }
+
+        for name in [&id, &absent] {
+            assert_eq!(&super::branch_first_rev(&repo, name).await, name);
+        }
+
+        for name in [&id, &absent] {
+            run(&repo, &["update-ref", &format!("refs/tags/{name}"), &id]).await;
+        }
+        for name in [&id, &absent] {
+            let rev = super::branch_first_rev(&repo, name).await;
+            assert_eq!(rev, format!("refs/heads/{name}"));
+            assert_eq!(run(&repo, &["rev-parse", &rev]).await.trim(), elsewhere);
+        }
+    }
+
+    /// Merging the branch named with HEAD's own full id, which a same-named tag
+    /// shadows, merges the BRANCH: the bare id would read HEAD's commit, already merged.
+    #[tokio::test]
+    async fn merge_takes_a_full_id_named_branch_shadowed_by_a_tag() {
+        let (g, repo, id, side) = seed_and_moved("full-id-merge").await;
+        run(&repo, &["reset", "-q", "--hard", &id]).await;
+        run(&repo, &["update-ref", &format!("refs/heads/{id}"), &side]).await;
+        run(&repo, &["update-ref", &format!("refs/tags/{id}"), &id]).await;
+
+        let state = crate::state::AppState::default();
+        crate::git::ops::git_merge_core(
+            &state,
+            repo.clone(),
+            id.clone(),
+            false,
+            false,
+            "none".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&repo, &["rev-parse", "HEAD"]).await.trim(), side);
+        let merged = std::fs::read_to_string(g.path().join("repo").join("a.txt")).unwrap();
+        assert_eq!(merged.replace('\r', ""), "moved\n");
+    }
+
+    /// In a repository of `format`, branches named with its own-width full id and with
+    /// a name of the other format's width (a ref name there) keep the bare name while
+    /// alone and are taken by their full refs once tags share the names. The id spelled
+    /// `<id>^{commit}` passes through as the commit in both states.
+    async fn full_width_names_follow_the_format(format: &str, other_width: usize) {
+        let (_base, base_dir) = temp_base(&format!("branch-first-rev-{format}"));
+        let repo = base_dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        let object_format = format!("--object-format={format}");
+        run(
+            &repo_s,
+            &[
+                "-c",
+                "init.defaultRefFormat=files",
+                "init",
+                "-q",
+                &object_format,
+            ],
+        )
+        .await;
+        run(&repo_s, &["config", "user.email", "t@t.local"]).await;
+        run(&repo_s, &["config", "user.name", "T"]).await;
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        run(&repo_s, &["add", "-A"]).await;
+        run(&repo_s, &["commit", "-qm", "seed"]).await;
+        let id = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("a.txt"), "moved\n").unwrap();
+        run(&repo_s, &["commit", "-qam", "moved"]).await;
+        let elsewhere = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let other = "0123456789abcdef".repeat(4)[..other_width].to_string();
+        let pinned = format!("{id}^{{commit}}");
+        for name in [&id, &other] {
+            let full = format!("refs/heads/{name}");
+            run(&repo_s, &["update-ref", &full, &elsewhere]).await;
+        }
+        for name in [&id, &other] {
+            let rev = super::branch_first_rev(&repo_s, name).await;
+            assert_eq!(&rev, name, "{format}");
+        }
+        assert_eq!(super::branch_first_rev(&repo_s, &pinned).await, pinned);
+        assert_eq!(run(&repo_s, &["rev-parse", &pinned]).await.trim(), id);
+
+        for (name, at) in [(&id, &elsewhere), (&other, &id)] {
+            run(&repo_s, &["update-ref", &format!("refs/tags/{name}"), at]).await;
+        }
+        for name in [&id, &other] {
+            let rev = super::branch_first_rev(&repo_s, name).await;
+            assert_eq!(rev, format!("refs/heads/{name}"), "{format}");
+            assert_eq!(run(&repo_s, &["rev-parse", &rev]).await.trim(), elsewhere);
+        }
+        assert_eq!(super::branch_first_rev(&repo_s, &pinned).await, pinned);
+        assert_eq!(run(&repo_s, &["rev-parse", &pinned]).await.trim(), id);
+    }
+
+    #[tokio::test]
+    async fn full_ids_read_by_format_in_a_sha1_repo() {
+        full_width_names_follow_the_format("sha1", 64).await;
+    }
+
+    #[tokio::test]
+    async fn full_ids_read_by_format_in_a_sha256_repo() {
+        full_width_names_follow_the_format("sha256", 40).await;
     }
 
     #[test]

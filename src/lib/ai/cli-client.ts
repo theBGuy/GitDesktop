@@ -6,6 +6,7 @@ import {
   type ReviewEvent,
   runAgentReview,
 } from "./agent";
+import { VERSION_GATED } from "./agent-capabilities";
 import { PROVIDER_LABELS } from "./providers";
 import { terminalErrorMessage } from "./terminal-error";
 import type { AiClient, AiSettings, AiStreamRequest } from "./types";
@@ -17,6 +18,7 @@ export const LOGIN_COMMAND = {
   codex: "codex login",
   copilot: "copilot login",
   opencode: "opencode auth login",
+  antigravity: "agy login",
 } as const;
 
 /**
@@ -88,6 +90,8 @@ export function createCliClient(settings: AiSettings): AiClient {
         repoPath: req.repoPath,
         repoAware: false,
         mcpSelf: false,
+        // The draft field appends what it gets, so narration must never reach it.
+        wholeAnswer: true,
         reviewId,
         onEvent: push,
       })
@@ -181,16 +185,25 @@ export function createCliClient(settings: AiSettings): AiClient {
         }
         const label = PROVIDER_LABELS[settings.provider];
         const info = await detectAgentCli(kind, settings.cliPath);
+        // A CLI GitDesktop won't run fails every request whatever its sign-in
+        // state, found or not; the backend's sentence goes out as sent
+        // (presence test only), ahead of any install steer.
+        if (info.unsupported?.trim()) {
+          return { ok: false, message: info.unsupported } as const;
+        }
         if (!info.found) {
           return {
             ok: false,
             message: `${label} CLI not found — install it or set its path in Settings.`,
           } as const;
         }
-        // A binary GitDesktop won't run fails every request whatever its sign-in
-        // state; the backend's sentence goes out as sent (presence test only).
-        if (info.unsupported?.trim()) {
-          return { ok: false, message: info.unsupported } as const;
+        // The backend refuses every run of a version-gated CLI whose version it
+        // could not read, so a found binary alone does not pass.
+        if (VERSION_GATED[kind] && !info.version?.trim()) {
+          return {
+            ok: false,
+            message: `GitDesktop could not read the ${label} CLI's version. Check its path in Settings, then try again.`,
+          } as const;
         }
         if (info.authed === "notAuthed") {
           return {

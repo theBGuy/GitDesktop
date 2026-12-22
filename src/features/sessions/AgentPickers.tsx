@@ -99,6 +99,7 @@ export const AGENT_LABELS: Record<AgentKind, string> = {
   codex: "Codex",
   copilot: "Copilot",
   opencode: "opencode",
+  antigravity: "Antigravity",
 };
 
 /** The warning shown when a container session's agent isn't baked into the image.
@@ -107,11 +108,24 @@ export function imageMissingAgentText(agent: AgentKind): string {
   return `The agent image wasn't built with ${AGENT_LABELS[agent]} — add it under Settings → AI and rebuild.`;
 }
 
+/** Floor fits the "Default model" placeholder; the class's max width caps the box. */
+export const MODEL_INPUT_SIZE_MIN = 14;
+export const MODEL_INPUT_SIZE_MAX = 40;
+
+/** The model input's `size`: the value's length plus one for the caret, clamped. */
+export function modelInputSize(value: string): number {
+  return Math.min(
+    MODEL_INPUT_SIZE_MAX,
+    Math.max(MODEL_INPUT_SIZE_MIN, value.length + 1),
+  );
+}
+
 /** The model for a run: the agent's models are searchable — its live catalog
- *  where the CLI can list one (opencode, Codex, Copilot), else that CLI's static
- *  suggestions — and any other id typed here reaches the CLI verbatim (custom
- *  providers publish ids no static list can carry). `""` is the account default
- *  and shows the placeholder. */
+ *  where the CLI can list one (opencode, Codex, Copilot, Antigravity), else
+ *  that CLI's static suggestions — and any other id typed here reaches the CLI
+ *  verbatim (custom providers publish ids no static list can carry), except
+ *  that Antigravity refuses one starting with "-" or holding whitespace or
+ *  control characters. `""` is the account default and shows the placeholder. */
 export function ModelPicker({
   value,
   onChange,
@@ -161,11 +175,13 @@ export function ModelPicker({
       <ComboboxInput
         aria-label="Agent model"
         placeholder="Default model"
-        // Long ids outrun the capped width with the caret hiding the tail, and
-        // an input has no truncation tooltip of its own.
+        // Sized by `size`, not `field-sizing` (absent from some shipped webviews),
+        // so an id's distinguishing tail shows at rest. Ids past the cap still
+        // clip, and an input has no truncation tooltip of its own.
+        size={modelInputSize(value)}
         title={value || undefined}
         className={cn(
-          "h-7 w-auto max-w-44 min-w-28 border-transparent text-muted-foreground hover:bg-muted dark:bg-transparent",
+          "h-7 w-auto max-w-64 min-w-28 border-transparent text-muted-foreground hover:bg-muted dark:bg-transparent",
           className,
         )}
         onFocus={() => setWanted(true)}
@@ -839,12 +855,13 @@ const AGENT_PICKER_ITEMS: Record<AgentKind, string> = {
   codex: "Codex",
   copilot: "GitHub Copilot",
   opencode: "opencode",
+  antigravity: "Antigravity",
 };
 
-/** Picks the CLI for a NEW session (fixed once it starts). Every agent runs either
- *  way — host (worktree-confined; Codex adds its own OS-enforced sandbox) or
- *  container, provided that agent is baked into the image. Only Codex's MCP support
- *  is container-only. Reused by the plan composer and the best-of-N arm editor. */
+/** Picks the CLI for a NEW session (fixed once it starts). On the host only Codex's
+ *  commands are confined (its OS sandbox); a container confines any agent baked into
+ *  the image, except Antigravity, which runs on the host only. MCP support varies per
+ *  agent (`mcpSupportedFor`). Reused by the plan composer and the best-of-N arm editor. */
 export function AgentPicker({
   value,
   onChange,

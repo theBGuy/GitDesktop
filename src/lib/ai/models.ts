@@ -230,6 +230,8 @@ async function fetchProviderModels(
       return await listAgentModels("copilot", settings.cliPath);
     case "opencode-cli":
       return await listAgentModels("opencode", settings.cliPath);
+    case "antigravity-cli":
+      return await listAgentModels("antigravity", settings.cliPath);
   }
 }
 

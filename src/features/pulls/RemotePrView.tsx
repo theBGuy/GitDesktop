@@ -107,6 +107,7 @@ import { useFindScope } from "@/features/find/use-find-scope";
 import { AssigneesPopover } from "@/features/issues/IssueMetaPickers";
 import { JiraRefRow } from "@/features/issues/JiraRefRow";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
+import { reachedForgeReadLimit } from "@/lib/ai/forge-diff-limit";
 import {
   aiExcludePatterns,
   filterDiffByAiIgnore,
@@ -174,6 +175,7 @@ import {
   sectionIsBinary,
   splitUnifiedDiff,
 } from "@/lib/git/diff-split";
+import { forgeFileRows } from "@/lib/git/forge-file-rows";
 import { useForgeGhHost } from "@/lib/git/host";
 import {
   forgeFeatureReady,
@@ -385,6 +387,7 @@ import {
   type SuggestionApply,
   ThreadReplyHoldContext,
 } from "./ReviewThreads";
+import { remoteReviewDiff } from "./review-diff";
 import {
   StackOffer,
   type StackOfferHandle,
@@ -4239,18 +4242,16 @@ export function RemotePrView({
             .then(prDiffText),
           aiExcludePatterns(repoPath, settings.aiIgnorePatterns),
         ]);
-        // The Files tab's own binary verdict, read from the diff just awaited.
-        const bins = binaryRowPaths(prForGen.files, splitUnifiedDiff(text));
-        const files = prForGen.files.map((f) => ({
-          path: f.path,
-          added: f.additions,
-          deleted: f.deletions,
-          isBinary: bins.has(f.path),
-        }));
-        // A forge-supplied diff arrives whole, so it is filtered client-side.
-        // NEVER write the result back into the query cache: the same string
-        // feeds the Files tab, the review threads and the AI review panel, all
-        // of which want the full diff.
+        // The rows the review panel builds, read from the diff just awaited.
+        const files = forgeFileRows(
+          text,
+          prForGen.files,
+          prForGen.filesUnknown,
+        );
+        // A forge diff arrives unfiltered and may be cut at the read limit, so
+        // it is filtered here and its flag read from the raw text. NEVER write
+        // the result back into the query cache: the Files tab, the review
+        // threads and the AI review panel read the same string unfiltered.
         const hidden = await filterDiffByAiIgnore({
           repoPath,
           text,
@@ -4259,7 +4260,7 @@ export function RemotePrView({
         });
         return {
           text: hidden.text,
-          truncated: false,
+          truncated: reachedForgeReadLimit(text),
           files: hidden.files,
           excludedFiles: hidden.excludedFiles,
           unreadableFiles: unreadableNameCount(hidden),
@@ -5287,31 +5288,10 @@ export function RemotePrView({
             lens,
             // Provider-aware review copy (MR/merge-request noun, markdown flavor).
             provider: provider ?? undefined,
-            // The forge-reported head: tools read the tree here and the saved
-            // review records it, and GitHub's capped commits list can end short.
-            headSha: prHeadSha(pr),
-            // Reuse the diff already cached by usePrDiff (mounted above) instead of
-            // re-fetching it — PR diffs are among the slowest loads in the app.
-            loadDiff: () =>
-              queryClient
-                .ensureQueryData(
-                  prDiffOptions(repoPath, shownNumber, lens, prDiffTarget(pr)),
-                )
-                .then(prDiffText)
-                .then((text) => {
-                  // The Files tab's own binary verdict, read from this diff.
-                  const bins = binaryRowPaths(pr.files, splitUnifiedDiff(text));
-                  return {
-                    text,
-                    truncated: false,
-                    files: pr.files.map((f) => ({
-                      path: f.path,
-                      added: f.additions,
-                      deleted: f.deletions,
-                      isBinary: bins.has(f.path),
-                    })),
-                  };
-                }),
+            // Read at the commit the run read; a proven entry usePrDiff cached
+            // for that exact target is reused.
+            loadDiff: (at, signal) =>
+              remoteReviewDiff(repoPath, shownNumber, lens, pr, at, signal),
           }}
           posting={commentPending}
           // The context above is seeded from the rendered PR, so through a switch

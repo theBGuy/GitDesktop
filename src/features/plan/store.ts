@@ -13,11 +13,14 @@ import {
   runAgentSession,
   type TranscriptSegment,
 } from "@/lib/ai/agent";
+import { HOST_HOME_CLEANUP } from "@/lib/ai/agent-capabilities";
+import { withoutLocalFileLinks } from "@/lib/ai/local-file-links";
 import {
   buildPlanPrompt,
   extractPlanDraft,
   validatePlanPaths,
 } from "@/lib/ai/prompt";
+import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { terminalErrorMessage } from "@/lib/ai/terminal-error";
 import { presentError } from "@/lib/error-summary";
 import { gitListTracked, readRepoInstructions } from "@/lib/git/api";
@@ -26,6 +29,15 @@ import { norm } from "@/lib/repo-key";
 import { loadSettings } from "@/lib/settings/api";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { loadPersistedPlans, savePersistedPlans } from "./persistence";
+
+/** Fire-and-forget removal of a run's per-session agent folder (the agents in
+ *  `HOST_HOME_CLEANUP`), logging a failure: it never blocks a removal or restart. */
+function cleanUpHostHome(run: { agent: AgentKind; sessionId: string }) {
+  if (!HOST_HOME_CLEANUP[run.agent]) return;
+  void cleanupHostAgentHome(run.sessionId).catch((e) =>
+    console.error("[plan] session folder cleanup failed", e),
+  );
+}
 
 export interface PlanDraft {
   title: string;
@@ -86,8 +98,9 @@ export interface PlanRun {
   /** The conversation's stable uuid: `--session-id` on turn 1, `--resume` after.
    *  Every turn cancels by its own run id (its `TurnToken`), never this. */
   sessionId: string;
-  /** The CLI's native resume id captured on turn 1 (Codex thread / opencode
-   *  session), so a host conversation resumes the right thread. Unset until then. */
+  /** The CLI's native resume id captured on turn 1 (Codex thread, opencode
+   *  session, Antigravity conversation), so a host conversation resumes the right
+   *  thread. Unset until then. */
   nativeSessionId: string | null;
   /** The original prompt, for the sidebar row + the result header. */
   origin: { goal: string; issueTitle: string | null } | null;
@@ -98,7 +111,7 @@ export interface PlanRun {
    *  result view to offer Restart instead of treating partial output as a draft. */
   stopped: boolean;
   /** The latest streamed plan markdown (replaced each turn — a refine re-outputs
-   *  the full updated plan). */
+   *  the full updated plan), without links to local files; `segments` keep them. */
   text: string;
   /** Transient tool-activity note (e.g. "Reading files…"). */
   status: string;
@@ -326,7 +339,7 @@ export const usePlanStore = create<PlanState>((set, get) => {
             finalText += ev.text;
             const cur = get().runs.find((r) => r.id === id);
             patch(id, {
-              text: finalText,
+              text: withoutLocalFileLinks(finalText),
               segments: appendTranscriptText(cur?.segments ?? [], ev.text),
               status: "",
             });
@@ -376,7 +389,7 @@ export const usePlanStore = create<PlanState>((set, get) => {
               finalText = ev.partialText;
               const cur = get().runs.find((r) => r.id === id);
               patch(id, {
-                text: finalText,
+                text: withoutLocalFileLinks(finalText),
                 segments: ensureTranscriptText(cur?.segments ?? [], finalText),
               });
             }
@@ -396,7 +409,11 @@ export const usePlanStore = create<PlanState>((set, get) => {
       notifyDone(true);
       return;
     }
-    const { title, body } = extractPlanDraft(finalText);
+    const parsed = extractPlanDraft(finalText);
+    // Cleaned after the parse, which unwraps a fence around the whole answer: links
+    // inside a fence are code, and left alone.
+    const title = withoutLocalFileLinks(parsed.title);
+    const body = withoutLocalFileLinks(parsed.body);
     if (!body.trim()) {
       patch(id, {
         generating: false,
@@ -561,6 +578,8 @@ export const usePlanStore = create<PlanState>((set, get) => {
       const run = get().runs.find((r) => r.id === id);
       if (!run || run.generating) return;
       turnOwners.delete(id);
+      // The old conversation's folder goes under the id it ran as, before a new one is minted.
+      cleanUpHostHome(run);
       // Fresh conversation (the stopped one was killed): a new session id so the
       // old turn — if it's still resolving — is detected as stale and bails, then
       // re-run turn 1 from the original seed.
@@ -589,6 +608,7 @@ export const usePlanStore = create<PlanState>((set, get) => {
       const run = get().runs.find((r) => r.id === id);
       const runId = turnOwners.get(id)?.runId;
       if (run?.generating && runId) void cancelAgentSession(runId);
+      if (run) cleanUpHostHome(run);
       turnOwners.delete(id);
       set({
         runs: get().runs.filter((r) => r.id !== id),

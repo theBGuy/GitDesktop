@@ -17,6 +17,12 @@ import { usePlanStore } from "@/features/plan/store";
 import { useResearchStore } from "@/features/research/store";
 import { clampHighlight } from "@/features/shortcuts/palette-highlight";
 import { type AgentKind, defaultAgentKind } from "@/lib/ai/agent";
+import {
+  CONTAINER_BLOCKED_FALLBACK,
+  CONTAINER_BLOCKED_REASON,
+  CONTAINER_CAPABLE,
+  MCP_DISABLED_REASON,
+} from "@/lib/ai/agent-capabilities";
 import { estimateRunCost } from "@/lib/ai/cost";
 import {
   type ContainerStatus,
@@ -163,6 +169,7 @@ function isolationNoteFor({
   status,
   probeFailed,
   agentInImage,
+  agentBlocked,
 }: {
   effective: Isolation;
   global: Isolation;
@@ -176,6 +183,8 @@ function isolationNoteFor({
   probeFailed: boolean;
   /** `agent` is among the agent CLIs the saved image config bakes in. */
   agentInImage: boolean;
+  /** `agent` can't run in a container at all, so no probe or image remedy applies. */
+  agentBlocked: boolean;
 }): IsolationNote | undefined {
   if (effective === "worktree") {
     if (global !== "container") return undefined;
@@ -187,6 +196,11 @@ function isolationNoteFor({
           : "Runs on the host for this session — file writes are confined by convention, not the kernel.",
     };
   }
+  if (agentBlocked)
+    return {
+      tone: "warn",
+      text: CONTAINER_BLOCKED_REASON[agent] ?? CONTAINER_BLOCKED_FALLBACK,
+    };
   // A probe that failed with nothing to show for it. (Once there IS data, a later
   // refetch failing — the recovery poll hitting a blip — shouldn't replace the
   // specific reason Start is blocked with a vaguer one.)
@@ -605,12 +619,22 @@ export function SessionComposer({
   const probe = containerStatus.data;
   const probeFailed = containerStatus.isError;
   // Whether the saved image config bakes in the agent this session would run.
-  const agentInImage =
-    settings.data?.agentImageProviders?.includes(startAgent) ?? false;
+  const imageAgents: readonly AgentKind[] | undefined =
+    settings.data?.agentImageProviders;
+  const agentInImage = imageAgents?.includes(startAgent) ?? false;
   const containerBlocked =
     isContainer &&
     !!probe &&
     (!probe.runtime || !probe.ready || !probe.imagePresent);
+  // A single new session whose agent can't run in a container. Best-of-N is left to
+  // the dialog, which judges each arm's own agent.
+  const agentContainerBlocked =
+    !session &&
+    mode === "single" &&
+    isContainer &&
+    !CONTAINER_CAPABLE[startAgent];
+  // Every hold Send and Enter respect that comes with a stated reason.
+  const sendBlocked = containerBlocked || agentContainerBlocked;
   // Until settings resolve the global isolation is unknown, so the readiness gate
   // hasn't run — but start() reads settings itself and would happily launch a
   // container session. Hold Start for those milliseconds. Deliberately silent:
@@ -624,7 +648,7 @@ export function SessionComposer({
     !running &&
     !creating &&
     draft.trim().length > 0 &&
-    !containerBlocked &&
+    !sendBlocked &&
     !settingsPending &&
     !busy;
   // The one line under the Isolation control — a container-readiness warning or the
@@ -642,16 +666,17 @@ export function SessionComposer({
         status: probe,
         probeFailed,
         agentInImage,
+        agentBlocked: agentContainerBlocked,
       });
   const blockedReason = isolationNote?.text ?? CONTAINER_BLOCKED_TEXT;
   // Send's one stated reason: a container that isn't ready (a problem with a
   // remedy) wins over the busy hold.
   let sendReason: string | null = null;
   if (busy) sendReason = BUSY_HOLD_TEXT;
-  if (containerBlocked) sendReason = blockedReason;
+  if (sendBlocked) sendReason = blockedReason;
   let reasonLineClass = "sr-only";
   if (busy) reasonLineClass = "text-[11px] text-muted-foreground";
-  if (containerBlocked)
+  if (sendBlocked)
     reasonLineClass = "flex items-start gap-1.5 text-[11px] text-foreground";
   // The note's "Set up in Settings…" jump. Opening Settings unmounts
   // RepositoryView (App.tsx renders it behind `view === "repo"`), which would take
@@ -684,13 +709,12 @@ export function SessionComposer({
     [mcpServersForAgent, repoKeys],
   );
   const effectiveMcp = startMcp ?? enabledMcpIds;
-  // MCP runs on host + container for Claude/Copilot/opencode, and on container Codex.
-  // The only unsupported combo is Codex on the host, so that's the one hint we show.
+  // Where `mcpSupportedFor` refuses the agent and isolation, the section shows the
+  // agent's stated reason in place of its servers, or nothing when it has none.
   const mcpUsable = mcpSupportedFor(startAgent, isContainer);
-  const mcpDisabledReason =
-    !mcpUsable && startAgent === "codex"
-      ? "Codex runs MCP in container sessions — switch Isolation to Container above"
-      : undefined;
+  const mcpDisabledReason = mcpUsable
+    ? undefined
+    : MCP_DISABLED_REASON[startAgent];
   // For an ACTIVE session the agent + isolation are fixed, so gate on the session's
   // own values and let the user re-pick servers (applies from the next turn).
   const sessionMcpUsable = session
@@ -705,7 +729,7 @@ export function SessionComposer({
   );
   // The MCP config handed to the Options popover, resolved per session/mode: an
   // active session re-picks from its own usable servers; a new session (single OR
-  // best-of-N) opts in (or shows the Codex-on-host hint). For best-of-N the one
+  // best-of-N) opts in (or shows the agent's reason it can't). For best-of-N the one
   // selection is SHARED — passed to every arm and filtered per-arm by agent. The
   // servers/hint follow the composer's seed agent. undefined → no MCP section.
   const composerMcp = session
@@ -820,7 +844,7 @@ export function SessionComposer({
     // Container isolation that isn't ready — or settings that haven't resolved, so
     // readiness was never checked: Enter must respect the same gates the Send
     // button does (the composer's warn line explains the first one).
-    if (containerBlocked || settingsPending) return;
+    if (sendBlocked || settingsPending) return;
     // Best-of-N mode: the primary action opens the arm/cost dialog instead of
     // starting one session (the dialog runs the fan-out).
     if (!session && mode === "ensemble") {
@@ -867,6 +891,8 @@ export function SessionComposer({
       ? effectiveMcp.filter((id) => mcpServersForAgent.some((s) => s.id === id))
       : undefined;
     startedRef.current = true;
+    const typed = draft;
+    const typedIn = repoPath;
     void startEnsemble(
       repoPath,
       pendingEnsemble,
@@ -875,7 +901,9 @@ export function SessionComposer({
       // Every arm runs the same way — arms differ by agent/model/effort only.
       startIsolation ?? undefined,
     ).then((ids) => {
-      if (ids.length === 0) startedRef.current = false;
+      if (ids.length > 0) return;
+      startedRef.current = false;
+      restoreDraft(typed, typedIn);
     });
     clearDraft();
     setPendingEnsemble("");
@@ -1144,7 +1172,7 @@ export function SessionComposer({
               // the column's flex gap shows no phantom row.
               className={reasonLineClass}
             >
-              {containerBlocked ? (
+              {sendBlocked ? (
                 <>
                   <WarningCircleIcon
                     weight="fill"
@@ -1170,7 +1198,7 @@ export function SessionComposer({
                   ) : null}
                 </>
               ) : null}
-              {!containerBlocked && busy ? (
+              {!sendBlocked && busy ? (
                 <span id={blockedId}>{BUSY_HOLD_TEXT}</span>
               ) : null}
             </p>

@@ -113,6 +113,7 @@ export const DEFAULT_AGENT_IDS = [
   "codex",
   "copilot",
   "opencode",
+  "antigravity",
 ] as const;
 
 /** The agent-session isolation modes offered in Settings. */

@@ -209,6 +209,9 @@ export function SettingsScreen() {
   // Bumped by every confirmed Discard, so a Save can tell one ran during its
   // write.
   const discards = useRef(0);
+  // Re-keys the AI section on every applied Discard, so the per-provider model
+  // and path it remembers from the discarded draft go with it.
+  const [aiSectionKey, setAiSectionKey] = useState(0);
   const secretsDirty = stagedSecrets.length > 0;
   const secrets: McpSecretsHandle = {
     stage: (serverId, writes, liveSecretKeys) =>
@@ -661,6 +664,7 @@ export function SettingsScreen() {
   function applyDiscard() {
     const fresh = queryClient.getQueryData<AppSettings>(settingsKeys.settings);
     discards.current += 1;
+    setAiSectionKey((k) => k + 1);
     commitStaged([]);
     mcpBaseline.current = fresh?.mcpServers ?? null;
     if (fresh) form.reset(toDraft(fresh), { keepDefaultValues: true });
@@ -819,7 +823,11 @@ export function SettingsScreen() {
               {activePanel === "appearance" && <AppearanceSection />}
               {activePanel === "ai" && (
                 <>
-                  <AiProviderSection form={form} seeded={formSeeded} />
+                  <AiProviderSection
+                    key={aiSectionKey}
+                    form={form}
+                    seeded={formSeeded}
+                  />
                   <InstructionsSection form={form} />
                 </>
               )}

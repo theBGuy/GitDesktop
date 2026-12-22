@@ -48,7 +48,7 @@ export function useGenerateScript(repoPath: string) {
           ]
             .filter(Boolean)
             .join("\n");
-          return { system, prompt: description };
+          return { system, prompt: description, verbatim: true };
         },
         { onChunk: (buf) => opts.onBody(stripFences(buf)) },
       );
