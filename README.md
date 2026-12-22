@@ -86,7 +86,7 @@ one only when you say so (Settings → Updates). To build from source, see
   security audits that build on earlier rounds and other reviewers' findings.
 - **CI debugging**: turn a failed job's logs into a root cause and a fix.
 - **Coding agents with guardrails**: hand a task to Claude Code, Codex,
-  Copilot, opencode or Google Antigravity (on Windows) in an isolated
+  Copilot, opencode or Google Antigravity (on Windows) in a separate
   worktree (or a container, for every agent but Antigravity), watch every
   edit, and keep the result as a branch or local pull request.
 - **MCP in both directions**: give agent sessions your MCP servers (Codex in

@@ -127,9 +127,9 @@ describe("the PR commit view on a short window", () => {
     client.clear();
   });
 
-  // Control: drop either arm's floor (a `contents` box); red: its classes. The
-  // column scrolls past the arm's floor, so the centered placeholder never
-  // shrinks under the header and paints over it.
+  // Control: give either arm a `contents` box in place of its floor; red: the class
+  // assertion. The column scrolls past the arm's floor, so the centered placeholder
+  // never shrinks under the header and paints over it.
   it.each([
     ["error", "Could not load this commit's changes"],
     ["offline", offlinePendingMessage("this commit's changes")],

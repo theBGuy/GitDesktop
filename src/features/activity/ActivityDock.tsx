@@ -257,13 +257,14 @@ function ActivityBell({ variant }: { variant: "header" | "strip" }) {
             {unread > 99 ? "99+" : unread}
           </span>
         )}
-        {/* Outlined, never the mint fill, so it can't read as unread; the
-            trigger's label already says "N finished", so it stays hidden. */}
+        {/* Outlined, never the mint fill, so it can't read as unread. The
+            trigger's label already says "N finished", so it stays hidden from
+            assistive tech, and a narrow repo header can drop it. */}
         {finished > 0 && (
           <span
             data-finished-chip
             aria-hidden="true"
-            className="inline-flex min-w-4 items-center gap-0.5 rounded-full border border-border px-1 text-center text-[10px] font-semibold text-muted-foreground leading-4 tabular-nums"
+            className="inline-flex min-w-4 items-center gap-0.5 rounded-full border border-border px-1 text-center text-[10px] font-semibold text-muted-foreground leading-4 tabular-nums @max-5xl/repo-header:hidden"
           >
             <CheckIcon className="size-2.5" weight="bold" aria-hidden />
             {finished > 99 ? "99+" : finished}

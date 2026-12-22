@@ -54,6 +54,12 @@ export const CONFLICT_HOSTED_BODY_CLASS =
  *  with no break opportunity would overflow a narrow pane. */
 export const CONFLICT_BRANCH_CLASS = "font-mono wrap-anywhere";
 
+/** A branch name in the pull request header above a conflict view. That header
+ *  sits outside the view's scroller, so an unbounded name would take the
+ *  editor's height. */
+export const TAKEOVER_BRANCH_CLASS =
+  "line-clamp-2 min-w-0 font-mono wrap-anywhere";
+
 /** Reveals `pane`, then `target`, through every scroller up to the nearest
  *  `[data-conflict-scroll]` ancestor; with no such ancestor, or where nothing
  *  on the way scrolls, nothing moves. */

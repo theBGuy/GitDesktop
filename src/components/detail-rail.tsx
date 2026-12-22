@@ -1,6 +1,8 @@
 import {
+  CaretDownIcon,
   CaretLeftIcon,
   CaretRightIcon,
+  CaretUpIcon,
   FunnelIcon,
   TreeViewIcon,
   XIcon,
@@ -30,6 +32,7 @@ import {
   InputGroupText,
 } from "@/components/ui/input-group";
 import type { DetailRailFilter } from "@/components/use-file-list-filter";
+import { revealElement } from "@/features/find/find-dom";
 import { useFindFromFilter } from "@/features/find/use-find-scope";
 import {
   CLAIM_HOLD_SELECTOR,
@@ -66,12 +69,23 @@ import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
 
 // Below this the surrounding pane can't hold the 288px rail plus a diff wide
-// enough to read, so the rail is forced to its strip whatever the preference.
+// enough to read, so the rail is forced to its strip whatever the preference,
+// and opening it there stacks it above the diff.
 const RAIL_MIN_CONTAINER_PX = 512;
 
 const TREE_TOGGLE_TITLES: Record<FileListViewMode, string> = {
   tree: "Show files as a flat list",
   list: "Group files by directory",
+};
+
+/** The caret points where the list goes: sideways beside the diff, down and up
+ *  where it opens above it. */
+const CARET_GLYPHS: Record<
+  "side" | "stack",
+  { closed: typeof CaretRightIcon; open: typeof CaretRightIcon }
+> = {
+  side: { closed: CaretRightIcon, open: CaretLeftIcon },
+  stack: { closed: CaretDownIcon, open: CaretUpIcon },
 };
 
 /** The nearest popup at or above `el` that does not contain `rail`: a rail
@@ -113,6 +127,18 @@ let fieldHandoff: string | null = null;
 // DetailRailRow. Unknown reads as "wide" so the rail never flashes collapsed.
 const RailWidthContext = createContext<number | null>(null);
 
+/** Whether a row this wide is too narrow for a rail beside the diff. */
+function isNarrowRow(width: number | null): boolean {
+  return width !== null && width < RAIL_MIN_CONTAINER_PX;
+}
+
+// A narrow row's local "list is open", never persisted. The row owns it, so its
+// own layout and the rail's change in one commit. Outside a row it stays closed.
+const RailTransientOpenContext = createContext<{
+  open: boolean;
+  setOpen: Dispatch<SetStateAction<boolean>>;
+}>({ open: false, setOpen: () => undefined });
+
 // The row's slot for its filter rail's "focus the filter"; null outside a row.
 const RailFocusFilterContext = createContext<Dispatch<
   SetStateAction<(() => void) | null>
@@ -124,13 +150,32 @@ function fileNoun(n: number): string {
   return n === 1 ? "1 file" : `${n} files`;
 }
 
+/** The open file's row, else (tree mode) the collapsed folder row hiding it. */
+function openRowSelector(filter: DetailRailFilter | undefined): string | null {
+  const path = filter?.openRowPath;
+  if (path) return `[data-path="${CSS.escape(path)}"]`;
+  const dir = filter?.tree?.openRowDir ?? null;
+  return dir === null ? null : `[data-tree-dir="${CSS.escape(dir)}"]`;
+}
+
 /**
  * The rail + detail row. Measures itself so `DetailRail` can decide whether the
  * pane has room for the file list — the measurement has to live on the row, not
  * the rail, since the rail's own width is the thing being decided.
+ *
+ * Narrow with its list open, the row turns into a column. The rail must be the
+ * row's `<aside>` and come first in DOM order; while stacked, every other child
+ * gets a zero minimum height, or its content would push it past the row.
  */
 export function DetailRailRow({ children }: { children: ReactNode }) {
   const [measureRef, width] = useContainerWidth<HTMLDivElement>();
+  const [open, setOpen] = useState(false);
+  const narrow = isNarrowRow(width);
+  // Guarded state-during-render reset, the idiom of ui/dialog.tsx and
+  // confirm-dialog-host.tsx: the open state must be gone before the row can
+  // narrow again, or the list would come back open.
+  if (!narrow && open) setOpen(false);
+  const stacked = narrow && open;
   // State, not a ref: the row's tab stop follows whether a filter rail is in it.
   const [focusFilter, setFocusFilter] = useState<(() => void) | null>(null);
   const bindings = useEffectiveBindings();
@@ -165,13 +210,22 @@ export function DetailRailRow({ children }: { children: ReactNode }) {
       // Focusable only around a filter rail: a click on plain diff text then
       // leaves focus inside the row, where the shortcut is answered.
       tabIndex={focusFilter ? -1 : undefined}
-      className={cn("flex min-h-0 flex-1", focusFilter && "outline-none")}
+      // Nothing here may change the row's own width: it decides `narrow`, so a
+      // width that moved with the layout would oscillate at the threshold. In a
+      // parent that is itself a row, `min-w-0` stops a long path widening it.
+      className={cn(
+        "flex min-h-0 flex-1",
+        stacked && "min-w-0 flex-col [&>:not(aside)]:min-h-0",
+        focusFilter && "outline-none",
+      )}
       onKeyDown={onKeyDown}
     >
       <RailWidthContext value={width}>
-        <RailFocusFilterContext value={setFocusFilter}>
-          {children}
-        </RailFocusFilterContext>
+        <RailTransientOpenContext value={{ open, setOpen }}>
+          <RailFocusFilterContext value={setFocusFilter}>
+            {children}
+          </RailFocusFilterContext>
+        </RailTransientOpenContext>
       </RailWidthContext>
     </div>
   );
@@ -189,9 +243,10 @@ function FocusFilterClaim({ run }: { run: () => void }) {
 /**
  * The collapsible file-list rail shared by the diff detail views. Two state
  * layers: the persisted `diffFileListCollapsed` preference governs while the
- * row has room, and a narrow row forces the strip — an explicit expand there is
- * local, never written back, and drops when the row regains room. A `filter`
- * puts its field in the strip, outside the caller's role element.
+ * row has room, and a narrow row forces the strip. An explicit expand there is
+ * local, never written back, stacks the list above the diff, and drops when the
+ * row regains room. A `filter` puts its field in the strip, outside the
+ * caller's role element.
  */
 export function DetailRail({
   ariaLabel,
@@ -208,6 +263,9 @@ export function DetailRail({
   children: ReactNode;
 }) {
   const rowWidth = useContext(RailWidthContext);
+  const { open: transientOpen, setOpen: setTransientOpen } = useContext(
+    RailTransientOpenContext,
+  );
   const registerFocusFilter = useContext(RailFocusFilterContext);
   const settings = useSettings();
   // A failed write that restores kills a field claim: no later expand is the
@@ -222,7 +280,6 @@ export function DetailRail({
   });
   const queryClient = useQueryClient();
   const panelActive = usePanelActive();
-  const [transientExpand, setTransientExpand] = useState(false);
   const findFromFilter = useFindFromFilter();
   const railRef = useRef<HTMLElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
@@ -260,14 +317,12 @@ export function DetailRail({
   const toggleMode = useToggleFileListViewMode();
   const treeMode = filter?.tree?.mode;
 
-  const narrow = rowWidth !== null && rowWidth < RAIL_MIN_CONTAINER_PX;
-  // Guarded state-during-render reset — React sanctions this over an effect,
-  // which would paint one stale strip frame after the row regains room; same
-  // idiom as ui/dialog.tsx and confirm-dialog-host.tsx.
-  if (!narrow && transientExpand) setTransientExpand(false);
+  const narrow = isNarrowRow(rowWidth);
   const expanded = narrow
-    ? transientExpand
+    ? transientOpen
     : !settings.data?.diffFileListCollapsed;
+  const stacked = narrow && expanded;
+  const caretGlyphs = CARET_GLYPHS[narrow ? "stack" : "side"];
 
   // Rejected-write rollback as an effect event so `narrow` is read at rejection
   // time, not capture time: a rollback landing while the row is narrow can't
@@ -300,8 +355,8 @@ export function DetailRail({
     refocus.current = null;
     fieldClaim.current = null;
     if (narrow) {
-      refocus.current = held ? !transientExpand : null;
-      setTransientExpand((prev) => !prev);
+      refocus.current = held ? !transientOpen : null;
+      setTransientOpen((prev) => !prev);
       return;
     }
     flipCollapsePref(held);
@@ -359,7 +414,7 @@ export function DetailRail({
       return;
     }
     fieldClaim.current = document.activeElement ?? document.body;
-    if (narrow) setTransientExpand(true);
+    if (narrow) setTransientOpen(true);
     else flipCollapsePref(false);
   };
   const focusFilterRef = useLatestRef(focusFilter);
@@ -443,23 +498,47 @@ export function DetailRail({
     };
   }, []);
 
+  // What the stacked reveal below last revealed for; null: nothing yet.
+  const revealedFor = useRef<string | null>(null);
+
   // Turning the filter off by any route brings the open row back into view;
-  // change-only, so a mount or an <Activity> re-show scrolls nothing.
+  // change-only, so a mount or an <Activity> re-show scrolls nothing. Stacked,
+  // the effect below reveals it: scrollIntoView would move outer columns too.
   useLayoutEffect(() => {
     const active = filter?.active ?? false;
     if (wasActive.current === active) return;
     wasActive.current = active;
     if (active) return;
-    // The open row, else (tree mode) the collapsed folder row hiding it.
-    const path = filter?.openRowPath;
-    const dir = filter?.tree?.openRowDir ?? null;
-    let selector: string | null = null;
-    if (path) selector = `[data-path="${CSS.escape(path)}"]`;
-    else if (dir !== null) selector = `[data-tree-dir="${CSS.escape(dir)}"]`;
+    if (stacked) {
+      revealedFor.current = null;
+      return;
+    }
+    const selector = openRowSelector(filter);
     if (selector === null) return;
     listRef.current
       ?.querySelector<HTMLElement>(selector)
       ?.scrollIntoView({ block: "nearest" });
+  });
+
+  // Stacked, the open row is revealed in the list box alone when this key changes,
+  // never when folding swaps the row. A clear resets it, since the row may have
+  // matched all along. Unsettled rows can be another entity's: they are revealed
+  // once, only from null (just opened or cleared), then the settled key reveals.
+  const openRow = stacked ? openRowSelector(filter) : null;
+  const unsettled = filter?.settled === false;
+  let revealKey: string | null = null;
+  if (openRow !== null)
+    revealKey = unsettled
+      ? "unsettled"
+      : JSON.stringify([filter?.tree?.mode, filter?.entity, filter?.openPath]);
+  useLayoutEffect(() => {
+    if (revealedFor.current === revealKey) return;
+    if (stacked && unsettled && revealedFor.current !== null) return;
+    revealedFor.current = revealKey;
+    const list = listRef.current;
+    if (openRow === null || list === null) return;
+    const row = list.querySelector(openRow);
+    if (row) revealElement(row, list, 0);
   });
 
   // After this rail's own tree flip, in the commit that renders it and then once
@@ -613,7 +692,7 @@ export function DetailRail({
           title="Expand file list"
           onClick={toggle}
         >
-          <CaretRightIcon />
+          <caretGlyphs.closed />
         </Button>
       </div>
     );
@@ -665,7 +744,7 @@ export function DetailRail({
       title="Collapse file list"
       onClick={toggle}
     >
-      <CaretLeftIcon />
+      <caretGlyphs.open />
     </Button>
   );
   // The x and the empty state's button unmount as the text empties, so focus
@@ -743,7 +822,13 @@ export function DetailRail({
     <aside
       ref={railRef}
       aria-label={role ? LANDMARK_LABEL : ariaLabel}
-      className={cn("flex w-72 shrink-0 flex-col border-r", className)}
+      data-rail-stacked={stacked ? "" : undefined}
+      // Stacked, the cap's floor covers the filter strip and one file row.
+      className={cn(
+        "flex shrink-0 flex-col",
+        stacked ? "max-h-[max(40%,4.5rem)] border-b" : "w-72 border-r",
+        className,
+      )}
       {...focusCapture}
     >
       {claim}
@@ -810,7 +895,12 @@ export function DetailRail({
         </div>
       )}
       {nothingMatches ? (
-        <div className="px-2 py-8 text-center text-xs text-muted-foreground">
+        <div
+          className={cn(
+            "px-2 text-center text-xs text-muted-foreground",
+            stacked ? "min-h-0 overflow-y-auto py-1" : "py-8",
+          )}
+        >
           <p>No files match the filter</p>
           <button
             type="button"

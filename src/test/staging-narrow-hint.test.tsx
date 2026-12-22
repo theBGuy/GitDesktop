@@ -544,6 +544,48 @@ describe("line-selection row in a narrow pane", () => {
     expect(actions.getByRole("button", { name: "Discard…" })).toBeTruthy();
   });
 
+  it("shortens the shown count only, leaving one spoken full count", async () => {
+    const { container } = renderViewer();
+    await selectAddedLine(container);
+    const count = screen.getByTitle("1 line selected");
+    // Positioned, so the sr-only copy stays inside the row.
+    expect(count).toHaveClass("relative");
+    const [full, short] = Array.from(count.children);
+    expect(count.children).toHaveLength(2);
+    expect(full).toHaveTextContent(/^1 line selected$/);
+    expect(full).toHaveClass("@max-[28rem]/staging-pane:sr-only");
+    expect(full).not.toHaveAttribute("aria-hidden");
+    expect(short).toHaveTextContent(/^1 line$/);
+    expect(short).toHaveAttribute("aria-hidden", "true");
+    expect(short).toHaveClass("@min-[28rem]/staging-pane:hidden");
+    const spoken = screen
+      .getAllByRole("status")
+      .filter((el) => el.textContent?.includes("selected"));
+    expect(spoken.map((el) => el.textContent)).toEqual(["1 line selected"]);
+  });
+
+  it("counts a drag across two changed lines in the plural", async () => {
+    const { container } = renderViewer();
+    const numberCell = async (text: string) =>
+      waitFor(() => {
+        const cell = Array.from(container.querySelectorAll("tr"))
+          .find((tr) => tr.textContent?.includes(text))
+          ?.querySelector(".diff-line-num");
+        expect(cell).toBeTruthy();
+        return cell as HTMLElement;
+      });
+    const removed = await numberCell("l6");
+    const added = await numberCell("L6");
+    fireEvent.mouseDown(removed, { button: 0, buttons: 1 });
+    fireEvent.mouseOver(added, { buttons: 1 });
+    fireEvent.mouseUp(added, { button: 0 });
+    const count = await screen.findByTitle("2 lines selected");
+    expect(Array.from(count.children, (el) => el.textContent)).toEqual([
+      "2 lines selected",
+      "2 lines",
+    ]);
+  });
+
   it("names Clear exactly, with an icon form and an unbound title", async () => {
     const { container } = renderViewer();
     await selectAddedLine(container);

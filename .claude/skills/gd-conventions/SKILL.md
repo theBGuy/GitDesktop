@@ -333,6 +333,9 @@ same chord, and that action then reads as Unbound, a reset included.
 
 **Mod-key display.** Shortcut hints render via `isMac` / `formatBinding` from
 `@/lib/hotkeys/binding` — never a literal ⌘ or "Ctrl+"; only labels branch.
+A dropdown menu that shows a shortcut takes `w-auto max-w-(--available-width)`
+beside its `min-w-*`: the vendored popup pins its width to the trigger and
+clips, and a rebound shortcut can be long.
 
 **Key-dispatch guards are shared, never re-derived:** `hasModifier`,
 `isTypeaheadTarget`, `isTypeaheadKey`, and `isEditableTarget` / `firesInEditable`
@@ -379,6 +382,13 @@ chords).
   an item-level handler is dead once the row span self-bounds (the
   `select-item-clip-title` guard fails on both); the closed field takes
   `onMouseEnter={clipTitleFromText}` on its `SelectValue`.
+- A label that shrinks in a flex row but keeps its first letters (the header's
+  repository, worktree and branch names) is a `FlooredLabel`
+  (`src/components/floored-label.tsx`): its floor is its own width or a cap,
+  whichever is less. Never pick a width class from the text's length, since a
+  letter's width depends on its script and the installed fonts. The flex item
+  the row shrinks (the repository button, the branch button's wrapper) takes no
+  `min-w-0` or `overflow-hidden`: either removes the floor.
 - File/directory paths middle-truncate through `PathText`
   (`src/components/path-text.tsx`) — head context and the filename both
   survive. It owns its only-when-clipped tooltip (allowlisted in
@@ -471,7 +481,12 @@ chords).
   passes `reserve`: same box, children invisible, the whole strip `aria-hidden`.
   The `hand-rolled-info-strip` guard in `pnpm run checks` fails an InfoIcon beside
   a `border-b bg-muted/40` class string outside `src/components/info-note.tsx`
-  and the vendored `src/components/ui/`.
+  and the vendored `src/components/ui/`. A one-time tip about selecting several
+  rows is `SelectionHint` (`src/components/selection-hint.tsx`), which folds to
+  one line with a More popover under 22rem of its own width; its loading
+  reservation is `SelectionHintReserve`. Render `SelectionHint` outside any
+  branch the list swaps for an empty state, since its focus sink has to outlive
+  the strip.
 - A conversation surface's own actions sit before the submit button via
   `CommentComposer`'s `leadingActions` slot when submit is the row's last
   action (the issue views); a surface whose right-slot action is itself a
@@ -821,6 +836,9 @@ chords).
   different types lands the rest with `useRetryFocusRescue`, one instance per
   view on a keyed `contents` wrapper, so focus moves only when it was inside the
   view that left (`SessionChanges` in `src/features/sessions/SessionView.tsx`).
+  In a row under 512px an open rail stacks above the diff: the row turns into a
+  column and gives every child that is not the rail's `<aside>` `min-h-0`, so a
+  new host keeps the rail first and its diff in one sibling.
 - A file rail's tree view: the consumer passes its files through
   `useFileListOrder` straight into `useFileListFilter` (so the default open
   file, the first match and the field's Enter follow tree order in tree mode).

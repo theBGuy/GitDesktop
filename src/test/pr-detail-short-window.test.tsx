@@ -10,6 +10,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
@@ -58,7 +59,7 @@ import {
   gitFindRemotePrResolve,
   gitStatus,
 } from "@/lib/git/api";
-import { prDetailsOptions } from "@/lib/git/queries";
+import { prDetailsOptions, repoKeys } from "@/lib/git/queries";
 import type {
   ForgeStatus,
   PrCheckOut,
@@ -2242,4 +2243,176 @@ describe("the open-tasks chip's jump", () => {
     expect(column.scrollTop).toBe(400);
     expect(document.getElementById("pr-tasks-section")).toHaveFocus();
   });
+});
+
+// An unbroken name has no break opportunity, so without the wrap class it runs
+// off the header. Control: put `font-mono` back on a header's source span; red:
+// that header's class assertion.
+describe("a pull request header with an unbroken branch name", () => {
+  const SOURCE = `sourcebranch${"x".repeat(72)}`;
+  const TARGET = `targetbranch${"y".repeat(72)}`;
+
+  function expectWrapping(header: HTMLElement) {
+    for (const name of [SOURCE, TARGET])
+      expect(within(header).getByText(name)).toHaveClass("wrap-anywhere");
+  }
+
+  /** Over a conflict view a name keeps two lines at most, and its whole text is
+   *  the hover title only while clipped. */
+  function expectBounded(header: HTMLElement) {
+    expectWrapping(header);
+    for (const name of [SOURCE, TARGET]) {
+      const span = within(header).getByText(name);
+      expect(span).toHaveClass("line-clamp-2", "min-w-0");
+      fireEvent.mouseEnter(span);
+      expect(span).not.toHaveAttribute("title");
+      hoverClamped(span);
+      expect(span).toHaveAttribute("title", name);
+    }
+  }
+
+  /** Hovers `el` while its two shown lines hold more text. */
+  function hoverClamped(el: HTMLElement) {
+    Object.defineProperty(el, "scrollHeight", {
+      value: 64,
+      configurable: true,
+    });
+    Object.defineProperty(el, "clientHeight", {
+      value: 32,
+      configurable: true,
+    });
+    fireEvent.mouseEnter(el);
+  }
+
+  const longRemote = (number: number): PrDetails => ({
+    ...remotePr(number),
+    headRefName: SOURCE,
+    baseRefName: TARGET,
+  });
+
+  it("wraps both names in the loaded remote header", async () => {
+    vi.mocked(forgePrView).mockImplementation(async (_repo, number) =>
+      longRemote(number),
+    );
+    selectRemote(7);
+    render(remoteView(client(), 7));
+    expectWrapping(await remoteHeader(7));
+  }, 30_000);
+
+  it("wraps both names in the remote loading frame", async () => {
+    vi.mocked(forgePrView).mockImplementation(
+      () => new Promise<PrDetails>(() => undefined),
+    );
+    const c = client();
+    c.setQueryData(
+      [...repoKeys.prList(REPO), "origin"],
+      [
+        {
+          number: 7,
+          title: "Listed request",
+          state: "OPEN",
+          isDraft: false,
+          headRefName: SOURCE,
+          baseRefName: TARGET,
+        },
+      ],
+    );
+    selectRemote(7);
+    render(remoteView(c, 7));
+    const span = await screen.findByText(SOURCE, undefined, {
+      timeout: 10_000,
+    });
+    expectWrapping(span.parentElement as HTMLElement);
+  }, 30_000);
+
+  // Controls: `CONFLICT_BRANCH_CLASS` back on either name; red: the clamp's
+  // classes. A name's `onMouseEnter` off; red: its title. A name's key off;
+  // red: the old name's title.
+  it("bounds both names in the header over a remote conflict resolution", async () => {
+    let suffix = "";
+    vi.mocked(forgePrView).mockImplementation(async (_repo, number) => ({
+      ...longRemote(number),
+      headRefName: SOURCE + suffix,
+      baseRefName: TARGET + suffix,
+    }));
+    vi.mocked(gitFindRemotePrResolve).mockResolvedValue({
+      worktreePath: "C:/wt",
+      worktreeId: "wt",
+    });
+    const rejecting = vi.mocked(invoke).getMockImplementation();
+    onTestFinished(() => {
+      vi.mocked(invoke).mockImplementation(rejecting as typeof invoke);
+    });
+    vi.mocked(invoke).mockImplementation((async (cmd: string) => {
+      if (cmd !== "git_merge_remote_pr")
+        throw new Error(`unanswered read: ${cmd}`);
+      return {
+        status: "conflicts",
+        worktreePath: "C:/wt",
+        worktreeId: "wt",
+        conflicts: ["src/a.ts"],
+      };
+    }) as typeof invoke);
+    const user = userEvent.setup();
+    selectRemote(7);
+    const c = client();
+    render(remoteView(c, 7));
+    await user.click(
+      await screen.findByRole(
+        "button",
+        { name: "Continue resolving" },
+        { timeout: 10_000 },
+      ),
+    );
+    await waitFor(async () =>
+      expect(
+        (await remoteHeader(7)).querySelector("button[aria-pressed]"),
+      ).toBeNull(),
+    );
+    const header = await remoteHeader(7);
+    expectBounded(header);
+    suffix = "-2";
+    await act(() => c.invalidateQueries());
+    for (const name of [SOURCE, TARGET])
+      expect(
+        await within(header).findByText(name + suffix),
+      ).not.toHaveAttribute("title");
+  }, 30_000);
+
+  it("wraps both names in the loaded local header", async () => {
+    vi.mocked(listLocalPrs).mockResolvedValue([
+      { ...localPr("a"), head: SOURCE, base: TARGET },
+    ]);
+    selectLocal("a");
+    render(localView(client(), "a"));
+    expectWrapping(await localHeader("a"));
+  }, 30_000);
+
+  // Controls: as the remote header's.
+  it("bounds both names in the header over a local conflict resolution", async () => {
+    const paused = (id: string, suffix: string): LocalPr => ({
+      ...localPr(id),
+      head: SOURCE + suffix,
+      base: TARGET + suffix,
+      pendingMerge: {
+        worktreePath: "C:/wt",
+        worktreeId: "wt",
+      } as LocalPr["pendingMerge"],
+    });
+    vi.mocked(listLocalPrs).mockResolvedValue([
+      paused("a", ""),
+      paused("b", "-2"),
+    ]);
+    selectLocal("a");
+    const c = client();
+    const view = render(localView(c, "a"));
+    const header = await localHeader("a");
+    expect(header.querySelector("button[aria-pressed]")).toBeNull();
+    expectBounded(header);
+    selectLocal("b");
+    view.rerender(localView(c, "b"));
+    const next = await localHeader("b");
+    for (const name of [SOURCE, TARGET])
+      expect(within(next).getByText(`${name}-2`)).not.toHaveAttribute("title");
+  }, 30_000);
 });

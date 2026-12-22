@@ -384,6 +384,71 @@ describe("the header's Publish control folds to its icon", () => {
   );
 });
 
+describe("the sync words follow the header's own width", () => {
+  const WORDS = "@min-[50rem]/repo-header:inline";
+  const PAD = "@max-[50rem]/repo-header:pr-1.5";
+
+  /** A tracked branch with commits both ways, or one tracking another name. */
+  function setRemote(over: Partial<BranchHead>) {
+    setProviders(ONE);
+    vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: {
+        ...HEAD,
+        upstream: "origin/main",
+        upstreamRemote: "origin",
+        upstreamBranch: "main",
+        pushRemote: "origin",
+        pushBranch: "main",
+        ...over,
+      },
+      entries: [],
+    });
+  }
+
+  function expectWordFolds(button: HTMLElement, word: string) {
+    const span = [...button.querySelectorAll("span")].find(
+      (s) => s.textContent === word,
+    );
+    expect(span).toHaveClass("hidden", WORDS);
+    expect(button).toHaveClass(PAD);
+    const group = button.closest('[role="group"]') as HTMLElement;
+    const viewportTokens = [group, ...group.querySelectorAll("*")]
+      .flatMap((el) => [...el.classList])
+      .filter((c) => /^(max-)?md:/.test(c));
+    expect(viewportTokens).toEqual([]);
+  }
+
+  it("Fetch, Pull and Push show their words from 50rem of header", async () => {
+    setRemote({ ahead: 2 });
+    renderHeader();
+    const push = await screen.findByRole("button", { name: /^Push.*2 commit/ });
+    expectWordFolds(screen.getByRole("button", { name: "Fetch" }), "Fetch");
+    expectWordFolds(
+      screen.getByRole("button", { name: /^Pull(?! options)/ }),
+      "Pull",
+    );
+    expectWordFolds(push, "Push");
+    expect(push).not.toHaveAttribute("aria-haspopup");
+  });
+
+  it("the push-destination menu's Push does the same", async () => {
+    setRemote({
+      ahead: 2,
+      upstream: "origin/old",
+      upstreamBranch: "old",
+      pushNameMismatch: true,
+    });
+    renderHeader();
+    const push = await waitFor(() => {
+      const b = screen.getByRole("button", { name: /^Push/ });
+      expect(b).toHaveAttribute("aria-haspopup", "menu");
+      return b;
+    });
+    expectWordFolds(push, "Push");
+  });
+});
+
 describe("the empty-state host keeps its label", () => {
   const providers = (n: number): PublishProvider[] =>
     (

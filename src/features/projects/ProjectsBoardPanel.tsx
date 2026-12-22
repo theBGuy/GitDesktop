@@ -24,10 +24,13 @@ import {
 import { toast } from "sonner";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
-import { InfoNote } from "@/components/info-note";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { usePanelPortalContainer } from "@/components/panel-portal";
 import { SelectClipText } from "@/components/select-clip-text";
+import {
+  SelectionHint,
+  SelectionHintReserve,
+} from "@/components/selection-hint";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -187,6 +190,7 @@ import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastComposedError, toastError } from "@/lib/toast";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
+import { cn } from "@/lib/utils";
 import { AddExistingItemsDialog, NewDraftDialog } from "./BoardAddDialogs";
 import { BoardBulkFieldsDialog } from "./BoardBulkFieldsDialog";
 import {
@@ -194,7 +198,7 @@ import {
   type BoardMenuTarget,
   type BulkMenuState,
 } from "./BoardCardMenu";
-import { BoardColumn } from "./BoardColumn";
+import { BOARD_COLUMN_WIDTH_CLASS, BoardColumn } from "./BoardColumn";
 import { BoardDraftEditDialog } from "./BoardDraftEditDialog";
 import {
   ARCHIVED_ITEM_REASON,
@@ -928,7 +932,10 @@ function BoardSkeleton() {
         {["a", "b", "c"].map((key) => (
           <div
             key={key}
-            className="flex w-76 shrink-0 flex-col gap-1.5 border bg-muted/20 p-1.5"
+            className={cn(
+              BOARD_COLUMN_WIDTH_CLASS,
+              "flex flex-col gap-1.5 border bg-muted/20 p-1.5",
+            )}
           >
             <Skeleton className="h-5 w-28" />
             <Skeleton className="h-16 w-full" />
@@ -960,39 +967,6 @@ function BoardToolbarSkeleton() {
       <Skeleton className="h-7 w-[7.65rem]" />
       <Skeleton className="h-4 w-20" />
     </div>
-  );
-}
-
-/** How to build a card selection. Without `onDismiss` it is the loading
- *  frame's reservation, so the columns below start where the real hint leaves
- *  them. */
-function SelectionHintStrip({
-  noun,
-  onDismiss,
-}: {
-  noun: ItemNoun;
-  onDismiss?: () => void;
-}) {
-  const reserve = onDismiss === undefined;
-  const linkClass =
-    "shrink-0 font-medium whitespace-nowrap underline underline-offset-2 hover:no-underline";
-  return (
-    <InfoNote
-      reserve={reserve}
-      className="mb-2 shrink-0 px-2.5"
-      action={
-        reserve ? (
-          <span className={linkClass}>Don't show again</span>
-        ) : (
-          <button type="button" onClick={onDismiss} className={linkClass}>
-            Don't show again
-          </button>
-        )
-      }
-    >
-      {formatBinding("mod")}-click to select {noun}s individually, Shift-click
-      for a range.
-    </InfoNote>
   );
 }
 
@@ -6921,29 +6895,31 @@ export function ProjectsBoardPanel({
         </div>
       )}
       {/* How to build a selection at all, until the user says they know. Gated on
-          `settings.data` being loaded so "Don't show again" — which merges into it —
+          `settings.data` being loaded so "Don't show again", which merges into it,
           can't silently no-op during the cold load, and hidden the moment a real
-          selection exists: the bar below is the better teacher by then.
-          ChangesPanel's own hint, worded for cards and keyed on its own setting. */}
-      {bodyLoading && hintUnseen && <SelectionHintStrip noun={noun} />}
-      {!bodyLoading &&
-        showBoardChrome &&
-        hintUnseen &&
-        shown >= 2 &&
-        selectionSize <= 1 && (
-          <SelectionHintStrip
-            noun={noun}
-            onDismiss={() => {
-              if (!settings.data) return;
-              void saveSettings
-                .mutateAsync({
-                  ...settings.data,
-                  showBoardSelectionHint: false,
-                })
-                .catch(() => undefined);
-            }}
-          />
-        )}
+          selection exists: the bar below is the better teacher by then. */}
+      {bodyLoading && hintUnseen && (
+        <SelectionHintReserve noun={noun} className="mb-2 px-2.5" />
+      )}
+      <SelectionHint
+        noun={noun}
+        shown={
+          !bodyLoading &&
+          showBoardChrome &&
+          hintUnseen &&
+          shown >= 2 &&
+          selectionSize <= 1
+        }
+        active={active}
+        className="mb-2 px-2.5"
+        onDismiss={async () => {
+          if (!settings.data) return;
+          await saveSettings.mutateAsync({
+            ...settings.data,
+            showBoardSelectionHint: false,
+          });
+        }}
+      />
       {/* What the selection can do, in the layout FLOW like every strip above it —
           a bar that floated over the board would cover the cards it is about. Two
           cards in, since a singleton IS the keyboard cursor and has the card menu

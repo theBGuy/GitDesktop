@@ -206,6 +206,8 @@ describe("the expanded tab row", () => {
     ]);
     for (const tab of tabs) {
       expect(tab).toHaveClass("min-w-0", "flex-1");
+      expect(tab).toHaveClass("px-0.5");
+      expect(tab).not.toHaveClass("px-1.5");
       expect(tab).not.toHaveAttribute("title");
       expect(tab.querySelector("span")).toHaveClass("min-w-0", "truncate");
     }

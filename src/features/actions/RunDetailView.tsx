@@ -37,6 +37,7 @@ import {
   sectionReadNotice,
 } from "@/features/conversations/remote-section-state";
 import { APPROVE_RUN_CONFIRM } from "@/features/pulls/ChecksRollup";
+import { clipTitle } from "@/lib/clip-title";
 import {
   DETAIL_BODY_MIN_CLASS,
   DETAIL_SCROLL_CLASS,
@@ -243,7 +244,8 @@ function JobRow({
 
   return (
     <div className="border-b last:border-b-0">
-      <div className="flex items-center hover:bg-muted/60">
+      {/* `relative` holds the trailing buttons' sr-only text inside the row. */}
+      <div className="relative flex items-center hover:bg-muted/60">
         <button
           type="button"
           className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left text-xs"
@@ -255,7 +257,10 @@ function JobRow({
             <CaretRightIcon className="size-3 shrink-0 text-muted-foreground" />
           )}
           <StatusIcon status={job.status} conclusion={job.conclusion} />
-          <span className="min-w-0 flex-1 truncate font-medium">
+          <span
+            className="min-w-0 flex-1 truncate font-medium"
+            onMouseEnter={clipTitle(job.name)}
+          >
             {job.name}
           </span>
           <RunDuration
@@ -269,10 +274,11 @@ function JobRow({
           <DisabledReasonButton
             variant="ghost"
             size="xs"
-            wrapperClassName="mr-2"
-            className="text-muted-foreground"
+            wrapperClassName="mr-2 @max-[32rem]/run-jobs:mr-1"
+            className="text-muted-foreground @max-[32rem]/run-jobs:pr-1.5"
             disabled={playing || !!playDisabledReason}
             reason={playDisabledReason}
+            title="Run this manual job"
             aria-label={`Run job ${job.name}`}
             onClick={(e) => onPlay(e.currentTarget)}
           >
@@ -281,15 +287,15 @@ function JobRow({
             ) : (
               <PlayIcon data-icon="inline-start" />
             )}
-            Run job
+            <span className="@max-[32rem]/run-jobs:sr-only">Run job</span>
           </DisabledReasonButton>
         )}
         {onRerun && rerunOffer && (
           <DisabledReasonButton
             variant="ghost"
             size="xs"
-            wrapperClassName="mr-2"
-            className="text-muted-foreground"
+            wrapperClassName="mr-2 @max-[32rem]/run-jobs:mr-1"
+            className="text-muted-foreground @max-[32rem]/run-jobs:pr-1.5"
             disabled={rerunning || !!rerunDisabledReason}
             reason={rerunDisabledReason}
             title={rerunOffer.title}
@@ -303,18 +309,21 @@ function JobRow({
             ) : (
               <ArrowClockwiseIcon data-icon="inline-start" />
             )}
-            {rerunOffer.label}
+            <span className="@max-[32rem]/run-jobs:sr-only">
+              {rerunOffer.label}
+            </span>
           </DisabledReasonButton>
         )}
         {onDebug && (
           <Button
             variant="ghost"
             size="xs"
-            className="mr-2 shrink-0 text-muted-foreground"
+            className="mr-2 shrink-0 text-muted-foreground @max-[32rem]/run-jobs:mr-1 @max-[32rem]/run-jobs:pr-1.5"
+            title="Debug this job with AI"
             onClick={onDebug}
           >
             <SparkleIcon data-icon="inline-start" />
-            Debug with AI
+            <span className="@max-[32rem]/run-jobs:sr-only">Debug with AI</span>
           </Button>
         )}
       </div>
@@ -1341,7 +1350,7 @@ export function RunDetailView({
                     : "No jobs were reported for this run."}
                 </p>
               ) : (
-                <div className="border">
+                <div className="@container/run-jobs border">
                   {run.jobs.map((job) => {
                     // The row's own re-run and play in flight, from any surface.
                     const jobWrites = pendingJobState(runWrites, job.id);
