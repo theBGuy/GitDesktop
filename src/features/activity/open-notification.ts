@@ -4,7 +4,10 @@ import {
   keepThenAddTab,
   NEW_TAB_DEPARTURE,
 } from "@/features/repo-tabs/use-tab-open";
-import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
+import {
+  claimRepoOpen,
+  repoOpenWatermark,
+} from "@/features/repository/useOpenRepoByPath";
 import { openAutomationResult } from "@/lib/automations/results";
 import { validateRepo } from "@/lib/git/api";
 import { normPath } from "@/lib/git/path";
@@ -44,6 +47,16 @@ export function opensRepository(
 ): target is RoutedTarget {
   const type = target?.type;
   return type === "pr" || type === "run" || type === "agent" || type === "repo";
+}
+
+/** Whether a click on a notification has anything to open: a stored automation
+ *  result, or a target {@link opensRepository} routes. */
+export function opensSomething(
+  target: NotificationTarget | undefined,
+): boolean {
+  if (target?.type === "automation-result")
+    return typeof target.id === "string";
+  return opensRepository(target);
 }
 
 /** A live checkout a notification can be opened in. */
@@ -87,7 +100,7 @@ async function identityVerdict(
  * `repoId` (the worktree-stable identity key) is what survives that, so the ladder
  * tries: the captured path, the repo on screen, the main checkout, then the repo
  * list. Answers null when nothing live matches, which the caller reports instead
- * of navigating — a refusal performs no git work and writes no state.
+ * of navigating — a refusal writes no state.
  *
  * `superseded` is consulted after every await: a later click must not have its
  * navigation stomped by an earlier one settling. Every comparison goes through
@@ -215,19 +228,26 @@ const KIND_SECTION: Partial<Record<NotificationKind, PrSection>> = {
 };
 
 /** Marks the click's inbox row read; a click with no delivered row has none. */
-function markClickRead(n: NotificationClick) {
+export function markClickRead(n: NotificationClick) {
   if (n.id !== undefined) markNotificationRead(n.id);
 }
 
-/** Opens what a notification is about. The one routing function behind a bell row
- *  and an OS notification click. */
+/** Opens what a notification is about, for a bell row and an OS click alike.
+ *  `refused`, asked once a click that still stands has settled its awaits, opens
+ *  nothing when true (the caller said why). A later navigator hold isn't covered. */
 export function openNotification(
   n: NotificationClick,
   {
     queryClient,
     onClose,
     newTab = false,
-  }: { queryClient: QueryClient; onClose: () => void; newTab?: boolean },
+    refused,
+  }: {
+    queryClient: QueryClient;
+    onClose: () => void;
+    newTab?: boolean;
+    refused?: () => boolean;
+  },
 ) {
   const { openPr, openRun, openAgentTab, openRepoView } = useUiStore.getState();
   const t = n.target;
@@ -245,13 +265,21 @@ export function openNotification(
   onClose();
   if (t?.type === "automation-result") {
     if (typeof t.id === "string") {
-      markClickRead(n);
+      // Not a claim: showing a result opens no repository, so it yields to a
+      // newer open without retiring a pending one.
+      const noNewerOpen = repoOpenWatermark();
       // The stamped identity is the store key the result was written under, so
       // a result stays readable after its checkout is gone.
       void openAutomationResult(
         n.repoPath,
         t.id,
         typeof n.repoId === "string" ? n.repoId : undefined,
+        () => {
+          if (gen !== clickGen || !noNewerOpen() || refused?.()) return false;
+          // Only now: a click that was overtaken or refused keeps its row unread.
+          markClickRead(n);
+          return true;
+        },
       );
     }
     return;
@@ -288,6 +316,7 @@ export function openNotification(
       tabReady = tab !== "late" && tab !== "failed";
     }
     if (superseded()) return;
+    if (refused?.()) return;
     if (!target) {
       // Unread by design: the row is the retry affordance once the user has a
       // checkout of that repo open again.

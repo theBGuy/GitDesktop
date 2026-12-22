@@ -127,8 +127,11 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
     "@/features/repository/open-claims"
   );
   const { useUiStore: store } = await import("@/lib/stores/ui");
-  const claim = createOpenClaims(() => store.getState().interactionEpoch).claim;
-  return { claimRepoOpen: vi.fn(claim) };
+  const claims = createOpenClaims(() => store.getState().interactionEpoch);
+  return {
+    claimRepoOpen: vi.fn(claims.claim),
+    repoOpenWatermark: claims.watermark,
+  };
 });
 vi.mock("@/features/terminal/sessions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/terminal/sessions")>()),

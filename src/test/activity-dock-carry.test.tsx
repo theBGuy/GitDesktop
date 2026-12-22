@@ -86,10 +86,8 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
     "@/features/repository/open-claims"
   );
   const { useUiStore: store } = await import("@/lib/stores/ui");
-  return {
-    claimRepoOpen: createOpenClaims(() => store.getState().interactionEpoch)
-      .claim,
-  };
+  const claims = createOpenClaims(() => store.getState().interactionEpoch);
+  return { claimRepoOpen: claims.claim, repoOpenWatermark: claims.watermark };
 });
 // Every departure captured, with the folder it was captured from; the real
 // navigator's own capture lands here too.
@@ -285,7 +283,7 @@ describe("dock clicks that open nothing leave the history alone", () => {
       "review-posted",
       { type: "automation-result", id: "r1" },
       // The row carries no identity stamp (pathIsDir answers false).
-      [[OTHER, "r1", undefined]],
+      [[OTHER, "r1", undefined, expect.any(Function)]],
     ],
     ["a row with no route", "checks-failed", undefined, []],
   ])("%s", async (_n, kind, target, resultOpens) => {

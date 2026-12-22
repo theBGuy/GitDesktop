@@ -56,12 +56,14 @@ interface SentNotification {
 type ActionListener = (event: unknown) => void;
 
 // The plugin: what was sent, and every listener registered and not removed yet.
-// `gate` holds a subscribe open; `fail` rejects it.
+// `gate` holds a subscribe open, `offGate` an unsubscribe; `fail` rejects a
+// subscribe.
 const os = vi.hoisted(() => ({
   sent: [] as SentNotification[],
   listeners: new Set<ActionListener>(),
   registered: 0,
   gate: null as Promise<void> | null,
+  offGate: null as Promise<void> | null,
   fail: false,
 }));
 vi.mock("@tauri-apps/plugin-notification", () => ({
@@ -77,6 +79,7 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
     os.listeners.add(cb);
     return {
       unregister: async () => {
+        if (os.offGate) await os.offGate;
         os.listeners.delete(cb);
       },
     };
@@ -121,10 +124,8 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
     "@/features/repository/open-claims"
   );
   const { useUiStore: store } = await import("@/lib/stores/ui");
-  return {
-    claimRepoOpen: createOpenClaims(() => store.getState().interactionEpoch)
-      .claim,
-  };
+  const claims = createOpenClaims(() => store.getState().interactionEpoch);
+  return { claimRepoOpen: claims.claim, repoOpenWatermark: claims.watermark };
 });
 
 const REPO = "C:/repos/alpha";
@@ -151,6 +152,7 @@ const ROUTE: Partial<
   "checks-passed": { source: "prChecks", outcome: "success" },
   "checks-failed": { source: "prChecks", outcome: "failure" },
   "review-posted": { source: "reviews" },
+  "review-ready": { source: "reviews" },
 };
 
 interface RowSpec {
@@ -270,6 +272,7 @@ beforeEach(() => {
   os.listeners.clear();
   os.registered = 0;
   os.gate = null;
+  os.offGate = null;
   os.fail = false;
   settings = structuredClone(DEFAULT_SETTINGS);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -285,7 +288,12 @@ beforeEach(() => {
       ({ root: path, name: path.split("/").pop() }) as RepoInfo,
   );
   vi.mocked(applyRepoLens).mockClear();
-  vi.mocked(openAutomationResult).mockReset();
+  // Shows at once, as a result this session already holds does.
+  vi.mocked(openAutomationResult)
+    .mockReset()
+    .mockImplementation(async (_repo, _id, _repoId, mayShow) => {
+      mayShow?.();
+    });
 });
 
 afterEach(() => {
@@ -301,8 +309,23 @@ afterEach(() => {
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
 describe("an OS click makes the bell row's own jump", () => {
-  it.each<[string, NotificationKind, NotificationTarget, Nav]>([
-    ["pr", "pr-opened", { type: "pr", kind: "remote", ref: "7" }, "openPr"],
+  it.each<
+    [string, NotificationKind, NotificationTarget, Nav, Record<string, unknown>]
+  >([
+    [
+      "pr",
+      "pr-opened",
+      { type: "pr", kind: "remote", ref: "7" },
+      "openPr",
+      { ref: "7", section: "conversation", reviewId: null },
+    ],
+    [
+      "a ready review",
+      "review-ready",
+      { type: "pr", kind: "remote", ref: "8" },
+      "openPr",
+      { ref: "8", section: "review", reviewId: null },
+    ],
     [
       "a fork's pr with a lens and a review",
       "pr-approved",
@@ -314,11 +337,18 @@ describe("an OS click makes the bell row's own jump", () => {
         reviewId: "PRR_1",
       },
       "openPr",
+      { ref: "12", section: "conversation", reviewId: "PRR_1" },
     ],
-    ["run", "ci-run", { type: "run", runId: 42 }, "openRun"],
-    ["agent", "agent-done", { type: "agent" }, "openAgentTab"],
-    ["repo", "checks-passed", { type: "repo", tab: "issues" }, "openRepoView"],
-  ])("%s", async (_n, kind, target, nav) => {
+    ["run", "ci-run", { type: "run", runId: 42 }, "openRun", { runId: 42 }],
+    ["agent", "agent-done", { type: "agent" }, "openAgentTab", {}],
+    [
+      "repo",
+      "checks-passed",
+      { type: "repo", tab: "issues" },
+      "openRepoView",
+      { tab: "issues" },
+    ],
+  ])("%s", async (_n, kind, target, nav, landing) => {
     await mount();
     await emit({ kind, title: "the beta event", target });
     openBell();
@@ -332,6 +362,7 @@ describe("an OS click makes the bell row's own jump", () => {
     expect(plainArgs(fromOs)).toMatchObject({
       repoPath: OTHER,
       repoName: "beta",
+      ...landing,
     });
     // Read only once the landing applies.
     expect(rowOf("the beta event")?.read).toBe(false);
@@ -352,7 +383,7 @@ describe("an OS click makes the bell row's own jump", () => {
     );
   });
 
-  it("automation-result opens the same result and reads its row at once", async () => {
+  it("automation-result opens the same result and reads its row as it shows", async () => {
     await mount();
     await emit({
       kind: "review-posted",
@@ -364,8 +395,8 @@ describe("an OS click makes the bell row's own jump", () => {
     openBell();
     fireEvent.click(await bellRow("the result"));
     const [fromOs, fromBell] = vi.mocked(openAutomationResult).mock.calls;
-    expect(fromOs).toEqual([OTHER, "r1", undefined]);
-    expect(fromBell).toEqual(fromOs);
+    expect(fromOs).toEqual([OTHER, "r1", undefined, expect.any(Function)]);
+    expect(fromBell).toEqual([...fromOs.slice(0, 3), expect.any(Function)]);
     expect(navCalls()).toEqual([]);
   });
 
@@ -484,10 +515,12 @@ describe("the payload an OS notification carries", () => {
     const click = os.sent[1].extra?.click;
     expect(click).toBeDefined();
     expect(click?.id).toBeUndefined();
+    const inbox = rows;
     await tap(os.sent[1]);
     expect(navCalls().map(([n]) => n)).toEqual(["openRun"]);
     act(() => navs.openRun.mock.calls[0][0].onApplied());
     expect(rows.map((r) => r.read)).toEqual([false]);
+    expect(rows).toBe(inbox);
   });
 });
 
@@ -519,6 +552,8 @@ describe("an OS click that opens nothing", () => {
       ],
     ]);
     expect(rowOf("a run")?.read).toBe(false);
+    // Refused at the click, ahead of the folder check.
+    expect(validateRepo).not.toHaveBeenCalled();
     modal.remove();
     await tap(os.sent[0]);
     expect(navCalls().map(([n]) => n)).toEqual(["openRun"]);
@@ -549,6 +584,55 @@ describe("an OS click that opens nothing", () => {
     expect(info.mock.calls).toEqual([
       ["A dialog is open, so the notification wasn't opened."],
     ]);
+  });
+
+  // A failed commit review with nothing saved has a row and no target.
+  it("while a dialog is open, with nothing to open: it reads its row and says nothing", async () => {
+    await mount();
+    await emit({ kind: "checks-failed", title: "no route" });
+    openModal();
+    await tap(os.sent[0]);
+    expect(rowOf("no route")?.read).toBe(true);
+    expect(navCalls()).toEqual([]);
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it("while a dialog is open, for an automation result", async () => {
+    await mount();
+    await emit({
+      kind: "review-posted",
+      title: "the result",
+      target: { type: "automation-result", id: "r1" },
+    });
+    openModal();
+    await tap(os.sent[0]);
+    expect(openAutomationResult).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(rowOf("the result")?.read).toBe(false);
+  });
+
+  it("while settings are still loading, when hidden AI isn't known yet", async () => {
+    await mount();
+    await emit({
+      kind: "agent-done",
+      title: "agent",
+      target: { type: "agent" },
+    });
+    // The webview reloaded: nothing cached, and the read still running.
+    const held = deferred<AppSettings>();
+    vi.mocked(loadSettings).mockImplementation(() => held.promise);
+    act(() => {
+      void client.resetQueries({ queryKey: settingsKeys.settings });
+    });
+    await flush();
+    await tap(os.sent[0]);
+    expect(navCalls()).toEqual([]);
+    expect(info).not.toHaveBeenCalled();
+    expect(rowOf("agent")?.read).toBe(false);
+    held.resolve(structuredClone(settings));
+    await flush();
+    await tap(os.sent[0]);
+    expect(navCalls().map(([n]) => n)).toEqual(["openAgentTab"]);
   });
 
   it("while AI features are hidden, for an AI notification only", async () => {
@@ -619,6 +703,145 @@ describe("an OS click that opens nothing", () => {
   });
 });
 
+describe("a dialog opened while a click is still resolving", () => {
+  const RUN: RowSpec = {
+    kind: "ci-run",
+    title: "a run",
+    target: { type: "run", runId: 3 },
+  };
+
+  /** Makes `click` with its folder check held, opens a dialog under it, then
+   *  answers the check. */
+  async function dialogDuring(click: () => Promise<unknown>) {
+    const held = deferred<RepoInfo>();
+    vi.mocked(validateRepo).mockImplementationOnce(() => held.promise);
+    await click();
+    expect(validateRepo).toHaveBeenCalledTimes(1);
+    expect(info).not.toHaveBeenCalled();
+    openModal();
+    held.resolve({ root: OTHER, name: "beta" } as RepoInfo);
+    await flush();
+  }
+
+  it("refuses an OS click once, and its row stays unread", async () => {
+    await mount();
+    await emit(RUN);
+    await dialogDuring(() => tap(os.sent[0]));
+    expect(navCalls()).toEqual([]);
+    expect(info.mock.calls).toEqual([
+      [
+        "A dialog is open, so the notification wasn't opened. Close the dialog, then open it from the bell.",
+      ],
+    ]);
+    expect(rowOf("a run")?.read).toBe(false);
+  });
+
+  it("refuses an OS click with no row", async () => {
+    settings.notifications.sources.actionRuns.inApp = false;
+    await mount();
+    await emit(RUN);
+    await dialogDuring(() => tap(os.sent[0]));
+    expect(navCalls()).toEqual([]);
+    expect(info.mock.calls).toEqual([
+      ["A dialog is open, so the notification wasn't opened."],
+    ]);
+  });
+
+  it("says nothing for an OS click the user has moved on from", async () => {
+    await mount();
+    await emit(RUN);
+    await dialogDuring(async () => {
+      await tap(os.sent[0]);
+      act(() => st().noteUserInteraction());
+    });
+    expect(navCalls()).toEqual([]);
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it("lets a bell click land", async () => {
+    await mount();
+    await emit(RUN);
+    openBell();
+    const row = await bellRow("a run");
+    await dialogDuring(async () => fireEvent.click(row));
+    expect(navCalls().map(([n]) => n)).toEqual(["openRun"]);
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it("refuses an OS click's automation result, not a bell click's", async () => {
+    // Held on its disk read: the test asks for it.
+    vi.mocked(openAutomationResult).mockImplementation(async () => undefined);
+    await mount();
+    await emit({
+      kind: "review-posted",
+      title: "the result",
+      target: { type: "automation-result", id: "r1" },
+    });
+    await tap(os.sent[0]);
+    openModal();
+    const shows = (i: number) => {
+      let answer: boolean | undefined;
+      act(() => {
+        answer = vi.mocked(openAutomationResult).mock.calls[i][3]?.();
+      });
+      return answer;
+    };
+    expect(shows(0)).toBe(false);
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(rowOf("the result")?.read).toBe(false);
+    openBell();
+    fireEvent.click(await bellRow("the result"));
+    // The bell's click retired it, so it no longer reaches the dialog's toast.
+    expect(shows(0)).toBe(false);
+    expect(rowOf("the result")?.read).toBe(false);
+    expect(shows(1)).toBe(true);
+    expect(rowOf("the result")?.read).toBe(true);
+    expect(info).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("an OS click with nothing to open leaves an earlier click's jump alone", () => {
+  async function twoClicks() {
+    await mount();
+    await emit({
+      kind: "ci-run",
+      title: "a run",
+      target: { type: "run", runId: 3 },
+    });
+    await emit({ kind: "checks-failed", title: "no route" });
+  }
+
+  it("while the jump is still resolving", async () => {
+    await twoClicks();
+    const held = deferred<RepoInfo>();
+    vi.mocked(validateRepo).mockImplementationOnce(() => held.promise);
+    await tap(os.sent[0]);
+    openBell();
+    await tap(os.sent[1]);
+    expect(rowOf("no route")?.read).toBe(true);
+    // It opens nothing, so it closes nothing either.
+    expect(st().activityOpen).toBe(true);
+    held.resolve({ root: OTHER, name: "beta" } as RepoInfo);
+    await flush();
+    expect(navCalls().map(([n]) => n)).toEqual(["openRun"]);
+  });
+
+  // The unsaved-changes prompt holds a jump here: the navigator has it and asks
+  // `stillValid` once the user answers.
+  it("while the navigator holds the jump under a dialog", async () => {
+    await twoClicks();
+    await tap(os.sent[0]);
+    const { stillValid } = navs.openRun.mock.calls[0][0] as {
+      stillValid: (epoch: number) => boolean;
+    };
+    openModal();
+    await tap(os.sent[1]);
+    expect(rowOf("no route")?.read).toBe(true);
+    expect(info).not.toHaveBeenCalled();
+    expect(stillValid(st().interactionEpoch)).toBe(true);
+  });
+});
+
 describe("an OS click and a bell click share one generation", () => {
   const BELL: RowSpec = {
     kind: "pr-opened",
@@ -656,7 +879,11 @@ describe("an OS click and a bell click share one generation", () => {
   it("so does one that opens no repository", async () => {
     await mount();
     await emit(BELL);
-    await emit({ kind: "checks-failed", title: "no route" });
+    await emit({
+      kind: "review-posted",
+      title: "the result",
+      target: { type: "automation-result", id: "r1" },
+    });
     const answer = await pendingBellClick();
     await tap(os.sent[1]);
     answer();
@@ -698,6 +925,24 @@ describe("the click subscription", () => {
     gate.resolve();
     await flush();
     expect(os.registered).toBe(1);
+    expect(os.listeners.size).toBe(0);
+  });
+
+  it("a click that arrives while the unsubscribe is still running opens nothing", async () => {
+    const view = await mount();
+    await emit({
+      kind: "ci-run",
+      title: "a run",
+      target: { type: "run", runId: 3 },
+    });
+    const gate = deferred<void>();
+    os.offGate = gate.promise;
+    view.unmount();
+    expect(os.listeners.size).toBe(1);
+    await tap(os.sent[0]);
+    expect(navCalls()).toEqual([]);
+    gate.resolve();
+    await flush();
     expect(os.listeners.size).toBe(0);
   });
 

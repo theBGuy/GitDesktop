@@ -5516,10 +5516,14 @@ Sections:
   **Notify on** choice stays quiet too). OS notifications are sent only while the
   window isn't focused{{ai}}, apart from **Agent tasks finish**, which pings even while
   you're working elsewhere in the app{{/ai}}. Clicking one brings the window forward and
-  opens what it is about, as clicking its entry in the bell does; while a dialog is open
-  it only brings the window forward. On Windows this works while the pop-up is on screen:
-  once a notification has moved to Action Center, open its entry from the bell instead,
-  if its source also lands there. The sources are **CI checks finish**
+  opens what it is about, when there is something to open, as clicking its entry in the
+  bell does; while a dialog is open it only brings the window forward. This works until
+  you quit GitDesktop, and on Windows only while the pop-up is on screen. For a
+  notification from before you quit, or one that has moved to Action Center, open its
+  entry from the bell, if its source also lands there. On Linux with Wayland, the desktop
+  may leave the window behind the others, with the right place already open. On Xfce,
+  press the blank button in the pop-up, since clicking its text only closes it.
+  The sources are **CI checks finish**
   (which also carries a **Watch** choice of *My pull requests only* or *All open
   pull requests*), **Pull requests opened, merged, or closed**, **Creating a pull
   request fails** (any failed create, including one that fails in the background

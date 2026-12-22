@@ -698,8 +698,8 @@ const MUTANTS = {
       "      gen === clickGen &&\n      claimed() &&\n",
     ),
     "no superseded check after the resolve": once(
-      "    }\n    if (superseded()) return;\n    if (!target) {",
-      "    }\n    if (!target) {",
+      "    }\n    if (superseded()) return;\n    if (refused?.()) return;\n    if (!target) {",
+      "    }\n    if (refused?.()) return;\n    if (!target) {",
     ),
     "an await just before openPr without a re-check": once(
       "    openPr({\n",

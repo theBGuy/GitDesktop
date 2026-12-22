@@ -174,15 +174,19 @@ export const useAutomationResults = create<AutomationResultsState>()((set) => ({
  * `repoId` is the repo's identity key when the caller carries one (a notification
  * stamps it at emit time): `repoPath` is a single checkout, so a removed worktree
  * can no longer answer its own key and the records would read as pruned.
+ *
+ * `mayShow` is asked exactly once, right before the dialog opens or the notice
+ * shows, on both paths: false does neither, so a caller can act on its own true.
  */
 export async function openAutomationResult(
   repoPath: string,
   id: string,
   repoId?: string,
+  mayShow?: () => boolean,
 ): Promise<void> {
   const state = useAutomationResults.getState();
   if (state.results.some((r) => r.id === id)) {
-    state.setOpen(id);
+    if (!mayShow || mayShow()) state.setOpen(id);
     return;
   }
   // Read through the write queue after a fresh reload: `getStore()` memoizes the
@@ -192,6 +196,7 @@ export async function openAutomationResult(
     await reloadRaw();
     return readMerged(repoPath, repoId);
   }).catch((): AutomationRunResult[] => []);
+  if (mayShow && !mayShow()) return;
   const found = stored.find((r) => r.id === id);
   if (!found) {
     toast.info("This review result is no longer available.");
