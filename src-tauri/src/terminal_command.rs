@@ -15,8 +15,9 @@ use serde::Serialize;
 use crate::error::{AppError, AppResult};
 use platform::Setup;
 
-/// Names the install folder in every build, so a development build can add, read and
-/// remove the command. On Windows the PATH edits then go to a scratch registry key.
+/// Lets every build, a development one too, add, read and remove the command elsewhere. On
+/// Windows it names the parent of the command's own folder, and the PATH edits go to a
+/// scratch registry key; on macOS and Linux it names the folder the link goes in.
 const DIR_ENV: &str = "GD_TERMINAL_COMMAND_DIR";
 
 const DEVELOPMENT_BUILD: &str = "This is a development build, so it can't install the command.";
@@ -187,7 +188,8 @@ mod platform {
     use crate::launch_args::{read_record, Record, RECORD_FILE};
     use crate::mcp_launcher::{copy_lock, ensure_under, marker_for, marker_path, sweep_strays};
     use crate::path_launcher::platform::{
-        broadcast_env_change, edit_path_value, norm, path_with_dir_added, read_path_value, unquoted,
+        broadcast_env_change, check_fits_on_path, edit_path_value, norm, path_with_dir_added,
+        read_path_value, unquoted,
     };
     use std::sync::MutexGuard;
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
@@ -252,29 +254,36 @@ mod platform {
         pub(super) extensions: Option<String>,
     }
 
+    /// The command's folder, below `folder` or else `local_data`, and where its PATH entry
+    /// goes. Every file in that folder is ours to replace or delete, so it is always one only
+    /// GitDesktop makes, never the parent itself. `identifier` is the running app's, so a
+    /// build with its own never writes the installed app's folder.
+    pub(super) fn command_place(
+        folder: Option<PathBuf>,
+        local_data: Option<PathBuf>,
+        identifier: &str,
+    ) -> AppResult<(PathBuf, UserEnv)> {
+        let user_env = if folder.is_some() {
+            UserEnv {
+                key: r"Software\GitDesktopTest\TerminalCommand",
+                scratch: true,
+            }
+        } else {
+            UserEnv {
+                key: "Environment",
+                scratch: false,
+            }
+        };
+        let parent = folder
+            .or(local_data)
+            .ok_or_else(|| refused("Couldn't find the local app data folder."))?;
+        Ok((parent.join(identifier).join("cli"), user_env))
+    }
+
     impl Setup {
         pub(super) fn here(app: &tauri::AppHandle, folder: Option<PathBuf>) -> AppResult<Self> {
-            let (dir, user_env) = match folder {
-                Some(dir) => (
-                    dir,
-                    UserEnv {
-                        key: r"Software\GitDesktopTest\TerminalCommand",
-                        scratch: true,
-                    },
-                ),
-                None => (
-                    // The running identifier, so a build with its own never writes the
-                    // installed app's folder.
-                    dirs::data_local_dir()
-                        .ok_or_else(|| refused("Couldn't find the local app data folder."))?
-                        .join(&app.config().identifier)
-                        .join("cli"),
-                    UserEnv {
-                        key: "Environment",
-                        scratch: false,
-                    },
-                ),
-            };
+            let identifier = &app.config().identifier;
+            let (dir, user_env) = command_place(folder, dirs::data_local_dir(), identifier)?;
             let machine_path = RegKey::predef(HKEY_LOCAL_MACHINE)
                 .open_subkey_with_flags(MACHINE_ENV, KEY_READ)
                 .map_err(AppError::Io)
@@ -382,6 +391,7 @@ mod platform {
             if !self.source().is_file() {
                 return Err(refused(NOT_INCLUDED));
             }
+            check_fits_on_path(&self.dir_text())?;
             {
                 let held = copy_lock();
                 self.write_record()?;
@@ -518,10 +528,9 @@ mod platform {
 #[cfg(unix)]
 mod platform {
     use super::*;
-    use crate::agent::executable_by_us;
     use crate::launch::{app_program, AppImage};
     use crate::path_launcher::platform::{
-        create_link, is_live, owned_by_us, remove_link, user_bin_dir,
+        create_link, is_live, owned_by_us, program_in, remove_link, user_bin_dir,
     };
 
     const LINK_NAME: &str = "gitdesktop";
@@ -578,7 +587,7 @@ mod platform {
         /// a link or the package's, asks again whatever the first answer. That starts a
         /// shell, so not before there is a command whose state it would tell.
         fn look(&self, ours: &Path, installed: bool) -> Option<Lookup> {
-            let look = |dirs: &[PathBuf]| look_up(dirs, ours, program_in);
+            let look = |dirs: &[PathBuf]| look_up(dirs, ours, |dir| program_in(dir, LINK_NAME));
             let first = look(self.terminal_dirs.as_ref()?);
             if !installed {
                 return Some(first);
@@ -732,15 +741,6 @@ mod platform {
             .filter(|dir| dir.is_absolute() && !image.is_some_and(|image| image.holds(dir)))
             .collect()
     }
-
-    /// The `gitdesktop` a shell runs from `dir`: it passes over a file this user can't run.
-    fn program_in(dir: &Path) -> Option<PathBuf> {
-        let program = dir.join(LINK_NAME);
-        program
-            .to_str()
-            .is_some_and(executable_by_us)
-            .then_some(program)
-    }
 }
 
 #[cfg(test)]
@@ -885,7 +885,7 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::platform::{
-        extensions, new_terminal_dirs, UserEnv, LOST_APP, NOT_INCLUDED, SOURCE_FILE,
+        command_place, extensions, new_terminal_dirs, UserEnv, LOST_APP, NOT_INCLUDED, SOURCE_FILE,
     };
     use super::*;
     use crate::launch_args::RECORD_FILE;
@@ -1084,6 +1084,86 @@ mod windows_tests {
         // Nothing installed: still fine, and still nothing left behind.
         p.setup.remove().unwrap();
         assert!(!p.key.exists());
+    }
+
+    /// Compares the names only: no key is opened.
+    #[test]
+    fn the_command_goes_below_the_named_folder_or_else_local_app_data() {
+        let placed = |folder: Option<&str>, local_data: Option<&str>| {
+            let [folder, local_data] = [folder, local_data].map(|dir| dir.map(PathBuf::from));
+            command_place(folder, local_data, "com.example.app")
+                .map(|(dir, env)| (text(dir), env.key, env.scratch))
+                .map_err(|e| e.to_string())
+        };
+        let scratch = r"Software\GitDesktopTest\TerminalCommand";
+        for local_data in [None, Some(r"C:\local")] {
+            assert_eq!(
+                placed(Some(r"C:\named"), local_data),
+                Ok((r"C:\named\com.example.app\cli".into(), scratch, true))
+            );
+        }
+        assert_eq!(
+            placed(None, Some(r"C:\local")),
+            Ok((r"C:\local\com.example.app\cli".into(), "Environment", false))
+        );
+        assert_eq!(
+            placed(None, None),
+            Err("Couldn't find the local app data folder.".into())
+        );
+    }
+
+    #[test]
+    fn a_folder_that_holds_another_programs_files_keeps_them() {
+        let mut p = place(r"Software\GitDesktopTest\TerminalSharedParent");
+        let parent = p.root.path().join("shared");
+        std::fs::create_dir(&parent).unwrap();
+        let place = command_place(Some(parent.clone()), None, "com.example.app");
+        p.setup.dir = place.unwrap().0;
+
+        let theirs = [
+            "gitdesktop.exe".to_owned(),
+            format!(".gitdesktop-notes.42.{}.old", uuid::Uuid::new_v4()),
+            ".gitdesktop-app.txt.backup.tmp".into(),
+        ]
+        .map(|name| parent.join(name));
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for file in &theirs {
+            std::fs::write(file, "theirs").unwrap();
+            let opened = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+            opened.set_modified(long_ago).unwrap();
+        }
+
+        p.setup.install().unwrap();
+        std::fs::write(p.setup.source(), "launcher two").unwrap();
+        p.setup.version = "2.0.0".into();
+        p.write_record("");
+        p.setup.refresh();
+        assert_eq!(p.launcher_body(), "launcher two");
+        assert_eq!(p.record(), text(&p.setup.app));
+        p.setup.remove().unwrap();
+        assert!(!p.setup.dir.exists());
+
+        for file in &theirs {
+            let body = std::fs::read_to_string(file);
+            assert_eq!(body.ok().as_deref(), Some("theirs"), "{}", file.display());
+        }
+    }
+
+    #[test]
+    fn a_folder_with_a_semicolon_is_refused_before_anything_is_written() {
+        let mut p = place(r"Software\GitDesktopTest\TerminalSemicolon");
+        let parent = p.root.path().join("a;b");
+        p.setup.dir = parent.join("cli");
+        p.key.set(r"C:\Tools;");
+        assert_eq!(
+            p.setup.install().unwrap_err().to_string(),
+            format!(
+                "PATH can't hold {} because of the semicolon in it.",
+                text(&p.setup.dir)
+            )
+        );
+        assert_eq!(p.setup.user_env.path().unwrap(), r"C:\Tools;");
+        assert!(!parent.exists());
     }
 
     #[test]

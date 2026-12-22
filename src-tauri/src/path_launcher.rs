@@ -278,6 +278,31 @@ pub(crate) mod platform {
         }
     }
 
+    /// Refuses a folder PATH can't hold: PATH splits at every `;`, so an added one would be
+    /// two broken entries that no later read or remove recognises.
+    pub(crate) fn check_fits_on_path(dir: &str) -> AppResult<()> {
+        if dir.contains(';') {
+            return Err(AppError::Command(format!(
+                "PATH can't hold {dir} because of the semicolon in it."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Adds the MCP launcher's `dir` to the PATH value of the key `open` gives, and answers
+    /// whether that value changed. `ready` puts the launcher in `dir` first, since an empty
+    /// folder on PATH is useless; neither runs for a folder PATH can't hold.
+    pub(super) fn add_launcher(
+        dir: &str,
+        old: Option<&str>,
+        ready: impl FnOnce() -> AppResult<()>,
+        open: impl FnOnce() -> AppResult<RegKey>,
+    ) -> AppResult<bool> {
+        check_fits_on_path(dir)?;
+        ready()?;
+        edit_path_value(&open()?, |now| path_with_launcher(now, dir, old))
+    }
+
     /// `current` without `dir` and without the `old` install-dir entry: GitDesktop added
     /// both, so both are ours to reverse.
     pub(crate) fn path_without_launcher(current: &str, dir: &str, old: Option<&str>) -> String {
@@ -359,13 +384,11 @@ pub(crate) mod platform {
 
     pub(super) fn install_impl(version: &str) -> AppResult<PathLauncherStatus> {
         let dir = launcher_dir()?;
-        // Materialize the managed launcher copy FIRST — putting an empty dir on
-        // PATH is useless. On dev builds (management inactive) this is a no-op
-        // returning the install-dir exe. Ensure errors propagate.
-        crate::mcp_launcher::ensure(version)?;
-        let env = open_user_env(KEY_READ | KEY_WRITE)?;
-        let old = old_entry(&dir);
-        if edit_path_value(&env, |now| path_with_launcher(now, &dir, old.as_deref()))? {
+        // On dev builds (management inactive) this is a no-op returning the install-dir
+        // exe.
+        let ready = || crate::mcp_launcher::ensure(version).map(|_| ());
+        let open = || open_user_env(KEY_READ | KEY_WRITE);
+        if add_launcher(&dir, old_entry(&dir).as_deref(), ready, open)? {
             broadcast_env_change();
         }
         Ok(PathLauncherStatus {
@@ -443,11 +466,12 @@ pub(crate) mod platform {
             self.path_dirs().any(|dir| dir == self.bin)
         }
 
-        /// Whether some `gitdesktop-mcp` on `$PATH` leads to a file. A dangling link
-        /// doesn't: counted, it would read as added outside GitDesktop, with no button
-        /// left to repair it.
+        /// Whether a shell finds a `gitdesktop-mcp` on `$PATH`. A dangling link or a file
+        /// this user can't run doesn't count: it would read as added outside GitDesktop,
+        /// with no button left to add ours.
         fn resolvable(&self) -> bool {
-            self.path_dirs().any(|dir| dir.join(LINK_NAME).is_file())
+            self.path_dirs()
+                .any(|dir| program_in(&dir, LINK_NAME).is_some())
         }
 
         pub(super) fn status(&self) -> PathLauncherStatus {
@@ -490,6 +514,16 @@ pub(crate) mod platform {
             status.note = Some("Removed the gitdesktop-mcp launcher.".into());
             Ok(status)
         }
+    }
+
+    /// The program a shell runs from `dir` for `name`: it passes over a file this user
+    /// can't run.
+    pub(crate) fn program_in(dir: &Path, name: &str) -> Option<PathBuf> {
+        let program = dir.join(name);
+        program
+            .to_str()
+            .is_some_and(crate::agent::executable_by_us)
+            .then_some(program)
     }
 
     /// Whether `link` is a symlink pointing at `program` (our ownership test, shared by
@@ -716,7 +750,7 @@ mod windows_path_tests {
 #[cfg(all(test, windows))]
 mod windows_registry_tests {
     use super::platform::{
-        edit_path_value, path_with_dir_added, read_path_value, write_path_value,
+        add_launcher, edit_path_value, path_with_dir_added, read_path_value, write_path_value,
     };
     use winreg::enums::{
         RegType, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_EXPAND_SZ, REG_MULTI_SZ,
@@ -785,6 +819,47 @@ mod windows_registry_tests {
         hkcu.delete_subkey_all(SCRATCH).unwrap();
     }
 
+    #[test]
+    fn a_folder_with_a_semicolon_is_refused_before_anything_is_written() {
+        const SCRATCH: &str = r"Software\GitDesktopTest\PathLauncherSemicolon";
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let _ = hkcu.delete_subkey_all(SCRATCH);
+        let open = || {
+            let access = KEY_READ | KEY_WRITE;
+            Ok(hkcu.create_subkey_with_flags(SCRATCH, access)?.0)
+        };
+        let root = tempfile::Builder::new()
+            .prefix("gd-path-launcher-")
+            .tempdir()
+            .unwrap();
+        let add = |name: &str| {
+            let dir = root.path().join(name).join("bin");
+            let ready = || Ok(std::fs::create_dir_all(&dir)?);
+            let added = add_launcher(dir.to_str().unwrap(), None, ready, open);
+            (dir, added)
+        };
+
+        for name in ["a;b", ";", "a;"] {
+            let (dir, added) = add(name);
+            assert_eq!(
+                added.unwrap_err().to_string(),
+                format!(
+                    "PATH can't hold {} because of the semicolon in it.",
+                    dir.display()
+                )
+            );
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+            assert!(hkcu.open_subkey(SCRATCH).is_err());
+        }
+
+        // Any other name goes on as it is.
+        let (dir, added) = add("50% & more");
+        assert!(added.unwrap() && dir.is_dir());
+        let (path, _) = read_path_value(&open().unwrap()).unwrap();
+        assert_eq!(path, dir.to_str().unwrap());
+        hkcu.delete_subkey_all(SCRATCH).unwrap();
+    }
+
     /// Round-trips the *real* registry read/write helpers against a throwaway key
     /// under `HKCU\Software`, validating the UTF-16LE encoding and — critically —
     /// that a write preserves `REG_EXPAND_SZ` so a user's `%VAR%` PATH entries
@@ -830,6 +905,7 @@ mod windows_registry_tests {
 mod unix_tests {
     use super::platform::Launcher;
     use super::*;
+    use crate::test_exec::write_executable;
     use std::os::unix::fs::symlink;
 
     fn launcher() -> (tempfile::TempDir, Launcher) {
@@ -838,7 +914,7 @@ mod unix_tests {
             .tempdir()
             .unwrap();
         let program = root.path().join("app");
-        std::fs::write(&program, "").unwrap();
+        write_executable(&program, "");
         let bin = root.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let launcher = Launcher {
@@ -867,7 +943,7 @@ mod unix_tests {
     #[test]
     fn a_live_link_to_another_program_is_on_path_and_never_replaced() {
         let (root, launcher) = launcher();
-        std::fs::write(root.path().join("other"), "").unwrap();
+        write_executable(&root.path().join("other"), "");
         // The relative one is read from the link's folder.
         for target in [root.path().join("other"), "../other".into()] {
             symlink(&target, launcher.link()).unwrap();
@@ -881,6 +957,35 @@ mod unix_tests {
             assert!(launcher.remove().is_err());
             assert_eq!(std::fs::read_link(launcher.link()).unwrap(), target);
             std::fs::remove_file(launcher.link()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_run_is_not_the_launcher() {
+        let (root, mut launcher) = launcher();
+        let other = root.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let found = other.join("gitdesktop-mcp");
+        let bin = launcher.bin.clone();
+        let paths = [vec![&other], vec![&other, &bin]]
+            .map(|dirs| std::env::join_paths(dirs).expect("a PATH value"));
+
+        std::fs::write(&found, "").unwrap();
+        for path in &paths {
+            launcher.path = Some(path.clone());
+            assert!(!launcher.status().on_path, "{path:?}");
+        }
+        // Our own link behind it is still found, by a shell that looks in its folder.
+        assert!(launcher.install().unwrap().on_path);
+        launcher.path = Some(paths[0].clone());
+        assert!(!launcher.status().on_path);
+        launcher.remove().unwrap();
+
+        write_executable(&found, "");
+        for path in &paths {
+            launcher.path = Some(path.clone());
+            let status = launcher.status();
+            assert!(status.on_path && !status.managed, "{path:?}");
         }
     }
 

@@ -168,6 +168,10 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
     launcherPathPending || launcherPathFetching
       ? "Preparing the MCP launcher…"
       : launcherErrorMessage;
+  // The query keeps the path of an earlier opening while it asks again and after a
+  // failure, so nothing below shows or writes `launcherPath` itself.
+  const usableLauncherPath =
+    launcherDisabledReason === null ? launcherPath : undefined;
   // In SHAREABLE mode `entry.command` is the constant `${GITDESKTOP_BIN:-gitdesktop-mcp}` —
   // independent of the local launcher, so a pending/failed ensure must not block the one path
   // that provably works. Only personal mode embeds the absolute path.
@@ -178,8 +182,8 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
   const confirmDisabledReason =
     shownTarget === "project" ? entryDisabledReason : launcherDisabledReason;
 
-  // Single source of truth for both Copy and Write — the exact entry that gets
-  // merged into .mcp.json under `mcpServers.gitdesktop`.
+  // Single source of truth for the preview, Copy and Write — the exact entry merged into
+  // .mcp.json under `mcpServers.gitdesktop`.
   const entry = useMemo(() => {
     const args = shareable
       ? ["mcp", "--repo", "${CLAUDE_PROJECT_DIR:-.}"]
@@ -192,7 +196,9 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
     // stray flag can never emit without its prerequisite.
     if (allowGitWrite && allowDestructive) args.push("--allow-destructive");
     return {
-      command: shareable ? "${GITDESKTOP_BIN:-gitdesktop-mcp}" : launcherPath,
+      command: shareable
+        ? "${GITDESKTOP_BIN:-gitdesktop-mcp}"
+        : usableLauncherPath,
       args,
     };
   }, [
@@ -202,11 +208,11 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
     allowGitWrite,
     allowDestructive,
     repoPath,
-    launcherPath,
+    usableLauncherPath,
   ]);
 
-  // Display-only: while the launcher path resolves, `entry.command` is undefined, so show a
-  // muted "…" rather than a JSON object with a missing command. Emission is disabled in that
+  // Display-only: without a usable launcher path `entry.command` is undefined, so show
+  // "…" rather than a JSON object with a missing command. Emission is disabled in that
   // state, so the real `entry` — never the placeholder — is what writes.
   const snippet = JSON.stringify(
     {
@@ -263,7 +269,7 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
       target === "claude" ? "${CLAUDE_PROJECT_DIR:-.}" : ".",
       ...wantedAllowFlags(),
     ];
-    return { command: launcherPath, args };
+    return { command: usableLauncherPath, args };
   }
 
   // `replaced` = an existing entry was overwritten (reinstall/migrate) so the global toast

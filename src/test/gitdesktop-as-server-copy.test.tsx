@@ -1,11 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { GitDesktopAsServer } from "@/features/settings/mcp/GitDesktopAsServer";
 import { copyText } from "@/lib/clipboard";
 import {
+  mcpGlobalInstall,
+  mcpJsonWrite,
   mcpLauncherPath,
   pathLauncherInstall,
   pathLauncherRemove,
@@ -24,6 +26,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   mcpLauncherPath: vi.fn(async () => LAUNCHER),
   mcpGlobalStatus: vi.fn(async () => ({})),
+  mcpJsonWrite: vi.fn(async () => ({ written: true, existed: false })),
+  mcpGlobalInstall: vi.fn(async () => ({ written: true, existed: false })),
   pathLauncherStatus: vi.fn(async () => ({
     onPath: false,
     managed: false,
@@ -125,6 +129,117 @@ describe("GitDesktopAsServer Copy", () => {
     expect(copy(), "gone").toHaveAttribute("aria-disabled", "true");
     expect(copyText).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    { entry: "personal", shareable: false },
+    { entry: "shareable", shareable: true },
+  ])(
+    "shows, copies, writes and installs the $entry command only while it is usable",
+    async ({ shareable }) => {
+      vi.mocked(copyText).mockClear().mockResolvedValue(true);
+      const user = userEvent.setup();
+      await openDisclosure(user);
+      await screen.findByText(new RegExp(LAUNCHER));
+      if (shareable)
+        await user.click(
+          screen.getByRole("checkbox", { name: "Shareable entry" }),
+        );
+
+      const preview = () => screen.getByText(/"mcpServers"/).textContent ?? "";
+      /** Reads the preview, presses every control that emits a config, and holds
+       *  what each one sent to it. The client installs always embed the path. */
+      const expectEmitted = async (path: string | null, state: string) => {
+        const command = shareable
+          ? "${GITDESKTOP_BIN:-gitdesktop-mcp}"
+          : (path ?? "…");
+        const shown = preview();
+        expect(JSON.parse(shown).mcpServers.gitdesktop.command, state).toBe(
+          command,
+        );
+        vi.mocked(copyText).mockClear();
+        await user.click(screen.getByRole("button", { name: /^Cop(y|ied)$/ }));
+        await act(() => Promise.resolve());
+        expect(vi.mocked(copyText).mock.calls, state).toEqual(
+          command === "…" ? [] : [[shown]],
+        );
+
+        vi.mocked(mcpJsonWrite).mockClear();
+        const write = () =>
+          screen.getByRole("button", { name: "Write to .mcp.json" });
+        await user.click(write());
+        await act(() => Promise.resolve());
+        expect(vi.mocked(mcpJsonWrite).mock.calls, state).toEqual(
+          command === "…"
+            ? []
+            : [["C:/repo", { command, args: expect.any(Array) }, false]],
+        );
+        expect(write().getAttribute("aria-disabled") === "true", state).toBe(
+          command === "…",
+        );
+
+        vi.mocked(mcpGlobalInstall).mockClear();
+        const installs = () =>
+          screen.getAllByRole("button", { name: "Install" });
+        expect(installs()).toHaveLength(2);
+        for (const i of [0, 1]) {
+          await user.click(installs()[i]);
+          await act(() => Promise.resolve());
+        }
+        expect(vi.mocked(mcpGlobalInstall).mock.calls, state).toEqual(
+          path === null
+            ? []
+            : ["claude", "copilot"].map((client) => [
+                client,
+                path,
+                expect.any(Array),
+                false,
+              ]),
+        );
+        for (const install of installs())
+          expect(install.getAttribute("aria-disabled") === "true", state).toBe(
+            path === null,
+          );
+      };
+      const disclosure = screen.getByRole("button", {
+        name: /Use GitDesktop as an MCP server/,
+      });
+      const reopen = async () => {
+        await user.click(disclosure);
+        await user.click(disclosure);
+      };
+      await expectEmitted(LAUNCHER, "answered");
+
+      let gone!: (e: Error) => void;
+      vi.mocked(mcpLauncherPath).mockReturnValueOnce(
+        new Promise((_resolve, reject) => {
+          gone = reject;
+        }),
+      );
+      await reopen();
+      await expectEmitted(null, "asked again");
+      await act(async () => gone(new Error("the AppImage is gone")));
+      expect(await screen.findAllByText(/the AppImage is gone/)).not.toEqual(
+        [],
+      );
+      await expectEmitted(null, "failed");
+
+      const MOVED = "C:/moved/gitdesktop-mcp.exe";
+      let found!: (path: string) => void;
+      vi.mocked(mcpLauncherPath).mockReturnValueOnce(
+        new Promise((resolve) => {
+          found = resolve;
+        }),
+      );
+      await reopen();
+      await expectEmitted(null, "asked after a failure");
+      await act(async () => found(MOVED));
+      await waitFor(() =>
+        expect(screen.queryByText(/the AppImage is gone/)).toBeNull(),
+      );
+      await expectEmitted(MOVED, "answered again");
+    },
+    30_000,
+  );
 });
 
 describe("GitDesktopAsServer command-line launcher", () => {

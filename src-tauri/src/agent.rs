@@ -20358,12 +20358,26 @@ mod login_shell_tests {
         LOGIN_SHELL_CACHE_CAP,
     };
     use crate::proc_tree::test_support::HANG_GUARD;
-    use crate::source_scan::spliced;
+    use crate::source_scan::{spliced, Scan};
+
+    /// Whether the fn headed `header` in `src` calls `name` once, with exactly `args`.
+    fn calls_once_with(src: &str, header: &str, name: &str, args: &[&str]) -> bool {
+        let Some(start) = src.find(header).map(|at| at + 1) else {
+            return false;
+        };
+        let Some(len) = src[start..].find("\n}\n") else {
+            return false;
+        };
+        let scan = Scan::body(header.trim_start(), &src[start..start + len]);
+        let calls = scan.calls(name);
+        calls.len() == 1 && calls.expect_one().args_are(args)
+    }
 
     /// Breaches of the probe's guard shape in `src` (this file's text). Each body is
     /// found by its header at a line start, so the indented test text never stands in
-    /// for a production fn, and read through [`stripped_fn_body`]. No test runs the
-    /// wrapper, so this is its only guard.
+    /// for a production fn. The PATH each shell starts from is read as syntax nodes, the
+    /// rest through [`stripped_fn_body`]. No test runs the wrapper, so this is its only
+    /// guard.
     fn probe_guard_violations(src: &str) -> Vec<String> {
         let mut bad = Vec::new();
         let mut core = None;
@@ -20384,15 +20398,22 @@ mod login_shell_tests {
             }
             // The group kill relies on the shell leading a session of its own, and the
             // wrapper reaches the shell only through the guarded core.
-            let required = match name {
-                "configure_probe_shell" => "libc::setsid()",
-                "run_probe_shell" => "configure_probe_shell(",
-                "login_shell_command" => {
-                    "sanitize_child_env_with(&mutcmd,child_env_overrides(),merged_path)"
-                }
-                _ => "run_probe_shell(",
+            let in_text = |call: &'static str| (call, code.contains(call));
+            let (required, held) = match name {
+                "configure_probe_shell" => in_text("libc::setsid()"),
+                "run_probe_shell" => in_text("configure_probe_shell("),
+                "login_shell_command" => (
+                    "sanitize_child_env_with(&mutcmd,child_env_overrides(),merged_path)",
+                    calls_once_with(
+                        src,
+                        header,
+                        "sanitize_child_env_with",
+                        &["&mut cmd", "child_env_overrides()", "merged_path"],
+                    ),
+                ),
+                _ => in_text("run_probe_shell("),
             };
-            if !code.contains(required) {
+            if !held {
                 bad.push(format!("{name} does not call {required}"));
             }
             if name == "run_login_shell" && code.contains(".spawn()") {
@@ -20416,19 +20437,24 @@ mod login_shell_tests {
         }
         // Which PATH each caller's shell starts from: a capture must see only what the
         // profile adds now, a lookup what the app's own children see.
-        for (header, call, breach) in [
+        for (header, path, breach) in [
             (
                 "\nasync fn capture_shell_path(",
-                "run_login_shell(&script,&marker,None)",
+                "None",
                 "a capture starts from an earlier capture's PATH",
             ),
             (
                 "\nasync fn probe_login_shell(",
-                "run_login_shell(&script,&marker,merged.as_deref())",
+                "merged.as_deref()",
                 "a lookup doesn't start from the merged PATH",
             ),
         ] {
-            if !stripped_fn_body(src, header).is_some_and(|code| code.contains(call)) {
+            if !calls_once_with(
+                src,
+                header,
+                "run_login_shell",
+                &["&script", "&marker", path],
+            ) {
                 bad.push(breach.into());
             }
         }
@@ -20518,6 +20544,15 @@ mod login_shell_tests {
             ),
             (
                 edit(capture, "None)", "merged_shell_path().as_deref())"),
+                "a capture starts from an earlier capture's PATH",
+            ),
+            // The call spelled only in a string.
+            (
+                edit(
+                    capture,
+                    "run_login_shell(&script, &marker, None)",
+                    "other_shell(\"run_login_shell(&script, &marker, None)\")",
+                ),
                 "a capture starts from an earlier capture's PATH",
             ),
             (

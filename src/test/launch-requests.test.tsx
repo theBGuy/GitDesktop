@@ -78,11 +78,17 @@ const clone = (source: string, parentDir = "C:\\code"): LaunchRequest => ({
 });
 
 function deferred<T>() {
-  const gate: { resolve?: (value: T) => void } = {};
-  const promise = new Promise<T>((resolve) => {
+  const gate: { resolve?: (value: T) => void; reject?: (e: Error) => void } =
+    {};
+  const promise = new Promise<T>((resolve, reject) => {
     gate.resolve = resolve;
+    gate.reject = reject;
   });
-  return { promise, resolve: (value: T) => gate.resolve?.(value) };
+  return {
+    promise,
+    resolve: (value: T) => gate.resolve?.(value),
+    reject: (e: Error) => gate.reject?.(e),
+  };
 }
 
 /** Runs out the take chain and the registration behind it. */
@@ -104,6 +110,10 @@ function Host({ ready = true, dialog = false }) {
 }
 
 const openedPaths = () => h.openByPath.mock.calls.map(([path]) => path);
+const landed = () => [
+  ...openedPaths(),
+  ...h.onClone.mock.calls.map(([prefill]) => prefill.source),
+];
 const toasts = () => [
   ...vi.mocked(toast).mock.calls,
   ...vi.mocked(toast.error).mock.calls,
@@ -342,19 +352,85 @@ describe("taking a request", () => {
     expect(h.onClone).toHaveBeenCalledTimes(1);
   });
 
-  it("lands two hand-offs in the order they were asked for", async () => {
+  it.each([
+    { older: clone("o/older"), newer: open("/newer"), slow: "first" },
+    { older: clone("o/older"), newer: open("/newer"), slow: "second" },
+    { older: open("/older"), newer: clone("o/newer"), slow: "first" },
+    { older: open("/older"), newer: clone("o/newer"), slow: "second" },
+    { older: open("/older"), newer: open("/newer"), slow: "first" },
+    { older: open("/older"), newer: open("/newer"), slow: "second" },
+  ])(
+    "in a ready app, $older.kind then $newer.kind with a slow $slow take lands only the newer",
+    async ({ older, newer, slow }) => {
+      // As in the app: the dialog a clone opens would refuse the next request.
+      const dialog = document.createElement("div");
+      dialog.setAttribute("data-slot", "dialog-content");
+      dialog.setAttribute("data-open", "");
+      h.onClone.mockImplementation(() => document.body.append(dialog));
+      try {
+        render(<Host />);
+        await flush();
+        const first = deferred<LaunchRequest | null>();
+        const second = deferred<LaunchRequest | null>();
+        h.take
+          .mockReturnValueOnce(first.promise)
+          .mockReturnValueOnce(second.promise);
+        h.emit?.();
+        h.emit?.();
+        if (slow === "first") second.resolve(newer);
+        else first.resolve(older);
+        await flush();
+        expect(landed(), "one still being taken").toEqual([]);
+        if (slow === "first") first.resolve(older);
+        else second.resolve(newer);
+        await flush();
+        expect(landed()).toEqual([
+          newer.kind === "open" ? "/newer" : "o/newer",
+        ]);
+        expect(toasts()).toEqual([]);
+      } finally {
+        dialog.remove();
+      }
+    },
+  );
+
+  it.each([
+    ["open", "answers null", open("/only")],
+    ["open", "fails", open("/only")],
+    ["clone", "answers null", clone("/only")],
+    ["clone", "fails", clone("/only")],
+  ])(
+    "in a ready app, lands one %s when the take after it %s",
+    async (_kind, ends, request) => {
+      render(<Host />);
+      await flush();
+      const second = deferred<LaunchRequest | null>();
+      h.take.mockResolvedValueOnce(request).mockReturnValueOnce(second.promise);
+      h.emit?.();
+      h.emit?.();
+      await flush();
+      expect(landed(), "the second still being taken").toEqual([]);
+      if (ends === "fails") second.reject(new Error("no transport"));
+      else second.resolve(null);
+      await flush();
+      expect(landed()).toEqual(["/only"]);
+      expect(toasts()).toEqual([]);
+    },
+  );
+
+  it("takes and lands the next request after a landing that threw", async () => {
     render(<Host />);
     await flush();
-    const first = deferred<LaunchRequest | null>();
-    h.take
-      .mockReturnValueOnce(first.promise)
-      .mockResolvedValueOnce(open("/second"));
-    h.emit?.();
+    h.onClone.mockImplementationOnce(() => {
+      throw new Error("no dialog");
+    });
+    h.take.mockResolvedValueOnce(clone("o/n"));
     h.emit?.();
     await flush();
-    first.resolve(open("/first"));
+    h.take.mockResolvedValueOnce(open("/next"));
+    h.emit?.();
     await flush();
-    expect(openedPaths()).toEqual(["/first", "/second"]);
+    expect(openedPaths()).toEqual(["/next"]);
   });
 
   it("stops listening when its host unmounts", async () => {
@@ -408,10 +484,6 @@ describe("a request that had to wait", () => {
   const openAnother = () => {
     h.opens += 1;
   };
-  const landed = () => [
-    ...openedPaths(),
-    ...h.onClone.mock.calls.map(([prefill]) => prefill.source),
-  ];
 
   it.each([
     { request: open("/r"), since: "a navigation", act: navigate, lands: [] },
@@ -510,6 +582,60 @@ describe("a request that had to wait", () => {
     expect(landed()).toEqual(["/newest"]);
   });
 
+  const kinds = [
+    { request: open("/newer"), lands: ["/newer"] },
+    { request: clone("o/newer"), lands: ["o/newer"] },
+  ];
+  it.each(
+    kinds.flatMap(({ request, lands }) => [
+      { request, opened: "between the two hand-offs", lands },
+      { request, opened: "after both hand-offs", lands: [] },
+    ]),
+  )(
+    "in a ready app, $request.kind brought by the older hand-off's take, another repository opened $opened: lands $lands",
+    async ({ request, opened, lands }) => {
+      render(<Host />);
+      await flush();
+      const first = deferred<LaunchRequest | null>();
+      h.take.mockReturnValueOnce(first.promise);
+      h.emit?.();
+      await flush();
+      if (opened === "between the two hand-offs") openAnother();
+      h.emit?.();
+      if (opened === "after both hand-offs") openAnother();
+      // The newer one had replaced the older in the slot, so its own take finds
+      // the slot empty.
+      first.resolve(request);
+      await flush();
+      expect(
+        h.take,
+        "mount, registration, two hand-offs",
+      ).toHaveBeenCalledTimes(4);
+      expect(landed()).toEqual(lands);
+      expect(toasts()).toEqual([]);
+    },
+  );
+
+  it.each(kinds)(
+    "$request.kind left by a first launch keeps its date when the registration's take finds nothing",
+    async ({ request }) => {
+      const first = deferred<LaunchRequest | null>();
+      const registered = deferred<() => void>();
+      h.take.mockReturnValueOnce(first.promise);
+      h.listen.mockReturnValueOnce(registered.promise);
+      render(<Host />);
+      await flush();
+      openAnother();
+      registered.resolve(h.unlisten);
+      await flush();
+      first.resolve(request);
+      await flush();
+      expect(h.take).toHaveBeenCalledTimes(2);
+      expect(landed()).toEqual([]);
+      expect(toasts()).toEqual([]);
+    },
+  );
+
   it("isn't judged like that once the app is ready: an earlier hand-off's landing drops nothing", async () => {
     render(<Host />);
     await flush();
@@ -526,6 +652,209 @@ describe("a request that had to wait", () => {
     await flush();
     expect(landed()).toEqual(["/first", "/second"]);
   });
+
+  const inFlight = [
+    { request: open("/r"), since: "an open", act: openAnother, lands: [] },
+    { request: clone("o/n"), since: "an open", act: openAnother, lands: [] },
+    {
+      request: open("/r"),
+      since: "a navigation",
+      act: navigate,
+      lands: ["/r"],
+    },
+    {
+      request: clone("o/n"),
+      since: "a navigation",
+      act: navigate,
+      lands: ["o/n"],
+    },
+  ];
+  it.each(inFlight)(
+    "in a ready app, $request.kind with $since during its take lands $lands, and says nothing",
+    async ({ request, act: meanwhile, lands }) => {
+      render(<Host />);
+      await flush();
+      const slow = deferred<LaunchRequest | null>();
+      h.take.mockReturnValueOnce(slow.promise);
+      h.emit?.();
+      await flush();
+      meanwhile();
+      slow.resolve(request);
+      await flush();
+      expect(landed()).toEqual(lands);
+      expect(toasts()).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["an open", openAnother],
+    ["a navigation", navigate],
+  ])(
+    "in a ready app, shows an unusable launch's message with %s during its take",
+    async (_since, meanwhile) => {
+      render(<Host />);
+      await flush();
+      const slow = deferred<LaunchRequest | null>();
+      h.take.mockReturnValueOnce(slow.promise);
+      h.emit?.();
+      await flush();
+      meanwhile();
+      slow.resolve(invalid);
+      await flush();
+      expect(toasts()).toEqual([["Can't use it."]]);
+    },
+  );
+});
+
+describe("every order of two hand-offs, an open of the user's and the registration", () => {
+  type Step = "clone" | "open" | "user opens" | "registered";
+  const orders = (left: Step[]): Step[][] =>
+    left.length === 0
+      ? [[]]
+      : left.flatMap((step) =>
+          orders(left.filter((s) => s !== step)).map((rest) => [step, ...rest]),
+        );
+  /** Its microtasks have all run once a macrotask does. */
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  // No dialog in the page: the one a landed clone opens would refuse the next.
+  const Bare = () => {
+    useLaunchRequests({ ready: true, onClone: h.onClone });
+    return null;
+  };
+
+  /** Runs one order against a fake of the backend's slot, and answers after which
+   *  step each request landed (0 is the mount). `delivered[i]` says whether the
+   *  answers outstanding after step i arrive then or stay held; after the last
+   *  step they all arrive. */
+  async function run(
+    order: Step[],
+    delivered: boolean[],
+    heardAtOnce: boolean,
+  ) {
+    const landings: { kind: string; after: number }[] = [];
+    const answers: (() => void)[] = [];
+    let slot: LaunchRequest | null = null;
+    let hear: (() => void) | undefined;
+    let register = () => undefined as void;
+    let at = 0;
+    const lands = (kind: string) => {
+      landings.push({ kind, after: at });
+      h.opens += 1;
+    };
+    h.take.mockImplementation(() => {
+      const request = slot;
+      slot = null;
+      return new Promise((resolve) => answers.push(() => resolve(request)));
+    });
+    h.listen.mockImplementation((_name, cb) => {
+      if (heardAtOnce) hear = cb;
+      return new Promise((resolve) => {
+        register = () => {
+          hear = cb;
+          resolve(h.unlisten);
+        };
+      });
+    });
+    h.onClone.mockImplementation(() => lands("clone"));
+    h.openByPath.mockImplementation(async () => {
+      lands("open");
+      h.moves += 1;
+      return true;
+    });
+    const deliver = async () => {
+      await settle();
+      for (let next = answers.shift(); next; next = answers.shift()) {
+        next();
+        await settle();
+      }
+    };
+    const act: Record<Step, () => void> = {
+      clone: () => {
+        slot = clone("o/n");
+        hear?.();
+      },
+      open: () => {
+        slot = open("/r");
+        hear?.();
+      },
+      "user opens": () => {
+        h.opens += 1;
+        h.moves += 1;
+      },
+      registered: () => register(),
+    };
+    const view = render(<Bare />);
+    for (const arrive of [...delivered, true]) {
+      if (at > 0) act[order[at - 1]]();
+      await (arrive ? deliver() : settle());
+      at += 1;
+    }
+    view.unmount();
+    return landings;
+  }
+
+  /** What is wrong with these landings, judged from the order alone. */
+  function wrong(
+    order: Step[],
+    heardAtOnce: boolean,
+    landings: { kind: string; after: number }[],
+  ) {
+    const when = (step: Step) => order.indexOf(step) + 1;
+    const [older, newer] =
+      when("clone") < when("open")
+        ? (["clone", "open"] as const)
+        : (["open", "clone"] as const);
+    const opened = when("user opens");
+    /** Whether the user's open outranks it. One handed over before the listener
+     *  exists is heard by nobody and dated by the registration, so an open that
+     *  came before the registration doesn't. */
+    const outranked = (kind: "clone" | "open") => {
+      const unheard = !heardAtOnce && when(kind) < when("registered");
+      return (unheard ? when("registered") : when(kind)) < opened;
+    };
+    const found: string[] = [];
+    for (const kind of [older, newer]) {
+      const landed = landings.filter((l) => l.kind === kind);
+      const name = `the ${kind === newer ? "newer" : "older"} request (${kind})`;
+      if (landed.length > 1)
+        found.push(`${name} landed ${landed.length} times`);
+      // One that landed before the user's open came was in time.
+      if (outranked(kind) && landed.some((l) => l.after >= opened))
+        found.push(`${name} landed over the user's open`);
+      if (kind === older && landed.some((l) => l.after >= when(newer)))
+        found.push(`${name} landed after the newer one came`);
+      if (kind === newer && !outranked(kind) && landed.length === 0)
+        found.push(`${name} never landed`);
+    }
+    return found;
+  }
+
+  it("lands the newest request once unless the user opened a repository since, and no outdated one", async () => {
+    const broken: string[] = [];
+    let ran = 0;
+    const deliveries = Array.from({ length: 16 }, (_, bits) =>
+      [1, 2, 4, 8].map((bit) => (bits & bit) !== 0),
+    );
+    for (const heardAtOnce of [true, false])
+      for (const order of orders(["clone", "open", "user opens", "registered"]))
+        for (const delivered of deliveries) {
+          // With the registration first, both listeners hear the same.
+          if (!heardAtOnce && order[0] === "registered") break;
+          const landings = await run(order, delivered, heardAtOnce);
+          ran += 1;
+          const found = wrong(order, heardAtOnce, landings);
+          if (found.length === 0) continue;
+          const steps = ["mount", ...order]
+            .map((s, i) => `${s}${delivered[i] ? " (answers arrive)" : ""}`)
+            .join(", ");
+          broken.push(
+            `${steps}; listener ${heardAtOnce ? "hears before it is registered" : "hears once registered"}: ${found.join("; ")}`,
+          );
+        }
+    expect(ran, "16 deliveries of 24 orders and of 18").toBe(672);
+    expect(broken.length, `failing orders, the first: ${broken[0]}`).toBe(0);
+    expect(toasts()).toEqual([]);
+  }, 30_000);
 });
 
 describe("landing a request", () => {

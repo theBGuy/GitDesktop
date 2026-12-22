@@ -30,25 +30,28 @@ interface Since {
 interface Waiting extends Since {
   request: LaunchRequest;
 }
-let asked: Since = { noNewerOpen: () => true, nothingSince: () => true };
 
-/** Takes whatever is pending. One at a time: two in flight could answer out of
- *  order and let the older request replace the newer one. The slot holds only the
- *  newest request, so a take that had to queue is dated by the newest call. */
-function take() {
-  asked = {
+/** Takes whatever is pending, one at a time so answers can't swap order, and dates
+ *  it by this call. An earlier take can bring a newer hand-off's request, so the
+ *  hand-off's own `announced` take, which then finds the slot empty, dates it again.
+ *  Only the last take queued lands, whatever it answered itself. */
+function take(announced: boolean) {
+  const since: Since = {
     noNewerOpen: repoOpenOrderWatermark(),
     nothingSince: repoOpenWatermark(),
   };
-  takes = takes
+  const mine = takes
     .then(async () => {
-      const since = asked;
       const request = await takeLaunchRequest();
-      if (request === null) return;
-      waiting = { request, ...since };
-      for (const land of landings) land();
+      if (request !== null) waiting = { request, ...since };
+      else if (announced && waiting !== null)
+        waiting = { ...waiting, ...since };
+    })
+    .finally(() => {
+      if (mine === takes) for (const land of landings) land();
     })
     .catch(() => undefined);
+  takes = mine;
 }
 
 /** Resolves once no take is in flight, those queued during the wait included.
@@ -70,12 +73,16 @@ function claimWaiting(): Waiting | null {
   return next;
 }
 
-/** Whether the user's own later choice outranks a request that had to wait: the
- *  welcome screen and the tabs answer before the app is ready to land one. */
-function isRetired({ request, noNewerOpen, nothingSince }: Waiting): boolean {
+/** Whether the user's own later choice outranks a request: a newer open always
+ *  does. A navigation does only for an open that `waited` for the app: once the app
+ *  is ready, an earlier hand-off's landing navigates while a later one is taken. */
+function isRetired(
+  { request, noNewerOpen, nothingSince }: Waiting,
+  waited: boolean,
+): boolean {
   switch (request.kind) {
     case "open":
-      return !nothingSince();
+      return waited ? !nothingSince() : !noNewerOpen();
     case "clone":
       return !noNewerOpen();
     case "invalid":
@@ -108,8 +115,10 @@ async function openFromTerminal(
  * Lands what a terminal asked for (`gitdesktop open`, `gitdesktop clone`), from
  * a first launch or handed over by a second one. A request waits until `ready`,
  * for the listener's registration and until no take is in flight; meanwhile a
- * newer one replaces it and a newer choice of the user's drops it. Mounted once,
- * in App.
+ * newer one replaces it and a newer choice of the user's drops it. One handed over
+ * between the first take and the listener's registration is dated by the
+ * registration: its order against a repository picked in that gap is unknown, so
+ * the request wins. Mounted once, in App.
  */
 export function useLaunchRequests({
   ready,
@@ -122,12 +131,10 @@ export function useLaunchRequests({
   const caughtUpRef = useRef(false);
   const subscribedRef = useRef<Promise<void>>(Promise.resolve());
 
-  // Only a request that `waited` is judged against what came since: an earlier
-  // hand-off's own landing can navigate while a later one is being taken.
   const land = useEffectEvent((waited: boolean) => {
     if (!ready || !caughtUpRef.current) return;
     const next = claimWaiting();
-    if (next === null || (waited && isRetired(next))) return;
+    if (next === null || isRetired(next, waited)) return;
     const { request } = next;
     if (request.kind === "invalid") {
       toast.error(request.message);
@@ -168,16 +175,16 @@ export function useLaunchRequests({
     let cancelled = false;
     let unlisten: UnlistenFn | undefined;
     const subscribe = async () => {
-      const stop = await listen("launch-request", take);
+      const stop = await listen("launch-request", () => take(true));
       if (cancelled) {
         stop();
         return;
       }
       unlisten = stop;
       // A hand-off between the mount take and this registration reached nobody.
-      take();
+      take(false);
     };
-    take();
+    take(false);
     subscribedRef.current = subscribe().catch(() => undefined);
     return () => {
       cancelled = true;

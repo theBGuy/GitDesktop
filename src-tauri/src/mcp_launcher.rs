@@ -12,11 +12,12 @@
 //! lock, the distinct filename defeats kill-by-name. Safe because MCP dispatch
 //! is argv[0]-independent (`main.rs` checks `argv[1] == "mcp"`).
 //!
-//! Management is ACTIVE only on Windows release builds, or under the
-//! `GD_MCP_LAUNCHER_DIR` override (which exists so dev/live validation can
-//! exercise it). Otherwise the launcher path is simply `current_exe()`, or the
-//! AppImage file when its runtime started this process.
+//! Management is ACTIVE only on Windows release builds, or under
+//! `GD_MCP_LAUNCHER_DIR`, which stands in for `%LOCALAPPDATA%` so dev/live
+//! validation can exercise it. Otherwise the launcher path is simply
+//! `current_exe()`, or the AppImage file when its runtime started this process.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -35,9 +36,9 @@ use crate::launch::AppImage;
 /// the next one can't overwrite.
 static ENSURE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Env override for the managed bin directory. Set → that dir is used as the
-/// managed bin dir in ALL builds (this is how dev/live validation exercises the
-/// copy/refresh machinery without shipping a release build).
+/// Names the PARENT of the managed bin directory ([`bin_dir_from`]) and turns management
+/// on in ALL builds (this is how dev/live validation exercises the copy/refresh
+/// machinery without shipping a release build).
 const LAUNCHER_DIR_ENV: &str = "GD_MCP_LAUNCHER_DIR";
 
 /// Launcher filename inside the bin dir — a distinct name so the NSIS
@@ -73,22 +74,28 @@ enum Resolution {
     Inactive(PathBuf),
 }
 
-/// The managed bin directory, if management is active for this build/env:
-/// `GD_MCP_LAUNCHER_DIR` (all builds) → Windows release
-/// `data_local_dir()/<identifier>/bin` → `None` (inactive). `data_local_dir()`
-/// (Local), NOT `data_dir()` (Roaming) — a ~50MB exe must not roam.
+/// The managed bin directory, if management is active for this build/env: in the folder
+/// `GD_MCP_LAUNCHER_DIR` names (all builds) → in `data_local_dir()` (Windows release) →
+/// `None` (inactive). `data_local_dir()` (Local), NOT `data_dir()` (Roaming): a ~50MB
+/// exe must not roam.
 pub(crate) fn managed_bin_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os(LAUNCHER_DIR_ENV) {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
-        }
-    }
-    #[cfg(windows)]
-    if !cfg!(debug_assertions) {
-        return dirs::data_local_dir()
-            .map(|d| d.join(crate::local_prs::APP_IDENTIFIER).join("bin"));
-    }
-    None
+    let default_parent = if cfg!(all(windows, not(debug_assertions))) {
+        dirs::data_local_dir()
+    } else {
+        None
+    };
+    bin_dir_from(std::env::var_os(LAUNCHER_DIR_ENV), default_parent)
+}
+
+/// The managed bin directory below `folder`, unless that is empty, else below
+/// `default_parent`. Every file in it is ours to replace or delete, so it is always a
+/// folder only GitDesktop makes, never the parent itself.
+fn bin_dir_from(folder: Option<OsString>, default_parent: Option<PathBuf>) -> Option<PathBuf> {
+    let parent = folder
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from)
+        .or(default_parent)?;
+    Some(parent.join(crate::local_prs::APP_IDENTIFIER).join("bin"))
 }
 
 /// Resolve the launcher location. Pure w.r.t. app state (no `AppHandle`): reads
@@ -199,8 +206,7 @@ fn unique_sibling(base: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Whether `name` is one [`unique_sibling`] or `fsops::atomic_write` gives a file of ours:
-/// `.gitdesktop….<pid>.<uuid>.tmp` or `.old`. The folder can be a user's own
-/// (`GD_MCP_LAUNCHER_DIR`), so any other name is someone else's file.
+/// `.gitdesktop….<pid>.<uuid>.tmp` or `.old`. No writer of ours leaves any other name.
 fn is_our_stray(name: &str) -> bool {
     let Some(rest) = name.strip_prefix('.') else {
         return false;
@@ -529,6 +535,63 @@ mod tests {
         }
         for name in &kept {
             assert!(dir.join(name).exists(), "taken: {name}");
+        }
+    }
+
+    #[test]
+    fn the_copy_goes_below_the_named_folder_or_else_the_default_one() {
+        let below = |parent: &str| {
+            let parent = Path::new(parent);
+            Some(parent.join("com.thebguy.gitdesktop").join("bin"))
+        };
+        let default = || Some(PathBuf::from("default"));
+        for (folder, default_parent, wanted) in [
+            (Some("named"), None, below("named")),
+            (Some("named"), default(), below("named")),
+            (Some(""), default(), below("default")),
+            (Some(""), None, None),
+            (None, default(), below("default")),
+            (None, None, None),
+        ] {
+            assert_eq!(
+                bin_dir_from(folder.map(OsString::from), default_parent.clone()),
+                wanted,
+                "{folder:?} {default_parent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_that_holds_another_programs_files_keeps_them() {
+        let (_guard, parent) = scratch_dir("shared-parent");
+        let bin = bin_dir_from(Some(parent.clone().into()), None).unwrap();
+
+        let theirs = [
+            LAUNCHER_FILE.to_owned(),
+            "gitdesktop-mcp.version.json".into(),
+            format!(".gitdesktop-notes.42.{}.old", uuid::Uuid::new_v4()),
+            ".gitdesktop-mcp.version.json.backup.tmp".into(),
+        ]
+        .map(|name| parent.join(name));
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for file in &theirs {
+            std::fs::write(file, "theirs").unwrap();
+            let opened = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+            opened.set_modified(long_ago).unwrap();
+        }
+
+        let source = parent.join("source-exe");
+        std::fs::write(&source, "launcher").unwrap();
+        let dest = bin.join(LAUNCHER_FILE);
+        ensure_in_dir(&source, &dest, &marker_for(&source, "1.0.0").unwrap()).unwrap();
+        let newer = marker_for(&source, "2.0.0").unwrap();
+        refresh_dest_if_stale(&source, &dest, &newer);
+        assert_eq!(read_marker(&dest), Some(newer));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"launcher");
+
+        for file in &theirs {
+            let body = std::fs::read_to_string(file);
+            assert_eq!(body.ok().as_deref(), Some("theirs"), "{}", file.display());
         }
     }
 
