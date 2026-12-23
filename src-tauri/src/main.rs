@@ -1,19 +1,33 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::ffi::OsString;
+
+use gitdesktop_lib::launch_args::{parse, Launch};
+
 fn main() {
+    // `args_os`, since `args` panics on an argument that isn't valid Unicode.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let parsed = parse(&args);
     // `GitDesktop(.exe) mcp [--repo <path>]` runs the read-only Tier-3 MCP server
     // over stdio instead of launching the GUI (no window). This is what the in-app
     // "Use GitDesktop as an MCP server" config snippet points external clients at,
     // so the shipped app IS the server — nothing extra to bundle. See
     // docs/mcp-server-tier3.md.
     //
-    // NOTE: this branch must stay ahead of `run()` — release builds register the
-    // single-instance plugin in the Tauri builder there, and `gitdesktop mcp`
-    // child processes must never take (or defer to) that lock.
-    if std::env::args().nth(1).as_deref() == Some("mcp") {
+    // NOTE: this branch and the terminal's answers must stay ahead of `run()` —
+    // release builds register the single-instance plugin in the Tauri builder there,
+    // and neither a `gitdesktop mcp` child process nor a command that only prints may
+    // ever take (or defer to) that lock.
+    if parsed.launch == Launch::Mcp {
+        gitdesktop_lib::leave_the_appimage_mount();
         gitdesktop_lib::run_mcp_server();
         return;
     }
+    if let Some(code) = gitdesktop_lib::answer_terminal(&parsed) {
+        std::process::exit(code);
+    }
+    // Only here: an MCP server keeps the environment its caller gave it.
+    gitdesktop_lib::forget_the_callers_repository();
     gitdesktop_lib::run()
 }

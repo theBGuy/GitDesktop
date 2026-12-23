@@ -325,11 +325,14 @@ const HOOK_CALL = /\buseDraftCreateHold\s*\(/;
 
 const CALLERS = [
   "src/features/discussions/CreateDiscussionDialog.tsx",
+  "src/features/explore/ExploreCloneDialog.tsx",
   "src/features/issues/CreateIssueDialog.tsx",
   "src/features/issues/CreateLocalIssueDialog.tsx",
   "src/features/pulls/CreateLocalPrDialog.tsx",
   "src/features/pulls/CreatePrDialog.tsx",
   "src/features/tags/CreateReleaseDialog.tsx",
+  "src/features/welcome/CloneRepoDialog.tsx",
+  "src/features/welcome/CreateRepoDialog.tsx",
 ];
 const PROMISE_MEMBERS = [
   "src/features/projects/BoardAddDialogs.tsx",

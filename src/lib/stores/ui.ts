@@ -167,6 +167,7 @@ export type SettingsTarget =
 export const SETTINGS_ANCHOR_PANEL = {
   "agent-sandbox": "ai",
   "sidebar-tabs": "appearance",
+  "terminal-command": "terminal",
 } as const satisfies Record<string, SettingsTarget>;
 export type SettingsAnchor = keyof typeof SETTINGS_ANCHOR_PANEL;
 

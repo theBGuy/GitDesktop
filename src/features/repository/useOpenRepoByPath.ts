@@ -15,6 +15,7 @@ import {
   repoIdentityUnmemoized,
 } from "@/lib/git/repo-identity";
 import type { RepoInfo } from "@/lib/git/types";
+import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import {
   findReopenRecord,
   type ReopenRecordView,
@@ -65,23 +66,32 @@ const openClaims = createOpenClaims(
   () => useUiStore.getState().interactionEpoch,
 );
 
-// Each claim's departing tab, keyed by the check `claimRepoOpen` returned.
+// Each claim's departing tab, keyed by the check that claim returned.
 const claimedDepartures = new WeakMap<() => boolean, DepartureCell>();
 
-/** Claims an open at its REQUEST; the check fails once a newer open or any
- *  navigation arrives. It also captures the departing tab's cell then, so a
- *  re-point is judged against the tab on screen at the request. */
-export const claimRepoOpen = (): (() => boolean) => {
-  const stillCurrent = openClaims.claim();
+/** The check an open made just now holds: `claimed` plus `mayLand`, with the
+ *  departing tab captured beside it. */
+function withDeparture(
+  claimed: () => boolean,
+  mayLand?: () => boolean,
+): () => boolean {
+  const stillCurrent = mayLand ? () => claimed() && mayLand() : claimed;
   claimedDepartures.set(
     stillCurrent,
     captureDeparture(useUiStore.getState().repoPath),
   );
   return stillCurrent;
-};
+}
 
-/** The departure `claimRepoOpen` captured for `stillCurrent`; a check it did
- *  not make (a reservation's) captures here instead. */
+/** Claims an open at its REQUEST; the check fails once a newer open or any
+ *  navigation arrives. It also captures the departing tab's cell then, so a
+ *  re-point is judged against the tab on screen at the request. `mayLand` adds a
+ *  condition the check also reads, only while the claim itself still holds. */
+export const claimRepoOpen = (mayLand?: () => boolean): (() => boolean) =>
+  withDeparture(openClaims.claim(), mayLand);
+
+/** The departure captured at `stillCurrent`'s claim; a check that captured none
+ *  (one from {@link reserveRepoOpen}) captures here instead. */
 function departureOf(stillCurrent: () => boolean): DepartureCell {
   return (
     claimedDepartures.get(stillCurrent) ??
@@ -100,6 +110,22 @@ export const claimRepoOpenOrder = openClaims.claimOrder;
 /** Takes an open's place at its REQUEST without claiming it; calling the result
  *  claims that place, or returns null once a newer open or any navigation came. */
 export const reserveRepoOpen = openClaims.reserve;
+
+/** Takes an open's place at its REQUEST, for one that lands after a wait no
+ *  navigation may cancel. `claim` returns null once a newer open is claimed, else
+ *  a check like {@link claimRepoOpen}'s for that place: the departing tab and the
+ *  navigations it answers to are those of the claim, not of the request. */
+export const reserveRepoOpenOrder = () => {
+  const place = openClaims.reserveOrder();
+  return {
+    ...place,
+    claim: (mayLand?: () => boolean): (() => boolean) | null => {
+      const claimed = place.claim();
+      return claimed && withDeparture(claimed, mayLand);
+    },
+  };
+};
+export type RepoOpenPlace = ReturnType<typeof reserveRepoOpenOrder>;
 
 // The store's cross-repo landings hold on this (src/lib can't import it). Below
 // `openClaims`, which it closes over; the module-level client is the app's. It
@@ -136,8 +162,10 @@ registerRepoShellWarmup((root) => {
  * left during those awaits never changes which tab it re-points. A caller
  * whose pre-open await may end in something other than an open (BranchSwitcher's
  * worktree lookups) takes {@link repoOpenWatermark} and yields to a newer open
- * instead. Clone, create, and Explore's clone open their own result and take the
- * default, a claim at their completion.
+ * instead. Clone, create, and Explore's clone open their own result through
+ * {@link openFinishedRepo}: they reserve their place at the press and claim it at
+ * their completion, unless a newer open was claimed in between or another dialog
+ * is open; either one stops the switch until it is requested.
  */
 export function useOpenRecordedRepo() {
   const openRepo = useUiStore((s) => s.openRepo);
@@ -185,11 +213,53 @@ export function useOpenRecordedRepo() {
 }
 
 /**
+ * Opens what a finished clone or create made, unless a newer request took over
+ * or another dialog is open: then the repository is only recorded, and a toast
+ * names it and offers Open. Any open dialog but the run's own counts, one stacked
+ * over that own dialog included, because the switch can close it or change the
+ * repository under it. `place` is a {@link reserveRepoOpenOrder} taken before the
+ * caller's first await; `ownDialog` answers the popup element of the
+ * dialog this run was started from while the run still owns it, else null. The
+ * dialog check runs again when the switch is requested, since a dialog can open
+ * during the recents write and the warm-up.
+ * Resolves whether the switch was requested.
+ */
+export async function openFinishedRepo(
+  openRecorded: ReturnType<typeof useOpenRecordedRepo>,
+  info: RepoInfo,
+  {
+    verb,
+    place,
+    ownDialog,
+  }: {
+    verb: "Cloned" | "Created";
+    place: RepoOpenPlace;
+    ownDialog: () => Element | null;
+  },
+): Promise<boolean> {
+  const noOtherDialog = () => !anyOpenModal({ except: ownDialog() });
+  // Yielding to a dialog claims nothing: a claim would retire an older open still
+  // on its way.
+  const stillCurrent = noOtherDialog() ? place.claim(noOtherDialog) : null;
+  let opened = false;
+  if (stillCurrent === null) await openRecorded(info, () => false);
+  else opened = await openRecorded(info, stillCurrent);
+  if (!opened)
+    toast.success(`${verb} ${info.name}.`, {
+      // It ends a wait of minutes and can hold the only way back.
+      duration: 10_000,
+      action: { label: "Open", onClick: () => void openRecorded(info) },
+    });
+  return opened;
+}
+
+/**
  * Opens a repository by path: validates it, records it in recents, and switches
  * the app to it. A `source: "recent"` path that's no longer a git repo offers a
  * toast to **Locate…** the folder's new home (moved on disk) or **Remove** the
- * stale row; a `source: "picker"` one is a folder the user just chose rather
- * than a recents row to repair, so it only reports that it isn't a repository.
+ * stale row; a `source: "picker"` or `"terminal"` one is a folder the user just
+ * named rather than a recents row to repair, so it only reports that it isn't a
+ * repository. Those two differ only in what usage data records.
  * Resolves whether the switch was requested: false on a failure (which toasts)
  * and when a newer open or navigation superseded this one (silent); a dirty
  * Settings may still hold the switch behind its Unsaved changes prompt, whose
@@ -201,12 +271,14 @@ export function useOpenRecordedRepo() {
  * worktree no longer checks out; every miss opens main silently. A recents
  * click retired by a newer open or a navigation before it starts opening
  * resolves false without recording its row, which would otherwise jump to the
- * top of recents after the user moved on; a superseded picker or relocate open
- * still records its repo, and so does a submodule open once it reaches this
- * hook (useOpenSubmoduleAsRepo drops one retired during its own probe).
+ * top of recents after the user moved on; a superseded picker, terminal or
+ * relocate open still records its repo, and so does a submodule open once it
+ * reaches this hook (useOpenSubmoduleAsRepo drops one retired during its own
+ * probe).
  * Callers: the shared recents list, macOS File → Open Recent, the folder
- * picker in {@link usePickAndOpenRepo}, and a submodule opened as its own
- * repository through useOpenSubmoduleAsRepo.
+ * picker in {@link usePickAndOpenRepo}, a launch from a terminal
+ * (useLaunchRequests), and a submodule opened as its own repository through
+ * useOpenSubmoduleAsRepo.
  */
 export function useOpenRepoByPath() {
   const openRecorded = useOpenRecordedRepo();
@@ -221,13 +293,20 @@ export function useOpenRepoByPath() {
   const recordOpenAndTrack = useCallback(
     (
       info: RepoInfo,
-      source: "recent" | "picker" | "relocate",
+      source: "recent" | "picker" | "terminal" | "relocate",
       stillCurrent: () => boolean,
-      opts?: { recordAs?: RepoInfo; tab?: "pick" },
+      opts?: {
+        recordAs?: RepoInfo;
+        tab?: "pick";
+        onApplied?: (opened: RepoInfo) => void;
+      },
     ) =>
       openRecorded(info, stillCurrent, {
         ...opts,
-        onApplied: () => track({ name: "repo_opened", properties: { source } }),
+        onApplied: () => {
+          track({ name: "repo_opened", properties: { source } });
+          opts?.onApplied?.(info);
+        },
       }),
     [openRecorded],
   );
@@ -302,14 +381,19 @@ export function useOpenRepoByPath() {
   return useCallback(
     async (
       path: string,
-      source: "recent" | "picker" = "recent",
+      source: "recent" | "picker" | "terminal" = "recent",
       // Claimed before validating (a default evaluates at call entry), so the
       // latest intent wins: a newer open retires this one even when that newer
       // open then fails. A caller with awaits of its own ahead of this call
       // claims before them and passes the claim.
       stillCurrent: () => boolean = claimRepoOpen(),
       // true = the Shift escape / "Open in main workspace": never redirect.
-      opts?: { preferMain?: boolean; tab?: "pick" },
+      // `onApplied` gets the repository opened, only once the switch lands.
+      opts?: {
+        preferMain?: boolean;
+        tab?: "pick";
+        onApplied?: (opened: RepoInfo) => void;
+      },
     ): Promise<boolean> => {
       // Pinned at the request: every later step compares against the repo that
       // was open when the user clicked, never wherever the app has moved since.
@@ -350,16 +434,18 @@ export function useOpenRepoByPath() {
               return await recordOpenAndTrack(target, source, stillCurrent, {
                 recordAs: info,
                 tab: opts?.tab,
+                onApplied: opts?.onApplied,
               });
           }
         }
         return await recordOpenAndTrack(info, source, stillCurrent, {
           tab: opts?.tab,
+          onApplied: opts?.onApplied,
         });
       } catch (e) {
         if (isAppError(e) && e.kind === "notARepo") {
-          if (source === "picker") {
-            // The user is acting on a folder they just picked, not on a recents
+          if (source !== "recent") {
+            // The user is acting on a folder they just named, not on a recents
             // row, so the row-repair actions (Locate/Remove) don't apply here.
             toast.error(`${path} is not a git repository.`);
           } else {

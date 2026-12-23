@@ -1016,7 +1016,7 @@ pub struct McpGlobalStatus {
 /// `/` vs `\` insensitive (both sides folded, so it's compare-safe everywhere). Case
 /// folding is gated to case-insensitive filesystems (Windows, macOS) — on Linux two
 /// paths differing only in case are genuinely distinct. Mirrors `path_launcher::norm`
-/// (that one is `#[cfg(windows)]`-private) plus the interior-separator fold.
+/// (Windows-only) plus the interior-separator fold, less the quotes only PATH entries take.
 fn norm_launcher_path(p: &str) -> String {
     let normalized = p.trim().trim_end_matches(['\\', '/']).replace('/', "\\");
     #[cfg(any(windows, target_os = "macos"))]
@@ -1087,34 +1087,39 @@ fn read_global_config(path: &Path) -> Option<Value> {
 /// (Claude `~/.claude.json`, Copilot `~/.copilot/mcp-config.json`) — it does NOT
 /// shell out and, critically, does NOT ensure/create the managed launcher copy
 /// (uses [`mcp_launcher::resolved_launcher_path`], a zero-write path accessor).
-/// Never errors on a missing/malformed config — those read as "not installed".
+/// Never errors: a missing/malformed config reads as "not installed", and without a
+/// launcher path of our own an installed entry points somewhere else.
 #[tauri::command]
 pub async fn mcp_global_status(app: tauri::AppHandle) -> AppResult<McpGlobalStatus> {
     use tauri::Manager;
 
-    // Zero-write: resolve the launcher path WITHOUT ensuring the copy.
-    let launcher = crate::mcp_launcher::resolved_launcher_path()?
-        .to_string_lossy()
-        .into_owned();
+    Ok(global_status_from(
+        app.path().home_dir().ok().as_deref(),
+        // Zero-write: resolve the launcher path WITHOUT ensuring the copy.
+        crate::mcp_launcher::resolved_launcher_path(),
+    ))
+}
 
-    let (claude, copilot) = match app.path().home_dir() {
-        Ok(home) => {
-            let claude = read_global_config(&home.join(".claude.json"))
-                .map(|cfg| classify_global_entry(&cfg, &launcher))
-                .unwrap_or_else(McpGlobalClientStatus::not_installed);
-            let copilot = read_global_config(&home.join(".copilot").join("mcp-config.json"))
-                .map(|cfg| classify_global_entry(&cfg, &launcher))
-                .unwrap_or_else(McpGlobalClientStatus::not_installed);
-            (claude, copilot)
-        }
-        // No home dir ⇒ nothing to read; report both not-installed rather than error.
-        Err(_) => (
-            McpGlobalClientStatus::not_installed(),
-            McpGlobalClientStatus::not_installed(),
-        ),
+/// The part of [`mcp_global_status`] that needs no app, so tests bring their own `home`.
+fn global_status_from(home: Option<&Path>, launcher: AppResult<PathBuf>) -> McpGlobalStatus {
+    // One whose path a config can't spell is as unknown as one that wasn't found.
+    let launcher = launcher.and_then(|path| crate::mcp_launcher::config_text(&path));
+    let launcher = launcher.ok();
+    let status_in = |file: &[&str]| {
+        let path = home?.join(file.iter().collect::<PathBuf>());
+        let config = read_global_config(&path)?;
+        let status = classify_global_entry(&config, launcher.as_deref().unwrap_or_default());
+        Some(McpGlobalClientStatus {
+            // An entry with an empty command would match the empty stand-in.
+            current: status.current && launcher.is_some(),
+            ..status
+        })
     };
-
-    Ok(McpGlobalStatus { claude, copilot })
+    let status_in = |file| status_in(file).unwrap_or_else(McpGlobalClientStatus::not_installed);
+    McpGlobalStatus {
+        claude: status_in(&[".claude.json"]),
+        copilot: status_in(&[".copilot", "mcp-config.json"]),
+    }
 }
 
 /// Remove the `gitdesktop` server from a client's GLOBAL (user-scope) config via
@@ -1644,6 +1649,49 @@ mod tests {
 
     const LAUNCHER: &str =
         r"C:\Users\me\AppData\Local\com.thebguy.gitdesktop\bin\gitdesktop-mcp.exe";
+
+    #[test]
+    fn an_unknown_launcher_path_still_lists_what_is_installed() {
+        let home = tempfile::Builder::new()
+            .prefix("gd-mcp-status-")
+            .tempdir()
+            .unwrap();
+        std::fs::create_dir(home.path().join(".copilot")).unwrap();
+        let write = |file: &str, command: &str| {
+            let entry = json!({ "command": command, "args": ["mcp"] });
+            let config = json!({ "mcpServers": { "gitdesktop": entry } });
+            std::fs::write(home.path().join(file), config.to_string()).unwrap();
+        };
+        write(".claude.json", LAUNCHER);
+        write(".copilot/mcp-config.json", "");
+        let read = |home: Option<&Path>, launcher: AppResult<PathBuf>| {
+            let status = global_status_from(home, launcher);
+            [status.claude, status.copilot].map(|s| (s.installed, s.command, s.current))
+        };
+        let entries = |current| {
+            [
+                (true, Some(LAUNCHER.to_owned()), current),
+                (true, Some(String::new()), false),
+            ]
+        };
+        let home = Some(home.path());
+        let unknown = || Err(AppError::Command("no image file".into()));
+        assert_eq!(read(home, Ok(LAUNCHER.into())), entries(true));
+        assert_eq!(read(home, unknown()), entries(false));
+        let nothing = [(false, None, false), (false, None, false)];
+        assert_eq!(read(None, unknown()), nothing);
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/apps/caf\xe9.AppImage"));
+            assert_eq!(read(home, Ok(odd.clone())), entries(false));
+            let lossy = odd.to_string_lossy().into_owned();
+            write(".claude.json", &lossy);
+            let [claude, _] = read(home, Ok(odd));
+            assert_eq!(claude, (true, Some(lossy), false));
+        }
+    }
 
     #[test]
     fn classify_absent_when_no_mcp_servers_or_key() {

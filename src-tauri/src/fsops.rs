@@ -4,11 +4,43 @@ use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
 
-/// Best-effort sweep of stale leftover temp files (`.{name}.<pid>.<uuid>.tmp`) from a
-/// prior crash in the write→rename window. Only removes ones older than a minute, so a
-/// concurrent writer's in-flight temp is never touched. All errors are ignored (advisory).
+/// The one shape of a temporary file's name, for its writer and its reader.
+fn temp_name_of(file_name: &str, pid: u32, id: uuid::Uuid, suffix: &str) -> String {
+    format!(".{file_name}.{pid}.{id}.{suffix}")
+}
+
+/// A fresh name for a temporary file beside `file_name`. The pid and the random id keep
+/// concurrent writers (GUI, MCP, parallel test threads sharing one pid) apart.
+pub(crate) fn temp_name(file_name: &str, suffix: &str) -> String {
+    temp_name_of(file_name, std::process::id(), uuid::Uuid::new_v4(), suffix)
+}
+
+/// Whether `name` is one [`temp_name`] makes for exactly this `file_name` and `suffix`, in
+/// any process. Sweeps delete what this accepts, also in folders that hold other programs'
+/// files, so nothing looser counts.
+pub(crate) fn is_temp_name(name: &str, file_name: &str, suffix: &str) -> bool {
+    let parsed = name
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_prefix(file_name))
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| {
+            let mut parts = rest.split('.');
+            let pid: u32 = parts.next()?.parse().ok()?;
+            let id = uuid::Uuid::try_parse(parts.next()?).ok()?;
+            Some((pid, id))
+        });
+    // The parsers take other spellings too; only the generator's own rebuilds to `name`.
+    parsed.is_some_and(|(pid, id)| {
+        id.get_version() == Some(uuid::Version::Random)
+            && id.get_variant() == uuid::Variant::RFC4122
+            && temp_name_of(file_name, pid, id, suffix) == name
+    })
+}
+
+/// Best-effort sweep of the temp files a prior crash of [`atomic_write`] left in its
+/// write→rename window. Only removes ones older than a minute, so a concurrent writer's
+/// in-flight temp is never touched. All errors are ignored (advisory).
 fn sweep_stale_temps(dir: &Path, file_name: &str) {
-    let prefix = format!(".{file_name}.");
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -18,7 +50,7 @@ fn sweep_stale_temps(dir: &Path, file_name: &str) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with(&prefix) || !name.ends_with(".tmp") {
+        if !is_temp_name(name, file_name, "tmp") {
             continue;
         }
         let stale = entry
@@ -52,13 +84,7 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> AppResult<()> {
     // Best-effort: clear any temp a prior crash leaked in the write→rename window before
     // adding our own, so a sensitive dir like a repo root doesn't accumulate strays.
     sweep_stale_temps(dir, &file_name);
-    // Unique temp name (pid + a fresh uuid) so concurrent writers — GUI, MCP, or parallel
-    // test threads sharing one pid — can't collide on it.
-    let tmp = dir.join(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
+    let tmp = dir.join(temp_name(&file_name, "tmp"));
     std::fs::write(&tmp, contents)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -1547,6 +1573,73 @@ pub async fn open_with_program(program: String, path: String) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_name_our_own_writer_makes_reads_as_its_temp_file() {
+        for file in ["x.json", ".mcp.json", "gitdesktop", "a.12.b"] {
+            for suffix in ["tmp", "old"] {
+                let name = temp_name(file, suffix);
+                assert!(is_temp_name(&name, file, suffix), "{name}");
+            }
+        }
+
+        let id = "3f2a9c1e-7b64-4d0a-9e15-a1b2c3d4e5f6";
+        for pid in ["42", "4294967295"] {
+            let name = format!(".x.json.{pid}.{id}.tmp");
+            assert!(is_temp_name(&name, "x.json", "tmp"), "{name}");
+        }
+        let refused = [
+            temp_name("y.json", "tmp"),
+            temp_name("x.json.backup", "tmp"),
+            temp_name("my.x.json", "tmp"),
+            temp_name("x.json", "old"),
+            ".x.json.backup.tmp".into(),
+            ".x.json.tmp".into(),
+            format!(".x.json.42.{}.tmp", id.replace('-', "")),
+            format!(".x.json.42.{}.tmp", "z".repeat(36)),
+            format!(".x.json.x1.{id}.tmp"),
+            format!(".x.json..{id}.tmp"),
+            format!(".x.json.{id}.tmp"),
+            format!(".x.json.42.{id}tmp"),
+            format!(".x.json.42.{id}.tmp.bak"),
+            format!("x.json.42.{id}.tmp"),
+            format!(".x.json.042.{id}.tmp"),
+            format!(".x.json.+42.{id}.tmp"),
+            format!(".x.json.4294967296.{id}.tmp"),
+            format!(".x.json.42.{}.tmp", id.to_uppercase()),
+            ".x.json.42.00000000-0000-0000-0000-000000000000.tmp".into(),
+            // A version 1 id, then a version 4 one of another variant.
+            ".x.json.42.3f2a9c1e-7b64-1d0a-9e15-a1b2c3d4e5f6.tmp".into(),
+            ".x.json.42.3f2a9c1e-7b64-4d0a-ce15-a1b2c3d4e5f6.tmp".into(),
+        ];
+        let taken: Vec<_> = refused
+            .iter()
+            .filter(|name| is_temp_name(name, "x.json", "tmp"))
+            .collect();
+        assert!(taken.is_empty(), "{taken:#?}");
+    }
+
+    #[test]
+    fn a_write_sweeps_only_its_own_hour_old_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("x.json");
+        let ours = dir.path().join(temp_name("x.json", "tmp"));
+        let fresh = dir.path().join(temp_name("x.json", "tmp"));
+        let backup = dir.path().join(".x.json.backup.tmp");
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for (file, old) in [(&ours, true), (&fresh, false), (&backup, true)] {
+            std::fs::write(file, "").unwrap();
+            if old {
+                let opened = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+                opened.set_modified(long_ago).unwrap();
+            }
+        }
+        atomic_write(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!ours.exists(), "an old leftover of ours goes");
+        assert!(fresh.exists(), "one another writer may still use stays");
+        assert!(backup.exists(), "another program's file stays");
+    }
 
     #[test]
     fn nearest_folder_walks_missing_and_non_directory_ancestors() {

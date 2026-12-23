@@ -2285,3 +2285,184 @@ test("the shallow constant is the sentence the shallow hint shows", () => {
     noShared.SHALLOW_HISTORY_HINT,
   );
 });
+
+test("OpenSSH's post-quantum notice never hides the refusal after it", () => {
+  // OpenSSH 10.2's own lines against a server with no post-quantum exchange.
+  const notice = [
+    "Warning: Permanently added 'ssh.dev.azure.com' (RSA) to the list of known hosts.",
+    "** WARNING: connection is not using a post-quantum key exchange algorithm.",
+    '** This session may be vulnerable to "store now, decrypt later" attacks.',
+    "** The server may need to be upgraded. See https://openssh.com/pq.html",
+  ];
+  const denied = (methods) =>
+    `git@ssh.dev.azure.com: Permission denied (${methods}).`;
+  for (const [refusal, summary] of [
+    // The measured refusal names `publickey`, which has a sentence of its own.
+    [
+      denied("password,publickey"),
+      "The remote refused the SSH connection because no key it accepts was offered. Add or load an SSH key with access to this remote, then try again.",
+    ],
+    [denied("password"), denied("password")],
+    ["ERROR: Repository not found.", "Repository not found."],
+  ])
+    for (const eol of ["\n", "\r\n"]) {
+      const text = [...notice, refusal, ""].join(eol);
+      const p = presentError(gitError(text));
+      assert.equal(p.summary, summary);
+      assert.ok(p.fullText.includes(notice[1]), "Details keeps the notice");
+    }
+});
+
+test("a clone's filter progress never hides the download that failed", () => {
+  // git 2.51 with git-lfs: the meter's CR joins git-lfs's first line to it.
+  const reason =
+    "Error downloading object: model.bin (4cbbd9b): Smudge error: Error downloading model.bin";
+  const tail = [
+    "",
+    "error: external filter 'git-lfs filter-process' failed",
+    "fatal: model.bin: smudge filter lfs failed",
+  ];
+  for (const progress of [
+    ["Filtering content: 100% (1/1)\rDownloading model.bin (200 KB)"],
+    ["Downloading a (1).bin (1.2 GB)", "Downloading b (12 B)"],
+    [
+      "Filtering content:  50% (1/2)\rFiltering content: 100% (2/2), 1.20 MiB | 3.00 MiB/s\rFiltering content: 100% (2/2), 200 bytes | 1024 bytes/s, done.",
+    ],
+  ]) {
+    const text = ["Cloning into 'out'...", ...progress, reason, ...tail];
+    const p = presentError(gitError(text.join("\n")));
+    assert.equal(p.summary, reason);
+    assert.ok(p.fullText.includes(progress[0]), "Details keeps the progress");
+  }
+  // Without the whole shape, the line is the reason.
+  for (const line of [
+    "Downloading model.bin failed: disk full",
+    "Downloading model.bin (200 KB) failed",
+    "Downloading model.bin",
+    "Downloading model.bin (4cbbd9b)",
+    "Not Downloading model.bin (200 KB)",
+    "Filtering content: 100% (1/1) stopped",
+    "Filtering content failed",
+  ])
+    assert.equal(presentError(gitError(`${line}\nfatal: later`)).summary, line);
+  // A segment that isn't progress keeps the whole line.
+  assert.equal(
+    presentError(
+      gitError("Filtering content: 50% (1/2)\rdisk full\nfatal: later"),
+    ).summary,
+    "Filtering content: 50% (1/2) disk full",
+  );
+});
+
+test("a failed clone gives git's reason, not the line naming its target", () => {
+  const url = "https://github.com/owner/nope.git/";
+  for (const [lines, summary] of [
+    [
+      [
+        "Cloning into 'nope'...",
+        "remote: Repository not found.",
+        `fatal: repository '${url}' not found`,
+      ],
+      "remote: Repository not found.",
+    ],
+    [
+      [
+        "Cloning into 'nope2'...",
+        "fatal: 'C:/no/such/place' does not appear to be a git repository",
+        "fatal: Could not read from remote repository.",
+      ],
+      "'C:/no/such/place' does not appear to be a git repository",
+    ],
+    [
+      ["Cloning into bare repository '/tmp/it's here'...", "fatal: no space"],
+      "no space",
+    ],
+    [
+      [
+        "Cloning into 'out1'...",
+        "Submodule 'lib' (file://C:/src/sub) registered for path 'lib'",
+        "Cloning into 'C:/work/out1/lib'...",
+        "fatal: 'C:/src/sub' does not appear to be a git repository",
+        "Failed to clone 'lib'. Retry scheduled",
+        "Failed to clone 'lib' a second time, aborting",
+      ],
+      "'C:/src/sub' does not appear to be a git repository",
+    ],
+    [
+      [
+        "Cloning into 'out2'...",
+        "done.",
+        "error: unable to read sha1 file of a (c1b0730e)",
+        "fatal: unable to checkout working tree",
+        "warning: Clone succeeded, but checkout failed.",
+      ],
+      "unable to read sha1 file of a (c1b0730e)",
+    ],
+    [
+      [
+        "Cloning into 'nope'...",
+        "Warning: Permanently added 'github.com' (ED25519) to the list of known hosts.",
+        "ERROR: Repository not found.",
+        "fatal: Could not read from remote repository.",
+      ],
+      "Repository not found.",
+    ],
+    // Another program's `** ` line can be the reason, even one that extends or
+    // quotes the notice.
+    [
+      ["** The server is closed for maintenance.", "fatal: later"],
+      "** The server is closed for maintenance.",
+    ],
+    [
+      [
+        "** WARNING: connection is not using a post-quantum key exchange algorithm. Refused.",
+        "fatal: later",
+      ],
+      "** WARNING: connection is not using a post-quantum key exchange algorithm. Refused.",
+    ],
+    [
+      [
+        "proxy: ** The server may need to be upgraded. See https://openssh.com/pq.html",
+        "fatal: later",
+      ],
+      "proxy: ** The server may need to be upgraded. See https://openssh.com/pq.html",
+    ],
+    // One line is all there is to say.
+    [["done."], "done."],
+    [
+      ["fatal: could not create work tree dir 'x'"],
+      "could not create work tree dir 'x'",
+    ],
+    [["Cloning into 'nope'..."], "Cloning into 'nope'..."],
+    // Prose that mentions the announcement is the reason itself.
+    [
+      ["fatal: stopped while Cloning into 'nope'...", "fatal: later"],
+      "stopped while Cloning into 'nope'...",
+    ],
+    [
+      ["Cloning into 'nope'... failed: disk full", "fatal: later"],
+      "Cloning into 'nope'... failed: disk full",
+    ],
+    [
+      [
+        "Submodule 'lib' (C:/sub) registered for path 'lib' is missing",
+        "fatal: later",
+      ],
+      "Submodule 'lib' (C:/sub) registered for path 'lib' is missing",
+    ],
+    [["Nothing was done.", "fatal: later"], "Nothing was done."],
+    [
+      [
+        "Warning: Permanently added 'h' to the list of known hosts. Host key changed",
+        "fatal: later",
+      ],
+      "Warning: Permanently added 'h' to the list of known hosts. Host key changed",
+    ],
+  ])
+    for (const eol of ["\n", "\r\n"]) {
+      const text = lines.join(eol);
+      const p = presentError(gitError(text));
+      assert.equal(p.summary, summary);
+      assert.equal(p.fullText, text, "Details keeps every line");
+    }
+});

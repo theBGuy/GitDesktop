@@ -23,6 +23,8 @@ mod instance_id;
 mod instructions;
 mod jira_field_maps;
 mod jira_links;
+mod launch;
+pub mod launch_args;
 mod link_preview;
 mod local_issues;
 mod local_prs;
@@ -45,6 +47,11 @@ mod source_scan;
 mod state;
 mod store_lock;
 mod store_lock_commands;
+mod terminal_command;
+// The gitdesktop-cli bin is what runs it; a plain `cargo test` skips that bin.
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
+mod terminal_launcher;
 #[cfg(test)]
 mod test_exec;
 #[cfg(all(test, windows))]
@@ -53,6 +60,7 @@ mod tray;
 
 use state::AppState;
 
+pub use launch::{answer_terminal, forget_the_callers_repository, leave_the_appimage_mount};
 pub use mcp_server::run_mcp_server;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -66,13 +74,11 @@ pub fn run() {
     // through the store). Dev is exempt on purpose: the lock keys on the shared
     // `com.thebguy.gitdesktop` identifier, and dev+prod / two dev builds
     // (parallel-worktree testing) must keep coexisting. Keep this the FIRST
-    // plugin registered so the check runs before any other init. The second
-    // launch's argv/cwd are intentionally dropped: v1 is focus-only, and no
-    // CLI repo-open feature exists to forward them to.
+    // plugin registered so the check runs before any other init. The callback also
+    // takes the second launch's arguments and folder, which may name a repository to
+    // open or clone.
     #[cfg(all(desktop, not(debug_assertions)))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-        tray::show_main_window(app);
-    }));
+    let builder = builder.plugin(tauri_plugin_single_instance::init(launch::hand_off));
     // Interpolating the id straight into JS source is safe only because
     // `instance_id::read` enforces `[a-z0-9-]{1,32}`. The leading newline keeps us
     // off the upstream invoke script's trailing newline for statement separation.
@@ -111,6 +117,9 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            // Tauri keeps the first `Env` managed and drops its own full one. If that
+            // order ever changes, a relaunch would repeat this launch's request.
+            debug_assert!(tauri::Manager::env(app).args_os.len() <= 1);
             // Desktop-only auto-updater (GitHub Releases). No-op on mobile.
             #[cfg(desktop)]
             {
@@ -127,12 +136,15 @@ pub fn run() {
                 // On Windows, keep the managed MCP launcher copy fresh after an
                 // update — but only if it already exists (lazy: never-used ⇒
                 // never copied). Fire-and-forget so startup never blocks on the
-                // ~50MB copy; a stale copy still serves running sessions.
+                // ~50MB copy; a stale copy still serves running sessions. The
+                // terminal command's launcher and record get the same care.
                 #[cfg(windows)]
                 {
+                    let app = app.handle().clone();
                     let version = app.package_info().version.to_string();
                     tauri::async_runtime::spawn_blocking(move || {
                         mcp_launcher::refresh_if_present(&version);
+                        terminal_command::refresh_if_present(&app);
                     });
                 }
                 // Sweep leaked empty `gd-review-*` worktree husks from %TEMP%
@@ -177,6 +189,10 @@ pub fn run() {
         })
         .on_window_event(tray::handle_window_event)
         .manage(AppState::default())
+        .manage(launch::LaunchSlot::for_this_start())
+        // Tauri's relaunch and the updater's installer both start the app again with
+        // these arguments, so a request typed once would come back after an update.
+        .manage(launch::without_arguments(tauri::Env::default()))
         .manage(pty::PtyState::default())
         .manage(store_lock_commands::StoreLockState::default())
         .invoke_handler(tauri::generate_handler![
@@ -790,10 +806,14 @@ pub fn run() {
             fsops::open_with_program,
             fsops::detect_editors,
             fsops::detect_terminals,
+            launch::take_launch_request,
             mcp_launcher::mcp_launcher_path,
             path_launcher::path_launcher_status,
             path_launcher::path_launcher_install,
             path_launcher::path_launcher_remove,
+            terminal_command::terminal_command_status,
+            terminal_command::terminal_command_install,
+            terminal_command::terminal_command_remove,
             git::remote::git_fetch,
             git::remote::git_fetch_remote,
             git::remote::git_remote_default_branch,

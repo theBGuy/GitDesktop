@@ -226,6 +226,11 @@ mod tests {
             "an owner-only directory, and a test widening one",
         ),
         (
+            "terminal_command.rs",
+            1,
+            "a test's program that only others may run, which a lookup passes over",
+        ),
+        (
             "test_exec.rs",
             1,
             "write_executable's mode, set by path once its sh child wrote the bytes",
