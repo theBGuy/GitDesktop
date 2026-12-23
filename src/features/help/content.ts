@@ -4665,14 +4665,16 @@ context, approach, affected files, acceptance criteria, and a test plan. It can 
 clarifying questions; answer them and it refines the plan in the same conversation. File
 paths the plan cites in code spans are checked against the repo's tracked files, and any
 that look missing are listed in a warning above the plan's actions. The check is a
-heuristic and can miss a path, so check before filing. From a finished plan you
-can **file it as a local issue, or as a GitHub or GitLab issue** (the new-issue form
-opens filled in with the plan), or **hand it straight to an implementing session**. On
-opencode, the planner also loads the repository's own opencode config and plugins, which
-can take it past read-only, so use another agent for a repository you don't trust. An
-Antigravity planner runs from an empty folder outside your repository and reads the
-repository's files by path, and can read any other file your user account can read the
-same way, without editing files or running commands.
+heuristic and can miss a path, so check before filing. When the plan runs in a worktree,
+a path in the repository's main checkout starts with \`.../\` and that checkout's folder
+name, and isn't checked. From a finished plan you can **file it as a local issue, or as
+a GitHub or GitLab issue** (the new-issue form opens filled in with the plan), or **hand
+it straight to an implementing session**. On opencode, the planner also loads the
+repository's own opencode config and plugins, which can take it past read-only, so use
+another agent for a repository you don't trust. An Antigravity planner runs from an
+empty folder outside your repository and reads the repository's files by path, and can
+read any other file your user account can read the same way, without editing files or
+running commands.
 
 ## Delegate a task
 
@@ -5125,6 +5127,9 @@ runs and a toast tells you when the description is ready; **View** reopens it on
   the other way, the **Tracked** tab's **Exclude … from AI** hides a whole selection
   in one step. If your AI settings can't be read, the **AI excluded** tab says so and
   offers **Retry**.
+- **AI text leaves out your folders.** In commit messages, pull request text, reviews,
+  plans and research reports, a file is named from the project down (\`src/cart.ts\`) and
+  your home folder reads \`~\`. Code blocks normally stay as the AI wrote them.
 - **Hide AI features** (Settings → General) hides the AI surfaces (finished AI activity
   in the activity dock and notification inbox included), mutes AI desktop notifications,
   and pauses your automations — nothing new runs or posts while it's on. Your

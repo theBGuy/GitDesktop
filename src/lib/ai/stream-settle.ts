@@ -3,7 +3,6 @@
 // drives. Free of `@/` aliases and runtime tauri imports so
 // scripts/stream-settle.test.mjs loads it under Node's type stripping.
 import type { AgentToolKind, ReviewEvent } from "./agent.ts";
-import { withoutLocalFileLinks } from "./local-file-links.ts";
 import { terminalErrorMessage } from "./terminal-error.ts";
 
 const isTerminal = (event: ReviewEvent) =>
@@ -140,8 +139,10 @@ export interface CliSettleCallbacks {
   /** Receives each `notice` event; a notice settles nothing and touches neither
    *  the text nor the status. */
   onNotice?: (code: string, text: string) => void;
-  /** The output is file content or data, so nothing in it is rewritten. */
-  verbatim?: boolean;
+  /** Rewrites every text and the thoughts before they leave the run; it takes the
+   *  whole text so far. Omitted, all of them pass through unchanged. Handed in,
+   *  since the cleaner imports a package this module's node test runs without. */
+  clean?: (text: string) => string;
 }
 
 /** A short, human status line for a tool step, from the normalized kind + target
@@ -183,13 +184,11 @@ export function createCliSettle({
   setText,
   setStatus,
   onNotice,
-  verbatim,
+  clean = (text) => text,
 }: CliSettleCallbacks): CliSettle {
   // Raw: narration is peeled by comparing it with the terminal event's raw text.
   let buffer = "";
   let settled = false;
-  const clean = (text: string) =>
-    verbatim ? text : withoutLocalFileLinks(text);
   const show = (text: string) => setText(clean(text));
   const onEvent = (event: ReviewEvent): CliSettleOutcome | null => {
     if (settled) return null;

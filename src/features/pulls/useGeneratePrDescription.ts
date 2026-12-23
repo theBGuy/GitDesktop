@@ -10,6 +10,7 @@ import {
   type HiddenCause,
   hiddenCause,
 } from "@/lib/ai/ignore";
+import { createRunCleaner } from "@/lib/ai/own-folders";
 import {
   buildPrLabelFallbackPrompt,
   buildPrPrompt,
@@ -271,13 +272,23 @@ export function useGeneratePrDescription(repoPath: string) {
     ): Promise<PrDraft | null> => {
       // Filled before the prompt is built, so every parse reads the run's inputs.
       let resolved: PrInputs = { availableLabels: [] };
-      const parse = (buffer: string) =>
-        extractPrDraft(
+      // The parse drops a fence the stream's own clean read as code. One cleaner
+      // each, since it remembers one text.
+      const cleanTitle = createRunCleaner(repoPath);
+      const cleanBody = createRunCleaner(repoPath);
+      const parse = (buffer: string) => {
+        const draft = extractPrDraft(
           buffer,
           resolved.availableLabels.map((l) => l.name),
           (resolved.issueCandidates ?? []).map((c) => c.number),
           (resolved.jiraCandidates ?? []).map((c) => c.key),
         );
+        return {
+          ...draft,
+          title: cleanTitle(draft.title),
+          body: cleanBody(draft.body),
+        };
+      };
       // The settings this run loaded, so the label pick uses the same model.
       const loaded: { ai?: AiSettings } = {};
       const final = await run(

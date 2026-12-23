@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
+  assembleSessionReport,
   distillPhase,
   type ResearchGenerateArgs,
   type ResearchRun,
@@ -14,7 +15,10 @@ import {
 } from "@/lib/ai/agent";
 import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { readRepoInstructions } from "@/lib/git/api";
+import { repoIdentityStrict } from "@/lib/git/repo-identity";
+import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
+import { holdHome, learnHome, settled } from "./learn-home";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
@@ -24,6 +28,10 @@ vi.mock("@/lib/ai/agent", async (importOriginal) => ({
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   readRepoInstructions: vi.fn(async () => null),
+}));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: vi.fn(async (path: string) => path),
 }));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -163,6 +171,10 @@ function deferred<T>() {
 }
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
+
+/** Waits until `count` processes were started. */
+const spawned = (count: number) =>
+  vi.waitFor(() => expect(runs).toHaveLength(count));
 
 const ARGS: ResearchGenerateArgs = {
   repoPath: "C:/repo",
@@ -651,7 +663,7 @@ describe("research store: every Stop and Dismiss cancels its own run id", () => 
       ],
     });
     const p = useResearchStore.getState().distillPlanBrief("a");
-    expect(runs).toHaveLength(1);
+    await spawned(1);
     useResearchStore.getState().cancel("a");
     expect(cancelCalls()).toEqual([[runs[0].args.runId]]);
     expect(runs[0].args.runId).not.toBe("sid-a");
@@ -694,6 +706,7 @@ describe("distill", () => {
 
   it("D1 a Stop holds the run until the stopped distill settles; a re-click starts nothing", async () => {
     const p1 = store().distillPlanBrief("a");
+    await spawned(1);
     runs[0].emit({ kind: "delta", text: "narr" });
     store().cancel("a");
     expect(flags()).toEqual({ distilling: true, distillStopping: true });
@@ -708,6 +721,7 @@ describe("distill", () => {
 
   it("D2a a stopped distill that still returns a terminal event hands off raw", async () => {
     const p = store().distillPlanBrief("a");
+    await spawned(1);
     store().cancel("a");
     const ev = done("BRIEF", 0.3);
     runs[0].emit(ev);
@@ -719,6 +733,7 @@ describe("distill", () => {
 
   it("D2b a distill whose command returns null with no Stop hands off raw", async () => {
     const p = store().distillPlanBrief("a");
+    await spawned(1);
     runs[0].emit({ kind: "delta", text: "narr" });
     runs[0].settle(null);
     expect(await p).toBeNull();
@@ -727,6 +742,7 @@ describe("distill", () => {
 
   it("D3 a finished distill returns its brief", async () => {
     const p = store().distillPlanBrief("a");
+    await spawned(1);
     runs[0].emit({ kind: "delta", text: "narr" });
     const ev = done("## Brief\n\nDo X.", 0.2);
     runs[0].emit(ev);
@@ -745,6 +761,7 @@ describe("distill", () => {
       runs: [{ ...claudeRun, costUsd: 0.3, history }],
     });
     const p = store().distillPlanBrief("a");
+    await spawned(1);
     const ev = done("## Brief\n\nDo X.", 0.2);
     runs[0].emit(ev);
     runs[0].settle(ev);
@@ -753,8 +770,22 @@ describe("distill", () => {
     expect(researchCost(find("a") as ResearchRun)).toBeCloseTo(1, 10);
   });
 
+  it("D3a2 a brief leaves out the run's own folders and links into them", async () => {
+    useUiStore.setState({ repoPath: "C:/other" });
+    const p = store().distillPlanBrief("a");
+    await spawned(1);
+    const ev = done(
+      "narr C:/repo/n.ts\n\n## Brief\n\nEdit [a](C:/repo/a.ts#L5) and `C:/repo/b.ts`.",
+      null,
+    );
+    runs[0].emit(ev);
+    runs[0].settle(ev);
+    expect(await p).toBe("## Brief\n\nEdit a:5 and `b.ts`.");
+  });
+
   it("D3b an error event or a rejected invoke returns null without throwing", async () => {
     const p1 = store().distillPlanBrief("a");
+    await spawned(1);
     // Text already streamed, so only the error event itself makes this null.
     runs[0].emit({ kind: "delta", text: "## Brief\n\nPartial." });
     const failure: ReviewEvent = {
@@ -778,6 +809,7 @@ describe("distill", () => {
 
   it("D4 a follow-up during stopping starts nothing, and nothing is queued", async () => {
     const p = store().distillPlanBrief("a");
+    await spawned(1);
     store().cancel("a");
     store().sendFollowUp("a", "more", "deep", "");
     await flush();
@@ -798,6 +830,7 @@ describe("distill", () => {
 
   it("D5a Dismiss stops a running distill", async () => {
     const p = store().distillPlanBrief("a");
+    await spawned(1);
     store().remove("a");
     expect(cancelCalls()).toEqual([[runs[0].args.runId]]);
     runs[0].settle();
@@ -807,6 +840,7 @@ describe("distill", () => {
 
   it("D5b Dismiss after a Stop re-sends the cancel and the late settle writes nothing", async () => {
     const p = store().distillPlanBrief("a");
+    await spawned(1);
     store().cancel("a");
     store().remove("a");
     expect(cancelCalls()).toEqual([[runs[0].args.runId], [runs[0].args.runId]]);
@@ -817,11 +851,12 @@ describe("distill", () => {
 
   it("D6 a new distill after a stopped one settled works", async () => {
     const p1 = store().distillPlanBrief("a");
+    await spawned(1);
     store().cancel("a");
     runs[0].settle();
     await p1;
     const p2 = store().distillPlanBrief("a");
-    expect(runs).toHaveLength(2);
+    await spawned(2);
     expect(runs[1].args.runId).not.toBe(runs[0].args.runId);
     expect(flags()).toEqual({ distilling: true, distillStopping: false });
     const ev = done("BRIEF", null);
@@ -830,6 +865,49 @@ describe("distill", () => {
     expect(await p2).toBe("BRIEF");
     expect(flags()).toEqual(IDLE);
   });
+
+  it("D8 a distill starts once the user's folders are known", async () => {
+    const home = await holdHome();
+    const p = store().distillPlanBrief("a");
+    await settled();
+    expect(runs).toEqual([]);
+    expect(flags()).toEqual({ distilling: true, distillStopping: false });
+    await home.known("C:/Users/jo");
+    await spawned(1);
+    const ev = done("Read C:/Users/jo/a.ts.", null);
+    runs[0].emit(ev);
+    runs[0].settle(ev);
+    expect(await p).toBe("Read ~/a.ts.");
+  });
+
+  it("D8a a distill runs as before when neither lookup answers", async () => {
+    const home = await holdHome();
+    vi.mocked(repoIdentityStrict).mockRejectedValueOnce(new Error("no git"));
+    const p = store().distillPlanBrief("a");
+    await home.fail();
+    await spawned(1);
+    const ev = done("BRIEF", null);
+    runs[0].emit(ev);
+    runs[0].settle(ev);
+    expect(await p).toBe("BRIEF");
+  });
+
+  it.each(["cancel", "remove"] as const)(
+    "D8b a %s before that starts nothing and hands off raw",
+    async (act) => {
+      const home = await holdHome();
+      const p = store().distillPlanBrief("a");
+      await settled();
+      store()[act]("a");
+      await home.known("C:/Users/jo");
+      expect(await p).toBeNull();
+      expect(runs).toEqual([]);
+      if (act === "cancel") {
+        expect(flags()).toEqual(IDLE);
+        expect(find("a")?.report).toEqual(claudeRun.report);
+      }
+    },
+  );
 
   it("D9 a stuck distill flag with no owner clears on Stop", () => {
     useResearchStore.setState({ runs: [{ ...claudeRun, distilling: true }] });
@@ -842,6 +920,7 @@ describe("distill", () => {
     const err = new Error("ipc down");
     vi.mocked(cancelAgentSession).mockRejectedValueOnce(err);
     const p = store().distillPlanBrief("a");
+    await spawned(1);
     store().cancel("a");
     expect(find("a")?.distillStopping).toBe(true);
     await flush();
@@ -864,6 +943,7 @@ describe("distill", () => {
   it("D10b a reverted Stop lets the distill return its brief", async () => {
     vi.mocked(cancelAgentSession).mockRejectedValueOnce(new Error("ipc down"));
     const p = store().distillPlanBrief("a");
+    await spawned(1);
     store().cancel("a");
     await flush();
     const ev = done("BRIEF", null);
@@ -880,6 +960,7 @@ describe("distill", () => {
     });
     vi.mocked(cancelAgentSession).mockImplementationOnce(() => held);
     const p = store().distillPlanBrief("a");
+    await spawned(1);
     store().cancel("a");
     runs[0].settle();
     expect(await p).toBeNull();
@@ -933,7 +1014,7 @@ describe("research store: the prompts follow the run's own agent", () => {
 describe("research store: links to local files", () => {
   const LINK = "[`src/a.ts`](file:///C:/Users/me/repo/src/a.ts#L5)";
   const MD = `# About ${LINK}\n\nRead ${LINK}.`;
-  const CLEAN = "# About `src/a.ts`:5\n\nRead `src/a.ts`:5.";
+  const CLEAN = "# About `.../src/a.ts`:5\n\nRead `.../src/a.ts`:5.";
 
   it.each([
     ["plain", MD],
@@ -944,7 +1025,7 @@ describe("research store: links to local files", () => {
     run.emit({ kind: "done", text, costUsd: null, isError: false });
     await run.finish();
     expect(find("a")?.report).toEqual({
-      title: "About `src/a.ts`:5",
+      title: "About `.../src/a.ts`:5",
       report: CLEAN,
     });
   });
@@ -1035,5 +1116,174 @@ describe("research store: Antigravity's session folder", () => {
     runs[0].settle();
     await flush();
     expect(cleanups()).toEqual([]);
+  });
+});
+
+describe("research store: the run's own folders", () => {
+  it("are shortened in the session report of turns with no parsed report", () => {
+    const text = "narr\n\n# T\n\nSee `C:/repo/src/a.ts` and C:/repo.";
+    const report = assembleSessionReport({
+      ...research("a"),
+      text,
+      history: [
+        {
+          prompt: "Q",
+          text: text.replace("a.ts", "b.ts"),
+          report: null,
+          costUsd: null,
+        },
+      ],
+    });
+    expect(report).toContain("See `src/a.ts` and repo.");
+    expect(report).toContain("See `src/b.ts` and repo.");
+    expect(report).not.toContain("C:/repo");
+  });
+
+  it("are shortened after another repository was opened", async () => {
+    useResearchStore.setState({ runs: [research("a")] });
+    useUiStore.setState({ repoPath: "C:/repo" });
+    const turn = await startTurn("a");
+    useUiStore.setState({ repoPath: "C:/other" });
+    turn.emit({ kind: "delta", text: "# T C:/repo/t\n\nSee C:/repo/src/a.ts" });
+    expect(find("a")?.text).toBe("# T t\n\nSee src/a.ts");
+    turn.emit({ kind: "delta", text: " in `C:/repo`, not C:/other/b.ts." });
+    await turn.finish();
+    expect(find("a")?.report?.report).toContain(
+      "See src/a.ts in `repo`, not C:/other/b.ts.",
+    );
+    expect(JSON.stringify(find("a")?.report)).not.toContain("C:/repo");
+  });
+
+  it("are shortened when the home folder becomes known mid-run", async () => {
+    useResearchStore.setState({ runs: [research("a")] });
+    const turn = await startTurn("a");
+    turn.emit({
+      kind: "delta",
+      text: "# T C:/Users/late\n\nC:/Users/late/a.ts",
+    });
+    expect(find("a")?.text).toContain("C:/Users/late");
+    await learnHome("C:/Users/late");
+    turn.emit({ kind: "delta", text: " in C:/repo." });
+    await turn.finish();
+    expect(find("a")?.text).toBe("# T ~\n\n~/a.ts in repo.");
+    expect(find("a")?.report?.report).toContain("~/a.ts in repo.");
+    expect(JSON.stringify(find("a")?.report)).not.toContain("late");
+  });
+
+  const READ = "I read C:/Users/jo/.config/a.json and C:/repo/src/a.ts.";
+  const HEAD = "# Findings";
+
+  it("are known before the turn starts, so no text ever holds one", async () => {
+    const home = await holdHome();
+    useResearchStore.setState({ runs: [research("a")] });
+    const texts: string[] = [];
+    onTestFinished(
+      useResearchStore.subscribe(() => texts.push(find("a")?.text ?? "")),
+    );
+    const starting = startTurn("a");
+    await settled();
+    expect(runs).toEqual([]);
+    await home.known("C:/Users/jo");
+    const turn = await starting;
+    const text = `\`\`\`git\n${HEAD}\n\n${READ}\n\`\`\``;
+    turn.emit({ kind: "delta", text: READ });
+    expect(find("a")?.text).toBe("I read ~/.config/a.json and src/a.ts.");
+    turn.emit({ kind: "done", text, costUsd: null, isError: false });
+    await turn.finish();
+    expect(texts.join()).not.toContain("C:/");
+    expect(find("a")?.report?.report).toContain(
+      "I read ~/.config/a.json and src/a.ts.",
+    );
+  });
+
+  it("hold no turn back when neither lookup answers", async () => {
+    const home = await holdHome();
+    vi.mocked(repoIdentityStrict).mockRejectedValueOnce(new Error("no git"));
+    useResearchStore.setState({ runs: [research("a")] });
+    const starting = startTurn("a");
+    await home.fail();
+    const turn = await starting;
+    turn.emit({ kind: "delta", text: "C:/repo/a.ts C:/Users/jo/b.ts" });
+    expect(find("a")?.text).toBe("a.ts C:/Users/jo/b.ts");
+    await turn.finish();
+  });
+
+  it.each(["cancel", "remove"] as const)(
+    "start nothing after a %s while they are looked up",
+    async (act) => {
+      const home = await holdHome();
+      useResearchStore.setState({ runs: [research("a")] });
+      useResearchStore.getState().sendFollowUp("a", "More", "deep", "");
+      await settled();
+      useResearchStore.getState()[act]("a");
+      await home.known("C:/Users/jo");
+      await settled();
+      expect(runs).toEqual([]);
+      if (act === "cancel")
+        expect(find("a")).toMatchObject({
+          generating: false,
+          stopped: true,
+          status: "",
+          error: null,
+        });
+    },
+  );
+
+  it("start one turn after a Stop and a newer turn meanwhile", async () => {
+    const home = await holdHome();
+    useResearchStore.setState({ runs: [research("a")] });
+    const store = useResearchStore.getState();
+    store.sendFollowUp("a", "First", "deep", "");
+    store.cancel("a");
+    store.sendFollowUp("a", "Second", "deep", "");
+    await home.known("C:/Users/jo");
+    await settled();
+    expect(runs).toHaveLength(1);
+    expect(runs[0].args.userPrompt).toContain("Second");
+    expect(find("a")).toMatchObject({ generating: true, stopped: false });
+  });
+
+  it.each([
+    [
+      "a fence, then a remark",
+      `\`\`\`markdown\n${HEAD}\n\nUse it.\n\`\`\`\n\n${READ}`,
+    ],
+    [
+      "narration, a fence, then a remark",
+      `Here it is.\n\n\`\`\`markdown\n${HEAD}\n\nUse it.\n\`\`\`\n\n${READ}`,
+    ],
+    ["a fence labelled as code", `\`\`\`git\n${HEAD}\n\n${READ}\n\`\`\``],
+  ])("are shortened in the report and the brief of %s", async (_how, text) => {
+    await learnHome("C:/Users/jo");
+    const clean = "I read ~/.config/a.json and src/a.ts.";
+    const done: ReviewEvent = {
+      kind: "done",
+      text,
+      costUsd: null,
+      isError: false,
+    };
+    useResearchStore.setState({
+      runs: [{ ...research("a"), agent: "claude" }],
+    });
+    const turn = await startTurn("a");
+    turn.emit(done);
+    await turn.finish();
+    const report = find("a")?.report;
+    expect(report?.title).toBe("Findings");
+    expect(report?.report).toContain(clean);
+    expect(JSON.stringify(report)).not.toContain("C:/");
+
+    const pending = useResearchStore.getState().distillPlanBrief("a");
+    await vi.waitFor(() => expect(runs).toHaveLength(2));
+    runs[1].emit(done);
+    runs[1].settle(done);
+    const brief = await pending;
+    expect(brief).toContain(clean);
+    expect(brief).not.toContain("C:/");
+
+    // A turn with no parsed report goes through the same unwrap.
+    const session = assembleSessionReport({ ...research("b"), text });
+    expect(session).toContain(clean);
+    expect(session).not.toContain("C:/");
   });
 });

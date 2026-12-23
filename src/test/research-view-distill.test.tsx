@@ -36,6 +36,10 @@ vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   runAgentSession: vi.fn(),
   cancelAgentSession: vi.fn(async () => undefined),
 }));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: async (path: string) => path,
+}));
 vi.mock("@/features/research/persistence", () => ({
   loadPersistedResearch: vi.fn(async () => []),
   savePersistedResearch: vi.fn(async () => undefined),
