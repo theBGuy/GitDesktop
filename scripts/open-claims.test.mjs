@@ -1,8 +1,8 @@
 // Pins the request order repo opens are checked against: only the newest claimed
-// open may land, any navigation (an interaction-epoch move) retires every pending
-// one, and a watermark notices a newer open without claiming one itself. These
-// orderings decide which of two racing opens the user ends up in, and a slip
-// lands them silently in the older one.
+// open may land, a navigation (an interaction-epoch move) retires every pending
+// one except those that keep order alone, and a watermark notices a newer open
+// without claiming one itself. These orderings decide which of two racing opens
+// the user ends up in, and a slip lands them silently in the older one.
 //
 // The import below reaches straight into `src/` and relies on Node's default type
 // stripping (>= 23.6), which resolves no bundler aliases, so `open-claims.ts` must

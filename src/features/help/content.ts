@@ -97,6 +97,10 @@ You can also start from a terminal. Press **Add to PATH** beside **Terminal comm
   cloned until you press **Clone**.
 - \`gitdesktop\` — start GitDesktop, or bring it to the front.
 
+On macOS and Linux the command goes in \`~/.local/bin\`. If that folder isn't on your
+PATH, the setting says so: add \`export PATH="$HOME/.local/bin:$PATH"\` to your shell
+profile (\`~/.zshrc\` on a Mac), then open a new terminal.
+
 If GitDesktop is already running, its window takes the request. If a dialog is open
 there, a message asks you to close it and run the command again. The Linux .deb and .rpm
 packages already include the command. *Set up the terminal command* in the command

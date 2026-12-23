@@ -618,7 +618,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Terminal command — gitdesktop open brings up the repository in the current folder, and gitdesktop clone opens the Clone dialog filled in; add it with one button in Settings (the Linux .deb and .rpm already include it)",
+      "Terminal command — gitdesktop open brings up the repository in the current folder, and gitdesktop clone opens the Clone dialog filled in; add it in Settings, which says if your shell profile needs a line too (the Linux .deb and .rpm already include it)",
     ai: false,
   },
   {
