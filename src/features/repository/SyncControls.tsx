@@ -545,7 +545,7 @@ export function SyncControls({ repoPath }: { repoPath: string }) {
   // carries the shortcut on the proper ARIA channel so it stays OUT of each
   // button's accessible name — for Push/Pull that name is the description-only
   // `aria-label`; Fetch pins its own to the same word as its visible label,
-  // because below `md` that label is hidden and the volatile "Last fetched …"
+  // because a narrow header hides that label and the volatile "Last fetched …"
   // title would otherwise become the name. Omitted when unbound.
   const pushBinding = bindings.get("push") ?? null;
   const pullBinding = bindings.get("pull") ?? null;
@@ -1621,10 +1621,10 @@ export function SyncControls({ repoPath }: { repoPath: string }) {
           title={fetchHintTitle}
           aria-label="Fetch"
           aria-keyshortcuts={fetchKeyshortcuts}
-          // max-md:pr-1.5 re-centers the glyph once the label is hidden: the
-          // sm size is px-2.5 and the leading-icon rule already pulls the left
-          // side to pl-1.5, so without this the icon sits 4px off-center.
-          className="focus-visible:relative focus-visible:z-10 max-md:pr-1.5"
+          // The right padding folds with the label, at the header container's
+          // 50rem: the leading-icon rule already pulls the left side to pl-1.5,
+          // so at the sm size's px-2.5 the lone icon would sit off-center.
+          className="focus-visible:relative focus-visible:z-10 @max-[50rem]/repo-header:pr-1.5"
           onClick={() => void doFetch(false)}
         >
           {/* Every spinner here takes the sm icon box (size-3.5): the Spinner's
@@ -1634,9 +1634,10 @@ export function SyncControls({ repoPath }: { repoPath: string }) {
           ) : (
             <ArrowsClockwiseIcon data-icon="inline-start" />
           )}
-          {/* Labels drop below `md` so the header fits a 640px window; every
-              icon, count, and accessible name stays put at every width. */}
-          <span className="hidden md:inline">Fetch</span>
+          {/* Labels show from 50rem of the header's container, where the widest
+              header still fits with them; every icon, count, and accessible
+              name stays put at every width. */}
+          <span className="hidden @min-[50rem]/repo-header:inline">Fetch</span>
         </DisabledReasonButton>
         <DisabledReasonButton
           variant="outline"
@@ -1649,7 +1650,7 @@ export function SyncControls({ repoPath }: { repoPath: string }) {
           title={pullTitle}
           aria-label={sync.pullName}
           aria-keyshortcuts={pullKeyshortcuts}
-          className="border-l-0 focus-visible:relative focus-visible:z-10 max-md:pr-1.5"
+          className="border-l-0 focus-visible:relative focus-visible:z-10 @max-[50rem]/repo-header:pr-1.5"
           onClick={() => void doPull("ffOnly")}
         >
           {/* Covers the recovery compounds too: with the preference on they
@@ -1659,7 +1660,7 @@ export function SyncControls({ repoPath }: { repoPath: string }) {
           ) : (
             <ArrowDownIcon data-icon="inline-start" />
           )}
-          <span className="hidden md:inline">Pull</span>
+          <span className="hidden @min-[50rem]/repo-header:inline">Pull</span>
           {behindCount > 0 && (
             <span
               aria-hidden="true"
@@ -1771,14 +1772,16 @@ export function SyncControls({ repoPath }: { repoPath: string }) {
                   title={pushTitle}
                   aria-label={sync.pushName}
                   aria-keyshortcuts={pushKeyshortcuts}
-                  className="border-l-0 focus-visible:relative focus-visible:z-10 max-md:pr-1.5"
+                  className="border-l-0 focus-visible:relative focus-visible:z-10 @max-[50rem]/repo-header:pr-1.5"
                 >
                   {headerPushPending || detecting ? (
                     <Spinner data-icon="inline-start" className="size-3.5" />
                   ) : (
                     <ArrowUpIcon data-icon="inline-start" />
                   )}
-                  <span className="hidden md:inline">{pushLabel}</span>
+                  <span className="hidden @min-[50rem]/repo-header:inline">
+                    {pushLabel}
+                  </span>
                   {aheadCount > 0 && (
                     <span
                       aria-hidden="true"
@@ -1829,7 +1832,7 @@ export function SyncControls({ repoPath }: { repoPath: string }) {
             title={pushTitle}
             aria-label={sync.pushName}
             aria-keyshortcuts={pushKeyshortcuts}
-            className="border-l-0 focus-visible:relative focus-visible:z-10 max-md:pr-1.5"
+            className="border-l-0 focus-visible:relative focus-visible:z-10 @max-[50rem]/repo-header:pr-1.5"
             onClick={pressPush}
           >
             {headerPushPending || detecting ? (
@@ -1839,7 +1842,9 @@ export function SyncControls({ repoPath }: { repoPath: string }) {
             ) : (
               <ArrowUpIcon data-icon="inline-start" />
             )}
-            <span className="hidden md:inline">{pushLabel}</span>
+            <span className="hidden @min-[50rem]/repo-header:inline">
+              {pushLabel}
+            </span>
             {aheadCount > 0 && (
               <span
                 aria-hidden="true"

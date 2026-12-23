@@ -397,12 +397,11 @@ describe("a preview card inside a raw Base UI popover", () => {
   });
 });
 
-// Body HTML keeps `role`, so a body can hold a div that claims to be a dialog.
 const FAKE_HOST =
   '<div role="dialog"><a href="https://example.com/fake">inside a fake</a></div>';
 
 describe("a body's own role=dialog markup", () => {
-  it("is no host: a Tab onto its link opens the card outside any popup", async () => {
+  it("loses its role: a Tab onto its link opens the card outside any popup", async () => {
     const user = userEvent.setup();
     render(
       withClient(
@@ -413,41 +412,10 @@ describe("a body's own role=dialog markup", () => {
       ),
     );
     const link = screen.getByRole("link", { name: "inside a fake" });
-    expect(link.closest('[role="dialog"]')).not.toBeNull();
+    expect(link.closest('[role="dialog"]')).toBeNull();
     stubFocusVisible(link);
     act(() => screen.getByRole("button", { name: "Before" }).focus());
     await user.tab();
-    expect(link).toHaveFocus();
-    await waitFor(() => expect(card()).not.toBeNull());
-  });
-
-  it("is no host inside a real dialog: Shift+Tab from its footer opens the card", async () => {
-    const user = userEvent.setup();
-    render(
-      withClient(
-        <Dialog open>
-          <DialogContent>
-            <DialogTitle>Notes</DialogTitle>
-            <Markdown>{FAKE_HOST}</Markdown>
-            <button type="button">Footer</button>
-          </DialogContent>
-        </Dialog>,
-      ),
-    );
-    const link = await screen.findByRole("link", { name: "inside a fake" });
-    const popup = link.closest('[data-slot="dialog-content"]');
-    if (popup === null) throw new Error("no dialog popup rendered");
-    await waitFor(() =>
-      expect(popup.contains(document.activeElement)).toBe(true),
-    );
-    stubFocusVisible(link);
-    const footer = screen.getByRole("button", { name: "Footer" });
-    for (let i = 0; i < 3 && document.activeElement !== footer; i++) {
-      await user.tab();
-    }
-    expect(footer).toHaveFocus();
-    await waitFor(() => expect(card()).toBeNull());
-    await user.tab({ shift: true });
     expect(link).toHaveFocus();
     await waitFor(() => expect(card()).not.toBeNull());
   });

@@ -10,7 +10,6 @@ import {
 } from "@phosphor-icons/react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
-import { Markdown } from "@/components/markdown/markdown";
 import { PathText } from "@/components/path-text";
 import { SizedLabel } from "@/components/sized-label";
 import { Button } from "@/components/ui/button";
@@ -66,6 +65,7 @@ import {
   type ResearchHistoryTurn,
   type ResearchRun,
   type ResearchSeed,
+  researchCost,
   researchFollowUpDraft,
   researchRunContextPack,
   setResearchFollowUpDraft,
@@ -401,8 +401,8 @@ function UserMessage({
 }
 
 /** One completed earlier turn of the session: its follow-up prompt (turn 1 has
- *  none — its topic is the header) + the agent's transcript (live segments when
- *  in-memory, the saved prose after a reload). */
+ *  none — its topic is the header) + the agent's transcript, or its prose when the
+ *  turn was saved without segments. */
 function ResearchHistoryTurnView({
   turn,
   baseDir,
@@ -417,14 +417,17 @@ function ResearchHistoryTurnView({
       {turn.prompt && (
         <UserMessage text={turn.prompt} switchedTo={switchedTo} />
       )}
-      {turn.segments?.length ? (
+      {turn.segments?.length || turn.text ? (
         <AgentTranscript
-          segments={turn.segments}
+          segments={
+            turn.segments?.length
+              ? turn.segments
+              : [{ type: "text", text: turn.text }]
+          }
           baseDir={baseDir}
           fileLinks={false}
+          hideFolders
         />
-      ) : turn.text ? (
-        <Markdown>{turn.text}</Markdown>
       ) : null}
     </div>
   );
@@ -454,16 +457,25 @@ function ResearchResult({ run }: { run: ResearchRun }) {
       planRef.current?.focus();
   }, [phase]);
 
-  const {
-    generating,
-    stopped,
-    text,
-    status,
-    report,
-    costUsd,
-    error,
-    reportPath,
-  } = run;
+  const { generating, stopped, text, status, report, error, reportPath } = run;
+  const statusLine = (() => {
+    switch (true) {
+      // A failed agent can outlive its reason, whose text `status` may repeat.
+      case generating && Boolean(error):
+        return "Waiting for the agent to exit…";
+      case Boolean(status):
+        return status;
+      case generating:
+        return run.depth === "deep"
+          ? "Researching the web…"
+          : "Exploring the web and your repo…";
+      case stopped:
+        return "Stopped";
+      default:
+        return "";
+    }
+  })();
+  const cost = researchCost(run);
   // Measured from the docked stack's box: its top is the stack's visible top even
   // while the stack scrolls, and it rises as the follow-up composer below grows.
   const actionRowRef = useRef<HTMLDivElement>(null);
@@ -545,16 +557,7 @@ function ResearchResult({ run }: { run: ResearchRun }) {
           {generating && (
             <span className="inline-block size-1.5 animate-pulse rounded-full bg-primary" />
           )}
-          <span className="truncate">
-            {status ||
-              (generating
-                ? run.depth === "deep"
-                  ? "Researching the web…"
-                  : "Exploring the web and your repo…"
-                : stopped
-                  ? "Stopped"
-                  : "")}
-          </span>
+          <span className="truncate">{statusLine}</span>
           {generating ? (
             <Button
               size="sm"
@@ -620,16 +623,17 @@ function ResearchResult({ run }: { run: ResearchRun }) {
                 <WarningIcon className="mt-0.5 size-4 shrink-0" />
                 <span>{error}</span>
               </div>
-            ) : run.segments?.length ? (
+            ) : run.segments?.length || text ? (
               <AgentTranscript
-                segments={run.segments}
+                // A run saved without segments has only its prose.
+                segments={
+                  run.segments?.length ? run.segments : [{ type: "text", text }]
+                }
                 baseDir={run.repoPath}
                 fileLinks={false}
+                hideFolders
                 streaming={generating}
               />
-            ) : text ? (
-              // Reloaded run (segments are in-memory) — render the saved report.
-              <Markdown streaming={generating}>{text}</Markdown>
             ) : (
               <p className="text-xs text-muted-foreground">Starting…</p>
             )}
@@ -647,12 +651,12 @@ function ResearchResult({ run }: { run: ResearchRun }) {
                 width, so the path drops to its own line before it shrinks, and
                 only shrinks (middle-truncating) once it is wider than a line. */}
             <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
-              {costUsd != null && (
+              {cost > 0 && (
                 <span
                   className="text-[11px] text-muted-foreground tabular-nums"
                   title="Estimated cost of this research run"
                 >
-                  {formatUsd(costUsd)}
+                  {formatUsd(cost)}
                 </span>
               )}
               {reportPath && (

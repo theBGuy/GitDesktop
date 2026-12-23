@@ -12,6 +12,107 @@ under `changelog.d/` (see its README); those are assembled here at release time 
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-22
+
+### Fixed
+
+- **Keep protects an agent session's edits and your other branches.** It won't
+  run while it would lose uncommitted edits, or when the agent switched the
+  worktree to another branch, and it finds that out before it squashes or stops
+  anything. It also works when a later turn undid an earlier one, or when the
+  session's folder is gone. In Best-of-N, **Keep & discard** removes only the
+  sessions you confirmed.
+- **An agent's edits are kept when its turn fails or you stop it.** GitDesktop
+  commits them to the session like any other turn's, so you can review them in
+  **Changes**, keep them, or carry on from there. Commits the agent made itself
+  on the session's branch count too. Edits left by a turn that a restart cut off
+  are committed when you send the next message, and a merge that still has
+  conflicts is left for you to resolve. If Git refuses the commit, or the agent
+  switched its worktree to another branch, the turn's edits stay uncommitted
+  there and the turn says so. **Discard** asks first whenever a session still
+  holds changes. New files count in all of this, even if your Git settings hide
+  untracked files.
+- **AI agents on Windows run on the Node you installed.** That holds for an agent
+  set up through npm in every repository, even one with a `node.exe` of its own.
+  Outside a container, opencode doesn't start while the repository's top folder
+  holds a program file named like a tool it uses, and the message names that
+  file.
+- With no local changes in a short window, the **Changes** tab scrolls, so all
+  of its buttons stay within reach above the commit box. A long editor name
+  there ends in an ellipsis and shows in full on hover.
+- **Claude session costs add up correctly after the first message.** Each turn
+  shows what that turn cost, and a session's total is the sum of its turns. Plans
+  and research runs add up their turns the same way. With an older Claude Code
+  that reports only running totals, turns after the first show no cost. Sessions
+  and research runs saved by an earlier version keep their old figures, so their
+  totals can read too high.
+- **Follow-up messages reach Codex.** You can send Codex another message in a
+  session, a plan or a research run, and it carries on from the conversation so
+  far with the same file access as the first message.
+- **Codex runs carry on through a brief connection drop.** A session, plan,
+  research run or review shows that Codex is reconnecting and then finishes as
+  usual. When Codex does fail, you see the reason it gave.
+- **Git hooks and settings an agent adds in a container session stay off while
+  GitDesktop works in its folder.** It ignores them when it reads or saves the
+  work there. Once an agent has worked there, your own hooks don't run in that
+  folder either. A hook file you keep on the branch is part of your repository
+  again, so review it before you check the branch out.
+- The file list beside a diff now opens above the diff in a narrow window, so
+  the diff keeps the full width of the pane while the list is open and the
+  list scrolls on its own. This applies to commits, **Compare**, stashes, an
+  agent session's changes, and a pull request's **Files** and **Commits** tabs.
+- An unsent Jira comment stays with its own site when you link the repository to
+  a different one, and an edit you had open on a comment there is dropped.
+- Holding Enter in a Jira issue's **Log work** fields sends the time only once.
+  If that try fails, nothing is sent again until you press Enter or **Log**. An
+  Enter that confirms a word in a Japanese or Chinese input method only confirms
+  the word, there and when you edit a worklog, the estimate or labels.
+- A long branch name in a pull request's header wraps in a narrow window, so
+  you can read all of it. Above the conflict editor it takes two lines at most,
+  and hovering shows the full name. When the merge notice is short of room, its
+  buttons move below its text. Text that's still cut shows in full on hover, and
+  the buttons and conflicting file names stay inside the page.
+- A project board column fits the board in a narrow window, so its right edge
+  and card count stay in view.
+- Check and job names stay readable in a narrow window. When a pull request's
+  checks list or a run's jobs list is short of room, the buttons beside each
+  name shrink to their icons, and hovering one says what it does or why it's
+  unavailable. The checks summary wraps between its counts and stays
+  inside the page.
+- The tips for selecting several files or project cards take one line in a
+  narrow window, with the full text under **More**, so more of the list or
+  board stays in view. Dismissing one keeps your keyboard place, and so does a
+  list that shrinks to a single item.
+- In a narrow window, **Changes** and **History** read in full with the sidebar
+  tabs on top and nothing from **More** open, the staging diff shows a short
+  "2 lines" count that fits, and a Commit button that's ready to press shows a
+  long label in full on hover.
+- The **Merge** and **Base** pickers in the pull request dialogs share their row
+  fairly, so a long branch name on one side leaves the other readable. A name
+  that doesn't fit ends in an ellipsis and shows in full on hover.
+- The repository header makes room for its controls in a narrow window. Below
+  about 1050 px wide, **User guide** and **Settings** share one **Help and
+  settings** menu that shows their shortcuts, the header's controls sit closer
+  together, a long repository name keeps its first letters in view, and the
+  bell's finished-task count moves to its hover text; the finished tasks stay in
+  its list. **Fetch**, **Pull** and **Push** show as icons below about 825 px.
+- The repository switcher stays inside a short window: **Open repository…**,
+  **Clone repository…** and **Create repository…** are always in view, and the
+  list of repositories scrolls above them.
+- Repository tabs with the same name split their room evenly between the name
+  and the part of the path that tells them apart, so a long folder name leaves
+  space for the repository's own.
+- **Settings → Git** ends a long line endings choice in an ellipsis when it
+  doesn't fit.
+- **Comments and READMEs keep to their own place.** HTML in a comment, an issue,
+  a pull request, a README or an AI reply can't spread over the app around it,
+  widen its page, restyle it or press its buttons.
+- Hovering the **User guide** button shows the shortcut you've set for it, in
+  the repository header and on the welcome screen.
+- **Removing a worktree asks first about new files that aren't committed.** That
+  now holds when your Git settings leave untracked files out: a worktree with
+  some in it is removed only when you choose to force it.
+
 ## [0.18.0] - 2026-12-22
 
 ### Added
@@ -7309,7 +7410,8 @@ built on Tauri 2; every GitHub feature runs through the GitHub CLI (`gh`).
 - Diff-renderer exceptions are caught by an error boundary instead of taking
   down the whole app.
 
-[Unreleased]: https://github.com/theBGuy/GitDesktop/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/theBGuy/GitDesktop/compare/v0.18.1...HEAD
+[0.18.1]: https://github.com/theBGuy/GitDesktop/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/theBGuy/GitDesktop/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/theBGuy/GitDesktop/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/theBGuy/GitDesktop/compare/v0.16.0...v0.17.0

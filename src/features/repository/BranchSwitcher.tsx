@@ -35,6 +35,7 @@ import {
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { FlooredLabel } from "@/components/floored-label";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { RelativeTime } from "@/components/relative-time";
 import { Badge } from "@/components/ui/badge";
@@ -5192,15 +5193,11 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
               size="sm"
               // The wrapper is the header's flex item, so it owns the weight.
               // Wide header: the badges (shrink-20) outpace this label (shrink-4).
-              // Compact: this label gives up width first, to 9 text-xs `ch`,
+              // Compact: this label gives up width first, down to its floor,
               // before the repo name (weight 1); shrink is proportional, so the
-              // huge weight rounds the name's share to nothing. A label of 9
-              // characters or fewer never shrinks, so the floor can't pad it.
-              wrapperClassName={
-                currentLabel.length > 9
-                  ? "min-w-[calc(9ch+3.125rem)] shrink-[100000] text-xs @4xl/repo-header:shrink-4"
-                  : "shrink-0"
-              }
+              // huge weight rounds the name's share to nothing. The floor is the
+              // label's own, so a min-width here would replace it.
+              wrapperClassName="shrink-[100000] text-xs @4xl/repo-header:shrink-4"
               disabled={busy || amending}
               reason={(() => {
                 switch (true) {
@@ -5215,10 +5212,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
               // Mouse-only by nature; the sr-only text and the popover's
               // notice carry the same reason to keyboard, touch and AT.
               title={failedRead ? STATUS_READ_FAILED_REASON : undefined}
-              // overflow-hidden clips the box the shrink cascade squeezes; the
-              // shrink undoes the vendored Button's own shrink-0, or nothing
-              // truncates — without either, the icons spill out both sides
-              // into the separator and the repository menu on a narrow header.
+              // The shrink undoes the vendored Button's own shrink-0: without
+              // it nothing truncates, and the button spills past its wrapper
+              // on a narrow header.
               className="min-w-0 shrink overflow-hidden"
             >
               {/* A failed read swaps the glyph, so the dash below reads as a
@@ -5231,14 +5227,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
               {(() => {
                 if (status.data !== undefined)
                   return (
-                    <span
-                      className="min-w-0 truncate"
-                      // Sits under the wrapper's conditional title — a static
-                      // or blanked title here would suppress that tooltip.
-                      onMouseEnter={clipTitle(currentLabel)}
-                    >
-                      {currentLabel}
-                    </span>
+                    <FlooredLabel
+                      text={currentLabel}
+                      floorClassName="max-w-[9ch]"
+                    />
                   );
                 // A failed read holds still until the poll heals it, in the
                 // skeleton's width so the caret doesn't move between them.
@@ -5270,9 +5262,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
                   </>
                 );
               })()}
-              {/* The compact header drops the badge rather than budget it in
-                  the label floor: the label already reads "detached @", and
-                  a shrink-0 badge there would squeeze the label to nothing. */}
+              {/* The compact header drops the badge: the label already reads
+                  "detached @", and a shrink-0 badge would add its whole width
+                  to the least this button can take. */}
               {head?.detached && (
                 <Badge
                   variant="secondary"

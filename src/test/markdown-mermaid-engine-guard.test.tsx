@@ -79,10 +79,10 @@ it("never lets a body's raw HTML carry the id cy", () => {
   );
   expect(divs.map((d) => d.textContent)).toEqual(["a", "b", "c", "d"]);
   expect(divs.map((d) => d.getAttribute("id"))).toEqual([
-    null,
-    "cyan",
-    "x",
-    "CY",
+    "user-content-cy",
+    "user-content-cyan",
+    "user-content-x",
+    "user-content-CY",
   ]);
   expect(view.container.querySelector("h1")?.hasAttribute("id")).toBe(false);
   expect(document.getElementById("cy")).toBeNull();

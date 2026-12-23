@@ -333,6 +333,9 @@ same chord, and that action then reads as Unbound, a reset included.
 
 **Mod-key display.** Shortcut hints render via `isMac` / `formatBinding` from
 `@/lib/hotkeys/binding` — never a literal ⌘ or "Ctrl+"; only labels branch.
+A dropdown menu that shows a shortcut takes `w-auto max-w-(--available-width)`
+beside its `min-w-*`: the vendored popup pins its width to the trigger and
+clips, and a rebound shortcut can be long.
 
 **Key-dispatch guards are shared, never re-derived:** `hasModifier`,
 `isTypeaheadTarget`, `isTypeaheadKey`, and `isEditableTarget` / `firesInEditable`
@@ -379,6 +382,13 @@ chords).
   an item-level handler is dead once the row span self-bounds (the
   `select-item-clip-title` guard fails on both); the closed field takes
   `onMouseEnter={clipTitleFromText}` on its `SelectValue`.
+- A label that shrinks in a flex row but keeps its first letters (the header's
+  repository, worktree and branch names) is a `FlooredLabel`
+  (`src/components/floored-label.tsx`): its floor is its own width or a cap,
+  whichever is less. Never pick a width class from the text's length, since a
+  letter's width depends on its script and the installed fonts. The flex item
+  the row shrinks (the repository button, the branch button's wrapper) takes no
+  `min-w-0` or `overflow-hidden`: either removes the floor.
 - File/directory paths middle-truncate through `PathText`
   (`src/components/path-text.tsx`) — head context and the filename both
   survive. It owns its only-when-clipped tooltip (allowlisted in
@@ -471,7 +481,12 @@ chords).
   passes `reserve`: same box, children invisible, the whole strip `aria-hidden`.
   The `hand-rolled-info-strip` guard in `pnpm run checks` fails an InfoIcon beside
   a `border-b bg-muted/40` class string outside `src/components/info-note.tsx`
-  and the vendored `src/components/ui/`.
+  and the vendored `src/components/ui/`. A one-time tip about selecting several
+  rows is `SelectionHint` (`src/components/selection-hint.tsx`), which folds to
+  one line with a More popover under 22rem of its own width; its loading
+  reservation is `SelectionHintReserve`. Render `SelectionHint` outside any
+  branch the list swaps for an empty state, since its focus sink has to outlive
+  the strip.
 - A conversation surface's own actions sit before the submit button via
   `CommentComposer`'s `leadingActions` slot when submit is the row's last
   action (the issue views); a surface whose right-slot action is itself a
@@ -821,6 +836,12 @@ chords).
   different types lands the rest with `useRetryFocusRescue`, one instance per
   view on a keyed `contents` wrapper, so focus moves only when it was inside the
   view that left (`SessionChanges` in `src/features/sessions/SessionView.tsx`).
+  In a row under 512px an open rail stacks above the diff: the row turns into a
+  column and gives every child that is not the rail's `<aside>` `min-h-0`, so a
+  new host keeps the rail first and its diff in one sibling. Its scroll reveal
+  keys on what the user would call a change (view mode, entity, open file), never
+  on the row standing for it, which a fold swaps, nor on focus, which WebKit
+  doesn't give a clicked button (`revealKey` in `detail-rail.tsx`).
 - A file rail's tree view: the consumer passes its files through
   `useFileListOrder` straight into `useFileListFilter` (so the default open
   file, the first match and the field's Enter follow tree order in tree mode).
@@ -1030,6 +1051,15 @@ in a `gap-1.5` row), then undo each at the breakpoint; the diff header's languag
 picker (`DiffSurface.tsx`) is the reference, and `expectStaysInFlow`
 (`src/test/narrow-layout.ts`) pins a wrapper. A button label that folds to
 `sr-only` beside a short visible copy is fine: it passed the same Safari test.
+An element never answers its own container query, so a named container that folds
+its own gap or padding does it on an inner row (`RepoHeader.tsx`).
+Text beside buttons in a wrapping row takes a minimum width, and the buttons sit
+in one box so they wrap together: `flex-1 basis-0` with `min-w-0` shrinks to
+nothing before the row ever wraps (`STRIP_LINE_CLASS` and `STRIP_ACTIONS_CLASS`
+in `PrMergeabilityBanner.tsx` are the reference).
+Check a fold at every width between its breakpoints, not only at the smallest
+window, with the longest name, path and branch and every optional button showing:
+a breakpoint that gives room back too early overflows above a minimum that fits.
 
 **State & rendering gotchas.**
 - `<Activity>`-hidden subtrees still render but hold no query observers, so
@@ -1541,7 +1571,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   before them and checks that claim before calling, so a newer click retires
   an older held landing and a newer open retires the click (My work's
   `openItem`, `cloneForReview` and `openClonedPr`, the board's `openInClone`,
-  the Activity dock's `navigate` and `openTaskRun`). Beside the claim it
+  `openNotification` and `openTaskRun` in
+  `src/features/activity/open-notification.ts`). A bell row and an OS
+  notification click both go through `openNotification`, so a new
+  notification target is routed there once. Beside the claim, the caller
   captures the departing tab (`captureDeparture`, `src/lib/repo-tabs/store.ts`)
   and passes it as the navigator's `departure`, so the landing re-points only
   the tab the click left; a new-tab jump passes `NEW_TAB_DEPARTURE`
@@ -1621,7 +1654,23 @@ one grep away on the named symbol. Grows via Conventions-sync.
   stops nothing, releases and holds nothing, and shows git's own refusal
   (for a submodule, the backend's own) as the route shows a real one, its
   Force offer included, so a wrong prediction costs a needless prompt,
-  never a deletion while something runs inside. `certainRemoveRefusal` in
+  never a deletion while something runs inside. A session's Keep has refusals
+  of its own ahead of git's: a stopped run that hasn't settled, an unstaged or
+  untracked edit in the worktree, and a worktree off the session's own branch,
+  squash or not (the squash itself also refuses there, under its lock). The last
+  two are read again after the release, and once more between a squash and the
+  removal. A folder git already unregistered (`leftover` in the refusal read)
+  counts as gone only when it holds no file at any depth (a link counts as one);
+  otherwise Keep stops and names the folder. A Discard nobody confirmed asks
+  `sessionHasWork` again after its release, isn't forced and is pinned to the
+  session's base. Both pass `spareFiles`, which holds the backend to the same
+  line once it has the lock. Promote and Clean up branches don't, since their one
+  retry has to finish the folder their own first attempt unregistered, and neither
+  does the Worktrees dialog, where the user confirmed that folder. Every unforced
+  removal in `git/worktree.rs`, and the refusal read, runs git with
+  `status.showUntrackedFiles=normal`, since git would otherwise delete a new file
+  the user's config hides.
+  `certainRemoveRefusal` in
   `src/lib/stores/worktree-removal.ts` reads the backend's refusal axes
   (`git_worktree_remove_refusal`: git's lock, submodule and status checks;
   the read skips git's `validate_worktree` check) and walks the axes in
@@ -2573,6 +2622,24 @@ one grep away on the named symbol. Grows via Conventions-sync.
   review text; a manual post (the panel or Previous reviews) leaves them out of
   the body, and an automated post carries them on one `Reviewer warnings:`
   line, written by `buildAiCommentBody` (`src/lib/ai/comment-branding.ts`).
+- **AI prose and the user's folders** — every AI stream whose output is prose
+  goes through `createRunCleaner(repoPath)` (`src/lib/ai/own-folders.ts`)
+  before it is shown, saved or posted, API providers included. It takes every
+  folder of the user's that the run reads, its repository and its review
+  worktree: `repoPath` is the run's, never the open repository's, and a run in a
+  worktree passes that folder too, `createRunCleaner(repoPath, cwd)`. The run
+  awaits `foldersKnown(repoPath)` (same module) once before it starts, beside an
+  await it has anyway when there is one, and checks its stop after it: no text is
+  published before its folders are known. A `verbatim` run doesn't wait. Make
+  one cleaner per run and give it the whole text each time, the finished text
+  included: it asks `ownFolders` again on every call, since a main checkout
+  whose lookup failed can become known later, so no run keeps a folder list of
+  its own. Text that is unwrapped or parsed afterwards is cleaned again after
+  the parse, since a parser can drop a fence the cleaner read as code. Output
+  that is file content or data (a merged file, a script, JSON) passes
+  `verbatim`. A stored transcript keeps its raw `segments`, so a view that shows
+  them passes `AgentTranscript` its `hideFolders` (Plan and Research do);
+  agent-session transcripts are raw on purpose.
 - **Review reads the repository** — review preparation and the head
   requirement read the effective repository access, `cliReadsRepo`
   (`src/lib/ai/stream.ts`: the user's `cliRepoAware` or the agent's
@@ -3178,6 +3245,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   the Merge dialog's merge, its stash route and Update in place refuse without
   reading it. Exempt: fresh throwaway checkouts. A caller of an argv builder
   runs the guard itself (guard: check-rust-invariants check H, per function).
+- **A container session's folder is untrusted input to git:** a container start
+  gets its workspace mounts only from `agent_sandbox::prepare_workspace`, and
+  production git runs only through `git_call`'s wrappers in `git/runner.rs`,
+  which harden a session folder a container has used
+  (`git/container_worktree.rs`). The folder's git folder is found from the
+  repository's side and kept on record (`session_made` where the app makes or
+  resumes a session), never read from the folder's own `.git`. A git
+  subcommand newly used on session folders is measured against a nested
+  repository, with submodule recursion on in the settings, before it joins
+  that module's table (`rule_of`). The same module puts a session's `.git` back
+  before every `worktree prune`, which would otherwise drop the session's entry.
 - Test-side update-marker holders under the process-wide root override use
   branch names no other test uses (guard: check-rust-invariants check I for
   `UpdateMarker::create_for` calls in test modules, following one level of

@@ -3653,7 +3653,6 @@ test("every allowlist entry carries a rationale and a count", () => {
 
 const PR_COMMIT = "src/features/pulls/PrCommitDetail.tsx";
 const PLACEHOLDER = "src/features/diff/DiffPlaceholder.tsx";
-const SESSION_VIEW = "src/features/sessions/SessionView.tsx";
 const PR_ROOT = [
   PR_COMMIT,
   'className="flex min-h-0 flex-1 flex-col outline-none"',
@@ -3700,10 +3699,14 @@ const MOUNTS = {
   prCommit: "src/features/pulls/RemotePrView.tsx <PrCommitDetail>",
   // PrCommitDetail's placeholders sit in its scrolling column, which a rigid
   // fill can overflow without being cut off, so they never flag.
-  placeholder: ["src/features/compare/BranchDiffView.tsx <DiffPlaceholder>"],
+  // SessionChanges' own sits in a `contents` wrapper beside its strip.
+  placeholder: [
+    "src/features/compare/BranchDiffView.tsx <DiffPlaceholder>",
+    "src/features/sessions/SessionView.tsx <DiffPlaceholder>",
+  ],
 };
 
-test("NC0: with both roots unfixed the scan names exactly the two mounts", {
+test("NC0: with both roots unfixed the scan names exactly their mounts", {
   skip: scanSkip,
 }, () => {
   assert.deepEqual(
@@ -3720,30 +3723,10 @@ test("NC1: PrCommitDetail's root back on h-full beside an in-flow sibling flags 
   ]);
 });
 
-test("NC2: DiffPlaceholder's root without min-h-0 or its scroll flags its BranchDiffView mount", {
+test("NC2: DiffPlaceholder's root without min-h-0 or its scroll flags its BranchDiffView and SessionView mounts", {
   skip: scanSkip,
 }, () => {
   assert.deepEqual(findingsOf(swapped(PLACEHOLDER_ROOT)), MOUNTS.placeholder);
-});
-
-// SessionChanges' views sit beside its empty landing span in a `contents`
-// wrapper each; on the fixed tree its placeholder view is no longer rigid.
-test("NC3: without the empty-span exemption SessionChanges' views flag", {
-  skip: scanSkip,
-}, () => {
-  assert.deepEqual(findingsOf(CORPUS, { exempt: false }), [
-    `${SESSION_VIEW} <BranchDiffView>`,
-    `${SESSION_VIEW} <WorktreeChangesView>`,
-  ]);
-  assert.deepEqual(
-    findingsOf(swapped(PLACEHOLDER_ROOT), { exempt: false }),
-    [
-      ...MOUNTS.placeholder,
-      `${SESSION_VIEW} <BranchDiffView>`,
-      `${SESSION_VIEW} <DiffPlaceholder>`,
-      `${SESSION_VIEW} <WorktreeChangesView>`,
-    ].sort(),
-  );
 });
 
 // Synthetic corpora. STUB keeps one component root and one rigid node in
@@ -3923,12 +3906,25 @@ test("F3: an empty span sibling fails unless every class is non-box", {
   ]) {
     fails(col(span), 5);
   }
-  passes(col('<span tabIndex={-1} className="outline-none" />'));
-  passes(
-    col("{landing}").replace(
+  // Each passes by the exemption alone: without it the same text fails.
+  const exempted = (text, line) => {
+    passes(text);
+    fails(text, line, { exempt: false });
+  };
+  const landing = (text) =>
+    text.replace(
       "  return (",
       '  const landing = (\n    <span ref={(node) => { hold(node); }} role="group" tabIndex={-1} className="outline-none" />\n  );\n  return (',
-    ),
+    );
+  exempted(col('<span tabIndex={-1} className="outline-none" />'), 5);
+  exempted(landing(col("{landing}")), 8);
+  // A landing beside a rigid-root view in a `contents` wrapper.
+  exempted(
+    landing(col("{landing}")).replace(
+      rigid,
+      '<div className="contents"><Pane /></div>',
+    ) + FORMS.function,
+    8,
   );
   // The column's space-y margin gives every child a box, the span included.
   fails(

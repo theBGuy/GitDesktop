@@ -20,7 +20,7 @@ import { ActivityDock } from "@/features/activity/ActivityDock";
 import { openAutomationResult } from "@/lib/automations/results";
 import { pathIsDir, validateRepo } from "@/lib/git/api";
 import { remotesOptions } from "@/lib/git/queries";
-import { repoIdentity } from "@/lib/git/repo-identity";
+import { repoIdentity, repoIdentityUnmemoized } from "@/lib/git/repo-identity";
 import type { RepoInfo } from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
 import { applyRepoLens, cachedRepoLens } from "@/lib/repo-lens/queries";
@@ -45,14 +45,17 @@ import { unmockedCommands } from "./setup";
 // cases flip it and answer repoIdentity (mocked below) themselves.
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitRemotes: vi.fn(async () => ["origin", "upstream"]),
   pathIsDir: vi.fn(async () => false),
+  repoOriginPath: vi.fn(async () => ({ path: "up/one", provider: "github" })),
   validateRepo: vi.fn(),
 }));
-// Echoes the path, the resolver's own stand-in, so an identity reads "unknown"
-// unless a case answers otherwise; the real read would reach an unmocked command.
+// Echoes the path, git's answer for a folder that holds no repository, unless a case
+// answers otherwise; the real read would reach an unmocked command.
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: vi.fn(async (path: string) => path),
+  repoIdentityUnmemoized: vi.fn(),
 }));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -86,10 +89,8 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
     "@/features/repository/open-claims"
   );
   const { useUiStore: store } = await import("@/lib/stores/ui");
-  return {
-    claimRepoOpen: createOpenClaims(() => store.getState().interactionEpoch)
-      .claim,
-  };
+  const claims = createOpenClaims(() => store.getState().interactionEpoch);
+  return { claimRepoOpen: claims.claim, repoOpenWatermark: claims.watermark };
 });
 // Every departure captured, with the folder it was captured from; the real
 // navigator's own capture lands here too.
@@ -128,6 +129,10 @@ beforeEach(() => {
   );
   vi.mocked(pathIsDir).mockImplementation(async () => false);
   vi.mocked(repoIdentity).mockImplementation(async (path: string) => path);
+  // Git agrees with the memo unless a case says otherwise.
+  vi.mocked(repoIdentityUnmemoized)
+    .mockReset()
+    .mockImplementation((path: string) => repoIdentity(path));
   vi.mocked(openAutomationResult).mockReset();
   vi.mocked(applyRepoLens).mockClear();
 });
@@ -285,7 +290,7 @@ describe("dock clicks that open nothing leave the history alone", () => {
       "review-posted",
       { type: "automation-result", id: "r1" },
       // The row carries no identity stamp (pathIsDir answers false).
-      [[OTHER, "r1", undefined]],
+      [[OTHER, "r1", undefined, expect.any(Function)]],
     ],
     ["a row with no route", "checks-failed", undefined, []],
   ])("%s", async (_n, kind, target, resultOpens) => {
@@ -341,8 +346,8 @@ describe("an unstamped row opens only the folder it names", () => {
 
 describe("a stamped row opens its stored folder only as that repository", () => {
   const STAMP = "C:/repos/beta/.git";
-  /** A row emitted with an identity stamp, whose identity then reads "unknown"
-   *  (the resolver's path stand-in) at the click. */
+  /** A row emitted with an identity stamp; at the click git then finds no
+   *  repository in any folder, unless a case answers otherwise. */
   async function stampedRow(stamp = STAMP) {
     vi.mocked(pathIsDir).mockImplementation(async () => true);
     vi.mocked(repoIdentity).mockImplementation(async (path: string) =>
@@ -355,13 +360,17 @@ describe("a stamped row opens its stored folder only as that repository", () => 
     });
     vi.mocked(repoIdentity).mockImplementation(async (path: string) => path);
     // emit itself reads the identity; only the click's reads are asserted.
-    vi.mocked(repoIdentity).mockClear();
+    vi.mocked(repoIdentityUnmemoized).mockClear();
     return row;
   }
+  /** An identity reads "unknown": git's own read fails, and no memo speaks. */
+  const gitSilent = () =>
+    vi.mocked(repoIdentityUnmemoized).mockRejectedValue(new Error("timed out"));
 
   it("refuses an enclosing repository whose identity is unknown", async () => {
     const info = vi.spyOn(toast, "info");
     const row = await stampedRow();
+    gitSilent();
     // git's walk-up answers the enclosing repository for every candidate.
     vi.mocked(validateRepo).mockImplementation(
       async () => ({ root: "C:/repos", name: "repos" }) as RepoInfo,
@@ -372,7 +381,7 @@ describe("a stamped row opens its stored folder only as that repository", () => 
     expect(info.mock.calls[0][0]).toMatch(/no longer exists/);
     expect(validateRepo).toHaveBeenCalledWith(OTHER);
     // The stamped arm ran: the unstamped one never reads an identity.
-    expect(repoIdentity).toHaveBeenCalledWith("C:/repos");
+    expect(repoIdentityUnmemoized).toHaveBeenCalledWith("C:/repos");
     expect(st().repoPath).toBe(REPO);
     expect(st().selectedPr).toBeNull();
     expect(st().navHistory).toBe(before);
@@ -380,9 +389,11 @@ describe("a stamped row opens its stored folder only as that repository", () => 
   });
 
   it("opens the stored folder itself when its identity is unknown", async () => {
-    fireEvent.click(await stampedRow());
+    const row = await stampedRow();
+    gitSilent();
+    fireEvent.click(row);
     await waitFor(() => expect(st().repoPath).toBe(OTHER));
-    expect(repoIdentity).toHaveBeenCalledWith(OTHER);
+    expect(repoIdentityUnmemoized).toHaveBeenCalledWith(OTHER);
     expect(st().selectedPr).toEqual({ kind: "remote", id: "7" });
   });
 
@@ -390,7 +401,7 @@ describe("a stamped row opens its stored folder only as that repository", () => 
     const info = vi.spyOn(toast, "info");
     const row = await stampedRow();
     // The child on screen lost its git metadata: every candidate validates to
-    // the enclosing repo, while the memo still answers the stamp for the child.
+    // the enclosing repo, while an identity read still answers the stamp for it.
     act(() => st().openRepo({ root: OTHER, name: "beta" }));
     vi.mocked(validateRepo).mockImplementation(
       async () => ({ root: "C:/repos", name: "repos" }) as RepoInfo,
@@ -405,6 +416,28 @@ describe("a stamped row opens its stored folder only as that repository", () => 
     expect(st().repoPath).toBe(OTHER);
     expect(st().selectedPr).toBeNull();
     info.mockRestore();
+  });
+
+  it("leaves a repo on screen that another repository took over for the main checkout", async () => {
+    const stamp = "C:/main/.git";
+    const row = await stampedRow(stamp);
+    const wt = "C:/wt/beta";
+    act(() => st().openRepo({ root: wt, name: "beta" }));
+    // The one on screen is its own root and the memo still answers the stamp for
+    // it, but git names another repository there now.
+    vi.mocked(validateRepo).mockImplementation(async (path: string) => {
+      if (path === OTHER) throw new Error("not a directory");
+      return { root: path, name: path.split("/").pop() } as RepoInfo;
+    });
+    vi.mocked(repoIdentity).mockImplementation(async () => stamp);
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(async (path) =>
+      path === wt ? "C:/someone/else/.git" : stamp,
+    );
+    fireEvent.click(row);
+    await waitFor(() =>
+      expect(st().selectedPr).toEqual({ kind: "remote", id: "7" }),
+    );
+    expect(st()).toMatchObject({ repoPath: "C:/main", repoName: "main" });
   });
 
   it("keeps another live checkout of the repository on screen", async () => {
@@ -439,6 +472,24 @@ describe("a stamped row opens its stored folder only as that repository", () => 
     info.mockRestore();
   });
 
+  it("lands at the enclosing repository, not the plain folder of it on screen", async () => {
+    const stamp = "C:/main/.git";
+    const row = await stampedRow(stamp);
+    // The stored folder is gone; the one on screen lost its own git metadata and
+    // is a folder of the stamped repository now, which is what git answers there.
+    act(() => st().openRepo({ root: "C:/main/sub", name: "sub" }));
+    vi.mocked(validateRepo).mockImplementation(async (path: string) => {
+      if (path === OTHER) throw new Error("not a directory");
+      return { root: "C:/main", name: "main" } as RepoInfo;
+    });
+    vi.mocked(repoIdentity).mockImplementation(async () => stamp);
+    fireEvent.click(row);
+    await waitFor(() =>
+      expect(st().selectedPr).toEqual({ kind: "remote", id: "7" }),
+    );
+    expect(st()).toMatchObject({ repoPath: "C:/main", repoName: "main" });
+  });
+
   it("lands a stale nested repository at the enclosing main checkout", async () => {
     const stamp = "C:/main/.git";
     const row = await stampedRow(stamp);
@@ -452,7 +503,7 @@ describe("a stamped row opens its stored folder only as that repository", () => 
       }
       throw new Error("not a repository");
     });
-    // The nested folder's memo still answers its own, different repository.
+    // The nested folder's identity still reads as its own, different repository.
     vi.mocked(repoIdentity).mockImplementation(async (path: string) => {
       if (path === "C:/main") return stamp;
       return path === "C:/main/sub" ? "C:/main/sub/.git" : path;

@@ -234,7 +234,11 @@ export function LineEndingsSection() {
         disabled={autocrlf.isPending || setAutocrlf.isPending}
       >
         <SelectTrigger className="w-full max-w-md">
-          <SelectValue onMouseEnter={clipTitleFromText} />
+          {/* The trigger draws its value as a flex line clamp, which cuts without an ellipsis. */}
+          <SelectValue
+            className="block! min-w-0 flex-initial truncate"
+            onMouseEnter={clipTitleFromText}
+          />
         </SelectTrigger>
         <SelectContent className="max-w-[min(28rem,80vw)]">
           {AUTOCRLF_OPTIONS.map((o) => (

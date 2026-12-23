@@ -20,7 +20,7 @@ import {
   READS_REPO_BY_PATH,
   WEB_PAGE_READS,
 } from "@/lib/ai/agent-capabilities";
-import { withoutLocalFileLinks } from "@/lib/ai/local-file-links";
+import { createRunCleaner, foldersKnown } from "@/lib/ai/own-folders";
 import {
   buildResearchDistillPrompt,
   buildResearchFollowUp,
@@ -73,7 +73,8 @@ export interface ResearchHistoryTurn {
   /** Interleaved render (persisted; absent only on turns saved before this field
    *  existed → falls back to `text`). */
   segments?: TranscriptSegment[];
-  /** Full prose of the turn (persisted, so the session survives a reload). */
+  /** The turn's streamed prose, cleaned; empty after a run whose CLI sent its answer
+   *  whole. Persisted, so the session survives a reload. */
   text: string;
   report: ResearchReport | null;
   costUsd: number | null;
@@ -150,22 +151,35 @@ export interface ResearchRun {
   /** The user stopped this run mid-turn (Stop). Idle but restartable; tells the
    *  canvas to offer Restart instead of treating partial output as a report. */
   stopped: boolean;
-  /** The latest streamed report markdown (replaced each turn), without links to
-   *  local files; `segments` keep them. */
+  /** The latest turn's streamed prose, cleaned (replaced each turn); empty after a
+   *  run whose CLI sent its answer whole. `segments` keep the links to local files
+   *  and the user's own folders. */
   text: string;
   /** Transient tool-activity note (e.g. "Searching the web…"). */
   status: string;
-  /** The interleaved render of the latest turn — prose runs + tool steps in order (`text` is
-   *  the same prose, kept for parsing the report). Persisted; absent only on runs saved
-   *  before this field existed → the transcript falls back to `text`. */
+  /** The interleaved render of the latest turn — prose runs + tool steps in order
+   *  (`text` is the streamed prose, cleaned; empty after a run whose CLI sent its
+   *  answer whole). Persisted; absent only on runs saved before this field existed →
+   *  the transcript falls back to `text`. */
   segments?: TranscriptSegment[];
   /** Parsed report (title + markdown), set when the turn completes. */
   report: ResearchReport | null;
-  /** The latest turn's reported cost (USD); null if unreported. */
+  /** The latest turn's reported cost (USD), its plan-brief distills included; null if
+   *  unreported. {@link researchCost} is the whole run's. */
   costUsd: number | null;
   /** Repo-relative path of the saved report file once saved (null = unsaved). */
   reportPath: string | null;
   error: string | null;
+}
+
+/** A research run's total cost: every turn's own, not just the latest. */
+export function researchCost(
+  run: Pick<ResearchRun, "history" | "costUsd">,
+): number {
+  return (run.history ?? []).reduce(
+    (sum, t) => sum + (t.costUsd ?? 0),
+    run.costUsd ?? 0,
+  );
 }
 
 /** Where a run's "Turn into a Plan" distill stands; "stopping" is a Stop waiting for
@@ -243,15 +257,18 @@ function slugify(title: string): string {
   );
 }
 
-/** Drop any pre-report narration and links to local files: the fallback for a turn
- *  with no parsed report (stopped, failed or reloaded), and the distilled brief. */
-function cleanReportText(text: string): string {
-  const t = text
+/** Drop any pre-report narration, links to local files and the user's own folders:
+ *  the fallback for a turn with no parsed report (stopped, failed or reloaded), and
+ *  the distilled brief. `repoPath` is the run's. */
+function cleanReportText(text: string, repoPath: string): string {
+  const clean = createRunCleaner(repoPath);
+  // Before and after the unwrap, as a settled report is.
+  const t = clean(text)
     .replace(/^\s*```[a-z]*\n?/i, "")
     .replace(/```\s*$/g, "")
     .trim();
   const at = t.search(/^#{1,6}\s+\S/m);
-  return withoutLocalFileLinks(at > 0 ? t.slice(at).trim() : t);
+  return clean(at > 0 ? t.slice(at).trim() : t);
 }
 
 /**
@@ -261,7 +278,7 @@ function cleanReportText(text: string): string {
  */
 export function assembleSessionReport(run: ResearchRun): string {
   const reportOf = (text: string, report: ResearchReport | null) =>
-    report?.report ?? cleanReportText(text);
+    report?.report ?? cleanReportText(text, run.repoPath);
   const current = reportOf(run.text, run.report);
   const history = run.history ?? [];
   if (history.length === 0) return current;
@@ -408,8 +425,13 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         turnOwners.get(id) !== token || !cur || cur.sessionId !== run0.sessionId
       );
     };
+    await foldersKnown(run0.repoPath);
+    // Last await before the process starts: a turn stopped or replaced during it starts
+    // nothing.
+    if (superseded()) return;
     let finalText = "";
     let errored = false;
+    const clean = createRunCleaner(run0.repoPath);
     // Set by a reset/re-key notice: this run's next `nativeSession` replaces the
     // stored id. Run-local on purpose: a failed reset turn must not leave it armed
     // for the next run, and another run's notice must never arm this one.
@@ -481,7 +503,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
             finalText += ev.text;
             const cur = get().runs.find((r) => r.id === id);
             patch(id, {
-              text: withoutLocalFileLinks(finalText),
+              text: clean(finalText),
               segments: appendTranscriptText(cur?.segments ?? [], ev.text),
               status: "",
             });
@@ -532,7 +554,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
               finalText = ev.partialText;
               const cur = get().runs.find((r) => r.id === id);
               patch(id, {
-                text: withoutLocalFileLinks(finalText),
+                text: clean(finalText),
                 segments: ensureTranscriptText(cur?.segments ?? [], finalText),
               });
             }
@@ -542,24 +564,30 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       });
     } catch (e) {
       if (superseded()) return;
-      patch(id, { generating: false, error: presentError(e).summary });
+      patch(id, {
+        generating: false,
+        status: "",
+        error: presentError(e).summary,
+      });
       notifyDone(true);
       return;
     }
     if (superseded()) return;
     if (errored) {
-      patch(id, { generating: false });
+      patch(id, { generating: false, status: "" });
       notifyDone(true);
       return;
     }
-    const parsed = extractResearchReport(finalText);
-    // Cleaned after the parse, which unwraps a fence around the whole answer: links
-    // inside a fence are code, and left alone.
-    const title = withoutLocalFileLinks(parsed.title);
-    const report = withoutLocalFileLinks(parsed.report);
+    // Cleaned before the parse, which can drop only an opening fence: its closing
+    // one would then make the text after it read as code. Cleaned after it too,
+    // since the cleaner leaves alone what a fence labelled as code holds.
+    const parsed = extractResearchReport(clean(finalText));
+    const title = clean(parsed.title);
+    const report = clean(parsed.report);
     if (!report.trim()) {
       patch(id, {
         generating: false,
+        status: "",
         error: "The research agent returned nothing — try again.",
       });
       notifyDone(true);
@@ -567,6 +595,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
     }
     patch(id, {
       generating: false,
+      status: "",
       report: { title, report },
     });
     notifyDone(false);
@@ -766,6 +795,9 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       // ownership, so evaluating it after the release would discard every distill.
       let wasSuperseded = true;
       try {
+        await foldersKnown(run0.repoPath);
+        // Stopped or dismissed during the wait: nothing starts, hand off raw.
+        if (superseded()) return null;
         result = await runAgentSession({
           binPath: null,
           agent: run0.agent,
@@ -796,11 +828,15 @@ export const useResearchStore = create<ResearchState>((set, get) => {
               // synthesized report — the terminal event's text is the authoritative answer.
               // Adopt it whenever present (deltas only for a degenerate empty terminal event).
               if (ev.text.trim()) finalText = ev.text;
-              // The distill IS the latest turn, so its cost is the run's latest cost; a
+              // The distill reports only its own cost, so it adds to the current turn's; a
               // distill stopped before this event has its cost dropped, like a stopped
               // turn's.
               if (ev.costUsd != null && !superseded())
-                patch(id, { costUsd: ev.costUsd });
+                patch(id, {
+                  costUsd:
+                    (get().runs.find((r) => r.id === id)?.costUsd ?? 0) +
+                    ev.costUsd,
+                });
               if (ev.isError) errored = true;
             } else if (ev.kind === "error") {
               // A killed distill's `partialText` is deliberately dropped: the errored
@@ -827,7 +863,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       if (wasSuperseded || errored || result === null) return null;
       // Defensively strip a leading fence / pre-heading narration (cleanReportText
       // returns the text unchanged when there's no heading — the brief has no H1).
-      const brief = cleanReportText(finalText);
+      const brief = cleanReportText(finalText, run0.repoPath);
       return brief.trim() ? brief : null;
     },
 
@@ -880,6 +916,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         generating: true,
         status: "",
         stopped: false,
+        costUsd: null,
         error: null,
       });
       void runFirstTurn(id, {

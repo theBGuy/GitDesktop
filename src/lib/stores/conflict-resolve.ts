@@ -102,7 +102,7 @@ function selectConflicted(path: string, scope: string | null, landing = false) {
   const file = { path, staged: false, untracked: false };
   // A landing (a prefilter's arm, the self-heal, a claimed start) never bumps:
   // no user made it now, and a late bump would retire a claimant that
-  // snapshots the epoch without bumping (ActivityDock's navigate).
+  // snapshots the epoch without bumping (openNotification).
   if (landing) ui.advanceSelectedFile(file);
   else ui.selectFile(file);
 }

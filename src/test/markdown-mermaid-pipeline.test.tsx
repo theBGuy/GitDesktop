@@ -78,6 +78,9 @@ vi.mock("@/components/markdown/markdown-hljs", async (orig) => ({
 // Records each string the bodies' private instance sanitizes, so the parse
 // output can be read byte for byte.
 const parsed = vi.hoisted(() => [] as string[]);
+/** The last of them without the renderer's own marks. */
+const lastParsed = () =>
+  parsed.at(-1)?.replace(/ data-own="[0-9a-f]{16}"/g, "");
 vi.mock("dompurify", async (orig) => {
   const real = (await orig<{ default: typeof DOMPurify }>()).default;
   const factory = (win: typeof window) => {
@@ -144,20 +147,20 @@ describe("parse and detection", () => {
     ]) {
       parsed.length = 0;
       renderWithClient(<Markdown streaming>{doc}</Markdown>);
-      expect(parsed.at(-1)?.replace("<pre data-mermaid-source>", "<pre>")).toBe(
+      expect(lastParsed()?.replace("<pre data-mermaid-source>", "<pre>")).toBe(
         plain.parse(doc),
       );
       cleanup();
     }
-    expect(parsed.at(-1)).toContain('<code class="language-mermaid"></code>');
+    expect(lastParsed()).toContain('<code class="language-mermaid"></code>');
   });
 
   it("leaves every other fence as it was", () => {
     renderWithClient(
       <Markdown>{"```\nplain\n```\n\n```mermaidx\nx\n```"}</Markdown>,
     );
-    expect(parsed.at(-1)).not.toContain("data-mermaid-source");
-    expect(parsed.at(-1)).toContain("<pre><code>plain\n</code></pre>");
+    expect(lastParsed()).not.toContain("data-mermaid-source");
+    expect(lastParsed()).toContain("<pre><code>plain\n</code></pre>");
   });
 
   it("never sends a mermaid fence to the highlighter's lazy upgrade", () => {
@@ -169,44 +172,22 @@ describe("parse and detection", () => {
 
   it.each([
     [
-      "the marker on a non-pre",
+      "a body's own copy of the placeholder",
       (s: string) =>
-        `<div data-mermaid-source><code class="language-mermaid">${s}</code></div>`,
+        `<pre data-mermaid-source><code class="language-mermaid">${s}</code></pre>`,
     ],
     [
-      "an element in the code",
-      (s: string) =>
-        `<pre data-mermaid-source><code class="language-mermaid">${s}<b>x</b></code></pre>`,
+      "a fence the body put another element into",
+      (s: string) => `<p><b></p><table>\n\n${fence(s)}\n\n</table></b>`,
     ],
     [
-      "a second child",
-      (s: string) =>
-        `<pre data-mermaid-source><code class="language-mermaid">${s}</code><span>x</span></pre>`,
+      "a fence in an anchor",
+      (s: string) => `<a href="#x">\n\n${fence(s)}\n\n</a>`,
     ],
     [
-      "another class",
+      "a fence in a summary",
       (s: string) =>
-        `<pre data-mermaid-source><code class="language-mermaid extra">${s}</code></pre>`,
-    ],
-    [
-      "an anchor",
-      (s: string) =>
-        `<a href="#x"><pre data-mermaid-source><code class="language-mermaid">${s}</code></pre></a>`,
-    ],
-    [
-      "a summary",
-      (s: string) =>
-        `<details open><summary><pre data-mermaid-source><code class="language-mermaid">${s}</code></pre></summary></details>`,
-    ],
-    [
-      "a button",
-      (s: string) =>
-        `<button><pre data-mermaid-source><code class="language-mermaid">${s}</code></pre></button>`,
-    ],
-    [
-      "a label",
-      (s: string) =>
-        `<div><label><pre data-mermaid-source><code class="language-mermaid">${s}</code></pre></label></div>`,
+        `<details open><summary>\n\n${fence(s)}\n\n</summary></details>`,
     ],
     ["a whitespace-only fence", () => "```mermaid\n   \n```"],
   ])("refuses %s, drawing only the valid fence beside it", async (_, html) => {
@@ -834,8 +815,7 @@ describe("the image viewer", () => {
     const shot = view.container.querySelector(
       'img[alt="shot"]',
     ) as HTMLImageElement;
-    // The sanitizer keeps the attribute on a body's image.
-    expect(shot.getAttribute("aria-description")).toBe("Forged words.");
+    expect(shot.hasAttribute("aria-description")).toBe(false);
     const drawn = diagramsIn(view.container);
     expect(drawn).toHaveLength(2);
     expect(

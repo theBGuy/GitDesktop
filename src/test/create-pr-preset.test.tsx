@@ -135,6 +135,7 @@ vi.mock("@/lib/review-notes/store", async (importOriginal) => ({
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: async (repo: string) => repo,
+  repoIdentityUnmemoized: async (repo: string) => repo,
 }));
 vi.mock("@/lib/automations/runner", () => ({
   triggerAutomations: vi.fn(),

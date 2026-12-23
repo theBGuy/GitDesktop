@@ -38,9 +38,8 @@ import type { MentionSource } from "./useMentionCandidates";
  */
 
 /**
- * Whether a thread body renders any visible content. Raw HTML is disabled in
- * our Markdown component, so a body that is only HTML comments (e.g. an
- * unfilled PR/issue template) displays as nothing.
+ * Whether a thread body renders any visible content: one that is only HTML
+ * comments (e.g. an unfilled PR/issue template) displays as nothing.
  */
 export function hasVisibleBody(body: string): boolean {
   return body.replace(/<!--[\s\S]*?-->/g, "").trim().length > 0;

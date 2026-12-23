@@ -40,7 +40,7 @@ const source = (rel) =>
 const UI = "src/lib/stores/ui.ts";
 const SCREEN = "src/features/settings/SettingsScreen.tsx";
 const AUTOMATIONS = "src/features/automations/AutomationsSection.tsx";
-const ACTIVITY = "src/features/activity/ActivityDock.tsx";
+const OPEN_NOTIFICATION = "src/features/activity/open-notification.ts";
 const OPEN_BY_PATH = "src/features/repository/useOpenRepoByPath.ts";
 const BRANCH_SWITCHER = "src/features/repository/BranchSwitcher.tsx";
 
@@ -1001,25 +1001,29 @@ function restoreHoldProblems(text, masked, obj, restore, holds) {
 }
 
 /** Problems with the notification read-marks, `[]` when pinned: inside
- *  navigate(), only the two synchronous acks (automation result, no route) mark
- *  before the routed arm, and each of the four jump navigators marks through its
- *  `onApplied`, so a cancelled, refused or superseded jump leaves its row
- *  unread. */
+ *  openNotification(), only the arms that open no repository mark ahead of the
+ *  routed one (nothing to open, at the click; an automation result, in the
+ *  callback that shows it, which can wait for a disk read), and each of the four
+ *  jump navigators marks through its `onApplied`, so a cancelled, refused or
+ *  superseded jump leaves its row unread. */
 function markReadProblems(text) {
-  const masked = maskNonCode(text, true);
-  const at =
-    /const navigate = \(n: AppNotification, newTab = false\) => \{/.exec(
-      masked,
-    );
-  if (!at) return ["navigate() not found"];
-  const open = at.index + at[0].length - 1;
+  const masked = maskNonCode(text, false);
+  const at = /export function openNotification\(/.exec(masked);
+  if (!at) return ["openNotification() not found"];
+  const params = matchBrace(masked, at.index + at[0].length - 1);
+  const brace =
+    params === -1 ? null : /^\s*\{/.exec(masked.slice(params + 1));
+  if (!brace) return ["openNotification()'s body was not found"];
+  const open = params + brace[0].length;
   const close = matchBrace(masked, open);
-  if (close === -1) return ["navigate()'s body was not found"];
+  if (close === -1) return ["openNotification()'s body was not found"];
   const body = masked.slice(open, close + 1);
   const routed = body.indexOf("void (async () => {");
-  if (routed === -1) return ["navigate()'s routed arm was not found"];
+  if (routed === -1) return ["openNotification()'s routed arm was not found"];
   const problems = [];
-  const marks = [...body.matchAll(/(?<![\w$.])markNotificationRead\(/g)];
+  const marks = [
+    ...body.matchAll(/(?<![\w$.])mark(?:Notification|Click)Read\(/g),
+  ];
   const landed = marks.filter((m) =>
     /onApplied: \(\) =>\s*$/.test(body.slice(0, m.index)),
   );
@@ -1984,12 +1988,13 @@ test("a held cross-repo jump re-runs the leave guard before it lands", () => {
 test("a notification jump reads its row only when the landing applies", () => {
   pin(
     markReadProblems,
-    source(ACTIVITY),
+    source(OPEN_NOTIFICATION),
     once(
-      "      openPr({\n",
-      "      markNotificationRead(n.id);\n      openPr({\n",
+      "    openPr({\n",
+      "    markNotificationRead(n.id);\n    openPr({\n",
     ),
-    once("          onApplied: () => markNotificationRead(n.id),\n", ""),
+    once("    openPr({\n", "    markClickRead(n);\n    openPr({\n"),
+    once("        onApplied: () => markClickRead(n),\n", ""),
   );
 });
 

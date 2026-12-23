@@ -15,6 +15,7 @@ import {
 } from "./agent";
 import { ALWAYS_READS_REPO } from "./agent-capabilities";
 import { createAiClient, ModelRefusalError, runAgenticStream } from "./client";
+import { createRunCleaner, foldersKnown } from "./own-folders";
 import { isCliProvider } from "./providers";
 import { type CliSettleOutcome, createCliSettle } from "./stream-settle";
 import type { AiSettings } from "./types";
@@ -73,7 +74,7 @@ export interface CliStreamOpts {
    *  (`noticeEffect(...).note`); silent notices never reach it. */
   onNotice?: (text: string) => void;
   /** The output is file content or data, so nothing in it is rewritten; omitted, it
-   *  is prose and loses its links to local files. */
+   *  is prose and loses its links to local files and the user's own folders. */
   verbatim?: boolean;
 }
 
@@ -174,13 +175,14 @@ export async function runCliStream({
   }
 
   try {
+    if (!verbatim) await foldersKnown(repoPath);
     // Inside the try, so a cancel during preparation still releases the worktree.
     if (isCancelled?.()) return;
     await new Promise<void>((resolve, reject) => {
       const run = createCliSettle({
         setText,
         setStatus,
-        verbatim,
+        clean: verbatim ? undefined : createRunCleaner(repoPath, cwd),
         onNotice: onNotice
           ? (code, text) => {
               const { note } = noticeEffect({ code, text });
@@ -244,7 +246,7 @@ export interface StreamAiOpts {
   ai: AiSettings;
   system: string;
   prompt: string;
-  /** Working directory / repo root (CLI providers only). */
+  /** The run's repo root. Prose output has it shortened outside fenced code. */
   repoPath: string;
   /** Commit under review, for a CLI review worktree; omit for non-review flows. */
   headSha?: string;
@@ -287,7 +289,7 @@ export interface StreamAiOpts {
   isCancelled?: () => boolean;
   /** Receives each shown notice sentence the run sends. CLI path only. */
   onNotice?: (text: string) => void;
-  /** See `CliStreamOpts.verbatim`. CLI path only; HTTP text is never rewritten. */
+  /** See `CliStreamOpts.verbatim`; it holds for both paths. */
   verbatim?: boolean;
   /** CLI path: receives the agent review id (cancel via `cancelAgentReview`). */
   onCliId: (id: string) => void;
@@ -351,6 +353,10 @@ export async function streamAi({
   }
   const abort = new AbortController();
   onAbort(abort);
+  if (!verbatim) await foldersKnown(repoPath);
+  // Stopped during the wait: neither branch opens a request.
+  if (abort.signal.aborted) return;
+  const clean = verbatim ? (text: string) => text : createRunCleaner(repoPath);
   // HTTP-provider agentic review: drive a native tool loop instead of the plain
   // text stream. The tools read at the PR head ref (no worktree), so best-effort
   // fetch that commit first — a fork PR's head may not be a local object yet
@@ -368,9 +374,10 @@ export async function streamAi({
       prompt,
       tools: reviewTools,
       abortSignal: abort.signal,
-      setText,
+      // Cleaned out here, since the loop splits its raw text by position.
+      setText: (text) => setText(clean(text)),
       setStatus,
-      onThoughts,
+      onThoughts: (text) => onThoughts?.(clean(text)),
     });
     return;
   }
@@ -387,7 +394,7 @@ export async function streamAi({
       rejectRefusal,
     })) {
       buffer += chunk;
-      setText(buffer);
+      setText(clean(buffer));
     }
   } catch (e) {
     // The refusal text already streamed; clear it so a failed-run partial can't keep it.
@@ -407,10 +414,9 @@ export interface RunStreamArgs {
 /**
  * Generic streaming-AI hook: routes a system+prompt to an HTTP provider (Vercel
  * AI SDK) or a CLI agent subprocess, accumulating the response into `text`.
- * `repoPath` is only used by CLI providers. `run` resolves with the final text of a
- * run that completed, and null for one that failed, was cancelled or was superseded.
- * A caller consuming the result reads that, never `text`: a run can settle before
- * React commits its last update.
+ * `run` resolves with the final text of a run that completed, and null for one that
+ * failed, was cancelled or was superseded. A caller consuming the result reads that,
+ * never `text`: a run can settle before React commits its last update.
  */
 export function useAiTextStream() {
   const [generating, setGenerating] = useState(false);
@@ -463,7 +469,8 @@ export function useAiTextStream() {
           verbatim: args.verbatim,
           setText: putText,
           setStatus: putStatus,
-          isCancelled: () => cancelledRef.current,
+          // A newer run resets the shared flag while this one can still be waiting.
+          isCancelled: () => cancelledRef.current || !isCurrent(),
           onCliId: (id) => {
             if (isCurrent()) cliIdRef.current = id;
           },

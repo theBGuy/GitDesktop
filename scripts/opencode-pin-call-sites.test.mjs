@@ -95,9 +95,12 @@
 // function's TurnPlan::Run and its stream_agent( call, no `let` binds run, run_args
 // or client_env beyond the container's one run_args and one client_env, none
 // `mut`, and nothing indexes, assigns or calls through run.args, run.env, run.cwd,
-// run_args or client_env (N14). Each read-back closure builds one CaptureRequest
-// whose program, args, cwd and env are pinned per site, and each 2.x stream_agent(
-// takes &run.cwd (N15). agent_models' listing statement is pinned in text (the 2.x
+// run_args or client_env (N14). Each host read-back closure only hands its own plan
+// to opencode2_host_probe, whose body is pinned in text from its start to its one
+// CaptureRequest's stdin field (the repository-program refusal, the PATHEXT pair,
+// then program, args, cwd and env); the container's closure builds one
+// CaptureRequest pinned over the same fields, and each 2.x stream_agent( takes
+// &run.cwd (N15). agent_models' listing statement is pinned in text (the 2.x
 // arm reads MODELS_ARGS, the 1.x arm the args of kind.models_args()),
 // opencode2_catalog reads CATALOG_ARGS, and opencode2_read_request, the one
 // builder of both reads, sets the project-disable pair (N16). agent_session's 1.x
@@ -609,7 +612,7 @@ const DISPATCHES = [
     id: "N2 host",
     fn: "agent_session",
     call: "opencode2_host_session",
-    head: 'let (opencode_v1_restart, opencode_v1_binary) = if kind == AgentKind::Opencode && !container { let binary = resolve(kind, bin_path.as_deref()).await.ok_or_else(|| { AppError::Command(format!("{} CLI not found. Install it or set its path in Settings.", kind.label())) })?; match opencode_cli(&binary).await? { (crate::opencode2::Cli::V2(version), identity) => { return Box::pin(opencode2_host_session(',
+    head: 'let (opencode_v1_restart, opencode_v1_binary) = if kind == AgentKind::Opencode && !container { let binary = resolve(kind, bin_path.as_deref()).await.ok_or_else(|| { AppError::Command(format!("{} CLI not found. Install it or set its path in Settings.", kind.label())) })?; refuse_repo_programs(&worktree_path)?; match opencode_cli(&binary).await? { (crate::opencode2::Cli::V2(version), identity) => { return Box::pin(opencode2_host_session(',
     tail: ")) .await; } (crate::opencode2::Cli::V1(_), _) => (opencode1_must_restart(resume, native_session_id.as_deref()), Some(binary)), } } else { (false, None) };",
     after: [["let mcp_names", /\blet\s+mcp_names\b/]],
     before: ["let mut mcp_config_path", /\blet\s+mut\s+mcp_config_path\b/],
@@ -855,15 +858,15 @@ const PLAN_LETS = {
  *  first, so a binding's own `=` never matches. */
 const PLAN_CHANGE =
   /\b(?:run\.(?:args|env|cwd)|run_args|client_env)\s*(?:\.|\[|=(?![=>])|\+=)/;
-/** N15: each read-back's CaptureRequest up to its stdin field, collapsed. */
-const PROBE_REQUESTS = {
-  opencode2_review:
-    "CaptureRequest { program: binary, args: plan.args, cwd: Some(plan.cwd.as_str()), env: plan.env,",
-  opencode2_host_session:
-    "CaptureRequest { program: binary, args: plan.args, cwd: Some(plan.cwd.as_str()), env: plan.env,",
-  opencode2_container_session:
-    "CaptureRequest { program: runtime_bin, args: probe_args, cwd: Some(plan.cwd.as_str()), env: client_env,",
-};
+const HOST_PROBE = "opencode2_host_probe";
+/** N15: the whole read-back closure of each host entry function, collapsed. */
+const HOST_PROBE_CLOSURE = `|plan: SpawnPlan| { ${HOST_PROBE}(binary, plan, notify) }`;
+/** N15: that helper's body up to its request's stdin field, collapsed. */
+const HOST_PROBE_HEAD =
+  "if let Some(refusal) = crate::repo_programs::opencode_refusal(Path::new(&plan.cwd)) { return ProbeAnswer::RepoProgram(refusal); } let pathext = crate::repo_programs::opencode_pathext(Path::new(&plan.cwd), &plan.env); plan.env.extend(pathext); let captured = capture_tree(CaptureRequest { program: binary, args: plan.args, cwd: Some(plan.cwd.as_str()), env: plan.env,";
+/** N15: the container read-back's CaptureRequest up to its stdin field, collapsed. */
+const CONTAINER_PROBE_REQUEST =
+  "CaptureRequest { program: runtime_bin, args: probe_args, cwd: Some(plan.cwd.as_str()), env: client_env,";
 const SPAWN_CWD = "&run.cwd";
 /** N16: agent_models' listing statement, collapsed. */
 const MODELS_LISTING =
@@ -886,6 +889,23 @@ function checkPlanCarriage(masked, inTest, lines, lineAt, problems) {
   const fnAt = enclosingFnLookup(lines, lines);
   const fnOf = (index) => fnAt(lineAt(index) - 1);
   const flat = (text) => collapse(text).trim();
+  /** `text` up to the stdin field of its one CaptureRequest: `request` from the
+   *  request's own start, `head` from the text's; a count in both when it isn't one. */
+  const requestHead = (text) => {
+    const requests = [...text.matchAll(/\bCaptureRequest\s*\{/g)];
+    const from = requests[0]?.index;
+    const stdin =
+      requests.length === 1 && /\bstdin\s*:/.exec(text.slice(from));
+    if (!stdin) {
+      const count = `${requests.length} requests`;
+      return { request: count, head: count };
+    }
+    const end = from + stdin.index;
+    return {
+      request: flat(text.slice(from, end)),
+      head: flat(text.slice(0, end)),
+    };
+  };
   for (const [fn, lets] of Object.entries(PLAN_LETS)) {
     const span = fnBody(masked, fn);
     if (!span) {
@@ -934,19 +954,35 @@ function checkPlanCarriage(masked, inTest, lines, lineAt, problems) {
         `N15: ${fn}'s stream_agent( must take ${SPAWN_CWD} as its cwd, got ${cwd}`,
       );
     const compose = /\bopencode2_compose\s*\(/.exec(masked.slice(...span));
-    const open = compose ? span[0] + compose.index + compose[0].length - 1 : -1;
-    const closure = open < 0 ? "" : masked.slice(open, callClose(masked, open));
-    const requests = [...closure.matchAll(/\bCaptureRequest\s*\{/g)];
-    const stdin =
-      requests.length === 1 &&
-      /\bstdin\s*:/.exec(closure.slice(requests[0].index));
-    const asked = stdin
-      ? flat(closure.slice(requests[0].index, requests[0].index + stdin.index))
-      : `${requests.length} requests`;
     // A missing compose call is N4's to report.
-    if (compose && asked !== PROBE_REQUESTS[fn])
+    if (!compose) continue;
+    const open = span[0] + compose.index + compose[0].length - 1;
+    if (fn !== "opencode2_container_session") {
+      const closure = callArgs(masked, open)?.[2];
+      if (closure !== HOST_PROBE_CLOSURE)
+        problems.push(
+          `N15: ${fn}'s read-back must be ${HOST_PROBE_CLOSURE}, got ${closure}`,
+        );
+      continue;
+    }
+    const { request } = requestHead(
+      masked.slice(open, callClose(masked, open)),
+    );
+    if (request !== CONTAINER_PROBE_REQUEST)
       problems.push(
-        `N15: ${fn}'s read-back must build ${PROBE_REQUESTS[fn]}.. once, got ${asked}`,
+        `N15: ${fn}'s read-back must build ${CONTAINER_PROBE_REQUEST}.. once, got ${request}`,
+      );
+  }
+
+  const helper = fnBody(masked, HOST_PROBE);
+  if (!helper) problems.push(`missing anchor: fn ${HOST_PROBE}`);
+  else {
+    const { head } = requestHead(
+      masked.slice(...helper).replace(/^\s*\{/, ""),
+    );
+    if (head !== HOST_PROBE_HEAD)
+      problems.push(
+        `N15: ${HOST_PROBE} must start with ${HOST_PROBE_HEAD}.., got ${head}`,
       );
   }
 
@@ -2495,8 +2531,12 @@ test("N2: the 1.x host branch runs the binary it classified", () => {
 });
 
 test("N2: the host lookup's sentence is not pinned, its refusal is", () => {
-  const sentence =
-    '"{} CLI not found. Install it or set its path in Settings.",\n                kind.label()\n            ))\n        })?;\n        match opencode_cli(&binary).await? {';
+  const REFUSAL = "        refuse_repo_programs(&worktree_path)?;\n";
+  // The host dispatch's own lookup: the one followed by that refusal.
+  const next =
+    "        // Ahead of both arms: a refused turn writes nothing and starts no new conversation.\n" +
+    REFUSAL;
+  const sentence = `"{} CLI not found. Install it or set its path in Settings.",\n                kind.label()\n            ))\n        })?;\n${next}`;
   assert.deepEqual(
     checkPinCallSites(
       mutate(
@@ -2515,11 +2555,18 @@ test("N2: the host lookup's sentence is not pinned, its refusal is", () => {
     checkPinCallSites(
       mutate(
         uniqueSwap(
-          '        let binary = resolve(kind, bin_path.as_deref()).await.ok_or_else(|| {\n            AppError::Command(format!(\n                "{} CLI not found. Install it or set its path in Settings.",\n                kind.label()\n            ))\n        })?;\n        match',
-          "        let binary = resolve(kind, bin_path.as_deref()).await.unwrap_or_default();\n        match",
+          `        let binary = resolve(kind, bin_path.as_deref()).await.ok_or_else(|| {\n            AppError::Command(format!(\n                ${sentence}`,
+          `        let binary = resolve(kind, bin_path.as_deref()).await.unwrap_or_default();\n${next}`,
         ),
       ),
     ),
+    [
+      `N2 host: agent_session must dispatch with: ${DISPATCHES[1].head}..${DISPATCHES[1].tail}`,
+    ],
+  );
+  // The repository-program refusal ahead of the version check is pinned too.
+  assert.deepEqual(
+    checkPinCallSites(mutate(uniqueSwap(next, ""))),
     [
       `N2 host: agent_session must dispatch with: ${DISPATCHES[1].head}..${DISPATCHES[1].tail}`,
     ],
@@ -2921,38 +2968,73 @@ test("N14: nothing changes a plan between its TurnPlan::Run and its spawn", () =
 });
 
 test("N15: each read-back and spawn runs on its plan's own inputs", () => {
-  const refusal = (fn, got) =>
-    `N15: ${fn}'s read-back must build ${PROBE_REQUESTS[fn]}.. once, got ${got}`;
   const NO_CWD = "cwd: Some(plan.cwd.as_str()),";
+  const CALL = `${HOST_PROBE}(binary, plan, notify)`;
+  const closure = (fn, body) =>
+    `N15: ${fn}'s read-back must be ${HOST_PROBE_CLOSURE}, got |plan: SpawnPlan| { ${body} }`;
+  const helper = (from, to) => {
+    const got = HOST_PROBE_HEAD.replace(from, () => to);
+    assert.notEqual(got, HOST_PROBE_HEAD, from);
+    return [
+      `N15: ${HOST_PROBE} must start with ${HOST_PROBE_HEAD}.., got ${got}`,
+    ];
+  };
+  const REFUSAL =
+    "    if let Some(refusal) = crate::repo_programs::opencode_refusal(Path::new(&plan.cwd)) {\n        return ProbeAnswer::RepoProgram(refusal);\n    }\n";
+  const PAIR = "    plan.env.extend(pathext);\n";
+  const REQUEST = "    let captured = capture_tree(CaptureRequest {\n";
   for (const [id, edit, refused] of [
     [
+      "a host closure that calls something else",
+      fnSwap(HOST, CALL, "opencode2_other_probe(binary, plan, notify)"),
+      [closure(HOST, "opencode2_other_probe(binary, plan, notify)")],
+    ],
+    [
+      "a review closure that changes its plan first",
+      fnSwap("opencode2_review", CALL, `drop(plan.env.pop()); ${CALL}`),
+      [closure("opencode2_review", `drop(plan.env.pop()); ${CALL}`)],
+    ],
+    [
       "the host read-back without a cwd",
-      fnSwap(HOST, NO_CWD, "cwd: None,"),
+      fnSwap(HOST_PROBE, NO_CWD, "cwd: None,"),
+      helper(NO_CWD, "cwd: None,"),
+    ],
+    [
+      "the host read-back on another env",
+      fnSwap(HOST_PROBE, "env: plan.env,", "env: Vec::new(),"),
+      helper("env: plan.env,", "env: Vec::new(),"),
+    ],
+    [
+      "the host read-back without its refusal",
+      fnSwap(HOST_PROBE, REFUSAL, ""),
+      helper(`${collapse(REFUSAL).trim()} `, ""),
+    ],
+    [
+      "the host read-back without its PATHEXT pair",
+      fnSwap(HOST_PROBE, PAIR, ""),
+      helper(`${PAIR.trim()} `, ""),
+    ],
+    [
+      "a second change of the plan in the host read-back",
+      fnSwap(HOST_PROBE, PAIR, `${PAIR}    plan.args.push(String::new());\n`),
+      helper(PAIR.trim(), `${PAIR.trim()} plan.args.push(String::new());`),
+    ],
+    [
+      "a second request in the host read-back",
+      fnSwap(
+        HOST_PROBE,
+        REQUEST,
+        `    let _ = capture_tree(CaptureRequest { stdin: None });\n${REQUEST}`,
+      ),
       [
-        refusal(
-          HOST,
-          "CaptureRequest { program: binary, args: plan.args, cwd: None, env: plan.env,",
-        ),
+        `N15: ${HOST_PROBE} must start with ${HOST_PROBE_HEAD}.., got 2 requests`,
       ],
     ],
     [
       "the container read-back without a cwd",
       fnSwap(CONTAINER, NO_CWD, "cwd: None,"),
       [
-        refusal(
-          CONTAINER,
-          "CaptureRequest { program: runtime_bin, args: probe_args, cwd: None, env: client_env,",
-        ),
-      ],
-    ],
-    [
-      "the review read-back on another env",
-      fnSwap("opencode2_review", "env: plan.env,", "env: Vec::new(),"),
-      [
-        refusal(
-          "opencode2_review",
-          "CaptureRequest { program: binary, args: plan.args, cwd: Some(plan.cwd.as_str()), env: Vec::new(),",
-        ),
+        `N15: ${CONTAINER}'s read-back must build ${CONTAINER_PROBE_REQUEST}.. once, got ${CONTAINER_PROBE_REQUEST.replace(NO_CWD, "cwd: None,")}`,
       ],
     ],
     [

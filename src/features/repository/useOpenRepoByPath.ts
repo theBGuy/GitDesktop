@@ -237,7 +237,7 @@ export async function openFinishedRepo(
     ownDialog: () => Element | null;
   },
 ): Promise<boolean> {
-  const noOtherDialog = () => !anyOpenModal(ownDialog());
+  const noOtherDialog = () => !anyOpenModal({ except: ownDialog() });
   // Yielding to a dialog claims nothing: a claim would retire an older open still
   // on its way.
   const stillCurrent = noOtherDialog() ? place.claim(noOtherDialog) : null;

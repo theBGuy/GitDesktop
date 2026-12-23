@@ -30,6 +30,7 @@ import { AutomationsSection } from "@/features/automations/AutomationsSection";
 import { repoOpenWatermark } from "@/features/repository/useOpenRepoByPath";
 import { presentError } from "@/lib/error-summary";
 import { useAppForm } from "@/lib/form";
+import { LEAVE_PROMPT_ATTR } from "@/lib/hotkeys/open-modal";
 import {
   notificationsSignature,
   useNotificationsDraft,
@@ -913,7 +914,7 @@ export function SettingsScreen() {
           if (!open) focusRailIfDropped();
         }}
       >
-        <DialogContent>
+        <DialogContent {...{ [LEAVE_PROMPT_ATTR]: "" }}>
           <DialogHeader>
             <DialogTitle>Unsaved changes</DialogTitle>
             <DialogDescription>

@@ -173,16 +173,6 @@ const EXCLUDED = [
     reason: "AI output",
   },
   {
-    file: "src/features/research/ResearchView.tsx",
-    snippet: "{turn.text}",
-    reason: "AI output",
-  },
-  {
-    file: "src/features/research/ResearchView.tsx",
-    snippet: "{text}",
-    reason: "AI output",
-  },
-  {
     file: "src/features/sessions/AgentTranscript.tsx",
     snippet: "{seg.text}",
     reason: "agent output",

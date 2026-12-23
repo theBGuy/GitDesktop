@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   type GenerateArgs,
   type PlanRun,
@@ -10,8 +10,12 @@ import {
   type ReviewEvent,
   runAgentSession,
 } from "@/lib/ai/agent";
+import { validatePlanPaths } from "@/lib/ai/prompt";
 import { cleanupHostAgentHome } from "@/lib/ai/sandbox";
 import { gitListTracked, readRepoInstructions } from "@/lib/git/api";
+import { repoIdentityStrict } from "@/lib/git/repo-identity";
+import { useUiStore } from "@/lib/stores/ui";
+import { holdHome, learnHome, settled } from "./learn-home";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
@@ -38,6 +42,14 @@ vi.mock("@/lib/ai/sandbox", async (importOriginal) => ({
 vi.mock("@/lib/notifications/emit", () => ({ emitNotification: vi.fn() }));
 vi.mock("@/features/sessions/watching", () => ({
   isWatchingAgentSurface: () => true,
+}));
+
+/** The common git folder of each linked worktree the app knows. */
+const gitFolders = vi.hoisted(() => new Map<string, string>());
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  peekRepoIdentity: (path: string) => gitFolders.get(path),
+  repoIdentityStrict: vi.fn(async (path: string) => path),
 }));
 
 const RESET =
@@ -164,6 +176,49 @@ const notice = (code: string, text: string): ReviewEvent => ({
 const native = (id: string): ReviewEvent => ({ kind: "nativeSession", id });
 const notes = (id: string) => segmentsOf(id).filter((s) => s.type === "note");
 const BODY = "# Plan\n\nRead the config first.";
+
+describe("plan store: a finished turn leaves no status line", () => {
+  const RECONNECTING = "Reconnecting... 1/2";
+  const done = (text: string, isError = false): ReviewEvent => ({
+    kind: "done",
+    text,
+    isError,
+    costUsd: null,
+  });
+  it.each<[string, ReviewEvent | null]>([
+    [
+      "an error event",
+      { kind: "error", message: "gone", partialText: null, timedOut: false },
+    ],
+    ["an errored done", done("boom", true)],
+    ["an empty answer", null],
+    ["a finished answer", done(BODY)],
+  ])("%s", async (_case, end) => {
+    usePlanStore.setState({ runs: [plan("a")] });
+    const run = await startTurn("a");
+    run.emit({ kind: "status", text: RECONNECTING });
+    expect(find("a")?.status).toBe(RECONNECTING);
+    if (end) run.emit(end);
+    await run.finish();
+    expect(find("a")).toMatchObject({ generating: false, status: "" });
+  });
+
+  it("a rejected run", async () => {
+    let reject!: (e: unknown) => void;
+    vi.mocked(runAgentSession).mockImplementationOnce((args) => {
+      args.onEvent({ kind: "status", text: RECONNECTING });
+      return new Promise((_, rej) => {
+        reject = rej;
+      });
+    });
+    usePlanStore.setState({ runs: [plan("a")] });
+    usePlanStore.getState().sendFollowUp("a", "More");
+    await vi.waitFor(() => expect(find("a")?.status).toBe(RECONNECTING));
+    reject(new Error("spawn died"));
+    await vi.waitFor(() => expect(find("a")?.generating).toBe(false));
+    expect(find("a")).toMatchObject({ status: "", error: "spawn died" });
+  });
+});
 
 describe("plan store: notices and the stored conversation id", () => {
   it("(1) a re-key replaces the stored id once and adds no note", async () => {
@@ -365,6 +420,35 @@ describe("plan store: notices and the stored conversation id", () => {
     expect(find("a")?.draft).not.toBeNull();
   });
 
+  it("(11a) each turn's own cost adds to the conversation's; a restart starts over", async () => {
+    usePlanStore.setState({ runs: [plan("a")] });
+    const turn = async (costUsd: number | null) => {
+      const t = await startTurn("a");
+      t.emit({ kind: "done", text: BODY, costUsd, isError: false });
+      await t.finish();
+      return find("a")?.costUsd;
+    };
+    expect(await turn(null)).toBeNull();
+    expect(await turn(0.8)).toBe(0.8);
+    expect(await turn(null)).toBe(0.8);
+    expect(await turn(0.1)).toBeCloseTo(0.9, 10);
+    usePlanStore.getState().refine("a", [{ question: "Q", answer: "A" }]);
+    await vi.waitFor(() => expect(runs).toHaveLength(5));
+    // The spend so far stays shown while the next turn runs.
+    expect(find("a")?.costUsd).toBeCloseTo(0.9, 10);
+    runs[4].emit({ kind: "done", text: BODY, costUsd: 0.05, isError: false });
+    runs[4].settle();
+    await vi.waitFor(() => expect(find("a")?.generating).toBe(false));
+    expect(find("a")?.costUsd).toBeCloseTo(0.95, 10);
+    usePlanStore.getState().restart("a");
+    await vi.waitFor(() => expect(runs).toHaveLength(6));
+    expect(find("a")?.costUsd).toBeNull();
+    runs[5].emit({ kind: "done", text: BODY, costUsd: 0.2, isError: false });
+    runs[5].settle();
+    await vi.waitFor(() => expect(find("a")?.generating).toBe(false));
+    expect(find("a")?.costUsd).toBe(0.2);
+  });
+
   it("(12) a run removed and re-added under its id refuses the old turn", async () => {
     usePlanStore.setState({ runs: [plan("a")] });
     const a = await startTurn("a");
@@ -480,7 +564,8 @@ describe("plan store: notices and the stored conversation id", () => {
         usePlanStore.getState().restart("a");
         return "a";
       },
-      kept: PARTIAL,
+      // The old turn's text stays up; its cost belongs to the ended conversation.
+      kept: { ...PARTIAL, costUsd: null },
     },
   ])(
     "(18) a Stop during a turn's setup starts nothing and stays stopped ($route route)",
@@ -602,8 +687,8 @@ describe("plan store: links to local files", () => {
     run.emit({ kind: "done", text, costUsd: null, isError: false });
     await run.finish();
     expect(find("a")?.draft).toMatchObject({
-      title: "Fix `src/a.ts`:5",
-      body: "## Goal\n\nChange `src/a.ts`:5.",
+      title: "Fix `.../src/a.ts`:5",
+      body: "## Goal\n\nChange `.../src/a.ts`:5.",
     });
   });
 
@@ -611,7 +696,7 @@ describe("plan store: links to local files", () => {
     usePlanStore.setState({ runs: [plan("a"), plan("b")] });
     const a = await startTurn("a");
     a.emit({ kind: "delta", text: `Change ${LINK}.` });
-    expect(find("a")?.text).toBe("Change `src/a.ts`:5.");
+    expect(find("a")?.text).toBe("Change `.../src/a.ts`:5.");
     await a.finish();
     const b = await startTurn("b");
     b.emit({
@@ -621,7 +706,7 @@ describe("plan store: links to local files", () => {
       timedOut: true,
     });
     await b.finish();
-    expect(find("b")?.text).toBe("Change `src/a.ts`:5.");
+    expect(find("b")?.text).toBe("Change `.../src/a.ts`:5.");
   });
 });
 
@@ -718,5 +803,191 @@ describe("plan store: Antigravity's session folder", () => {
     runs[0].settle();
     await flush();
     expect(cleanups()).toEqual([]);
+  });
+});
+
+describe("plan store: the run's own folders", () => {
+  it("are shortened after another repository was opened", async () => {
+    usePlanStore.setState({ runs: [plan("a")] });
+    useUiStore.setState({ repoPath: "C:/repo" });
+    const turn = await startTurn("a");
+    useUiStore.setState({ repoPath: "C:/other" });
+    turn.emit({ kind: "delta", text: "# T C:/repo/t\n\nSee C:/repo/src/a.ts" });
+    expect(find("a")?.text).toBe("# T t\n\nSee src/a.ts");
+    turn.emit({ kind: "delta", text: " in `C:/repo`, not C:/other/b.ts." });
+    await turn.finish();
+    expect(find("a")?.draft?.body).toContain(
+      "See src/a.ts in `repo`, not C:/other/b.ts.",
+    );
+    expect(JSON.stringify(find("a")?.draft)).not.toContain("C:/repo");
+  });
+
+  it("are shortened when the home folder becomes known mid-run", async () => {
+    usePlanStore.setState({ runs: [plan("a")] });
+    const turn = await startTurn("a");
+    turn.emit({
+      kind: "delta",
+      text: "# T C:/Users/late\n\nC:/Users/late/a.ts",
+    });
+    expect(find("a")?.text).toContain("C:/Users/late");
+    await learnHome("C:/Users/late");
+    turn.emit({ kind: "delta", text: " in C:/repo." });
+    await turn.finish();
+    expect(find("a")?.text).toBe("# T ~\n\n~/a.ts in repo.");
+    expect(find("a")?.draft?.body).toContain("~/a.ts in repo.");
+    expect(JSON.stringify(find("a")?.draft)).not.toContain("late");
+  });
+
+  const READ = "I read C:/Users/jo/.config/a.json and C:/repo/src/a.ts.";
+  const HEAD = "Title: Fix it\n\n## Goal";
+  it.each([
+    [
+      "a fence, then a remark",
+      `\`\`\`markdown\n${HEAD}\n\nUse it.\n\`\`\`\n\n${READ}`,
+    ],
+    [
+      "narration, a fence, then a remark",
+      `Here it is.\n\n\`\`\`markdown\n${HEAD}\n\nUse it.\n\`\`\`\n\n${READ}`,
+    ],
+    ["a fence labelled as code", `\`\`\`git\n${HEAD}\n\n${READ}\n\`\`\``],
+  ])("are shortened in the draft of %s", async (_how, text) => {
+    await learnHome("C:/Users/jo");
+    usePlanStore.setState({ runs: [plan("a")] });
+    const turn = await startTurn("a");
+    turn.emit({ kind: "done", text, costUsd: null, isError: false });
+    await turn.finish();
+    const draft = find("a")?.draft;
+    expect(draft?.title).toBe("Fix it");
+    expect(draft?.body).toContain("I read ~/.config/a.json and src/a.ts.");
+    expect(JSON.stringify(draft)).not.toContain("C:/");
+  });
+
+  it("are known before the turn starts, so no text ever holds one", async () => {
+    const home = await holdHome();
+    usePlanStore.setState({ runs: [plan("a")] });
+    const texts: string[] = [];
+    onTestFinished(
+      usePlanStore.subscribe(() => texts.push(find("a")?.text ?? "")),
+    );
+    const starting = startTurn("a");
+    await settled();
+    expect(runs).toEqual([]);
+    await home.known("C:/Users/jo");
+    const turn = await starting;
+    const text = `\`\`\`git\n${HEAD}\n\n${READ}\n\`\`\``;
+    turn.emit({ kind: "delta", text: READ });
+    expect(find("a")?.text).toBe("I read ~/.config/a.json and src/a.ts.");
+    turn.emit({ kind: "done", text, costUsd: null, isError: false });
+    await turn.finish();
+    expect(texts.join()).not.toContain("C:/");
+    expect(find("a")?.draft?.body).toContain(
+      "I read ~/.config/a.json and src/a.ts.",
+    );
+  });
+
+  it("hold no turn back when neither lookup answers", async () => {
+    const home = await holdHome();
+    vi.mocked(repoIdentityStrict).mockRejectedValueOnce(new Error("no git"));
+    usePlanStore.setState({ runs: [plan("a")] });
+    const starting = startTurn("a");
+    await home.fail();
+    const turn = await starting;
+    turn.emit({ kind: "delta", text: "C:/repo/a.ts C:/Users/jo/b.ts" });
+    expect(find("a")?.text).toBe("a.ts C:/Users/jo/b.ts");
+    await turn.finish();
+  });
+
+  it.each(["cancel", "remove"] as const)(
+    "start nothing after a %s while they are looked up",
+    async (act) => {
+      const home = await holdHome();
+      usePlanStore.setState({ runs: [plan("a")] });
+      usePlanStore.getState().sendFollowUp("a", "More");
+      await settled();
+      usePlanStore.getState()[act]("a");
+      await home.known("C:/Users/jo");
+      await settled();
+      expect(runs).toEqual([]);
+      if (act === "cancel")
+        expect(find("a")).toMatchObject({
+          generating: false,
+          stopped: true,
+          status: "",
+          error: null,
+        });
+    },
+  );
+
+  it("are named by a label that is only the end of a path in one", async () => {
+    gitFolders.set("D:/wt/feat", "C:/Work/main/.git");
+    onTestFinished(() => gitFolders.clear());
+    await learnHome("C:/Users/jo");
+    usePlanStore.setState({
+      runs: [{ ...plan("a"), repoPath: "D:/wt/feat" }],
+    });
+    const turn = await startTurn("a");
+    const cited = [
+      "[`main/src/a.ts`](C:/Work/main/src/a.ts#L5)",
+      "[`src/b.ts`](C:/Work/main/src/b.ts)",
+      "[`docs/notes.md`](C:/Users/jo/docs/notes.md)",
+      "[`src/c.ts`](D:/wt/feat/src/c.ts)",
+      "[`src/a.ts`](D:/wt/other/src/a.ts)",
+      "[`d.ts`](D:/wt/feat/src/d.ts)",
+    ];
+    turn.emit({
+      kind: "done",
+      text: `Title: T\n\nSee ${cited.join(", ")}.`,
+      costUsd: null,
+      isError: false,
+    });
+    await turn.finish();
+    expect(find("a")?.draft?.body).toContain(
+      "See `.../main/src/a.ts`:5, `.../main/src/b.ts`, `~/docs/notes.md`, `src/c.ts`, `.../src/a.ts`, `src/d.ts`.",
+    );
+    expect(find("a")?.draft?.unverified).toEqual(["src/c.ts", "src/d.ts"]);
+  });
+
+  it("are no unmatched path when they are another checkout's", async () => {
+    vi.mocked(gitListTracked).mockResolvedValue([
+      { path: "src/app.ts", undecodable: false },
+    ]);
+    usePlanStore.setState({
+      runs: [{ ...plan("a"), repoPath: "D:/wt/feat" }],
+    });
+    const turn = await startTurn("a");
+    // Known only once the turn is under way.
+    gitFolders.set("D:/wt/feat", "C:/Work/Next.js/.git");
+    onTestFinished(() => gitFolders.clear());
+    const cited = [
+      "C:/Work/Next.js/src/app.ts",
+      "c:/work/next.js/src/old.ts:3",
+      "C:/Work/Next.js",
+      "D:/wt/feat/src/app.ts",
+      "D:/wt/feat/src/gone.ts",
+      "D:/wt/feat/Next.js/gone.ts",
+      "next.json",
+    ];
+    turn.emit({
+      kind: "done",
+      text: `Title: T\n\nSee ${cited.map((p) => `\`${p}\``).join(", ")}.`,
+      costUsd: null,
+      isError: false,
+    });
+    await turn.finish();
+    expect(find("a")?.draft?.body).toContain("See `.../Next.js/src/app.ts`, ");
+    expect(find("a")?.draft?.unverified).toEqual([
+      "src/gone.ts",
+      "Next.js/gone.ts",
+      "next.json",
+    ]);
+  });
+});
+
+describe("validatePlanPaths", () => {
+  it("checks a folder of the repository, and no path outside it", () => {
+    const tracked = new Set(["docs/guide.ts", "src/a.ts"]);
+    const body =
+      "`docs/guide.ts` `docs/missing.ts` `.../src/a.ts` `.../docs/missing.ts` `.../docs` `~/missing.ts:3` `~`";
+    expect(validatePlanPaths(body, tracked)).toEqual(["docs/missing.ts"]);
   });
 });

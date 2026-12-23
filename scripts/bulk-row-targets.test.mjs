@@ -1181,7 +1181,7 @@ const STASHED_FILTER =
 const STASH_PATHSPEC =
   "const matched = await stashPaths.mutateAsync(\n        stashed.map((e) => literalPathspec(e.path)),\n      );";
 const STASH_FILE_REFUSAL =
-  "if (\n                        submoduleStaysOutOfStash(entry, untrackedPaths) ||\n                        embeddedRepoStaysOutOfStash(entry)\n                      )\n                        return;";
+  "if (\n                      submoduleStaysOutOfStash(entry, untrackedPaths) ||\n                      embeddedRepoStaysOutOfStash(entry)\n                    )\n                      return;";
 const STASH_PANEL_PINS = [
   [
     CAN_STASH_BODY,
@@ -1216,7 +1216,7 @@ const STASH_PANEL_PINS = [
     "the folder's stash scope doesn't capture the untracked paths",
   ],
   [
-    `${STASH_FILE_REFUSAL}\n                      setStashScope({\n                        kind: "files",\n                        entries: [entry],\n                        repo: repoPath,\n                        untrackedPaths,`,
+    `${STASH_FILE_REFUSAL}\n                    setStashScope({\n                      kind: "files",\n                      entries: [entry],\n                      repo: repoPath,\n                      untrackedPaths,`,
     "the file Stash's refusal or scope reads another set of untracked paths",
   ],
   [
@@ -1271,7 +1271,7 @@ test("stash count pin mutation controls go red", () => {
     mutate(
       panel,
       STASH_FILE_REFUSAL,
-      "if (submoduleStaysOutOfStash(entry, untrackedPaths))\n                        return;",
+      "if (submoduleStaysOutOfStash(entry, untrackedPaths))\n                      return;",
     ),
     mutate(
       panel,
@@ -1310,12 +1310,12 @@ test("stash count pin mutation controls go red", () => {
     ),
     mutate(
       panel,
-      "submoduleStaysOutOfStash(entry, untrackedPaths) ||\n                        embeddedRepoStaysOutOfStash(entry)",
-      "submoduleStaysOutOfStash(entry, new Set()) ||\n                        embeddedRepoStaysOutOfStash(entry)",
+      "submoduleStaysOutOfStash(entry, untrackedPaths) ||\n                      embeddedRepoStaysOutOfStash(entry)",
+      "submoduleStaysOutOfStash(entry, new Set()) ||\n                      embeddedRepoStaysOutOfStash(entry)",
     ),
     mutate(
       panel,
-      "repo: repoPath,\n                        untrackedPaths,",
+      "repo: repoPath,\n                      untrackedPaths,",
       "repo: repoPath,",
     ),
     mutate(

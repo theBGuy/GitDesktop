@@ -1,5 +1,6 @@
 import { loadSettings } from "@/lib/settings/api";
 import { createAiClient } from "./client";
+import { createRunCleaner, foldersKnown } from "./own-folders";
 import { isCliProvider } from "./providers";
 import {
   capBody,
@@ -135,7 +136,12 @@ export async function distillOwnComments(input: {
 }): Promise<string | null> {
   const settings = await loadSettings();
   input.onModel?.(settings.ai.model);
-  const client = await createAiClient(settings.ai);
+  const [client] = await Promise.all([
+    createAiClient(settings.ai),
+    foldersKnown(input.repoPath),
+  ]);
+  // Stopped during the wait: no request opens, and the caller falls back.
+  input.signal?.throwIfAborted();
 
   // Only OVER-cap blocks go through the strip/re-cap pair. A block that already
   // fits must pass through byte-identical: re-emitting it would move a legitimate
@@ -240,5 +246,6 @@ export async function distillOwnComments(input: {
     text += chunk;
   }
 
-  return text.trim() ? text.trim() : null;
+  // The digest is saved and goes into later review prompts.
+  return createRunCleaner(input.repoPath)(text).trim() || null;
 }

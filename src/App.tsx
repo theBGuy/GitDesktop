@@ -16,6 +16,7 @@ import { HelpScreen } from "@/features/help/HelpScreen";
 import { useLaunchRequests } from "@/features/launch/useLaunchRequests";
 import { MyWorkScreen } from "@/features/mywork/MyWorkScreen";
 import { RepoNotificationsDialogHost } from "@/features/notifications/RepoNotificationsDialog";
+import { useNotificationClicks } from "@/features/notifications/useNotificationClicks";
 import { HiddenTabWatchers } from "@/features/repo-tabs/HiddenTabWatchers";
 import { RepoTabActions } from "@/features/repo-tabs/RepoTabActions";
 import { RepoTabStrip } from "@/features/repo-tabs/RepoTabStrip";
@@ -379,6 +380,7 @@ function App() {
   // The tab load holds the startup spinner for at most a second, so the first
   // frame usually has its tab row or none; a slower load adds the row late.
   const tabsLoaded = useRepoTabsLoaded();
+  useNotificationClicks({ ready: gitInstalled.isSuccess && tabsLoaded });
 
   // The screens and dialogs a request lands on render below the early returns.
   // A failed settings read counts as settled: the landing reads none of it.

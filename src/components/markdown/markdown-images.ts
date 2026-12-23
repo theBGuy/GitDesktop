@@ -142,8 +142,8 @@ export function captionReason(failure: ImageFailure): ImageCaptionReason {
 
 /** The loader's attributes: the neutralize hook's moved values, the caption
  *  marker, the refresh key a unit was written for, and the relative candidate a
- *  fallback image shows. A body's raw HTML keeps its `data-*` through DOMPurify
- *  by design, so the hook strips every one of these from it first. */
+ *  fallback image shows. The hook strips every one of these before it writes
+ *  its own, so none it finds later came from the body. */
 export const RUN_ATTR = "data-repo-image-run";
 export const SHOWN_SRC_ATTR = "data-repo-shown-src";
 export const REPO_IMAGE_ATTRS: readonly string[] = [
@@ -465,34 +465,19 @@ export function keepsShownImage(
 /** URL attributes the neutralize hook removes when relative, by lowercase
  *  element name (`*` = any element): nothing loads them from the repository,
  *  and the webview would resolve them against its own origin. Each pair
- *  survives DOMPurify's default allowlists. The SVG template references
- *  (gradients, pattern, filter, text and motion paths, glyphs) are removed
- *  fail-closed: a same-document `#id` stays, and a relative file names nothing
- *  the webview could load from the repository. `img` and `srcset` stay with the
- *  image arm. */
+ *  survives the bodies' sanitizer config. `img` and `srcset` stay with the image
+ *  arm. */
 export const RELATIVE_URL_ATTRS: ReadonlyMap<string, readonly string[]> =
   new Map([
     ["*", ["background"]],
-    ["altglyph", ["href", "xlink:href"]],
     ["audio", ["src"]],
-    ["feimage", ["href", "xlink:href"]],
-    ["filter", ["href", "xlink:href"]],
-    ["glyphref", ["href", "xlink:href"]],
-    ["image", ["href", "xlink:href"]],
-    ["input", ["src"]],
-    ["lineargradient", ["href", "xlink:href"]],
-    ["mpath", ["href", "xlink:href"]],
-    ["pattern", ["href", "xlink:href"]],
-    ["radialgradient", ["href", "xlink:href"]],
     ["source", ["src"]],
-    ["textpath", ["href", "xlink:href"]],
     ["track", ["src"]],
-    ["tref", ["href", "xlink:href"]],
     ["video", ["src", "poster"]],
   ]);
 
 /** The attributes {@link RELATIVE_URL_ATTRS} names for an element, matched
- *  case-insensitively: the HTML parser keeps SVG's mixed case (`feImage`). */
+ *  case-insensitively: an HTML element's `nodeName` is uppercase. */
 export function relativeUrlAttrs(nodeName: string): readonly string[] {
   return [
     ...(RELATIVE_URL_ATTRS.get("*") ?? []),

@@ -28,12 +28,17 @@ import {
   type ReviewEvent,
   runAgentSession,
 } from "@/lib/ai/agent";
+import { formatUsd } from "@/lib/ai/cost";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
   runAgentSession: vi.fn(),
   cancelAgentSession: vi.fn(async () => undefined),
+}));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: async (path: string) => path,
 }));
 vi.mock("@/features/research/persistence", () => ({
   loadPersistedResearch: vi.fn(async () => []),
@@ -132,6 +137,27 @@ afterEach(async () => {
   for (const r of runs) r.settle();
   await waitFor(() => expect(find()?.distilling ?? false).toBe(false));
   expect(unmockedCommands).toEqual([]);
+});
+
+describe("research canvas: the run's cost", () => {
+  const cost = () => screen.queryByTitle("Estimated cost of this research run");
+
+  it("sums every turn, and shows nothing when none reported one", () => {
+    const { unmount } = renderView();
+    expect(cost()).toBeNull();
+    unmount();
+    useResearchStore.setState({
+      runs: [
+        {
+          ...RUN,
+          costUsd: 0.25,
+          history: [{ prompt: "", text: "x", report: null, costUsd: 1 }],
+        },
+      ],
+    });
+    renderView();
+    expect(cost()?.textContent).toBe(formatUsd(1.25));
+  });
 });
 
 describe("research canvas: the distill's stopping state", () => {

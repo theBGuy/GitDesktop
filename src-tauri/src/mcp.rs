@@ -830,6 +830,8 @@ async fn run_client_cli(bin: &str, args: &[&str]) -> AppResult<(String, String, 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // It inherits the app's working folder, a repository when the app was started in one.
+    crate::repo_programs::skip_working_folder_lookup(cmd.as_std_mut());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.kill_on_drop(true);

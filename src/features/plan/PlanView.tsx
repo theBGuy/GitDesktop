@@ -9,7 +9,6 @@ import {
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useFindScope } from "@/features/find/use-find-scope";
-import { AgentNarration } from "@/features/sessions/AgentNarration";
 import {
   AgentPicker,
   COMPOSER_CONTAINER_CLASS,
@@ -275,6 +274,21 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const { generating, stopped, text, status, draft, costUsd, error } = run;
+  const statusLine = (() => {
+    switch (true) {
+      // A failed agent can outlive its reason, whose text `status` may repeat.
+      case generating && Boolean(error):
+        return "Waiting for the agent to exit…";
+      case Boolean(status):
+        return status;
+      case generating:
+        return "Exploring the repository…";
+      case stopped:
+        return "Stopped";
+      default:
+        return "";
+    }
+  })();
 
   // Live while the plan shows, so an open bar outlasts a refinement's restart;
   // the error arm replaces the document.
@@ -351,14 +365,7 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
           {generating && (
             <span className="inline-block size-1.5 animate-pulse rounded-full bg-primary" />
           )}
-          <span className="truncate">
-            {status ||
-              (generating
-                ? "Exploring the repository…"
-                : stopped
-                  ? "Stopped"
-                  : "")}
-          </span>
+          <span className="truncate">{statusLine}</span>
           {generating ? (
             <Button
               size="sm"
@@ -397,21 +404,16 @@ function PlanResult({ run, repoPath }: { run: PlanRun; repoPath: string }) {
               <WarningIcon className="mt-0.5 size-4 shrink-0" />
               <span>{error}</span>
             </div>
-          ) : run.segments?.length ? (
+          ) : run.segments?.length || text ? (
             <AgentTranscript
-              segments={run.segments}
+              // A plan saved without segments has only its prose.
+              segments={
+                run.segments?.length ? run.segments : [{ type: "text", text }]
+              }
               baseDir={repoPath}
+              hideFolders
               streaming={generating}
             />
-          ) : text ? (
-            // Reloaded plan (segments are in-memory) — render the saved prose.
-            <div className="text-xs leading-relaxed">
-              <AgentNarration
-                text={text}
-                baseDir={repoPath}
-                streaming={generating}
-              />
-            </div>
           ) : (
             <p className="text-xs text-muted-foreground">Starting…</p>
           )}

@@ -7,8 +7,8 @@ import {
   TreeStructureIcon,
 } from "@phosphor-icons/react";
 import { useState } from "react";
+import { FlooredLabel } from "@/components/floored-label";
 import { Button } from "@/components/ui/button";
-import { clipTitle } from "@/lib/clip-title";
 import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import type { RecentRepo } from "@/lib/settings/api";
 import { cn } from "@/lib/utils";
@@ -61,40 +61,35 @@ export function RepoSwitcher() {
               size="sm"
               data-repo-picker-trigger
               // A wide header never shrinks the repo name (the vendored
-              // Button's shrink-0). A compact one lets it shrink at weight 1
-              // down to its chrome, which beside the branch label's far larger
-              // weight means only once that label is at its floor. The fixed
-              // h-7 can't hold two lines: the worktree line grows the button,
-              // which the header re-centers.
+              // Button's shrink-0). A compact one shrinks it at weight 1, so
+              // only once the branch label's far larger weight is spent.
+              // Each line's own floor stops it, so the button may not carry a
+              // min-width.
+              // The fixed h-7 can't hold two lines: the worktree line grows
+              // the button, which the header re-centers.
               className={cn(
-                "max-w-56 min-w-0 gap-1.5 @max-4xl/repo-header:min-w-10.5 @max-4xl/repo-header:shrink",
+                "max-w-56 gap-1.5 @max-4xl/repo-header:shrink @max-5xl/repo-header:px-1.5",
                 worktreeName && "h-auto py-1",
               )}
             >
-              {/* Default (stretch) alignment on purpose: a non-stretched column
-                  child keeps its intrinsic width, so `truncate` never engages
-                  and long names paint past the button (measured). */}
-              <span className="flex min-w-0 flex-col">
-                <span
-                  className="min-w-0 truncate text-sm font-medium leading-tight"
-                  onMouseEnter={clipTitle(repoLabel)}
-                >
-                  {repoLabel}
-                </span>
+              <span className="flex flex-col">
+                <FlooredLabel
+                  text={repoLabel}
+                  floorClassName="max-w-[7ch]"
+                  className="text-sm font-medium leading-tight"
+                />
                 {worktreeName ? (
-                  <span className="flex min-w-0 items-center gap-1 text-[10px] leading-tight text-muted-foreground">
+                  <span className="flex items-center gap-1 text-[10px] leading-tight text-muted-foreground">
                     <TreeStructureIcon
                       className="size-3 shrink-0"
                       weight="bold"
                       aria-hidden
                     />
                     <span className="sr-only">worktree </span>
-                    <span
-                      className="min-w-0 truncate"
-                      onMouseEnter={clipTitle(worktreeName)}
-                    >
-                      {worktreeName}
-                    </span>
+                    <FlooredLabel
+                      text={worktreeName}
+                      floorClassName="max-w-[7ch]"
+                    />
                   </span>
                 ) : null}
               </span>
@@ -108,7 +103,10 @@ export function RepoSwitcher() {
             sideOffset={4}
             className="isolate z-50"
           >
-            <Popover.Popup className="w-80 rounded-none bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10">
+            {/* A short window caps the popup, and the list is the part that gives
+                way. Its ScrollArea becomes a column because the viewport's
+                full height never resolves against a max-height alone. */}
+            <Popover.Popup className="flex max-h-(--available-height) w-80 flex-col rounded-none bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10 **:data-[slot=scroll-area]:flex **:data-[slot=scroll-area]:flex-col **:data-[slot=scroll-area-viewport]:min-h-0 **:data-[slot=scroll-area-viewport]:flex-1">
               <RepoList
                 currentPath={pickerCurrentPath}
                 onOpened={() => setOpen(false)}
@@ -121,7 +119,7 @@ export function RepoSwitcher() {
                   setRemoveTarget(repo);
                 }}
               />
-              <div className="border-t py-1">
+              <div className="shrink-0 border-t py-1">
                 <ActionRow
                   icon={FolderOpenIcon}
                   onClick={() => {

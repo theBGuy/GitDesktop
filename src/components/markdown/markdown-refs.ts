@@ -45,8 +45,8 @@ const NUMBER_VALUE_RE = new RegExp(String.raw`^${NUMBER_SRC}$`);
 const USER_VALUE_RE = new RegExp(String.raw`^${USER_SRC}$`);
 
 /** Whether an anchor's `data-ref-num` is one this renderer could have emitted.
- *  Raw HTML authored in a body survives sanitization with its `data-*` intact,
- *  so the dispatch re-checks before it navigates or builds a forge URL. */
+ *  The sanitizer takes `data-*` off a body's raw HTML; the dispatch re-checks
+ *  all the same before it navigates or builds a forge URL. */
 export function isValidRefNum(value: string | undefined): value is string {
   return value !== undefined && NUMBER_VALUE_RE.test(value);
 }

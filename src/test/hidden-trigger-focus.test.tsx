@@ -502,6 +502,31 @@ describe("useHiddenTriggerFocus over the vendored Popover", () => {
     act(() => {
       fireEvent.keyDown(popup, { key: "Escape" });
     });
+  /** A mouse press outside the popup, in the browser's order: focus moves at
+   *  the mousedown, to `target` or, on nothing focusable, to `<body>`. */
+  const pressOutside = (target: HTMLElement) =>
+    act(() => {
+      fireEvent.pointerDown(target, { pointerType: "mouse", button: 0 });
+      fireEvent.mouseDown(target, { button: 0, detail: 1 });
+      if (target === document.body)
+        (document.activeElement as HTMLElement | null)?.blur();
+      else target.focus();
+      fireEvent.pointerUp(target, { pointerType: "mouse", button: 0 });
+      fireEvent.mouseUp(target, { button: 0, detail: 1 });
+      fireEvent.click(target, { button: 0, detail: 1 });
+    });
+  /** Keeps the popup mounted past its close, as a running exit animation
+   *  does, until the returned call ends it. */
+  const holdExit = (popup: HTMLElement) => {
+    let end = () => undefined as void;
+    const finished = new Promise<void>((resolve) => {
+      end = resolve;
+    });
+    popup.getAnimations = () => [
+      { finished, playState: "running" } as unknown as Animation,
+    ];
+    return end;
+  };
   const twoFrames = async () => {
     await nextFrame();
     await nextFrame();
@@ -574,6 +599,47 @@ describe("useHiddenTriggerFocus over the vendored Popover", () => {
     expect(marked(popup)).toEqual(MARKED);
     expect(document.activeElement).toBe(field);
     await twoFrames();
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("lands focus an outside press dropped to <body> when a resize hides the trigger of the fading popup", async () => {
+    const { hide, popup, landing } = mountPopover();
+    screen.getByRole("button", { name: "In the popup" }).focus();
+    const endExit = holdExit(popup);
+    pressOutside(document.body);
+    // Past the close's own frame, whose rescue finds the trigger still shown.
+    await twoFrames();
+    expect(popup.hasAttribute("data-closed")).toBe(true);
+    expect(popup.isConnected).toBe(true);
+    expect(document.activeElement).toBe(document.body);
+    hide();
+    await nextFrame();
+    expect(document.activeElement).toBe(landing);
+    expect(popup.isConnected).toBe(true);
+    endExit();
+    await twoFrames();
+    expect(popup.isConnected).toBe(false);
+    expect(document.activeElement).toBe(landing);
+  });
+
+  it("leaves focus an outside press moved to a field alone when a resize hides the trigger of the fading popup", async () => {
+    const { hide, popup } = mountPopover();
+    screen.getByRole("button", { name: "In the popup" }).focus();
+    const field = screen.getByRole("textbox", { name: "Elsewhere" });
+    const endExit = holdExit(popup);
+    pressOutside(field);
+    // Past the close's own frame, whose rescue finds the trigger still shown.
+    await twoFrames();
+    expect(popup.hasAttribute("data-closed")).toBe(true);
+    expect(popup.isConnected).toBe(true);
+    expect(document.activeElement).toBe(field);
+    hide();
+    await nextFrame();
+    expect(document.activeElement).toBe(field);
+    expect(popup.isConnected).toBe(true);
+    endExit();
+    await twoFrames();
+    expect(popup.isConnected).toBe(false);
     expect(document.activeElement).toBe(field);
   });
 

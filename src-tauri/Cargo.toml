@@ -1,6 +1,6 @@
 [package]
 name = "gitdesktop"
-version = "0.18.0"
+version = "0.18.1"
 description = "A fast, native desktop Git client"
 authors = ["theBGuy"]
 edition = "2021"
@@ -52,7 +52,7 @@ trash = "5"
 tokio = { version = "1", features = ["process", "time", "macros", "sync", "rt-multi-thread", "io-std", "net"] }
 thiserror = "2"
 base64 = "0.23.1"
-tauri-plugin-notification = "2.3.3"
+tauri-plugin-notification = "2.6"
 os_info = "3"
 portable-pty = "0.9"
 # Tier-3 "GitDesktop AS an MCP server" — the read-only stdio server reached via the
@@ -108,6 +108,19 @@ windows-sys = { version = "0.61", features = [
 # Windows-only because WebView2's web clipboard adds CRs (src/lib/clipboard.ts);
 # the other platforms keep the web API.
 tauri-plugin-clipboard-manager = "2"
+
+# macOS-only, for the version floors alone: tauri-plugin-notification's own range still
+# allows a notify-rust that reports no click for a notification without buttons, and a
+# mac-notification-sys that polls the main thread once per notification.
+[target.'cfg(target_os = "macos")'.dependencies]
+notify-rust = "4.19"
+mac-notification-sys = "0.6.16"
+
+# Linux-only, both already in tauri's tree: raising the window with an X11 server time,
+# which tao's own focus call doesn't pass (tray.rs `present_window`).
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+gdkx11 = "0.19"
 
 # Unix-only: `killpg`, so an abandoned or cancelled child takes its whole process
 # group with it (proc_tree.rs `kill_process_group`). A spawned `kill -KILL -<pgid>` is

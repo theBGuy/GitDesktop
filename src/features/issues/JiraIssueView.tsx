@@ -86,7 +86,7 @@ import { presentError } from "@/lib/error-summary";
 import { focusIsLost } from "@/lib/focus-lost";
 import { type PendingRepoWrite, pendingWriteMatching } from "@/lib/git/queries";
 import type { ForgeUserRef } from "@/lib/git/types";
-import { hasChordModifier } from "@/lib/hotkeys/binding";
+import { hasChordModifier, isImeKeydown } from "@/lib/hotkeys/binding";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { formatHmDelta, isValidJiraDuration } from "@/lib/jira/duration";
 import {
@@ -783,9 +783,12 @@ export function JiraLabelsPopover({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={(e) => {
+                  // An input method's Enter and Arrow Down act on its own candidates.
+                  if (isImeKeydown(e)) return;
                   if (e.key === "Enter" && canCreate) {
                     e.preventDefault();
-                    create();
+                    // A held Enter repeats the press that confirmed the word.
+                    if (!e.repeat) create();
                     return;
                   }
                   // ArrowDown drops focus into the row list (create row first
@@ -1306,6 +1309,8 @@ function JiraWorklogItem({
   // `document`. A held key repeats the press that already acted, and a held
   // editor refuses Escape: a read-only field still receives keys.
   function onEditKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
+    // An input method's Enter and Escape confirm or cancel its own word.
+    if (isImeKeydown(e)) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -1576,6 +1581,13 @@ export function JiraTimeTrackingSection({
     toast.success(`Logged ${logTrimmed} on ${issueKey}`);
   }
 
+  function onLogFieldKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
+    // An input method's Enter confirms the word being typed, so it's left alone.
+    if (e.key !== "Enter" || isImeKeydown(e)) return;
+    e.preventDefault();
+    if (!e.repeat) void submitLog();
+  }
+
   return (
     <section className="space-y-2" aria-label="Time tracking">
       <p className="text-[11px] font-medium text-muted-foreground">
@@ -1622,19 +1634,16 @@ export function JiraTimeTrackingSection({
         )}
       </div>
 
-      {/* Log work (when permitted). Enter in either input commits. */}
+      {/* Log work (when permitted). Enter in either input commits, a fresh press
+          only: a held one would send again once a failure or the loading hold
+          clears, and Jira may keep both worklogs. */}
       {canLogWork && (
         <div className="space-y-1.5 pt-0.5">
           <Input
             className="h-7"
             value={logDuration}
             onChange={(e) => setLogDuration(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                void submitLog();
-              }
-            }}
+            onKeyDown={onLogFieldKeyDown}
             placeholder="Log work (e.g. 3h 30m)"
             aria-label="Log work"
             aria-invalid={logTrimmed.length > 0 && !logValid}
@@ -1644,12 +1653,7 @@ export function JiraTimeTrackingSection({
             className="h-7"
             value={logNote}
             onChange={(e) => setLogNote(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                void submitLog();
-              }
-            }}
+            onKeyDown={onLogFieldKeyDown}
             placeholder="Note (optional)"
             aria-label="Worklog note"
             readOnly={logging}
@@ -1664,6 +1668,7 @@ export function JiraTimeTrackingSection({
             variant="outline"
             disabled={stale || !logValid || logging}
             reason={logReason}
+            onKeyDown={ignoreHeldEnter}
             onClick={() => void submitLog()}
           >
             Log
@@ -1824,7 +1829,8 @@ function JiraEstimateInput({
             }}
             onBlur={(e) => commit(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") e.currentTarget.blur();
+              if (e.key === "Enter" && !e.repeat && !isImeKeydown(e))
+                e.currentTarget.blur();
             }}
           />
         </span>
@@ -1904,10 +1910,11 @@ export function JiraIssueView({
   // the composer's comment is left to park and `composerReason` says so.
   const offlineHold = useOfflineHold();
   const composerRef = useRef<MarkdownEditorHandle>(null);
-  // The repo is part of the identity because two repos linked to DIFFERENT Jira
+  // The repo and its linked site are both part of the identity because two Jira
   // sites can share an issue key. The same identity keys the sidebar below,
   // remounting its own per-issue drafts.
-  const issueIdentity = `${repoPath}#${issueKey}`;
+  const siteHost = link.data?.siteHost ?? "";
+  const issueIdentity = `${repoPath}#${siteHost}#${issueKey}`;
   const compose = useKeyedEntityState(issueIdentity, "");
   // Retained content counts as settled: a failed refresh keeps rendering it.
   const threadActive =
@@ -1964,12 +1971,13 @@ export function JiraIssueView({
       focusHost.current?.focus({ preventScroll: true });
   }, [viewFrame]);
   // A newly shown issue opens the detail column at its header, and focus the
-  // keyed thread's remount dropped lands on the host. Keyed on the issue
-  // painted, which a placeholder holds at the previous one until the next one's
-  // details land, after the selection's frame landing already ran. Change-only,
-  // so a mount or an `<Activity>` show (which replays this setup) keeps its place.
+  // keyed thread's remount dropped lands on the host. Keyed on the linked site,
+  // where a re-link counts at once, and the issue painted, which a placeholder
+  // holds at the previous one until the next one's details land, after the
+  // selection's frame landing already ran. Change-only, so a mount or an
+  // `<Activity>` show (which replays this setup) keeps its place.
   const detailColumnRef = useRef<HTMLDivElement>(null);
-  const shownIdentity = `${repoPath}#${details.data?.key ?? issueKey}`;
+  const shownIdentity = `${repoPath}#${siteHost}#${details.data?.key ?? issueKey}`;
   const lastColumnIdentity = useRef(shownIdentity);
   useLayoutEffect(() => {
     if (lastColumnIdentity.current === shownIdentity) return;
@@ -2220,7 +2228,7 @@ export function JiraIssueView({
                 repoPath={repoPath}
                 link={link.data}
                 issueKey={issueKey}
-                identity={`${link.data.siteHost}:${issueIdentity}`}
+                identity={issueIdentity}
                 category={issue.statusCategory}
                 name={issue.statusName}
                 // The menu marks its current row by matching the rendered status,

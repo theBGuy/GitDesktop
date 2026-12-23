@@ -112,6 +112,7 @@ vi.mock("@/lib/git/api/repo-files", async (importOriginal) => ({
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitListTracked: vi.fn(),
+  gitStatus: vi.fn(async () => ({ branch: { oid: "abc" }, entries: [] })),
 }));
 vi.mock("@/features/research/persistence", () => ({
   loadPersistedResearch: vi.fn(async () => []),
