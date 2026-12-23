@@ -88,8 +88,9 @@ pub(crate) fn managed_bin_dir() -> Option<PathBuf> {
 }
 
 /// The managed bin directory below `folder`, unless that is empty, else below
-/// `default_parent`. Every file in it is ours to replace or delete, so it is always a
-/// folder only GitDesktop makes, never the parent itself.
+/// `default_parent`. The path is the app's own, wherever the user makes it lead: the app
+/// replaces only the files it names there, and deletes only those and leftovers with a
+/// name its own writers make.
 fn bin_dir_from(folder: Option<OsString>, default_parent: Option<PathBuf>) -> Option<PathBuf> {
     let parent = folder
         .filter(|folder| !folder.is_empty())
@@ -191,50 +192,37 @@ fn is_stale(dest: &Path, want: &Marker) -> bool {
 }
 
 /// A unique sibling path of `base` with `suffix` (`tmp`/`old`), in the SAME
-/// directory so a later rename stays same-volume. Mirrors the `fsops` temp-name
-/// idiom (pid + a fresh uuid) so concurrent writers can't collide.
+/// directory so a later rename stays same-volume.
 fn unique_sibling(base: &Path, suffix: &str) -> PathBuf {
-    let stem = base
+    let name = base
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "gitdesktop-mcp".to_string());
-    base.with_file_name(format!(
-        ".{stem}.{}.{}.{suffix}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ))
+    base.with_file_name(crate::fsops::temp_name(&name, suffix))
 }
 
-/// Whether `name` is one [`unique_sibling`] or `fsops::atomic_write` gives a file of ours:
-/// `.gitdesktop….<pid>.<uuid>.tmp` or `.old`. No writer of ours leaves any other name.
-fn is_our_stray(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix('.') else {
-        return false;
-    };
-    let mut parts = rest.rsplitn(4, '.');
-    let (Some(suffix), Some(id), Some(pid), Some(stem)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    // The parser takes other spellings of a UUID too; only the hyphenated one is this long.
-    let is_uuid = id.len() == 36 && uuid::Uuid::try_parse(id).is_ok();
-    let is_pid = !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit());
-    matches!(suffix, "tmp" | "old") && is_uuid && is_pid && stem.starts_with("gitdesktop")
-}
-
-/// Best-effort sweep of the temp and moved-aside files a prior crash of ours left in
-/// `dir`. Mirrors `fsops::sweep_stale_temps`: advisory, all errors ignored.
-pub(crate) fn sweep_strays(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// Best-effort sweep of what a prior crash of ours left beside `launcher`: its own temp
+/// and moved-aside files, and the temp files of its marker and of `beside`, the other
+/// files the caller writes there. Has no age gate, so the caller holds [`copy_lock`].
+pub(crate) fn sweep_strays(launcher: &Path, beside: &[&Path]) {
+    let Some(Ok(entries)) = launcher.parent().map(std::fs::read_dir) else {
         return;
     };
+    let marker = marker_path(launcher);
+    let made: Vec<_> = [(launcher, "tmp"), (launcher, "old"), (&marker, "tmp")]
+        .into_iter()
+        .chain(beside.iter().map(|file| (*file, "tmp")))
+        .filter_map(|(file, suffix)| Some((file.file_name()?.to_string_lossy(), suffix)))
+        .collect();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
-        if is_our_stray(name) {
+        if made
+            .iter()
+            .any(|(file, suffix)| crate::fsops::is_temp_name(name, file, suffix))
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -250,7 +238,7 @@ fn copy_into_place(source: &Path, dest: &Path, want: &Marker) -> AppResult<()> {
     // 1. Ensure the bin dir exists.
     std::fs::create_dir_all(dir).map_err(AppError::Io)?;
     // 2. Sweep prior-crash strays before adding our own.
-    sweep_strays(dir);
+    sweep_strays(dest, &[]);
     // 3. Stream-copy into a unique same-dir temp: `fs::copy` streams (never loads
     //    the ~50MB exe) and copies permission bits, so a Unix override copy keeps
     //    +x. Same-dir keeps step 5's rename same-volume.
@@ -498,15 +486,17 @@ mod tests {
         let launcher = dir.join(LAUNCHER_FILE);
         let command = dir.join("gitdesktop.exe");
         let record = dir.join(crate::launch_args::RECORD_FILE);
-        let ours = [
+        let launchers = [
             unique_sibling(&launcher, "tmp"),
             unique_sibling(&launcher, "old"),
             unique_sibling(&marker_path(&launcher), "tmp"),
+        ];
+        let commands = [
             unique_sibling(&command, "tmp"),
             unique_sibling(&command, "old"),
             unique_sibling(&marker_path(&command), "tmp"),
-            unique_sibling(&record, "tmp"),
         ];
+        let records = [unique_sibling(&record, "tmp")];
         let id = uuid::Uuid::new_v4();
         let kept = [
             ".backup.old".to_owned(),
@@ -522,20 +512,48 @@ mod tests {
             format!(".notes.12.{id}.tmp"),
             format!("gitdesktop.exe.12.{id}.tmp"),
             "gitdesktop.exe".into(),
-        ];
-        for file in &ours {
+            format!(".gitdesktop-notes.42.{id}.old"),
+            // Only an exe is ever moved aside.
+            format!(".gitdesktop.version.json.42.{id}.old"),
+            format!(".gitdesktop-mcp.version.json.42.{id}.old"),
+            format!(".gitdesktop-app.txt.42.{id}.old"),
+            ".gitdesktop-app.txt.backup.tmp".into(),
+        ]
+        .map(|name| dir.join(name));
+        for file in launchers.iter().chain(&commands).chain(&records) {
             std::fs::write(file, "").unwrap();
         }
-        for name in &kept {
-            std::fs::write(dir.join(name), "").unwrap();
+        for file in &kept {
+            std::fs::write(file, "").unwrap();
+            age_an_hour(file);
         }
-        sweep_strays(&dir);
-        for file in &ours {
-            assert!(!file.exists(), "left behind: {}", file.display());
-        }
-        for name in &kept {
-            assert!(dir.join(name).exists(), "taken: {name}");
-        }
+        let all_there = |files: &[PathBuf]| {
+            for file in files {
+                assert!(file.exists(), "taken: {}", file.display());
+            }
+        };
+        let all_gone = |files: &[PathBuf]| {
+            for file in files {
+                assert!(!file.exists(), "left behind: {}", file.display());
+            }
+        };
+
+        // A sweep covers only the files it is given.
+        sweep_strays(&launcher, &[]);
+        all_gone(&launchers);
+        all_there(&commands);
+        all_there(&records);
+        all_there(&kept);
+        sweep_strays(&command, &[&record]);
+        all_gone(&commands);
+        all_gone(&records);
+        all_there(&kept);
+    }
+
+    fn age_an_hour(file: &Path) {
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let opened = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+        opened.set_modified(long_ago).unwrap();
     }
 
     #[test]
@@ -566,26 +584,33 @@ mod tests {
         let (_guard, parent) = scratch_dir("shared-parent");
         let bin = bin_dir_from(Some(parent.clone().into()), None).unwrap();
 
-        let theirs = [
-            LAUNCHER_FILE.to_owned(),
-            "gitdesktop-mcp.version.json".into(),
+        std::fs::create_dir_all(&bin).unwrap();
+        let foreign = [
+            "notes.txt".to_owned(),
             format!(".gitdesktop-notes.42.{}.old", uuid::Uuid::new_v4()),
             ".gitdesktop-mcp.version.json.backup.tmp".into(),
-        ]
-        .map(|name| parent.join(name));
-        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        ];
+        // Beside the app's own folder even our file names are another program's.
+        let theirs: Vec<PathBuf> = [LAUNCHER_FILE, "gitdesktop-mcp.version.json"]
+            .iter()
+            .map(|name| parent.join(name))
+            .chain(foreign.iter().map(|name| parent.join(name)))
+            .chain(foreign.iter().map(|name| bin.join(name)))
+            .collect();
         for file in &theirs {
             std::fs::write(file, "theirs").unwrap();
-            let opened = std::fs::OpenOptions::new().write(true).open(file).unwrap();
-            opened.set_modified(long_ago).unwrap();
+            age_an_hour(file);
         }
 
         let source = parent.join("source-exe");
         std::fs::write(&source, "launcher").unwrap();
         let dest = bin.join(LAUNCHER_FILE);
         ensure_in_dir(&source, &dest, &marker_for(&source, "1.0.0").unwrap()).unwrap();
+        let moved_aside = bin.join(crate::fsops::temp_name(LAUNCHER_FILE, "old"));
+        std::fs::write(&moved_aside, "ours").unwrap();
         let newer = marker_for(&source, "2.0.0").unwrap();
         refresh_dest_if_stale(&source, &dest, &newer);
+        assert!(!moved_aside.exists(), "a refresh takes our own leftover");
         assert_eq!(read_marker(&dest), Some(newer));
         assert_eq!(std::fs::read(&dest).unwrap(), b"launcher");
 

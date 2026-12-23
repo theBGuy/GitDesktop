@@ -2,9 +2,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useEffectEvent, useRef } from "react";
 import { toast } from "sonner";
 import {
-  claimRepoOpen,
-  repoOpenOrderWatermark,
-  repoOpenWatermark,
+  type RepoOpenPlace,
+  reserveRepoOpenOrder,
   useOpenRepoByPath,
 } from "@/features/repository/useOpenRepoByPath";
 import type { ClonePrefill } from "@/features/welcome/CloneRepoDialog";
@@ -21,31 +20,24 @@ let waiting: Waiting | null = null;
 let takes: Promise<void> = Promise.resolve();
 const landings = new Set<() => void>();
 
-/** What the user did since a request was asked for. Each check fails once a newer
- *  open was claimed; `nothingSince` fails on a navigation too. */
-interface Since {
-  noNewerOpen: () => boolean;
-  nothingSince: () => boolean;
-}
-interface Waiting extends Since {
+interface Waiting {
   request: LaunchRequest;
+  /** Its place among the user's opens, which its landing claims. */
+  place: RepoOpenPlace;
 }
 
-/** Takes whatever is pending, one at a time so answers can't swap order, and dates
- *  it by this call. An earlier take can bring a newer hand-off's request, so the
- *  hand-off's own `announced` take, which then finds the slot empty, dates it again.
- *  Only the last take queued lands, whatever it answered itself. */
+/** Takes whatever is pending, one at a time so answers can't swap order, and gives
+ *  it the place reserved by this call. An earlier take can bring a newer hand-off's
+ *  request, so the hand-off's own `announced` take, which then finds the slot
+ *  empty, gives it its own place. Only the last take queued lands, whatever it
+ *  answered itself. */
 function take(announced: boolean) {
-  const since: Since = {
-    noNewerOpen: repoOpenOrderWatermark(),
-    nothingSince: repoOpenWatermark(),
-  };
+  const place = reserveRepoOpenOrder();
   const mine = takes
     .then(async () => {
       const request = await takeLaunchRequest();
-      if (request !== null) waiting = { request, ...since };
-      else if (announced && waiting !== null)
-        waiting = { ...waiting, ...since };
+      if (request !== null) waiting = { request, place };
+      else if (announced && waiting !== null) waiting = { ...waiting, place };
     })
     .finally(() => {
       if (mine === takes) for (const land of landings) land();
@@ -74,17 +66,15 @@ function claimWaiting(): Waiting | null {
 }
 
 /** Whether the user's own later choice outranks a request: a newer open always
- *  does. A navigation does only for an open that `waited` for the app: once the app
- *  is ready, an earlier hand-off's landing navigates while a later one is taken. */
-function isRetired(
-  { request, noNewerOpen, nothingSince }: Waiting,
-  waited: boolean,
-): boolean {
+ *  does. A navigation does only for an open that `waited` for the app, an older
+ *  request's landing included: once the app is ready, an earlier hand-off's landing
+ *  navigates while a later one is taken. */
+function isRetired({ request, place }: Waiting, waited: boolean): boolean {
   switch (request.kind) {
     case "open":
-      return waited ? !nothingSince() : !noNewerOpen();
+      return !place.stands() || (waited && !place.unmoved());
     case "clone":
-      return !noNewerOpen();
+      return !place.stands();
     case "invalid":
       return false;
     default:
@@ -99,12 +89,14 @@ function isRetired(
 async function openFromTerminal(
   openByPath: ReturnType<typeof useOpenRepoByPath>,
   path: string,
+  place: RepoOpenPlace,
 ) {
   let refused = false;
-  const stillCurrent = claimRepoOpen(() => {
+  const stillCurrent = place.claim(() => {
     refused = anyOpenModal();
     return !refused;
   });
+  if (stillCurrent === null) return;
   await openByPath(path, "terminal", stillCurrent, {
     onApplied: (opened) => announceApp(`Opened ${opened.name}.`),
   });
@@ -115,10 +107,11 @@ async function openFromTerminal(
  * Lands what a terminal asked for (`gitdesktop open`, `gitdesktop clone`), from
  * a first launch or handed over by a second one. A request waits until `ready`,
  * for the listener's registration and until no take is in flight; meanwhile a
- * newer one replaces it and a newer choice of the user's drops it. One handed over
- * between the first take and the listener's registration is dated by the
- * registration: its order against a repository picked in that gap is unknown, so
- * the request wins. Mounted once, in App.
+ * newer one replaces it and a newer choice of the user's drops it. It lands on the
+ * place it got when it was handed over, so a choice made while it was taken still
+ * outranks it. One handed over between the first take and the listener's
+ * registration gets its place at the registration: its order against a repository
+ * picked in that gap is unknown, so the request wins. Mounted once, in App.
  */
 export function useLaunchRequests({
   ready,
@@ -135,7 +128,7 @@ export function useLaunchRequests({
     if (!ready || !caughtUpRef.current) return;
     const next = claimWaiting();
     if (next === null || isRetired(next, waited)) return;
-    const { request } = next;
+    const { request, place } = next;
     if (request.kind === "invalid") {
       toast.error(request.message);
       return;
@@ -148,12 +141,12 @@ export function useLaunchRequests({
     }
     switch (request.kind) {
       case "open":
-        void openFromTerminal(openByPath, request.path);
+        void openFromTerminal(openByPath, request.path, place);
         return;
       case "clone":
-        // Retires an open still on its way, whose landing would change the view
-        // and close the dialog.
-        claimRepoOpen();
+        // Retires an older open still on its way, whose landing would change the
+        // view and close the dialog.
+        place.claim();
         onClone({ source: request.source, parentDir: request.parentDir });
         return;
       default:

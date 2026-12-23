@@ -22,7 +22,7 @@ import {
 } from "@/components/ui/dialog";
 import {
   openFinishedRepo,
-  repoOpenOrderWatermark,
+  reserveRepoOpenOrder,
   useOpenRecordedRepo,
 } from "@/features/repository/useOpenRepoByPath";
 import { parentDir } from "@/features/welcome/clone-utils";
@@ -124,7 +124,7 @@ export function ExploreCloneDialog({
         }
         return;
       }
-      const noNewerOpen = repoOpenOrderWatermark();
+      const place = reserveRepoOpenOrder();
       const run = createHold.begin();
       try {
         const clonedPath = await forgeClone(
@@ -137,7 +137,7 @@ export function ExploreCloneDialog({
         const info = await validateRepo(clonedPath);
         await openFinishedRepo(openRecorded, info, {
           verb: "Cloned",
-          noNewerOpen,
+          place,
           ownDialog: () =>
             mountedRef.current && targetRef.current === target
               ? popupRef.current

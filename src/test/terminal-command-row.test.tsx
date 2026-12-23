@@ -348,16 +348,85 @@ describe("a failed read", () => {
     expect(group()).toHaveFocus();
   });
 
-  it("keeps an earlier answer under the notice", async () => {
-    await mountWith(MANAGED);
-    read.mockRejectedValue(new Error("registry locked"));
-    await act(() => client.refetchQueries());
-    await screen.findByRole("button", { name: "Retry" });
-    expect(lines().textContent).toBe(
-      `Couldn't check the terminal command. registry locked${USAGE_LINE}${ON_PATH}`,
-    );
-    expect(buttons()).toEqual(["Retry", "Remove"]);
-  });
+  const OTHER = "C:\\other tools\\gitdesktop.exe";
+  it.each([
+    { name: "on the PATH", status: MANAGED, copy: USAGE_LINE },
+    { name: "with a warning", status: LINK_OFF_PATH, copy: USAGE_LINE },
+    {
+      name: "shadowed",
+      status: { ...MANAGED, shadowedBy: OTHER },
+      copy: USAGE_LINE,
+    },
+    {
+      name: "packaged and shadowed",
+      status: { ...PACKAGED, shadowedBy: OTHER },
+      copy: `${USAGE_LINE}Comes with your Linux package`,
+    },
+    {
+      name: "absent, shadowed and with a warning",
+      status: { ...LINK_TAKEN, shadowedBy: OTHER },
+      copy: ADD_LINE,
+    },
+    {
+      name: "unavailable",
+      status: unavailable("This is a development build."),
+      copy: "This is a development build.",
+    },
+  ])(
+    "after an answer takes back what that one found until the next one: $name",
+    async ({ status, copy }) => {
+      await mountWith(status);
+      const [text, icons, shown] = [
+        lines().textContent,
+        lines().querySelectorAll("svg").length,
+        buttons(),
+      ];
+      read.mockRejectedValue(new Error("registry locked"));
+      await act(() => client.refetchQueries());
+      await screen.findByRole("button", { name: "Retry" });
+      expect(lines().textContent).toBe(
+        `Couldn't check the terminal command. registry locked${copy}`,
+      );
+      expect(lines().querySelectorAll("svg")).toHaveLength(0);
+      expect(buttons()).toEqual(["Retry", ...shown]);
+
+      read.mockResolvedValue(status);
+      await act(() => client.refetchQueries());
+      await waitFor(() => expect(buttons()).toEqual(shown));
+      expect(lines().textContent).toBe(text);
+      expect(lines().querySelectorAll("svg")).toHaveLength(icons);
+    },
+  );
+
+  it.each([
+    {
+      label: "Remove",
+      from: MANAGED,
+      action: remove,
+      copy: ADD_LINE,
+      next: "Add to PATH",
+    },
+    {
+      label: "Add to PATH",
+      from: ABSENT,
+      action: install,
+      copy: USAGE_LINE + ON_PATH,
+      next: "Remove",
+    },
+  ])(
+    "after an answer leaves $label working, and its result ends the notice",
+    async ({ label, from, action, copy, next }) => {
+      const user = userEvent.setup();
+      await mountWith(from);
+      read.mockRejectedValue(new Error("registry locked"));
+      await act(() => client.refetchQueries());
+      await screen.findByText(/^Couldn't check the terminal command\./);
+      await user.click(screen.getByRole("button", { name: label }));
+      expect(action).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(buttons()).toEqual([next]));
+      expect(lines().textContent).toBe(copy);
+    },
+  );
 });
 
 describe("Add and Remove", () => {

@@ -520,10 +520,7 @@ pub(crate) mod platform {
     /// can't run.
     pub(crate) fn program_in(dir: &Path, name: &str) -> Option<PathBuf> {
         let program = dir.join(name);
-        program
-            .to_str()
-            .is_some_and(crate::agent::executable_by_us)
-            .then_some(program)
+        crate::agent::executable_by_us(&program).then_some(program)
     }
 
     /// Whether `link` is a symlink pointing at `program` (our ownership test, shared by
@@ -987,6 +984,25 @@ mod unix_tests {
             let status = launcher.status();
             assert!(status.on_path && !status.managed, "{path:?}");
         }
+    }
+
+    /// Linux only: macOS refuses a name that isn't UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launcher_in_a_folder_whose_name_is_not_unicode_is_found() {
+        use std::os::unix::ffi::OsStrExt;
+        let (root, mut launcher) = launcher();
+        let other = root.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        assert!(other.to_str().is_none());
+        std::fs::create_dir(&other).unwrap();
+        launcher.path = Some(other.clone().into());
+        let found = other.join("gitdesktop-mcp");
+
+        std::fs::write(&found, "").unwrap();
+        assert!(!launcher.status().on_path, "a file that can't run");
+        write_executable(&found, "");
+        let status = launcher.status();
+        assert!(status.on_path && !status.managed);
     }
 
     /// No file system takes a name this long, so looking at one fails with an error that

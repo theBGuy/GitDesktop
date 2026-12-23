@@ -5,6 +5,7 @@ import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
 } from "@testing-library/react";
@@ -14,6 +15,10 @@ import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
 import type { ExploreCloneTarget } from "@/features/explore/ExploreCloneDialog";
+import {
+  reserveRepoOpen,
+  useOpenRecordedRepo,
+} from "@/features/repository/useOpenRepoByPath";
 import type { ClonePrefill } from "@/features/welcome/CloneRepoDialog";
 import type { LaunchRequest } from "@/lib/git/api";
 import type { RepoInfo } from "@/lib/git/types";
@@ -503,6 +508,17 @@ function held<T>() {
     },
   };
 }
+/** Hands `request` over; its take answers only at the returned call. */
+async function handOffHeld(request: LaunchRequest) {
+  const gate = held<void>();
+  h.take.mockImplementationOnce(async () => {
+    await gate.promise;
+    return request;
+  });
+  h.emit?.();
+  await flush();
+  return () => gate.settle();
+}
 /** Hands over `open X`, whose validation waits for the returned call. */
 async function requestX() {
   const gate = held<void>();
@@ -569,6 +585,41 @@ async function expectHeld(button: HTMLElement, reason: string) {
 const fill = (field: HTMLElement, value: string) =>
   fireEvent.change(field, { target: { value } });
 
+it("a Clone dialog a terminal opened stays up over a repository picked after the command", async () => {
+  h.realCloneDialog = true;
+  await mountStarted();
+  await handOff({ kind: "open", path: X });
+  expect(useUiStore.getState()).toMatchObject({ view: "repo", repoPath: X });
+  const answer = await handOffHeld(CLONE);
+  const pick = reserveRepoOpen();
+  await answer();
+  const source = () =>
+    screen.getByRole("textbox", { name: "Repository URL or owner/name" });
+  expect(source()).toHaveValue(PREFILL.source);
+  fill(localPath(), "/typed");
+
+  // The tail of the routes that reserve a place at the pick.
+  const { result } = renderHook(() => useOpenRecordedRepo(), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  const stillCurrent = pick();
+  if (stillCurrent === null) throw new Error("the pick was refused");
+  await act(() =>
+    result.current({ root: "/code/picked", name: "picked" }, stillCurrent),
+  );
+  await flush();
+  expect(useUiStore.getState()).toMatchObject({
+    view: "repo",
+    repoPath: "/code/picked",
+  });
+  expect(source()).toHaveValue(PREFILL.source);
+  expect(localPath()).toHaveValue("/typed");
+  for (const shown of [toast.success, toast.info, toast.error])
+    expect(shown).not.toHaveBeenCalled();
+});
+
 describe("a terminal's open still validating", () => {
   it("is refused by a dialog opened by hand meanwhile", async () => {
     await mountStarted();
@@ -589,6 +640,22 @@ describe("a terminal's open still validating", () => {
     expect(useUiStore.getState().repoPath).toBeNull();
     expect(toast.info).not.toHaveBeenCalled();
     expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("yields to a pick made while its request was still being taken", async () => {
+    await mountStarted();
+    const answer = await handOffHeld({ kind: "open", path: X });
+    const validating = held<void>();
+    h.validating.set(X, validating.promise);
+    const pick = reserveRepoOpen();
+    await answer();
+    const pickStands = pick();
+    expect(pickStands?.(), "the newer pick").toBe(true);
+    await validating.settle();
+    expect(useUiStore.getState().repoPath).toBeNull();
+    expect(recorded(), "it had been on its way").toEqual([X]);
+    expect(pickStands?.()).toBe(true);
+    expect(toast.info).not.toHaveBeenCalled();
   });
 });
 
@@ -844,6 +911,67 @@ describe.each([
       expectOffered(toastText);
       await landX();
       expect(useUiStore.getState().repoPath).toBe(X);
+    });
+
+    it("yields to an open handed over before it finished and taken after", async () => {
+      const finish = await start();
+      await pressEscape();
+      const answer = await handOffHeld({ kind: "open", path: X });
+      const land = holdRecents();
+      await finish();
+      expect(recorded(), "on its way").toEqual([FIRST]);
+      await answer();
+      await land();
+      expect(useUiStore.getState().repoPath).toBe(X);
+      expect(toasts()).toEqual([toastText]);
+      expect(recorded()).toEqual([FIRST, X]);
+      await pressToast();
+      expect(useUiStore.getState().repoPath).toBe(FIRST);
+    });
+
+    it("gives way to an open taken once it had landed", async () => {
+      const finish = await start();
+      await pressEscape();
+      const answer = await handOffHeld({ kind: "open", path: X });
+      await finish();
+      expect(useUiStore.getState().repoPath).toBe(FIRST);
+      await answer();
+      expect(useUiStore.getState().repoPath).toBe(X);
+      expect(toasts()).toEqual(openedToasts);
+    });
+
+    it.each([
+      { when: "was on its way", opened: false },
+      { when: "had landed", opened: true },
+    ])(
+      "leaves up the Clone dialog of a request taken once it $when",
+      async ({ opened }) => {
+        h.realCloneDialog = true;
+        const finish = await start();
+        await pressEscape();
+        const answer = await handOffHeld(CLONE);
+        const land = opened ? null : holdRecents();
+        await finish();
+        await answer();
+        const source = () =>
+          screen.getByRole("textbox", { name: "Repository URL or owner/name" });
+        expect(source()).toHaveValue(PREFILL.source);
+        await land?.();
+        expect(source(), "still open").toHaveValue(PREFILL.source);
+        expect(useUiStore.getState().repoPath).toBe(opened ? FIRST : null);
+        expect(toasts()).toEqual(opened ? openedToasts : [toastText]);
+        expect(toast.info).not.toHaveBeenCalled();
+      },
+    );
+
+    it("opens past a request its own dialog refused", async () => {
+      const finish = await start();
+      await handOff({ kind: "open", path: X });
+      expectRefused();
+      await finish();
+      expect(useUiStore.getState().repoPath).toBe(FIRST);
+      expect(toasts()).toEqual(openedToasts);
+      expect(recorded()).toEqual([FIRST]);
     });
 
     it("yields to a navigation", async () => {

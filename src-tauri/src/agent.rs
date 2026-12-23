@@ -1395,15 +1395,16 @@ pub(crate) fn merged_shell_path() -> Option<String> {
 #[cfg(unix)]
 pub(crate) fn find_on_shell_path(name: &str) -> Option<PathBuf> {
     let path = merged_shell_path()?;
-    first_on_path(&path, name, executable_by_us).map(PathBuf::from)
+    first_on_path(&path, name, |file| executable_by_us(Path::new(file))).map(PathBuf::from)
 }
 
 /// Whether `path` is a regular file (symlinks followed) this process may execute.
 /// `access` checks the REAL ids, which match the effective ones in a GUI app; a mode
 /// bit test would accept a file only its owner or group can run.
 #[cfg(unix)]
-pub(crate) fn executable_by_us(path: &str) -> bool {
-    let Ok(c_path) = std::ffi::CString::new(path) else {
+pub(crate) fn executable_by_us(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
     // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
@@ -9156,7 +9157,7 @@ mod child_env_tests {
             std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         let path = format!("{}:{}", first.display(), second.display());
-        let found = first_on_path(&path, "gd-tool", executable_by_us);
+        let found = first_on_path(&path, "gd-tool", |c| executable_by_us(Path::new(c)));
         // Negative control: an any-execute-bit test would have taken the first copy.
         let by_mode_bits = first_on_path(&path, "gd-tool", |c| {
             std::fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)

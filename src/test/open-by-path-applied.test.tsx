@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { beforeEach, expect, it, vi } from "vitest";
 import {
   claimRepoOpen,
+  reserveRepoOpenOrder,
   useOpenRepoByPath,
 } from "@/features/repository/useOpenRepoByPath";
 import { track } from "@/lib/analytics";
@@ -130,38 +131,58 @@ it("reports the repository opened, only once the switch lands", async () => {
   ]);
 });
 
-it("re-points the tab on screen at a conditional claim, and still reports", async () => {
-  const plan: RetargetPlan = {
-    settled: Promise.resolve(),
-    entry: () => null,
-    land: () => false,
-  };
-  h.plan.mockReturnValue(plan);
-  useUiStore.setState({ repoPath: OTHER.root });
-  const onApplied = vi.fn();
-  const validated = deferred<RepoInfo>();
-  h.validate.mockImplementationOnce(() => validated.promise);
-  const pending = renderOpen()(
-    REPO.root,
-    "terminal",
-    claimRepoOpen(() => true),
-    { onApplied },
-  );
-  // Another folder is on screen by the time it validates.
-  useUiStore.setState({ repoPath: "C:\\elsewhere" });
-  validated.resolve(REPO);
-  await expect(pending).resolves.toBe(true);
-  expect(h.plan.mock.calls).toEqual([
-    [
-      expect.objectContaining({ path: OTHER.root }),
-      { path: REPO.root, name: REPO.name },
-      "open",
-    ],
-  ]);
-  expect(h.openRepo.mock.calls[0]?.[1]?.retarget).toBe(plan);
-  landAll();
-  expect(onApplied.mock.calls).toEqual([[REPO]]);
-});
+/** Makes `path` the folder on screen. */
+const show = (path: string) => useUiStore.setState({ repoPath: path });
+
+it.each([
+  {
+    how: "claimed at the request",
+    claim: () => {
+      show(OTHER.root);
+      return claimRepoOpen(() => true);
+    },
+  },
+  {
+    how: "reserved over another folder, claimed later",
+    claim: () => {
+      show("C:\\at the request");
+      const place = reserveRepoOpenOrder();
+      show(OTHER.root);
+      return place.claim(() => true);
+    },
+  },
+])(
+  "re-points the tab on screen at its claim, and still reports: $how",
+  async ({ claim }) => {
+    const plan: RetargetPlan = {
+      settled: Promise.resolve(),
+      entry: () => null,
+      land: () => false,
+    };
+    h.plan.mockReturnValue(plan);
+    const onApplied = vi.fn();
+    const validated = deferred<RepoInfo>();
+    h.validate.mockImplementationOnce(() => validated.promise);
+    const stillCurrent = claim();
+    if (stillCurrent === null) throw new Error("the claim was refused");
+    const pending = renderOpen()(REPO.root, "terminal", stillCurrent, {
+      onApplied,
+    });
+    show("C:\\when it validates");
+    validated.resolve(REPO);
+    await expect(pending).resolves.toBe(true);
+    expect(h.plan.mock.calls).toEqual([
+      [
+        expect.objectContaining({ path: OTHER.root }),
+        { path: REPO.root, name: REPO.name },
+        "open",
+      ],
+    ]);
+    expect(h.openRepo.mock.calls[0]?.[1]?.retarget).toBe(plan);
+    landAll();
+    expect(onApplied.mock.calls).toEqual([[REPO]]);
+  },
+);
 
 it("reports nothing for an open a newer claim retired", async () => {
   const onApplied = vi.fn();

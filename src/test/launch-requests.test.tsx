@@ -1,6 +1,6 @@
 // The landing of a terminal's launch request: when it is taken, when it lands,
 // and what refuses it.
-import { act, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { type ReactNode, StrictMode } from "react";
 import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useLaunchRequests } from "@/features/launch/useLaunchRequests";
+import { createOpenClaims } from "@/features/repository/open-claims";
 import { announceApp } from "@/lib/app-announce";
 import type { LaunchRequest } from "@/lib/git/api";
 import type { RepoInfo } from "@/lib/git/types";
@@ -27,15 +28,9 @@ const h = vi.hoisted(() => ({
   listen: vi.fn<(name: string, cb: () => void) => Promise<() => void>>(),
   unlisten: vi.fn(),
   openByPath: vi.fn<OpenByPath>(),
-  /** Whether a claim still holds, apart from the condition added to it. */
-  claimHolds: true,
-  claim: vi.fn(
-    (mayLand: () => boolean = () => true) =>
-      () =>
-        h.claimHolds && mayLand(),
-  ),
-  /** Opens claimed and navigations made so far, which the watermarks compare. */
-  opens: 0,
+  /** Called as a request claims its place. */
+  claim: vi.fn(),
+  /** Navigations made so far: the epoch the claims compare. */
   moves: 0,
   onClone: vi.fn(),
   emit: undefined as (() => void) | undefined,
@@ -48,16 +43,20 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 vi.mock("@tauri-apps/api/event", () => ({
   listen: (name: string, cb: () => void) => h.listen(name, cb),
 }));
+/** The order the app's opens share. */
+const claims = createOpenClaims(() => h.moves);
 vi.mock("@/features/repository/useOpenRepoByPath", () => ({
   useOpenRepoByPath: () => h.openByPath,
-  claimRepoOpen: h.claim,
-  repoOpenOrderWatermark: () => {
-    const seen = h.opens;
-    return () => h.opens === seen;
-  },
-  repoOpenWatermark: () => {
-    const seen = [h.opens, h.moves];
-    return () => h.opens === seen[0] && h.moves === seen[1];
+  reserveRepoOpenOrder: () => {
+    const place = claims.reserveOrder();
+    return {
+      ...place,
+      claim: (mayLand: () => boolean = () => true) => {
+        h.claim();
+        const claimed = place.claim();
+        return claimed && (() => claimed() && mayLand());
+      },
+    };
   },
 }));
 vi.mock("@/lib/app-announce", async (importOriginal) => ({
@@ -130,8 +129,6 @@ beforeEach(() => {
   });
   h.openByPath.mockReset().mockResolvedValue(true);
   h.claim.mockClear();
-  h.claimHolds = true;
-  h.opens = 0;
   h.moves = 0;
   h.onClone.mockReset();
   vi.mocked(announceApp).mockClear();
@@ -482,7 +479,7 @@ describe("a request that had to wait", () => {
     h.moves += 1;
   };
   const openAnother = () => {
-    h.opens += 1;
+    claims.claim();
   };
 
   it.each([
@@ -706,90 +703,99 @@ describe("a request that had to wait", () => {
   );
 });
 
+const orders = <T,>(left: T[]): T[][] =>
+  left.length === 0
+    ? [[]]
+    : left.flatMap((step) =>
+        orders(left.filter((s) => s !== step)).map((rest) => [step, ...rest]),
+      );
+/** Its microtasks have all run once a macrotask does. */
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+// No dialog in the page: the one a landed clone opens would refuse the next. A run
+// ends in `cleanup`, which takes its container away too: left in the page by the
+// thousand, they slow every later run.
+const Bare = ({ ready = true }) => {
+  useLaunchRequests({ ready, onClone: h.onClone });
+  return null;
+};
+
+/** A fake of the backend's slot, whose takes answer in `deliver`, and of a
+ *  listener that registers at `register`. */
+function fakeBackend(heardAtOnce: boolean) {
+  const answers: (() => void)[] = [];
+  let slot: LaunchRequest | null = null;
+  let hear: (() => void) | undefined;
+  let register = () => undefined as void;
+  h.take.mockImplementation(() => {
+    const request = slot;
+    slot = null;
+    return new Promise((resolve) => answers.push(() => resolve(request)));
+  });
+  h.listen.mockImplementation((_name, cb) => {
+    if (heardAtOnce) hear = cb;
+    return new Promise((resolve) => {
+      register = () => {
+        hear = cb;
+        resolve(h.unlisten);
+      };
+    });
+  });
+  return {
+    handOff: (request: LaunchRequest) => {
+      slot = request;
+      hear?.();
+    },
+    register: () => register(),
+    outstanding: () => answers.length > 0,
+    deliver: async () => {
+      await settle();
+      for (let next = answers.shift(); next; next = answers.shift()) {
+        next();
+        await settle();
+      }
+    },
+  };
+}
+
 describe("every order of two hand-offs, an open of the user's and the registration", () => {
   type Step = "clone" | "open" | "user opens" | "registered";
-  const orders = (left: Step[]): Step[][] =>
-    left.length === 0
-      ? [[]]
-      : left.flatMap((step) =>
-          orders(left.filter((s) => s !== step)).map((rest) => [step, ...rest]),
-        );
-  /** Its microtasks have all run once a macrotask does. */
-  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
-  // No dialog in the page: the one a landed clone opens would refuse the next.
-  const Bare = () => {
-    useLaunchRequests({ ready: true, onClone: h.onClone });
-    return null;
-  };
 
-  /** Runs one order against a fake of the backend's slot, and answers after which
-   *  step each request landed (0 is the mount). `delivered[i]` says whether the
-   *  answers outstanding after step i arrive then or stay held; after the last
-   *  step they all arrive. */
+  /** Runs one order, and answers after which step each request landed (0 is the
+   *  mount). `delivered[i]` says whether the answers outstanding after step i
+   *  arrive then or stay held; after the last step they all arrive. */
   async function run(
     order: Step[],
     delivered: boolean[],
     heardAtOnce: boolean,
   ) {
     const landings: { kind: string; after: number }[] = [];
-    const answers: (() => void)[] = [];
-    let slot: LaunchRequest | null = null;
-    let hear: (() => void) | undefined;
-    let register = () => undefined as void;
+    const { handOff, register, deliver } = fakeBackend(heardAtOnce);
     let at = 0;
     const lands = (kind: string) => {
       landings.push({ kind, after: at });
-      h.opens += 1;
     };
-    h.take.mockImplementation(() => {
-      const request = slot;
-      slot = null;
-      return new Promise((resolve) => answers.push(() => resolve(request)));
-    });
-    h.listen.mockImplementation((_name, cb) => {
-      if (heardAtOnce) hear = cb;
-      return new Promise((resolve) => {
-        register = () => {
-          hear = cb;
-          resolve(h.unlisten);
-        };
-      });
-    });
     h.onClone.mockImplementation(() => lands("clone"));
     h.openByPath.mockImplementation(async () => {
       lands("open");
       h.moves += 1;
       return true;
     });
-    const deliver = async () => {
-      await settle();
-      for (let next = answers.shift(); next; next = answers.shift()) {
-        next();
-        await settle();
-      }
-    };
     const act: Record<Step, () => void> = {
-      clone: () => {
-        slot = clone("o/n");
-        hear?.();
-      },
-      open: () => {
-        slot = open("/r");
-        hear?.();
-      },
+      clone: () => handOff(clone("o/n")),
+      open: () => handOff(open("/r")),
       "user opens": () => {
-        h.opens += 1;
+        claims.claim();
         h.moves += 1;
       },
-      registered: () => register(),
+      registered: register,
     };
-    const view = render(<Bare />);
+    render(<Bare />);
     for (const arrive of [...delivered, true]) {
       if (at > 0) act[order[at - 1]]();
       await (arrive ? deliver() : settle());
       at += 1;
     }
-    view.unmount();
+    cleanup();
     return landings;
   }
 
@@ -836,7 +842,12 @@ describe("every order of two hand-offs, an open of the user's and the registrati
       [1, 2, 4, 8].map((bit) => (bits & bit) !== 0),
     );
     for (const heardAtOnce of [true, false])
-      for (const order of orders(["clone", "open", "user opens", "registered"]))
+      for (const order of orders<Step>([
+        "clone",
+        "open",
+        "user opens",
+        "registered",
+      ]))
         for (const delivered of deliveries) {
           // With the registration first, both listeners hear the same.
           if (!heardAtOnce && order[0] === "registered") break;
@@ -855,6 +866,151 @@ describe("every order of two hand-offs, an open of the user's and the registrati
     expect(broken.length, `failing orders, the first: ${broken[0]}`).toBe(0);
     expect(toasts()).toEqual([]);
   }, 30_000);
+});
+
+describe("every order of a hand-off, an older run's end, a pick and the registration", () => {
+  type Step =
+    "handed over" | "run ends" | "pick" | "pick claims" | "registered";
+  type Check = (() => boolean) | null;
+  const STEPS: Step[] = [
+    "handed over",
+    "run ends",
+    "pick",
+    "pick claims",
+    "registered",
+  ];
+
+  /** Runs one order; the run was started before the mount. Every switch waits for
+   *  the end, since one applied before the pick claims moves the epoch, which
+   *  drops the pick as a navigation does. `choose(i)` says whether the answers
+   *  outstanding after step i arrive then; asked only where some are. */
+  async function run(
+    kind: "open" | "clone",
+    order: Step[],
+    heardAtOnce: boolean,
+    readyAtEnd: boolean,
+    choose: (step: number) => boolean,
+  ) {
+    const { handOff, register, deliver, outstanding } =
+      fakeBackend(heardAtOnce);
+    const started = claims.reserveOrder();
+    const checks: Record<"run" | "pick" | "request", Check> = {
+      run: null,
+      pick: null,
+      request: null,
+    };
+    let landings = 0;
+    let reservation: () => Check = () => null;
+    const lands = (check: Check) => {
+      landings += 1;
+      checks.request = check;
+    };
+    h.onClone.mockImplementation(() => lands(claims.watermark()));
+    let end: (ok: boolean) => void = () => undefined;
+    h.openByPath.mockImplementation((_path, _source, stillCurrent) => {
+      lands(stillCurrent);
+      return new Promise((resolve) => {
+        end = resolve;
+      });
+    });
+    const act: Record<Step, () => void> = {
+      "handed over": () => handOff(kind === "open" ? open("/r") : clone("o/n")),
+      "run ends": () => {
+        checks.run = started.claim();
+      },
+      pick: () => {
+        reservation = claims.reserve();
+      },
+      "pick claims": () => {
+        checks.pick = reservation();
+      },
+      registered: register,
+    };
+    const view = render(<Bare ready={!readyAtEnd} />);
+    for (let at = 0; at <= order.length; at++) {
+      if (at > 0) act[order[at - 1]]();
+      await settle();
+      if (at < order.length && outstanding() && choose(at)) await deliver();
+    }
+    if (readyAtEnd) view.rerender(<Bare />);
+    await deliver();
+    const standing = (["run", "pick", "request"] as const).filter((who) =>
+      checks[who]?.(),
+    );
+    end(false);
+    cleanup();
+    return { standing, landings };
+  }
+
+  /** Every way of delivering one order's answers, each tried once: a choice is
+   *  replayed from the front, and the last one not yet turned is turned. */
+  async function everyDelivery(
+    once: (choose: (step: number) => boolean) => Promise<void>,
+  ) {
+    const chosen: boolean[] = [];
+    do {
+      let asked = 0;
+      await once(() => {
+        if (asked === chosen.length) chosen.push(true);
+        asked += 1;
+        return chosen[asked - 1];
+      });
+      while (chosen.length > 0 && !chosen[chosen.length - 1]) chosen.pop();
+      if (chosen.length > 0) chosen[chosen.length - 1] = false;
+    } while (chosen.length > 0);
+  }
+
+  it.each([
+    { app: "a ready app", readyAtEnd: false },
+    { app: "an app that becomes ready at the end", readyAtEnd: true },
+  ])(
+    "in $app, the latest of the three is the one that stands",
+    async ({ readyAtEnd }) => {
+      const broken: string[] = [];
+      let ran = 0;
+      const valid = orders(STEPS).filter(
+        (o) => o.indexOf("pick") < o.indexOf("pick claims"),
+      );
+      expect(valid).toHaveLength(60);
+      for (const kind of ["open", "clone"] as const)
+        for (const heardAtOnce of [true, false])
+          for (const order of valid) {
+            // With the registration first, both listeners hear the same.
+            if (!heardAtOnce && order[0] === "registered") continue;
+            const when = (step: Step) => order.indexOf(step);
+            // One nobody heard gets its place at the registration.
+            const handedOver = heardAtOnce
+              ? when("handed over")
+              : Math.max(when("handed over"), when("registered"));
+            const latest = when("pick") > handedOver ? "pick" : "request";
+            await everyDelivery(async (choose) => {
+              const arrivals: number[] = [];
+              const { standing, landings } = await run(
+                kind,
+                order,
+                heardAtOnce,
+                readyAtEnd,
+                (step) => {
+                  const arrive = choose(step);
+                  if (arrive) arrivals.push(step);
+                  return arrive;
+                },
+              );
+              ran += 1;
+              if (standing.join() !== latest || landings > 1)
+                broken.push(
+                  `${kind}: mount, ${order.join(", ")}; answers after steps ${arrivals.join()}; listener ${heardAtOnce ? "hears before it is registered" : "hears once registered"}: [${standing}] stands, not ${latest}, after ${landings} landing(s)`,
+                );
+            });
+          }
+      expect(ran, "both kinds, every delivery of 60 orders and of 48").toBe(
+        2808,
+      );
+      expect(broken.length, `failing orders, the first: ${broken[0]}`).toBe(0);
+      expect(toasts()).toEqual([]);
+    },
+    30_000,
+  );
 });
 
 describe("landing a request", () => {
@@ -876,13 +1032,13 @@ describe("landing a request", () => {
   });
 
   it.each([
-    { claimHolds: true, dialog: true, lands: false, shown: [[REFUSAL]] },
-    { claimHolds: true, dialog: false, lands: true, shown: [] },
-    // Retired by a newer open or a navigation: silent, dialog or not.
-    { claimHolds: false, dialog: true, lands: false, shown: [] },
+    { retired: false, dialog: true, lands: false, shown: [[REFUSAL]] },
+    { retired: false, dialog: false, lands: true, shown: [] },
+    // Retired by a newer open: silent, dialog or not.
+    { retired: true, dialog: true, lands: false, shown: [] },
   ])(
-    "at the switch: claim holds $claimHolds, dialog open $dialog",
-    async ({ claimHolds, dialog, lands, shown }) => {
+    "at the switch: retired $retired, dialog open $dialog",
+    async ({ retired, dialog, lands, shown }) => {
       const switching = deferred<void>();
       const landed = vi.fn();
       h.openByPath.mockImplementationOnce(async (_path, _source, current) => {
@@ -896,7 +1052,7 @@ describe("landing a request", () => {
       await flush();
       expect(h.claim, "claimed at the request").toHaveBeenCalledTimes(1);
       view.rerender(<Host dialog={dialog} />);
-      h.claimHolds = claimHolds;
+      if (retired) claims.claim();
       switching.resolve();
       await flush();
       expect(landed.mock.calls).toEqual([[lands]]);

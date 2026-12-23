@@ -274,6 +274,89 @@ describe("GitDesktopAsServer command-line launcher", () => {
     ).toBeNull();
   });
 
+  it.each([
+    { managed: true, line: "gitdesktop-mcp is on your PATH" },
+    {
+      managed: false,
+      line: "gitdesktop-mcp is on your PATH — added outside GitDesktop",
+    },
+  ])(
+    "takes back what an earlier check found while the last one failed: managed $managed",
+    async ({ managed, line }) => {
+      const warning = "The launcher lost track of GitDesktop.";
+      const status = {
+        onPath: true,
+        managed,
+        target: "C:/launcher",
+        warning,
+        note: null,
+      };
+      vi.mocked(pathLauncherStatus)
+        .mockResolvedValueOnce(status)
+        .mockRejectedValueOnce(new Error("registry locked"))
+        .mockResolvedValueOnce(status);
+      const client = await openDisclosure(userEvent.setup());
+      const readAgain = () =>
+        act(() =>
+          client.refetchQueries({ queryKey: ["path-launcher-status"] }),
+        );
+      const buttons = () =>
+        screen
+          .queryAllByRole("button", { name: /^(Remove|Add to PATH)$/ })
+          .map((button) => button.textContent);
+      const expectButtons = () =>
+        expect(buttons()).toEqual(managed ? ["Remove"] : []);
+      const failure = "Couldn't check the command-line launcher.";
+      await screen.findByText(line);
+      expect(screen.getByText(warning)).toBeTruthy();
+      expectButtons();
+
+      await readAgain();
+      await screen.findByText(`${failure} registry locked`);
+      expect(screen.queryByText(line)).toBeNull();
+      expect(screen.queryByText(warning)).toBeNull();
+      expect(screen.queryByText(/runnable from any terminal/)).toBeNull();
+      expectButtons();
+
+      await readAgain();
+      await screen.findByText(line);
+      expect(screen.getByText(warning)).toBeTruthy();
+      expect(screen.queryByText(new RegExp(`^${failure}`))).toBeNull();
+      expectButtons();
+    },
+  );
+
+  it("leaves Remove working while the last check failed, and its result ends the notice", async () => {
+    const status = (installed: boolean) => ({
+      onPath: installed,
+      managed: installed,
+      target: "C:/launcher",
+      warning: null,
+      note: null,
+    });
+    vi.mocked(pathLauncherStatus)
+      .mockResolvedValueOnce(status(true))
+      .mockRejectedValueOnce(new Error("registry locked"));
+    vi.mocked(pathLauncherRemove)
+      .mockClear()
+      .mockResolvedValueOnce(status(false));
+    const user = userEvent.setup();
+    const client = await openDisclosure(user);
+    await screen.findByText("gitdesktop-mcp is on your PATH");
+    await act(() =>
+      client.refetchQueries({ queryKey: ["path-launcher-status"] }),
+    );
+    const failure = /^Couldn't check the command-line launcher\./;
+    await screen.findByText(failure);
+
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+    expect(pathLauncherRemove).toHaveBeenCalledTimes(1);
+    await screen.findByRole("button", { name: "Add to PATH" });
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+    expect(screen.getByText(/runnable from any terminal/)).toBeTruthy();
+    expect(screen.queryByText(failure)).toBeNull();
+  });
+
   it("keeps the removed state when an older status read answers late", async () => {
     const status = (installed: boolean) => ({
       onPath: installed,

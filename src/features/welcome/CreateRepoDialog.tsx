@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/dialog";
 import {
   openFinishedRepo,
-  repoOpenOrderWatermark,
+  reserveRepoOpenOrder,
   useOpenRecordedRepo,
 } from "@/features/repository/useOpenRepoByPath";
 import { required, useAppForm } from "@/lib/form";
@@ -64,7 +64,7 @@ export function CreateRepoDialog({
   const form = useAppForm({
     defaultValues: DEFAULTS,
     onSubmit: async ({ value }) => {
-      const noNewerOpen = repoOpenOrderWatermark();
+      const place = reserveRepoOpenOrder();
       const run = createHold.begin();
       try {
         const root = await createRepo({
@@ -79,7 +79,7 @@ export function CreateRepoDialog({
         const info = await validateRepo(root);
         const opened = await openFinishedRepo(openRecorded, info, {
           verb: "Created",
-          noNewerOpen,
+          place,
           ownDialog: () =>
             openRef.current && createHold.holds(run.gen)
               ? popupRef.current

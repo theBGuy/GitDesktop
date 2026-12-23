@@ -255,9 +255,10 @@ mod platform {
     }
 
     /// The command's folder, below `folder` or else `local_data`, and where its PATH entry
-    /// goes. Every file in that folder is ours to replace or delete, so it is always one only
-    /// GitDesktop makes, never the parent itself. `identifier` is the running app's, so a
-    /// build with its own never writes the installed app's folder.
+    /// goes. The path is the app's own, wherever the user makes it lead: the app replaces only
+    /// the files it names there, and deletes only those and leftovers with a name its own
+    /// writers make. `identifier` is the running app's, so a build with its own never writes
+    /// the installed app's folder.
     pub(super) fn command_place(
         folder: Option<PathBuf>,
         local_data: Option<PathBuf>,
@@ -416,9 +417,9 @@ mod platform {
                     others.collect::<Vec<_>>().join(";")
                 })?;
                 // Without its PATH entry the command is gone; a file still in use stays.
-                let launcher = self.launcher();
-                sweep_strays(&self.dir);
-                for file in [&launcher, &marker_path(&launcher), &self.record()] {
+                let (launcher, record) = (self.launcher(), self.record());
+                sweep_strays(&launcher, &[&record]);
+                for file in [&launcher, &marker_path(&launcher), &record] {
                     let _ = std::fs::remove_file(file);
                 }
                 let _ = std::fs::remove_dir(&self.dir);
@@ -979,6 +980,41 @@ mod windows_tests {
         fn launcher_body(&self) -> String {
             std::fs::read_to_string(self.setup.launcher()).unwrap()
         }
+
+        /// Leaves what a crash of ours would beside `file`.
+        fn leftover(&self, file: &Path, suffix: &str) -> PathBuf {
+            let name = file.file_name().unwrap().to_str().unwrap();
+            let left = self.setup.dir.join(crate::fsops::temp_name(name, suffix));
+            std::fs::write(&left, "ours").unwrap();
+            left
+        }
+
+        /// Runs `check` after an install, a refresh that rewrites every file, and a remove.
+        /// The last two also take our own leftovers.
+        fn install_refresh_and_remove(&mut self, check: impl Fn()) {
+            self.setup.install().unwrap();
+            check();
+            std::fs::write(self.setup.source(), "launcher two").unwrap();
+            self.setup.version = "2.0.0".into();
+            self.write_record("");
+            let launcher = self.setup.launcher();
+            let moved_aside = self.leftover(&launcher, "old");
+            self.setup.refresh();
+            assert!(!moved_aside.exists(), "a refresh takes it");
+            assert_eq!(self.launcher_body(), "launcher two");
+            assert_eq!(self.record(), text(&self.setup.app));
+            check();
+            let leftovers = [
+                self.leftover(&launcher, "old"),
+                self.leftover(&marker_path(&launcher), "tmp"),
+                self.leftover(Path::new(RECORD_FILE), "tmp"),
+            ];
+            self.setup.remove().unwrap();
+            for file in &leftovers {
+                assert!(!file.exists(), "left behind: {}", file.display());
+            }
+            check();
+        }
     }
 
     fn text(path: impl AsRef<Path>) -> String {
@@ -1126,24 +1162,41 @@ mod windows_tests {
             ".gitdesktop-app.txt.backup.tmp".into(),
         ]
         .map(|name| parent.join(name));
+        write_theirs(&theirs);
+        p.install_refresh_and_remove(|| all_theirs(&theirs));
+        assert!(!p.setup.dir.exists());
+    }
+
+    #[test]
+    fn another_programs_files_in_the_commands_own_folder_stay() {
+        let mut p = place(r"Software\GitDesktopTest\TerminalSharedFolder");
+        std::fs::create_dir(&p.setup.dir).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let theirs = [
+            "notes.txt".to_owned(),
+            format!(".gitdesktop-notes.42.{id}.old"),
+            format!(".gitdesktop-app.txt.42.{id}.old"),
+            ".gitdesktop-app.txt.backup.tmp".into(),
+            ".gitdesktop.exe.backup.old".into(),
+        ]
+        .map(|name| p.setup.dir.join(name));
+        write_theirs(&theirs);
+        p.install_refresh_and_remove(|| all_theirs(&theirs));
+        let left = std::fs::read_dir(&p.setup.dir).unwrap().count();
+        assert_eq!(left, theirs.len(), "only their files are left");
+    }
+
+    fn write_theirs(files: &[PathBuf]) {
         let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        for file in &theirs {
+        for file in files {
             std::fs::write(file, "theirs").unwrap();
             let opened = std::fs::OpenOptions::new().write(true).open(file).unwrap();
             opened.set_modified(long_ago).unwrap();
         }
+    }
 
-        p.setup.install().unwrap();
-        std::fs::write(p.setup.source(), "launcher two").unwrap();
-        p.setup.version = "2.0.0".into();
-        p.write_record("");
-        p.setup.refresh();
-        assert_eq!(p.launcher_body(), "launcher two");
-        assert_eq!(p.record(), text(&p.setup.app));
-        p.setup.remove().unwrap();
-        assert!(!p.setup.dir.exists());
-
-        for file in &theirs {
+    fn all_theirs(files: &[PathBuf]) {
+        for file in files {
             let body = std::fs::read_to_string(file);
             assert_eq!(body.ok().as_deref(), Some("theirs"), "{}", file.display());
         }

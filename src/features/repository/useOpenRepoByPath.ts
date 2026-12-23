@@ -66,25 +66,32 @@ const openClaims = createOpenClaims(
   () => useUiStore.getState().interactionEpoch,
 );
 
-// Each claim's departing tab, keyed by the check `claimRepoOpen` returned.
+// Each claim's departing tab, keyed by the check that claim returned.
 const claimedDepartures = new WeakMap<() => boolean, DepartureCell>();
 
-/** Claims an open at its REQUEST; the check fails once a newer open or any
- *  navigation arrives. It also captures the departing tab's cell then, so a
- *  re-point is judged against the tab on screen at the request. `mayLand` adds a
- *  condition the check also reads, only while the claim itself still holds. */
-export const claimRepoOpen = (mayLand?: () => boolean): (() => boolean) => {
-  const claimed = openClaims.claim();
+/** The check an open made just now holds: `claimed` plus `mayLand`, with the
+ *  departing tab captured beside it. */
+function withDeparture(
+  claimed: () => boolean,
+  mayLand?: () => boolean,
+): () => boolean {
   const stillCurrent = mayLand ? () => claimed() && mayLand() : claimed;
   claimedDepartures.set(
     stillCurrent,
     captureDeparture(useUiStore.getState().repoPath),
   );
   return stillCurrent;
-};
+}
 
-/** The departure `claimRepoOpen` captured for `stillCurrent`; a check it did
- *  not make (a reservation's) captures here instead. */
+/** Claims an open at its REQUEST; the check fails once a newer open or any
+ *  navigation arrives. It also captures the departing tab's cell then, so a
+ *  re-point is judged against the tab on screen at the request. `mayLand` adds a
+ *  condition the check also reads, only while the claim itself still holds. */
+export const claimRepoOpen = (mayLand?: () => boolean): (() => boolean) =>
+  withDeparture(openClaims.claim(), mayLand);
+
+/** The departure captured at `stillCurrent`'s claim; a check that captured none
+ *  (one from {@link reserveRepoOpen}) captures here instead. */
 function departureOf(stillCurrent: () => boolean): DepartureCell {
   return (
     claimedDepartures.get(stillCurrent) ??
@@ -96,10 +103,6 @@ function departureOf(stillCurrent: () => boolean): DepartureCell {
  *  open or any navigation arrives. */
 export const repoOpenWatermark = openClaims.watermark;
 
-/** Notes the latest open without claiming one; the check fails only once a newer
- *  open is claimed, whatever navigation happens meanwhile. */
-export const repoOpenOrderWatermark = openClaims.orderWatermark;
-
 /** Claims an open at its REQUEST; the check fails only once a newer open is
  *  claimed, whatever navigation happens meanwhile. */
 export const claimRepoOpenOrder = openClaims.claimOrder;
@@ -107,6 +110,22 @@ export const claimRepoOpenOrder = openClaims.claimOrder;
 /** Takes an open's place at its REQUEST without claiming it; calling the result
  *  claims that place, or returns null once a newer open or any navigation came. */
 export const reserveRepoOpen = openClaims.reserve;
+
+/** Takes an open's place at its REQUEST, for one that lands after a wait no
+ *  navigation may cancel. `claim` returns null once a newer open is claimed, else
+ *  a check like {@link claimRepoOpen}'s for that place: the departing tab and the
+ *  navigations it answers to are those of the claim, not of the request. */
+export const reserveRepoOpenOrder = () => {
+  const place = openClaims.reserveOrder();
+  return {
+    ...place,
+    claim: (mayLand?: () => boolean): (() => boolean) | null => {
+      const claimed = place.claim();
+      return claimed && withDeparture(claimed, mayLand);
+    },
+  };
+};
+export type RepoOpenPlace = ReturnType<typeof reserveRepoOpenOrder>;
 
 // The store's cross-repo landings hold on this (src/lib can't import it). Below
 // `openClaims`, which it closes over; the module-level client is the app's. It
@@ -144,9 +163,9 @@ registerRepoShellWarmup((root) => {
  * whose pre-open await may end in something other than an open (BranchSwitcher's
  * worktree lookups) takes {@link repoOpenWatermark} and yields to a newer open
  * instead. Clone, create, and Explore's clone open their own result through
- * {@link openFinishedRepo}: they note the open order at the press and claim at
- * their completion, unless a newer open was requested in between or another
- * dialog is open; either one stops the switch until it is requested.
+ * {@link openFinishedRepo}: they reserve their place at the press and claim it at
+ * their completion, unless a newer open was claimed in between or another dialog
+ * is open; either one stops the switch until it is requested.
  */
 export function useOpenRecordedRepo() {
   const openRepo = useUiStore((s) => s.openRepo);
@@ -198,8 +217,8 @@ export function useOpenRecordedRepo() {
  * or another dialog is open: then the repository is only recorded, and a toast
  * names it and offers Open. Any open dialog but the run's own counts, one stacked
  * over that own dialog included, because the switch can close it or change the
- * repository under it. `noNewerOpen` is a {@link repoOpenOrderWatermark} taken
- * before the caller's first await; `ownDialog` answers the popup element of the
+ * repository under it. `place` is a {@link reserveRepoOpenOrder} taken before the
+ * caller's first await; `ownDialog` answers the popup element of the
  * dialog this run was started from while the run still owns it, else null. The
  * dialog check runs again when the switch is requested, since a dialog can open
  * during the recents write and the warm-up.
@@ -210,19 +229,21 @@ export async function openFinishedRepo(
   info: RepoInfo,
   {
     verb,
-    noNewerOpen,
+    place,
     ownDialog,
   }: {
     verb: "Cloned" | "Created";
-    noNewerOpen: () => boolean;
+    place: RepoOpenPlace;
     ownDialog: () => Element | null;
   },
 ): Promise<boolean> {
   const noOtherDialog = () => !anyOpenModal(ownDialog());
+  // Yielding to a dialog claims nothing: a claim would retire an older open still
+  // on its way.
+  const stillCurrent = noOtherDialog() ? place.claim(noOtherDialog) : null;
   let opened = false;
-  // Yielding claims nothing: a claim would retire the newer open.
-  if (!noNewerOpen() || !noOtherDialog()) await openRecorded(info, () => false);
-  else opened = await openRecorded(info, claimRepoOpen(noOtherDialog));
+  if (stillCurrent === null) await openRecorded(info, () => false);
+  else opened = await openRecorded(info, stillCurrent);
   if (!opened)
     toast.success(`${verb} ${info.name}.`, {
       // It ends a wait of minutes and can hold the only way back.

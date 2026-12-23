@@ -1683,6 +1683,18 @@ mod tests {
         );
     }
 
+    /// A folder for a script's output, with a name a shell would misread in its text. The
+    /// script takes it from `OUT_DIR` instead.
+    #[cfg(target_os = "linux")]
+    fn odd_folder(dir: &tempfile::TempDir) -> PathBuf {
+        let odd = dunce::canonicalize(dir.path()).unwrap().join("it's $HOME");
+        std::fs::create_dir(&odd).unwrap();
+        odd
+    }
+
+    #[cfg(target_os = "linux")]
+    const OUT_DIR: &str = "GD_TEST_OUT_DIR";
+
     /// A script stands in for the app and records what the kernel says about it.
     /// Its streams are read into a variable first: a shell can apply a command's redirect
     /// to itself while the command runs.
@@ -1690,24 +1702,21 @@ mod tests {
     #[test]
     fn a_detached_start_leaves_the_terminal_behind() {
         let dir = temp();
-        let root = dunce::canonicalize(dir.path()).unwrap();
+        let root = odd_folder(&dir);
         let home = root.join("home");
         std::fs::create_dir(&home).unwrap();
         let app = root.join("app");
         let out = |name: &str| std::fs::read(root.join(name)).unwrap();
         crate::test_exec::write_executable(
             &app,
-            &format!(
-                "#!/bin/sh\n\
-                 pwd -P > '{0}/cwd'\n\
-                 cd /proc/$$ || exit 1\n\
-                 cat cmdline > '{0}/argv'\n\
-                 cat environ > '{0}/environ'\n\
-                 cat stat > '{0}/stat'\n\
-                 fds=$(readlink fd/0 fd/1 fd/2)\n\
-                 echo \"$fds\" > '{0}/fds'\n",
-                root.display()
-            ),
+            "#!/bin/sh\n\
+             pwd -P > \"$GD_TEST_OUT_DIR/cwd\"\n\
+             cd /proc/$$ || exit 1\n\
+             cat cmdline > \"$GD_TEST_OUT_DIR/argv\"\n\
+             cat environ > \"$GD_TEST_OUT_DIR/environ\"\n\
+             cat stat > \"$GD_TEST_OUT_DIR/stat\"\n\
+             fds=$(readlink fd/0 fd/1 fd/2)\n\
+             echo \"$fds\" > \"$GD_TEST_OUT_DIR/fds\"\n",
         );
         let resolved = Resolved::Clone {
             source: "a b & %PATH% $HOME 'q'".into(),
@@ -1720,7 +1729,7 @@ mod tests {
                 .any(|(key, value)| key == "PWD" && value.is_none()),
             "PWD is dropped"
         );
-        let mut child = cmd.spawn().unwrap();
+        let mut child = cmd.env(OUT_DIR, &root).spawn().unwrap();
         let pid = child.id();
         assert!(child.wait().unwrap().success());
 
@@ -1751,7 +1760,7 @@ mod tests {
     fn a_detached_start_takes_none_of_the_terminals_open_files() {
         use std::os::fd::AsRawFd;
         let dir = temp();
-        let root = dir.path();
+        let root = odd_folder(&dir);
         let lock = std::fs::File::create(root.join("held-lock")).unwrap();
         // A copy that every child inherits, as a shell's `exec 9>lock` makes one.
         // SAFETY: duplicates a descriptor this test owns; closed below.
@@ -1760,13 +1769,10 @@ mod tests {
         let app = root.join("app");
         crate::test_exec::write_executable(
             &app,
-            &format!(
-                "#!/bin/sh\nls -l /proc/$$/fd > '{}'/\"$1\"\n",
-                root.display()
-            ),
+            "#!/bin/sh\nls -l /proc/$$/fd > \"$GD_TEST_OUT_DIR/$1\"\n",
         );
         let takes_it = |mut cmd: std::process::Command, name: &str| {
-            cmd.status().unwrap();
+            cmd.env(OUT_DIR, &root).status().unwrap();
             let open = std::fs::read_to_string(root.join(name)).unwrap();
             assert!(open.contains("-> "), "lists its files: {open}");
             open.contains("held-lock")
@@ -1774,12 +1780,26 @@ mod tests {
         let mut plain = std::process::Command::new(&app);
         plain.arg("plain");
         assert!(takes_it(plain, "plain"), "an ordinary start inherits it");
-        let detached = detached_command(&app, args(&["detached"]), root);
-        assert!(!takes_it(detached, "detached"), "a detached one doesn't");
+        // A kernel before 5.11, or a sandbox's filter, can't mark the files; then they stay.
+        // SAFETY: marks a range that holds no open file, so it changes nothing.
+        let marks = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                libc::c_uint::MAX,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        } == 0;
+        let detached = detached_command(&app, args(&["detached"]), &root);
+        assert_eq!(
+            takes_it(detached, "detached"),
+            !marks,
+            "a detached one leaves it behind where the kernel marks files: {marks}"
+        );
         // SAFETY: the copy made above, closed once.
         unsafe { libc::close(held) };
 
-        let missing = detached_command(&root.join("none"), Vec::new(), root).spawn();
+        let missing = detached_command(&root.join("none"), Vec::new(), &root).spawn();
         assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 }

@@ -83,9 +83,22 @@ const USAGE = (
   </Muted>
 );
 
+function InstalledLine({ onPath, shadowedBy, warning }: TerminalCommandStatus) {
+  if (onPath !== true || shadowedBy !== null || warning !== null)
+    return <Muted>The gitdesktop command is installed</Muted>;
+  return (
+    <p className="flex items-center gap-1.5 text-xs text-success">
+      <CheckIcon className="shrink-0" />
+      <span>gitdesktop is on your PATH</span>
+    </p>
+  );
+}
+
+/** What each state says. `current` is false once a later check failed: what this
+ *  status found may no longer hold then, so only what doesn't rest on it stays. */
 const STATE_COPY: Record<
   TerminalCommandStatus["state"],
-  (status: TerminalCommandStatus) => ReactNode
+  (status: TerminalCommandStatus, current: boolean) => ReactNode
 > = {
   absent: () => (
     <Muted>
@@ -94,17 +107,10 @@ const STATE_COPY: Record<
       an address opens the Clone dialog filled in.
     </Muted>
   ),
-  managed: ({ onPath, shadowedBy, warning }) => (
+  managed: (status, current) => (
     <>
       {USAGE}
-      {onPath === true && shadowedBy === null && warning === null ? (
-        <p className="flex items-center gap-1.5 text-xs text-success">
-          <CheckIcon className="shrink-0" />
-          <span>gitdesktop is on your PATH</span>
-        </p>
-      ) : (
-        <Muted>The gitdesktop command is installed</Muted>
-      )}
+      {current ? <InstalledLine {...status} /> : null}
     </>
   ),
   packaged: () => (
@@ -309,8 +315,8 @@ export function TerminalCommandRow() {
           ) : null}
           {status ? (
             <>
-              {STATE_COPY[status.state](status)}
-              {status.shadowedBy !== null ? (
+              {STATE_COPY[status.state](status, !isError)}
+              {!isError && status.shadowedBy !== null ? (
                 <div className="space-y-1 text-xs text-warning">
                   <p className="flex items-center gap-1">
                     <WarningCircleIcon className="size-3.5 shrink-0" />
@@ -319,7 +325,9 @@ export function TerminalCommandRow() {
                   <PathText path={status.shadowedBy} className="font-mono" />
                 </div>
               ) : null}
-              {status.warning !== null && status.state !== "unavailable" ? (
+              {!isError &&
+              status.warning !== null &&
+              status.state !== "unavailable" ? (
                 <p className="flex items-start gap-1 text-xs text-warning">
                   {/* mt-px centres it on the first line; the text may wrap. */}
                   <WarningCircleIcon className="mt-px size-3.5 shrink-0" />

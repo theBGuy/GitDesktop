@@ -189,7 +189,7 @@ function claimProblems(name, text) {
       );
     // The other claim routes, and an alias the count above can't see.
     for (const m of masked.matchAll(
-      /(?<![\w$.])(reserveRepoOpen|claimRepoOpenOrder|claimWarmRepoShell)\s*\(/g,
+      /(?<![\w$.])(reserveRepoOpen|reserveRepoOpenOrder|claimRepoOpenOrder|claimWarmRepoShell)\s*\(/g,
     ))
       problems.push(`${site.file} takes another claim through ${m[1]}`);
     if (/(?<![\w$.])claimRepoOpen\s+as(?![\w$])/.test(masked))
@@ -893,6 +893,10 @@ const MUTANTS = {
     "a second claim in the file, through reserveRepoOpen": once(
       "    const gen = bumpBoardOpenGen();\n",
       "    const gen = bumpBoardOpenGen();\n    reserveRepoOpen();\n",
+    ),
+    "a second claim in the file, through reserveRepoOpenOrder": once(
+      "    const gen = bumpBoardOpenGen();\n",
+      "    const gen = bumpBoardOpenGen();\n    reserveRepoOpenOrder().claim();\n",
     ),
     "a second claim in the file, through claimRepoOpenOrder": once(
       "    const gen = bumpBoardOpenGen();\n",

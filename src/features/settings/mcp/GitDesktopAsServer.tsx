@@ -762,23 +762,24 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
                 {presentError(launcherStatusError).summary}
               </p>
             )}
-            {!launcherLoading &&
-              (launcher?.onPath ? (
-                <p className="flex items-center gap-1.5 text-xs text-success">
-                  <CheckIcon className="shrink-0" />
-                  <span>
-                    gitdesktop-mcp is on your PATH
-                    {!launcher.managed && " — added outside GitDesktop"}
-                  </span>
-                </p>
-              ) : (
-                <p className="text-xs text-muted-foreground">
-                  Make <code className="font-mono">gitdesktop-mcp</code>{" "}
-                  runnable from any terminal, so the command above works without
-                  a full path.
-                </p>
-              ))}
-            {launcher?.warning && (
+            {!launcherLoading && !launcher?.onPath && (
+              <p className="text-xs text-muted-foreground">
+                Make <code className="font-mono">gitdesktop-mcp</code> runnable
+                from any terminal, so the command above works without a full
+                path.
+              </p>
+            )}
+            {/* Once a check failed, what an earlier one found may no longer hold. */}
+            {launcherStatusError === null && launcher?.onPath && (
+              <p className="flex items-center gap-1.5 text-xs text-success">
+                <CheckIcon className="shrink-0" />
+                <span>
+                  gitdesktop-mcp is on your PATH
+                  {!launcher.managed && " — added outside GitDesktop"}
+                </span>
+              </p>
+            )}
+            {launcherStatusError === null && launcher?.warning && (
               <p className="text-xs text-warning">{launcher.warning}</p>
             )}
           </div>

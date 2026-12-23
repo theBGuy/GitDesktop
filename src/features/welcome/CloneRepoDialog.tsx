@@ -35,7 +35,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { groupByOwnerNamespace } from "@/features/explore/explore-utils";
 import {
   openFinishedRepo,
-  repoOpenOrderWatermark,
+  reserveRepoOpenOrder,
   useOpenRecordedRepo,
 } from "@/features/repository/useOpenRepoByPath";
 import { presentError } from "@/lib/error-summary";
@@ -124,7 +124,7 @@ export function CloneRepoDialog({
       const cloneUrl =
         tab === "url" ? value.url.trim() : (selected?.cloneUrl ?? "");
       if (!cloneUrl || !dest) return;
-      const noNewerOpen = repoOpenOrderWatermark();
+      const place = reserveRepoOpenOrder();
       const run = createHold.begin();
       try {
         // GitHub + URL clone via plain git (gh's credential helper covers private
@@ -151,7 +151,7 @@ export function CloneRepoDialog({
         const info = await validateRepo(clonedPath);
         await openFinishedRepo(openRecorded, info, {
           verb: "Cloned",
-          noNewerOpen,
+          place,
           ownDialog: () =>
             openRef.current && createHold.holds(run.gen)
               ? popupRef.current

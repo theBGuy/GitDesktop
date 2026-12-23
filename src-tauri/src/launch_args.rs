@@ -379,17 +379,13 @@ fn names_a_full_path(source: &str) -> bool {
         && as_git_looks(source).any(|name| is_there(path, source, &name, Path::try_exists))
 }
 
-/// Whether the clone form would make another path of `path`: it trims both of its fields.
-/// Windows itself drops plain spaces at the end of a path, and no other character the form
-/// trims, so there a path without them is still the same one. A suffix git adds to a clone
-/// source changes that: see [`needs_its_space`].
+/// Whether the clone form, which trims both of its fields, would make another path of
+/// `path`. The system settles both spellings, since Windows drops plain spaces at the end
+/// except behind `\\?\`. A suffix git adds to a clone source changes that: see
+/// [`needs_its_space`].
 fn loses_a_space(path: &str) -> bool {
-    let same = if cfg!(windows) {
-        path.trim_end_matches(' ')
-    } else {
-        path
-    };
-    as_submitted(path) != same
+    let submitted = as_submitted(path);
+    submitted != path && std::path::absolute(submitted).ok() != std::path::absolute(path).ok()
 }
 
 fn kept_by_the_form(path: String) -> Result<String, String> {
@@ -1124,6 +1120,32 @@ mod tests {
         }
     }
 
+    /// The form's trim stops at the final dot, so it takes nothing off. Whether git can
+    /// clone from such a path is git's to say.
+    #[test]
+    fn a_folder_spelled_with_a_dot_behind_its_space_reaches_the_form_as_typed() {
+        let dir = temp();
+        let (name, dot) = if cfg!(windows) {
+            ("work\u{a0}", r"\.")
+        } else {
+            ("work ", "/.")
+        };
+        let spaced = dir.path().join(name);
+        std::fs::create_dir(&spaced).unwrap();
+        let typed = format!("{}{dot}", text(&spaced));
+        let caller = text(dir.path());
+        for (source, caller) in [(&*typed, &*caller), ("o/r", &typed)] {
+            assert_eq!(
+                resolve_words(&["clone", source], Some(Path::new(caller))),
+                Ok(Resolved::Clone {
+                    source: source.to_owned(),
+                    terminal_dir: caller.to_owned(),
+                }),
+                "{source:?} from {caller:?}"
+            );
+        }
+    }
+
     /// Rust counts U+0085 as whitespace and the form's trim doesn't, so the name survives.
     #[cfg(unix)]
     #[test]
@@ -1194,6 +1216,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Behind `\\?\` Windows takes a name as it is written, so the space is part of it.
+    #[cfg(windows)]
+    #[test]
+    fn a_plain_space_in_a_verbatim_path_is_refused() {
+        let dir = temp();
+        let plain = format!(r"{}\work", text(dir.path()));
+        let verbatim = format!(r"\\?\{plain} ");
+        for folder in [&plain, &verbatim] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let made = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(made, 2, "each is a folder of its own");
+
+        assert_eq!(
+            resolve_words(&["clone", "o/r"], Some(Path::new(&verbatim))),
+            refused_for_its_space(&verbatim)
+        );
+        assert_eq!(
+            resolve_words(&["clone", &verbatim], Some(dir.path())),
+            refused_for_its_space(&verbatim)
+        );
+        // The ordinary spelling names the folder without the space.
+        let ordinary = format!("{plain} ");
+        for (source, caller) in [("o/r", ordinary.as_str()), (&ordinary, &plain)] {
+            assert_eq!(
+                resolve_words(&["clone", source], Some(Path::new(caller))),
+                Ok(Resolved::Clone {
+                    source: source.to_owned(),
+                    terminal_dir: caller.to_owned(),
+                }),
+                "{source:?} from {caller:?}"
+            );
+        }
+
+        assert!(loses_a_space(r"\\?\UNC\srv\share\work "));
+        assert!(!loses_a_space("//?/C:/work "));
+        assert!(!loses_a_space(r"\\?\C:\work"));
     }
 
     /// The space in `demo .git` isn't at the end, so Windows keeps it and the form would
