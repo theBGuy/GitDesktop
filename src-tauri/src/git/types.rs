@@ -145,7 +145,8 @@ pub struct Branch {
     pub upstream_is_remote_default: bool,
     /// The live upstream has another name, which the branch's reflog shows it was renamed
     /// from, and that upstream is not measured as the remote's default. Read by the
-    /// switcher's PR chip only; nothing decides a create from it.
+    /// switcher's PR chip and the header's pull request number; nothing decides a create
+    /// from it.
     pub renamed_from_upstream: bool,
     /// Where a push of this branch naming no remote lands (remote and branch there, both
     /// set or both None): None when refused or when the routing could not be read.

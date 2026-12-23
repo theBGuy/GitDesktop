@@ -2208,11 +2208,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (`beginRemoteWrite` returns the only settle, which counts once). At the
   settle `runRemoteWrite` drops every lens's labels list of the checkout
   (`repoLabelsKeyPrefix` in prs.ts, the prefix `repoLabelsOptions` keys under)
-  ahead of the settle invalidation, since a cached list may be the old remote's:
-  it removes an entry nothing observes (a reset would leave an idle one empty
-  with no gc timer) and resets an observed one. The labels queryFn itself fails
-  an answer whose read a write crossed (`remoteUnchangedSince` over the epoch
-  read before its call), so no old-remote answer lands during or after a write.
+  and every checkout's by-branch pull request lookups (`["repo", *, "prs"]`,
+  since linked worktrees share the remotes) ahead of the settle invalidation,
+  since a cached answer may be the old remote's: it removes an entry nothing
+  observes (a reset would leave an idle one empty with no gc timer) and resets
+  an observed one. The labels queryFn itself fails an answer whose read a write
+  crossed (`remoteUnchangedSince` over the epoch read before its call), so no
+  old-remote answer lands during or after a write.
   Created-label records and landed-merge marks (`queries/prs.ts`) keep the epoch
   of their mint and read as absent under any other; those stay value compares,
   since nothing mints them while a write runs. Every continuation that captured

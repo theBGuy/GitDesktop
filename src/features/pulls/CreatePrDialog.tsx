@@ -598,13 +598,27 @@ export function CreatePrDialog({
         );
         // The probe speaks only for duplicates it has FRESHLY seen: a submit during
         // its first fetch, or on a page cached before the PR was opened on the forge,
-        // would push a head the forge then refuses. One awaited re-check closes that
-        // window and lands in the probe's own cache, so the View offer appears with
-        // the refusal. Freezing the identity controls for the submit is what keeps
-        // the await from moving the target; the guards below are the backstop.
+        // would push a head the forge then refuses. An awaited re-check, asked again
+        // if its read is cancelled, closes that window and lands in the probe's own
+        // cache, so the View offer appears with the refusal. Freezing the identity
+        // controls for the submit is what keeps the await from moving the target;
+        // the guards below are the backstop.
         if (!probeFresh) {
+          const { dataUpdatedAt, errorUpdatedAt } = branchPrs;
           // `cancelRefetch: false` joins an in-flight fetch instead of restarting it.
-          const recheck = await branchPrs.refetch({ cancelRefetch: false });
+          let recheck = await branchPrs.refetch({ cancelRefetch: false });
+          // A cancelled read settles on nothing, or on the rows or error from
+          // before it, and nothing replaces it once a dismissal has disabled the
+          // observer. None of those is a verdict, so ask again while this submit
+          // still has its repo and head.
+          while (
+            (recheck.isPending ||
+              (recheck.dataUpdatedAt === dataUpdatedAt &&
+                recheck.errorUpdatedAt === errorUpdatedAt)) &&
+            stillHere() &&
+            form.state.values.head === value.head
+          )
+            recheck = await branchPrs.refetch({ cancelRefetch: false });
           // This await is the flow's only pre-create window, and the hosts feed
           // this dialog the store's repoPath in place: a repo switch across it
           // retargets both observers, so the verdict below would describe the new
@@ -1420,7 +1434,7 @@ export function CreatePrDialog({
   // form's native submit: Enter must submit exactly when the button would.
   // The `existingPr` arm blocks on whatever rows the probe last RESOLVED — stale
   // rows included, until their refetch clears them; a probe still awaiting its
-  // first result never holds submit, and the handler re-checks the head once
+  // first result never holds submit, and the handler re-checks the head
   // before claiming the lane when freshness has lapsed. The gate itself stays
   // zero-latency.
   // Creating the PR pushes its head, which Keep local refuses; a local pull

@@ -26,6 +26,7 @@ import {
   forgePrDiff,
   forgePrDiffAt,
   forgePrListPage,
+  forgePrsForBranch,
   forgePrView,
   forgeStatus,
   gitBranches,
@@ -44,11 +45,13 @@ import {
   usePrContentRevs,
   usePrDetails,
   usePrDiff,
+  usePrsForBranch,
 } from "@/lib/git/queries";
 import {
   type ForgeImplemented,
   type ForgeStatus,
   type PrDetails,
+  type PrInfo,
   prDiffTarget,
 } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
@@ -86,6 +89,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgePrContentRevs: vi.fn(),
   forgeStatus: vi.fn(),
   forgePrListPage: vi.fn(),
+  forgePrsForBranch: vi.fn(async () => []),
   gitRemotes: vi.fn(),
   gitFetch: vi.fn(),
   gitBranches: vi.fn(),
@@ -614,6 +618,47 @@ describe("the list's Refresh with no remote pull request open (AC-RF3)", () => {
       expect(infoToast()).not.toHaveBeenCalled();
     },
   );
+});
+
+const HOSTED = "github/github.com/o/r";
+/** The header's lookup of the checked-out branch's requests, kept observed. */
+function BranchLookup() {
+  usePrsForBranch(REPO, "feat", true, "origin", HOSTED);
+  return null;
+}
+
+it("the list's Refresh re-reads the branch lookup", async () => {
+  const { refresh } = await mountPanel({
+    selected: null,
+    extra: <BranchLookup />,
+  });
+  expect(forgePrsForBranch).toHaveBeenCalledTimes(1);
+  fireEvent.click(refresh);
+  await waitFor(() => expect(forgePrsForBranch).toHaveBeenCalledTimes(2));
+  expect(forgePrsForBranch).toHaveBeenLastCalledWith(REPO, "feat", "origin");
+});
+
+it("the list's Refresh replaces a branch lookup still on its first read, whose older answer never lands", async () => {
+  const lookupKey = ["repo", REPO, "prs", "origin", "feat", HOSTED];
+  let answerFirst: (rows: PrInfo[]) => void = () => undefined;
+  vi.mocked(forgePrsForBranch).mockReturnValueOnce(
+    new Promise((resolve) => {
+      answerFirst = resolve;
+    }),
+  );
+  const { client, refresh } = await mountPanel({
+    selected: null,
+    extra: <BranchLookup />,
+  });
+  expect(forgePrsForBranch).toHaveBeenCalledTimes(1);
+  fireEvent.click(refresh);
+  await listRefreshed();
+  await sleep(30);
+  await act(async () =>
+    answerFirst([{ ...(listRow(847) as PrInfo), headRefName: "feat" }]),
+  );
+  expect(client.getQueryData(lookupKey)).toEqual([]);
+  expect(forgePrsForBranch).toHaveBeenCalledTimes(2);
 });
 
 describe("the list's Refresh re-reads the open pull request", () => {
