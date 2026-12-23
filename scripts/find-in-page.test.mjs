@@ -1170,7 +1170,7 @@ function pinMarkdownCensus({ renderers, imports, variableImports }) {
 test("every Markdown renderer under src/ is a host, under one, or named", () => {
   const census = markdownCensus();
   pinMarkdownCensus(census);
-  assert.equal(census.renderers.length, 29, census.renderers.join("\n"));
+  assert.equal(census.renderers.length, 28, census.renderers.join("\n"));
 });
 
 test("control: an unlisted Markdown renderer or a host-less entry fails", () => {

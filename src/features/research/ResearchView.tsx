@@ -10,7 +10,6 @@ import {
 } from "@phosphor-icons/react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
-import { Markdown } from "@/components/markdown/markdown";
 import { PathText } from "@/components/path-text";
 import { SizedLabel } from "@/components/sized-label";
 import { Button } from "@/components/ui/button";
@@ -402,8 +401,8 @@ function UserMessage({
 }
 
 /** One completed earlier turn of the session: its follow-up prompt (turn 1 has
- *  none — its topic is the header) + the agent's transcript (live segments when
- *  in-memory, the saved prose after a reload). */
+ *  none — its topic is the header) + the agent's transcript, or its prose when the
+ *  turn was saved without segments. */
 function ResearchHistoryTurnView({
   turn,
   baseDir,
@@ -418,14 +417,17 @@ function ResearchHistoryTurnView({
       {turn.prompt && (
         <UserMessage text={turn.prompt} switchedTo={switchedTo} />
       )}
-      {turn.segments?.length ? (
+      {turn.segments?.length || turn.text ? (
         <AgentTranscript
-          segments={turn.segments}
+          segments={
+            turn.segments?.length
+              ? turn.segments
+              : [{ type: "text", text: turn.text }]
+          }
           baseDir={baseDir}
           fileLinks={false}
+          hideFolders
         />
-      ) : turn.text ? (
-        <Markdown>{turn.text}</Markdown>
       ) : null}
     </div>
   );
@@ -621,16 +623,17 @@ function ResearchResult({ run }: { run: ResearchRun }) {
                 <WarningIcon className="mt-0.5 size-4 shrink-0" />
                 <span>{error}</span>
               </div>
-            ) : run.segments?.length ? (
+            ) : run.segments?.length || text ? (
               <AgentTranscript
-                segments={run.segments}
+                // A run saved without segments has only its prose.
+                segments={
+                  run.segments?.length ? run.segments : [{ type: "text", text }]
+                }
                 baseDir={run.repoPath}
                 fileLinks={false}
+                hideFolders
                 streaming={generating}
               />
-            ) : text ? (
-              // Reloaded run (segments are in-memory) — render the saved report.
-              <Markdown streaming={generating}>{text}</Markdown>
             ) : (
               <p className="text-xs text-muted-foreground">Starting…</p>
             )}
