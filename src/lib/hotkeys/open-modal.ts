@@ -72,16 +72,20 @@ export const LEAVE_PROMPT_ATTR = "data-leave-prompt";
 
 /** Whether any modal dialog, sheet or drawer is open and on screen. Read from
  *  the DOM, never focus, so focus on <body> under a dialog still counts.
- *  `ignoreLeavePrompt` leaves out the {@link LEAVE_PROMPT_ATTR} one, for a check
- *  made as a move lands. */
+ *  `except` is one popup element to leave out, for a caller asking about every
+ *  dialog but its own. `ignoreLeavePrompt` leaves out the
+ *  {@link LEAVE_PROMPT_ATTR} one, for a check made as a move lands. */
 export function anyOpenModal({
+  except = null,
   ignoreLeavePrompt = false,
 }: {
+  except?: Element | null;
   ignoreLeavePrompt?: boolean;
 } = {}): boolean {
   return hasOpenModal(
     document,
     (el) =>
+      el !== except &&
       isRendered(el) &&
       !(ignoreLeavePrompt && el.hasAttribute(LEAVE_PROMPT_ATTR)),
   );

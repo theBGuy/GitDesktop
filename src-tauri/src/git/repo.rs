@@ -415,6 +415,42 @@ pub async fn path_is_dir(path: String) -> bool {
         .unwrap_or(false)
 }
 
+/// Turns a GitHub `owner/name` into its https address. A local source of that name
+/// wins, and every other text goes to git exactly as typed.
+async fn expand_clone_shorthand<F>(url: String, exists: impl Fn(String) -> F) -> String
+where
+    F: std::future::Future<Output = std::io::Result<bool>>,
+{
+    let text = url.trim();
+    let Some((owner, name)) = text.split_once('/') else {
+        return url;
+    };
+    let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    if owner.is_empty()
+        || owner.starts_with('-')
+        || !owner.bytes().all(valid)
+        || matches!(name, "" | "." | "..")
+        || !name.bytes().all(|b| valid(b) || b == b'.')
+    {
+        return url;
+    }
+
+    // Git tries these suffixes relative to its working directory. Leave unreadable
+    // paths to Git too, so a local error never turns into a network request.
+    const SUFFIXES: [&str; 3] = ["", ".git", ".bundle"];
+    for suffix in SUFFIXES {
+        // A file in the owner's place holds no repository, so it is no local source.
+        let leave_to_git = |e: std::io::Error| e.kind() != std::io::ErrorKind::NotADirectory;
+        if exists(format!("{text}{suffix}"))
+            .await
+            .unwrap_or_else(leave_to_git)
+        {
+            return url;
+        }
+    }
+    format!("https://github.com/{text}")
+}
+
 #[tauri::command]
 pub async fn clone_repo(
     url: String,
@@ -422,6 +458,10 @@ pub async fn clone_repo(
     dir_name: Option<String>,
     recurse_submodules: bool,
 ) -> AppResult<String> {
+    let url = expand_clone_shorthand(url, |path| {
+        tokio::fs::try_exists(Path::new(&parent_dir).join(path))
+    })
+    .await;
     clone_repo_core(&url, &parent_dir, dir_name, recurse_submodules, &[]).await
 }
 
@@ -447,7 +487,8 @@ pub(crate) async fn clone_repo_core(
             AppError::InvalidArgument("could not infer directory from URL".into())
         })?,
     };
-    if dir_name.starts_with('-') || dir_name.contains(['/', '\\']) {
+    // A leading dash is fine: the name goes behind `--`.
+    if dir_name.contains(['/', '\\']) {
         return Err(AppError::InvalidArgument("invalid directory name".into()));
     }
     let mut args: Vec<&str> = Vec::new();
@@ -1126,7 +1167,154 @@ mod validate_repo_tests {
 
 #[cfg(test)]
 mod clone_dir_tests {
-    use super::default_clone_dir_name;
+    use super::{clone_repo, default_clone_dir_name, expand_clone_shorthand};
+    use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+
+    #[tokio::test]
+    async fn expands_only_github_shorthand() {
+        let parent = tempfile::Builder::new()
+            .prefix("gd-clone-")
+            .tempdir()
+            .unwrap();
+        let exists = |path: String| tokio::fs::try_exists(parent.path().join(path));
+        let url = expand_clone_shorthand("owner/name".into(), exists).await;
+        assert_eq!(url, "https://github.com/owner/name");
+        assert_eq!(default_clone_dir_name(&url).as_deref(), Some("name"));
+        for source in ["owner/name.git", " _Team-1/.Repo_2-3 \t", "o/r", "o/-r"] {
+            assert_eq!(
+                expand_clone_shorthand(source.into(), exists).await,
+                format!("https://github.com/{}", source.trim())
+            );
+        }
+        for source in [
+            "https://github.com/o/r",
+            "git@github.com:o/r.git",
+            "host:o/r",
+            "C:/repo",
+            r"C:\repo",
+            "./repo",
+            "../repo",
+            "/repo",
+            "~/repo",
+            "o/r/s",
+            "o/",
+            "/r",
+            "o",
+            "",
+            "-o/r",
+            "o/.",
+            "o/..",
+            r"o\r",
+            "o/r?x",
+            "o/r#x",
+            "o/r r",
+            "o/répo",
+            "ö/r",
+            " o.r/r \t",
+        ] {
+            assert_eq!(expand_clone_shorthand(source.into(), exists).await, source);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_bundles_and_unreadable_paths_keep_the_original_source() {
+        let source = "owner/name";
+        let bundle = |path: String| std::future::ready(Ok(path == "owner/name.bundle"));
+        assert_eq!(expand_clone_shorthand(source.into(), bundle).await, source);
+        let denied = |_| std::future::ready(Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(expand_clone_shorthand(source.into(), denied).await, source);
+    }
+
+    /// Spaces around the text never hide a local source, and a file standing where
+    /// the owner's folder would be isn't one.
+    #[tokio::test]
+    async fn the_local_check_reads_the_trimmed_text_and_skips_a_file_owner() {
+        let local = |path: String| std::future::ready(Ok(path == "owner/name"));
+        assert_eq!(
+            expand_clone_shorthand(" owner/name ".into(), local).await,
+            " owner/name "
+        );
+        let file_owner = |_| std::future::ready(Err(std::io::ErrorKind::NotADirectory.into()));
+        assert_eq!(
+            expand_clone_shorthand("owner/name".into(), file_owner).await,
+            "https://github.com/owner/name"
+        );
+    }
+
+    async fn assert_local_clone(init: &[&str]) {
+        let parent = tempfile::Builder::new()
+            .prefix("gd-clone-")
+            .tempdir()
+            .unwrap();
+        let root = parent.path().to_string_lossy();
+        run_git(Some(&root), init, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        clone_repo(
+            "a--b/name".into(),
+            root.into_owned(),
+            Some("copy".into()),
+            false,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("local clone failed: {err}"));
+        assert!(parent.path().join("copy/.git").is_dir());
+    }
+
+    #[tokio::test]
+    async fn clones_a_relative_repository() {
+        assert_local_clone(&["init", "a--b/name"]).await;
+    }
+
+    #[tokio::test]
+    async fn clones_a_relative_bare_repository_without_the_git_suffix() {
+        assert_local_clone(&["init", "--bare", "a--b/name.git"]).await;
+    }
+
+    #[tokio::test]
+    async fn clones_a_repository_whose_name_starts_with_a_dash() {
+        let parent = tempfile::Builder::new()
+            .prefix("gd-clone-")
+            .tempdir()
+            .unwrap();
+        let from = parent.path().join("from").join("-r");
+        std::fs::create_dir_all(&from).unwrap();
+        let text = |path: &std::path::Path| path.to_str().unwrap().to_owned();
+        run_git(Some(&text(&from)), &["init"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        for (folder, recurse_submodules) in [("plain", false), ("recursed", true)] {
+            let to = parent.path().join(folder);
+            std::fs::create_dir(&to).unwrap();
+            let cloned = clone_repo(text(&from), text(&to), None, recurse_submodules)
+                .await
+                .unwrap();
+            assert_eq!(cloned, text(&to.join("-r")));
+            assert!(to.join("-r").join(".git").is_dir());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_that_reads_as_an_option_and_a_name_with_a_separator_are_refused() {
+        let parent = tempfile::Builder::new()
+            .prefix("gd-clone-")
+            .tempdir()
+            .unwrap();
+        let refusal = |url: &str, name: &str| {
+            let root = parent.path().to_string_lossy().into_owned();
+            let cloning = clone_repo(url.into(), root, Some(name.into()), false);
+            async move { cloning.await.unwrap_err().to_string() }
+        };
+        let address = refusal("--upload-pack=x", "copy").await;
+        assert_eq!(address, "invalid argument: invalid clone URL");
+        for name in ["-a/b", r"-a\b", "../b"] {
+            assert_eq!(
+                refusal("https://gd-none.invalid/r", name).await,
+                "invalid argument: invalid directory name",
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn default_clone_dir_name_reads_a_windows_local_path() {

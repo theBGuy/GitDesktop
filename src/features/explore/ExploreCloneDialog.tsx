@@ -1,6 +1,13 @@
 import { useSelector } from "@tanstack/react-store";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { type ComponentProps, useEffectEvent, useState } from "react";
+import {
+  type ComponentProps,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
@@ -13,7 +20,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { useOpenRecordedRepo } from "@/features/repository/useOpenRepoByPath";
+import {
+  openFinishedRepo,
+  reserveRepoOpenOrder,
+  useOpenRecordedRepo,
+} from "@/features/repository/useOpenRepoByPath";
 import { parentDir } from "@/features/welcome/clone-utils";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { useAppForm } from "@/lib/form";
@@ -25,6 +36,8 @@ import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
 } from "@/lib/use-disabled-reason";
+import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
+import { useLatestRef } from "@/lib/use-latest-ref";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 
@@ -82,6 +95,17 @@ export function ExploreCloneDialog({
 }) {
   const openRecorded = useOpenRecordedRepo();
   const settings = useSettings();
+  const popupRef = useRef<HTMLDivElement>(null);
+  const targetRef = useLatestRef(target);
+  // `targetRef` is written in render, so it still names the target after the
+  // screen unmounts with this dialog open, when no dialog is up.
+  const mountedRef = useRef(false);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const isReview = review !== undefined;
   const cloning = review?.cloning === true;
 
@@ -100,6 +124,8 @@ export function ExploreCloneDialog({
         }
         return;
       }
+      const place = reserveRepoOpenOrder();
+      const run = createHold.begin();
       try {
         const clonedPath = await forgeClone(
           target.provider,
@@ -109,15 +135,28 @@ export function ExploreCloneDialog({
           value.recurseSubmodules,
         );
         const info = await validateRepo(clonedPath);
-        // Closes even when a newer navigation superseded the switch: the clone
-        // landed either way.
-        await openRecorded(info);
-        onOpenChange(false);
+        await openFinishedRepo(openRecorded, info, {
+          verb: "Cloned",
+          place,
+          ownDialog: () =>
+            mountedRef.current && targetRef.current === target
+              ? popupRef.current
+              : null,
+        });
+        // Closes even when a newer request superseded the switch: the clone
+        // landed either way. A dialog opened since for another target stays.
+        if (targetRef.current === target) onOpenChange(false);
       } catch (e) {
         toastError(e);
+      } finally {
+        run.end();
       }
     },
   });
+  /** Which opening the form serves and whether its own clone runs: a close
+   *  during a clone and a reopen put another one behind the same form. A review
+   *  clone is its caller's run, so only form-core's flag shows for it here. */
+  const createHold = useDraftCreateHold(form);
 
   // Default the destination near the user's other repos each time it opens.
   const defaultPath = useEffectEvent(() => {
@@ -125,6 +164,7 @@ export function ExploreCloneDialog({
     return recent ? parentDir(recent) : "";
   });
   const seedOnOpen = useEffectEvent(() => {
+    createHold.nextDraft();
     form.reset(
       { destination: defaultPath(), recurseSubmodules: false },
       { keepDefaultValues: true },
@@ -140,7 +180,7 @@ export function ExploreCloneDialog({
   useSeedOnOpen(open, seedOnOpen);
 
   const values = useSelector(form.store, (s) => s.values);
-  const isSubmitting = useSelector(form.store, (s) => s.isSubmitting);
+  const running = createHold.running;
 
   async function pickDestination() {
     const path = await openDialog({ directory: true, title: "Local path" });
@@ -148,12 +188,23 @@ export function ExploreCloneDialog({
   }
 
   const canClone = values.destination.trim().length > 0;
+  const plainRunReason =
+    running && !isReview ? "Cloning the repository…" : undefined;
   const { blockedReason, reasonId, wrapperTitle, describedBy } =
     useDisabledReason({
-      disabled: !canClone || cloning,
-      reason: cloning
-        ? CLONE_RUNNING_REASON
-        : "Choose a local path to clone into",
+      disabled: !canClone || cloning || running,
+      reason: (() => {
+        switch (true) {
+          case cloning:
+            return CLONE_RUNNING_REASON;
+          case plainRunReason !== undefined:
+            return plainRunReason;
+          case !canClone:
+            return "Choose a local path to clone into";
+          default:
+            return undefined;
+        }
+      })(),
     });
   const submodulesHold = useDisabledReason({
     disabled: cloning,
@@ -162,11 +213,18 @@ export function ExploreCloneDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg" finalFocus={finalFocus}>
+      <DialogContent
+        ref={popupRef}
+        className="sm:max-w-lg"
+        finalFocus={finalFocus}
+      >
         <form
           className="min-w-0 space-y-4"
+          onKeyDown={ignoreHeldEnter}
           onSubmit={(e) => {
             e.preventDefault();
+            // Form-core doesn't refuse a submit while one runs.
+            if (createHold.isRunning()) return;
             form.handleSubmit();
           }}
         >
@@ -308,20 +366,22 @@ export function ExploreCloneDialog({
             )}
             {/* While a review clone runs this only dismisses: the clone carries
                 on and reports through a toast. */}
-            <Button
+            <DisabledReasonButton
               type="button"
               variant="outline"
+              wrapperClassName="max-sm:flex-col"
               onClick={() => onOpenChange(false)}
-              disabled={!review && isSubmitting}
+              disabled={plainRunReason !== undefined}
+              reason={plainRunReason}
               // Apart from the dialog's X, which is also named "Close".
               aria-label={cloning ? "Close, the clone continues" : undefined}
             >
               {cloning ? "Close" : "Cancel"}
-            </Button>
+            </DisabledReasonButton>
             <form.AppForm>
               <span
                 className={cn(
-                  "inline-flex",
+                  "inline-flex max-sm:flex-col",
                   blockedReason && "cursor-not-allowed",
                 )}
                 title={wrapperTitle}
@@ -332,8 +392,8 @@ export function ExploreCloneDialog({
                     too, which holds the button before `cloning` turns true. */}
                 <form.SubmitButton
                   focusableWhenDisabled={isReview || !!blockedReason}
-                  disabled={!canClone || cloning}
-                  pending={cloning}
+                  disabled={!canClone || cloning || running}
+                  pending={cloning || running}
                   aria-describedby={describedBy}
                   className={ARIA_DISABLED_CLASS}
                 >

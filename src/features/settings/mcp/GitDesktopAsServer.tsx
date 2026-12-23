@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { copyText } from "@/lib/clipboard";
+import { presentError } from "@/lib/error-summary";
 import {
   mcpGlobalInstall,
   mcpGlobalRemove,
@@ -64,6 +65,12 @@ function tierLabel(installedFlags: string[]): string {
   return parts.length ? parts.join(" + ") : "read-only";
 }
 
+const PATH_STATUS_KEY = ["path-launcher-status"];
+
+// Module state: a launcher action outlives the panel it was pressed in, and only
+// the one started last may write its result or report a success.
+let launcherActionsStarted = 0;
+
 /** Bottom-of-section disclosure: the inverse of the rest of this panel. Instead of consuming
  *  MCP servers, expose GitDesktop's own git/forge tools to external clients, which run the
  *  managed `gitdesktop-mcp` launcher as a stdio server. Read-only by default; four opt-in
@@ -112,8 +119,12 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
   // The command-line launcher: is `gitdesktop-mcp` on PATH, and did we put it there? Only
   // fetched while the disclosure is open (it reads the registry / $PATH).
   const queryClient = useQueryClient();
-  const { data: launcher, isLoading: launcherLoading } = useQuery({
-    queryKey: ["path-launcher-status"],
+  const {
+    data: launcher,
+    isLoading: launcherLoading,
+    error: launcherStatusError,
+  } = useQuery({
+    queryKey: PATH_STATUS_KEY,
     queryFn: pathLauncherStatus,
     enabled: open,
     // Local reads must not park on react-query's default "online" mode offline;
@@ -123,15 +134,16 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
   const [pathBusy, setPathBusy] = useState(false);
   // The command is the managed MCP launcher — an update-safe copy of the app that isn't
   // file-locked by the installed binary. Resolving it CREATES the copy, so only fetch once
-  // the disclosure is open; merely mounting Settings must not write it.
+  // the disclosure is open; merely mounting Settings must not write it. Each opening asks
+  // again, since an AppImage can be moved while the app runs.
   const {
     data: launcherPath,
     isPending: launcherPathPending,
+    isFetching: launcherPathFetching,
     error: launcherPathError,
   } = useQuery({
     queryKey: ["mcp-launcher-path"],
     queryFn: mcpLauncherPath,
-    staleTime: Number.POSITIVE_INFINITY,
     enabled: open,
     networkMode: "always",
   });
@@ -152,9 +164,14 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
   // No config embedding the absolute launcher path may be emitted until that path resolves —
   // writing a stale/absent path silently keeps locking the old binary. The global installs
   // always embed it, so they gate on this unconditionally.
-  const launcherDisabledReason = launcherPathPending
-    ? "Preparing the MCP launcher…"
-    : launcherErrorMessage;
+  const launcherDisabledReason =
+    launcherPathPending || launcherPathFetching
+      ? "Preparing the MCP launcher…"
+      : launcherErrorMessage;
+  // The query keeps the path of an earlier opening while it asks again and after a
+  // failure, so nothing below shows or writes `launcherPath` itself.
+  const usableLauncherPath =
+    launcherDisabledReason === null ? launcherPath : undefined;
   // In SHAREABLE mode `entry.command` is the constant `${GITDESKTOP_BIN:-gitdesktop-mcp}` —
   // independent of the local launcher, so a pending/failed ensure must not block the one path
   // that provably works. Only personal mode embeds the absolute path.
@@ -165,8 +182,8 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
   const confirmDisabledReason =
     shownTarget === "project" ? entryDisabledReason : launcherDisabledReason;
 
-  // Single source of truth for both Copy and Write — the exact entry that gets
-  // merged into .mcp.json under `mcpServers.gitdesktop`.
+  // Single source of truth for the preview, Copy and Write — the exact entry merged into
+  // .mcp.json under `mcpServers.gitdesktop`.
   const entry = useMemo(() => {
     const args = shareable
       ? ["mcp", "--repo", "${CLAUDE_PROJECT_DIR:-.}"]
@@ -179,7 +196,9 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
     // stray flag can never emit without its prerequisite.
     if (allowGitWrite && allowDestructive) args.push("--allow-destructive");
     return {
-      command: shareable ? "${GITDESKTOP_BIN:-gitdesktop-mcp}" : launcherPath,
+      command: shareable
+        ? "${GITDESKTOP_BIN:-gitdesktop-mcp}"
+        : usableLauncherPath,
       args,
     };
   }, [
@@ -189,11 +208,11 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
     allowGitWrite,
     allowDestructive,
     repoPath,
-    launcherPath,
+    usableLauncherPath,
   ]);
 
-  // Display-only: while the launcher path resolves, `entry.command` is undefined, so show a
-  // muted "…" rather than a JSON object with a missing command. Emission is disabled in that
+  // Display-only: without a usable launcher path `entry.command` is undefined, so show
+  // "…" rather than a JSON object with a missing command. Emission is disabled in that
   // state, so the real `entry` — never the placeholder — is what writes.
   const snippet = JSON.stringify(
     {
@@ -250,7 +269,7 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
       target === "claude" ? "${CLAUDE_PROJECT_DIR:-.}" : ".",
       ...wantedAllowFlags(),
     ];
-    return { command: launcherPath, args };
+    return { command: usableLauncherPath, args };
   }
 
   // `replaced` = an existing entry was overwritten (reinstall/migrate) so the global toast
@@ -457,9 +476,14 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
   async function runLauncher(action: () => Promise<PathLauncherStatus>) {
     if (pathBusy) return;
     setPathBusy(true);
+    launcherActionsStarted += 1;
+    const order = launcherActionsStarted;
     try {
       const next = await action();
-      queryClient.setQueryData<PathLauncherStatus>(["path-launcher-status"], {
+      if (order !== launcherActionsStarted) return;
+      // A status read that began before the write must not land over its result.
+      await queryClient.cancelQueries({ queryKey: PATH_STATUS_KEY });
+      queryClient.setQueryData<PathLauncherStatus>(PATH_STATUS_KEY, {
         ...next,
         note: null,
       });
@@ -687,7 +711,7 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
             </p>
           </div>
 
-          {/* Command-line launcher — make `gitdesktop` resolve in any terminal
+          {/* Command-line launcher — make `gitdesktop-mcp` resolve in any terminal
               so the bare command above works without a hardcoded path. */}
           <div className="mt-1 space-y-1.5 border-t pt-3">
             <div className="flex items-center justify-between gap-2">
@@ -732,23 +756,30 @@ export function GitDesktopAsServer({ repoPath }: { repoPath: string | null }) {
                 </Button>
               )}
             </div>
-            {!launcherLoading &&
-              (launcher?.onPath ? (
-                <p className="flex items-center gap-1.5 text-xs text-success">
-                  <CheckIcon className="shrink-0" />
-                  <span>
-                    gitdesktop-mcp is on your PATH
-                    {!launcher.managed && " — added outside GitDesktop"}
-                  </span>
-                </p>
-              ) : (
-                <p className="text-xs text-muted-foreground">
-                  Make <code className="font-mono">gitdesktop-mcp</code>{" "}
-                  runnable from any terminal, so the command above works without
-                  a full path.
-                </p>
-              ))}
-            {launcher?.warning && (
+            {launcherStatusError !== null && (
+              <p className="text-xs text-destructive wrap-anywhere">
+                Couldn't check the command-line launcher.{" "}
+                {presentError(launcherStatusError).summary}
+              </p>
+            )}
+            {!launcherLoading && !launcher?.onPath && (
+              <p className="text-xs text-muted-foreground">
+                Make <code className="font-mono">gitdesktop-mcp</code> runnable
+                from any terminal, so the command above works without a full
+                path.
+              </p>
+            )}
+            {/* Once a check failed, what an earlier one found may no longer hold. */}
+            {launcherStatusError === null && launcher?.onPath && (
+              <p className="flex items-center gap-1.5 text-xs text-success">
+                <CheckIcon className="shrink-0" />
+                <span>
+                  gitdesktop-mcp is on your PATH
+                  {!launcher.managed && " — added outside GitDesktop"}
+                </span>
+              </p>
+            )}
+            {launcherStatusError === null && launcher?.warning && (
               <p className="text-xs text-warning">{launcher.warning}</p>
             )}
           </div>

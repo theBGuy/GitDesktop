@@ -75,8 +75,9 @@ wherever you are in the app, except while a dialog is open:
 
 - **Open repository** ({{kbd:add-local-repository}}) — point at a folder that's already
   a Git repo.
-- **Clone repository** ({{kbd:clone-repository}}) — clone from a URL, or browse and
-  clone your **GitHub**, **GitLab**, or **Bitbucket** repos from their tabs.
+- **Clone repository** ({{kbd:clone-repository}}) — clone from a URL or a GitHub
+  \`owner/name\`, or browse and clone your **GitHub**, **GitLab**, or **Bitbucket**
+  repos from their tabs.
 - **Create repository** ({{kbd:new-repository}}) — start a new repo with an optional
   README, \`.gitignore\`, and license.
 
@@ -84,6 +85,30 @@ On macOS, the menu bar mirrors these: **File → New / Open / Clone Repository�
 an **Open Recent** list of your last ten repos, with **Settings…** in the **GitDesktop**
 menu. Once GitDesktop has found Git, menu items work from any screen except while a
 dialog is open.
+
+You can also start from a terminal. Press **Add to PATH** beside **Terminal command** in
+**Settings → Terminal** (no admin rights needed), open a new terminal, and run:
+
+- \`gitdesktop open\` — open the repository in the current folder. Add a folder, as in
+  \`gitdesktop open ../website\`, to open another one; \`gitdesktop ../website\` is the
+  short form.
+- \`gitdesktop clone <address>\` — open the Clone dialog with that address, or a GitHub
+  \`owner/name\`, filled in and the terminal's folder as the destination. Nothing is
+  cloned until you press **Clone**.
+- \`gitdesktop\` — start GitDesktop, or bring it to the front.
+
+On macOS and Linux the command goes in \`~/.local/bin\`. If that folder isn't on your
+PATH, the setting says so: add \`export PATH="$HOME/.local/bin:$PATH"\` to your shell
+profile (\`~/.zshrc\` on a Mac), then open a new terminal.
+
+If GitDesktop is already running, its window takes the request. If a dialog is open
+there, a message asks you to close it and run the command again. The Linux .deb and .rpm
+packages already include the command. *Set up the terminal command* in the command
+palette goes straight to the setting.
+
+GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
+another repository in the meantime, or another dialog is open, you stay there, and a
+message offers to open the new one.
 
 ## Finding your way around
 
@@ -419,7 +444,8 @@ Selecting a result opens a detail pane with its **description**, **stars**, **la
 and **last-updated** time, plus a **README preview** (loaded when you open the result).
 From here:
 
-- **Clone** — pick a folder to clone into; GitDesktop opens the repo once it finishes.
+- **Clone** — pick a folder to clone into; GitDesktop opens the repo once it finishes, or
+  offers to open it if you've opened another repository since or have another dialog open.
 - **Fork** — create a fork of the repository. On **GitHub** and **GitLab** it lands
   under your own account; on **Bitbucket** the host picks the destination workspace.
   The fork is created in the background, and you'll be told how it went even if you've
@@ -1731,8 +1757,8 @@ heads the menu; {{key:shift+f10}} or the Menu key opens that menu on the
 highlighted row. If the worktree has been removed or can't be opened, the main
 workspace opens. The row of the repository you're already in still opens its
 main workspace, and opening a repository any other way (such as the folder
-picker, dropping a folder on the window, a submodule, cloning, My work, or
-picking a worktree) goes where you chose.
+picker, dropping a folder on the window, the terminal command, a submodule,
+cloning, My work, or picking a worktree) goes where you chose.
 
 A branch can only be checked out in one worktree at a time, so the list excludes branches
 already in use. The **branch switcher** knows this too, and every branch appears there
@@ -4759,9 +4785,10 @@ repository's linked projects, then its owner's, resolved from the **origin** rem
 repo has a **linked Jira project**, a set of \`jira_*\` tools list and read that project's
 issues too — the tools resolve the repo's stored link themselves, so an agent never passes
 a site or project. The app itself runs as a stdio server, so an agent can understand a repo
-without changing it: on macOS and Linux that's the app binary directly (a Personal config
-embeds its absolute path), and on Windows a dedicated update-safe \`gitdesktop-mcp\` copy
-(so running servers never block app updates).
+without changing it: on macOS and Linux that's the app binary directly, or the AppImage
+file when you run GitDesktop from one (a Personal config embeds its absolute path), and on
+Windows a dedicated update-safe \`gitdesktop-mcp\` copy (so running servers never block
+app updates).
 **Copy** the snippet and paste it into your client's config, or hit **Write to
 .mcp.json** to merge the \`gitdesktop\` entry into the open repo's \`.mcp.json\` for you —
 existing servers are preserved, and you're asked before an existing GitDesktop entry is
@@ -4788,8 +4815,12 @@ entry** works with no hardcoded path and no \`GITDESKTOP_BIN\`), use the **Comma
 launcher** at the bottom of the disclosure: **Add to PATH** puts the launcher's folder on
 your user PATH on Windows so \`gitdesktop-mcp\` resolves, or symlinks \`gitdesktop-mcp\` into
 \`~/.local/bin\` on macOS/Linux (open a new terminal afterward on Windows), and **Remove**
-undoes exactly that — no admin needed either way. On both platforms, re-running it also
-migrates any older \`gitdesktop\`-named entry a previous version left behind.
+undoes exactly that — no admin needed either way. On Windows, **Add to PATH** also
+replaces an entry for the app's install folder that an earlier version added.
+
+If you run GitDesktop from an AppImage, a Personal config, a global install and the
+\`gitdesktop-mcp\` link all name the AppImage file. After you move or rename that file,
+open GitDesktop from its new place and set up the ones you use again.
 
 Writes escalate through **four separate flags**, each unlocking one tier — enabling one
 never grants another, and every flag is **off by default**, so read-only stays the default.
@@ -5656,7 +5687,9 @@ Sections:
   shared with the repo via \`.gitdesktop/syntax.json\`.
 - **External editor / Terminal** — auto-detected, point at any executable, or set a full
   custom terminal command with a \`{path}\` placeholder (for multiplexers, wrappers, or a
-  terminal the detection doesn't know). These power the "Open in…" actions throughout the app.
+  terminal the detection doesn't know). These power the "Open in…" actions throughout the
+  app. **Terminal** also has the **Terminal command** row, which adds or removes the
+  \`gitdesktop\` command (see *Getting started*).
 - **About** — app, OS, and component versions, a **health check** for your installed
   tools (Git, the GitHub / GitLab CLIs{{ai}}, and the Claude Code / Codex / Copilot /
   opencode / Google Antigravity agents{{/ai}}) that flags anything missing (and warns

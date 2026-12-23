@@ -22,8 +22,9 @@ import { useFieldContext } from "@/lib/form-context";
 /**
  * Bound form fields (used as `<field.TextField …/>` inside
  * `<form.AppField>`). Validation follows the app's quiet style: validators
- * gate the submit button; the only inline text is the optional `warning` —
- * a non-blocking hint, e.g. "Will be created as my-branch".
+ * gate the submit button and print no error. The inline text is optional: a
+ * `warning` that follows the value and never blocks, e.g. "Will be created as
+ * my-branch", and on a TextField a fixed `hint`.
  */
 
 function FieldWarning({
@@ -47,6 +48,7 @@ export function TextField({
   readOnly,
   className,
   warning,
+  hint,
   id,
 }: {
   label?: ReactNode;
@@ -60,6 +62,8 @@ export function TextField({
   readOnly?: boolean;
   className?: string;
   warning?: (value: string) => string | null;
+  /** Fixed help under the input, read by a screen reader with the field. */
+  hint?: string;
   /** Override the auto-generated input id — for call sites that render their
    *  own label outside the field and need to target the input via `htmlFor`. */
   id?: string;
@@ -67,6 +71,7 @@ export function TextField({
   const field = useFieldContext<string>();
   const autoId = useId();
   const inputId = id ?? autoId;
+  const hintId = hint ? `${inputId}-hint` : undefined;
   return (
     <div className="space-y-2">
       {label && <Label htmlFor={inputId}>{label}</Label>}
@@ -79,10 +84,16 @@ export function TextField({
         readOnly={readOnly}
         className={className}
         autoComplete="off"
+        aria-describedby={hintId}
         value={field.state.value}
         onChange={(e) => field.handleChange(e.target.value)}
         onBlur={field.handleBlur}
       />
+      {hint && (
+        <p id={hintId} className="text-[11px] text-muted-foreground">
+          {hint}
+        </p>
+      )}
       <FieldWarning value={field.state.value} warning={warning} />
     </div>
   );

@@ -1258,7 +1258,10 @@ describe("Explore's clone dialog without a review", () => {
     expect(screen.queryByRole("button", { name: /Open on/ })).toBeNull();
     fireEvent.click(button("Clone"));
     await settle();
-    expect(button("Cancel")).toBeDisabled();
+    expect(button("Cancel")).toHaveAttribute("aria-disabled", "true");
+    expect(button("Cancel")).toHaveAccessibleDescription(
+      "Cloning the repository…",
+    );
     run.resolve(ROOT);
     await settle();
     expect(clone).toHaveBeenCalledWith(

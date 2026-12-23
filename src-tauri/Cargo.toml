@@ -5,6 +5,8 @@ description = "A fast, native desktop Git client"
 authors = ["theBGuy"]
 edition = "2021"
 license = "Apache-2.0"
+# With a second bin declared, `cargo run` (so `tauri dev`) can't choose on its own.
+default-run = "gitdesktop"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -14,6 +16,16 @@ license = "Apache-2.0"
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "gitdesktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+# The Windows terminal launcher. Only tauri.windows.conf.json turns the feature on for a
+# bundle, so the macOS and Linux packages gain no file.
+[[bin]]
+name = "gitdesktop-cli"
+path = "src/bin/gitdesktop-cli.rs"
+required-features = ["terminal-launcher"]
+
+[features]
+terminal-launcher = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -82,11 +94,13 @@ tauri-plugin-updater = "2"
 # pushes PATH edits into a running process). See agent.rs `registry_path_dirs`.
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
-# Broadcasting WM_SETTINGCHANGE so a freshly-added PATH entry (the "add gitdesktop
-# to PATH" launcher) reaches new terminals without a logout (path_launcher.rs), and
-# job objects so an abandoned child takes its whole process tree with it (proc_tree.rs).
+# Broadcasting WM_SETTINGCHANGE so a freshly-added PATH entry reaches new terminals
+# without a logout (path_launcher.rs), expanding the registry's PATH values, job objects
+# so an abandoned child takes its whole process tree with it (proc_tree.rs), and the
+# terminal launcher's handle flags and foreground right (terminal_launcher.rs).
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_System_Environment",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",

@@ -69,6 +69,7 @@ const LOCAL_CALLEES = [
   "forgeMyWorkSources",
   "customImageStatus",
   "pathLauncherStatus",
+  "terminalCommandStatus",
   "mcpLauncherPath",
   "mcpGlobalStatus",
   "resolveTaskInterpreter",

@@ -83,6 +83,9 @@ vi.mock("@/features/app-menu/useMacAppMenu", () => ({
 vi.mock("@/features/welcome/useRepoDrop", () => ({
   useRepoDrop: () => undefined,
 }));
+vi.mock("@/features/launch/useLaunchRequests", () => ({
+  useLaunchRequests: () => undefined,
+}));
 vi.mock("@/features/repository/useOpenRepoByPath", () => ({
   usePickAndOpenRepo: () => vi.fn(),
 }));
