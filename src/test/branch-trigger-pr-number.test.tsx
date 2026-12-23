@@ -710,6 +710,11 @@ describe("whose request it is", () => {
     upstreamGone: true,
     pushBranch: "feat",
   });
+  const pushesToMain = headOn("feat", {
+    upstream: "origin/main",
+    upstreamBranch: "main",
+    pushBranch: "main",
+  });
 
   const shown: [string, Row][] = [
     ["published same name", { on: headOn("feat"), asked: "feat", open: [own] }],
@@ -868,13 +873,17 @@ describe("whose request it is", () => {
       "same-name upstream, a bare push that pushes nothing",
       { on: headOn("feat", NO_PUSH), asked: "feat", open: [own] },
     ],
+    [
+      "kept local, its bare push updates origin's main",
+      {
+        on: pushesToMain,
+        row: rowOf(pushesToMain, { keepLocal: true }),
+        asked: "feat",
+        open: [onMain, own],
+      },
+    ],
   ];
 
-  const pushesToMain = headOn("feat", {
-    upstream: "origin/main",
-    upstreamBranch: "main",
-    pushBranch: "main",
-  });
   const sessionBranch = headOn("gd/session/x", {
     upstream: "origin/main",
     upstreamBranch: "main",
@@ -913,15 +922,6 @@ describe("whose request it is", () => {
     [
       "its bare push updates origin's main, not in the list",
       { on: pushesToMain, row: null, asked: null, open: [onMain, own] },
-    ],
-    [
-      "kept local, its bare push updates origin's main",
-      {
-        on: pushesToMain,
-        row: rowOf(pushesToMain, { keepLocal: true }),
-        asked: null,
-        open: [onMain, own],
-      },
     ],
     [
       "gone upstream of another name, not in the list",
@@ -1143,7 +1143,8 @@ describe("whose request it is", () => {
 
   const rowFor = ({ on, row }: Row) =>
     row === undefined ? rowOf(on) : (row ?? undefined);
-  /** The backend adds the requests of the origin branch a copy was renamed from. */
+  /** The backend's order: the asked name's requests, then those of the origin
+   *  branch a copy was renamed from. */
   function answer(row: Row, branch: string) {
     if (row.unfiltered) return row.open;
     const inList = rowFor(row);
@@ -1153,8 +1154,8 @@ describe("whose request it is", () => {
       branch === inList.name
         ? row.on.upstreamBranch
         : null;
-    return row.open.filter(
-      (p) => p.headRefName === branch || p.headRefName === old,
+    return [branch, old].flatMap((name) =>
+      row.open.filter((p) => p.headRefName === name),
     );
   }
   function stage(row: Row) {
@@ -1290,12 +1291,13 @@ it("over every combination, the branch looked up is exactly the one the push fac
     const ownName = (remote: string) => ({ remote, branch: "feat" });
     // No live upstream: Publish, wherever a bare push would go.
     if (f.tracking.upstream === null || f.tracking.upstreamGone) return named;
-    // A kept-local branch is never pushed, so only its own name says anything, and
-    // another name waits until a row says it isn't kept local.
-    if (f.destination)
-      return f.destination.branch === "feat" || f.keepLocal === false
-        ? f.destination
-        : null;
+    // Another name waits until a row says whether the branch is kept local. A
+    // kept-local branch is never pushed, so only its own name says anything.
+    if (f.destination) {
+      if (f.destination.branch === "feat") return f.destination;
+      if (f.keepLocal === null) return null;
+      return f.keepLocal ? ownName(f.destination.remote) : f.destination;
+    }
     // The route refuses a local upstream as such, not for where a push would go.
     if (f.tracking.upstreamRemote === "." && f.route?.fields === REFUSED)
       return ownName("origin");
@@ -1308,6 +1310,15 @@ it("over every combination, the branch looked up is exactly the one the push fac
       f.refusal.upstreamIsRemoteDefault !== true;
     return named && !oldNameOffered ? ownName(named.remote) : named;
   }
+
+  /** Whether a fork's request on a name casts doubt on the own one there: it does
+   *  for a branch with no live upstream, a detached head included, and for a local
+   *  upstream with no destination. */
+  const doubted = (f: Facts | null) =>
+    f === null ||
+    f.tracking.upstream === null ||
+    f.tracking.upstreamGone ||
+    (f.tracking.upstreamRemote === "." && f.destination === null);
 
   let combinations = 0;
   const wrong: unknown[] = [];
@@ -1322,10 +1333,12 @@ it("over every combination, the branch looked up is exactly the one the push fac
     const to = facts && target(facts);
     const expected = to?.remote === "origin" ? to.branch : null;
     if (got !== expected) wrong.push({ got, expected, on, row });
-    for (const branch of NAMES)
-      for (const p of openPrsOn(rows, branch, on))
-        if (p.crossRepository || p.headRefName !== branch)
-          wrong.push({ drew: p, branch, on });
+    // Every name has a fork's request beside its own.
+    NAMES.forEach((branch, i) => {
+      const drew = openPrsOn(rows, branch, on).map((p) => p.number);
+      const own = doubted(facts) ? [] : [10 * i + 1];
+      if (drew.join() !== own.join()) wrong.push({ drew, own, branch, on });
+    });
   };
 
   const overRows = (
