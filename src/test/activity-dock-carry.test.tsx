@@ -47,6 +47,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitRemotes: vi.fn(async () => ["origin", "upstream"]),
   pathIsDir: vi.fn(async () => false),
+  repoOriginPath: vi.fn(async () => ({ path: "up/one", provider: "github" })),
   validateRepo: vi.fn(),
 }));
 // Echoes the path, git's answer for a folder that holds no repository, unless a case

@@ -1,7 +1,8 @@
 import { renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AiSettings } from "@/lib/ai/types";
 import { repoOriginPath } from "@/lib/git/api";
+import { repoIdentityUnmemoized } from "@/lib/git/repo-identity";
 import type { RepoOrigin } from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
 import { saveReview } from "@/lib/pulls/reviews-history";
@@ -78,6 +79,7 @@ vi.mock("@/lib/analytics", () => ({ track: vi.fn() }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: async (p: string) => p,
+  repoIdentityUnmemoized: vi.fn(async (p: string) => p),
 }));
 
 const settings = { provider: "openai", model: "m" } as AiSettings;
@@ -140,14 +142,69 @@ describe("single-pass review store with an API provider", () => {
   });
 });
 
+const STOP: Part[] = [
+  ...text("Looks good."),
+  { type: "finish", finishReason: "stop" },
+];
+const REFUSED: Part[] = [{ type: "finish", finishReason: "content-filter" }];
+
+describe("the repository a review's notice names", () => {
+  const A = "/a/.git";
+  const local: ReviewTarget = { ...target, kind: "local", ref: "local-1" };
+  /** One run on `t` whose folder is another repository's by the time it streams;
+   *  answers the row its one notice carries. */
+  async function rowOf(t: ReviewTarget, parts: Part[]) {
+    streamTextMock.mockImplementation(() => {
+      vi.mocked(repoIdentityUnmemoized).mockImplementation(
+        async () => "/b/.git",
+      );
+      return streamResult(parts);
+    });
+    await startReview(t, "t", settings, "general", context);
+    expect(streamTextMock).toHaveBeenCalled();
+    expect(emitNotification).toHaveBeenCalledTimes(1);
+    return vi.mocked(emitNotification).mock.calls[0][0].row;
+  }
+  beforeEach(() => {
+    streamTextMock.mockReset();
+    vi.mocked(emitNotification).mockClear();
+    vi.mocked(repoIdentityUnmemoized)
+      .mockReset()
+      .mockImplementation(async () => A);
+    for (const t of [target, local]) resetReview(reviewKey(t));
+  });
+  afterEach(() => {
+    vi.mocked(repoIdentityUnmemoized)
+      .mockReset()
+      .mockImplementation(async (p) => p);
+  });
+
+  it.each<[string, ReviewTarget, string, Part[]]>([
+    ["a finished review", target, "review-ready", STOP],
+    ["a failed one", target, "review-failed", REFUSED],
+    ["a local pull request's", local, "review-ready", STOP],
+  ])("is the one it began in, on %s", async (_n, t, kind, parts) => {
+    const row = await rowOf(t, parts);
+    expect(row.kind).toBe(kind);
+    expect(row.repoId).toBe(A);
+    expect(repoIdentityUnmemoized).toHaveBeenCalledExactlyOnceWith("/r");
+  });
+
+  it.each<[string, (path: string) => Promise<string>]>([
+    ["fails", () => Promise.reject(new Error("git timed out"))],
+    ["never answers", () => new Promise(() => undefined)],
+    ["finds no repository", async () => String.raw`\R`],
+  ])("is left to the emit gate when the read %s", async (_n, answer) => {
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(answer);
+    const row = await rowOf(target, STOP);
+    expect(row.kind).toBe("review-ready");
+    expect(row).not.toHaveProperty("repoId");
+  });
+});
+
 describe("the project a review's notice names", () => {
   const upstream: ReviewTarget = { ...target, lens: "upstream" };
   const at = (path: string) => ({ path }) as RepoOrigin;
-  const STOP: Part[] = [
-    ...text("Looks good."),
-    { type: "finish", finishReason: "stop" },
-  ];
-  const REFUSED: Part[] = [{ type: "finish", finishReason: "content-filter" }];
   /** One run on `t`, the remote re-pointed to up/two while its diff loads; answers
    *  the target its one notice carries. */
   async function noticeOf(t: ReviewTarget, parts: Part[]) {

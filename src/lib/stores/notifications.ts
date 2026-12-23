@@ -108,14 +108,16 @@ export interface AppNotification {
   read: boolean;
   repoPath: string;
   repoName: string;
-  /** The repo's worktree-stable identity key (its common git dir): what git answered
-   *  at emit time, an enclosing repository's answer refused while another identity was
-   *  still known, else the last one known. An automation result's row carries the
-   *  memoized key its result is saved under. `repoPath` is one CHECKOUT, so a removed
-   *  worktree leaves it dangling; this key survives that and lets a click resolve some
-   *  live checkout of the same repository. Absent on rows emitted before the field
-   *  existed, and omitted when nothing named an identity (the resolver stands in the
-   *  raw path, which would read as an identity that matches nothing). */
+  /** The repo's worktree-stable identity key (its common git dir). A pull request
+   *  review, automated ones included, reads it as the work begins; else it is what git
+   *  answered at emit time, an enclosing repository's answer refused while another
+   *  identity was still known, else the last one known. An automation result's row
+   *  carries the memoized key its result is saved under. `repoPath` is one CHECKOUT, so
+   *  a removed worktree leaves it dangling; this key survives that and lets a click
+   *  resolve some live checkout of the same repository. Absent on rows emitted before
+   *  the field existed, and omitted when nothing named an identity (the raw path would
+   *  read as one that matches nothing) or git named a new one for a folder whose root
+   *  couldn't be read. */
   repoId?: string;
   /** Author login for events that know one (e.g. a newly-opened PR) — shown with
    *  a small avatar on the row. Optional: most events have no author in scope. */
@@ -351,8 +353,9 @@ export function pushNotification(input: {
   detail?: string;
   repoPath: string;
   repoName: string;
-  /** The repo's worktree-stable identity key (see {@link AppNotification.repoId});
-   *  stamped by the emit gate, so producers never pass it themselves. */
+  /** The repo's worktree-stable identity key (see {@link AppNotification.repoId}). A
+   *  producer passes it only when it read it as its work began; the emit gate stamps
+   *  every other row. */
   repoId?: string;
   authorLogin?: string;
   authorAvatarUrl?: string;

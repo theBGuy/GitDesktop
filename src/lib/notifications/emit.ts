@@ -43,24 +43,31 @@ const MAX_DEDUPE_KEYS = 500;
  *  ships without them: they make the click land right, never a precondition. */
 const STAMP_TIMEOUT_MS = 1_500;
 
-/** The stamp reads still running, by read and folder. */
-const running = new Map<string, Promise<unknown>>();
+/** The stamp reads still running, by read and folder, each with the moment the send
+ *  that started it stops waiting. */
+const running = new Map<string, { read: Promise<unknown>; until: number }>();
 
-/** Joins the `kind` of read still running for `repoPath`, else starts `read`:
- *  notifications sent together for a folder wait on the same answers, so these
- *  reads can't swap their rows. Nothing is kept past the settle. */
+/** Joins the `kind` of read running for `repoPath`, else starts `read`, so sends that
+ *  wait for the same reads can't swap their rows. Joined only until the `deadline` of
+ *  the send that started it, so a hung read can't hold later sends; nothing outlives
+ *  the settle. */
 function sharedRead<T>(
   read: (repoPath: string) => Promise<T>,
   kind: "live" | "identity" | "root",
   repoPath: string,
+  deadline: number,
 ): Promise<T> {
   const key = `${kind}:${repoPath}`;
   const joined = running.get(key);
   // Each kind names one read, so the entry holds what that read answers.
-  if (joined) return joined as Promise<T>;
+  if (joined && Date.now() < joined.until) return joined.read as Promise<T>;
   const started = read(repoPath);
-  running.set(key, started);
-  const drop = () => running.delete(key);
+  const entry = { read: started, until: deadline };
+  running.set(key, entry);
+  // A read that outlived its deadline may have been replaced by a newer one.
+  const drop = () => {
+    if (running.get(key) === entry) running.delete(key);
+  };
   started.then(drop, drop);
   return started;
 }
@@ -123,7 +130,9 @@ export function emitNotification(
         os?: EmitOsPing;
       },
 ): void {
-  const { source, row, os, outcome } = input;
+  const { source, os, outcome } = input;
+  // Taken out of the row, so only the stamp computed below reaches either channel.
+  const { repoId: givenId, ...row } = input.row;
   // Producer keys vary: most are repo-unqualified (`opened:42`), a few already
   // embed the path (harmlessly duplicated here), so isolation rests on THIS
   // uniform prefix, not the producer — and the inbox gets the key we claimed.
@@ -146,7 +155,7 @@ export function emitNotification(
       target.kind === "remote" &&
       target.lens === "upstream";
     const deadline = Date.now() + STAMP_TIMEOUT_MS;
-    const probe = sharedRead(pathIsDir, "live", row.repoPath).catch(
+    const probe = sharedRead(pathIsDir, "live", row.repoPath, deadline).catch(
       () => false,
     );
     const whileLive = (read: () => Promise<string>) =>
@@ -160,34 +169,38 @@ export function emitNotification(
     const keyed = whileLive(() => repoIdentity(row.repoPath)).then(
       (id) => id ?? peekRepoIdentity(row.repoPath) ?? row.repoPath,
     );
+    const gitStamp = async () => {
+      const [known, fresh] = await Promise.all([
+        keyed,
+        whileLive(() =>
+          sharedRead(
+            repoIdentityUnmemoized,
+            "identity",
+            row.repoPath,
+            deadline,
+          ),
+        ),
+      ]);
+      // The click follows what git says now: the memo outlives a folder another
+      // repository took over. Git answering the path itself found no repository
+      // there, and the memo then still leads to the main checkout.
+      const now = fresh === undefined || fresh === row.repoPath ? known : fresh;
+      if (held === undefined || normPath(now) === normPath(held)) return now;
+      if (now === row.repoPath) return held;
+      // Git walks up, so a folder that lost its own `.git` inside another
+      // repository answers with the enclosing one, and keeps what was held. An
+      // unread root settles neither, so nothing is named.
+      const root = await whileLive(() =>
+        sharedRead(rootOf, "root", row.repoPath, deadline),
+      );
+      if (root === undefined) return row.repoPath;
+      return normPath(root) === normPath(row.repoPath) ? now : held;
+    };
     // An automation result stays on the memo's key, the one it is saved under.
+    // Elsewhere a producer that read the identity as its work began is believed
+    // over git's answer now.
     const stamped =
-      target?.type === "automation-result"
-        ? keyed
-        : Promise.all([
-            keyed,
-            whileLive(() =>
-              sharedRead(repoIdentityUnmemoized, "identity", row.repoPath),
-            ),
-          ]).then(async ([known, fresh]) => {
-            // The click follows what git says now: the memo outlives a folder another
-            // repository took over. Git answering the path itself found no repository
-            // there, and the memo then still leads to the main checkout.
-            const now =
-              fresh === undefined || fresh === row.repoPath ? known : fresh;
-            if (held === undefined || normPath(now) === normPath(held))
-              return now;
-            if (now === row.repoPath) return held;
-            // Git walks up, so a folder that lost its own `.git` inside another
-            // repository answers with the enclosing one: only its own root counts.
-            const root = await whileLive(() =>
-              sharedRead(rootOf, "root", row.repoPath),
-            );
-            return root !== undefined &&
-              normPath(root) === normPath(row.repoPath)
-              ? now
-              : held;
-          });
+      target?.type === "automation-result" ? keyed : (givenId ?? gitStamp());
     const [settings, stamp, override, upstreamProject] = await Promise.all([
       loadSettings().catch(() => DEFAULT_SETTINGS),
       stamped,
@@ -208,8 +221,8 @@ export function emitNotification(
           })
         : undefined,
     ]);
-    // A cold-cache dead path, hung probe, or unresolvable repo all answer the raw
-    // path, and an absent stamp is the honest answer for each: a checkout path
+    // A cold-cache dead path, hung probe, unresolvable repo or unread root all answer
+    // the raw path, and an absent stamp is the honest answer for each: a checkout path
     // posing as an identity key would mislead the click-time ladder.
     const repoId = stamp === row.repoPath ? undefined : stamp;
     const clickTarget =

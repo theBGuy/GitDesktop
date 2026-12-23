@@ -15,7 +15,7 @@ import {
   peekRepoIdentity,
   repoIdentityUnmemoized,
 } from "@/lib/git/repo-identity";
-import type { RemoteLens, RepoInfo } from "@/lib/git/types";
+import type { RemoteLens, RepoInfo, RepoOrigin } from "@/lib/git/types";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import { withDeadline } from "@/lib/local-landing/deadline";
 import type { PrSection } from "@/lib/pulls/pr-section";
@@ -280,10 +280,31 @@ export function refusedByDialog(
  *  click finds; the remotes are read again on every click. */
 const UPSTREAM_READ_BUDGET_MS = 5_000;
 
-/** How those reads ended: `now` is the project the upstream remote names, read only
- *  for a stamped click ("" without the remote), and a failure keeps its error for
- *  the notice. */
-type UpstreamReads = { now?: string } | "late" | { error: unknown };
+/** How one of those reads ended: a failure keeps its error for the notice. */
+type UpstreamRead<T> = { value: T } | "late" | { error: unknown };
+
+/** Each read waits on its own, so one's failure or delay can't drop the other's
+ *  answer. */
+function readBy<T>(
+  read: Promise<T>,
+  deadline: number,
+): Promise<UpstreamRead<T>> {
+  return withDeadline<UpstreamRead<T>>(
+    read.then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error }),
+    ),
+    deadline,
+    "late",
+  );
+}
+
+/** The reads for every upstream click: the lens gate's caches, and the `upstream`
+ *  remote, whose `provider` is still `origin`'s. */
+interface UpstreamReads {
+  lens: UpstreamRead<void>;
+  remote: UpstreamRead<RepoOrigin>;
+}
 
 /** Why an upstream pull request can't open in the checkout `name`; "late" is the
  *  spent {@link UPSTREAM_READ_BUDGET_MS}, "repointed" {@link refusedByProject}'s. */
@@ -309,9 +330,37 @@ const UPSTREAM_REFUSAL: Record<
     `This notification is about ${project}, and ${name}'s upstream remote now points to ${now}, so nothing was opened.`,
 };
 
+/** Whether `read` ended without its answer, saying why when it did. */
+function refusedByRead(
+  target: LiveTarget,
+  read: UpstreamRead<unknown>,
+): boolean {
+  if (read === "late") {
+    toast.info(UPSTREAM_REFUSAL.late(target.repoName));
+    return true;
+  }
+  if ("error" in read) {
+    toastError(read.error);
+    return true;
+  }
+  return false;
+}
+
+/** Whether `target`'s `origin` is on another host than GitHub, saying so when it is.
+ *  The view reads by `origin`'s host, where the lens means nothing, so it would show
+ *  that host's request of the same number. "" is a missing remote, not a host. */
+function refusedByProvider(target: LiveTarget, provider: string): boolean {
+  if (provider === "github" || provider === "") return false;
+  toast.info(UPSTREAM_REFUSAL.notGitHub(target.repoName));
+  return true;
+}
+
 /** Whether `target`'s upstream remote, naming `now`, has left the `project` an
  *  upstream pull request is in, saying so when it has. Only the path is compared:
- *  the host changes with the address's form (an ssh alias), not the project. */
+ *  the host changes with the address's form (an ssh alias), not the project.
+ *  `now` can be up to five seconds old (`REMOTE_URL_TTL`, remotes.rs), so the view's
+ *  own later read can be newer, and a change made outside the app while a landing is
+ *  held goes unseen. */
 function refusedByProject(
   target: LiveTarget,
   project: string,
@@ -409,30 +458,23 @@ export function openNotification(
   void (async () => {
     const target = await resolveLiveTarget(n, superseded);
     // Until the view's own gate holds, it shows the fork's pull request of the same
-    // number, so an upstream one waits here for the reads that gate rests on, and
-    // for the project the remote names now when its stamp (untrusted, as `repoId`)
-    // says which one the pull request is in.
+    // number, so an upstream one waits here for the reads that gate rests on, and for
+    // the remote's: its provider, and its project when the stamp (untrusted, as
+    // `repoId`) says which one the pull request is in.
     const needsUpstream =
       t.type === "pr" && t.kind === "remote" && t.lens === "upstream";
     const project =
       needsUpstream && typeof t.upstreamProject === "string"
         ? t.upstreamProject
         : "";
-    let reads: UpstreamReads = {};
+    let reads: UpstreamReads | undefined;
     if (target !== null && needsUpstream && !superseded()) {
-      reads = await withDeadline<UpstreamReads>(
-        Promise.all([
-          project === ""
-            ? undefined
-            : repoOriginPath(target.repoPath, "upstream"),
-          refreshUpstreamLens(queryClient, target.repoPath),
-        ]).then(
-          ([remote]) => ({ now: remote?.path }),
-          (error: unknown) => ({ error }),
-        ),
-        Date.now() + UPSTREAM_READ_BUDGET_MS,
-        "late",
-      );
+      const deadline = Date.now() + UPSTREAM_READ_BUDGET_MS;
+      const [lens, remote] = await Promise.all([
+        readBy(refreshUpstreamLens(queryClient, target.repoPath), deadline),
+        readBy(repoOriginPath(target.repoPath, "upstream"), deadline),
+      ]);
+      reads = { lens, remote };
     }
     if (superseded()) return;
     if (refusedByHiddenAi(queryClient, n) || refusedByDialog(n)) return;
@@ -444,16 +486,17 @@ export function openNotification(
       );
       return;
     }
-    if (reads === "late") {
-      toast.info(UPSTREAM_REFUSAL.late(target.repoName));
-      return;
+    if (reads) {
+      const { lens, remote } = reads;
+      if (refusedByRead(target, lens)) return;
+      // With no project to compare, a click the remote didn't answer still lands.
+      if (project !== "" && refusedByRead(target, remote)) return;
+      if (typeof remote === "object" && "value" in remote) {
+        const { provider, path } = remote.value;
+        if (refusedByProvider(target, provider)) return;
+        if (project !== "" && refusedByProject(target, project, path)) return;
+      }
     }
-    if ("error" in reads) {
-      toastError(reads.error);
-      return;
-    }
-    if (project !== "" && refusedByProject(target, project, reads.now ?? ""))
-      return;
     if (needsUpstream && refusedByLens(queryClient, target)) return;
     // A new-tab jump adds the target's tab only past every refusal above; a late
     // or failed add opens nothing, and the check below covers its wait.
@@ -544,7 +587,9 @@ export function openNotification(
       ...target,
       kind: t.kind,
       ref: t.ref,
-      section: KIND_SECTION[n.kind as NotificationKind] ?? null,
+      section: Object.hasOwn(KIND_SECTION, n.kind)
+        ? (KIND_SECTION[n.kind as NotificationKind] ?? null)
+        : null,
       // Hydrated rows are untrusted here too — a non-string can't address a
       // review card, so it reads as "no reveal" rather than travelling on.
       reviewId: typeof t.reviewId === "string" ? t.reviewId : null,

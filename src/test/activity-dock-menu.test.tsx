@@ -101,6 +101,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeStatus: vi.fn(),
   gitRemotes: vi.fn(),
   pathIsDir: vi.fn(async () => false),
+  repoOriginPath: vi.fn(async () => ({ path: "up/one", provider: "github" })),
   validateRepo: vi.fn(),
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({

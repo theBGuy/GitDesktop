@@ -1516,5 +1516,7 @@ const TONE_ICON: Record<NotificationTone, typeof CheckCircleIcon> = {
 function glyphFor(n: AppNotification): typeof CheckCircleIcon {
   // The cast reads a maybe-unknown kind against a closed map: hydrated rows are
   // untrusted, so the lookup must be allowed to miss into the tone fallback.
-  return KIND_GLYPH[n.kind as NotificationKind] ?? TONE_ICON[n.tone];
+  return Object.hasOwn(KIND_GLYPH, n.kind)
+    ? (KIND_GLYPH[n.kind as NotificationKind] ?? TONE_ICON[n.tone])
+    : TONE_ICON[n.tone];
 }
