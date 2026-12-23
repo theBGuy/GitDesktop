@@ -39,6 +39,8 @@ import { installTransport } from "@/lib/transport";
 const h = vi.hoisted(() => ({
   windows: true,
   plugin: [] as unknown[],
+  /** The plugin's live click listeners. */
+  taps: new Set<(event: unknown) => void>(),
   /** The event's live handlers; `listenGate` holds a registration open. */
   handlers: new Set<() => void>(),
   registered: 0,
@@ -63,7 +65,14 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
   sendNotification: (options: unknown) => {
     h.plugin.push(options);
   },
-  onAction: async () => ({ unregister: async () => undefined }),
+  onAction: async (cb: (event: unknown) => void) => {
+    h.taps.add(cb);
+    return {
+      unregister: async () => {
+        h.taps.delete(cb);
+      },
+    };
+  },
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (event: string, cb: () => void) => {
@@ -311,6 +320,7 @@ function refused(sentence: string) {
 beforeEach(async () => {
   h.windows = true;
   h.plugin.length = 0;
+  h.taps.clear();
   h.handlers.clear();
   h.registered = 0;
   h.listenGate = null;
@@ -794,11 +804,12 @@ describe("a click opens the user's own folders", () => {
   });
 
   it.each([
-    ["the list's", BETA],
-    ["the worktree list's", FIX],
+    ["the list's", BETA, [BETA]],
+    // The listing checkout's identity too, which the folder's has to match.
+    ["the worktree list's", FIX, [BETA, FIX, FIX]],
   ])(
     "in another case and slash, with git given %s spelling",
-    async (_n, folder) => {
+    async (_n, folder, identities) => {
       withWorktrees();
       list(BETA);
       await mount();
@@ -811,9 +822,68 @@ describe("a click opens the user's own folders", () => {
       );
       expect(opened()).toEqual([folder]);
       expect(askedOfGit("validate_repo")).toEqual([folder]);
-      expect(askedOfGit("git_repo_identity")).toEqual([folder]);
+      expect(askedOfGit("git_repo_identity")).toEqual(identities);
     },
   );
+});
+
+describe("a click on a pop-up the plugin showed", () => {
+  const EVIL = "C:/evil/beta";
+  /** Sends a notification about `repoPath` and clicks the plugin's pop-up for it. */
+  async function tapped(repoPath: string) {
+    disk[EVIL] = { id: `${EVIL}/.git` };
+    list(BETA);
+    await mount();
+    emitNotification({
+      source: "prActivity",
+      row: {
+        kind: "ci-run",
+        tone: "info",
+        title: "the row",
+        repoPath,
+        repoName: "beta",
+        target: { type: "run", runId: 9 },
+      },
+      os: { title: "the row", body: "body", focus: "always" },
+    });
+    await flush();
+    expect(h.plugin).toHaveLength(1);
+    expect(h.taps.size).toBe(1);
+    forget();
+    act(() => {
+      for (const cb of [...h.taps])
+        cb({ actionId: "tap", inputValue: null, notification: h.plugin[0] });
+    });
+    await flush();
+  }
+
+  describe.each<[string, () => Promise<boolean>]>([
+    ["answered false", async () => false],
+    ["rejected", () => Promise.reject(new Error("refused"))],
+  ])("after our Windows sender %s", (_n, answered) => {
+    beforeEach(() => {
+      show = answered;
+    });
+
+    it("opens a listed repository", async () => {
+      await tapped(BETA);
+      expect(opened()).toEqual([BETA]);
+      expect(info).not.toHaveBeenCalled();
+    });
+
+    it("refuses an unlisted one, and git never sees it", async () => {
+      await tapped(EVIL);
+      refused(UNLISTED);
+      expect(handedOver()).not.toContain("evil");
+    });
+  });
+
+  it("off Windows opens an unlisted one", async () => {
+    h.windows = false;
+    await tapped(EVIL);
+    expect(opened()).toEqual([EVIL]);
+    expect(info).not.toHaveBeenCalled();
+  });
 });
 
 describe("a click for any other folder is refused, and git never sees it", () => {
@@ -931,6 +1001,50 @@ describe("a click for any other folder is refused, and git never sees it", () =>
     await row();
     await clicked(run(FIX, BETA_ID));
     refused(GONE);
+  });
+
+  describe("a folder only a worktree list names", () => {
+    beforeEach(() => {
+      withWorktrees();
+      list(BETA);
+    });
+
+    it("is refused once another repository is in it", async () => {
+      disk[FIX] = { id: `${FIX}/.git` };
+      await mount();
+      await row();
+      await clicked(run(FIX));
+      refused(GONE);
+    });
+
+    it("is refused then with the newcomer's own identity too", async () => {
+      disk[FIX] = { id: `${FIX}/.git` };
+      await mount();
+      await row();
+      await clicked(run(FIX, `${FIX}/.git`));
+      refused(GONE);
+    });
+
+    it("gives way to the main checkout then, with the listed identity", async () => {
+      disk[FIX] = { id: `${FIX}/.git` };
+      await mount();
+      await clicked(run(FIX, BETA_ID));
+      expect(opened()).toEqual([BETA]);
+      expect(info).not.toHaveBeenCalled();
+    });
+
+    it("is refused when the listing checkout's identity can't be read", async () => {
+      await mount();
+      await row();
+      installTransport({
+        invoke: (cmd, args) =>
+          cmd === "git_repo_identity" && args?.repoPath === BETA
+            ? Promise.reject(new Error("git is locked"))
+            : (answer(cmd, args) as Promise<never>),
+      });
+      await clicked(run(FIX));
+      refused(GONE);
+    });
   });
 
   it("a list that can't be read says it couldn't be checked", async () => {

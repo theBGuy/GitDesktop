@@ -1548,6 +1548,33 @@ describe("an upstream pull request opens only where its view resolves upstream",
     },
   );
 
+  it.each<[string, () => Promise<RepoOrigin>]>([
+    ["fails", () => Promise.reject(new Error("git is locked"))],
+    ["answers no provider", async () => upstreamAt("")],
+    ["never answers", never],
+  ])(
+    "the upstream read's GitLab is refused when the origin read %s",
+    async (_n, origin) => {
+      await mount();
+      await emit(UPSTREAM);
+      client.setQueryData(forgeStatusOptions(OTHER).queryKey, FORK);
+      vi.mocked(repoOriginPath).mockImplementation(async (_repo, remote) =>
+        remote === "upstream"
+          ? { ...upstreamAt("up/one"), provider: "gitlab" }
+          : origin(),
+      );
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      act(() => {
+        for (const cb of [...os.listeners])
+          cb({ actionId: "tap", inputValue: null, notification: os.sent[0] });
+      });
+      await act(() => vi.advanceTimersByTimeAsync(5_100));
+      expect(navCalls()).toEqual([]);
+      expect(info.mock.calls).toEqual([[REFUSED.notGitHub]]);
+      expect(rowOf("upstream pr")?.read).toBe(false);
+    },
+  );
+
   it("an origin that answers no provider stops nothing", async () => {
     await mount();
     await emit(UPSTREAM);

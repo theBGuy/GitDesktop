@@ -90,6 +90,9 @@ const KNOWN_READ_BUDGET_MS = 5_000;
 interface KnownFolders {
   /** The click's folder; null when it isn't known. */
   folder: string | null;
+  /** The checkout whose worktree list named `folder`; absent when it is stored. A list
+   *  goes on naming a removed worktree's folder once another repository is in it. */
+  listedBy?: string;
   /** The main checkout its `repoId` names, else the folder of the open tab holding that
    *  repository; null when neither is known. */
   main: () => Promise<string | null>;
@@ -178,6 +181,7 @@ async function findKnownFolders(
           ...(list ?? []),
         ];
   let folder: string | null = null;
+  let listedBy: string | undefined;
   let late = Date.now() >= deadline;
   const asked = new Set<string>();
   for (const path of askable) {
@@ -219,8 +223,22 @@ async function findKnownFolders(
         break;
       }
       if (normPath(root) !== normPath(path)) continue;
-    } else if (mainOf !== null) main ??= named(mainOf);
+    } else if (main === null && mainOf !== null && stamp !== undefined) {
+      // As with `listedBy`, the folder named can hold another repository by now, so
+      // the asked checkout must be the one the stamp names.
+      const listedMain = named(mainOf);
+      if (listedMain !== null) {
+        const verdict = await withDeadline<"match" | "mismatch" | "unknown">(
+          identityVerdict(path, stamp),
+          deadline,
+          "unknown",
+        );
+        if (superseded()) return null;
+        if (verdict === "match") main = listedMain;
+      }
+    }
     folder = named(n.repoPath);
+    if (folder !== null) listedBy = path;
     // A list naming the main checkout is the whole repository's.
     if (folder !== null || main !== null) break;
   }
@@ -231,6 +249,7 @@ async function findKnownFolders(
   };
   return {
     folder,
+    listedBy,
     main: async () => main ?? tab?.path ?? null,
     late,
     unfound: unfound(),
@@ -308,7 +327,20 @@ async function resolveLiveTarget(
   const folder = known ? known.folder : n.repoPath;
   const captured = folder === null ? null : await readRepo(folder);
   if (superseded()) return null;
-  if (captured) {
+  // A folder only a worktree list names must be the listing checkout's repository, on
+  // git's own answer for both; anything less than a match is no proof.
+  let proven = true;
+  if (captured && known?.listedBy !== undefined) {
+    const lister = await repoIdentityUnmemoized(known.listedBy).catch(
+      () => null,
+    );
+    if (superseded()) return null;
+    proven =
+      lister !== null &&
+      (await identityVerdict(captured.root, lister)) === "match";
+    if (superseded()) return null;
+  }
+  if (captured && proven) {
     if (stamp === undefined) {
       // With no identity to check, only the stored folder itself is that
       // repository: git's walk-up answers an ENCLOSING repo for a folder that
@@ -475,8 +507,8 @@ function readBy<T>(
 }
 
 /** The reads for every upstream click: the lens gate's caches, the `upstream` remote for
- *  its project, and `origin` for the provider, since the `upstream` read rejects when
- *  that remote names a local folder. */
+ *  its project, and `origin`. Either remote read's provider is `origin`'s; the separate
+ *  one is there because the `upstream` read rejects when that remote is a local folder. */
 interface UpstreamReads {
   lens: UpstreamRead<void>;
   remote: UpstreamRead<RepoOrigin>;
@@ -523,11 +555,21 @@ function refusedByRead(
   return false;
 }
 
-/** Whether `target`'s `origin` is on another host than GitHub, saying so when it is.
- *  The view reads by `origin`'s host, where the lens means nothing, so it would show
- *  that host's request of the same number. "" is a missing remote, not a host. */
-function refusedByProvider(target: LiveTarget, provider: string): boolean {
-  if (provider === "github" || provider === "") return false;
+/** Whether either read puts `target`'s `origin` on another host than GitHub, saying so
+ *  once. The view reads by that host, where the lens means nothing, so it would show its
+ *  request of the same number. "" is a missing remote, not a host. */
+function refusedByProvider(
+  target: LiveTarget,
+  { origin, remote }: UpstreamReads,
+): boolean {
+  const elsewhere = [origin, remote].some(
+    (read) =>
+      typeof read === "object" &&
+      "value" in read &&
+      read.value.provider !== "github" &&
+      read.value.provider !== "",
+  );
+  if (!elsewhere) return false;
   toast.info(UPSTREAM_REFUSAL.notGitHub(target.repoName));
   return true;
 }
@@ -708,16 +750,11 @@ export function openNotification(
       return;
     }
     if (reads) {
-      const { lens, remote, origin } = reads;
+      const { lens, remote } = reads;
       if (refusedByRead(target, lens)) return;
       // With no project to compare, a click the remote didn't answer still lands.
       if (project !== "" && refusedByRead(target, remote)) return;
-      if (
-        typeof origin === "object" &&
-        "value" in origin &&
-        refusedByProvider(target, origin.value.provider)
-      )
-        return;
+      if (refusedByProvider(target, reads)) return;
       if (
         project !== "" &&
         typeof remote === "object" &&

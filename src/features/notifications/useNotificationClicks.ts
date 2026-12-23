@@ -79,9 +79,11 @@ export function useNotificationClicks({ ready }: { ready: boolean }) {
   };
 
   const onClick = useEffectEvent((click: NotificationClick) => {
-    if (canLand) open(click, false);
+    if (canLand) open(click, isWindows);
   });
-  // These left the process and came back, so they open only the user's own folders.
+  // On Windows a click opens only the user's own folders, whichever sender showed the
+  // notification: these came back from outside the process, and the plugin's pop-up,
+  // shown when our own sender can't, follows the same rule.
   const landWaiting = useEffectEvent(() => {
     if (!canLand) return;
     for (const click of claimWaiting()) open(click, true);
