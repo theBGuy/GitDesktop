@@ -78,11 +78,12 @@ fn is_installed(exe: &Path, debug_build: bool) -> bool {
             .any(|marker| exe.with_file_name(marker).exists())
 }
 
-/// The running exe, when it [`is_installed`].
+/// The running exe, when it [`is_installed`]. A test build never counts, since a release
+/// one has no debug assertions and its folder doesn't give it away.
 fn own_exe() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
-        .filter(|exe| is_installed(exe, cfg!(debug_assertions)))
+        .filter(|exe| is_installed(exe, cfg!(any(debug_assertions, test))))
 }
 
 /// The activator's class id. Derived from the identifier so a build with another one can't

@@ -657,6 +657,13 @@ function withWorktrees() {
   for (const p of worktrees) disk[p] = { id: BETA_ID, worktrees };
 }
 
+/** `count` repositories on the fake disk with no worktrees beside themselves. */
+function otherRepos(count: number) {
+  const paths = Array.from({ length: count }, (_, i) => `C:/repos/other-${i}`);
+  for (const p of paths) disk[p] = { id: `${p}/.git` };
+  return paths;
+}
+
 describe("a click opens the user's own folders", () => {
   it.each<[string, () => void, string]>([
     ["in the repository list", () => list("C:/repos/gamma", BETA), BETA],
@@ -687,6 +694,20 @@ describe("a click opens the user's own folders", () => {
     await clicked(run(FIX, id));
     expect(opened()).toEqual([FIX]);
     expect(askedOfGit("git_worktree_list_user")).toEqual(asked);
+  });
+
+  it("a worktree of the eleventh listed repository, without its identity", async () => {
+    withWorktrees();
+    const others = otherRepos(10);
+    list(...others, BETA);
+    await mount();
+    await clicked(run(FIX));
+    expect(opened()).toEqual([FIX]);
+    expect(askedOfGit("git_worktree_list_user")).toEqual([
+      SCREEN,
+      ...others,
+      BETA,
+    ]);
   });
 
   it.each([
@@ -961,6 +982,37 @@ describe("a click for any other folder is refused, and git never sees it", () =>
     expect(info).not.toHaveBeenCalled();
     await act(() => vi.advanceTimersByTimeAsync(200));
     refused(UNCHECKED);
+  });
+
+  it("so does a long list of slow repositories, and git is asked nothing more", async () => {
+    const others = otherRepos(40);
+    list(...others);
+    await mount();
+    await row();
+    forget();
+    installTransport({
+      invoke: async (cmd, args) => {
+        const answered = answer(cmd, args);
+        if (cmd === "git_worktree_list_user")
+          await new Promise((r) => setTimeout(r, 300));
+        return (await answered) as never;
+      },
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    backend.push(run(EVIL));
+    fire();
+    await act(() => vi.advanceTimersByTimeAsync(4_900));
+    expect(info).not.toHaveBeenCalled();
+    // One ask every 300 ms since the click, so the next would come after the deadline.
+    expect(askedOfGit("git_worktree_list_user")).toEqual(
+      [SCREEN, ...others].slice(0, 17),
+    );
+    const asked = calls.length;
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    refused(UNCHECKED);
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(calls).toHaveLength(asked);
+    expect(handedOver()).not.toContain("evil");
   });
 
   it("says nothing and asks git nothing once the user moved on during the check", async () => {

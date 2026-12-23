@@ -53,12 +53,16 @@ const isLens = (v: unknown): v is "origin" | "upstream" =>
 
 type Fields = Record<string, unknown>;
 
-/** Total over the target types, so one added without a reader fails to compile. Each
- *  answers a new object of checked fields, or null when any of them is wrong. */
+/** `T` with every key present, an optional one's value possibly undefined. */
+type EveryKey<T> = { [K in keyof Required<T>]: T[K] };
+
+/** Total over the target types and their fields, so a target added without a reader, or a
+ *  field its reader leaves out, fails to compile. Each answers a new object of checked
+ *  fields, or null when any of them is wrong. */
 const TARGET_READERS: {
   [T in NotificationTarget["type"]]: (
     t: Fields,
-  ) => Extract<NotificationTarget, { type: T }> | null;
+  ) => EveryKey<Extract<NotificationTarget, { type: T }>> | null;
 } = {
   pr: ({ kind, ref, lens, upstreamProject, reviewId }) => {
     if (kind !== "remote" && kind !== "local") return null;
@@ -93,7 +97,7 @@ function readTarget(x: unknown): NotificationTarget | null {
 /** Reads back a click our Windows sender handed out. Any program running as the user can
  *  send one, so it is a new object of checked fields only, or null when any present field
  *  is wrong. Whether its folder may be opened is `openNotification`'s `knownOnly`. */
-export function readOsClick(x: unknown): NotificationClick | null {
+export function readOsClick(x: unknown): EveryKey<NotificationClick> | null {
   if (typeof x !== "object" || x === null) return null;
   const { id, kind, repoPath, repoName, repoId, target } = x as Fields;
   if (
@@ -104,7 +108,7 @@ export function readOsClick(x: unknown): NotificationClick | null {
     !absentOr(repoId, isPath)
   )
     return null;
-  if (target === undefined) return { id, kind, repoPath, repoName, repoId };
-  const read = readTarget(target);
-  return read && { id, kind, target: read, repoPath, repoName, repoId };
+  const read = target === undefined ? undefined : readTarget(target);
+  if (read === null) return null;
+  return { id, kind, target: read, repoPath, repoName, repoId };
 }

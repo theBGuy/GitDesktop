@@ -1428,11 +1428,11 @@ describe("an upstream pull request opens only where its view resolves upstream",
       upstreamAt("Up/ONE"),
     );
     await click();
-    // The project comes from `upstream`, the provider from `origin`.
-    expect(vi.mocked(repoOriginPath).mock.calls).toEqual([
-      [OTHER, "upstream"],
-      [OTHER],
-    ]);
+    // The project comes from `upstream`, the provider from `origin`, in either order.
+    const reads = vi.mocked(repoOriginPath).mock.calls;
+    expect(reads).toHaveLength(2);
+    expect(reads).toContainEqual([OTHER, "upstream"]);
+    expect(reads).toContainEqual([OTHER]);
     expect(navCalls().map(([n]) => n)).toEqual(["openPr"]);
     expect(info).not.toHaveBeenCalled();
   });

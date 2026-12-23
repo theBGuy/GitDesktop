@@ -5559,8 +5559,8 @@ Sections:
   does. If a dialog is open at that point, nothing opens and the app tells you so. On
   Windows, clicks work from the pop-up and from Action Center, even after you quit
   GitDesktop: the click starts the app, then opens the right place. A Windows click opens
-  a repository only if it's in your repository list or open in a tab, or is a worktree of
-  one that is; otherwise the app comes forward and says why. Clicking the entry in the
+  a repository only if it's open or in your repository list, or is a worktree of one that
+  is; otherwise the app comes forward and says why. Clicking the entry in the
   bell has no such limit. On macOS and Linux, clicks work until you quit GitDesktop, and
   on macOS that includes entries in Notification Center. On those two, for a notification
   from before you quit, open its entry from the bell, if its source also lands there. On

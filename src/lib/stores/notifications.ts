@@ -485,8 +485,16 @@ export function refuseIfSwitched(
 /** Whether the inbox still holds the row `id` names; false for no id. */
 export const hasNotification = (id: string | undefined): boolean =>
   id !== undefined && useNotifStore.getState().items.some((i) => i.id === id);
-export const markNotificationRead = (id: string): void =>
-  useNotifStore.getState().markRead(id);
+/** Marks the row read. A click that starts the app can come before the inbox is read
+ *  from disk, so the mark is made again once it has been. */
+export function markNotificationRead(id: string): void {
+  const { hydrated, markRead } = useNotifStore.getState();
+  markRead(id);
+  if (hydrated) return;
+  void hydrateFromDisk()
+    .then(() => markRead(id))
+    .catch(() => undefined);
+}
 export const markAllNotificationsRead = (): void =>
   useNotifStore.getState().markAllRead();
 export const clearNotification = (id: string): void =>

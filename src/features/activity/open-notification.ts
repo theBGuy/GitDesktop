@@ -175,7 +175,7 @@ async function findKnownFolders(
       : [
           useUiStore.getState().repoPath,
           ...tabs.map((t) => t.path),
-          ...(list ?? []).slice(0, MAX_RECENTS_SCANNED),
+          ...(list ?? []),
         ];
   let folder: string | null = null;
   let late = Date.now() >= deadline;
