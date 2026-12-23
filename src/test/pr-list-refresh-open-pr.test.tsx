@@ -620,9 +620,10 @@ describe("the list's Refresh with no remote pull request open (AC-RF3)", () => {
   );
 });
 
+const HOSTED = "github/github.com/o/r";
 /** The header's lookup of the checked-out branch's requests, kept observed. */
 function BranchLookup() {
-  usePrsForBranch(REPO, "feat", true, "origin");
+  usePrsForBranch(REPO, "feat", true, "origin", HOSTED);
   return null;
 }
 
@@ -638,7 +639,7 @@ it("the list's Refresh re-reads the branch lookup", async () => {
 });
 
 it("the list's Refresh replaces a branch lookup still on its first read, whose older answer never lands", async () => {
-  const lookupKey = ["repo", REPO, "prs", "origin", "feat"];
+  const lookupKey = ["repo", REPO, "prs", "origin", "feat", HOSTED];
   let answerFirst: (rows: PrInfo[]) => void = () => undefined;
   vi.mocked(forgePrsForBranch).mockReturnValueOnce(
     new Promise((resolve) => {

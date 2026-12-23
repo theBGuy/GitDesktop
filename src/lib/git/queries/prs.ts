@@ -59,9 +59,19 @@ export function usePrsForBranch(
   head: string | null,
   enabled: boolean,
   lens: RemoteLens,
+  /** The repository origin points at, for a caller that must never show another
+   *  one's rows. Appended, since callers read the axes ahead of it by position. */
+  hosted?: string,
 ) {
   return useQuery({
-    queryKey: ["repo", repo, "prs", lens, head ?? ""] as const,
+    queryKey: [
+      "repo",
+      repo,
+      "prs",
+      lens,
+      head ?? "",
+      ...(hosted === undefined ? [] : [hosted]),
+    ] as const,
     queryFn: () => api.forgePrsForBranch(repo, head ?? "", lens),
     enabled: enabled && head !== null,
     staleTime: 30_000,

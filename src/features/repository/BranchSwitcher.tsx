@@ -1085,14 +1085,21 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // numbered on the trigger. The branch on origin is resolved first and only
   // requests on that name count; with none resolved, nothing is asked or shown.
   // The gate is re-applied to the rows because closing it keeps the last answer
-  // cached.
+  // cached. Keyed by the hosted repository too: after origin changes outside the
+  // app, a failed re-read would otherwise keep the old repository's rows.
   const originBranch = head
     ? originBranchOf(
         head,
         (branches.data ?? []).find((b) => b.name === head.name),
       )
     : null;
-  const currentPrs = usePrsForBranch(repoPath, originBranch, canGh, "origin");
+  const currentPrs = usePrsForBranch(
+    repoPath,
+    originBranch,
+    canGh,
+    "origin",
+    [gh.data?.provider, gh.data?.host, gh.data?.repo].join("/"),
+  );
   const shownPrs =
     canGh && head && originBranch !== null
       ? openPrsOn(currentPrs.data ?? [], originBranch, head)

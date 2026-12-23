@@ -302,8 +302,10 @@ function renderSwitcher(extra: ReactNode = null) {
 }
 
 const FORGE_KEY = ["repo", REPO, "forge-status"] as const;
-const prsKey = (branch: string) =>
-  ["repo", REPO, "prs", "origin", branch] as const;
+const HOSTED = "github/example.test/o/r";
+/** The header's own lookup, which names the hosted repository last. */
+const prsKey = (branch: string, hosted = HOSTED) =>
+  ["repo", REPO, "prs", "origin", branch, hosted] as const;
 const trigger = (name: string | RegExp = /^feat/) =>
   screen.findByRole("button", { name });
 const line = () => document.querySelector<HTMLElement>("[data-branch-pr]");
@@ -736,6 +738,22 @@ describe("whose request it is", () => {
       { on: unpublished, asked: "feat", open: [own] },
     ],
     [
+      "beside a merged and a closed request the open list still holds",
+      {
+        on: headOn("feat"),
+        asked: "feat",
+        open: [pr(840, { state: "MERGED" }), own, pr(12, { state: "CLOSED" })],
+      },
+    ],
+    [
+      "unpublished, routed to origin beside a fork's closed request",
+      {
+        on: unpublished,
+        asked: "feat",
+        open: [pr(5, { crossRepository: true, state: "CLOSED" }), own],
+      },
+    ],
+    [
       "gone upstream, routed to origin",
       {
         on: headOn("feat", { upstreamGone: true }),
@@ -901,6 +919,14 @@ describe("whose request it is", () => {
     ...NO_PUSH,
   });
   const none: [string, Row][] = [
+    [
+      "only requests that already read merged or closed",
+      {
+        on: headOn("feat"),
+        asked: "feat",
+        open: [pr(847, { state: "MERGED" }), pr(12, { state: "CLOSED" })],
+      },
+    ],
     [
       "an agent session's branch whose bare push updates origin's main",
       {
@@ -1458,6 +1484,40 @@ it("an origin change drops the old origin's number at once, and a failed read br
   await expectPlain();
 });
 
+describe("origin changed outside the app", () => {
+  const MOVED = prsKey("feat", "github/example.test/o/moved");
+  /** The status names another repository on its next read. */
+  async function moved(client: QueryClient) {
+    status = forge({ repo: "o/moved" });
+    await act(() => client.refetchQueries({ queryKey: FORGE_KEY }));
+  }
+
+  // Control: drop the hosted repository at the header's lookup; first failure:
+  // #847 still shows.
+  it("drops the old repository's number when the new one's lookup fails", async () => {
+    vi.mocked(forgePrsForBranch).mockResolvedValue([pr(847)]);
+    const client = renderSwitcher();
+    await shownLine();
+    vi.mocked(forgePrsForBranch).mockRejectedValue({
+      kind: "gh",
+      message: "down",
+    });
+    await moved(client);
+    await waitFor(() => expect(line()).toBeNull());
+    await settledRead(client, MOVED, "error");
+    await expectPlain();
+  });
+
+  it("shows the new repository's number", async () => {
+    vi.mocked(forgePrsForBranch).mockResolvedValue([pr(847)]);
+    const client = renderSwitcher();
+    await shownLine();
+    vi.mocked(forgePrsForBranch).mockResolvedValue([pr(12)]);
+    await moved(client);
+    await waitFor(() => expect(drawn(line() as HTMLElement)).toBe("#12"));
+  });
+});
+
 it("another repository's same-named branch never shows the first one's number", async () => {
   const OTHER = "C:/repos/elsewhere";
   vi.mocked(forgePrsForBranch).mockImplementation((repo) =>
@@ -1619,7 +1679,7 @@ describe("the background pull request poll", () => {
 
   /** Another by-branch lookup in the same repository, kept observed. */
   function Lookup({ branch }: { branch: string }) {
-    usePrsForBranch(REPO, branch, true, "origin");
+    usePrsForBranch(REPO, branch, true, "origin", HOSTED);
     return null;
   }
   const asks = (branch: string) =>
@@ -1672,6 +1732,26 @@ describe("the background pull request poll", () => {
     await waitFor(() => expect(line()).toBeNull());
   });
 
+  // Control: drop the old name from the poll's re-read; first failure: the old
+  // name is asked once.
+  it("a rename seen while the old name's first lookup is pending never lands its older answer", async () => {
+    const answers: ((rows: PrInfo[]) => void)[] = [];
+    vi.mocked(forgePrsForBranch).mockImplementation(
+      () => new Promise((resolve) => answers.push(resolve)),
+    );
+    vi.mocked(forgePrPoll).mockResolvedValue([polled(847)]);
+    const client = mount();
+    await waitFor(() => expect(asks("feat")).toBe(1));
+    await settledRead(client, POLL_KEY);
+    await nextPoll(client, null, [polled(847, { headRefName: "moved" })]);
+    expect(asks("feat")).toBe(2);
+    await act(async () => answers[0]([pr(847)]));
+    await expectPlain();
+    await act(async () => answers[1]([]));
+    await settledRead(client, prsKey("feat"));
+    await expectPlain();
+  });
+
   it("re-reads a lookup under another name that holds the changed request", async () => {
     const old = { headRefName: "old" };
     const client = await primedBoth({ feat: [pr(847)], other: [pr(12, old)] }, [
@@ -1692,24 +1772,30 @@ describe("the background pull request poll", () => {
     );
     vi.mocked(forgePrPoll).mockResolvedValue([polled(847)]);
     let lookup: ReturnType<typeof usePrsForBranch> | undefined;
+    // Create PR's read: its key names no hosted repository, so the header's
+    // lookup is a second one.
     function Caller() {
       lookup = usePrsForBranch(REPO, "feat", true, "origin");
       return null;
     }
     const client = mount(<Caller />);
-    await waitFor(() => expect(forgePrsForBranch).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(forgePrsForBranch).toHaveBeenCalledTimes(2));
     await settledRead(client, POLL_KEY);
     const awaited = lookup?.refetch({ cancelRefetch: false });
-    expect(forgePrsForBranch).toHaveBeenCalledTimes(1);
+    expect(forgePrsForBranch).toHaveBeenCalledTimes(2);
     await nextPoll(client, null, [polled(847, { state: "MERGED" })]);
-    // The older answer first, then the replacement's, each on its own turn: a
+    // The older answers first, then the replacements', each on its own turn: a
     // caller let go early reads no rows at all.
-    await act(async () => answers[0]([pr(847)]));
+    await act(async () => {
+      for (const answer of answers.slice(0, 2)) answer([pr(847)]);
+    });
     await expectPlain();
-    await act(async () => answers[1]?.([]));
+    await act(async () => {
+      for (const answer of answers.slice(2)) answer([]);
+    });
     expect((await awaited)?.data).toEqual([]);
     expect(client.getQueryData(prsKey("feat"))).toEqual([]);
-    expect(forgePrsForBranch).toHaveBeenCalledTimes(2);
+    expect(forgePrsForBranch).toHaveBeenCalledTimes(4);
     await expectPlain();
   });
 

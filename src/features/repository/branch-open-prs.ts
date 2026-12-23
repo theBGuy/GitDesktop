@@ -79,7 +79,9 @@ export function originBranchOf(
 
 /**
  * Which of `rows` are the open requests of `branch`, the answer of
- * {@link originBranchOf} for `head`? A fork's request never is. In two cases
+ * {@link originBranchOf} for `head`? A row in any other state counts for
+ * nothing, since the forge's open list can lag the state a row already reports.
+ * A fork's request never is one of the branch's. In two cases
  * a fork's request on that name also makes every row doubtful, so none count: a
  * publishing branch (no upstream, or a gone one) and a local upstream with no
  * bare destination. A fork request checked out without edit access reads as the
@@ -91,7 +93,9 @@ export function openPrsOn(
   branch: string,
   head: BranchHead,
 ): PrInfo[] {
-  const named = rows.filter((pr) => pr.headRefName === branch);
+  const named = rows.filter(
+    (pr) => pr.state === "OPEN" && pr.headRefName === branch,
+  );
   const own = named.filter((pr) => !pr.crossRepository);
   const untied =
     willPublish(head) ||

@@ -152,6 +152,9 @@ export function usePrNotifications(repoPath: string): {
           old.headRefName !== pr.headRefName
         ) {
           heads.add(pr.headRefName);
+          // A renamed head's old name too: its lookup may still be on a first
+          // read, which holds no rows to match by number.
+          if (old) heads.add(old.headRefName);
           numbers.add(pr.number);
         }
       }
@@ -171,7 +174,8 @@ export function usePrNotifications(repoPath: string): {
         // Cancel first: an invalidate joins a read that has no data yet, whose
         // older answer would then land as fresh. Silent and in one tick, so a
         // caller awaiting that read (Create PR's duplicate check) gets the
-        // replacement's rows while something enabled observes the key.
+        // replacement's rows while something enabled observes the key; with
+        // nothing enabled there, it gets no new answer and has to ask again.
         void queryClient.cancelQueries(lookups, { silent: true });
         void queryClient.invalidateQueries(lookups);
       }
