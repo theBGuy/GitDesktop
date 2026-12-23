@@ -374,7 +374,7 @@ mod platform {
         /// What is wrong with the installed command's record. `runs` is whether a new
         /// terminal runs our launcher.
         fn record_warning(&self, runs: bool) -> Option<String> {
-            // Both sentences say to add it again, which this copy couldn't.
+            // Every sentence here says to add it again, which this copy couldn't.
             if !self.source().is_file() {
                 return None;
             }
@@ -385,6 +385,9 @@ mod platform {
                     app.display()
                 )),
                 Record::Usable(_) => None,
+                Record::Unreadable(message) => Some(format!(
+                    "GitDesktop can't tell which app the command opens. Remove it and add it again to use this one. {message}"
+                )),
             }
         }
 
@@ -429,7 +432,7 @@ mod platform {
 
         /// Repairs the record and re-copies a stale launcher, only where the command is
         /// installed: a remove can leave a launcher that was in use. One whose record names
-        /// another existing copy is that copy's.
+        /// another existing copy is that copy's, and one that can't be read may be.
         pub(super) fn refresh(&self) {
             let held = copy_lock();
             let launcher = self.launcher();
@@ -443,6 +446,7 @@ mod platform {
             match read_record(&launcher) {
                 Record::Usable(app) if !same_place(&app, &self.app) => return,
                 Record::Usable(_) => {}
+                Record::Unreadable(_) => return,
                 Record::Unusable { .. } => {
                     if self.write_record().is_err() {
                         return;
@@ -583,17 +587,17 @@ mod platform {
             })
         }
 
-        /// What a new terminal finds, our command being in `ours`. The shell's PATH was
-        /// captured once and the user may have edited it since, so an `installed` command,
-        /// a link or the package's, asks again whatever the first answer. That starts a
-        /// shell, so not before there is a command whose state it would tell.
+        /// What a new terminal finds, our command being in `ours`. For an `installed`
+        /// command, a link or the package's, only a PATH read now counts, since the user may
+        /// have edited it; a failed read leaves it unknown. Asking starts a shell, so not
+        /// before there is a command whose state it would tell.
         fn look(&self, ours: &Path, installed: bool) -> Option<Lookup> {
             let look = |dirs: &[PathBuf]| look_up(dirs, ours, |dir| program_in(dir, LINK_NAME));
-            let first = look(self.terminal_dirs.as_ref()?);
+            let captured = self.terminal_dirs.as_ref()?;
             if !installed {
-                return Some(first);
+                return Some(look(captured));
             }
-            Some((self.look_again)().map_or(first, |dirs| look(&dirs)))
+            (self.look_again)().map(|dirs| look(&dirs))
         }
 
         fn shadowed_by(&self, seen: Option<Lookup>) -> Option<String> {
@@ -1600,6 +1604,44 @@ mod windows_tests {
     }
 
     #[test]
+    fn a_record_that_cannot_be_read_is_left_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_DELETE: u32 = 4;
+        let mut p = place(r"Software\GitDesktopTest\TerminalUnreadable");
+        p.setup.install().unwrap();
+        let other = p.folder_with("other", "gitdesktop.exe");
+        let other = format!(r"{other}\gitdesktop.exe");
+        p.write_record(&other);
+        std::fs::write(p.setup.source(), "launcher two").unwrap();
+        p.setup.version = "2.0.0".into();
+
+        // Refuses a reader and still lets a writer replace the file.
+        let record = p.setup.dir.join(RECORD_FILE);
+        let hold = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_DELETE)
+                .open(&record)
+                .unwrap()
+        };
+        let held = hold();
+        p.setup.refresh();
+        drop(held);
+        assert_eq!(p.record(), other);
+        assert_eq!(p.launcher_body(), "launcher one");
+
+        let _held = hold();
+        let warning = p.setup.status().unwrap().warning.unwrap();
+        let start = format!(
+            "GitDesktop can't tell which app the command opens. Remove it and add it again to use this one. Couldn't read {}: ",
+            text(&record)
+        );
+        assert!(warning.starts_with(&start), "{warning}");
+        std::fs::remove_file(p.setup.source()).unwrap();
+        assert_eq!(p.setup.status().unwrap().warning, None);
+    }
+
+    #[test]
     fn each_settings_control_takes_back_only_its_own_path_entry() {
         let p = place(r"Software\GitDesktopTest\TerminalBesideMcp");
         let (ours, mcp) = (text(&p.setup.dir), text(p.root.path().join("bin")));
@@ -1679,20 +1721,28 @@ mod unix_tests {
         std::fs::create_dir(&app).unwrap();
         write_executable(&app.join("gitdesktop"), "");
         let bin = root.join("home/bin");
-        Place {
+        let mut place = Place {
             _guard: guard,
             setup: Setup {
-                terminal_dirs: Some(vec![root.join("none"), bin.clone()]),
+                terminal_dirs: None,
                 look_again: Box::new(|| None),
-                dir: bin,
+                dir: bin.clone(),
                 program: app.join("gitdesktop"),
                 refusal: None,
             },
             root,
-        }
+        };
+        place.searches(Some(vec![place.root.join("none"), bin]));
+        place
     }
 
     impl Place {
+        /// Makes `dirs` what the shell answers, both at first and when asked again.
+        fn searches(&mut self, dirs: Option<Vec<PathBuf>>) {
+            self.setup.terminal_dirs = dirs.clone();
+            self.setup.look_again = Box::new(move || dirs.clone());
+        }
+
         fn other_program(&self, folder: &str) -> PathBuf {
             let dir = self.root.join(folder);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1841,7 +1891,7 @@ mod unix_tests {
         std::fs::create_dir_all(&bin).unwrap();
         let mut check = |what: &str| {
             for dirs in [Some(vec![bin.clone()]), Some(vec![]), None] {
-                p.setup.terminal_dirs = dirs;
+                p.searches(dirs);
                 let status = p.setup.status().unwrap();
                 assert_eq!(status.state, TerminalCommandState::Absent, "{what}");
                 assert_eq!(
@@ -1892,7 +1942,7 @@ mod unix_tests {
         );
         assert_eq!(
             read(Some(&elsewhere), None),
-            (Some(false), off_path.clone(), 1),
+            (None, None, 1),
             "the second look failed"
         );
         assert_eq!(
@@ -1906,11 +1956,16 @@ mod unix_tests {
         );
         assert_eq!(
             read(Some(&bin), None),
-            (Some(true), None, 1),
-            "a good first answer stays"
+            (None, None, 1),
+            "a good first answer is an old one"
         );
         // The first look has only just failed.
         assert_eq!(read(None, Some(&bin)), (None, None, 0));
+
+        p.setup.terminal_dirs = Some(vec![bin]);
+        p.setup.look_again = Box::new(|| None);
+        let added = p.setup.install().unwrap();
+        assert_eq!(added.note.as_deref(), Some(ADDED_WITH_A_CAVEAT));
     }
 
     #[test]
@@ -1921,17 +1976,14 @@ mod unix_tests {
         let other = p.other_program("other");
         let ahead = vec![other.parent().unwrap().to_path_buf(), bin.clone()];
         p.setup.terminal_dirs = Some(ahead.clone());
-        for (again, shadowed_by) in [
-            (Some(ahead), Some(text(&other))),
-            (None, Some(text(&other))),
-            (Some(vec![bin]), None),
+        for (again, on_path, shadowed_by) in [
+            (Some(ahead), Some(true), Some(text(&other))),
+            (None, None, None),
+            (Some(vec![bin]), Some(true), None),
         ] {
             p.setup.look_again = Box::new(move || again.clone());
             let status = p.setup.status().unwrap();
-            assert_eq!(
-                (status.on_path, status.shadowed_by),
-                (Some(true), shadowed_by)
-            );
+            assert_eq!((status.on_path, status.shadowed_by), (on_path, shadowed_by));
         }
     }
 
@@ -1979,7 +2031,7 @@ mod unix_tests {
         p.setup.install().unwrap();
 
         let mut seen = |dirs: Option<Vec<&PathBuf>>| {
-            p.setup.terminal_dirs = dirs.map(|dirs| dirs.into_iter().cloned().collect());
+            p.searches(dirs.map(|dirs| dirs.into_iter().cloned().collect()));
             let status = p.setup.status().unwrap();
             (status.on_path, status.shadowed_by, status.warning)
         };
@@ -2024,9 +2076,9 @@ mod unix_tests {
         p.setup.install().unwrap();
         let folder = |program: &Path| program.parent().unwrap().to_path_buf();
         let bin = p.setup.dir.clone();
-        p.setup.terminal_dirs = Some(vec![folder(&private), bin.clone()]);
+        p.searches(Some(vec![folder(&private), bin.clone()]));
         assert_eq!(p.setup.status().unwrap().shadowed_by, None);
-        p.setup.terminal_dirs = Some(vec![folder(&private), folder(&other), bin]);
+        p.searches(Some(vec![folder(&private), folder(&other), bin]));
         assert_eq!(p.setup.status().unwrap().shadowed_by, Some(text(&other)));
     }
 
@@ -2114,13 +2166,23 @@ mod unix_tests {
         };
         let named = Some(text(&other));
         let first = Some(vec![&ahead, &usr_bin]);
-        assert_eq!(seen(first.clone(), None), (Some(true), named.clone()));
         assert_eq!(
-            seen(Some(vec![&usr_bin, &ahead]), None),
+            seen(first.clone(), first.clone()),
+            (Some(true), named.clone())
+        );
+        let behind = Some(vec![&usr_bin, &ahead]);
+        assert_eq!(
+            seen(behind.clone(), behind),
             (Some(true), None),
             "behind the package's"
         );
-        assert_eq!(seen(Some(vec![&ahead]), None), (Some(false), named));
+        let without = Some(vec![&ahead]);
+        assert_eq!(seen(without.clone(), without), (Some(false), named));
+        assert_eq!(
+            seen(first.clone(), None),
+            (None, None),
+            "the second look failed"
+        );
         assert_eq!(
             seen(first, Some(vec![&usr_bin])),
             (Some(true), None),

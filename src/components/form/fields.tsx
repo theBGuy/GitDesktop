@@ -22,9 +22,9 @@ import { useFieldContext } from "@/lib/form-context";
 /**
  * Bound form fields (used as `<field.TextField …/>` inside
  * `<form.AppField>`). Validation follows the app's quiet style: validators
- * gate the submit button; the only inline text is the optional `warning` —
- * a non-blocking hint, e.g. "Will be created as my-branch". A TextField can
- * also carry a fixed `hint`.
+ * gate the submit button and print no error. The inline text is optional: a
+ * `warning` that follows the value and never blocks, e.g. "Will be created as
+ * my-branch", and on a TextField a fixed `hint`.
  */
 
 function FieldWarning({

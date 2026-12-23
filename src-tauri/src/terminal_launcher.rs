@@ -26,6 +26,8 @@ use crate::launch_args::{
 const MCP_ELSEWHERE: &str = "On Windows the MCP server runs as gitdesktop-mcp. Add it in GitDesktop under Settings > MCP servers, then run gitdesktop-mcp mcp.";
 const APP_LOST: &str =
     "This command has lost track of GitDesktop. Open GitDesktop once, then try again.";
+/// For an app that can't be looked at: opening GitDesktop leaves such a record alone.
+const IF_IT_STAYS: &str = "If this keeps happening, remove the command in GitDesktop under Settings > Terminal, then add it again.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
@@ -110,6 +112,7 @@ fn decide(
             )
         }
         Record::Unusable { gone: None } => refuse(APP_LOST.to_owned(), 1),
+        Record::Unreadable(message) => refuse(format!("{message}\n{IF_IT_STAYS}"), 1),
     }
 }
 
@@ -408,6 +411,21 @@ mod tests {
                     1
                 )
             );
+        }
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_starts_nothing_and_says_so() {
+        let installed = Installed::new();
+        let message = "Couldn't read C:\\x: no answer";
+        for words in [&[][..], &["open"], &["clone", "owner/name"]] {
+            let outcome = decide(&args(words), Some(installed.dir.path()), ASKED_AT, || {
+                Record::Unreadable(message.to_owned())
+            });
+            let said = "Couldn't read C:\\x: no answer\n\
+                        If this keeps happening, remove the command in GitDesktop under \
+                        Settings > Terminal, then add it again.";
+            assert_eq!(outcome, says(said, true, 1), "{words:?}");
         }
     }
 

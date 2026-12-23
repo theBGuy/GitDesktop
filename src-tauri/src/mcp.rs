@@ -1102,12 +1102,13 @@ pub async fn mcp_global_status(app: tauri::AppHandle) -> AppResult<McpGlobalStat
 
 /// The part of [`mcp_global_status`] that needs no app, so tests bring their own `home`.
 fn global_status_from(home: Option<&Path>, launcher: AppResult<PathBuf>) -> McpGlobalStatus {
+    // One whose path a config can't spell is as unknown as one that wasn't found.
+    let launcher = launcher.and_then(|path| crate::mcp_launcher::config_text(&path));
     let launcher = launcher.ok();
     let status_in = |file: &[&str]| {
         let path = home?.join(file.iter().collect::<PathBuf>());
         let config = read_global_config(&path)?;
-        let ours = launcher.as_deref().unwrap_or(Path::new(""));
-        let status = classify_global_entry(&config, &ours.to_string_lossy());
+        let status = classify_global_entry(&config, launcher.as_deref().unwrap_or_default());
         Some(McpGlobalClientStatus {
             // An entry with an empty command would match the empty stand-in.
             current: status.current && launcher.is_some(),
@@ -1679,6 +1680,17 @@ mod tests {
         assert_eq!(read(home, unknown()), entries(false));
         let nothing = [(false, None, false), (false, None, false)];
         assert_eq!(read(None, unknown()), nothing);
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/apps/caf\xe9.AppImage"));
+            assert_eq!(read(home, Ok(odd.clone())), entries(false));
+            let lossy = odd.to_string_lossy().into_owned();
+            write(".claude.json", &lossy);
+            let [claude, _] = read(home, Ok(odd));
+            assert_eq!(claude, (true, Some(lossy), false));
+        }
     }
 
     #[test]

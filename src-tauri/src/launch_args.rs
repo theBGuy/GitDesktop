@@ -246,15 +246,18 @@ pub fn resolve(parsed: &Parsed, caller_dir: Option<&Path>) -> Result<Resolved, S
             let terminal_dir = kept_by_the_form(unicode(base)?)?;
             let source = mended(source);
             // Windows' `C:repo` depends on a current folder, and git would read it from
-            // the folder being cloned into, which the user can still change. Trimmed only
-            // here, as the clone form will: a local folder's name can start with a space.
+            // the folder being cloned into, which the user can still change.
             if !base.join(as_submitted(&source)).is_absolute() {
                 return Err(NO_BASE.to_owned());
             }
             if needs_its_space(base, &source, Path::try_exists) {
                 return Err(ends_in_a_space(base.join(&source)));
             }
-            let source = match local_source(base, &source, Path::try_exists) {
+            // As typed first, since a folder's name can start or end with a space, then as
+            // the form will submit it.
+            let local = local_source(base, &source, Path::try_exists)
+                .or_else(|| local_source(base, as_submitted(&source), Path::try_exists));
+            let source = match local {
                 Some(path) => kept_by_the_form(unicode(&path)?)?,
                 None if loses_a_space(&source) && names_a_full_path(&source) => {
                     kept_by_the_form(source)?
@@ -319,8 +322,12 @@ fn existing_folder(path: &Path) -> Result<String, String> {
         Ok(meta) if meta.is_dir() => Ok(text),
         Ok(_) => Err(format!("{} is a file, not a folder.", shown(&path))),
         Err(e) if names_nothing(&e) => Err(format!("There's no folder at {}.", shown(&path))),
-        Err(e) => Err(format!("Couldn't read {}: {e}", shown(&path))),
+        Err(e) => Err(could_not_read(&path, &e)),
     }
+}
+
+fn could_not_read(path: &Path, error: &io::Error) -> String {
+    format!("Couldn't read {}: {error}", shown(path))
 }
 
 /// The absolute path of the repository `source` names in `base`, if it names one. Git
@@ -471,19 +478,37 @@ pub enum Record {
     Unusable {
         gone: Option<PathBuf>,
     },
+    /// The record can't be read, or the app it names can't be looked at (its drive or share
+    /// may be away), so it may well be another copy's. Holds a finished message.
+    Unreadable(String),
 }
 
 /// Reads and classifies the record beside `launcher`.
 pub fn read_record(launcher: &Path) -> Record {
-    let text = std::fs::read_to_string(launcher.with_file_name(RECORD_FILE)).ok();
-    classify_record(text.as_deref(), launcher)
+    let record = launcher.with_file_name(RECORD_FILE);
+    classify_record(std::fs::read_to_string(&record), &record, launcher, |app| {
+        Ok(std::fs::metadata(app)?.is_file())
+    })
 }
 
-/// Classifies a record's `text` (`None` when it can't be read). The launcher starts
-/// only a `Usable` one, and a refresh rewrites only an `Unusable` one.
-pub fn classify_record(text: Option<&str>, launcher: &Path) -> Record {
-    let text = text.unwrap_or_default();
-    let line = text.strip_suffix('\n').unwrap_or(text);
+/// Classifies what reading `record`, the file beside `launcher`, gave. The launcher starts
+/// only a `Usable` one, and a refresh rewrites only an `Unusable` one. `is_file` looks at
+/// the app, and at the root of its path when nothing is found there.
+fn classify_record(
+    text: io::Result<String>,
+    record: &Path,
+    launcher: &Path,
+    is_file: impl Fn(&Path) -> io::Result<bool>,
+) -> Record {
+    let text = match text {
+        Ok(text) => text,
+        // Missing, or not UTF-8: a damaged record is repaired like a missing one.
+        Err(e) if names_nothing(&e) || e.kind() == io::ErrorKind::InvalidData => {
+            return Record::Unusable { gone: None }
+        }
+        Err(e) => return Record::Unreadable(could_not_read(record, &e)),
+    };
+    let line = text.strip_suffix('\n').unwrap_or(&text);
     let app = Path::new(line.strip_suffix('\r').unwrap_or(line));
     let exe = app
         .extension()
@@ -491,10 +516,24 @@ pub fn classify_record(text: Option<&str>, launcher: &Path) -> Record {
     if !app.is_absolute() || !exe {
         return Record::Unusable { gone: None };
     }
-    if !app.is_file() {
-        return Record::Unusable {
-            gone: Some(app.to_owned()),
-        };
+    // Windows answers "not found" for a drive or share that is away too, but then the root
+    // of the path doesn't answer either.
+    let is_away = || {
+        app.ancestors()
+            .last()
+            .is_some_and(|root| is_file(root).is_err())
+    };
+    match is_file(app) {
+        Ok(true) => {}
+        // No file's name holds a NUL, so one is damage that a later read would find again.
+        Err(e) if !line.contains('\0') && (!names_nothing(&e) || is_away()) => {
+            return Record::Unreadable(could_not_read(app, &e))
+        }
+        Ok(false) | Err(_) => {
+            return Record::Unusable {
+                gone: Some(app.to_owned()),
+            }
+        }
     }
     // A launcher that starts itself never stops.
     if same_file(app, launcher) {
@@ -1082,6 +1121,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stray_space_around_a_local_source_is_dropped_when_nothing_has_that_name() {
+        let cloned = |dir: &Path, source: &str, want: String| {
+            assert_eq!(
+                resolve_words(&["clone", source], Some(dir)),
+                Ok(Resolved::Clone {
+                    source: want,
+                    terminal_dir: text(dir),
+                }),
+                "{source:?}"
+            );
+        };
+        for made in ["name", "name.git", "name.bundle"] {
+            let dir = temp();
+            if made.ends_with(".bundle") {
+                std::fs::write(dir.path().join(made), "").unwrap();
+            } else {
+                std::fs::create_dir(dir.path().join(made)).unwrap();
+            }
+            for source in ["name ", " name", "\u{a0}name\u{feff}"] {
+                cloned(dir.path(), source, text(dir.path().join("name")));
+            }
+            for address in [" https://github.com/o/r ", " o/r "] {
+                cloned(dir.path(), address, address.to_owned());
+            }
+        }
+
+        let dir = temp();
+        for name in ["name", " name"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        cloned(dir.path(), " name", text(dir.path().join(" name")));
+        #[cfg(unix)]
+        {
+            let spaced = dir.path().join("name ");
+            std::fs::create_dir(&spaced).unwrap();
+            assert_eq!(
+                resolve_words(&["clone", "name "], Some(dir.path())),
+                refused_for_its_space(&spaced)
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_whose_name_ends_in_a_space_still_opens() {
@@ -1292,11 +1374,10 @@ mod tests {
                 let wanted = if refused {
                     refused_for_its_space(&full)
                 } else {
-                    let submitted = match (source == full, names.contains(&"demo")) {
-                        (true, _) => full.clone(),
-                        (false, true) => text(dir.path().join("demo")),
-                        // Only a name with the space in it would be a local one.
-                        (false, false) => source.to_owned(),
+                    let submitted = if source == full {
+                        full.clone()
+                    } else {
+                        text(dir.path().join("demo"))
                     };
                     Ok(Resolved::Clone {
                         source: submitted,
@@ -1358,16 +1439,18 @@ mod tests {
         for file in [&app, &launcher, &plain] {
             std::fs::write(file, "").unwrap();
         }
-        let classify = |record: &str| classify_record(Some(record), &launcher);
+        let classify = |body: &str| {
+            std::fs::write(launcher.with_file_name(RECORD_FILE), body).unwrap();
+            read_record(&launcher)
+        };
+        let lost = Record::Unusable { gone: None };
+        assert_eq!(read_record(&launcher), lost, "a missing record");
         for ending in ["", "\n", "\r\n"] {
             assert_eq!(
                 classify(&format!("{}{ending}", text(&app))),
                 Record::Usable(app.clone())
             );
         }
-
-        let lost = Record::Unusable { gone: None };
-        assert_eq!(classify_record(None, &launcher), lost);
         for record in [
             "",
             "\n",
@@ -1381,21 +1464,92 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(classify(&text(&launcher).to_uppercase()), lost);
 
-        let gone = dir.path().join("gone.exe");
-        assert_eq!(
-            classify(&text(&gone)),
-            Record::Unusable { gone: Some(gone) }
-        );
+        let folder = dir.path().join("folder.exe");
+        std::fs::create_dir(&folder).unwrap();
+        for gone in [
+            dir.path().join("gone.exe"),
+            app.join("below-a-file.exe"),
+            dir.path().join("nul\0.exe"),
+            folder,
+        ] {
+            assert_eq!(
+                classify(&text(&gone)),
+                Record::Unusable { gone: Some(gone) }
+            );
+        }
         // Only one line ending is dropped, so the rest is part of the name.
         assert!(matches!(
             classify(&format!("{}\n\n", text(&app))),
             Record::Unusable { .. }
         ));
 
-        assert_eq!(read_record(&launcher), lost);
-        std::fs::write(launcher.with_file_name(RECORD_FILE), text(&app)).unwrap();
-        assert_eq!(read_record(&launcher), Record::Usable(app));
         std::fs::write(launcher.with_file_name(RECORD_FILE), b"C:\\\xff.exe").unwrap();
         assert_eq!(read_record(&launcher), lost);
+    }
+
+    #[test]
+    fn a_record_or_an_app_that_cannot_be_read_is_not_called_missing() {
+        let dir = temp();
+        let launcher = dir.path().join("gitdesktop.exe");
+        let record = launcher.with_file_name(RECORD_FILE);
+        let app = dir.path().join("App.exe");
+        let failed = |kind: io::ErrorKind| io::Error::new(kind, "no answer");
+        let no_record = |kind| {
+            classify_record(Err(failed(kind)), &record, &launcher, |_: &Path| {
+                panic!("no app is named")
+            })
+        };
+        let no_app = |kind, root_answers: bool| {
+            let named = Ok(text(&app));
+            classify_record(named, &record, &launcher, |path: &Path| {
+                if root_answers && path.parent().is_none() {
+                    Ok(false)
+                } else {
+                    Err(failed(kind))
+                }
+            })
+        };
+        let unreadable = |path: &Path| {
+            let path = text(path);
+            Record::Unreadable(format!("Couldn't read {path}: no answer"))
+        };
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::TimedOut] {
+            assert_eq!(no_record(kind), unreadable(&record), "{kind:?}");
+            assert_eq!(no_app(kind, true), unreadable(&app), "{kind:?}");
+        }
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::InvalidFilename,
+            io::ErrorKind::NotADirectory,
+        ] {
+            assert_eq!(no_record(kind), Record::Unusable { gone: None }, "{kind:?}");
+            let gone = Some(app.clone());
+            assert_eq!(no_app(kind, true), Record::Unusable { gone }, "{kind:?}");
+            assert_eq!(no_app(kind, false), unreadable(&app), "{kind:?}, no root");
+        }
+    }
+
+    #[test]
+    fn an_app_the_system_cannot_look_at_is_not_called_gone() {
+        let dir = temp();
+        let launcher = dir.path().join("gitdesktop.exe");
+        // A share this PC doesn't have, which answers as one that is offline does.
+        #[cfg(windows)]
+        let app = {
+            let share = dir.path().file_name().unwrap().to_str().unwrap();
+            PathBuf::from(format!(r"\\localhost\{share}\dir\App.exe"))
+        };
+        #[cfg(unix)]
+        let app = {
+            let app = dir.path().join("App.exe");
+            std::os::unix::fs::symlink(&app, &app).unwrap();
+            app
+        };
+        std::fs::write(launcher.with_file_name(RECORD_FILE), text(&app)).unwrap();
+        let start = format!("Couldn't read {}: ", text(&app));
+        match read_record(&launcher) {
+            Record::Unreadable(message) => assert!(message.starts_with(&start), "{message}"),
+            other => panic!("{other:?}"),
+        }
     }
 }

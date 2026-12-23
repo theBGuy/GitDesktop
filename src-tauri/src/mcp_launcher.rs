@@ -394,7 +394,17 @@ pub async fn mcp_launcher_path(app: tauri::AppHandle) -> AppResult<String> {
     let path = tauri::async_runtime::spawn_blocking(move || ensure(&version))
         .await
         .map_err(|e| launcher_error(None, e))??;
-    Ok(path.to_string_lossy().into_owned())
+    config_text(&path)
+}
+
+/// `path` as an MCP client's config can hold it. A lossy spelling would name another file.
+pub(crate) fn config_text(path: &Path) -> AppResult<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        AppError::Command(format!(
+            "The name of {} isn't valid Unicode, so an MCP client can't start it. Rename it, then open GitDesktop again.",
+            path.display()
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -637,6 +647,23 @@ mod tests {
             "{framed}"
         );
         assert!(framed.contains(&dest.display().to_string()), "{framed}");
+    }
+
+    #[test]
+    fn a_config_gets_a_path_only_as_it_is_spelled() {
+        let plain = Path::new("apps").join("caf\u{e9}");
+        assert_eq!(config_text(&plain).unwrap(), plain.to_str().unwrap());
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let odd = Path::new(std::ffi::OsStr::from_bytes(b"/apps/caf\xe9.AppImage"));
+            assert_eq!(
+                config_text(odd).unwrap_err().to_string(),
+                "The name of /apps/caf\u{fffd}.AppImage isn't valid Unicode, so an MCP client \
+                 can't start it. Rename it, then open GitDesktop again."
+            );
+        }
     }
 
     /// Set up a temp bin dir with a copied launcher + marker and return
