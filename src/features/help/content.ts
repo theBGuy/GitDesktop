@@ -5556,12 +5556,17 @@ Sections:
   window isn't focused{{ai}}, apart from **Agent tasks finish**, which pings even while
   you're working elsewhere in the app{{/ai}}. Clicking one brings the window forward.
   When it has something to open, the click opens that, as clicking its entry in the bell
-  does. If a dialog is open at that point, nothing opens and the app tells you so. Clicks
-  work until you quit GitDesktop, and on Windows only while the pop-up is on screen. For
-  a notification from before you quit, or one that has moved to Action Center, open its
-  entry from the bell, if its source also lands there. On Linux with Wayland, the desktop
-  may leave the window behind the others, with the right place already open. On Xfce,
-  press the blank button in the pop-up, since clicking its text only closes it.
+  does. If a dialog is open at that point, nothing opens and the app tells you so. On
+  Windows, clicks work from the pop-up and from Action Center, even after you quit
+  GitDesktop: the click starts the app, then opens the right place. A Windows click opens
+  a repository only if it's in your repository list or open in a tab, or is a worktree of
+  one that is; otherwise the app comes forward and says why. Clicking the entry in the
+  bell has no such limit. On macOS and Linux, clicks work until you quit GitDesktop, and
+  on macOS that includes entries in Notification Center. On those two, for a notification
+  from before you quit, open its entry from the bell, if its source also lands there. On
+  Linux with Wayland, the desktop may leave the window behind the others, with the right
+  place already open. On Xfce, press the blank button in the pop-up, since clicking its
+  text only closes it.
   The sources are **CI checks finish**
   (which also carries a **Watch** choice of *My pull requests only* or *All open
   pull requests*), **Pull requests opened, merged, or closed**, **Creating a pull

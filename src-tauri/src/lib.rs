@@ -30,6 +30,7 @@ mod mcp;
 mod mcp_launcher;
 mod mcp_server;
 mod nav_guard;
+mod notification_clicks;
 mod opencode2;
 mod oplog;
 mod path_launcher;
@@ -118,6 +119,7 @@ pub fn run() {
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
                 tray::setup_tray(app.handle())?;
                 tray::raise_on_notification_click(app.handle());
+                notification_clicks::start(app.handle());
                 tray::init_window_title(app.handle());
                 // macOS-only: the menu bar is always present there, so it needs a
                 // real File menu. Other platforms reach the same actions through
@@ -179,6 +181,7 @@ pub fn run() {
         .manage(AppState::default())
         .manage(pty::PtyState::default())
         .manage(store_lock_commands::StoreLockState::default())
+        .manage(notification_clicks::NotificationClicks::default())
         .invoke_handler(tauri::generate_handler![
             git::repo::check_git_installed,
             git::repo::validate_repo,
@@ -863,6 +866,8 @@ pub fn run() {
             tray::quit_prompt_shown,
             tray::quit_prompt_closed,
             tray::quit_app,
+            notification_clicks::os_notification_show,
+            notification_clicks::os_notification_take_clicks,
             app_menu::set_recent_repos_menu,
         ])
         .build(tauri::generate_context!())

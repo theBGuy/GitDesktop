@@ -1428,7 +1428,11 @@ describe("an upstream pull request opens only where its view resolves upstream",
       upstreamAt("Up/ONE"),
     );
     await click();
-    expect(repoOriginPath).toHaveBeenCalledExactlyOnceWith(OTHER, "upstream");
+    // The project comes from `upstream`, the provider from `origin`.
+    expect(vi.mocked(repoOriginPath).mock.calls).toEqual([
+      [OTHER, "upstream"],
+      [OTHER],
+    ]);
     expect(navCalls().map(([n]) => n)).toEqual(["openPr"]);
     expect(info).not.toHaveBeenCalled();
   });
@@ -1522,10 +1526,40 @@ describe("an upstream pull request opens only where its view resolves upstream",
     },
   );
 
+  /** An `upstream` that names a local folder rejects its own read alone. */
+  const upstreamUnread =
+    (provider: string) =>
+    async (_repo: string, remote?: string): Promise<RepoOrigin> => {
+      if (remote === "upstream") throw new Error("git is locked");
+      return { ...upstreamAt("me/fork"), provider };
+    };
+
+  it.each(clicks)(
+    "%s with upstream unreadable and origin on GitLab is refused",
+    async (_n, click) => {
+      await mount();
+      await emit(UPSTREAM);
+      client.setQueryData(forgeStatusOptions(OTHER).queryKey, FORK);
+      vi.mocked(repoOriginPath).mockImplementation(upstreamUnread("gitlab"));
+      await click();
+      expect(navCalls()).toEqual([]);
+      expect(info.mock.calls).toEqual([[REFUSED.notGitHub]]);
+      expect(rowOf("upstream pr")?.read).toBe(false);
+    },
+  );
+
+  it("an origin that answers no provider stops nothing", async () => {
+    await mount();
+    await emit(UPSTREAM);
+    vi.mocked(repoOriginPath).mockImplementation(upstreamUnread(""));
+    await tap(os.sent[0]);
+    expect(navCalls().map(([n]) => n)).toEqual(["openPr"]);
+  });
+
   it("with no project stamped, a failed remote read stops nothing", async () => {
     await mount();
     await emit(UPSTREAM);
-    vi.mocked(repoOriginPath).mockRejectedValue(new Error("git is locked"));
+    vi.mocked(repoOriginPath).mockImplementation(upstreamUnread("github"));
     await tap(os.sent[0]);
     expect(navCalls().map(([n]) => n)).toEqual(["openPr"]);
     expect(info).not.toHaveBeenCalled();
@@ -1584,7 +1618,7 @@ describe("an upstream pull request opens only where its view resolves upstream",
     const error = vi.spyOn(toast, "error");
     await mount();
     await emit(stamped("up/one"));
-    vi.mocked(repoOriginPath).mockRejectedValue(new Error("git is locked"));
+    vi.mocked(repoOriginPath).mockImplementation(upstreamUnread("github"));
     await tap(os.sent[0]);
     expect(navCalls()).toEqual([]);
     expect(info).not.toHaveBeenCalled();

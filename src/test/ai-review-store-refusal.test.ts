@@ -1,9 +1,9 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AiSettings } from "@/lib/ai/types";
-import { repoOriginPath } from "@/lib/git/api";
+import { repoOriginPath, validateRepo } from "@/lib/git/api";
 import { repoIdentityUnmemoized } from "@/lib/git/repo-identity";
-import type { RepoOrigin } from "@/lib/git/types";
+import type { RepoInfo, RepoOrigin } from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
 import { saveReview } from "@/lib/pulls/reviews-history";
 import {
@@ -35,6 +35,7 @@ vi.mock("@/lib/git/api", () => ({
   }),
   readRepoInstructions: async () => null,
   repoOriginPath: vi.fn(),
+  validateRepo: vi.fn(),
 }));
 vi.mock("@/lib/settings/api", () => ({
   loadSettings: async () => ({ aiIgnorePatterns: [], globalInstructions: "" }),
@@ -165,9 +166,17 @@ describe("the repository a review's notice names", () => {
     expect(emitNotification).toHaveBeenCalledTimes(1);
     return vi.mocked(emitNotification).mock.calls[0][0].row;
   }
+  const rootAt = (root: string) => async (): Promise<RepoInfo> => ({
+    root,
+    name: "r",
+  });
   beforeEach(() => {
     streamTextMock.mockReset();
     vi.mocked(emitNotification).mockClear();
+    // The folder's own root, in another slash and case.
+    vi.mocked(validateRepo)
+      .mockReset()
+      .mockImplementation(rootAt(String.raw`\R`));
     vi.mocked(repoIdentityUnmemoized)
       .mockReset()
       .mockImplementation(async () => A);
@@ -196,6 +205,17 @@ describe("the repository a review's notice names", () => {
     ["finds no repository", async () => String.raw`\R`],
   ])("is left to the emit gate when the read %s", async (_n, answer) => {
     vi.mocked(repoIdentityUnmemoized).mockImplementation(answer);
+    const row = await rowOf(target, STOP);
+    expect(row.kind).toBe("review-ready");
+    expect(row).not.toHaveProperty("repoId");
+    expect(validateRepo).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, () => Promise<RepoInfo>]>([
+    ["is an enclosing repository's", rootAt("/")],
+    ["can't be read", () => Promise.reject(new Error("git timed out"))],
+  ])("is left to the emit gate when the root %s", async (_n, root) => {
+    vi.mocked(validateRepo).mockImplementation(root);
     const row = await rowOf(target, STOP);
     expect(row.kind).toBe("review-ready");
     expect(row).not.toHaveProperty("repoId");

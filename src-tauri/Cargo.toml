@@ -91,6 +91,17 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
+# Toasts whose clicks reach us from Action Center need our own COM activator
+# (notification_clicks/windows.rs); `#[implement]` expands to `windows_core` paths.
+windows = { version = "0.62", features = [
+  "Data_Xml_Dom",
+  "Foundation",
+  "UI_Notifications",
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_UI_Notifications",
+] }
+windows-core = "0.62"
 # Windows-only because WebView2's web clipboard adds CRs (src/lib/clipboard.ts);
 # the other platforms keep the web API.
 tauri-plugin-clipboard-manager = "2"

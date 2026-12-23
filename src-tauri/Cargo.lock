@@ -1563,6 +1563,8 @@ dependencies = [
  "tokio",
  "trash",
  "uuid",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "winreg 0.56.0",
 ]

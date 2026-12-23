@@ -1572,8 +1572,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `openItem`, `cloneForReview` and `openClonedPr`, the board's `openInClone`,
   `openNotification` and `openTaskRun` in
   `src/features/activity/open-notification.ts`). A bell row and an OS
-  notification click both go through `openNotification`, so a new
-  notification target is routed there once. Beside the claim, the caller
+  notification click both go through `openNotification`, so a new notification
+  target is routed there once. A click that left the process (our Windows
+  sender, `src/lib/notifications/os-clicks.ts`) is read through `readOsClick`
+  and opened with `knownOnly`, which hands Git only a folder on screen, in the
+  repository list or in a tab, or a worktree of one, spelled as the app or Git
+  lists it; a new `NotificationTarget` type or field joins `TARGET_READERS`
+  there, and a new producer the rows in `src/test/os-click-reader.test.ts`.
+  Beside the claim, the caller
   captures the departing tab (`captureDeparture`, `src/lib/repo-tabs/store.ts`)
   and passes it as the navigator's `departure`, so the landing re-points only
   the tab the click left; a new-tab jump passes `NEW_TAB_DEPARTURE`

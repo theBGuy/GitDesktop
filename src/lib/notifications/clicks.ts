@@ -14,9 +14,10 @@ function isNotificationClick(x: unknown): x is NotificationClick {
 }
 
 /**
- * Calls `cb` for each click on an OS notification sent with a `click`. Resolves to
- * an unsubscribe. On Windows a click is reported only while the pop-up is on
- * screen, never from Action Center.
+ * Calls `cb` for each click on an OS notification the plugin sent with a `click`.
+ * Resolves to an unsubscribe. On Windows the plugin reports a click only while the
+ * pop-up is on screen, never from Action Center; clicks on what our own sender shows
+ * come through `./os-clicks` instead.
  */
 export async function onNotificationClick(
   cb: (click: NotificationClick) => void,
