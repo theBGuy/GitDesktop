@@ -52,9 +52,9 @@
 //      comes after the host tag's last line; such a wrapper with no closing
 //      line FAILS;
 //   T7 every file with a `<DiffView` / `<DiffViewWithMultiSelect` open tag
-//      also renders a `<DiffErrorBoundary` tag, so a renderer throw stays in
-//      its pane. Per file, not per host: a host's boundary may sit in another
-//      component of its file.
+//      also has a `</DiffErrorBoundary>` closing tag, which only a boundary
+//      with children has, so a renderer throw stays in its pane. Per file, not
+//      per host: a host's boundary may sit in another component of its file.
 // Out of its sight: the library components imported under another name, a
 // `key` arriving through a spread, a `diffFile` that names something other
 // than the retained build, a keeper restored in a file that never names
@@ -68,8 +68,8 @@
 // imported under another name, a library view reached through another
 // component, and a wrapper's `diffFile` naming another build; where in its
 // file the error boundary sits, so one that holds no host passes, as does a
-// second host outside the file's one boundary, or the boundary's name as a
-// type argument (`useRef<DiffErrorBoundary>`).
+// second host outside the file's one boundary; and a host written as
+// `createElement(DiffView, ...)` or under a namespace (`<Lib.DiffView>`).
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
@@ -101,7 +101,8 @@ const indentOf = (line) => /^ */.exec(line)[0].length;
 const blank = (line) => line.trim() === "";
 
 // A one-line open tag's attributes: each value quoted or a brace group with no
-// brace inside. The type arguments carry no space or `=`.
+// brace inside. The type arguments carry no space or `=`, so a quoted one,
+// whose text the mask blanks to spaces, fails here.
 const ONE_LINE_TAG =
   /^(?:<[^=\s]*>)?((?: [\w$-]+(?:="[^"]*"|=\{[^{}]*\})?)*) ?\/?>/;
 const ONE_LINE_ATTR = / ([\w$-]+(?:="[^"]*"|=\{[^{}]*\})?)/g;
@@ -142,7 +143,7 @@ const HOST_KEYS = [
 ];
 const ROWS_ROOT = /^<DiffRowsRoot(?![\w$])/;
 const ROWS_ROOT_FILE = "diffFile={diffFile}";
-const BOUNDARY_TAG = /<DiffErrorBoundary(?![\w$])/;
+const BOUNDARY_CLOSE = "</DiffErrorBoundary>";
 const NO_BOUNDARY = "draws a library view and no <DiffErrorBoundary>";
 const ROWS_ROOT_CLOSE = /^<\/DiffRowsRoot>/;
 const ANCHOR_CALL = /\buseModeLineAnchor\(/g;
@@ -300,7 +301,7 @@ function scanCounts(corpus) {
         if (own.attrs?.some((a) => KEEPER_READ.test(a))) snapshotReads = true;
       }
     });
-    if (tags > tagsBefore && !BOUNDARY_TAG.test(masked))
+    if (tags > tagsBefore && !masked.includes(BOUNDARY_CLOSE))
       out.push(`T7 ${rel}: ${NO_BOUNDARY}`);
     for (const m of masked.matchAll(ANCHOR_CALL)) {
       const before = masked.slice(Math.max(0, m.index - 300), m.index);
@@ -614,13 +615,26 @@ test("T7: each host file's boundary respelled as a div names that file", () => {
   }
 });
 
-test("T7: a boundary only named, or under a longer name, doesn't count", () => {
+test("T7: a boundary only named, or under another name, doesn't count", () => {
   const host = `${ROWS_OPEN}\n      <DiffView ${KEY} />\n    </DiffRowsRoot>`;
   for (const extra of [
     'import { DiffErrorBoundary } from "./DiffErrorBoundary";\n',
     "// <DiffErrorBoundary>\n",
     'const s = "<DiffErrorBoundary>";\n',
     "const o = <DiffErrorBoundaryLike />;\n",
+    "const o = <DiffErrorBoundary.Layout>a</DiffErrorBoundary.Layout>;\n",
+    "const f = <DiffErrorBoundary,>(a: DiffErrorBoundary) => a;\n",
+    "const f = <DiffErrorBoundary extends object>(a: DiffErrorBoundary) => a;\n",
+    "const r = useRef<DiffErrorBoundary>(null);\n",
+    "const r = maybeRef?.<DiffErrorBoundary>(null);\n",
+    "const r = factory()<DiffErrorBoundary>();\n",
+    "const o = <DiffErrorBoundary />;\n",
+    "// </DiffErrorBoundary>\n",
+    'const o = <Label<"</DiffErrorBoundary>"> />;\n',
+    "const o = <Label<'</DiffErrorBoundary>'> />;\n",
+    "const o = <Label<`</DiffErrorBoundary>`> />;\n",
+    "const o = <Label</* </DiffErrorBoundary> */ string> />;\n",
+    'const o = <Label<Map<"</DiffErrorBoundary>", () => void>>>a</Label>;\n',
   ])
     assert.deepEqual(
       t7(

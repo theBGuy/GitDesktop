@@ -56,16 +56,14 @@ export function track(event: AnalyticsEvent): void {
   }
 }
 
-// Errors already reported, tracked by object identity, so a React error
-// boundary and the global window error/unhandledrejection handlers don't
-// double-count the same failure (React re-dispatches boundary-caught errors to
-// window.onerror). WeakSet so reported errors can still be garbage-collected.
+// Errors already reported, tracked by object identity, so one error object that
+// reaches two reporters (an error boundary, a window listener, a catch) counts
+// once. WeakSet so reported errors can still be garbage-collected.
 const reportedErrors = new WeakSet<object>();
 
 /**
  * Report a caught/uncaught error to analytics exactly once. The first report
- * for a given error object wins — the boundary (fatal: true) runs before the
- * re-dispatched window event (fatal: false), so the accurate one is kept.
+ * for a given error object wins, its `fatal` included.
  */
 export function trackCaughtError(error: unknown, fatal: boolean): void {
   if (typeof error === "object" && error !== null) {

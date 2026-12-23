@@ -227,7 +227,10 @@ Component-layer mechanics (set by the spike; extend, don't re-derive):
   clipboard spellings it lists, in `src` outside that file and `src/test/`.
 - The React Compiler is ACTIVE under Vitest (vitest.config.ts merges
   vite.config.ts) — tests exercise the shipped artifact, so no render-count or
-  referential-identity assertions.
+  referential-identity assertions. The same config makes the diff library draw
+  from its store's release code (Node would load a development build whose
+  effect cleanups, as published, differ);
+  `src/test/diff-library-release-build.test.tsx` pins it.
 - jsdom shims live in setup.ts (`matchMedia`, `ResizeObserver`,
   `Element.prototype.getAnimations` — Base UI's ScrollArea and Dialog need the
   last one; without it every test still passes, but Vitest reports the thrown
@@ -798,9 +801,9 @@ chords).
   `--gd-diff-digits`), and the host of the hover title for an `@@` row clipped
   by its one-line rule. A new host wraps its view the same way; the same suite
   pins it. Every library view also renders under a `DiffErrorBoundary`
-  (`src/features/diff/DiffErrorBoundary.tsx`): `landing` takes the focus a crash
-  or Try again drops, and `onError` clears host state that acts on the rows; the
-  same suite pins its presence.
+  (`src/features/diff/DiffErrorBoundary.tsx`): `landing` takes the focus dropped
+  when the error pane appears or goes, and `onError` clears host state that acts
+  on the rows; the same suite pins its presence.
   One gap remains: the staging viewer's Show full diff doesn't keep the line
   (only a focused press moves focus to the first revealed hunk). The agent
   session column keeps its place across a switch through `useColumnLayoutAnchor`
@@ -2768,16 +2771,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `useKeptOpen`). A host pairs a placeholder's anchors itself, by text
   (the Files slot keeps its last own paint's placements, History gates on its
   settled read), and DiffContent draws exactly the anchors it is handed. Not covered: a push swapping an
-  outgoing body that is no capture node (arm landing, image arm); an
-  `<Activity>` hide during a hold; an arm change over a same-arm hold can draw
-  the panes above the rows from the refused candidate. Accepted: thread
-  positions are the forge's newest, so threads read before the details name
-  the new head place its lines on the older text; an editor whose item the
-  host drops goes with its card; items created since the held or older-head
-  paint stay off the rows until release (the Conversation tab and the
-  pending-review bar list them); a held card shows the live thread at the held
-  row; Apply reads the live branch, thread and section, its only content guard
-  the backend's expected-lines check.
+  outgoing body that is no capture node (arm landing, image arm); an arm
+  change over a same-arm hold can draw the panes above the rows from the
+  refused candidate. Accepted: thread positions are the forge's newest, so
+  threads read before the details name the new head place its lines on the
+  older text; an editor whose item the host drops goes with its card; items
+  created since the held or older-head paint stay off the rows until release
+  (the Conversation tab and the pending-review bar list them); a held card
+  shows the live thread at the held row; Apply reads the live branch, thread
+  and section, its only content guard the backend's expected-lines check.
 - **Forge-patch diff hosts** — a host whose diff text comes from a forge (a
   pull request's Files pane and commit drill-in) passes `forgePatch` beside
   its `contentRevs` / `imageRevs`: the hunk-match guard

@@ -1,6 +1,7 @@
 // A diff keeps its rows when its tab is hidden and shown again. Vitest is the
 // layer for it: without its patch the diff library's effect cleanup spares a
 // development build, so running the app in development can't show the failure.
+import { multiSelectClassNames } from "@git-diff-view/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -16,7 +17,15 @@ import {
   type ReactNode,
   useState,
 } from "react";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import {
   FILE_FILTER_SURFACES,
   useFileFilterStore,
@@ -202,11 +211,11 @@ class Escaped extends Component<
   }
 }
 
-/** Lets the query notifications and the deferred renders after them land. */
-const settle = () =>
-  act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 30));
-  });
+/** Waits out the reads under way, then runs what React has queued. */
+async function settle() {
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  await act(async () => undefined);
+}
 
 const wrapper = () =>
   document.querySelector<HTMLElement>(".diff-tailwindcss-wrapper");
@@ -276,7 +285,16 @@ async function open(
     view.rerender(ui(active));
     await settle();
   };
-  return { hide: () => set(false), show: () => set(true) };
+  return {
+    async hide() {
+      await set(false);
+      expect(wrapper()).not.toBeVisible();
+    },
+    async show() {
+      await set(true);
+      expect(wrapper()).toBeVisible();
+    },
+  };
 }
 
 type Tab = Awaited<ReturnType<typeof open>>;
@@ -450,7 +468,6 @@ describe("expanding a hunk around a hide", () => {
     async (_name, host) => {
       const tab = await open(host(), "unified", expandable);
       await expand();
-      await settle();
       const shown = revealed();
       await expectSurvives(tab);
       expect(revealed()).toEqual(shown);
@@ -460,6 +477,51 @@ describe("expanding a hunk around a hide", () => {
       expect(revealed()).toEqual(shown);
     },
   );
+
+  const collapse = () =>
+    screen.queryByRole("button", { name: "Collapse expanded context" });
+
+  it("the staging viewer: the Collapse button stays with the lines it hides", async () => {
+    const tab = await open(staging(), "unified", expandable);
+    expect(collapse()).toBeNull();
+    await expand();
+    expect(collapse()).toBeInTheDocument();
+    await expectSurvives(tab);
+    expect(revealed().length).toBeGreaterThan(0);
+    expect(collapse()).toBeInTheDocument();
+    await userEvent.setup().click(collapse() as HTMLElement);
+    await waitFor(() => expect(revealed()).toEqual([]));
+    expect(collapse()).toBeNull();
+    await expectDrawn("unified");
+  });
+
+  it("the staging viewer: another diff in it starts without the Collapse button", async () => {
+    await open(staging(), "unified", expandable);
+    await expand();
+    expect(collapse()).toBeInTheDocument();
+    const viewer = document.querySelector("[data-staging-diff]");
+    vi.mocked(gitDiffFile).mockResolvedValue({
+      ...DIFF,
+      text: TEXT.replace("+C30;", "+D30;"),
+    });
+    vi.mocked(gitFileBase64).mockImplementation(
+      async (_repo, rev) =>
+        ({
+          base64: btoa(rev === null ? NEW.replace("C30;", "D30;") : OLD),
+          mime: null,
+          tooLarge: false,
+        }) as FileBytes,
+    );
+    await act(async () => {
+      await client.invalidateQueries({
+        predicate: (q) => q.queryKey[0] !== settingsKeys.settings[0],
+      });
+    });
+    await waitFor(() => expect(rowsShow("D30;")).toBe(true));
+    // The same viewer, so nothing but its own reset takes the button away.
+    expect(document.querySelector("[data-staging-diff]")).toBe(viewer);
+    expect(collapse()).toBeNull();
+  });
 });
 
 /** The gutter cell of a drawn new-side line. */
@@ -500,13 +562,12 @@ const composer = () =>
   screen.queryByRole<HTMLTextAreaElement>("textbox", COMPOSER);
 
 /** Opens the line composer from the gutter's "+" on new line 10. */
-async function openComposer() {
+async function openComposer(named = COMPOSER) {
   const num = gutter(10);
   fireEvent.mouseOver(num);
-  fireEvent.mouseDown(
-    num.closest("tr")?.querySelector(".diff-add-widget") as HTMLElement,
-  );
-  return screen.findByRole<HTMLTextAreaElement>("textbox", COMPOSER);
+  // Split draws another in the line's text cell.
+  fireEvent.mouseDown(num.querySelector(".diff-add-widget") as HTMLElement);
+  return screen.findByRole<HTMLTextAreaElement>("textbox", named);
 }
 
 describe("picking lines after the tab is shown again", () => {
@@ -520,8 +581,7 @@ describe("picking lines after the tab is shown again", () => {
       fireEvent.mouseOver(gutter(10), { buttons: 1 });
       fireEvent.mouseOver(gutter(11), { buttons: 1 });
       fireEvent.mouseUp(document);
-      await settle();
-      expect(screen.getByTitle("2 lines selected")).toBeInTheDocument();
+      expect(await screen.findByTitle("2 lines selected")).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: "Stage" }));
       expect(gitApplyPartial).toHaveBeenCalledWith(
         REPO,
@@ -536,13 +596,118 @@ describe("picking lines after the tab is shown again", () => {
     },
   );
 
-  it("the comment view: the gutter's + opens the line composer", async () => {
-    const tab = await open(
-      rendered({ lineAnchors: NOTE, lineWidget: composerWidget }),
-      "unified",
+  it.each(LAYOUTS)(
+    "the comment view, %s: the gutter's + opens the line composer",
+    async (layout) => {
+      const tab = await open(
+        rendered({ lineAnchors: NOTE, lineWidget: composerWidget }),
+        layout,
+      );
+      await expectSurvives(tab);
+      expect(await openComposer()).toBeInTheDocument();
+    },
+  );
+});
+
+describe("the lines drawn as selected across tab switches", () => {
+  const { selected } = multiSelectClassNames;
+  const row = (line: number) => gutter(line).closest("tr");
+  const marked = () =>
+    [8, 9, 10, 11, 12].filter((n) => row(n)?.querySelector(`.${selected}`));
+  const drag = () => {
+    fireEvent.mouseDown(gutter(9));
+    fireEvent.mouseOver(gutter(11));
+    fireEvent.mouseUp(document);
+    expect(marked()).toEqual([9, 10, 11]);
+  };
+
+  it.each(LAYOUTS)(
+    "%s: a dragged range stays through three",
+    async (layout) => {
+      const tab = await open(rendered({ lineWidget: composerWidget }), layout);
+      drag();
+      for (const _round of [1, 2, 3]) {
+        await tab.hide();
+        expect(marked()).toEqual([9, 10, 11]);
+        await tab.show();
+        expect(marked()).toEqual([9, 10, 11]);
+      }
+    },
+  );
+
+  it.each(LAYOUTS)(
+    "%s: none under a composer whose + came with no drag",
+    async (layout) => {
+      const tab = await open(rendered({ lineWidget: composerWidget }), layout);
+      await openComposer();
+      for (const _round of [1, 2]) {
+        await tab.hide();
+        await tab.show();
+        expect(composer()).toBeInTheDocument();
+        expect(document.querySelectorAll(`.${selected}`)).toHaveLength(0);
+      }
+    },
+  );
+
+  /** Reveals lines, and waits until the library has redrawn its selection
+   *  over the new rows: a stray mark set by hand goes with that redraw. */
+  async function revealAndRedraw() {
+    const stray = gutter(12);
+    stray.classList.add(selected);
+    await act(async () => expands()[0]?.click());
+    await waitFor(() => expect(rowsShow("c1;")).toBe(true));
+    await waitFor(() => expect(stray).not.toHaveClass(selected));
+    await act(async () => undefined);
+  }
+
+  it.each([
+    ["alone", false],
+    ["under its open composer", true],
+  ])(
+    "a dragged range stays when lines are revealed after one, %s",
+    async (_name, composed) => {
+      const tab = await open(
+        rendered({
+          repoPath: REPO,
+          contentRevs: { oldRev: "A", newRev: "B" },
+          lineWidget: composerWidget,
+        }),
+        "unified",
+        expandable,
+      );
+      drag();
+      const range = { name: `Comment on Lines 9–11 · ${PATH}` };
+      if (composed) await openComposer(range);
+      await tab.hide();
+      await tab.show();
+      await revealAndRedraw();
+      expect(marked()).toEqual([9, 10, 11]);
+      if (!composed) await openComposer(range);
+      expect(screen.getByRole("textbox", range)).toBeInTheDocument();
+    },
+  );
+
+  it("a range dragged in split stays through a switch to unified made before split's own redraw is due", async () => {
+    await open(
+      rendered({
+        repoPath: REPO,
+        contentRevs: { oldRev: "A", newRev: "B" },
+        lineWidget: composerWidget,
+      }),
+      "split",
+      expandable,
     );
-    await expectSurvives(tab);
-    expect(await openComposer()).toBeInTheDocument();
+    drag();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    // Revealed lines have the library redraw its selection a moment later.
+    await act(async () => expands()[0]?.click());
+    expect(rowsShow("c1;")).toBe(true);
+    await act(async () => pane.resize(NARROW));
+    expect(drawnLayout()).toBe("unified");
+    expect(marked()).toEqual([9, 10, 11]);
+    await act(async () => vi.runAllTimers());
+    expect(marked()).toEqual([9, 10, 11]);
   });
 });
 

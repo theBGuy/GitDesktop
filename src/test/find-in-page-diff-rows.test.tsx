@@ -1,4 +1,3 @@
-import { DiffFile } from "@git-diff-view/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -355,18 +354,7 @@ describe("find over a diff pane's anchor rows in Raw view", () => {
     expect(document.activeElement).not.toBe(document.body);
   });
 
-  // Each file's `DiffFile.clear` (the diff library's unmount cleanup) does
-  // nothing here, so the case reads find's registration across a hide and show
-  // apart from that cleanup.
   it("is withheld while its tab panel is hidden and counts the anchor again once shown", async () => {
-    const realCreate = DiffFile.createInstance.bind(DiffFile);
-    const create = vi
-      .spyOn(DiffFile, "createInstance")
-      .mockImplementation((...args) => {
-        const file = realCreate(...args);
-        file.clear = () => undefined;
-        return file;
-      });
     const errors = vi
       .spyOn(console, "error")
       .mockImplementation(() => undefined);
@@ -389,7 +377,6 @@ describe("find over a diff pane's anchor rows in Raw view", () => {
       expect(errors).not.toHaveBeenCalled();
     } finally {
       errors.mockRestore();
-      create.mockRestore();
     }
   });
 

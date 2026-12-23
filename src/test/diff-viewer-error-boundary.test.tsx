@@ -7,6 +7,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Component, createRef, type ReactNode } from "react";
@@ -14,6 +15,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DiffErrorBoundary } from "@/features/diff/DiffErrorBoundary";
 import { GitDiffView } from "@/features/diff/DiffSurface";
 import { DiffViewer } from "@/features/diff/DiffViewer";
+import { TabPanel } from "@/features/repository/TabPanel";
 import { trackCaughtError } from "@/lib/analytics";
 import {
   type FileBytes,
@@ -162,9 +164,15 @@ class AppBoundary extends Component<
   }
 }
 
+const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+
+/** Frames run in the order they were asked for, so a landing's frame asked for
+ *  before this has run by its end, however late it is. The second frame takes
+ *  what the first one's updates ask for. */
 const settle = () =>
   act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await frame();
+    await frame();
   });
 
 const rowsShow = (text: string) =>
@@ -234,6 +242,8 @@ describe("a renderer throw in the Changes viewer", () => {
     expect(pane()).toBeInTheDocument();
     await user.click(tryAgain());
     await waitFor(() => expect(rowsShow("A5")).toBe(true));
+    expect(document.querySelector(".unified-diff-table")).toBeInTheDocument();
+    expect(document.querySelector(".split-diff-view")).toBeNull();
     expect(pane()).toBeNull();
     expect(hint()).toBeInTheDocument();
   });
@@ -498,6 +508,272 @@ describe("a crash whose view leaves before the landing's frame", () => {
     rerender(ui(true));
     expect(pane()).toBeInTheDocument();
     rerender(ui(false));
+    await settle();
+    expect(document.body).toHaveFocus();
+  });
+});
+
+describe("two diffs that change in one commit", () => {
+  const steps = [0, 1] as const;
+  // Each step as a diff host draws it: a landing beside its boundary.
+  const landings = steps.map(() => createRef<HTMLSpanElement>());
+  const ui = (resetKey: string) =>
+    steps.map((n) => (
+      <div key={n} data-testid={`step ${n}`}>
+        <span ref={landings[n]} tabIndex={-1} />
+        <DiffErrorBoundary resetKey={resetKey} landing={landings[n]}>
+          <Body />
+        </DiffErrorBoundary>
+      </div>
+    ));
+  const buttonIn = (n: number, name: string) =>
+    within(screen.getByTestId(`step ${n}`)).getByRole("button", { name });
+  const fail = () => {
+    crash.error = new Error("renderer failure");
+  };
+
+  it.each(steps)(
+    "lands focus from Try again in diff %i beside that diff once both draw",
+    async (n) => {
+      fail();
+      const { rerender } = render(ui("a"));
+      buttonIn(n, "Try again").focus();
+      crash.error = null;
+      rerender(ui("b"));
+      await settle();
+      expect(pane()).toBeNull();
+      expect(landings[n]?.current).toHaveFocus();
+    },
+  );
+
+  it.each(steps)(
+    "lands focus from the rows of diff %i beside that diff once both crash",
+    async (n) => {
+      const { rerender } = render(ui("a"));
+      buttonIn(n, "A note").focus();
+      fail();
+      rerender(ui("a"));
+      await settle();
+      expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(
+        2,
+      );
+      expect(landings[n]?.current).toHaveFocus();
+    },
+  );
+
+  it("lands focus the crash took from outside both", async () => {
+    const at = (bar: boolean) => (
+      <>
+        {bar ? <button type="button">Selection bar</button> : null}
+        {ui("a")}
+      </>
+    );
+    const { rerender } = render(at(true));
+    screen.getByRole("button", { name: "Selection bar" }).focus();
+    fail();
+    rerender(at(false));
+    await settle();
+    expect(landings[1]?.current).toHaveFocus();
+  });
+});
+
+describe("two diffs that lose focus in separate commits of one frame", () => {
+  const landings = [0, 1].map(() => createRef<HTMLSpanElement>());
+  const ui = (keys: readonly [string, string]) =>
+    keys.map((key, n) => (
+      <div key={n} data-testid={`step ${n}`}>
+        <span ref={landings[n]} tabIndex={-1} />
+        <DiffErrorBoundary resetKey={key} landing={landings[n]}>
+          <Body />
+        </DiffErrorBoundary>
+      </div>
+    ));
+  const tryAgainIn = (n: number) =>
+    within(screen.getByTestId(`step ${n}`)).getByRole("button", {
+      name: "Try again",
+    });
+
+  it.each([
+    [0, 1],
+    [1, 0],
+  ] as const)(
+    "lands beside diff %i's successor, diff %i",
+    async (first, second) => {
+      crash.error = new Error("renderer failure");
+      const { rerender } = render(ui(["a", "a"]));
+      crash.error = null;
+      const keys: [string, string] = ["a", "a"];
+      const frames = vi.spyOn(window, "requestAnimationFrame");
+      for (const n of [first, second]) {
+        tryAgainIn(n).focus();
+        keys[n] = "b";
+        rerender(ui([...keys]));
+        expect(document.body).toHaveFocus();
+      }
+      // Both asked for a landing before any frame ran.
+      expect(frames).toHaveBeenCalledTimes(2);
+      frames.mockRestore();
+      await settle();
+      expect(landings[second]?.current).toHaveFocus();
+    },
+  );
+});
+
+describe("an error pane whose reset key changes", () => {
+  const landing = createRef<HTMLDivElement>();
+  const ui = (resetKey: string, active = true) => (
+    <>
+      <button type="button">Outside</button>
+      <TabPanel active={active}>
+        <div ref={landing} tabIndex={-1} />
+        <DiffErrorBoundary resetKey={resetKey} landing={landing}>
+          <Body />
+        </DiffErrorBoundary>
+      </TabPanel>
+    </>
+  );
+  const note = () => screen.queryByRole("button", { name: "A note" });
+  /** Throws from the next render on, and answers what it throws. */
+  const arm = () => {
+    crash.error = new Error("renderer failure");
+    return crash.error;
+  };
+  /** Mounts under key "a", its body thrown while nothing held focus. */
+  async function crashed() {
+    const view = render(ui("a"));
+    arm();
+    view.rerender(ui("a"));
+    await settle();
+    expect(pane()).toBeVisible();
+    expect(trackCaughtError).toHaveBeenCalledTimes(1);
+    vi.mocked(trackCaughtError).mockClear();
+    return view;
+  }
+
+  it("lands focus from Try again when the new diff draws", async () => {
+    const { rerender } = await crashed();
+    tryAgain().focus();
+    crash.error = null;
+    rerender(ui("b"));
+    expect(pane()).toBeNull();
+    expect(note()).toBeVisible();
+    await settle();
+    expect(landing.current).toHaveFocus();
+  });
+
+  it("lands focus from Try again when the new diff throws too, reported once", async () => {
+    const { rerender } = await crashed();
+    tryAgain().focus();
+    const second = arm();
+    rerender(ui("b"));
+    await settle();
+    expect(pane()).toBeVisible();
+    expect(landing.current).toHaveFocus();
+    expect(vi.mocked(trackCaughtError).mock.calls).toEqual([[second, false]]);
+    // The second error belongs to the key it came with.
+    rerender(ui("b"));
+    expect(pane()).toBeVisible();
+    crash.error = null;
+    rerender(ui("c"));
+    expect(note()).toBeVisible();
+  });
+
+  it("lands focus from Try again when the new diff throws the same error object", async () => {
+    const { rerender } = await crashed();
+    tryAgain().focus();
+    rerender(ui("b"));
+    await settle();
+    expect(pane()).toBeVisible();
+    expect(landing.current).toHaveFocus();
+  });
+
+  it("leaves focus that sits outside the pane", async () => {
+    const { rerender } = await crashed();
+    const outside = screen.getByRole("button", { name: "Outside" });
+    outside.focus();
+    crash.error = null;
+    rerender(ui("b"));
+    await settle();
+    expect(note()).toBeVisible();
+    expect(outside).toHaveFocus();
+  });
+
+  it("takes no focus that nothing held", async () => {
+    const { rerender } = await crashed();
+    crash.error = null;
+    rerender(ui("b"));
+    await settle();
+    expect(note()).toBeVisible();
+    expect(document.body).toHaveFocus();
+  });
+
+  it("while its tab is hidden, draws the new diff once shown", async () => {
+    const { rerender } = await crashed();
+    rerender(ui("a", false));
+    expect(pane()).not.toBeVisible();
+    crash.error = null;
+    rerender(ui("b", false));
+    // Dropped by the hidden update itself, not by the show.
+    expect(pane()).toBeNull();
+    rerender(ui("b"));
+    await settle();
+    expect(pane()).toBeNull();
+    expect(note()).toBeVisible();
+  });
+
+  it("in the update that shows its tab, draws the new diff", async () => {
+    const { rerender } = await crashed();
+    rerender(ui("a", false));
+    expect(pane()).not.toBeVisible();
+    crash.error = null;
+    rerender(ui("b"));
+    await settle();
+    expect(pane()).toBeNull();
+    expect(note()).toBeVisible();
+  });
+
+  it("stays through a hide and show under one key, reported no more", async () => {
+    const { rerender } = await crashed();
+    // The view would draw now, so only a kept error keeps the pane.
+    crash.error = null;
+    rerender(ui("a", false));
+    expect(pane()).not.toBeVisible();
+    rerender(ui("a"));
+    await settle();
+    expect(pane()).toBeVisible();
+    expect(trackCaughtError).not.toHaveBeenCalled();
+  });
+
+  it("shows a crash its hidden tab had, reported once, until the key changes", async () => {
+    const { rerender } = render(ui("a"));
+    rerender(ui("a", false));
+    expect(note()).toBeNull();
+    const error = arm();
+    rerender(ui("a", false));
+    expect(pane()).toBeInTheDocument();
+    expect(pane()).not.toBeVisible();
+    // The view would draw now, so the show itself throws nothing.
+    crash.error = null;
+    rerender(ui("a"));
+    await settle();
+    expect(pane()).toBeVisible();
+    expect(vi.mocked(trackCaughtError).mock.calls).toEqual([[error, false]]);
+    rerender(ui("b"));
+    expect(note()).toBeVisible();
+  });
+
+  it("keeps one landing frame, so a pane that leaves after two crashes moves no focus", async () => {
+    const { rerender } = render(ui("a"));
+    note()?.focus();
+    arm();
+    rerender(ui("a"));
+    tryAgain().focus();
+    arm();
+    rerender(ui("b"));
+    expect(pane()).toBeVisible();
+    // The hide runs the boundary's unmount path and keeps the landing mounted.
+    rerender(ui("b", false));
+    rerender(ui("b"));
     await settle();
     expect(document.body).toHaveFocus();
   });

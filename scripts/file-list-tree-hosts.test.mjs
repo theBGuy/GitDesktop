@@ -10,9 +10,7 @@
 // the file declaring `export function useFileListFilter`. It counts calls in
 // `maskNonCode`'s output. The masker can mistake division for a regex and hide
 // a direct call in `i++ / useFileListFilter(opts).visible.length / 2`.
-// Comments and string text normally disappear, but JSX type arguments keep
-// both. The scan counts a spurious call in each of
-// `<X</* useFileListFilter() */ number> />` and `<X<"useFileListFilter()"> />`.
+// Comments and string text disappear, in JSX type arguments too.
 // Not covered: a call through an alias or a re-export
 // under another name, a member call through a namespace import
 // (`filters.useFileListFilter(...)`), a call through the hook's own `call` or

@@ -48,9 +48,9 @@ loadSettings()
     // Analytics is best-effort — never surface its failures.
   });
 
-// Wire up unhandled errors to PostHog after the page loads. trackCaughtError
-// dedupes by identity, so errors already reported by an ErrorBoundary (fatal)
-// aren't re-counted here as non-fatal.
+// Wire up unhandled errors to PostHog after the page loads. React sends an error
+// a boundary caught to console.error, not to these. An error object that was
+// already reported elsewhere isn't counted again.
 window.addEventListener("error", (e) => {
   trackCaughtError(e.error ?? e.message, false);
 });

@@ -2573,11 +2573,15 @@ function StagingDiffView({
   // A held slot with no build keeps its "No changes" placeholder instead.
   const holdBlank = readsHold && diffFile === null;
 
-  // The library can expand collapsed context but offers no way back; track when
-  // the user has expanded so we can show a Collapse control. Reset per diff.
+  // The library can expand collapsed context but offers no way back, so a
+  // Collapse control shows once the user has. Reset per diff, in render: an
+  // effect reruns on each `<Activity>` show, which keeps the expanded lines.
   const [expanded, setExpanded] = useState(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a fresh diff starts collapsed
-  useEffect(() => setExpanded(false), [diffFile]);
+  const [prevDiffFile, setPrevDiffFile] = useState(diffFile);
+  if (prevDiffFile !== diffFile) {
+    setPrevDiffFile(diffFile);
+    if (expanded) setExpanded(false);
+  }
 
   // Keep latest callback/selection without re-creating the manager each render.
   const onSelectRef = useLatestRef(onSelect);

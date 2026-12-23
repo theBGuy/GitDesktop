@@ -190,6 +190,7 @@ import { type LineKeeper, SnapshotMark } from "./snapshot-mark";
 import { SPLIT_MIN_CONTAINER_PX } from "./split-threshold";
 import { ensureCustomLanguages } from "./syntax";
 import { type StagingSide, UNDECODABLE_NOTE_COPY } from "./undecodable-note";
+import { useConnectedRoot } from "./use-connected-root";
 import {
   useFocusOnControlsSwap,
   useHiddenTriggerFocus,
@@ -243,14 +244,16 @@ export interface DiffLineAnchor {
 export type DiffLineAnchorIsData = Assert<IsData<DiffLineAnchor>>;
 
 /**
- * An inline composer opened from a diff line: click a line number (or drag a
- * range on the gutter) to open a slot BELOW that line. Generic so any surface
+ * An inline composer opened from a diff line: a click on a line number (or a
+ * drag along the gutter) selects, and the "+" on a line of the diff itself, not
+ * one expanded into view, opens a slot BELOW it, for the selected lines when it
+ * is one of them (an open composer's own "+" changes nothing). Any surface
  * (PR review, commit comments) can reuse it. Absent = the plain vendored
  * `<DiffView>`, no clickable line numbers and no range-select wrapper — this
  * component also backs history/working-tree diffs.
  *
  * `render` receives the anchored `line` (a range's END), `fromLine` (its start,
- * equal to `line` for a single line), the resolved `side`, an `onClose`, and
+ * undefined for a single line), the resolved `side`, an `onClose`, and
  * `rowsBehind`: the rows on screen are not yet built from the live `text`
  * (a deferred or held paint), so a line counted in that text isn't the one
  * drawn under the widget.
@@ -414,14 +417,49 @@ function LineWidgetBody({
   return render(useContext(PaintedRowsBehindContext));
 }
 
-/** A normalized diff-line range on one side (`from <= to`), used by the
- *  drag-range survival tracking in {@link DiffContent}. */
+/** A line on one side, and a normalized range of them (`from <= to`). */
+type SideLine = { side: "old" | "new"; line: number };
 type SideRange = { side: "old" | "new"; from: number; to: number };
+
+/** The library's widget store: the line its one widget sits under, which only
+ *  a "+", a close, a new view, a tab show and our own restore set. */
+interface WidgetStore {
+  getReadonlyState: () => {
+    widgetSide?: SplitSide;
+    widgetLineNumber?: number;
+    setWidget: (widget: { side?: SplitSide; lineNumber?: number }) => void;
+  };
+}
 
 /** The library's SplitSide enum (old=1, new=2) → our "old"/"new" tags, so the
  *  widget callback speaks the same side vocabulary as the anchors and drafts. */
 const sideTag = (side: SplitSide): "new" | "old" =>
   side === SplitSide.old ? "old" : "new";
+const splitSide = (side: "new" | "old"): SplitSide =>
+  side === "old" ? SplitSide.old : SplitSide.new;
+
+/** An open composer's lines when they are more than its own. */
+const rangeOf = (open: { range: SideRange } | null): SideRange | null =>
+  open !== null && open.range.from !== open.range.to ? open.range : null;
+
+function widgetLine(store: WidgetStore | null): SideLine | null {
+  const { widgetSide, widgetLineNumber } = store?.getReadonlyState() ?? {};
+  return widgetSide === undefined || widgetLineNumber === undefined
+    ? null
+    : { side: sideTag(widgetSide), line: widgetLineNumber };
+}
+
+/** Runs `onShown` once the library view it follows has run its effects: on its
+ *  own mount and on a tab show. Once more a commit after the mount, when the
+ *  library has named the rows it draws a selection on. */
+function AfterRows({ onShown }: { onShown: () => void }) {
+  const [named, setNamed] = useState(false);
+  useEffect(() => {
+    if (!named) setNamed(true);
+    onShown();
+  }, [named, onShown]);
+  return null;
+}
 
 /** A (lineNumber, side)'s counterpart-side line number via the library's
  *  unified index, or null on any missing step or throw. Module scope: the
@@ -435,10 +473,9 @@ function crossSideLine(
   try {
     const instance = viewRef.current?.getDiffFileInstance();
     if (!instance) return null;
-    const splitSide = fromSide === "old" ? SplitSide.old : SplitSide.new;
     const index = instance.getUnifiedLineIndexByLineNumber(
       lineNumber,
-      splitSide,
+      splitSide(fromSide),
     );
     if (index == null || index < 0) return null;
     const item = instance.getUnifiedLine(index);
@@ -541,8 +578,9 @@ export function useDiffViewMode(splitDisabled: boolean): {
 /**
  * One rendered diff (a whole file or a single hunk) using the user's view
  * mode, theme, and syntax highlighting. Wrapped in a boundary because the
- * underlying renderer can throw while laying out certain diffs; the fallback
- * clears when `filePath`/`text` changes.
+ * underlying renderer can throw while laying out certain diffs. The fallback
+ * clears when the path or the text's length changes, so another commit's diff
+ * of the same path and length keeps it until Try again.
  */
 export function GitDiffView({
   filePath,
@@ -587,7 +625,7 @@ export function GitDiffView({
   forceUnified?: boolean;
   /** Where focus lands when Show full diff takes its own button away and the
    *  diff's own group isn't mounted to take it (the host's path-row controls),
-   *  and when a crash or its Try again does. Omitted = a sink beside the diff. */
+   *  and when the error pane appears or goes. Omitted = a sink beside the diff. */
   revealLanding?: { readonly current: HTMLElement | null };
   /** The host's scroller, whose top visible line a split/unified switch or a
    *  Show full diff expand keeps. Omitted = no restore. */
@@ -1654,7 +1692,8 @@ const DIFF_EDITOR_MARKS = [
 
 /** How many editors are open inside the diff under `root`, kept live by an
  *  observer over it: opening one changes no state this diff renders from. */
-function useDiffEditorCount(root: HTMLElement | null): number {
+function useDiffEditorCount(attached: HTMLElement | null): number {
+  const root = useConnectedRoot(attached);
   const subscribe = useCallback(
     (onChange: () => void) => {
       if (root === null) return () => undefined;
@@ -1670,8 +1709,7 @@ function useDiffEditorCount(root: HTMLElement | null): number {
     [root],
   );
   const snapshot = useCallback(
-    () =>
-      root === null ? 0 : root.querySelectorAll(DIFF_EDITOR_SELECTOR).length,
+    () => root?.querySelectorAll(DIFF_EDITOR_SELECTOR).length ?? 0,
     [root],
   );
   return useSyncExternalStore(subscribe, snapshot);
@@ -2057,188 +2095,93 @@ function RenderedDiff({
   // from the host's live `renderAnchor`.
   const extendData = useRetained(liveExtendData, !rowsHold);
 
-  // --- Drag-range survival across the "+" click (vendored-library workaround) ---
-  // DiffViewWithMultiSelect honors a stored multi-select range ONLY when the
-  // clicked "+" sits on the range's MAX line; any other selected line wipes it
-  // and reports single-line. Its onSelectionComplete also stores the range only
-  // when `lines.length > 0`, so an empty computation loses it. So we track the
-  // last completed drag ourselves and re-apply it in renderWidgetLine. All of
-  // this is scoped to the lineWidget branch — read-only surfaces never touch it.
+  // --- The open comment's lines, and the highlight ---
+  // The library's own range serves neither: drawing a highlight writes it, the
+  // line its widget reports is read off it, and every gesture wipes it, the
+  // press on "+" included. So a press fixes its comment's lines once, here, and
+  // the highlight is derived from these refs. Renders only read them.
   const multiSelectRef = useRef<DiffViewWithMultiSelectRef>(null);
-  // The last completed (or in-flight, as a fallback) drag range. `dragRangeRef`
-  // is set on onMultiSelectComplete; `changeRangeRef` mirrors the latest non-null
-  // range seen while selecting, so the secondary empty-`lines` path still
-  // captures it.
-  const dragRangeRef = useRef<SideRange | null>(null);
-  const changeRangeRef = useRef<SideRange | null>(null);
-  // The range the CURRENTLY-OPEN overridden widget resolved to, tagged with the
-  // exact anchor (side + reported line) the library passed renderWidgetLine.
-  // Rule B reuses `range` ONLY when a later call reports that SAME anchor — the
-  // same widget re-rendering — so it survives parent re-renders without
-  // downgrading; a press on a different line reports a different anchor (the
-  // library replaces its single widget WITHOUT calling our onClose) and falls
-  // through to fresh resolution. Also gates capture: while set, a widget is open
-  // so completion/change events are press-echo noise. Cleared in onClose.
-  const activeOverrideRef = useRef<{
-    anchorSide: "old" | "new";
-    anchorLine: number;
-    range: SideRange;
-  } | null>(null);
-  // The range the highlight is pinned to (or null), so an identical re-assert
-  // no-ops instead of re-touching the DOM. setPreselectedLines mutates the DOM
-  // only — no React state, so opening a widget triggers NO re-render, which is
-  // what keeps the composer from flashing (a state bump would recreate
-  // renderWidgetLine and thrash the memoized inner DiffView table).
-  const preselectSigRef = useRef<string>("");
-  // Re-apply the range highlight the library wiped on the "+" press (or clear it
-  // on close). Deferred via a microtask so it never runs DURING render; guarded
-  // by a signature so a stable open widget re-asserting the same range no-ops.
-  const syncPreselect = useCallback((next: SideRange | null) => {
-    const sig = next ? `${next.side}:${next.from}-${next.to}` : "";
-    if (sig === preselectSigRef.current) return;
-    preselectSigRef.current = sig;
-    queueMicrotask(() => {
-      const api = multiSelectRef.current;
-      if (!api) return;
-      if (next) {
-        const lines = { old: [] as number[], new: [] as number[] };
-        lines[next.side] = [next.from, next.to];
-        api.setPreselectedLines(lines);
-      } else {
-        api.setPreselectedLines({ old: [], new: [] });
-      }
-    });
-  }, []);
+  const widgetStoreRef = useRef<WidgetStore | null>(null);
+  // The open composer: the line it sits under, and its comment's lines.
+  const openRef = useRef<(SideLine & { range: SideRange }) | null>(null);
+  // The last completed drag or clicked number, until a "+" takes or drops it.
+  const selectionRef = useRef<SideRange | null>(null);
+  // What the last step of a gesture found selected and emptied, as the library
+  // does. A press on "+" is one step, so its handler reads the selection here.
+  const setAsideRef = useRef<SideRange | null>(null);
 
-  const normRange = useCallback(
-    (range: LineRange): SideRange => ({
+  const onMultiSelectChange = useCallback(
+    (_range: LineRange | null, { isSelecting }: MultiSelectState) => {
+      if (!isSelecting) return;
+      setAsideRef.current = selectionRef.current;
+      selectionRef.current = null;
+    },
+    [],
+  );
+  const onMultiSelectComplete = useCallback(({ range }: MultiSelectResult) => {
+    selectionRef.current = {
       side: range.side,
       from: Math.min(range.startLineNumber, range.endLineNumber),
       to: Math.max(range.startLineNumber, range.endLineNumber),
-    }),
-    [],
-  );
-
-  const onMultiSelectComplete = useCallback(
-    (result: MultiSelectResult) => {
-      // Capture EVERY completed drag, even while a widget is open. Do NOT gate
-      // on activeOverrideRef: the library can replace/dismiss a widget WITHOUT
-      // calling our onClose, leaving the ref set forever and starving every
-      // future drag. There is no press-echo to guard against — pressing "+"
-      // calls clearSelection, so the mouseup sees isSelecting=false and fires
-      // resetState only, never onSelectionComplete. A stale override is retired
-      // in resolveWidgetRange instead.
-      dragRangeRef.current = normRange(result.range);
-    },
-    [normRange],
-  );
-  const onMultiSelectChange = useCallback(
-    (range: LineRange | null, state: MultiSelectState) => {
-      // Deliberately do NOT clear dragRangeRef when a selection starts (and do
-      // NOT add an `if (activeOverrideRef.current) return` guard — see
-      // onMultiSelectComplete): pressing "+" itself starts a native single-line
-      // selection on mousedown, before any React handler, so clearing here would
-      // wipe the very range the press is opening. Staleness is handled by a real
-      // drag's COMPLETE, by resolveWidgetRange on an out-of-range click, and by
-      // onClose. The manager only ever fires this with isSelecting:true, so there
-      // is no selection-ended branch to handle — just mirror the in-flight range
-      // so the empty-`lines` mouseup path (which fires no onMultiSelectComplete)
-      // still has a fallback.
-      if (state.isSelecting && range) {
-        changeRangeRef.current = normRange(range);
-      }
-    },
-    [normRange],
-  );
-
-  // The best range we captured for a just-completed drag: the completed range
-  // when we have it, else the last in-flight change-stream range (covers the
-  // empty-`lines` mouseup path that never fires onMultiSelectComplete).
-  const capturedDragRange = useCallback(
-    () => dragRangeRef.current ?? changeRangeRef.current,
-    [],
-  );
-
-  const mapCrossSideLine = useCallback(
-    (
-      lineNumber: number,
-      fromSide: "old" | "new",
-      toSide: "old" | "new",
-    ): number | null =>
-      crossSideLine(multiSelectRef, lineNumber, fromSide, toSide),
-    [],
-  );
-
-  // True when (reportedLine, side) falls inside `range` — directly on the same
-  // side, or (unified mode) via cross-side line mapping when the "+" reports the
-  // opposite side from the one the range was stored on.
-  const clickInRange = useCallback(
-    (reportedLine: number, side: "old" | "new", range: SideRange): boolean => {
-      if (range.side === side) {
-        return reportedLine >= range.from && reportedLine <= range.to;
-      }
-      const mapped = mapCrossSideLine(reportedLine, side, range.side);
-      return mapped != null && mapped >= range.from && mapped <= range.to;
-    },
-    [mapCrossSideLine],
-  );
-
-  // Resolve the widget's effective (line, fromLine) given what the library
-  // reported, overriding a single-line report when our captured drag range
-  // contains the clicked line. Records the active-override identity (a ref) so
-  // rule B recognizes the same widget re-rendering, but calls no library method.
-  const resolveWidgetRange = useCallback(
-    (
-      reportedLine: number,
-      reportedFrom: number,
-      side: "old" | "new",
-    ): SideRange => {
-      // (B) The same open widget re-rendering (identical reported anchor) keeps
-      // its range, so a parent re-render never downgrades it to single-line.
-      const active = activeOverrideRef.current;
-      if (
-        active &&
-        active.anchorSide === side &&
-        active.anchorLine === reportedLine
-      ) {
-        return active.range;
-      }
-      // A genuinely new resolution (reported anchor differs from any active
-      // override → the old widget is gone). Always REPLACE the ref with this
-      // outcome — the new override on a range, null on a single line — so a dead
-      // widget's override never lingers.
-      const remember = (range: SideRange) => {
-        activeOverrideRef.current =
-          range.from !== range.to
-            ? { anchorSide: side, anchorLine: reportedLine, range }
-            : null;
-        return range;
-      };
-      // The library already reported a range (its own fast path) — trust it.
-      if (reportedFrom !== reportedLine) {
-        return remember({ side, from: reportedFrom, to: reportedLine });
-      }
-      // Single-line report: override it if our captured drag range contains the
-      // clicked line (the "+"-press-restarted case — see event-order note at the
-      // mount below).
-      const stored = capturedDragRange();
-      if (stored && clickInRange(reportedLine, side, stored)) {
-        return remember(stored);
-      }
-      // Click outside any captured range — drop the stale capture and honor the
-      // single-line report.
-      dragRangeRef.current = null;
-      changeRangeRef.current = null;
-      return remember({ side, from: reportedLine, to: reportedLine });
-    },
-    [clickInRange, capturedDragRange],
-  );
+    };
+  }, []);
+  /** Draws the lines a "+" inside them would take; on an open composer's own
+   *  line it takes none. */
+  const drawHighlight = useCallback(() => {
+    const api = multiSelectRef.current;
+    if (!api) return;
+    // The library also draws its last gesture's lines; one still under way is
+    // the user's.
+    if (!api.getSelectionState().isSelecting) api.clearSelection();
+    const lit = selectionRef.current ?? rangeOf(openRef.current);
+    // Only a side with lines is named, as the library's own drag names it: it
+    // reads an empty list as an infinite range.
+    const lines: Partial<Record<"old" | "new", number[]>> =
+      lit === null ? {} : { [lit.side]: [lit.from, lit.to] };
+    api.setPreselectedLines(
+      lines as Parameters<typeof api.setPreselectedLines>[0],
+    );
+  }, []);
 
   // The layout the rows on screen draw: a Split/Unified swap waits with the
   // rest of `mounted` for the editors open in them.
   const drawn = mounted.layout;
   const diffViewMode =
     drawn === "split" ? DiffModeEnum.Split : DiffModeEnum.Unified;
+  // The last step of a press on "+", before anything renders: the library has
+  // moved its widget to the pressed line. Its arguments can name a range's end
+  // or the other side instead, so the line is read from its store.
+  const onAddWidgetClick = () => {
+    const at = widgetLine(widgetStoreRef.current);
+    if (at === null) return;
+    /** The pressed line's number on `side`: a unified row speaks for both. */
+    const lineOn = (side: "old" | "new") => {
+      if (side === at.side) return at.line;
+      return drawn === "unified"
+        ? crossSideLine(multiSelectRef, at.line, at.side, side)
+        : null;
+    };
+    const open = openRef.current;
+    const over = setAsideRef.current;
+    if (open !== null && lineOn(open.side) === open.line) {
+      // Its composer is already open: it stays, and so does a newer drag.
+      selectionRef.current = over;
+      widgetStoreRef.current?.getReadonlyState().setWidget({
+        side: splitSide(open.side),
+        lineNumber: open.line,
+      });
+    } else {
+      const lit = over ?? rangeOf(open);
+      const line = lit === null ? null : lineOn(lit.side);
+      const inside =
+        lit !== null && line !== null && line >= lit.from && line <= lit.to;
+      openRef.current = {
+        ...at,
+        range: inside ? lit : { side: at.side, from: at.line, to: at.line },
+      };
+    }
+    drawHighlight();
+  };
   // A card renders inside the diff table; give it a neutral, non-mono container
   // so it doesn't inherit the code cell's font/background.
   // Valued like the composer wrapper, so the editor probes (whitespace-mode.ts)
@@ -2254,31 +2197,29 @@ function RenderedDiff({
       )
     : undefined;
 
-  // Stable identity so a parent re-render (or a widget-open highlight sync)
-  // never recreates this prop — the library memoizes its internal widget
-  // renderer on [renderWidgetLine], so a fresh closure re-renders the whole
-  // inner DiffView table right after the composer mounts → a visible flash.
+  // Memoized since a fresh closure redraws the open widget. A host that builds
+  // `lineWidget` in its own render still makes one each time.
   const renderWidgetLine = useCallback(
     ({
       lineNumber,
-      fromLineNumber,
-      side,
+      side: librarySide,
       onClose,
     }: {
       lineNumber: number;
-      fromLineNumber: number;
       side: SplitSide;
       onClose: () => void;
     }) => {
       if (!lineWidget || diffFile === null) return null;
-      const resolved = resolveWidgetRange(
-        lineNumber,
-        fromLineNumber,
-        sideTag(side),
-      );
-      const overrode = resolved.from !== resolved.to;
-      // Re-apply the highlight the library wiped on the "+" press (see syncPreselect).
-      syncPreselect(overrode ? resolved : null);
+      const side = sideTag(librarySide);
+      // `lineNumber` is the end of a range highlighted on this side, when there
+      // is one, so the widget's own line comes from its store.
+      const at = widgetLine(widgetStoreRef.current);
+      const line = at?.side === side ? at.line : lineNumber;
+      const open = openRef.current;
+      const range =
+        open?.side === side && open.line === line
+          ? open.range
+          : { side, from: line, to: line };
       return (
         // The library's widget slot gives the row no background, so the composer
         // gets its own opaque elevated card. The slot's `color: initial` reset
@@ -2286,9 +2227,8 @@ function RenderedDiff({
         // plugin (see vite.config.ts), so natural inheritance holds and no color
         // hammer is needed.
         //
-        // The slot renders under the CLICKED line, not the range's end line — a
-        // base-library limitation; the composer's "Lines X–Y" label carries the
-        // true anchor.
+        // The slot renders under the pressed line, which can sit inside the
+        // range; the composer's "Lines X–Y" label carries the true anchor.
         //
         // The attribute's value tells the two composer probes apart
         // (whitespace-mode.ts): every composer holds a layout flip, only a
@@ -2302,27 +2242,22 @@ function RenderedDiff({
           <KeptRow
             keep={keep}
             kind="widget"
-            side={sideTag(side)}
-            line={lineNumber}
+            side={side}
+            line={line}
             file={diffFile}
             record={shownRecord}
-            span={resolved}
+            span={range}
           >
             <LineWidgetBody
               render={(rowsBehind) =>
                 lineWidget.render({
-                  side: resolved.side,
-                  line: resolved.to,
-                  fromLine: overrode ? resolved.from : undefined,
+                  side: range.side,
+                  line: range.to,
+                  fromLine: range.from !== range.to ? range.from : undefined,
                   rowsBehind,
                   onClose: () => {
-                    // Clear our captured range, the active override, and the
-                    // highlight when the widget closes so the next press starts
-                    // clean (a previously-ranged line then opens single-line).
-                    dragRangeRef.current = null;
-                    changeRangeRef.current = null;
-                    activeOverrideRef.current = null;
-                    syncPreselect(null);
+                    openRef.current = null;
+                    drawHighlight();
                     onClose();
                   },
                 })
@@ -2334,8 +2269,7 @@ function RenderedDiff({
     },
     [
       lineWidget,
-      resolveWidgetRange,
-      syncPreselect,
+      drawHighlight,
       rebuildsOnWhitespace,
       keep,
       diffFile,
@@ -2343,26 +2277,23 @@ function RenderedDiff({
     ],
   );
   // Each new view hands over its widget store (a remount of the rows makes a
-  // new one): a kept line composer reopens on its line, and the highlight is
-  // re-asserted, since the new view draws none. Hand-over records of the
-  // replacement that made this view stay claimable until the next task (a
-  // zero-delay timer), then go unless an editor re-claimed them; a
-  // later replacement's stay for its own view (React flushes this passive
-  // effect before any later commit, so no later replacement's is read here).
+  // new one), and so does a tab show, which closes the widget first: a kept
+  // line composer reopens on its line, any other is gone without our `onClose`.
+  // Hand-over records of the replacement that made this view stay claimable
+  // until the next task (a zero-delay timer), then go unless an editor
+  // re-claimed them; a later replacement's stay for its own view (React flushes
+  // this passive effect before any later commit, so none is read here).
   const widgetOn = useLatestRef(lineWidget?.enabled ?? false);
   const onCreateUseWidgetHook = useCallback(
-    (hook: {
-      getReadonlyState: () => {
-        setWidget: (widget: { side?: SplitSide; lineNumber?: number }) => void;
-      };
-    }) => {
-      preselectSigRef.current = "";
+    (hook: WidgetStore) => {
+      widgetStoreRef.current = hook;
       const kept = keep.widgetRecord();
       if (kept !== null && widgetOn.current)
         hook.getReadonlyState().setWidget({
-          side: kept.side === "old" ? SplitSide.old : SplitSide.new,
+          side: splitSide(kept.side),
           lineNumber: kept.line,
         });
+      else openRef.current = null;
       keep.queueHandOverDrop();
     },
     [keep],
@@ -2477,6 +2408,12 @@ function RenderedDiff({
     },
     [observesRoot],
   );
+  // The widget store reaches its view's whole table, so it goes once the view
+  // has. After each commit, never as a cleanup: a tab hide runs those, and the
+  // rows it hides can still render from the store.
+  useEffect(() => {
+    if (diffLandingRef.current === null) widgetStoreRef.current = null;
+  });
   const footerFocus = useRef<{
     button: HTMLElement;
     hadFocus: boolean;
@@ -2581,15 +2518,15 @@ function RenderedDiff({
   // A commit that replaced the rows: the keep judges its releases, and focus
   // that was in a row it took away lands on the diff's own group.
   const landInteractive = useLatestRef(interactive);
+  const selectionRowsRef = useRef({ diffFile, shownRecord });
   useLayoutEffect(() => {
     const focusLeft = keep.rowsReplaced(diffFile, drawn, shownRecord);
-    // A range read off rows no kept widget carries over (another record's, or
-    // a composer that closed) would be posted from a "+" on the same line.
-    if (keep.widgetRecord() === null) {
-      activeOverrideRef.current = null;
-      dragRangeRef.current = null;
-      changeRangeRef.current = null;
-    }
+    // A selection read off other rows was never checked against these. A tab
+    // show runs this again over the same ones, which still draw it.
+    const was = selectionRowsRef.current;
+    selectionRowsRef.current = { diffFile, shownRecord };
+    if (was.diffFile !== diffFile || was.shownRecord !== shownRecord)
+      selectionRef.current = null;
     const root = diffLandingRef.current;
     const active = document.activeElement;
     if (
@@ -2648,7 +2585,7 @@ function RenderedDiff({
           <AnchorRenderContext value={renderAnchor ?? null}>
             {lineWidget?.enabled ? (
               // Line-comment mode: the multi-select variant adds clickable line numbers
-              // and drag-to-select, opening the composer below the line. Opt-in only.
+              // and drag-to-select, for the composer a "+" opens. Opt-in only.
               <PaintedRowsBehindContext value={rowsBehind}>
                 <DiffViewWithMultiSelect<AnchorRowData>
                   key={viewKey(viewGen, diffFile)}
@@ -2664,22 +2601,19 @@ function RenderedDiff({
                   diffViewFontSize={12}
                   extendData={extendData}
                   renderExtendLine={renderExtendLine}
-                  // Makes line-number cells clickable (flows through to the inner
-                  // DiffView), which is what opens the widget slot.
+                  // Draws the "+" of the diff's own lines, none on an expanded one
+                  // (flows through to the inner DiffView): it opens the widget slot.
                   diffViewAddWidget
                   enableMultiSelect
-                  // Track the drag range ourselves so a "+" press on ANY line of it opens
-                  // a range composer. The library's own max-line fast path never fires:
-                  // "+" mousedown starts a native single-line selection in an ANCESTOR
-                  // listener (before React's synthetic handlers), wiping the stored
-                  // multiResult; the React onMouseDown then opens the widget and calls
-                  // clearSelection, so mouseup fires no onSelectionComplete. The widget
-                  // renders during the mousedown flush, BEFORE mouseup — so our captured
-                  // range still holds at render time and overrides the single-line report.
                   onMultiSelectComplete={onMultiSelectComplete}
                   onMultiSelectChange={onMultiSelectChange}
+                  onAddWidgetClick={onAddWidgetClick}
                   renderWidgetLine={renderWidgetLine}
                   onCreateUseWidgetHook={onCreateUseWidgetHook}
+                />
+                <AfterRows
+                  key={`${viewKey(viewGen, diffFile)} ${drawn} ${shownRecord}`}
+                  onShown={drawHighlight}
                 />
               </PaintedRowsBehindContext>
             ) : (

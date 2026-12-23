@@ -14,9 +14,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
-    # Both @git-diff-view packages are pnpm-patched: bump the pair by hand and
-    # re-derive both patches. A lone `react` bump would install a second,
-    # unpatched `core` in react's own render path.
+    # The @git-diff-view pair and `reactivity-store`, which `react` draws from, are
+    # pnpm-patched: move them together by hand and re-derive each patch. Dependabot
+    # leaves patched `core` alone, but a lone `react` bump installs a second,
+    # unpatched `core`.
     ignore:
       - dependency-name: "@git-diff-view/react"
     # Hold off on freshly-published releases (supply-chain safety). pnpm's

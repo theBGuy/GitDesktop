@@ -1208,11 +1208,13 @@ couldn't refresh and a **Retry**. A commit that fails to load says why and offer
 ## Commit comments
 
 When the repo is connected to **GitHub**, **GitLab**, or **Bitbucket** and the commit is
-**pushed**, opening it shows a **comments pane** below the diff: a **whole-commit composer**
-plus its thread, and **clickable line numbers** on the diff — click or drag a range to anchor
-a comment to those lines (create / edit / delete your own). An **unpushed** commit shows a
-push hint instead, and a local-only repo shows no comment pane at all. If the app can't
-check whether the commit is on the remote, it says so and offers **Retry**.
+**pushed**, opening it shows a **comments pane** below the diff: a **whole-commit
+composer** plus its thread. You can also comment **on the diff's lines**: point at one and
+click its **+**, or drag across the line numbers first for a range (create / edit / delete
+your own). A range stays a range on **GitLab**; **GitHub** and **Bitbucket** anchor it to
+a single line, and the composer says so. An **unpushed** commit shows a push hint instead,
+and a local-only repo shows no comment pane at all. If the app can't check whether the
+commit is on the remote, it says so and offers **Retry**.
 
 ## Exploring a file's past
 
@@ -2730,11 +2732,12 @@ diff excerpt, and every reply — as Markdown.
 
 ## Compose your own review
 
-In the **Files** tab, **click a line number**, or **drag across a range** of them, to
-open an inline composer right under the diff. A dragged range lands as a **real multi-line
-anchor** on **GitHub and GitLab**; **Bitbucket** anchors at the last line, and the composer
-says so. Clicking the **+** on **any line** of a drag (not just its last) reopens the same
-range. From there you can:
+In the **Files** tab, point at a line and click its **+** to open an inline composer under
+that line. To comment on a **range**, **drag across the line numbers** first, then click
+the **+** on **any line** you dragged over. A range lands as a **real multi-line anchor**
+on **GitHub and GitLab**; **Bitbucket** anchors at the last line, and the composer says
+so. The **+** on the line of a comment you're already writing leaves that comment as it
+is. From the composer you can:
 
 - **Add single comment** — post one line comment immediately (it appears in the thread
   right away).
@@ -2802,11 +2805,12 @@ A PR's **Commits** tab is arrow-navigable — **↑ / ↓** to move, **Enter** t
 A hosted commit opens a **detail view**: its full message body, a changed-file list with
 per-file diffs, and a **copy SHA** control (a local PR's commit opens the full history
 commit detail instead). The detail view also carries **commit comments** — a whole-commit
-thread and **line-anchored comments** on the commit's diff (click a line, or drag a range),
-with create / edit / delete of your own, on GitHub, GitLab, and Bitbucket. A dragged range is
-a real range on **GitLab**; **GitHub** and **Bitbucket** commit comments anchor to a single
-line, and the composer says so. A line you expanded into view isn't in the commit's diff,
-so it can't take a comment; on **GitLab**, both ends of a range have to be in that diff.
+thread and **line-anchored comments** on the commit's diff (click a line's **+**, or drag
+across the line numbers first for a range), with create / edit / delete of your own, on
+GitHub, GitLab, and Bitbucket. A dragged range is a real range on **GitLab**; **GitHub**
+and **Bitbucket** commit comments anchor to a single line, and the composer says so. A
+line you expanded into view isn't in the commit's diff, so it can't take a comment; on
+**GitLab**, both ends of a range have to be in that diff.
 
 The detail view keeps the commit's changes on screen if a background refresh fails, with a
 line saying it couldn't refresh and a **Retry**; while you're offline, the line says so

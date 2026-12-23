@@ -931,10 +931,10 @@ describe("fix round: kept editors", () => {
   const TRIP_OPEN = tripAnchors(false);
   const TRIP_RESOLVED = tripAnchors(true);
 
-  /** Edits the comment, resolves the thread elsewhere, then hides the tab;
-   *  with `remount`, a layout swap remounts the rows first. The hide releases
-   *  the edit's keep claim, which must not read as a close. */
-  async function hideTab(remount: boolean) {
+  /** Edits the comment, resolves the thread elsewhere, then hides the tab and
+   *  shows it again; with `remount`, a layout swap remounts the rows first. The
+   *  hide releases the edit's keep claim, which must not read as a close. */
+  async function hideAndShowTab(remount: boolean) {
     const user = userEvent.setup();
     const at = (anchors: DiffLineAnchor[], narrow = true, active = true) =>
       view({ narrow, scope: SCOPE, anchors, active });
@@ -968,17 +968,55 @@ describe("fix round: kept editors", () => {
     expect(field).toHaveValue("Card words kept");
     expect(field).not.toBeVisible();
     expectNoEmptyHold();
-    // The show half is "b (show)" below: showing these rows again crashes the
-    // library diff in jsdom once a thread row is drawn.
+    await act(async () => rerender(at(TRIP_RESOLVED, narrow)));
+    await settle();
+    expect(header()).toHaveAttribute("aria-expanded", "true");
+    const shown = screen.getByRole("textbox", { name: "Edit comment" });
+    expect(shown).toHaveValue("Card words kept");
+    expect(shown).toBeVisible();
+    expectNoEmptyHold();
   }
 
-  it("S3b: a resolved thread's open edit stays open, with its text, while its tab is hidden", async () => {
-    await hideTab(false);
+  it("S3b: a resolved thread's open edit stays open, with its text, while its tab is hidden and once shown", async () => {
+    await hideAndShowTab(false);
   });
 
-  it("S3b: after a remount of its rows, a resolved thread's open edit stays open while its tab is hidden", async () => {
-    await hideTab(true);
+  it("S3b: after a remount of its rows, a resolved thread's open edit stays open while its tab is hidden and once shown", async () => {
+    await hideAndShowTab(true);
   });
+
+  it.each([
+    ["reads the same", " keep 6", " other 6", false],
+    ["reads differently", " keep 4", " other 4", true],
+  ])(
+    "a comment edit open in a row keeps its text when a new diff comes while its tab is hidden: its line %s",
+    async (_name, from, to, held) => {
+      const user = userEvent.setup();
+      const next = TEXT.replace(from, to);
+      const at = (text: string, active = true) =>
+        view({ narrow: true, scope: SCOPE, text, active });
+      const shows = (text: string) =>
+        screen.getByTestId("scroller").textContent?.includes(text);
+      const { rerender } = render(at(TEXT));
+      await user.click(
+        await screen.findByRole("button", { name: "Comment actions" }),
+      );
+      await user.click(await screen.findByRole("menuitem", { name: "Edit" }));
+      const field = () => screen.getByRole("textbox", { name: "Edit comment" });
+      await user.type(field(), " kept");
+      await act(async () => rerender(at(TEXT, false)));
+      await act(async () => rerender(at(next, false)));
+      expect(shows(to.trim())).toBe(false);
+      await act(async () => rerender(at(next)));
+      if (held) expect(shows(to.trim())).toBe(false);
+      else await waitFor(() => expect(shows(to.trim())).toBe(true));
+      expect(field()).toBeVisible();
+      expect(field()).toHaveValue("Original words kept");
+      // Closed, the edit holds nothing: the new diff draws either way.
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(shows(to.trim())).toBe(true));
+    },
+  );
 
   it("F2: a record move over the same build lets another record's anchors through", async () => {
     const user = userEvent.setup();

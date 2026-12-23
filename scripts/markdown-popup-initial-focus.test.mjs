@@ -26,12 +26,10 @@
 // the Markdown module, a vendored ui module or any `@base-ui/react` module (a
 // part subpath included: its `<Ns.Part.Popup>` is no `<Name.Popup>`), a
 // string import name (`{ "Markdown" as M }`), a non-ASCII character in code
-// (the scan reads ASCII names only; a known false red: a quoted non-ASCII
-// string-literal type in JSX type arguments, `<Select<"…"> />`, stays
-// visible to it), and a judged popup tag holding an unbraced JSX element as
-// an attribute value (`render=<div />`: ts-mask's tagEnd, shared with the
-// other scans that import it, stops at that element's `>`, so the popup's
-// range can't be read).
+// (the scan reads ASCII names only), and a judged popup tag holding an
+// unbraced JSX element as an attribute value (`render=<div />`: ts-mask's
+// tagEnd, shared with the other scans that import it, stops at that element's
+// `>`, so the popup's range can't be read).
 // Out of sight: a body reached through another component (the editor Preview
 // and the diff panes' Markdown preview, which is why they are not hosts here;
 // the card's focus rule in markdown.tsx keeps their preview card shut, though
