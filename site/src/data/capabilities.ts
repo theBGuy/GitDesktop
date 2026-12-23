@@ -184,6 +184,11 @@ export const capabilities: Capability[] = [
   {
     group: "Branches & history",
     label:
+      "Pull request number under the branch name — see which open pull or merge request you're about to commit to, and open it from the command palette",
+  },
+  {
+    group: "Branches & history",
+    label:
       "Keep a branch local — Push, Publish, force push and Create PR are held with the reason, plus an optional pre-push hook that stops terminal pushes in that clone",
   },
   {

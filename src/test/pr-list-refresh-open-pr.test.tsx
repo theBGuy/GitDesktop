@@ -26,6 +26,7 @@ import {
   forgePrDiff,
   forgePrDiffAt,
   forgePrListPage,
+  forgePrsForBranch,
   forgePrView,
   forgeStatus,
   gitBranches,
@@ -44,6 +45,7 @@ import {
   usePrContentRevs,
   usePrDetails,
   usePrDiff,
+  usePrsForBranch,
 } from "@/lib/git/queries";
 import {
   type ForgeImplemented,
@@ -86,6 +88,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgePrContentRevs: vi.fn(),
   forgeStatus: vi.fn(),
   forgePrListPage: vi.fn(),
+  forgePrsForBranch: vi.fn(async () => []),
   gitRemotes: vi.fn(),
   gitFetch: vi.fn(),
   gitBranches: vi.fn(),
@@ -614,6 +617,23 @@ describe("the list's Refresh with no remote pull request open (AC-RF3)", () => {
       expect(infoToast()).not.toHaveBeenCalled();
     },
   );
+});
+
+/** The header's lookup of the checked-out branch's requests, kept observed. */
+function BranchLookup() {
+  usePrsForBranch(REPO, "feat", true, "origin");
+  return null;
+}
+
+it("the list's Refresh re-reads the branch lookup", async () => {
+  const { refresh } = await mountPanel({
+    selected: null,
+    extra: <BranchLookup />,
+  });
+  expect(forgePrsForBranch).toHaveBeenCalledTimes(1);
+  fireEvent.click(refresh);
+  await waitFor(() => expect(forgePrsForBranch).toHaveBeenCalledTimes(2));
+  expect(forgePrsForBranch).toHaveBeenLastCalledWith(REPO, "feat", "origin");
 });
 
 describe("the list's Refresh re-reads the open pull request", () => {

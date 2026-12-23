@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useEffectEvent, useRef } from "react";
 import { useAutomations } from "@/lib/automations/queries";
 import { maybeCatchUpMissedOpen, maybeFireSync } from "@/lib/automations/sync";
@@ -47,6 +47,7 @@ export function usePrNotifications(repoPath: string): {
   hasPrSync: boolean;
   hasPrOpen: boolean;
 } {
+  const queryClient = useQueryClient();
   const settings = useSettings();
   const gh = useForgeStatus(repoPath);
   const automations = useAutomations();
@@ -132,6 +133,27 @@ export function usePrNotifications(repoPath: string): {
     );
     prev.current = snapshot;
     unconfirmedStreaks.current = streaks;
+
+    // The branch lookup behind the header's pull request number re-reads when a
+    // request it could draw changed. One new to the snapshot counts in any state:
+    // GitHub's poll holds only the most recently updated requests, so a merge can
+    // bring back one the last poll didn't hold. Ahead of every notification gate,
+    // since the number must hold whatever the user is notified about.
+    if (
+      before &&
+      [...snapshot.values()].some((pr) => {
+        const old = before.get(pr.number);
+        return (
+          !old ||
+          old.state !== pr.state ||
+          old.isDraft !== pr.isDraft ||
+          old.title !== pr.title
+        );
+      })
+    )
+      void queryClient.invalidateQueries({
+        queryKey: ["repo", repoPath, "prs", "origin"],
+      });
 
     // pr-sync: auto re-review open remote PRs whose head advanced — covers PRs whose
     // head branch isn't local (forks / pushed elsewhere). Gated on hasPrSync so

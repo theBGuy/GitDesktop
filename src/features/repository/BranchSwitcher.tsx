@@ -35,7 +35,6 @@ import {
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
-import { FlooredLabel } from "@/components/floored-label";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { RelativeTime } from "@/components/relative-time";
 import { Badge } from "@/components/ui/badge";
@@ -133,6 +132,7 @@ import {
   usePendingLocalPrWrites,
   usePendingPublishes,
   usePrList,
+  usePrsForBranch,
   usePush,
   useRebaseBranch,
   useRebaseOnto,
@@ -225,11 +225,13 @@ import {
   mergePinnedIndexes,
   rowKeyOf,
 } from "./BranchSwitcherRows";
+import { BranchTriggerLabel } from "./BranchTriggerLabel";
 import {
   type BranchListMode,
   branchListRetrying,
   branchListState,
 } from "./branch-list-state";
+import { openPrsOfHead } from "./branch-open-prs";
 import {
   isLocalUpstream,
   type PushOutcome,
@@ -1079,6 +1081,12 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // gated. Both reads are forge-neutral: they work for GitHub and GitLab alike.
   const gh = useForgeStatus(repoPath);
   const canGh = forgeFeatureReady(gh.data, "pullRequests");
+  // The checked-out branch's open pull requests, numbered on the trigger; none
+  // when the branch may be another repository's (`openPrsOfHead`). The gate is
+  // re-applied to the rows because closing it keeps the last answer cached.
+  const currentPrs = usePrsForBranch(repoPath, currentName, canGh, "origin");
+  const shownPrs =
+    canGh && head ? openPrsOfHead(currentPrs.data ?? [], head) : [];
   const prsWanted = canGh && (open || cleanupOpen);
   // Origin lens: the branch popover lists the FORK's own branch PRs; the
   // fork/upstream lens is a Pulls/Issues-tab affordance.
@@ -3940,6 +3948,14 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     setOpen(false);
     setCleanupOpen(true);
   });
+  useHotkeyAction(
+    "open-current-branch-pr",
+    () => {
+      const [first] = shownPrs;
+      if (first) openPrChip({ kind: "remote", id: String(first.number) });
+    },
+    shownPrs.length > 0,
+  );
   // What the update items merge, as of the last fetch: the default's own
   // upstream tip when the local default is strictly behind it.
   const updateSources = defaultName
@@ -5214,8 +5230,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
               title={failedRead ? STATUS_READ_FAILED_REASON : undefined}
               // The shrink undoes the vendored Button's own shrink-0: without
               // it nothing truncates, and the button spills past its wrapper
-              // on a narrow header.
-              className="min-w-0 shrink overflow-hidden"
+              // on a narrow header. The auto height lets a pull request line
+              // grow it past h-7 only through that line's own padding.
+              className="h-auto min-h-7 min-w-0 shrink overflow-hidden"
             >
               {/* A failed read swaps the glyph, so the dash below reads as a
                   failure by shape and never as an empty value. */}
@@ -5227,9 +5244,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
               {(() => {
                 if (status.data !== undefined)
                   return (
-                    <FlooredLabel
-                      text={currentLabel}
-                      floorClassName="max-w-[9ch]"
+                    <BranchTriggerLabel
+                      label={currentLabel}
+                      prs={shownPrs}
+                      provider={prProvider ?? undefined}
                     />
                   );
                 // A failed read holds still until the poll heals it, in the

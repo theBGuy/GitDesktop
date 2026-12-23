@@ -1284,6 +1284,12 @@ export const ACTIONS = [
     defaultBinding: null,
   },
   {
+    id: "open-current-branch-pr",
+    label: "Open this branch's pull request",
+    category: "Pull requests",
+    defaultBinding: null,
+  },
+  {
     id: "refresh-pr-list",
     label: "Refresh pull requests",
     category: "Pull requests",
