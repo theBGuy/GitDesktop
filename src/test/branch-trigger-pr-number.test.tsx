@@ -144,6 +144,7 @@ function pr(number: number, over: Partial<PrInfo> = {}): PrInfo {
     labels: [],
     createdAt: "2026-11-01T10:00:00Z",
     headSha: "",
+    crossRepository: false,
     ...over,
   };
 }
@@ -607,6 +608,7 @@ it("the palette action opens the first request in the origin lens", async () => 
   const openPr = vi.fn();
   useUiStore.setState({ openPr });
   vi.mocked(forgePrsForBranch).mockResolvedValue([
+    pr(5, { crossRepository: true }),
     pr(847),
     pr(12, { baseRefName: "release" }),
   ]);
@@ -712,6 +714,15 @@ describe("whose request it is", () => {
   const shown: [string, Row][] = [
     ["published same name", { on: headOn("feat"), asked: "feat", open: [own] }],
     [
+      "published same name, then kept local",
+      {
+        on: headOn("feat"),
+        row: rowOf(headOn("feat"), { keepLocal: true }),
+        asked: "feat",
+        open: [own],
+      },
+    ],
+    [
       "published same name beside a fork's same-named request",
       { on: headOn("feat"), asked: "feat", open: [fork, own] },
     ],
@@ -742,6 +753,40 @@ describe("whose request it is", () => {
         row: rowOf(renamed, { renamedFromUpstream: true }),
         asked: "feat",
         open: [own, pr(12, { headRefName: "fix" })],
+      },
+    ],
+    [
+      "a renamed copy tracking its old name, no refusal reported",
+      {
+        on: {
+          ...renamed,
+          pushNameMismatch: false,
+          upstreamIsRemoteDefault: null,
+        },
+        row: rowOf(renamed, { renamedFromUpstream: true }),
+        asked: "fix",
+        open: [pr(12), onFix],
+      },
+    ],
+    [
+      "a renamed copy tracking its old name, kept local",
+      {
+        on: renamed,
+        row: rowOf(renamed, { renamedFromUpstream: true, keepLocal: true }),
+        asked: "fix",
+        open: [pr(12), onFix],
+      },
+    ],
+    [
+      "started from origin's main while the lagging row still says renamed from it",
+      {
+        on: fromMain,
+        row: rowOf(fromMain, {
+          renamedFromUpstream: true,
+          upstreamIsRemoteDefault: false,
+        }),
+        asked: "feat",
+        open: [onMain, own],
       },
     ],
     [
@@ -825,6 +870,21 @@ describe("whose request it is", () => {
     ],
   ];
 
+  const pushesToMain = headOn("feat", {
+    upstream: "origin/main",
+    upstreamBranch: "main",
+    pushBranch: "main",
+  });
+  const sessionBranch = headOn("gd/session/x", {
+    upstream: "origin/main",
+    upstreamBranch: "main",
+    pushBranch: "main",
+  });
+  const toSession = headOn("feat", {
+    upstream: "origin/gd/session/x",
+    upstreamBranch: "gd/session/x",
+    pushBranch: "gd/session/x",
+  });
   const offBranch = headOn("feat", {
     upstream: "myfork/pr/5",
     upstreamRemote: "myfork",
@@ -832,6 +892,37 @@ describe("whose request it is", () => {
     ...NO_PUSH,
   });
   const none: [string, Row][] = [
+    [
+      "an agent session's branch whose bare push updates origin's main",
+      {
+        on: sessionBranch,
+        row: rowOf(sessionBranch, REFUSED),
+        asked: null,
+        open: [onMain],
+      },
+    ],
+    [
+      "a branch whose bare push updates an agent session's branch",
+      {
+        on: toSession,
+        row: rowOf(toSession, REFUSED),
+        asked: null,
+        open: [own, pr(12, { headRefName: "gd/session/x" })],
+      },
+    ],
+    [
+      "its bare push updates origin's main, not in the list",
+      { on: pushesToMain, row: null, asked: null, open: [onMain, own] },
+    ],
+    [
+      "kept local, its bare push updates origin's main",
+      {
+        on: pushesToMain,
+        row: rowOf(pushesToMain, { keepLocal: true }),
+        asked: null,
+        open: [onMain, own],
+      },
+    ],
     [
       "gone upstream of another name, not in the list",
       { on: goneOther, row: null, asked: null, open: [onFix, pr(12)] },
@@ -1104,7 +1195,7 @@ describe("whose request it is", () => {
   });
 });
 
-it("over every combination, the branch looked up is one a live bare push or a matching row's route names on origin, or the branch's own name in the two guesses", () => {
+it("over every combination, the branch looked up is exactly the one the push facts name on origin", () => {
   type To = { remote: string; branch: string };
   type Tracking = Pick<
     Branch,
@@ -1146,12 +1237,22 @@ it("over every combination, the branch looked up is one a live bare push or a ma
       ...REMOTES.map((r) => tracks(r, `${r}/pr/5`, "refs/pull/5/head", gone)),
     ]),
   ];
+  /** Live, on a named remote and under another name: the only upstream a row says
+   *  renamed for, or git refuses a bare push over. */
+  const otherNamed = (t: Tracking) => {
+    const up = upstreamBranchName(t.upstreamRemoteRef);
+    return (
+      !t.upstreamGone &&
+      t.upstreamRemote !== "." &&
+      up !== null &&
+      up !== "feat"
+    );
+  };
   const LAGGING = tracks("origin", "origin/third", "refs/heads/third", false);
   /** What the backend can send beside `t`: a named push follows a live upstream
    *  on its own remote, and goes to the branch's own name anywhere else. */
-  const routesFor = (
-    t: Tracking,
-  ): { to: To | null; fields: Partial<Branch> }[] => [
+  type Route = { to: To | null; fields: Partial<Branch> };
+  const routesFor = (t: Tracking): Route[] => [
     ...REMOTES.map((remote) => {
       const followed =
         !t.upstreamGone && t.upstreamRemote === remote
@@ -1171,46 +1272,56 @@ it("over every combination, the branch looked up is one a live bare push or a ma
     pr(30, { headRefName: "third" }),
   ];
 
+  /** What one combination was built from; the row's route, and whether it says
+   *  renamed, are null and false where the row is missing or lags. The mark holds
+   *  on a lagging row too, and is null with no row to carry it. */
+  interface Facts {
+    tracking: Tracking;
+    destination: To | null;
+    refusal: Refusal;
+    route: Route | null;
+    renamed: boolean;
+    keepLocal: boolean | null;
+  }
+  /** Where the app would send the branch, "feat". Publish and a bare push with no
+   *  destination go by the row's route, so no route is no answer. */
+  function target(f: Facts): To | null {
+    const named = f.route?.to ?? null;
+    const ownName = (remote: string) => ({ remote, branch: "feat" });
+    // No live upstream: Publish, wherever a bare push would go.
+    if (f.tracking.upstream === null || f.tracking.upstreamGone) return named;
+    // A kept-local branch is never pushed, so only its own name says anything, and
+    // another name waits until a row says it isn't kept local.
+    if (f.destination)
+      return f.destination.branch === "feat" || f.keepLocal === false
+        ? f.destination
+        : null;
+    // The route refuses a local upstream as such, not for where a push would go.
+    if (f.tracking.upstreamRemote === "." && f.route?.fields === REFUSED)
+      return ownName("origin");
+    // Commits taken from something that isn't a branch belong to no name.
+    if (f.tracking.upstreamRemoteRef === "refs/pull/5/head") return null;
+    const oldNameOffered =
+      f.renamed &&
+      !f.keepLocal &&
+      f.refusal.pushNameMismatch &&
+      f.refusal.upstreamIsRemoteDefault !== true;
+    return named && !oldNameOffered ? ownName(named.remote) : named;
+  }
+
   let combinations = 0;
-  let answered = 0;
   const wrong: unknown[] = [];
+  /** `facts` null = a detached head, which has no branch to push. */
   const check = (
     on: BranchHead,
     row: Branch | undefined,
-    destination: To | null,
-    /** `row` tracks what `on` does; its route is `named` then. */
-    matching: boolean,
-    named: To | null,
+    facts: Facts | null,
   ) => {
     combinations++;
     const got = originBranchOf(on, row);
-    const live = on.upstream !== null && !on.upstreamGone;
-    const bare = live ? destination : null;
-    const lands = bare ?? named;
-    const known = [bare, named].some(
-      (to) => to?.remote === "origin" && to.branch === got,
-    );
-    const routedToOrigin = named?.remote === "origin";
-    const guess =
-      got === on.name &&
-      matching &&
-      live &&
-      bare === null &&
-      (row?.upstreamRemote === "."
-        ? row.namedPushRefused === true || routedToOrigin
-        : on.upstreamBranch !== null &&
-          on.upstreamBranch !== on.name &&
-          !row?.renamedFromUpstream &&
-          routedToOrigin);
-    if (got !== null) {
-      answered++;
-      if (
-        on.name === null ||
-        !(known || guess) ||
-        (lands !== null && lands.remote !== "origin")
-      )
-        wrong.push({ got, on, row });
-    }
+    const to = facts && target(facts);
+    const expected = to?.remote === "origin" ? to.branch : null;
+    if (got !== expected) wrong.push({ got, expected, on, row });
     for (const branch of NAMES)
       for (const p of openPrsOn(rows, branch, on))
         if (p.crossRepository || p.headRefName !== branch)
@@ -1219,52 +1330,88 @@ it("over every combination, the branch looked up is one a live bare push or a ma
 
   const overRows = (
     on: BranchHead,
-    destination: To | null,
     listings: Tracking[],
-    tracking: Tracking | null,
+    of: Pick<Facts, "tracking" | "destination" | "refusal"> | null,
   ) => {
-    check(on, undefined, destination, false, null);
+    const noRow = { route: null, renamed: false, keepLocal: null };
+    check(on, undefined, of && { ...of, ...noRow });
+    // The mark matters only where a push would land on another name: a bare
+    // destination there, or an old name git refuses the bare push over.
+    const marks =
+      of &&
+      (of.refusal.pushNameMismatch ||
+        (of.destination && of.destination.branch !== "feat"))
+        ? [false, true]
+        : [false];
     for (const listedAs of listings)
-      for (const { to, fields } of routesFor(listedAs))
-        for (const renamedFromUpstream of [false, true]) {
-          const matching = listedAs === tracking;
-          check(
-            on,
-            rowOf(headOn("feat"), {
-              ...listedAs,
-              ...fields,
-              renamedFromUpstream,
-            }),
-            destination,
-            matching,
-            matching ? to : null,
-          );
-        }
+      for (const listedRoute of routesFor(listedAs))
+        for (const renamedFromUpstream of otherNamed(listedAs)
+          ? [false, true]
+          : [false])
+          for (const keepLocal of marks) {
+            const matching = listedAs === of?.tracking;
+            check(
+              on,
+              rowOf(headOn("feat"), {
+                ...listedAs,
+                ...listedRoute.fields,
+                renamedFromUpstream,
+                keepLocal,
+              }),
+              of && {
+                ...of,
+                route: matching ? listedRoute : null,
+                renamed: matching && renamedFromUpstream,
+                keepLocal,
+              },
+            );
+          }
   };
+  type Refusal = Pick<
+    BranchHead,
+    "pushNameMismatch" | "upstreamIsRemoteDefault"
+  >;
+  const ACCEPTED: Refusal = {
+    pushNameMismatch: false,
+    upstreamIsRemoteDefault: null,
+  };
+  const REFUSALS: Refusal[] = [null, false, true].map((isDefault) => ({
+    pushNameMismatch: true,
+    upstreamIsRemoteDefault: isDefault,
+  }));
+  // The status reads no destination for an untracked branch.
   for (const tracking of TRACKINGS)
-    for (const destination of [null, ...DESTS]) {
-      const local = tracking.upstreamRemote === ".";
-      const on = headOn("feat", {
-        upstream: tracking.upstream,
-        upstreamGone: tracking.upstreamGone,
-        upstreamRemote: local ? null : tracking.upstreamRemote,
-        upstreamBranch: local
-          ? null
-          : upstreamBranchName(tracking.upstreamRemoteRef),
-        pushRemote: destination?.remote ?? null,
-        pushBranch: destination?.branch ?? null,
-      });
-      overRows(on, destination, [tracking, LAGGING], tracking);
-    }
-  overRows(headOn(null), null, TRACKINGS, null);
+    for (const destination of tracking.upstream === null
+      ? [null]
+      : [null, ...DESTS])
+      for (const refusal of destination === null && otherNamed(tracking)
+        ? [ACCEPTED, ...REFUSALS]
+        : [ACCEPTED]) {
+        const local = tracking.upstreamRemote === ".";
+        const on = headOn("feat", {
+          upstream: tracking.upstream,
+          upstreamGone: tracking.upstreamGone,
+          upstreamRemote: local ? null : tracking.upstreamRemote,
+          upstreamBranch: local
+            ? null
+            : upstreamBranchName(tracking.upstreamRemoteRef),
+          pushRemote: destination?.remote ?? null,
+          pushBranch: destination?.branch ?? null,
+          ...refusal,
+        });
+        overRows(on, [tracking, LAGGING], { tracking, destination, refusal });
+      }
+  overRows(headOn(null), TRACKINGS, null);
   expect(wrong).toEqual([]);
-  // 15 trackings x 5 destinations x (no row + 2 x 4 x 2 rows), then a detached
-  // head x (no row + 15 x 4 x 2 rows).
-  expect(combinations).toBe(1396);
-  expect(answered).toBeGreaterThan(0);
+  // A row has 4 routes, twice over where it can say renamed: 8 for the lagging row
+  // and the 2 other-named trackings, 4 for the 13 others, and all twice over (kept
+  // local or not) beside the 2 destinations under another name and the 3 refusals.
+  // With the no-row case: untracked 13, each other-named tracking 3 x 17 + 5 x 33,
+  // each of the other 12 3 x 13 + 2 x 25, a detached head 1 + 2 x 8 + 13 x 4.
+  expect(combinations).toBe(13 + 2 * 216 + 12 * 89 + 69);
 });
 
-it("a branch with a push destination doesn't wait for the branch list", async () => {
+it("a branch pushed to its own name doesn't wait for the branch list", async () => {
   vi.mocked(gitBranches).mockReturnValue(new Promise(() => undefined));
   vi.mocked(forgePrsForBranch).mockResolvedValue([pr(847)]);
   const client = renderSwitcher();
@@ -1290,7 +1437,8 @@ it("an origin change drops the old origin's number at once, and a failed read br
   const client = renderSwitcher(<Writer />);
   await shownLine();
   await act(() => setUrl?.mutateAsync({ name: "origin", url: "u" }));
-  expect(line()).toBeNull();
+  // Only the drop can clear it: the replacement read stays pending until `fail`.
+  await waitFor(() => expect(line()).toBeNull());
   await waitFor(() => expect(forgePrsForBranch).toHaveBeenCalledTimes(2));
   await act(async () => fail({ kind: "gh", message: "down" }));
   await settledRead(client, prsKey("feat"), "error");
