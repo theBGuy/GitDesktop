@@ -117,6 +117,7 @@ pub fn run() {
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
                 tray::setup_tray(app.handle())?;
+                tray::raise_on_notification_click(app.handle());
                 tray::init_window_title(app.handle());
                 // macOS-only: the menu bar is always present there, so it needs a
                 // real File menu. Other platforms reach the same actions through

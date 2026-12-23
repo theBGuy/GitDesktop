@@ -3,6 +3,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsScreen } from "@/features/settings/SettingsScreen";
+import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import {
   type AppSettings,
   loadSettings,
@@ -193,6 +194,24 @@ describe("Settings leave guard", () => {
 
     await user.click(screen.getByRole("button", { name: "Discard and close" }));
     await waitFor(() => expect(view()).toBe("help"));
+  });
+
+  // A move the prompt resumes lands while its element is still open, so a landing
+  // tells it from any other dialog by its marker.
+  it("the prompt is the one open dialog a landing's check leaves out", async () => {
+    const user = await openSettings();
+    expect(anyOpenModal()).toBe(false);
+    await makeDirty(user);
+    await user.keyboard("{Escape}");
+    await prompt();
+    expect(anyOpenModal()).toBe(true);
+    expect(anyOpenModal({ ignoreLeavePrompt: true })).toBe(false);
+    const other = document.createElement("div");
+    other.setAttribute("data-slot", "dialog-content");
+    other.setAttribute("data-open", "");
+    document.body.append(other);
+    expect(anyOpenModal({ ignoreLeavePrompt: true })).toBe(true);
+    other.remove();
   });
 
   // SettingsScreen's onSubmit catch and finally (a failed Save never leaves);

@@ -62,6 +62,7 @@ import {
   prHeadSha,
 } from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
+import { repoIdAtStart } from "@/lib/notifications/event-repo";
 import { listLocalPrs, reloadLocalPrs, updateLocalPr } from "@/lib/pulls/local";
 import { PR_NOUN, type PrNoun, prRef } from "@/lib/pulls/pr-state";
 import {
@@ -825,6 +826,15 @@ async function runOneAction({
   // Wall-clock start, mirrored into the persisted history record so an automated review
   // carries a real duration.
   const runStartedMs = Date.now();
+  // For the action's notification, and never waited for. One read per pass, since its
+  // actions share the first one's snapshot and the folder can change hands between them.
+  let repoId: string | undefined;
+  if (event.kind !== "commit")
+    void reads
+      .share(START_IDENTITY_READ, () => repoIdAtStart(event.repoPath))
+      .then((id) => {
+        repoId = id;
+      });
   // Read before the generation: a run can outlast the forge-status cache entry once
   // the user leaves the repository, and the print would then fall back to `#`.
   const remoteRef =
@@ -976,6 +986,7 @@ async function runOneAction({
       text,
       remoteRef,
       notices,
+      repoId,
     );
     // Seed the review-history store so the next run (manual or auto) builds on these
     // findings and this headSha joins the heads pr-sync treats as covered. Best-effort.
@@ -1087,6 +1098,7 @@ async function runOneAction({
         partialResultId,
         selfKey,
         force,
+        repoId,
       }),
     );
     // Persist a "Failed" stopped row (keeping its Re-run) instead of removing it.
@@ -1125,6 +1137,9 @@ interface FailureNotificationInput {
    *  Re-run closure can take it by value. */
   selfKey: string;
   force: boolean;
+  /** The repository's identity as the pass began; absent for a commit event or an
+   *  unanswered read. */
+  repoId: string | undefined;
 }
 
 /** The inbox row + OS ping for a failed action. Pure computation, so the caller keeps
@@ -1138,6 +1153,7 @@ function buildFailureNotification({
   partialResultId,
   selfKey,
   force,
+  repoId,
 }: FailureNotificationInput): Parameters<typeof emitNotification>[0] {
   const label = modeLabel(action);
   // Inbox parity with manual runs (reviews.ts's notifyReviewDone): the subtitle and
@@ -1198,6 +1214,7 @@ function buildFailureNotification({
       detail,
       repoPath: event.repoPath,
       repoName: repoNameFromPath(event.repoPath),
+      repoId,
       target,
       // This run's stopped dock row; passing a dismissed key is safe (resetReview
       // no-ops on a gone key).
@@ -1638,6 +1655,7 @@ interface RunProgress {
 /** {@link RunReads} keys. The snapshot names no identity because one instance serves
  *  one pass, whose event is fixed; the review-activity prefix is evicted per action. */
 const SNAPSHOT_READ = "snapshot";
+const START_IDENTITY_READ = "start-identity";
 const EXTERNAL_REVIEWS_READ = "extrev:";
 
 type EventDiff = {
@@ -2199,6 +2217,9 @@ async function deliver(
   /** The run's distinct warning sentences: any turns every arm's toast, inbox row
    *  and OS notification to a warning saying it was posted with warnings. */
   notices: readonly string[],
+  /** The repository's identity as the pass began, for a pull request's inbox row;
+   *  absent for a commit event or an unanswered read. */
+  repoId: string | undefined,
 ): Promise<{ resultId?: string; delivered: boolean }> {
   const label = modeLabel(mode);
   const warned = notices.length > 0;
@@ -2296,6 +2317,7 @@ async function deliver(
         subtitle: `"${event.title}"`,
         repoPath: event.repoPath,
         repoName: repoNameFromPath(event.repoPath),
+        repoId,
         // The lens rides both the target and the dedupe key: a fork's origin and
         // upstream PRs share a number, and automations are origin-pinned.
         target: {
@@ -2347,6 +2369,7 @@ async function deliver(
       title: `AI ${label} added to "${pr.title}"${withWarnings}`,
       repoPath: event.repoPath,
       repoName: repoNameFromPath(event.repoPath),
+      repoId,
       target: { type: "pr", kind: "local", ref: targetId, lens: "origin" },
       dedupeKey: `automation-review:${event.repoPath}:local:origin:${targetId}:${mode}`,
     },

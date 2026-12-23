@@ -759,6 +759,11 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      "Clickable system notifications — click one to open the pull request, run or repository it's about (on Windows, while the pop-up is on screen)",
+  },
+  {
+    group: "Repository & workspace",
+    label:
       "Environment & CLI health check — each tool's version, path & sign-in state where it can be checked, with Install & Update links",
   },
   {

@@ -251,6 +251,7 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: async (p: string) => p,
   repoIdentityStrict: async (p: string) => p,
+  repoIdentityUnmemoized: async (p: string) => p,
 }));
 
 /** The forge PR read every remote run makes, naming the PR head. */

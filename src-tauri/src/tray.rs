@@ -4,6 +4,7 @@ use std::time::Duration;
 use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, Window, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 use crate::error::{AppError, AppResult};
@@ -71,10 +72,51 @@ pub(crate) fn show_main_window(app: &AppHandle) {
     // it), so the window always exists while the process runs. If the app ever
     // closes + recreates the window, this silently no-ops — recreate it here.
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        #[cfg(target_os = "linux")]
+        let _ = app.run_on_main_thread(move || {
+            if let Ok(gtk_window) = window.gtk_window() {
+                present_window(&gtk_window);
+            }
+        });
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
     }
+}
+
+/// Shows, restores and raises the window. Call only on the main thread. KWin refuses a
+/// present without a recent time, and Mutter a window shown again with an old user time,
+/// so on X11 both are set from the server's clock; Wayland has no such time.
+#[cfg(target_os = "linux")]
+fn present_window(window: &gtk::ApplicationWindow) {
+    use gtk::prelude::*;
+
+    let x11_window = window
+        .window()
+        .and_then(|w| w.downcast::<gdkx11::X11Window>().ok());
+    let time = x11_window.map_or(0, |w| {
+        let now = gdkx11::x11_get_server_time(&w);
+        w.set_user_time(now);
+        now
+    });
+    // A window hidden while minimized stays minimized through a present alone.
+    window.deiconify();
+    window.present_with_time(time);
+}
+
+/// Brings the window back when an OS notification is clicked. In Rust, so it needs
+/// no awake webview; the webview's own listener does the navigating.
+pub(crate) fn raise_on_notification_click(app: &AppHandle) {
+    let handle = app.clone();
+    // Never an error on desktop.
+    let _ = app.notification().on_action(move |performed| {
+        if performed.action_id() == "tap" {
+            show_main_window(&handle);
+        }
+    });
 }
 
 /// In a `tauri dev` session, suffix the main window's title with "(Dev)" so the

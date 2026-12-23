@@ -65,6 +65,10 @@ export type NotificationTarget =
        *  Absent on rows persisted before this field existed; a consumer narrows
        *  the hydrated value rather than trusting it. */
       lens?: RemoteLens;
+      /** The upstream pull request's project, "owner/name": an AI review gives it from
+       *  its start, the emit gate fills it otherwise. Absent when unread, without an
+       *  `upstream` remote and on older rows. Narrowed on read, as `lens` is. */
+      upstreamProject?: string;
       /** The review the event is about (a GitHub `PRR_` node id), so the landing
        *  view can scroll to that review's card. Absent for non-review events and
        *  off GitHub. */
@@ -104,12 +108,16 @@ export interface AppNotification {
   read: boolean;
   repoPath: string;
   repoName: string;
-  /** The repo's worktree-stable identity key (its common git dir) at emit time.
-   *  `repoPath` is one CHECKOUT, so a removed worktree leaves it dangling; this
-   *  key survives that and lets a click resolve some live checkout of the same
-   *  repository. Absent on rows emitted before the field existed, and omitted
-   *  when the resolver couldn't answer (it stands in the raw path, which would
-   *  read as an identity that matches nothing). */
+  /** The repo's worktree-stable identity key (its common git dir). A pull request
+   *  review, automated ones included, reads it as the work begins; else it is what git
+   *  answered at emit time, an enclosing repository's answer refused while another
+   *  identity was still known, else the last one known. An automation result's row
+   *  carries the memoized key its result is saved under. `repoPath` is one CHECKOUT, so
+   *  a removed worktree leaves it dangling; this key survives that and lets a click
+   *  resolve some live checkout of the same repository. Absent on rows emitted before
+   *  the field existed, and omitted when nothing named an identity (the raw path would
+   *  read as one that matches nothing) or git named a new one for a folder whose root
+   *  couldn't be read. */
   repoId?: string;
   /** Author login for events that know one (e.g. a newly-opened PR) — shown with
    *  a small avatar on the row. Optional: most events have no author in scope. */
@@ -131,6 +139,20 @@ export interface AppNotification {
   /** Collapses accidental double-fires of the same transition (a re-render or a
    *  poll seam) within a short window — NOT persisted-across-restart dedup. */
   dedupeKey?: string;
+}
+
+/** What opening a notification needs, whether the click lands on its inbox row or
+ *  on the OS notification, whose own payload carries this: the in-app channel can
+ *  be off while the OS one is on, so there may be no row to look up. */
+export interface NotificationClick {
+  /** The inbox row's id; absent when no row was delivered. */
+  id?: string;
+  kind: string;
+  target?: NotificationTarget;
+  repoPath: string;
+  repoName: string;
+  /** See {@link AppNotification.repoId}. */
+  repoId?: string;
 }
 
 /** Keep the history bounded — oldest drop out (even if unread; the count is a
@@ -218,7 +240,7 @@ interface NotifState {
   clearAll: () => void;
 }
 
-const useNotifStore = create<NotifState>()((set) => ({
+const useNotifStore = create<NotifState>()((set, get) => ({
   items: [],
   hydrated: false,
   hydrate: (items) =>
@@ -230,10 +252,7 @@ const useNotifStore = create<NotifState>()((set) => ({
       hydrated: true,
     })),
   push: (n) => set((s) => ({ items: [n, ...s.items].slice(0, CAP) })),
-  markRead: (id) =>
-    set((s) => ({
-      items: s.items.map((i) => (i.id === id ? { ...i, read: true } : i)),
-    })),
+  markRead: (id) => get().markManyRead([id]),
   markAllRead: () =>
     set((s) =>
       s.items.some((i) => !i.read)
@@ -253,7 +272,7 @@ const useNotifStore = create<NotifState>()((set) => ({
           }
         : {};
     }),
-  remove: (id) => set((s) => ({ items: s.items.filter((i) => i.id !== id) })),
+  remove: (id) => get().removeMany([id]),
   removeMany: (ids) =>
     set((s) => {
       const wanted = new Set(ids);
@@ -322,7 +341,8 @@ void hydrateFromDisk().catch(() => undefined);
  * the event even when the window was focused (no OS notification fires there).
  * Pass a `dedupeKey` to collapse an accidental repeat of the SAME transition
  * within a few seconds (genuine later repeats — fail → pass → fail — still land,
- * since the window has elapsed).
+ * since the window has elapsed). Answers the row's id, the existing row's when
+ * the push was collapsed into it.
  */
 export function pushNotification(input: {
   kind: NotificationKind;
@@ -333,8 +353,9 @@ export function pushNotification(input: {
   detail?: string;
   repoPath: string;
   repoName: string;
-  /** The repo's worktree-stable identity key (see {@link AppNotification.repoId});
-   *  stamped by the emit gate, so producers never pass it themselves. */
+  /** The repo's worktree-stable identity key (see {@link AppNotification.repoId}). A
+   *  producer passes it only when it read it as its work began; the emit gate stamps
+   *  every other row. */
   repoId?: string;
   authorLogin?: string;
   authorAvatarUrl?: string;
@@ -343,19 +364,18 @@ export function pushNotification(input: {
   /** Optional inline action for the row (memory-only; see {@link AppNotification.action}). */
   action?: { label: string; run: () => void };
   dedupeKey?: string;
-}): void {
+}): string {
   const now = Date.now();
   const { items } = useNotifStore.getState();
-  if (
+  const existing =
     input.dedupeKey &&
-    items.some(
+    items.find(
       (i) => i.dedupeKey === input.dedupeKey && now - i.ts < DEDUPE_WINDOW_MS,
-    )
-  ) {
-    return;
-  }
+    );
+  if (existing) return existing.id;
+  const id = crypto.randomUUID();
   useNotifStore.getState().push({
-    id: crypto.randomUUID(),
+    id,
     kind: input.kind,
     tone: input.tone,
     title: input.title,
@@ -373,6 +393,7 @@ export function pushNotification(input: {
     action: input.action,
     dedupeKey: input.dedupeKey,
   });
+  return id;
 }
 
 /** All notifications, newest first (push prepends, so `items` is already ordered). */
@@ -461,6 +482,9 @@ export function refuseIfSwitched(
   return !landed.live;
 }
 
+/** Whether the inbox still holds the row `id` names; false for no id. */
+export const hasNotification = (id: string | undefined): boolean =>
+  id !== undefined && useNotifStore.getState().items.some((i) => i.id === id);
 export const markNotificationRead = (id: string): void =>
   useNotifStore.getState().markRead(id);
 export const markAllNotificationsRead = (): void =>

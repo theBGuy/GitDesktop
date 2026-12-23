@@ -5554,7 +5554,15 @@ Sections:
   source with both boxes clear records nothing, and a result outside a source's
   **Notify on** choice stays quiet too). OS notifications are sent only while the
   window isn't focused{{ai}}, apart from **Agent tasks finish**, which pings even while
-  you're working elsewhere in the app{{/ai}}. The sources are **CI checks finish**
+  you're working elsewhere in the app{{/ai}}. Clicking one brings the window forward.
+  When it has something to open, the click opens that, as clicking its entry in the bell
+  does. If a dialog is open at that point, nothing opens and the app tells you so. Clicks
+  work until you quit GitDesktop, and on Windows only while the pop-up is on screen. For
+  a notification from before you quit, or one that has moved to Action Center, open its
+  entry from the bell, if its source also lands there. On Linux with Wayland, the desktop
+  may leave the window behind the others, with the right place already open. On Xfce,
+  press the blank button in the pop-up, since clicking its text only closes it.
+  The sources are **CI checks finish**
   (which also carries a **Watch** choice of *My pull requests only* or *All open
   pull requests*), **Pull requests opened, merged, or closed**, **Creating a pull
   request fails** (any failed create, including one that fails in the background
@@ -5593,8 +5601,10 @@ Sections:
   create's entry opens that repository's pull-request list. When the
   checkout an entry points to has been removed, GitDesktop opens another copy of
   that repository when it knows one; with none left it says so and changes
-  nothing.{{ai}} A review still running shows
-  a live **elapsed timer** so you can see how long it's taken. When an
+  nothing. A pull-request entry from the upstream view opens nothing and says why when the
+  checkout's \`upstream\` remote is gone or no longer points to the project the entry
+  recorded, or GitDesktop can't confirm your access to GitHub.{{ai}} A review still
+  running shows a live **elapsed timer** so you can see how long it's taken. When an
   **automated** review or security audit is cancelled or fails, it stays in the popover
   under a **Stopped** group with **Re-run** (re-fires exactly that run's mode) and
   **Dismiss**. A stopped row notes how long it ran before it stopped, and a failed one
