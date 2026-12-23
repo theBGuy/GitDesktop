@@ -27,7 +27,11 @@ describe("withoutLocalFileLinks", () => {
       "[C:\\Users\\me\\a.ts](file:///C:/Users/me/a.ts#L5)",
       "a.ts:5",
     ],
-    ["a home-path label", "[`/home/me/a.ts`](file:///home/me/a.ts)", "`a.ts`"],
+    [
+      "a home-path label",
+      "[`/home/me/a.ts`](file:///home/me/a.ts)",
+      "`.../a.ts`",
+    ],
     [
       "a file-URL label",
       "[file:///C:/Users/me/a.ts#L5](file:///C:/Users/me/a.ts#L5)",
@@ -58,7 +62,11 @@ describe("withoutLocalFileLinks", () => {
       '[a][1] [b][2]\n\n[1]: file:///x/a "T"\n[2]: <file:///x/b c> (T)\n',
       "a b\n\n",
     ],
-    ["a code-span URL label", "[`file:///x/a.ts`](file:///x/a.ts)", "`a.ts`"],
+    [
+      "a code-span URL label",
+      "[`file:///x/a.ts`](file:///x/a.ts)",
+      "`.../a.ts`",
+    ],
     ["an empty label", "[](file:///x/a%20b.ts)", "a b.ts"],
     ["an angle destination", "[l](<file:///x/a b.ts>)", "l"],
     ["a titled destination", '[l](file:///x/a.ts "A (b) c") z', "l z"],
@@ -151,18 +159,21 @@ describe("withoutLocalFileLinks", () => {
   const wrappers = ["*", "**", "***", "_", "__", "~~", "`", "``"]
     .concat("**`", "_**", "~~*`")
     .map((open) => [open, [...open].reverse().join("")]);
+  /** In code a file outside every known folder starts with a sign. */
+  const named = (open: string, name: string) =>
+    open + (open.includes("`") ? `.../${name}` : name);
 
   it.each([
     ...wrappers.flatMap(([open, close]) => [
       [
         `an absolute label in ${open}`,
         `[${open}${path}${close}](file:///${path})`,
-        `${open}a_b.ts${close}`,
+        `${named(open, "a_b.ts")}${close}`,
       ],
       [
         `an absolute label in ${open} with a line`,
         `[${open}${path}${close}](file:///${path}#L3)`,
-        `${open}a_b.ts${close}:3`,
+        `${named(open, "a_b.ts")}${close}:3`,
       ],
     ]),
     [
@@ -176,7 +187,7 @@ describe("withoutLocalFileLinks", () => {
         return [
           `an absolute label in ${open} followed by ${tail}`,
           `[${open}${path}${close}${tail}](file:///${path}#L3)`,
-          `${open}a_b.ts${close}${tail}`,
+          `${named(open, "a_b.ts")}${close}${tail}`,
         ];
       }),
     ),
@@ -222,7 +233,6 @@ describe("withoutLocalFileLinks", () => {
     ],
     ...[
       "a.ts:5",
-      "`a.ts:5`",
       "**a.ts**:5",
       "a.ts:5-8",
       "a.ts:5:3",
@@ -240,6 +250,11 @@ describe("withoutLocalFileLinks", () => {
       `[${label}](file:///x/a.ts#L5-L8)`,
       label,
     ]),
+    [
+      "the line already in code",
+      "[`a.ts:5`](file:///x/a.ts#L5-L8)",
+      "`.../a.ts:5`",
+    ],
     [
       "two levels of parentheses",
       "[a](file:///C:/Users/Jo/repo/(one(two))/a.ts) z",
@@ -1911,6 +1926,24 @@ describe("a compiler option right in front of a folder", () => {
   });
 });
 
+describe("a folder right behind an escaped line break or tab", () => {
+  const own = {
+    projects: ["C:/Work/shop", "/srv/shop"],
+    home: "C:/Users/jo",
+  };
+  it.each<[string, string]>([
+    [
+      String.raw`"C:/Work/shop/a.ts\nC:/Work/shop/b.ts\tC:/Users/jo/x"`,
+      String.raw`"a.ts\nb.ts\t~/x"`,
+    ],
+    [
+      "`\"C:\\\\Work\\\\shop\\\\a.ts\\r\\nC:\\\\Users\\\\jo\"` `'\\n/srv/shop/a.ts'`",
+      "`\"a.ts\\r\\n~\"` `'\\na.ts'`",
+    ],
+    ["`x\\turn/srv/shop/a` n/srv/shop/a", "`x\\turn/srv/shop/a` n/srv/shop/a"],
+  ])("%s", (text, expected) => expectCleaned(text, expected, own));
+});
+
 describe("another checkout of the run's repository", () => {
   const worktree = {
     projects: ["C:/wt/shop/feat"],
@@ -2119,9 +2152,9 @@ describe("a removed link's code label that is only the end of its path", () => {
     ["[`src/a.ts`](/srv/feat/src/a.ts)", "`src/a.ts`"],
     [
       "[`a.ts`](D:/wt/feat/src/a.ts) [`feat/src/a.ts`](D:/wt/feat/src/a.ts)",
-      "`a.ts` `feat/src/a.ts`",
+      "`src/a.ts` `src/a.ts`",
     ],
-    ["[`src/a.ts`](C:/x/main/src/a.ts)", "`src/a.ts`"],
+    ["[`src/a.ts`](C:/x/main/src/a.ts)", "`.../src/a.ts`"],
     ["[`ain/src/a.ts`](C:/Work/main/src/a.ts)", "`ain/src/a.ts`"],
     [
       "[`./src/a.ts`](C:/Work/main/src/a.ts#L5) [`./notes.md`](/home/jo/notes.md)",
@@ -2173,6 +2206,80 @@ describe("a removed link's code label that is only the end of its path", () => {
     expectCleaned(text, expected, folders),
   );
 
+  it.each<[string, string, UserFolders?]>([
+    [
+      "[`package.json`](D:/wt/feat/packages/x/package.json) [`./a.ts:5`](D:/wt/feat/src/a.ts#L5)",
+      "`packages/x/package.json` `src/a.ts:5`",
+    ],
+    [
+      "[`wt/feat/src/a.ts`](D:/wt/feat/src/a.ts) [`FEAT\\Src\\a.ts`](D:/wt/feat/src/a.ts) [`src/A.ts`](/srv/feat/src/a.ts)",
+      "`src/a.ts` `Src\\a.ts` `src/A.ts`",
+    ],
+    [
+      "[`feat`](D:/wt/feat) [`wt/feat`](D:/wt/feat/) [`src/`](/srv/feat/x/src)",
+      "`feat` `feat` `x/src/`",
+    ],
+    [
+      "[`b.ts`](D:/wt/feat/src/a.ts) [`run()`](D:/wt/feat/src/a.ts) [`c/a.ts`](D:/wt/feat/src/a.ts) [`/a.ts`](D:/wt/feat/src/a.ts)",
+      "`b.ts` `run()` `c/a.ts` `/a.ts`",
+    ],
+    [
+      "[`a.ts` or `b.ts`](D:/wt/feat/src/a.ts#L5) [![`a.ts`](D:/wt/feat/src/a.ts)](D:/wt/feat/x/a.ts)",
+      "`src/a.ts` or `b.ts`:5 `src/a.ts`",
+    ],
+    [
+      "[`b.ts`](D:/other/x/b.ts#L5) [`src/a.ts`](D:/wt/other/src/a.ts) [`x/`](D:/other/x/)",
+      "`.../b.ts`:5 `.../src/a.ts` `.../x/`",
+    ],
+    [
+      "[`D:/other/x/b.ts`](D:/other/x/b.ts) [`D:\\other\\x\\b.ts:5`](d:/other/x/b.ts#L5) [`file:///D:/other/x/b.ts`](D:/other/x/b.ts)",
+      "`.../b.ts` `.../b.ts:5` `.../b.ts`",
+    ],
+    [
+      "[`Makefile:5`](D:/other/x/Makefile#L5) [`c.ts`](D:/other/x/b.ts) [`D:/other/y/b.ts`](D:/other/x/b.ts)",
+      "`.../Makefile:5` `c.ts` `b.ts`",
+    ],
+    ["[`C:/Users/bob`](C:/Users/bob)", "`~`"],
+    [
+      "[`D:/other/b`](/D:/other/b) [`C:/Users/bob/b:5`](/c/Users/bob/b:5) [`/mnt/d/other/b`](D:/other/b)",
+      "`.../b` `.../b:5` `.../b`",
+    ],
+    [
+      "[`a.ts`](/srv/feat/x%60y/a.ts) [``a`b``](/srv/feat/x/a`b)",
+      "`x%60y/a.ts` ``x/a`b``",
+    ],
+    ["[b.ts](D:/other/x/b.ts) [](D:/other/x/b.ts)", "b.ts b.ts"],
+  ])("%s", (text, expected, folders = own) =>
+    expectCleaned(text, expected, folders),
+  );
+
+  it.each<[string, string]>([
+    ["[`app.ts`](file:///C:/Work/main/src/app.ts#L5", "`.../main/src/app.ts`"],
+    ["[`app.ts`](D:/wt/feat/src/app.ts#L", "`src/app.ts`"],
+    ["[`app.ts`](D:/other/src/app.ts:5", "`.../app.ts`"],
+    ["[`notes.md`](/home/jo/x/notes.md", "`~/x/notes.md`"],
+    ["[`D:/other/b.ts`](D:/other/b.ts", "`.../b.ts`"],
+    ["[`app.ts`](D:/wt/feat/src/ap", "`app.ts`"],
+    ["[`app.ts`](D:/other/src/", "`app.ts`"],
+    ["[app.ts](D:/wt/feat/src/app.ts#L5", "app.ts"],
+    [
+      "[`app.ts`](D:/wt/feat/src/app.ts:5 for details",
+      "`src/app.ts`:5 for details",
+    ],
+    ["[`app.ts`](D:/other/src/app.ts and more", "`.../app.ts` and more"],
+  ])("whose link doesn't end: %s", (text, expected) =>
+    expectCleaned(text, expected, own),
+  );
+
+  it("needs no known folder for a path outside the project", () => {
+    for (const folders of [undefined, { projects: [], home: null }])
+      expectCleaned(
+        "[`a.ts`](C:/Users/jo/x/a.ts#L5) [`x/a.ts`](/home/jo/x/a.ts) [`/home/jo/a.ts`](/home/jo/a.ts) [`b`](/home/jo/a.ts)",
+        "`.../a.ts`:5 `.../x/a.ts` `.../a.ts` `b`",
+        folders,
+      );
+  });
+
   it("equals a single pass at every prefix", () => {
     const text =
       "See [`src/a.ts`](C:/Work/main/src/a.ts#L5) and [`b`][1].\n\n[1]: /home/jo/b\n";
@@ -2181,6 +2288,202 @@ describe("a removed link's code label that is only the end of its path", () => {
       const so = text.slice(0, end);
       expect(clean(so)).toBe(withoutLocalFileLinks(so, own));
     }
+  });
+});
+
+describe("a backslash behind a folder that is written with `/`", () => {
+  const own = {
+    projects: ["D:/wt/feat", "//srv/share/repo"],
+    checkouts: ["D:/main/Shop"],
+    home: "C:/Users/Jo",
+  };
+  // `^` stands for a backslash.
+  const written = (text: string) => text.replaceAll("^", "\\");
+  it.each<[string, string]>([
+    // Another one follows, in front of a name.
+    ["`D:/wt/feat^src^a.ts:5`", "`src^a.ts:5`"],
+    [
+      "D:/wt/feat^src^a.ts:5, D:/wt/feat^.github^ci.yml",
+      "src^a.ts:5, .github^ci.yml",
+    ],
+    [
+      "C:/Users/Jo^_work^src^a.ts `C:/Users/Jo^_work^src^a.ts`",
+      "~^_work^src^a.ts `~^_work^src^a.ts`",
+    ],
+    [
+      "D:/wt/feat^__tests__^a.ts D:/wt/feat^[id]^a.ts D:/wt/feat^(auth)^a.ts",
+      "__tests__^a.ts [id]^a.ts (auth)^a.ts",
+    ],
+    [
+      "`D:/main/Shop^__tests__^a.ts` D:/main/Shop^src^a.ts",
+      "`.../Shop^__tests__^a.ts` .../Shop^src^a.ts",
+    ],
+    [
+      "/d/wt/feat^__tests__^a.ts `/d/wt/feat^src^a.ts` //?/D:/wt/feat^_x^y",
+      "__tests__^a.ts `src^a.ts` _x^y",
+    ],
+    ["//srv/share/repo^_x^a.ts `//srv/share/repo^_x`", "_x^a.ts `_x`"],
+    ["D:/wt/feat^^src^^a.ts C:/Users/Jo^^_w^^a.ts", "src^^a.ts ~^^_w^^a.ts"],
+    ["C:/Users/Jo^_my docs^a.ts", "~^_my docs^a.ts"],
+    ["D:/wt/feat^node_modules^x", "node_modules^x"],
+    // The name ends in an extension.
+    [
+      "D:/wt/feat^README.md. `D:/wt/feat^README.md:5`",
+      "README.md. `README.md:5`",
+    ],
+    ["cwd D:/wt/feat^nREADME.md", "cwd feat^nREADME.md"],
+    [
+      "`D:/wt/feat^next.config.js` D:/wt/feat^tsconfig.json",
+      "`feat^next.config.js` feat^tsconfig.json",
+    ],
+    ["C:/Users/Jo^_x.md", "C:/Users/Jo^_x.md"],
+    // Code has no escaped marks.
+    [
+      "`C:/Users/Jo^_work` `C:/Users/Jo^_x.md` `D:/wt/feat^[id]`",
+      "`~^_work` `~^_x.md` `[id]`",
+    ],
+    [
+      "`file:///C:/Users/Jo^_work` `x https://e.test/a C:/Users/Jo^_work`",
+      "`~/_work` `x https://e.test/a ~^_work`",
+    ],
+    ['`{"cwd":"D:/wt/feat^"}` `D:/wt/feat^**`', '`{"cwd":"feat^"}` `feat^**`'],
+    // Any other one is an escape.
+    [
+      "C:/Users/Jo^_x C:/Users/Jo^_^_x D:/wt/feat^(1^) D:/wt/feat^_x/y^z",
+      "C:/Users/Jo^_x C:/Users/Jo^_^_x D:/wt/feat^(1^) D:/wt/feat^_x/y^z",
+    ],
+    [
+      "`D:/wt/feat^nnpm test` D:/wt/feat^n^nRun D:/wt/feat^r^nRun D:/wt/feat^nsee src^a.ts",
+      "`feat^nnpm test` feat^n^nRun feat^r^nRun feat^nsee src^a.ts",
+    ],
+    ["`D:/wt/feat^src` `D:/wt/feat^`", "`feat^src` `feat^`"],
+    // Labels, destinations and URLs.
+    [
+      "[D:/wt/feat^__tests__^a.ts](D:/wt/feat^__tests__^a.ts#L5) [`D:/wt/feat^_x`](D:/wt/feat^_x^a.ts)",
+      "__tests__^a.ts:5 `_x`",
+    ],
+    [
+      "[](D:/wt/feat^__tests__^a.ts) [](D:/wt/feat^(auth)^a.ts) [](C:/Users/Jo^_w^a.ts) [](D:/main/Shop^[x]^a.ts#L5)",
+      "__tests__/a.ts (auth)/a.ts ~/_w/a.ts .../Shop/[x]/a.ts:5",
+    ],
+    [
+      "[`a.ts`](D:/wt/feat^__tests__^a.ts) [x](https://e.test 'C:/Users/Jo^_w^a.ts')",
+      "`__tests__/a.ts` [x](https://e.test '~^_w^a.ts')",
+    ],
+    [
+      "file:///D:/wt/feat^__tests__^a.ts#L5 <file:///D:/wt/feat^_t^a.ts> `file:///D:/wt/feat^(auth)^a.ts:5`",
+      "__tests__/a.ts:5 _t/a.ts `(auth)/a.ts:5`",
+    ],
+  ])("%s", (text, expected) =>
+    expectCleaned(written(text), written(expected), own),
+  );
+
+  it("keeps today's rule for a folder without a drive or share", () => {
+    const posix = { projects: ["/srv/shop"], home: "/home/jo" };
+    const text = "`/srv/shop^_x^a.ts` /home/jo^_x^a.ts";
+    expectCleaned(written(text), written(text), posix);
+    expectCleaned(written("`/srv/shop^src^a.ts`"), written("`shop^src^a.ts`"), {
+      ...posix,
+      projects: ["/srv/shop"],
+    });
+  });
+
+  it("stays linear on 200 KB of them", { timeout: 30_000 }, () => {
+    for (const unit of ["C:/Users/Jo^_", "^_", "^_a ", "^", "^_a/", ".a-"])
+      for (const head of ["D:/wt/feat^_", "`D:/wt/feat^", "[a](D:/wt/feat^_"]) {
+        const text = written(head + unit.repeat(200_000 / unit.length));
+        const started = performance.now();
+        withoutLocalFileLinks(text, own);
+        expect(performance.now() - started).toBeLessThan(3000);
+      }
+  });
+});
+
+describe("a URL is split before it is decoded", () => {
+  const own = {
+    projects: ["D:/wt/feat", "/srv/shop"],
+    home: "/home/jo",
+  };
+  it.each<[string, string]>([
+    [
+      "[](idea://open?file=D%3A%2Fwt%2Ffeat%2Fa%26b.ts&line=5) idea://open?file=D%3A%2Fwt%2Ffeat%2Fa%26b.ts&line=5",
+      "a&b.ts:5 a&b.ts:5",
+    ],
+    [
+      "[](vscode://file/D:/wt/feat/a%23b.ts:5) vscode://file/D:/wt/feat/a%3Fb.ts `vscode://file/D:/wt/feat/C%23/a.ts`",
+      "a#b.ts:5 a?b.ts `C#/a.ts`",
+    ],
+    [
+      "[](vscode://file/srv/shop/a.ts%3Fline=5) [](vscode://file/srv/shop/a.ts%23L5) [](idea://open?file=%2Fsrv%2Fshop%2Fa.ts%3A5)",
+      "a.ts:5 a.ts:5 a.ts:5",
+    ],
+    [
+      "[](vscode://file/srv/shop/a.ts:5?windowId=_blank) [](vscode://file/srv/shop/a.ts?root=/srv/shop)",
+      "a.ts:5 a.ts",
+    ],
+    [
+      "[](file:///srv/shop/a%23L5) [](file:///srv/shop/a%3Fb.ts#L5)",
+      "a#L5 a?b.ts:5",
+    ],
+    [
+      "[Foo](idea://open?project=/srv/shop&file=/srv/shop/src/a.ts&line=5) idea://open?project=/srv/shop&file=/srv/shop/src/a.ts&line=5. `idea://open?project=/srv/shop&file=/srv/shop/src/a.ts&line=5`",
+      "Foo:5 src/a.ts:5. `src/a.ts:5`",
+    ],
+    [
+      "atom://core/open/file?line=5&filename=/srv/shop/a.ts, idea://open?PATH=/srv/shop/Makefile:7&project=/srv/shop end",
+      "a.ts:5, Makefile:7 end",
+    ],
+    [
+      "idea://open?project=/srv/shop&file=/srv/shop/(auth)/[id]/a.ts&line=5 (idea://open?cwd=/srv/shop&x=1)",
+      "(auth)/[id]/a.ts:5 (shop)",
+    ],
+    [
+      "[](x://open?url=https://e.test&root=/srv/shop) [](x://open?project=/srv/shop&path=src/a.ts:5)",
+      "shop a.ts:5",
+    ],
+    [
+      "[a](txmt://open?url=file:///srv/shop/a.ts&line=5) [](txmt://open?url=file%3A%2F%2F%2Fsrv%2Fshop%2Fa%2520b.ts)",
+      "a:5 a b.ts",
+    ],
+    [
+      "[`a.ts`](idea://open?project=/srv/shop&file=/srv/shop/src/a.ts&line=5)",
+      "`src/a.ts`:5",
+    ],
+  ])("%s", (text, expected) => expectCleaned(text, expected, own));
+
+  it("keeps an `&` in the name of an own folder", () => {
+    expectCleaned(
+      "idea://open?file=C:/R&D/app/x.ts&line=5 [](idea://open?file=C%3A%2FR%26D%2Fapp%2Fx.ts&line=5)",
+      "x.ts:5 x.ts:5",
+      { projects: ["C:/R&D/app"], home: null },
+    );
+  });
+
+  it.each<[string, string]>([
+    ["`file:///srv/shop/docs/a%60b.md`", "`docs/a%60b.md`"],
+    [
+      "[g](https://e.test 'Read file:///home/jo/O%27B/n.md')",
+      "[g](https://e.test 'Read ~/O%27B/n.md')",
+    ],
+    [
+      '[g](https://e.test "file:///srv/shop/a%22b.md") [g](https://e.test (file:///srv/shop/a%29b.md))',
+      '[g](https://e.test "a%22b.md") [g](https://e.test (a%29b.md))',
+    ],
+    ['<a href="file:///srv/shop/a%22b.md">x</a>', '<a href="a%22b.md">x</a>'],
+    ["`file:///srv/shop/%28auth%29/a%20b.ts`", "`(auth)/a b.ts`"],
+    ["file:///srv/shop/it%27s.md", "it's.md"],
+  ])("and adds no mark that ends %s", (text, expected) =>
+    expectCleaned(text, expected, own),
+  );
+
+  it("stays linear on 200 KB of parameters", { timeout: 30_000 }, () => {
+    for (const unit of ["file=/srv/a.ts&", "a=/b&", "&a", "&a="])
+      for (const head of ["idea://open?x=/a&", "[a](idea://open?x=/a&"]) {
+        const text = head + unit.repeat(200_000 / unit.length);
+        const started = performance.now();
+        withoutLocalFileLinks(text, own);
+        expect(performance.now() - started).toBeLessThan(3000);
+      }
   });
 });
 

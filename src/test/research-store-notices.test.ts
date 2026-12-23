@@ -1014,7 +1014,7 @@ describe("research store: the prompts follow the run's own agent", () => {
 describe("research store: links to local files", () => {
   const LINK = "[`src/a.ts`](file:///C:/Users/me/repo/src/a.ts#L5)";
   const MD = `# About ${LINK}\n\nRead ${LINK}.`;
-  const CLEAN = "# About `src/a.ts`:5\n\nRead `src/a.ts`:5.";
+  const CLEAN = "# About `.../src/a.ts`:5\n\nRead `.../src/a.ts`:5.";
 
   it.each([
     ["plain", MD],
@@ -1025,7 +1025,7 @@ describe("research store: links to local files", () => {
     run.emit({ kind: "done", text, costUsd: null, isError: false });
     await run.finish();
     expect(find("a")?.report).toEqual({
-      title: "About `src/a.ts`:5",
+      title: "About `.../src/a.ts`:5",
       report: CLEAN,
     });
   });

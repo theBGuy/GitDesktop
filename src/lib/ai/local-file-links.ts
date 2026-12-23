@@ -11,7 +11,7 @@ interface Source {
   view: string;
   /** The answer ends with this text and may still be growing. */
   open: boolean;
-  folders: FolderPatterns | null;
+  folders: Patterns | null;
 }
 
 /** The user's own folders, as absolute paths. */
@@ -27,8 +27,9 @@ export interface UserFolders {
 
 /** The user's own folders in every spelling, the longest first. A project folder
  *  captures its last separator and its last name, another checkout only its last
- *  name, and a home folder nothing. */
-interface FolderPatterns {
+ *  name, and a home folder nothing. The last group, `mixed`, holds the backslashes
+ *  that separate a drive's or share's folder from the name behind it. */
+interface Patterns {
   /** One at a position. */
   path: RegExp;
   /** One at a position, behind the start of a `file:` or editor URL, or behind the
@@ -42,6 +43,12 @@ interface FolderPatterns {
   /** How much of a URL can stand before the end of the folder it leads into, with
    *  each of that folder's characters escaped. */
   reach: number;
+}
+
+/** The patterns for prose, and for a code span with a backslash, which is no escape
+ *  there. */
+interface FolderPatterns extends Patterns {
+  readonly code: Patterns;
 }
 
 /** A complete link, code span or tag, by position. */
@@ -62,7 +69,7 @@ interface Span {
 interface Piece {
   text: string;
   fixed?: boolean;
-  /** A whole code span, its backticks included. */
+  /** From a code span, which shares no path with the text beside it. */
   code?: boolean;
   /** Where in the text a link's own characters were taken out. What stands behind
    *  one of these places never touched what is now in front of it. */
@@ -137,12 +144,17 @@ const QUERY = /(?<![^\\/])([^\\/?#]*)[?#][^\\/]*$/;
 
 const LINE_ANCHOR = /#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i;
 const LINE_NUMBER = /:L?(\d+)(?::\d+)?(?:[-–]L?(\d+)(?::\d+)?)?$/i;
-/** An editor's URL that wraps its path in a parameter. */
-const IN_PARAMETER =
-  /^(?!file:)[a-z][a-z0-9+.-]+:\S*?=(?:[\\/]|%2f|%5c|[a-z](?::|%3a))/i;
-/** The parameters behind that path, without the mark that ends a sentence. */
-const PARAMETERS = /(?:&[\w.-]+=[\w%+/-]*(?:[.:][\w%+/-]+)*)+/y;
-const LINE_PARAMETER = /^(?!file:)[a-z][a-z0-9+.-]+:.*[?&]line=(\d+)(?![^&#])/i;
+/** The start of an editor's URL whose own path is the target, not a parameter. */
+const PATH_IN_HEAD =
+  /^[^:]*:(?:\/\/(?:file)?[\\/]|\/\/[^?]*\+|(?!\/\/)[\\/])|[\\/][a-z](?::|%3a)(?:[\\/]|%2f|%5c)|\/(?:Users|home)\//i;
+/** A parameter and its value, which an `&` without a name and `=` doesn't end. */
+const PARAMETER = /(?<![\w.-])([\w.-]+)=((?:[^&]|&(?![\w.-]+=))*)/g;
+const NEXT_PARAMETER = /&[\w.-]+=/y;
+const FILE_PARAMETER = /^(?:file|path|filename|url)$/i;
+const LOCAL_VALUE = /^(?:file:|[\\/]|[a-z]:)/i;
+const LINE_PARAMETER = /[?&]line=(\d+)(?![^&#])/i;
+/** The line that an editor's URL ends in behind an encoded mark, once decoded. */
+const ENCODED_LINE = /[?&]line=(\d+)(?:&col(?:umn)?=\d+)?$/i;
 /** A line and column as they are written after a path. */
 const LINE = String.raw`(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)`;
 const LINE_START = new RegExp(LINE, "iy");
@@ -188,10 +200,10 @@ const NAME_CHAR = String.raw`(?:[\u{300}-\u{36f}]|(?![\p{scx=Han}\p{scx=Hiragana
 /** Right behind a compiler option that starts a word and takes its folder without a
  *  space, as in `-I/x`. The `/IC:/x` form needs the drive, since `/I/x` is a path. */
 const AFTER_OPTION = String.raw`(?<=(?<!${NAME_CHAR}|[_./\\~}%@+\-])(?:-(?:[a-zA-Z]|isystem|iquote|idirafter)|\/[a-zA-Z](?=[a-zA-Z]:)))`;
-/** Not after a letter or digit unless that is an option's, and a folder written from
- *  a separator not where that goes on from a path, `~`, `${HOME}` or `%HOME%`;
- *  `~~` is strikethrough. */
-const FOLDER_START = String.raw`(?:(?<!${NAME_CHAR})|${AFTER_OPTION})(?!(?<=[/\\.}%]|(?<!~)~)[\\/])`;
+/** Not after a letter or digit unless that is an option's or ends an escape such as
+ *  `\n`, and a folder written from a separator not where that goes on from a path,
+ *  `~`, `${HOME}` or `%HOME%`; `~~` is strikethrough. */
+const FOLDER_START = String.raw`(?:(?<!${NAME_CHAR})|(?<=\\[nrt])|${AFTER_OPTION})(?!(?<=[/\\.}%]|(?<!~)~)[\\/])`;
 /** Where a path or web address ends whatever stands in it. A mark such as "—" or
  *  "。" belongs to the sentence. */
 const PATH_STOP = /[ <>"`|,;]|[^ -~\p{L}\p{N}\p{M}]/uy;
@@ -204,20 +216,41 @@ const EXTENSION_END = new RegExp(
 );
 const NAME_GOES_ON = String.raw`(?:${NAME_CHAR}|%(?!2[fF]|5[cC])[0-9a-fA-F]{2})`;
 /** Not where the folder's name goes on ("app2", "app-old", "app.bak", "app%20x"), an
- *  escaped mark in a path written with `/` included when more name follows it. A
+ *  escaped mark in a path written with `/` included when more name follows it. It is
+ *  none when `mixed` holds its backslash; without a match that group is empty. A
  *  drive after a mark starts another path. */
-const FOLDER_END = String.raw`(?!${NAME_GOES_ON}|(?:[-_.@+]+|(?<=\/[^\\/]*)\\[_*([~](?:\\?[-_.@+*([~])*)(?![a-zA-Z]:[\\/])${NAME_GOES_ON})`;
+const FOLDER_END = String.raw`(?!${NAME_GOES_ON}|(?:[-_.@+]+|(?<=\/[^\\/]*)(?!\k<mixed>(?!\\))\\[_*([~](?:\\?[-_.@+*([~])*)(?![a-zA-Z]:[\\/])${NAME_GOES_ON})`;
+/** Punctuation and symbols outside ASCII, by their blocks: these patterns are
+ *  compiled per run, and a Unicode property costs milliseconds each time. */
+const OTHER_MARKS = String.raw`\x7f-\u{bf}\u{2010}-\u{2bff}\u{3000}-\u{3003}\u{3008}-\u{3020}\u{ff00}-\u{ff0f}`;
+/** One character of a name on Windows, which holds no colon. */
+const IN_NAME = String.raw`[^\\/:<>"\x60|,;\x00-\x20${OTHER_MARKS}]`;
+/** A letter, a digit or a dot. */
+const STARTS_NAME = String.raw`[^\x00-\-\/:-@[-\x60{-~${OTHER_MARKS}]`;
+/** A path that goes on with a backslash in front of a name before any `/`, and one
+ *  space with it as in `WINDOWS_RUN`. A lone `n`, `r` or `t`, or one that starts
+ *  words, is JSON's line break or tab. */
+const BACKSLASHES_ON = String.raw`(?![nrt](?:\\|${IN_NAME}* ))(?:${IN_NAME}|\\(?!${STARTS_NAME})| (?=[^\s<>"\x60|\\/]*\\))+\\${STARTS_NAME}`;
+/** A last name with a file's extension. */
+const LAST_NAME = String.raw`(?![nrt])(?=${STARTS_NAME})${IN_NAME}*?\.(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]{1,8}(?![-_.@+]*(?:[a-zA-Z0-9]|%[013-9]))`;
+/** The backslashes right behind a folder that separate it from a name, whatever
+ *  separator the folder is written with. Any other can be an escape, of a mark in
+ *  Markdown or of a letter in JSON; code has no escaped marks. */
+const mixedSource = (isCode: boolean) =>
+  String.raw`(?=(?<mixed>\\+)(?!\\)(?:${BACKSLASHES_ON}|${LAST_NAME}${isCode ? String.raw`|[!-.:-@[-\x60{-~]` : ""}))`;
 /** The backslash of a mark that Markdown would read. */
 const ESCAPED_MARK = /\\(?=[_*()[\]~])/g;
+/** What stands between two `/` of a path, up to its last backslash in front of a
+ *  name: each one up to there is a separator on Windows. */
+const LAST_BACKSLASH = /^.*\\(?=[\p{L}\p{N}.])/su;
+/** A path with a drive that starts with `/`. */
+const SLASH_RUN = /(?<![a-z0-9])[a-z]:\/[^\s<>"|`]*/gi;
 /** The start of a name inside a folder: a glob, a closing mark or a sentence's
  *  punctuation is none. */
 const NAME_START = /(?:\\?[._@$([{-])*[\p{L}\p{N}\p{M}]|\.{1,2}[\\/]/uy;
 /** What goes on from an own folder in a URL: a path in it, a query or a line. In a
  *  folder written with `/` a backslash is an escape. */
 const FOLDER_GOES_ON = /[/?#&]|\\(?<!\/[^\\/]*\\)|%2f|%5c|:\d/iy;
-/** What a destination that is a folder itself can end in: a separator, then a
- *  query, a further parameter or a line. */
-const AFTER_FOLDER = /^[\\/]*(?:[?#&][^\\/]*|:[\d:-]+)?$/;
 
 const FENCE =
   /^[\s>]*(?:(?:[-*+]|\d{1,9}[.)])\s+)*(`{3,}|~{3,})[^\S\r\n]*([^\r\n]*)/;
@@ -333,28 +366,58 @@ function compileFolders({
     )
     .sort((a, b) => b.folder.length - a.folder.length);
   if (own.length === 0) return null;
-  const sources = own.map(({ folder, kind }) => folderSource(folder, kind));
-  const folder = `(?:${sources.join("|")})${FOLDER_END}`;
-  const windows = sources.filter((_, i) =>
-    /^(?:[a-z]:|\/\/)/i.test(own[i].folder),
-  );
+  /** The folders on a drive or share, or the others; without one, `(?!)` matches
+   *  nothing. */
+  const sourcesOf = (onWindows: boolean) =>
+    own
+      .filter(({ folder }) => isOnWindows(folder) === onWindows)
+      .map(({ folder, kind }) => folderSource(folder, kind))
+      .join("|") || "(?!)";
+  const windows = `(?:${sourcesOf(true)})`;
+  const others = sourcesOf(false);
+  const compile = (isCode: boolean): Patterns => {
+    const folder = `(?:${others}|${windows}(?:${mixedSource(isCode)}|))${FOLDER_END}`;
+    return {
+      anyCase: new RegExp(`${windows}$`, "u"),
+      // A UTF-16 unit is up to three escaped bytes, and `URL_START` reads about 400.
+      reach: 500 + 9 * own[0].folder.length,
+      path: new RegExp(folder, "uy"),
+      url: new RegExp(
+        String.raw`(?:${URL_START}|${ANY_SCHEME}(?!\/\/[^\\/:]+\/)[\\/]*|\/(?=[a-zA-Z]:))${folder}`,
+        "uy",
+      ),
+      next: new RegExp(FOLDER_START + folder, "gu"),
+    };
+  };
+  let code: Patterns | undefined;
   return {
-    // Without one, `(?!)` matches nothing.
-    anyCase: new RegExp(`(?:${windows.join("|") || "(?!)"})$`, "u"),
-    // A UTF-16 unit is up to three escaped bytes, and `URL_START` reads about 400.
-    reach: 500 + 9 * own[0].folder.length,
-    path: new RegExp(folder, "uy"),
-    url: new RegExp(
-      String.raw`(?:${URL_START}|${ANY_SCHEME}(?!\/\/[^\\/:]+\/)[\\/]*|\/(?=[a-zA-Z]:))${folder}`,
-      "uy",
-    ),
-    next: new RegExp(FOLDER_START + folder, "gu"),
+    ...compile(false),
+    // Few texts need them.
+    get code() {
+      code ??= compile(true);
+      return code;
+    },
   };
 }
 
+/** The patterns that read a code span. Without a backslash the others do the same. */
+const codePatterns = (folders: FolderPatterns | null, text: string) =>
+  folders && text.includes("\\") ? folders.code : folders;
+
+/** Whether a path with `/` between its names has a drive or a share. */
+const isOnWindows = (path: string) => /^(?:[a-z]:|\/\/)/i.test(path);
+
+/** A path of `pathOf` in one spelling: one `/` between two names, and a drive as
+ *  `c:`, however `folderSource` lists it. */
+const inOneSpelling = (path: string) =>
+  path
+    .replace(/(?!^)\/+/g, "/")
+    .replace(/^\/{1,2}(?:[?.]\/)?(?=[a-z]:)/i, "")
+    .replace(/^(?:\/mnt|\/cygdrive|\/)?\/([a-z])(?=\/)/i, "$1:");
+
 /** The own folder that a path or URL at `start` leads into. */
 function ownFolderAt(
-  folders: FolderPatterns | null,
+  folders: Patterns | null,
   text: string,
   start: number,
 ): RegExpExecArray | null {
@@ -364,7 +427,7 @@ function ownFolderAt(
 
 /** Where that folder ends, or -1. */
 function ownFolderEnd(
-  folders: FolderPatterns | null,
+  folders: Patterns | null,
   text: string,
   start: number,
 ): number {
@@ -373,11 +436,15 @@ function ownFolderEnd(
 }
 
 /** Whether a destination is an own folder itself and nothing in it. */
-function isOwnFolderAlone(destination: string, folders: FolderPatterns | null) {
-  const url = decoded(destination);
-  const end = ownFolderEnd(folders, url, 0);
-  return end !== -1 && AFTER_FOLDER.test(url.slice(end));
+function isOwnFolderAlone(destination: string, folders: Patterns | null) {
+  const { path } = locationOf(destination);
+  const end = ownFolderEnd(folders, path, 0);
+  return end !== -1 && /^[\\/]*$/.test(path.slice(end));
 }
+
+/** The last name of an own folder and the separator before it, as `Patterns` says. */
+const namesIn = (m: RegExpExecArray): (string | undefined)[] =>
+  m.slice(1, -1).filter(Boolean).reverse();
 
 /** What stands for the own folder `m`, and where the text goes on after it: `~` for
  *  the home folder, `.../` and its last name for another checkout, and for a project
@@ -390,121 +457,188 @@ function folderForm(
   end: number,
   separator?: string,
 ): [form: string, end: number] {
-  const [name, before] = m.slice(1).filter(Boolean).reverse();
+  const [name, before] = namesIn(m);
   if (!name) return ["~", end];
   if (!before) return [`.../${name}`, end];
   // Any other separator than the folder's own is an escape after it, as in `\n`.
-  const next = separator ?? before;
+  const next = separator ?? m.groups?.mixed ?? before;
   const inside =
     text.startsWith(next, end) && at(NAME_START, text, end + next.length);
   return inside ? ["", end + next.length] : [name, end];
 }
 
 /** Whether only the user's own machine can open a link's destination. */
-function isLocal(destination: string, folders: FolderPatterns | null): boolean {
+function isLocal(destination: string, folders: Patterns | null): boolean {
   const url = decoded(destination);
   if (WEB.test(url)) return false;
   return (
     ownFolderEnd(folders, url, 0) !== -1 ||
+    ownFolderEnd(folders, locationOf(destination).path, 0) !== -1 ||
     STARTS_LOCAL.test(url) ||
     HOLDS_LOCAL.test(url) ||
     !!at(USER_URL, url, 0)
   );
 }
 
-const withoutLine = (path: string) =>
-  path.replace(QUERY, "$1").replace(LINE_NUMBER, "");
+/** The value of the parameter in which an editor's URL wraps its target, or null when
+ *  the URL's own path is the target. */
+function parameterOf(url: string): string | null {
+  if (!SCHEME.test(url) || FILE_SCHEME.test(url)) return null;
+  if (PATH_IN_HEAD.test(url.split("?", 1)[0])) return null;
+  const all = Array.from(url.matchAll(PARAMETER), ([, name, value]) => ({
+    value,
+    isFile: FILE_PARAMETER.test(name) && !WEB.test(decoded(value)),
+  }));
+  const local = all.filter((p) => LOCAL_VALUE.test(decoded(p.value)));
+  if (local.length === 0) return null;
+  const file =
+    local.find((p) => p.isFile) ?? all.find((p) => p.isFile && p.value);
+  return (file ?? local[0]).value;
+}
+
+/** Where a path or URL leads. */
+interface Location {
+  /** Decoded, without query and line. An editor's URL that names its target in a
+   *  parameter is only that target; any other keeps its scheme. */
+  path: string;
+  /** Its start and end line. */
+  line: [start?: string, end?: string];
+}
+
+/** The parts of a destination, the one place that splits them. They are split off as
+ *  written and decoded after that, since an encoded mark belongs to a name. Only an
+ *  editor's URL can encode the mark of the line it ends in. */
+function locationOf(destination: string): Location {
+  const isEditor = SCHEME.test(destination) && !FILE_SCHEME.test(destination);
+  const wrapped = isEditor ? parameterOf(destination) : null;
+  // A name can hold a `#`, so `QUERY` finds the anchor and any other query.
+  const url =
+    wrapped ?? (isEditor ? destination.split("?", 1)[0] : destination);
+  const nested =
+    wrapped !== null &&
+    [wrapped, decoded(wrapped)].find((value) => FILE_SCHEME.test(value));
+  const given = isEditor ? LINE_PARAMETER.exec(destination) : null;
+  if (nested) {
+    const { path, line } = locationOf(nested);
+    return { path, line: given ? [given[1]] : line };
+  }
+  const head = url.replace(QUERY, "$1");
+  let path = decoded(head.replace(LINE_NUMBER, ""));
+  let m = given ?? LINE_ANCHOR.exec(destination) ?? LINE_NUMBER.exec(head);
+  if (isEditor) {
+    const encoded =
+      ENCODED_LINE.exec(path) ??
+      LINE_ANCHOR.exec(path) ??
+      LINE_NUMBER.exec(path);
+    path = path.slice(0, encoded?.index);
+    m ??= encoded;
+  }
+  return { path, line: [m?.[1], m?.[2]] };
+}
+
+/** A path written with `/` without the backslashes that Markdown reads as escapes. */
+const withoutEscapes = (path: string, onWindows: boolean) =>
+  path.replace(/[^/]+/g, (names) => {
+    const end = (onWindows && LAST_BACKSLASH.exec(names)?.[0].length) || 0;
+    return names.slice(0, end) + names.slice(end).replace(ESCAPED_MARK, "");
+  });
 
 /** The path a destination names: `/` between folders, no scheme, query or line. */
 function pathOf(destination: string): string {
-  let path = destination;
+  let { path } = locationOf(destination);
   if (FILE_SCHEME.test(path)) {
     path = path
-      .replace(/^file:(?:\/\/[\w.-]*(?=\/))?\/*(?=[a-z](?::|%3a)|\/)/i, "")
+      .replace(/^file:(?:\/\/[\w.-]*(?=\/))?\/*(?=[a-z]:|\/)/i, "")
       .replace(FILE_SCHEME, "");
   } else if (SCHEME.test(path)) {
-    // An editor's URL wraps the path, as its own path or in a parameter.
-    const url = decoded(path);
     path =
-      /(?<==)(?:[a-z]:[\\/]|\/)[^&]*|(?<=\/)[a-z]:[\\/].*|(?<=:\/\/file)\/(?!\/*[a-z]:).*|\/(?:Users|home)\/.*/i.exec(
-        url,
-      )?.[0] ?? url;
+      /(?<=\/)[a-z]:[\\/].*|(?<=:\/\/file)\/(?!\/*[a-z]:).*|\/(?:Users|home)\/.*/i.exec(
+        path,
+      )?.[0] ?? path;
   }
-  path = withoutLine(path);
   // In a path written with backslashes they are separators, never escapes.
-  if (!/^(?:[a-z]:|\\)\\/i.test(path)) path = path.replace(ESCAPED_MARK, "");
-  return decoded(path).replaceAll("\\", "/");
+  if (!/^(?:[a-z]:|\\)\\/i.test(path))
+    path = withoutEscapes(path, isOnWindows(path));
+  return path.replaceAll("\\", "/");
 }
 
 /** A destination that leads into an own folder in that folder's form, without its
  *  query and line, or null for any other. */
-function ownPath(
-  destination: string,
-  folders: FolderPatterns | null,
-): string | null {
-  const url = decoded(destination);
-  const m = ownFolderAt(folders, url, 0);
+function ownPath(destination: string, folders: Patterns | null): string | null {
+  const location = locationOf(destination).path;
+  const m = ownFolderAt(folders, location, 0);
   if (!m) return null;
-  let path = url.slice(m[0].length);
-  if (IN_PARAMETER.test(destination)) path = path.replace(/&.*/, "");
-  // An editor can encode the mark before its query. In any other destination an
-  // encoded one belongs to a name.
-  path =
-    SCHEME.test(destination) && !FILE_SCHEME.test(destination)
-      ? withoutLine(path)
-      : decoded(withoutLine(destination)).slice(m[0].length);
-  if (!/(?:[a-z]:|^\\)\\/i.test(m[0])) path = path.replace(ESCAPED_MARK, "");
-  path = path.replace(/[\\/]+/g, "/").replace(/\/$/, "");
+  const separator = m.groups?.mixed ?? "";
+  let path = location.slice(m[0].length + separator.length);
+  if (!/(?:[a-z]:|^\\)\\/i.test(m[0]))
+    path = withoutEscapes(path, !!folders?.anyCase.test(m[0]));
+  path = (separator + path).replace(/[\\/]+/g, "/").replace(/\/$/, "");
   const [form, end] = folderForm(m, path, 0, "/");
   return form + path.slice(end);
 }
 
-/** A removed link's label. A code span in it that is only the end of a path in another
- *  checkout or the home folder gets the front of that path's one form, since it would
- *  read as a path in the project. That front replaces a leading `./`; its other
- *  characters stay, its line included. */
+/** A removed link's label, in which a code span says where the link leads: one that is
+ *  only an end of the link's path would read as another file of the project. In an
+ *  own folder it gets what is missing of the path's one form, and loses the folders
+ *  above that. Anywhere else it gets `.../` alone, since the folders there are not to
+ *  be named. The front replaces a leading `./`; the label's other characters stay,
+ *  its line included. */
 function withFronts(
   label: Piece[],
   destination: string,
   folders: FolderPatterns | null,
 ): Piece[] {
-  if (!folders || !label.some((p) => p.code)) return label;
-  const m = ownFolderAt(folders, decoded(destination), 0);
-  if (!m) return label;
-  const [name = "", before] = m.slice(1).filter(Boolean).reverse();
-  if (before) return label;
-  const anyCase = folders.anyCase.test(m[0]);
-  const namesOf = (path: string) =>
-    (anyCase ? path.toLowerCase() : path).split(/[\\/]+/);
+  if (!label.some((p) => p.code && !p.fixed)) return label;
+  const m = ownFolderAt(folders, locationOf(destination).path, 0);
+  const target = inOneSpelling(pathOf(destination));
+  const anyCase = m ? !!folders?.anyCase.test(m[0]) : isOnWindows(target);
+  const inCase = (path: string) => (anyCase ? path.toLowerCase() : path);
+  const whole = inCase(target).split("/").filter(Boolean);
   // A backslash left in it escapes a mark of the checkout's name.
-  const own = (ownPath(destination, folders) ?? "").replaceAll("\\", "");
-  const [sign, ...names] = own.split("/");
-  const above = m[0].slice(0, m[0].length - name.length);
-  // Without the drive or scheme, since a whole path is shortened as any other.
-  const whole = [
-    ...namesOf(above).filter((n) => n && !n.endsWith(":")),
-    ...names.flatMap(namesOf),
-  ];
+  const own = ownPath(destination, folders)?.replaceAll("\\", "");
+  const form = own?.split("/");
+  const [name, before] = m ? namesIn(m) : [];
+  const isInProject = !!before;
+  /** What a code span's `shown` text becomes. */
+  const named = (shown: string): string => {
+    if (LOCAL_VALUE.test(shown) || shown.includes("://")) {
+      // In an own folder a whole path is shortened as any other.
+      if (form || HOME_FOLDER.test(target)) return shown;
+      const path = inOneSpelling(pathOf(shown));
+      if (inCase(path) !== inCase(target)) return shown;
+      return `.../${shortPath(shown, folders)}`;
+    }
+    const path = shown.replace(/^\.[\\/]+/, "");
+    const parts = inCase(path.replace(PATH_TAIL, "")).split(/[\\/]+/);
+    const start = whole.length - parts.length;
+    if (start < 0 || parts.some((part, i) => part !== whole[start + i]))
+      return shown;
+    if (!form) return HOME_FOLDER.test(target) ? "~" : `.../${path}`;
+    const missing = form.length - parts.length;
+    if (missing === 0 && isInProject) return shown;
+    if (missing > 0) {
+      const front = [...form.slice(0, missing), ""].join("/");
+      return front.replaceAll("`", "%60") + path;
+    }
+    // It names folders above the own one too, which that form leaves out. The sign
+    // that a form outside the project starts with is none.
+    let rest = path;
+    for (let i = missing; i < (isInProject ? 0 : 1); i++)
+      rest = rest.replace(/^[\\/]*[^\\/]*/, "");
+    if (!name) return `~${rest}`;
+    return rest.replace(/^[\\/]+/, isInProject ? "" : ".../");
+  };
   return label.map((piece) => {
-    if (!piece.code) return piece;
+    if (!piece.code || piece.fixed) return piece;
     const open = SPAN_OPEN.exec(piece.text)?.[0] ?? "";
     const shown = piece.text.slice(open.length).replace(SPAN_CLOSE, "");
     const close = piece.text.slice(open.length + shown.length);
-    const path = shown.replace(/^\.[\\/]+/, "");
-    const parts = namesOf(path.replace(PATH_TAIL, ""));
-    const start = whole.length - parts.length;
-    if (start < 0 || parts.some((part, i) => part !== whole[start + i]))
-      return piece;
-    const missing = names.length - parts.length;
-    if (missing >= 0) {
-      const front = [sign, ...names.slice(0, missing), ""].join("/");
-      return { text: open + front + path + close, fixed: true };
-    }
-    // It names folders above the own one too, which that form leaves out.
-    let rest = path;
-    for (let i = missing; i < 0; i++) rest = rest.replace(/^[\\/]*[^\\/]*/, "");
-    const text = name ? rest.replace(/^[\\/]+/, `${sign}/`) : sign + rest;
-    return { text: open + text + close, fixed: true };
+    // A web address splits a span.
+    if (!open.includes("`") || !close.includes("`")) return piece;
+    const text = named(shown);
+    return text === shown
+      ? piece
+      : { text: open + text + close, fixed: true, code: true };
   });
 }
 
@@ -513,7 +647,7 @@ function withFronts(
  *  account's. */
 function shortDestination(
   destination: string,
-  folders: FolderPatterns | null,
+  folders: Patterns | null,
 ): string {
   const own = ownPath(destination, folders);
   if (own !== null) return own;
@@ -528,13 +662,11 @@ function shortDestination(
 /** A destination's line as `:5` or `:5-8`, unless `label` already ends by naming
  *  the start line. */
 function lineSuffix(destination: string, label = ""): string {
-  const m =
-    LINE_PARAMETER.exec(destination) ??
-    LINE_ANCHOR.exec(destination) ??
-    LINE_NUMBER.exec(destination);
+  const [start, end] = locationOf(destination).line;
   // Only the label's end is read, so nested labels stay cheap.
-  if (!m || LINE_REFERENCE.exec(label.slice(-200))?.[1] === m[1]) return "";
-  return m[2] ? `:${m[1]}-${m[2]}` : `:${m[1]}`;
+  if (!start || LINE_REFERENCE.exec(label.slice(-200))?.[1] === start)
+    return "";
+  return end ? `:${start}-${end}` : `:${start}`;
 }
 
 /** Everything the lexer would spend time on, or read a path's own characters as,
@@ -543,14 +675,22 @@ function lineSuffix(destination: string, label = ""): string {
  *  since no scheme or name is read past it. */
 function sourceOf(
   text: string,
-  folders: FolderPatterns | null = null,
+  folders: Patterns | null = null,
   open = false,
 ): Source {
-  const view = text
-    .replace(WINDOWS_RUN, (run) => run.replaceAll("\\", "/"))
-    // A backtick stays: inside code its backslash is literal.
-    .replace(/\\[!-/:-@[-_{-~]/g, "^^")
-    .replace(/[*_~]|<(?=[!?])/g, "^");
+  const slashes = (run: string) => run.replaceAll("\\", "/");
+  const plain = !text.includes("\\")
+    ? text
+    : text
+        .replace(WINDOWS_RUN, slashes)
+        .replace(SLASH_RUN, (run) =>
+          run.replace(/[^/]+/g, (names) =>
+            names.replace(LAST_BACKSLASH, slashes),
+          ),
+        )
+        // A backtick stays: inside code its backslash is literal.
+        .replace(/\\[!-/:-@[-_{-~]/g, "^^");
+  const view = plain.replace(/[*_~]|<(?=[!?])/g, "^");
   return { text, view, open, folders };
 }
 
@@ -651,9 +791,18 @@ function pathEnd(source: Source, start: number, limit: number): number {
   const { text, view } = source;
   const depth = { ")": 0, "]": 0 };
   // An own folder is known to end there, whatever its name holds.
-  const known = ownFolderEnd(source.folders, text, start);
-  if (known !== -1 && !at(FOLDER_GOES_ON, text, known))
+  const own = ownFolderAt(source.folders, text, start);
+  const known = own ? start + own[0].length : -1;
+  if (own && !own.groups?.mixed && !at(FOLDER_GOES_ON, text, known))
     return Math.min(known, limit);
+  let isWrapper = false;
+  /** Whether an editor's URL that wraps its target goes on with a further parameter
+   *  at `i`. The first one decides, so later ones don't read the URL again. */
+  const hasMore = (i: number) => {
+    if (!at(NEXT_PARAMETER, text, i)) return false;
+    isWrapper ||= parameterOf(text.slice(start, i)) !== null;
+    return isWrapper;
+  };
   // Neither a port nor a dot in a URL's start ends its path.
   const inUrl = at(USER_URL, text, start) ? USER_URL.lastIndex : start;
   let i = Math.min(Math.max(inUrl, known), limit);
@@ -664,21 +813,17 @@ function pathEnd(source: Source, start: number, limit: number): number {
       if (!HOME_FOLDER.test(pathOf(text.slice(start, i)))) break;
     } else if (at(PATH_STOP, text, i)) break;
     else if (c === "^" && closesEmphasis(text, i)) break;
-    else if ((c === ":" || c === "#") && at(LINE_START, text, i))
-      return LINE_START.lastIndex;
-    else if (c === "." && at(EXTENSION_END, text, i)) {
+    else if ((c === ":" || c === "#") && at(LINE_START, text, i)) {
+      const end = LINE_START.lastIndex;
+      if (!hasMore(end)) return end;
+      i = end - 1;
+    } else if (c === "." && at(EXTENSION_END, text, i)) {
       const end = EXTENSION_END.lastIndex;
       const next = view[end];
       const closes = (next === ")" || next === "]") && depth[next] > 0;
-      const line = at(LINE_START, text, end);
-      // An account's name can go on after a space.
-      if (closes || next === " ") continue;
-      if (line) return LINE_START.lastIndex;
-      const more =
-        next === "&" &&
-        IN_PARAMETER.test(text.slice(start, end)) &&
-        at(PARAMETERS, text, end);
-      return more ? Math.min(PARAMETERS.lastIndex, limit) : end;
+      // An account's name can go on after a space, and a line is read next.
+      if (closes || next === " " || at(LINE_START, text, end)) continue;
+      if (!hasMore(end)) return end;
     } else if (c === "(") depth[")"]++;
     else if (c === "[") {
       if (at(NEXT_LINK, view, i)) break;
@@ -815,14 +960,17 @@ function labelPathEnd(
 /** A path or URL in a text in its short form, with its line as it is written, or as
  *  `:5` for `#L5` and an editor's parameter. A path that isn't in a URL is only cut,
  *  never decoded, as in the text around it. */
-function shortPath(path: string, folders: FolderPatterns | null): string {
-  const tail = IN_PARAMETER.test(path) ? "" : (PATH_TAIL.exec(path)?.[0] ?? "");
-  const line = !tail || tail[0] === "#" ? lineSuffix(path) : tail;
+function shortPath(path: string, folders: Patterns | null): string {
+  const tail =
+    parameterOf(path) === null ? (PATH_TAIL.exec(path)?.[0] ?? "") : "";
   const m = folders && at(folders.path, path, 0);
-  if (!m) return shortDestination(path, folders) + line;
+  if (!m) {
+    const line = !tail || tail[0] === "#" ? lineSuffix(path) : tail;
+    return shortDestination(path, folders) + line;
+  }
   const plain = path.slice(0, path.length - tail.length);
   const [form, end] = folderForm(m, plain, m[0].length);
-  return form + plain.slice(end) + line;
+  return form + plain.slice(end) + (tail[0] === "#" ? lineSuffix(path) : tail);
 }
 
 /** A label's text with its local paths shortened. A `/`-led path counts only when it
@@ -831,7 +979,7 @@ function shortenLabel(
   { text: label, seams = [] }: Piece,
   own: string,
   homes: boolean,
-  folders: FolderPatterns | null,
+  folders: Patterns | null,
 ): Piece {
   const source = sourceOf(label, folders);
   const moved: number[] = [];
@@ -862,13 +1010,13 @@ function shortenLabel(
 const textOf = (pieces: Piece[]) => pieces.map((p) => p.text).join("");
 
 /** `pieces` with neighbours that may be rewritten made one, since a path can sit
- *  across two. */
+ *  across two. Code and prose stay apart, as each has patterns of its own. */
 function joinPieces(pieces: Piece[]): (Piece & { seams: number[] })[] {
   const joined: (Piece & { seams: number[] })[] = [];
-  for (const { text, fixed, seams = [] } of pieces) {
+  for (const { text, fixed, code = false, seams = [] } of pieces) {
     let last = joined.at(-1);
-    if (!last || last.fixed || fixed) {
-      last = { text: "", fixed, seams: [] };
+    if (!last || last.fixed || fixed || last.code !== code) {
+      last = { text: "", fixed, code, seams: [] };
       joined.push(last);
     }
     for (const seam of seams) last.seams.push(last.text.length + seam);
@@ -877,44 +1025,47 @@ function joinPieces(pieces: Piece[]): (Piece & { seams: number[] })[] {
   return joined;
 }
 
-/** `shortenLabel` over a label's pieces, leaving the fixed ones alone. */
+/** `shortenLabel` over a label's pieces, leaving the fixed ones alone. A code span
+ *  loses its own folders here too: it is done then, and joins the text around it, so
+ *  a link around this one doesn't read each span again. */
 const shortenPieces = (
   pieces: Piece[],
   own: string,
   homes: boolean,
   folders: FolderPatterns | null,
 ): Piece[] =>
-  joinPieces(pieces).map((p) =>
-    p.fixed ? p : shortenLabel(p, own, homes, folders),
-  );
+  joinPieces(pieces).map((p) => {
+    if (p.fixed) return p;
+    if (!p.code || !folders) return shortenLabel(p, own, homes, folders);
+    const patterns = codePatterns(folders, p.text) ?? folders;
+    const { text } = shortenLabel(p, own, homes, patterns);
+    return { text: shortenOwnFolders(text, patterns, []) };
+  });
 
-/** What a local link leaves behind. A cut-off destination names no whole path, so
- *  nothing is taken from it, and the label's home paths are shortened instead. */
+/** What a local link leaves behind. A cut-off destination can lack its end: a code
+ *  span that ends its path is no less an end of it, but its line isn't shown, and the
+ *  label's home paths are shortened whatever the path is. */
 function unlinked(
   label: Piece[],
   { url, cut = false }: Destination,
   folders: FolderPatterns | null,
 ): Piece[] {
-  if (cut) return [SEAM, ...shortenPieces(label, "", true, folders)];
+  const named = withFronts(label, url, folders);
+  if (cut) return [SEAM, ...shortenPieces(named, "", true, folders)];
   const shown = textOf(label).trim()
-    ? shortenPieces(
-        withFronts(label, url, folders),
-        pathOf(url),
-        false,
-        folders,
-      )
+    ? shortenPieces(named, pathOf(url), false, folders)
     : [{ text: shortDestination(url, folders) }];
   return [SEAM, ...shown, { text: lineSuffix(url, textOf(shown)) }, SEAM];
 }
 
 /** Whether a `file:` or editor URL points under an own folder. A prefix decides, so
  *  a long run without spaces is not reread per URL. */
-const isOwnUrl = (url: string, folders: FolderPatterns | null) =>
+const isOwnUrl = (url: string, folders: Patterns | null) =>
   folders !== null &&
   ownFolderEnd(folders, decoded(url.slice(0, folders.reach)), 0) !== -1;
 
 /** The same for any drive or home folder. */
-const isUserUrl = (url: string, folders: FolderPatterns | null) =>
+const isUserUrl = (url: string, folders: Patterns | null) =>
   !WEB.test(url) &&
   (!!at(USER_URL, decoded(url.slice(0, 300)), 0) || isOwnUrl(url, folders));
 
@@ -930,12 +1081,15 @@ function addressEnd(text: string, start: number, limit: number): number {
 }
 
 /** A tag, a title or a code span with the bare URLs in it that `isMeant` accepts
- *  shortened. */
+ *  shortened. A mark that could end one of the three stays encoded when only decoding
+ *  brought it in. */
 function shortenUrls(
   text: string,
-  folders: FolderPatterns | null,
+  folders: Patterns | null,
   isMeant: typeof isUserUrl,
 ): Piece[] {
+  // A title in parentheses is the only place where these end something.
+  const ends = /^\s*\(/.test(text) ? /["'`()]/g : /["'`]/g;
   const source = sourceOf(text, folders);
   const pieces: Piece[] = [];
   let pos = 0;
@@ -952,7 +1106,11 @@ function shortenUrls(
       ? addressEnd(text, start, text.length)
       : pathEnd(source, start, text.length);
     const url = text.slice(start, pos);
-    pieces.push({ text: fixed ? url : shortPath(url, folders), fixed });
+    const short = () =>
+      shortPath(url, folders).replace(ends, (mark) =>
+        url.includes(mark) ? mark : `%${mark.charCodeAt(0).toString(16)}`,
+      );
+    pieces.push({ text: fixed ? url : short(), fixed });
     from = pos;
   }
 }
@@ -962,7 +1120,7 @@ function shortenUrls(
  *  Everything else stays byte for byte. */
 function shortenOwnFolders(
   text: string,
-  folders: FolderPatterns,
+  folders: Patterns,
   seams: readonly number[],
 ): string {
   let out = "";
@@ -1019,12 +1177,13 @@ function cleanInline(
   };
 
   const span = (s: Span) => {
-    if (s.kind === "tag" || s.kind === "code") {
-      const isCode = s.kind === "code";
-      const isMeant = isCode ? isOwnUrl : isUserUrl;
-      const shown = shortenUrls(text.slice(pos, s.end), folders, isMeant);
-      if (isCode && shown.length === 1) shown[0].code = true;
-      pieces.push(...shown);
+    if (s.kind === "tag")
+      pieces.push(...shortenUrls(text.slice(pos, s.end), folders, isUserUrl));
+    else if (s.kind === "code") {
+      const code = text.slice(pos, s.end);
+      const shown = shortenUrls(code, codePatterns(folders, code), isOwnUrl);
+      for (const piece of joinPieces(shown))
+        pieces.push({ ...piece, code: true });
     } else if (s.kind === "autolink" && isUserUrl(s.destination, folders))
       pieces.push({ text: shortPath(s.destination, folders) }, SEAM);
     else if (s.kind === "link") {
@@ -1127,9 +1286,11 @@ function cleanProse(
   const pieces = cleanInline(text, definitions, folders, atEnd);
   if (!folders) return textOf(pieces);
   return joinPieces(pieces)
-    .map((p) =>
-      p.fixed ? p.text : shortenOwnFolders(p.text, folders, p.seams),
-    )
+    .map((p) => {
+      if (p.fixed) return p.text;
+      const patterns = (p.code && codePatterns(folders, p.text)) || folders;
+      return shortenOwnFolders(p.text, patterns, p.seams);
+    })
     .join("");
 }
 
@@ -1298,10 +1459,13 @@ export function createLocalLinkCleaner(
  *
  * A path into one of `folders` has one short form wherever it stands, in plain text
  * and code spans too: `src/a.ts` in a project, `.../shop/src/a.ts` in another
- * checkout and `~/a.ts` in the home folder. A link into one is local wherever it is,
- * and a code span in its label that is only the end of a path outside the project gets
- * the front of that form. Any other shortened path becomes its file's name, and any
- * other plain path outside a link is left as written.
+ * checkout and `~/a.ts` in the home folder. A link into one is local wherever it is.
+ * Any other shortened path becomes its file's name, and any other plain path outside
+ * a link is left as written.
+ *
+ * A code span in a removed link's label that is an end of the link's path says where
+ * the link leads: it becomes the path's short form, and `.../` with the label's own
+ * names outside `folders`. A plain label keeps its words.
  *
  * Fenced code is not changed, but a backtick fence can be a wrapper, whose content
  * is cleaned: one whose next fence line is a labelled one, and one around the whole

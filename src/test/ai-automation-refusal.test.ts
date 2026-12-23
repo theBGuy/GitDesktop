@@ -9,7 +9,7 @@ import {
 import { repoIdentityStrict } from "@/lib/git/repo-identity";
 import { saveReview } from "@/lib/pulls/reviews-history";
 import { type Part, streamResult, text } from "./ai-stream-parts";
-import { holdHome, settled } from "./learn-home";
+import { holdHome, learnHome, settled } from "./learn-home";
 
 const streamTextMock = vi.hoisted(() => vi.fn());
 /** The comments written to the local pull request. */
@@ -216,6 +216,18 @@ describe("automation review over an API provider", () => {
     await vi.waitFor(() => expect(saveReview).toHaveBeenCalledTimes(1));
     const [, saved] = vi.mocked(saveReview).mock.calls[0];
     expect(saved.text).toBe("See a:5 and `src/b.ts`.");
+  });
+
+  it("posts no home folder of a path with mixed separators", async () => {
+    await learnHome("C:/Users/jo");
+    streamOf([
+      ...text("See `C:/Users/jo\\_work\\src\\a.ts`."),
+      { type: "finish", finishReason: "stop" },
+    ]);
+    await settle();
+    expect(add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ text: "See `~\\_work\\src\\a.ts`." }),
+    );
   });
 
   it("asks the model once the user's folders are known", async () => {

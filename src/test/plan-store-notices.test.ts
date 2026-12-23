@@ -687,8 +687,8 @@ describe("plan store: links to local files", () => {
     run.emit({ kind: "done", text, costUsd: null, isError: false });
     await run.finish();
     expect(find("a")?.draft).toMatchObject({
-      title: "Fix `src/a.ts`:5",
-      body: "## Goal\n\nChange `src/a.ts`:5.",
+      title: "Fix `.../src/a.ts`:5",
+      body: "## Goal\n\nChange `.../src/a.ts`:5.",
     });
   });
 
@@ -696,7 +696,7 @@ describe("plan store: links to local files", () => {
     usePlanStore.setState({ runs: [plan("a"), plan("b")] });
     const a = await startTurn("a");
     a.emit({ kind: "delta", text: `Change ${LINK}.` });
-    expect(find("a")?.text).toBe("Change `src/a.ts`:5.");
+    expect(find("a")?.text).toBe("Change `.../src/a.ts`:5.");
     await a.finish();
     const b = await startTurn("b");
     b.emit({
@@ -706,7 +706,7 @@ describe("plan store: links to local files", () => {
       timedOut: true,
     });
     await b.finish();
-    expect(find("b")?.text).toBe("Change `src/a.ts`:5.");
+    expect(find("b")?.text).toBe("Change `.../src/a.ts`:5.");
   });
 });
 
@@ -931,6 +931,8 @@ describe("plan store: the run's own folders", () => {
       "[`src/b.ts`](C:/Work/main/src/b.ts)",
       "[`docs/notes.md`](C:/Users/jo/docs/notes.md)",
       "[`src/c.ts`](D:/wt/feat/src/c.ts)",
+      "[`src/a.ts`](D:/wt/other/src/a.ts)",
+      "[`d.ts`](D:/wt/feat/src/d.ts)",
     ];
     turn.emit({
       kind: "done",
@@ -940,9 +942,9 @@ describe("plan store: the run's own folders", () => {
     });
     await turn.finish();
     expect(find("a")?.draft?.body).toContain(
-      "See `.../main/src/a.ts`:5, `.../main/src/b.ts`, `~/docs/notes.md`, `src/c.ts`.",
+      "See `.../main/src/a.ts`:5, `.../main/src/b.ts`, `~/docs/notes.md`, `src/c.ts`, `.../src/a.ts`, `src/d.ts`.",
     );
-    expect(find("a")?.draft?.unverified).toEqual(["src/c.ts"]);
+    expect(find("a")?.draft?.unverified).toEqual(["src/c.ts", "src/d.ts"]);
   });
 
   it("are no unmatched path when they are another checkout's", async () => {
@@ -985,7 +987,7 @@ describe("validatePlanPaths", () => {
   it("checks a folder of the repository, and no path outside it", () => {
     const tracked = new Set(["docs/guide.ts", "src/a.ts"]);
     const body =
-      "`docs/guide.ts` `docs/missing.ts` `.../docs/missing.ts` `.../docs` `~/missing.ts:3` `~`";
+      "`docs/guide.ts` `docs/missing.ts` `.../src/a.ts` `.../docs/missing.ts` `.../docs` `~/missing.ts:3` `~`";
     expect(validatePlanPaths(body, tracked)).toEqual(["docs/missing.ts"]);
   });
 });

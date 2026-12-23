@@ -350,7 +350,7 @@ describe("a path of another checkout", () => {
     ]);
   });
 
-  it("is no link when a removed link's label names only its end", async () => {
+  it("is no link when a removed link's label names only its end, and the project's file is", async () => {
     await learnMain(TREE);
     const body = [
       `[\`Shop/src/a.ts\`](${MAIN}/src/a.ts#L5)`,
@@ -358,6 +358,8 @@ describe("a path of another checkout", () => {
       `[\`./src/a.ts\`](${MAIN}/src/a.ts)`,
       `[\`notes/b.md\`](${HOME}/notes/b.md)`,
       `[\`src/a.ts\`](${TREE}/src/a.ts)`,
+      `[\`a.ts\`](${TREE}/src/a.ts#L5)`,
+      `[\`src/a.ts\`](D:/wt/other/src/a.ts)`,
     ].join(" ");
     renderWithClient(show(TREE, true, body));
     expect(marks()).toEqual([
@@ -366,6 +368,8 @@ describe("a path of another checkout", () => {
       [".../Shop/src/a.ts", null, null],
       ["~/notes/b.md", null, null],
       ["src/a.ts", "src/a.ts", "button"],
+      ["src/a.ts", "src/a.ts", "button"],
+      [".../src/a.ts", null, null],
     ]);
   });
 

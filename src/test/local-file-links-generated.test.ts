@@ -250,12 +250,16 @@ function answer(random: () => number, shape: Shape): Answer {
     ]);
   };
 
-  /** A label and the line it ends by naming. */
-  const label = (path: string, name: string): [Piece, line?: string] => {
+  /** A label and the line it ends by naming. `inCode`: the path's name in code. */
+  const label = (
+    path: string,
+    name: string,
+    inCode: string,
+  ): [Piece, line?: string] => {
     const open = pick(["", "", "*", "**", "_", "`", "**`", "~~"]);
     const close = [...open].reverse().join("");
     const wrap = (part: string | Piece) => row`${open}${part}${close}`;
-    const own = { text: path, cleaned: name };
+    const own = { text: path, cleaned: open.includes("`") ? inCode : name };
     if (path && maybe(shape.pathLabel))
       return pick([
         [wrap(own)],
@@ -298,7 +302,8 @@ function answer(random: () => number, shape: Shape): Answer {
       return same(id("w"));
     // A share in a label isn't compared with the link's.
     const isShare = base.startsWith("//");
-    const [text, named] = label(rest || isShare ? "" : path, name);
+    const inCode = owned.includes(base) ? name : `.../${name}`;
+    const [text, named] = label(rest || isShare ? "" : path, name, inCode);
     const image = maybe(0.05) ? "!" : "";
     const before = `${image}[${text.text}](${angle ? `<${url}>` : url}`;
     if (rest) {
@@ -572,3 +577,146 @@ describe("random answers lose every local folder and nothing else", () => {
 });
 
 const pick3 = (i: number) => ([undefined, "usual", "unusual"] as const)[i % 3];
+
+describe("random paths into known folders and out of them", () => {
+  const PROJECT = "D:/wt/feat";
+  const own = {
+    projects: [PROJECT],
+    checkouts: ["D:/main/Shop"],
+    home: "C:/Users/Jo",
+  };
+  const OWN = [PROJECT, ...own.checkouts, own.home];
+  const NAMES = [
+    "src",
+    "my_x",
+    "__tests__",
+    "_work",
+    "(auth)",
+    "[id]",
+    ".github",
+    "@scope",
+    "a-b",
+    "v1.2",
+  ];
+  const FILES = ["a.ts", "b.test.ts", "_c.md", "README.md", ".env.local"];
+  const tools = (seed: number) => {
+    const random = randomFrom(seed);
+    const pick = <T>(items: readonly T[]) =>
+      items[Math.floor(random() * items.length)];
+    const inside = (max: number) => [
+      ...Array.from({ length: Math.floor(random() * max) }, () => pick(NAMES)),
+      pick(FILES),
+    ];
+    return { random, pick, inside };
+  };
+  /** Whether a second cleaning or, for one text in 50, a stream ends in another. */
+  const unstable = (text: string, cleaned: string, i: number) => {
+    if (withoutLocalFileLinks(cleaned, own) !== cleaned) return true;
+    if (i % 50) return false;
+    const clean = createLocalLinkCleaner(own);
+    let shown = "";
+    for (let end = 1; end <= text.length; end++)
+      shown = clean(text.slice(0, end));
+    return shown !== cleaned;
+  };
+
+  it("a code label names its link's file", { timeout: TIMEOUT }, () => {
+    const { random, pick, inside } = tools(843);
+    const faults: unknown[][] = [];
+    for (let i = 0; i < 2000; i++) {
+      const base = pick([...OWN, PROJECT, "D:/wt/other", "/home/bob"]);
+      const names = inside(4);
+      const path = `${base}/${names.join("/")}`;
+      const whole = path.split("/").slice(1);
+      const count = 1 + Math.floor(random() * whole.length);
+      const end = whole.slice(-count).join(pick(["/", "/", BACKSLASH]));
+      const line = pick(["", ":5", "#L5-L8"]);
+      const label = pick(["", "", "./"]) + end + pick(["", line]);
+      const scheme =
+        pick(["file://", "vscode://file"]) + (base[0] === "/" ? "" : "/");
+      const target = pick([
+        path + line,
+        scheme + encodeURI(path) + line,
+        `idea://open?project=${PROJECT}&file=${encodeURIComponent(path)}&line=5`,
+      ]);
+      const close = pick([")", ")", " and more", "", "#L"]);
+      const text = `See [\`${label}\`](${target}${close === "#L" && line ? "" : close}`;
+      const cleaned = withoutLocalFileLinks(text, own);
+      const shown = /`([^`]*)`/.exec(cleaned)?.[1].replaceAll(BACKSLASH, "/");
+      const file = shown?.replace(/^\.\//, "").replace(/(?::|#L)\d.*$/, "");
+      const isTrue =
+        base === PROJECT
+          ? file === names.join("/")
+          : /^(?:\.{3}|~)\//.test(file ?? "") &&
+            file?.endsWith(names.at(-1) ?? "");
+      if (!isTrue) faults.push(["another file", text, cleaned]);
+      else if (unstable(text, cleaned, i))
+        faults.push(["unstable", text, cleaned]);
+    }
+    expect(shortest(faults)).toEqual([]);
+  });
+
+  it("a label stays when its link is cut in the path", () => {
+    const { random, pick, inside } = tools(844);
+    const faults: unknown[][] = [];
+    for (let i = 0; i < 2000; i++) {
+      const names = inside(3);
+      const path = `${pick([...OWN, "D:/wt/other"])}/${names.join("/")}`;
+      const cut = path.slice(0, -1 - Math.floor(random() * 3));
+      const text = `[\`${names.at(-1)}\`](${pick(["", "file:///"])}${cut}`;
+      const cleaned = withoutLocalFileLinks(text, own);
+      if (cleaned !== `\`${names.at(-1)}\``) faults.push(["", text, cleaned]);
+    }
+    expect(shortest(faults)).toEqual([]);
+  });
+
+  it("mixed separators hide no own folder", { timeout: TIMEOUT }, () => {
+    const { random, pick, inside } = tools(845);
+    const faults: unknown[][] = [];
+    for (let i = 0; i < 2000; i++) {
+      const base = pick(OWN);
+      const at = pick([
+        base,
+        base,
+        base.toLowerCase(),
+        `/${base[0].toLowerCase()}${base.slice(2)}`,
+        `//?/${base}`,
+        back(base).replace(/\\(?=[^\\]*$)/, "/"),
+      ]);
+      const isCode = random() < 0.5;
+      const names = inside(4);
+      // In prose only a further backslash in front of a name tells a separator from
+      // an escape.
+      const [first, ...rest] = isCode ? names : [pick(NAMES), "src", ...names];
+      const second = isCode ? pick(["/", BACKSLASH]) : BACKSLASH;
+      const tail = rest.reduce(
+        (all, name, n) => all + (n ? pick(["/", BACKSLASH]) : second) + name,
+        first,
+      );
+      const mixed = at + BACKSLASH + tail;
+      const text = isCode
+        ? pick([
+            `\`${mixed}\``,
+            `\`rg x ${mixed}:5\``,
+            `[\`${mixed}\`](${base})`,
+          ])
+        : pick([
+            `See ${mixed}:5 now`,
+            `"${mixed}"`,
+            `**${mixed}**`,
+            `[${mixed}](https://e.test)`,
+            `[x](https://e.test "${mixed}")`,
+          ]);
+      const cleaned = withoutLocalFileLinks(text, own);
+      if (/wt.feat|main.shop|users.jo/i.test(cleaned))
+        faults.push(["an own folder", text, cleaned]);
+      else if (!cleaned.includes(tail)) {
+        // A name such as `src` alone, or one behind `/`, can be an escaped letter.
+        if (!isCode || !cleaned.includes(names.at(-1) ?? ""))
+          faults.push(["lost words", text, cleaned]);
+      } else if (unstable(text, cleaned, i))
+        faults.push(["unstable", text, cleaned]);
+    }
+    expect(shortest(faults)).toEqual([]);
+  });
+});
