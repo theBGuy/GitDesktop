@@ -260,16 +260,18 @@ export function useRemoteUrl(repo: string, name: string, enabled: boolean) {
 
 /** Runs an in-app remote write (set-url, add, remove, fork) inside its
  *  mutationFn under {@link trackRemoteWrite}, then, once it settles on any
- *  outcome, drops every lens's labels list of the checkout. A cached list may
- *  be the old remote's: an inactive entry is only marked invalidated, a
- *  cancelled or failed replacement read keeps it, and a label create's write
- *  would mark it fresh. An entry nothing observes is removed, which cancels its
- *  read in flight, since a reset would clear an idle one's gc timer and leave
- *  it empty for good. An observed entry is reset instead, which cancels its
- *  read and refetches it while enabled, where a removal would leave its
- *  observer on the old list. This runs ahead of the mutation's settle
- *  invalidation, whose refetch then joins the reset's read, since a refetch
- *  cancels only an entry holding data. */
+ *  outcome, drops every lens's labels list of the checkout and every checkout's
+ *  by-branch pull request lookups: linked worktrees share the remotes, and a
+ *  sibling mounted within the lookup's staleTime would show the old rows. A cached
+ *  answer may be the old remote's: an inactive entry is only marked invalidated, a
+ *  cancelled or failed replacement read keeps it, and a label create's write would
+ *  mark its list fresh. An entry nothing observes is removed, which cancels its
+ *  read in flight, since a reset would clear an idle one's gc timer and leave it
+ *  empty for good. An observed entry is reset instead, which cancels its read and
+ *  refetches it while enabled, where a removal would leave its observer on the old
+ *  answer. This runs ahead of the mutation's settle invalidation, whose refetch
+ *  then joins the reset's read, since a refetch cancels only an entry holding
+ *  data. */
 export async function runRemoteWrite<T>(
   queryClient: QueryClient,
   repo: string,
@@ -278,12 +280,18 @@ export async function runRemoteWrite<T>(
   try {
     return await trackRemoteWrite(queryClient, repo, write);
   } finally {
-    const queryKey = repoLabelsKeyPrefix(repo);
-    queryClient.removeQueries({
-      queryKey,
-      predicate: (q) => q.getObserversCount() === 0,
-    });
-    void queryClient.resetQueries({ queryKey });
+    const isPrLookup = ({ queryKey }: Query) =>
+      queryKey[0] === "repo" && queryKey[2] === "prs";
+    for (const family of [
+      { queryKey: repoLabelsKeyPrefix(repo), predicate: () => true },
+      { predicate: isPrLookup },
+    ]) {
+      queryClient.removeQueries({
+        ...family,
+        predicate: (q) => family.predicate(q) && q.getObserversCount() === 0,
+      });
+      void queryClient.resetQueries(family);
+    }
   }
 }
 

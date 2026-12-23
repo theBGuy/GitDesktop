@@ -1247,11 +1247,11 @@ shown, and a list that can't load says why and offers **Retry**.
     body: `# Branches & compare
 
 The branch name in the header opens the **branch switcher** ({{kbd:show-branches}}).
-While the branch has an open pull request (merge request on GitLab) in this repository,
-its number shows under the branch name, with a different icon for a draft; hover it to
-read the title. One opened from a fork isn't counted. **Open this branch's pull request**
-in the command palette goes to it. A **+1** after the number means the branch has one more
-open request; the palette action opens the one shown.
+When pushing the branch would update an open pull request (merge request on GitLab) in
+this repository, that request's number shows under the branch name, with a different icon
+for a draft; hover it to read the title. One opened from a fork isn't counted. **Open this
+branch's pull request** in the command palette goes to it. A **+1** after the number means
+the branch has one more open request; the palette action opens the one shown.
 
 - Branches are sorted by most recent commit, with the default branch pinned on top. Each
   row shows two distinct indicators: the branch's own **push/pull state** vs. its upstream

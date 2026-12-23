@@ -13,6 +13,7 @@ import {
 import { LABEL_CREATE_REMOTE_CHANGED } from "@/features/conversations/label-picker-model";
 import {
   forgeCreateLabel,
+  forgePrsForBranch,
   forgePrView,
   forgeRepoLabels,
   ghRepoFork,
@@ -31,15 +32,17 @@ import {
   useAddRemote,
   useCreateLabel,
   useForkRepo,
+  usePrsForBranch,
   useRemoveRemote,
   useRepoLabels,
   useSetRemoteUrl,
 } from "@/lib/git/queries";
-import type { PrDetails, RemoteLens, RepoLabel } from "@/lib/git/types";
+import type { PrDetails, PrInfo, RemoteLens, RepoLabel } from "@/lib/git/types";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   forgeCreateLabel: vi.fn(),
+  forgePrsForBranch: vi.fn(),
   forgePrView: vi.fn(),
   forgeRepoLabels: vi.fn(),
   ghRepoFork: vi.fn(),
@@ -583,6 +586,64 @@ describe("a remote write's settle drops the checkout's labels lists", () => {
         entryOf(client, LabelsKey(REPO, "upstream")),
         "the unobserved entry is removed",
       ).toBeUndefined();
+    },
+  );
+});
+
+describe("a remote write's settle drops every checkout's by-branch pull request lookups", () => {
+  const lookupKey = (repo: string, lens: RemoteLens, branch: string) =>
+    ["repo", repo, "prs", lens, branch] as const;
+  const row = (number: number) => ({ number }) as PrInfo;
+
+  it.each(ROWS)(
+    "after a %s that %s, the old remote's rows are gone, a sibling checkout's too, and a failed replacement read brings none back",
+    async (write, outcome) => {
+      const refusal = { kind: "git", message: "refused" };
+      for (const fn of [gitRemoteSetUrl, gitRemoteAdd, gitRemoteRemove])
+        if (outcome === "lands")
+          vi.mocked(fn).mockResolvedValue(undefined as never);
+        else vi.mocked(fn).mockRejectedValue(refusal);
+      if (outcome === "lands") vi.mocked(ghRepoFork).mockResolvedValue("");
+      else vi.mocked(ghRepoFork).mockRejectedValue(refusal);
+      let fail: (e: unknown) => void = () => undefined;
+      vi.mocked(forgePrsForBranch).mockReturnValue(
+        new Promise((_, reject) => {
+          fail = reject;
+        }),
+      );
+      const client = newClient();
+      const observed = lookupKey(REPO, "origin", "feat");
+      const others = [
+        lookupKey(REPO, "origin", "other"),
+        lookupKey(REPO, "upstream", "feat"),
+        lookupKey(SIBLING, "origin", "feat"),
+      ];
+      for (const key of [observed, ...others])
+        client.setQueryData(key, [row(847)]);
+      client.setQueryData(LabelsKey(SIBLING), [lbl("old")]);
+      const hook = renderHook(
+        () => ({
+          lookup: usePrsForBranch(REPO, "feat", true, "origin"),
+          writes: useWrites(),
+        }),
+        { wrapper: wrapper(client) },
+      );
+      expect(hook.result.current.lookup.data).toHaveLength(1);
+      await act(async () => {
+        await START[write](hook.result.current.writes).catch(() => undefined);
+      });
+      await flush(10);
+      expect(hook.result.current.lookup.data).toBeUndefined();
+      for (const key of others)
+        expect(entryOf(client, key), "unobserved: removed").toBeUndefined();
+      expect(
+        names(client.getQueryData<RepoLabel[]>(LabelsKey(SIBLING))),
+        "another checkout keeps its labels",
+      ).toEqual(["old"]);
+      await act(async () => fail({ kind: "gh", message: "down" }));
+      await flush();
+      expect(client.getQueryState(observed)?.status).toBe("error");
+      expect(hook.result.current.lookup.data).toBeUndefined();
     },
   );
 });

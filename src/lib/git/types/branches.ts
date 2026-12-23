@@ -85,8 +85,9 @@ export interface Branch {
    *  remote, a mirror, a session destination). Absent = unknown. */
   namedPushRefused?: boolean;
   /** The branch was renamed from the differently named branch it still tracks
-   *  on its upstream remote (read from its reflog). Absent reads false. Its one
-   *  reader is the switcher's PR chip; Create PR takes the backend's refusal. */
+   *  on its upstream remote (read from its reflog). Absent reads false. Read by
+   *  the switcher's PR chip and the header's pull request number; Create PR takes
+   *  the backend's refusal. */
   renamedFromUpstream?: boolean;
 }
 

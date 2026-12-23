@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { toast } from "sonner";
 import {
   afterAll,
@@ -12,7 +13,10 @@ import {
   vi,
 } from "vitest";
 import { BranchSwitcher } from "@/features/repository/BranchSwitcher";
-import { openPrsOfHead } from "@/features/repository/branch-open-prs";
+import {
+  openPrsOn,
+  originBranchOf,
+} from "@/features/repository/branch-open-prs";
 import { usePrNotifications } from "@/features/repository/usePrNotifications";
 import {
   type AutomationsConfigV2,
@@ -29,13 +33,16 @@ import {
   gitBranchRewriteStatus,
   gitDefaultBranch,
   gitRemoteBranches,
+  gitRemoteSetUrl,
   gitRemotes,
   gitStashCount,
   gitStatus,
   readRepoBranchRules,
 } from "@/lib/git/api";
-import { repoKeys } from "@/lib/git/queries";
+import { upstreamBranchName } from "@/lib/git/push-tracking";
+import { repoKeys, usePrsForBranch, useSetRemoteUrl } from "@/lib/git/queries";
 import type {
+  Branch,
   BranchHead,
   ForgeStatus,
   PrInfo,
@@ -83,6 +90,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitBranchDivergence: vi.fn(),
   gitBranchRewriteStatus: vi.fn(),
   gitRemotes: vi.fn(),
+  gitRemoteSetUrl: vi.fn(),
   gitRemoteBranches: vi.fn(),
   gitDefaultBranch: vi.fn(),
   gitStashCount: vi.fn(),
@@ -155,10 +163,12 @@ const headOn = (
   upstreamBranch: name,
   pushNameMismatch: false,
   upstreamIsRemoteDefault: null,
-  pushRemote: "origin",
+  pushRemote: name && "origin",
   pushBranch: name,
   ...over,
 });
+/** A bare push with no single destination. */
+const NO_PUSH = { pushRemote: null, pushBranch: null };
 
 /** What the app's status reads for an unpublished branch, and alike for one
  *  whose `branch.<n>.remote` is a bare URL (a checked-out fork request). */
@@ -166,9 +176,49 @@ const UNTRACKED: Partial<BranchHead> = {
   upstream: null,
   upstreamRemote: null,
   upstreamBranch: null,
-  pushRemote: null,
-  pushBranch: null,
+  ...NO_PUSH,
 };
+
+const route = (namedPushRemote: string, namedPushBranch: string) => ({
+  namedPushRemote,
+  namedPushBranch,
+  namedPushRefused: false,
+});
+const REFUSED = {
+  namedPushRemote: null,
+  namedPushBranch: null,
+  namedPushRefused: true,
+};
+const UNREAD = {
+  namedPushRemote: null,
+  namedPushBranch: null,
+  namedPushRefused: false,
+};
+
+/** The branch list's row tracking what `on` tracks, routed as the backend routes
+ *  it with no push remote configured. */
+function rowOf(on: BranchHead, over: Partial<Branch> = {}): Branch {
+  const name = on.name ?? "";
+  const live = on.upstreamGone ? null : on.upstreamRemote;
+  return {
+    name,
+    isCurrent: true,
+    upstream: on.upstream,
+    lastCommitDate: "2026-11-01T10:00:00Z",
+    archived: false,
+    upstreamAhead: 0,
+    upstreamBehind: 0,
+    upstreamGone: on.upstreamGone,
+    upstreamRemote: on.upstreamRemote,
+    upstreamRemoteRef: on.upstreamBranch && `refs/heads/${on.upstreamBranch}`,
+    keepLocal: false,
+    upstreamIsRemoteDefault: live === "origin" && on.upstreamBranch === "main",
+    ...(live === null
+      ? route("origin", name)
+      : route(live, on.upstreamBranch ?? name)),
+    ...over,
+  };
+}
 
 const forge = (over: Partial<ForgeStatus> = {}) =>
   ({
@@ -195,12 +245,15 @@ const worktree = (path: string, isMain: boolean): UserWorktree => ({
 });
 
 let head: BranchHead;
+/** The branch list's answer; null = one row tracking what `head` tracks. */
+let listed: Branch[] | null;
 let status: ForgeStatus;
 const initialUi = useUiStore.getState();
 
 beforeEach(() => {
   vi.clearAllMocks();
   head = headOn("feat");
+  listed = null;
   status = forge();
   automations.data = EMPTY_AUTOMATIONS_V2;
   vi.mocked(loadSettings).mockImplementation(async () =>
@@ -210,7 +263,9 @@ beforeEach(() => {
     branch: head,
     entries: [],
   }));
-  vi.mocked(gitBranches).mockResolvedValue([]);
+  vi.mocked(gitBranches).mockImplementation(
+    async () => listed ?? (head.name === null ? [] : [rowOf(head)]),
+  );
   vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
   vi.mocked(gitRemoteBranches).mockResolvedValue([]);
   vi.mocked(gitDefaultBranch).mockResolvedValue("main");
@@ -232,13 +287,14 @@ afterEach(() => {
   useUiStore.setState(initialUi, true);
 });
 
-function renderSwitcher() {
+function renderSwitcher(extra: ReactNode = null) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   render(
     <QueryClientProvider client={queryClient}>
       <BranchSwitcher repoPath={REPO} />
+      {extra}
     </QueryClientProvider>,
   );
   return queryClient;
@@ -272,6 +328,23 @@ const settledRead = (
     timeout: 5000,
   });
 
+/** Every read the closed switcher makes has answered. */
+const allRead = (client: QueryClient) =>
+  waitFor(() => {
+    expect(client.getQueryState(FORGE_KEY)?.status).toBe("success");
+    expect(client.getQueryState(repoKeys.branches(REPO))?.status).toBe(
+      "success",
+    );
+    expect(client.isFetching()).toBe(0);
+  });
+const checkOut = (client: QueryClient, next: BranchHead) => {
+  head = next;
+  return act(async () => {
+    await client.refetchQueries({ queryKey: repoKeys.status(REPO) });
+    await client.refetchQueries({ queryKey: repoKeys.branches(REPO) });
+  });
+};
+
 /** The plain label: the floored name straight in the button, and no action. */
 async function expectPlain(name: string | RegExp = /^feat$/) {
   const button = await trigger(name);
@@ -301,7 +374,9 @@ describe("the branch button's pull request number", () => {
   it("tells a draft by its words and its own glyph", async () => {
     vi.mocked(forgePrsForBranch).mockResolvedValue([pr(847)]);
     const client = renderSwitcher();
-    const open = (await shownLine()).querySelector("svg")?.innerHTML;
+    const open = (await shownLine()).querySelector("svg");
+    expect(open).not.toBeNull();
+    const openShape = open?.innerHTML;
     act(() => {
       client.setQueryData(prsKey("feat"), [pr(847, { isDraft: true })]);
     });
@@ -314,7 +389,9 @@ describe("the branch button's pull request number", () => {
     expect(await trigger()).toHaveAccessibleName(
       "feat Draft pull request #847",
     );
-    expect(line()?.querySelector("svg")?.innerHTML).not.toBe(open);
+    const draft = line()?.querySelector("svg");
+    expect(draft).toBeInstanceOf(SVGElement);
+    expect(draft?.innerHTML).not.toBe(openShape);
   });
 
   it("reads as a merge request on GitLab", async () => {
@@ -330,7 +407,7 @@ describe("the branch button's pull request number", () => {
   it("draws the first of two and counts the rest, listing both on hover", async () => {
     vi.mocked(forgePrsForBranch).mockResolvedValue([
       pr(847),
-      pr(12, { isDraft: true }),
+      pr(12, { isDraft: true, baseRefName: "release" }),
     ]);
     renderSwitcher();
     const el = await shownLine();
@@ -431,20 +508,39 @@ describe("the plain label", () => {
   });
 });
 
-it("drops the number at once when the branch switches", async () => {
-  vi.mocked(forgePrsForBranch).mockImplementation((_repo, branch) =>
-    branch === "feat"
-      ? Promise.resolve([pr(847)])
-      : new Promise(() => undefined),
-  );
-  const client = renderSwitcher();
-  await shownLine();
-  head = headOn("other");
-  await act(() => client.refetchQueries({ queryKey: repoKeys.status(REPO) }));
-  await waitFor(() =>
-    expect(forgePrsForBranch).toHaveBeenCalledWith(REPO, "other", "origin"),
-  );
-  await expectPlain(/^other$/);
+describe("switching branch", () => {
+  it("drops the number in the commit that shows the new name, before its lookup is asked for", async () => {
+    let atAsk: { name: unknown; line: Element | null } | undefined;
+    vi.mocked(forgePrsForBranch).mockImplementation((_repo, branch) => {
+      if (branch === "feat") return Promise.resolve([pr(847)]);
+      atAsk = {
+        name: document.querySelector<HTMLElement>("[data-text]")?.dataset.text,
+        line: line(),
+      };
+      return new Promise(() => undefined);
+    });
+    const client = renderSwitcher();
+    await shownLine();
+    await checkOut(client, headOn("other"));
+    await waitFor(() => expect(atAsk).toBeDefined());
+    expect(atAsk).toEqual({ name: "other", line: null });
+    expect(forgePrsForBranch).toHaveBeenLastCalledWith(REPO, "other", "origin");
+    await expectPlain(/^other$/);
+  });
+
+  it("drops it with no lookup at all while the list lacks an unpublished branch", async () => {
+    vi.mocked(forgePrsForBranch).mockResolvedValue([pr(847)]);
+    listed = [rowOf(head)];
+    const client = renderSwitcher();
+    await shownLine();
+    await checkOut(client, headOn("other", UNTRACKED));
+    await expectPlain(/^other$/);
+    expect(forgePrsForBranch).toHaveBeenCalledExactlyOnceWith(
+      REPO,
+      "feat",
+      "origin",
+    );
+  });
 });
 
 it("keeps the focused button when the number arrives", async () => {
@@ -463,6 +559,8 @@ it("keeps the focused button when the number arrives", async () => {
   expect(button).toHaveFocus();
 });
 
+// Class pins only: jsdom has no layout, so the heights themselves are checked in
+// the running app.
 describe("the two lines' metrics", () => {
   const parts = async () => {
     const el = await shownLine();
@@ -508,7 +606,10 @@ describe("the two lines' metrics", () => {
 it("the palette action opens the first request in the origin lens", async () => {
   const openPr = vi.fn();
   useUiStore.setState({ openPr });
-  vi.mocked(forgePrsForBranch).mockResolvedValue([pr(847), pr(12)]);
+  vi.mocked(forgePrsForBranch).mockResolvedValue([
+    pr(847),
+    pr(12, { baseRefName: "release" }),
+  ]);
   renderSwitcher();
   await shownLine();
   act(() => {
@@ -521,125 +622,679 @@ it("the palette action opens the first request in the origin lens", async () => 
   expect(setLens).toHaveBeenCalledExactlyOnceWith("origin");
 });
 
-/** `fix`, renamed from `feat` and still tracking origin/feat, whose request is
- *  its own; the one on `fix` is a teammate's. */
-const RENAMED = headOn("fix", {
-  upstream: "origin/feat",
-  upstreamBranch: "feat",
-  pushBranch: null,
-});
-const RENAMED_ROWS = [pr(12, { headRefName: "fix" }), pr(847)];
-
-describe("whose branch it is", () => {
-  const fork = pr(5, { crossRepository: true });
-  const own = pr(847);
-  const shown: [string, BranchHead, PrInfo[]][] = [
-    ["unpublished, only its own request", headOn("feat", UNTRACKED), [own]],
-    ["tracks origin, a fork's request too", headOn("feat"), [fork, own]],
-    [
-      "a renamed copy tracking origin's old name",
-      headOn("feat", { upstream: "origin/old", upstreamBranch: "old" }),
-      [fork, pr(847, { headRefName: "old" })],
-    ],
-    [
-      "a renamed copy, a teammate's request on its new name",
-      RENAMED,
-      RENAMED_ROWS,
-    ],
-    [
-      "tracks origin's same name, pushes to a fork",
-      headOn("feat", { pushRemote: "myfork" }),
-      [own],
-    ],
-    [
-      "tracks upstream's main, pushes to origin",
-      headOn("feat", {
-        upstream: "upstream/main",
-        upstreamRemote: "upstream",
-        upstreamBranch: "main",
-      }),
-      [fork, own],
-    ],
-    [
-      "tracks upstream's same name, pushes to origin",
-      headOn("feat", { upstream: "upstream/feat", upstreamRemote: "upstream" }),
-      [own],
-    ],
-  ];
-  const startedFromMain = headOn("feat", {
-    upstream: "origin/main",
-    upstreamBranch: "main",
-    pushRemote: "myfork",
-  });
-  const hidden: [string, BranchHead, PrInfo[]][] = [
-    ["started from origin's main, pushes to a fork", startedFromMain, [own]],
-    [
-      "started from origin's main, pushes to a fork with its own request",
-      startedFromMain,
-      [fork, own],
-    ],
-    [
-      "tracks something on origin that isn't a branch, beside a fork's request",
-      headOn("feat", { upstreamBranch: null }),
-      [fork, own],
-    ],
-    [
-      "a fork's checkout tracking a URL",
-      headOn("feat", UNTRACKED),
-      [fork, own],
-    ],
-    [
-      "another remote's same-named copy",
-      headOn("feat", {
-        upstream: "alice/feat",
-        upstreamRemote: "alice",
-        pushRemote: "alice",
-      }),
-      [own],
-    ],
-    [
-      "another remote's copy with no push destination",
-      headOn("feat", {
-        upstream: "alice/feat",
-        upstreamRemote: "alice",
-        pushRemote: null,
-        pushBranch: null,
-      }),
-      [own],
-    ],
-  ];
-
-  it.each(shown)("shows the number: %s", async (_, on, rows) => {
-    head = on;
-    vi.mocked(forgePrsForBranch).mockResolvedValue(rows);
-    renderSwitcher();
-    expect(drawn(await shownLine())).toBe("#847");
-    expect(openPrsOfHead(rows, on)).toEqual(
-      rows.filter((row) => row.number === 847),
-    );
-  });
-
-  it.each(hidden)("shows nothing: %s", async (_, on, rows) => {
-    head = on;
-    vi.mocked(forgePrsForBranch).mockResolvedValue(rows);
-    const client = renderSwitcher();
-    await settledRead(client, prsKey("feat"));
-    await expectPlain();
-    expect(openPrsOfHead(rows, on)).toEqual([]);
-  });
-});
-
-it("the palette action opens a renamed copy's own request", async () => {
+it("the palette action opens the request shown now, not the first one it saw", async () => {
   const openPr = vi.fn();
   useUiStore.setState({ openPr });
-  head = RENAMED;
-  vi.mocked(forgePrsForBranch).mockResolvedValue(RENAMED_ROWS);
-  renderSwitcher();
+  vi.mocked(forgePrsForBranch).mockImplementation(async (_repo, branch) => [
+    branch === "feat" ? pr(847) : pr(12, { headRefName: "other" }),
+  ]);
+  const client = renderSwitcher();
   await shownLine();
   act(() => {
     expect(dispatchAction(ACTION)).toBe(true);
   });
-  expect(openPr.mock.calls[0][0]).toMatchObject({ kind: "remote", ref: "847" });
+  await checkOut(client, headOn("other"));
+  await waitFor(() => expect(drawn(line() as HTMLElement)).toBe("#12"));
+  act(() => {
+    expect(dispatchAction(ACTION)).toBe(true);
+  });
+  expect(openPr.mock.calls.map(([target]) => target.ref)).toEqual([
+    "847",
+    "12",
+  ]);
+});
+
+interface Row {
+  on: BranchHead;
+  /** The list's row; null = not listed, absent = `rowOf(on)`. */
+  row?: Branch | null;
+  /** The branch looked up on origin; null = no lookup at all. */
+  asked: string | null;
+  /** origin's open requests; a lookup answers those with the asked head. */
+  open: PrInfo[];
+  /** The lookup answers all of `open`, whatever was asked. */
+  unfiltered?: true;
+}
+
+describe("whose request it is", () => {
+  const fork = pr(5, { crossRepository: true });
+  const own = pr(847);
+  const onFeature = pr(847, { headRefName: "feature" });
+  const onFix = pr(847, { headRefName: "fix" });
+  const onMain = pr(3, { headRefName: "main", baseRefName: "release" });
+  const onDevelop = pr(9, { headRefName: "develop" });
+
+  const unpublished = headOn("feat", UNTRACKED);
+  const renamed = headOn("fix", {
+    upstream: "origin/feat",
+    upstreamBranch: "feat",
+    pushNameMismatch: true,
+    upstreamIsRemoteDefault: false,
+    ...NO_PUSH,
+  });
+  const fromMain = headOn("feat", {
+    upstream: "origin/main",
+    upstreamBranch: "main",
+    pushNameMismatch: true,
+    upstreamIsRemoteDefault: true,
+    ...NO_PUSH,
+  });
+  const toFork = { pushRemote: "myfork", pushBranch: "feat" };
+  // The status reads no remote for a local upstream; the list's row says `.`.
+  const onLocal = headOn("feat", {
+    ...UNTRACKED,
+    upstream: "base",
+  });
+  const localRow = (over: Partial<Branch>) =>
+    rowOf(onLocal, {
+      upstreamRemote: ".",
+      upstreamRemoteRef: "refs/heads/base",
+      ...over,
+    });
+  const notABranch = headOn("feat", {
+    upstream: "origin/pr/5",
+    upstreamBranch: null,
+    ...NO_PUSH,
+  });
+  const renamedOffUpstream = headOn("fix", {
+    upstream: "upstream/old",
+    upstreamRemote: "upstream",
+    upstreamBranch: "old",
+    ...NO_PUSH,
+  });
+  const goneOther = headOn("fix", {
+    upstream: "origin/feat",
+    upstreamBranch: "feat",
+    upstreamGone: true,
+    pushBranch: "feat",
+  });
+
+  const shown: [string, Row][] = [
+    ["published same name", { on: headOn("feat"), asked: "feat", open: [own] }],
+    [
+      "published same name beside a fork's same-named request",
+      { on: headOn("feat"), asked: "feat", open: [fork, own] },
+    ],
+    [
+      "unpublished, routed to origin",
+      { on: unpublished, asked: "feat", open: [own] },
+    ],
+    [
+      "gone upstream, routed to origin",
+      {
+        on: headOn("feat", { upstreamGone: true }),
+        asked: "feat",
+        open: [own],
+      },
+    ],
+    [
+      "gone upstream of another name: the publish route, not the bare push",
+      {
+        on: goneOther,
+        asked: "fix",
+        open: [onFix, pr(12)],
+      },
+    ],
+    [
+      "a renamed copy tracking its old name",
+      {
+        on: renamed,
+        row: rowOf(renamed, { renamedFromUpstream: true }),
+        asked: "feat",
+        open: [own, pr(12, { headRefName: "fix" })],
+      },
+    ],
+    [
+      "a renamed copy tracking its old name on another remote, routed to origin",
+      {
+        on: renamedOffUpstream,
+        row: rowOf(renamedOffUpstream, {
+          renamedFromUpstream: true,
+          ...route("origin", "fix"),
+        }),
+        asked: "fix",
+        open: [onFix, pr(12, { headRefName: "old" })],
+      },
+    ],
+    [
+      "a differently named upstream the bare push updates",
+      {
+        on: headOn("review", {
+          upstream: "origin/feature",
+          upstreamBranch: "feature",
+          pushBranch: "feature",
+        }),
+        asked: "feature",
+        open: [onFeature, pr(12, { headRefName: "review" })],
+      },
+    ],
+    [
+      "local upstream, pushed to origin, beside a fork's same-named request",
+      {
+        on: headOn("feat", {
+          ...UNTRACKED,
+          upstream: "base",
+          pushRemote: "origin",
+          pushBranch: "feat",
+        }),
+        row: localRow(route("origin", "feat")),
+        asked: "feat",
+        open: [fork, own],
+      },
+    ],
+    [
+      "local upstream, no destination, a refused route",
+      { on: onLocal, row: localRow(REFUSED), asked: "feat", open: [own] },
+    ],
+    [
+      "local upstream, no destination, routed to origin",
+      {
+        on: onLocal,
+        row: localRow(route("origin", "feat")),
+        asked: "feat",
+        open: [own],
+      },
+    ],
+    [
+      "started from origin's main, no destination",
+      { on: fromMain, asked: "feat", open: [onMain, own] },
+    ],
+    [
+      "tracks upstream's main, pushes to origin",
+      {
+        on: headOn("feat", {
+          upstream: "upstream/main",
+          upstreamRemote: "upstream",
+          upstreamBranch: "main",
+        }),
+        row: rowOf(
+          headOn("feat", {
+            upstream: "upstream/main",
+            upstreamRemote: "upstream",
+            upstreamBranch: "main",
+          }),
+          route("origin", "feat"),
+        ),
+        asked: "feat",
+        open: [onMain, own],
+      },
+    ],
+    [
+      "same-name upstream, a bare push that pushes nothing",
+      { on: headOn("feat", NO_PUSH), asked: "feat", open: [own] },
+    ],
+  ];
+
+  const offBranch = headOn("feat", {
+    upstream: "myfork/pr/5",
+    upstreamRemote: "myfork",
+    upstreamBranch: null,
+    ...NO_PUSH,
+  });
+  const none: [string, Row][] = [
+    [
+      "gone upstream of another name, not in the list",
+      { on: goneOther, row: null, asked: null, open: [onFix, pr(12)] },
+    ],
+    [
+      "gone upstream of another name, unread routing",
+      {
+        on: goneOther,
+        row: rowOf(goneOther, UNREAD),
+        asked: null,
+        open: [onFix, pr(12)],
+      },
+    ],
+    [
+      "gone upstream of another name, the lagging row still reads it as live",
+      {
+        on: goneOther,
+        row: rowOf({ ...goneOther, upstreamGone: false }),
+        asked: null,
+        open: [onFix, pr(12)],
+      },
+    ],
+    [
+      "gone upstream, routed to origin beside a fork's same-named request",
+      {
+        on: headOn("feat", { upstreamGone: true }),
+        asked: "feat",
+        open: [fork, own],
+      },
+    ],
+    [
+      "an upstream on another remote that isn't a branch, routed to origin",
+      {
+        on: offBranch,
+        row: rowOf(offBranch, {
+          upstreamRemoteRef: "refs/pull/5/head",
+          ...route("origin", "feat"),
+        }),
+        asked: null,
+        open: [own],
+      },
+    ],
+    [
+      "tracked with no destination while the lagging row tracks origin's develop",
+      {
+        on: fromMain,
+        row: rowOf(
+          headOn("feat", {
+            upstream: "origin/develop",
+            upstreamBranch: "develop",
+          }),
+        ),
+        asked: null,
+        open: [own, onMain, onDevelop],
+      },
+    ],
+    [
+      "tracks origin's same name, pushes to another remote",
+      {
+        on: headOn("feat", toFork),
+        row: rowOf(headOn("feat"), route("myfork", "feat")),
+        asked: null,
+        open: [own],
+      },
+    ],
+    [
+      "tracks origin's main, pushes to another remote",
+      {
+        on: {
+          ...fromMain,
+          pushNameMismatch: false,
+          upstreamIsRemoteDefault: null,
+          ...toFork,
+        },
+        row: rowOf(fromMain, route("myfork", "feat")),
+        asked: null,
+        open: [own, onMain],
+      },
+    ],
+    [
+      "a renamed copy the bare push creates under its new name",
+      {
+        on: {
+          ...renamed,
+          pushNameMismatch: false,
+          upstreamIsRemoteDefault: null,
+          pushRemote: "origin",
+          pushBranch: "fix",
+        },
+        row: rowOf(renamed, { renamedFromUpstream: true }),
+        asked: "fix",
+        open: [own],
+      },
+    ],
+    [
+      "unpublished, a refused route",
+      {
+        on: unpublished,
+        row: rowOf(unpublished, REFUSED),
+        asked: null,
+        open: [own],
+      },
+    ],
+    [
+      "unpublished, routed to origin beside a fork's same-named request",
+      { on: unpublished, asked: "feat", open: [fork, own] },
+    ],
+    [
+      "unpublished, routed to another remote",
+      {
+        on: unpublished,
+        row: rowOf(unpublished, route("myfork", "feat")),
+        asked: null,
+        open: [own],
+      },
+    ],
+    [
+      "tracks another remote with no destination",
+      {
+        on: headOn("feat", {
+          upstream: "alice/feat",
+          upstreamRemote: "alice",
+          ...NO_PUSH,
+        }),
+        asked: null,
+        open: [own],
+      },
+    ],
+    [
+      "unpublished, unread routing",
+      {
+        on: unpublished,
+        row: rowOf(unpublished, UNREAD),
+        asked: null,
+        open: [own],
+      },
+    ],
+    [
+      "tracked with no destination, unread routing",
+      { on: fromMain, row: rowOf(fromMain, UNREAD), asked: null, open: [own] },
+    ],
+    [
+      "unpublished, not in the list",
+      { on: unpublished, row: null, asked: null, open: [own] },
+    ],
+    [
+      "tracked with no destination, not in the list",
+      { on: fromMain, row: null, asked: null, open: [own] },
+    ],
+    [
+      "local upstream, a refused route, beside a fork's same-named request",
+      {
+        on: onLocal,
+        row: localRow(REFUSED),
+        asked: "feat",
+        open: [fork, own],
+      },
+    ],
+    [
+      "local upstream, routed to another remote",
+      {
+        on: onLocal,
+        row: localRow(route("myfork", "feat")),
+        asked: null,
+        open: [own],
+      },
+    ],
+    [
+      "local upstream, unread routing",
+      { on: onLocal, row: localRow(UNREAD), asked: null, open: [own] },
+    ],
+    [
+      "an upstream that isn't a branch, beside an own request",
+      {
+        on: notABranch,
+        row: rowOf(notABranch, { upstreamRemoteRef: "refs/pull/5/head" }),
+        asked: null,
+        open: [own],
+      },
+    ],
+    [
+      "a request the lookup returned under another head name",
+      {
+        on: headOn("feat"),
+        asked: "feat",
+        open: [onFix],
+        unfiltered: true,
+      },
+    ],
+    [
+      "untracked while the lagging row still tracks origin's develop",
+      {
+        on: unpublished,
+        row: rowOf(
+          headOn("feat", {
+            upstream: "origin/develop",
+            upstreamBranch: "develop",
+          }),
+        ),
+        asked: null,
+        open: [own, onDevelop],
+      },
+    ],
+    [
+      "tracks origin's develop while the lagging row still says renamed from feat",
+      {
+        on: {
+          ...renamed,
+          upstream: "origin/develop",
+          upstreamBranch: "develop",
+        },
+        row: rowOf(renamed, { renamedFromUpstream: true }),
+        asked: null,
+        open: [own, onDevelop, pr(12, { headRefName: "fix" })],
+      },
+    ],
+  ];
+
+  const rowFor = ({ on, row }: Row) =>
+    row === undefined ? rowOf(on) : (row ?? undefined);
+  /** The backend adds the requests of the origin branch a copy was renamed from. */
+  function answer(row: Row, branch: string) {
+    if (row.unfiltered) return row.open;
+    const inList = rowFor(row);
+    const old =
+      inList?.renamedFromUpstream &&
+      inList.upstreamRemote === "origin" &&
+      branch === inList.name
+        ? row.on.upstreamBranch
+        : null;
+    return row.open.filter(
+      (p) => p.headRefName === branch || p.headRefName === old,
+    );
+  }
+  function stage(row: Row) {
+    head = row.on;
+    const inList = rowFor(row);
+    listed = inList ? [inList] : [];
+    vi.mocked(forgePrsForBranch).mockImplementation(async (_repo, branch) =>
+      answer(row, branch),
+    );
+  }
+  const lookups = (asked: string | null) =>
+    asked === null ? [] : [[REPO, asked, "origin"]];
+
+  it.each(shown)("shows the number: %s", async (_, row) => {
+    stage(row);
+    const client = renderSwitcher();
+    await allRead(client);
+    expect(vi.mocked(forgePrsForBranch).mock.calls).toEqual(lookups(row.asked));
+    expect(drawn(await shownLine())).toBe("#847");
+  });
+
+  it.each(none)("shows nothing: %s", async (_, row) => {
+    stage(row);
+    const client = renderSwitcher();
+    await allRead(client);
+    expect(vi.mocked(forgePrsForBranch).mock.calls).toEqual(lookups(row.asked));
+    await expectPlain(new RegExp(`^${row.on.name}$`));
+  });
+
+  it.each([...shown, ...none])("resolves %s", (_, row) => {
+    const branch = originBranchOf(row.on, rowFor(row));
+    expect(branch).toBe(row.asked);
+    if (branch === null) return;
+    const wanted = shown.some(([, r]) => r === row) ? [847] : [];
+    expect(
+      openPrsOn(answer(row, branch), branch, row.on).map((p) => p.number),
+    ).toEqual(wanted);
+  });
+});
+
+it("over every combination, the branch looked up is one a live bare push or a matching row's route names on origin, or the branch's own name in the two guesses", () => {
+  type To = { remote: string; branch: string };
+  type Tracking = Pick<
+    Branch,
+    "upstream" | "upstreamRemote" | "upstreamRemoteRef" | "upstreamGone"
+  >;
+  const REMOTES = ["origin", "myfork"];
+  const NAMES = ["feat", "other"];
+  const DESTS: To[] = REMOTES.flatMap((remote) =>
+    NAMES.map((branch) => ({ remote, branch })),
+  );
+  const tracks = (
+    remote: string,
+    upstream: string,
+    ref: string,
+    gone: boolean,
+  ): Tracking => ({
+    upstream,
+    upstreamRemote: remote,
+    upstreamRemoteRef: ref,
+    upstreamGone: gone,
+  });
+  const TRACKINGS: Tracking[] = [
+    {
+      upstream: null,
+      upstreamRemote: null,
+      upstreamRemoteRef: null,
+      upstreamGone: false,
+    },
+    ...[false, true].flatMap((gone) => [
+      ...DESTS.map((d) =>
+        tracks(
+          d.remote,
+          `${d.remote}/${d.branch}`,
+          `refs/heads/${d.branch}`,
+          gone,
+        ),
+      ),
+      tracks(".", "base", "refs/heads/base", gone),
+      ...REMOTES.map((r) => tracks(r, `${r}/pr/5`, "refs/pull/5/head", gone)),
+    ]),
+  ];
+  const LAGGING = tracks("origin", "origin/third", "refs/heads/third", false);
+  /** What the backend can send beside `t`: a named push follows a live upstream
+   *  on its own remote, and goes to the branch's own name anywhere else. */
+  const routesFor = (
+    t: Tracking,
+  ): { to: To | null; fields: Partial<Branch> }[] => [
+    ...REMOTES.map((remote) => {
+      const followed =
+        !t.upstreamGone && t.upstreamRemote === remote
+          ? upstreamBranchName(t.upstreamRemoteRef)
+          : null;
+      const to = { remote, branch: followed ?? "feat" };
+      return { to, fields: route(to.remote, to.branch) };
+    }),
+    { to: null, fields: REFUSED },
+    { to: null, fields: UNREAD },
+  ];
+  const rows = [
+    ...NAMES.flatMap((headRefName, i) => [
+      pr(10 * i + 1, { headRefName }),
+      pr(10 * i + 2, { headRefName, crossRepository: true }),
+    ]),
+    pr(30, { headRefName: "third" }),
+  ];
+
+  let combinations = 0;
+  let answered = 0;
+  const wrong: unknown[] = [];
+  const check = (
+    on: BranchHead,
+    row: Branch | undefined,
+    destination: To | null,
+    /** `row` tracks what `on` does; its route is `named` then. */
+    matching: boolean,
+    named: To | null,
+  ) => {
+    combinations++;
+    const got = originBranchOf(on, row);
+    const live = on.upstream !== null && !on.upstreamGone;
+    const bare = live ? destination : null;
+    const lands = bare ?? named;
+    const known = [bare, named].some(
+      (to) => to?.remote === "origin" && to.branch === got,
+    );
+    const routedToOrigin = named?.remote === "origin";
+    const guess =
+      got === on.name &&
+      matching &&
+      live &&
+      bare === null &&
+      (row?.upstreamRemote === "."
+        ? row.namedPushRefused === true || routedToOrigin
+        : on.upstreamBranch !== null &&
+          on.upstreamBranch !== on.name &&
+          !row?.renamedFromUpstream &&
+          routedToOrigin);
+    if (got !== null) {
+      answered++;
+      if (
+        on.name === null ||
+        !(known || guess) ||
+        (lands !== null && lands.remote !== "origin")
+      )
+        wrong.push({ got, on, row });
+    }
+    for (const branch of NAMES)
+      for (const p of openPrsOn(rows, branch, on))
+        if (p.crossRepository || p.headRefName !== branch)
+          wrong.push({ drew: p, branch, on });
+  };
+
+  const overRows = (
+    on: BranchHead,
+    destination: To | null,
+    listings: Tracking[],
+    tracking: Tracking | null,
+  ) => {
+    check(on, undefined, destination, false, null);
+    for (const listedAs of listings)
+      for (const { to, fields } of routesFor(listedAs))
+        for (const renamedFromUpstream of [false, true]) {
+          const matching = listedAs === tracking;
+          check(
+            on,
+            rowOf(headOn("feat"), {
+              ...listedAs,
+              ...fields,
+              renamedFromUpstream,
+            }),
+            destination,
+            matching,
+            matching ? to : null,
+          );
+        }
+  };
+  for (const tracking of TRACKINGS)
+    for (const destination of [null, ...DESTS]) {
+      const local = tracking.upstreamRemote === ".";
+      const on = headOn("feat", {
+        upstream: tracking.upstream,
+        upstreamGone: tracking.upstreamGone,
+        upstreamRemote: local ? null : tracking.upstreamRemote,
+        upstreamBranch: local
+          ? null
+          : upstreamBranchName(tracking.upstreamRemoteRef),
+        pushRemote: destination?.remote ?? null,
+        pushBranch: destination?.branch ?? null,
+      });
+      overRows(on, destination, [tracking, LAGGING], tracking);
+    }
+  overRows(headOn(null), null, TRACKINGS, null);
+  expect(wrong).toEqual([]);
+  // 15 trackings x 5 destinations x (no row + 2 x 4 x 2 rows), then a detached
+  // head x (no row + 15 x 4 x 2 rows).
+  expect(combinations).toBe(1396);
+  expect(answered).toBeGreaterThan(0);
+});
+
+it("a branch with a push destination doesn't wait for the branch list", async () => {
+  vi.mocked(gitBranches).mockReturnValue(new Promise(() => undefined));
+  vi.mocked(forgePrsForBranch).mockResolvedValue([pr(847)]);
+  const client = renderSwitcher();
+  expect(drawn(await shownLine())).toBe("#847");
+  expect(client.getQueryData(repoKeys.branches(REPO))).toBeUndefined();
+});
+
+it("an origin change drops the old origin's number at once, and a failed read brings none back", async () => {
+  let fail: (e: unknown) => void = () => undefined;
+  vi.mocked(gitRemoteSetUrl).mockResolvedValue(undefined as never);
+  vi.mocked(forgePrsForBranch)
+    .mockResolvedValueOnce([pr(847)])
+    .mockReturnValue(
+      new Promise((_, reject) => {
+        fail = reject;
+      }),
+    );
+  let setUrl: ReturnType<typeof useSetRemoteUrl> | undefined;
+  function Writer() {
+    setUrl = useSetRemoteUrl(REPO);
+    return null;
+  }
+  const client = renderSwitcher(<Writer />);
+  await shownLine();
+  await act(() => setUrl?.mutateAsync({ name: "origin", url: "u" }));
+  expect(line()).toBeNull();
+  await waitFor(() => expect(forgePrsForBranch).toHaveBeenCalledTimes(2));
+  await act(async () => fail({ kind: "gh", message: "down" }));
+  await settledRead(client, prsKey("feat"), "error");
+  await expectPlain();
 });
 
 it("another repository's same-named branch never shows the first one's number", async () => {
@@ -698,13 +1353,14 @@ describe("the background pull request poll", () => {
     usePrNotifications(REPO);
     return <BranchSwitcher repoPath={REPO} />;
   }
-  const mount = () => {
+  const mount = (extra: ReactNode = null) => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
     render(
       <QueryClientProvider client={client}>
         <Watched />
+        {extra}
       </QueryClientProvider>,
     );
     return client;
@@ -718,15 +1374,18 @@ describe("the background pull request poll", () => {
     await settledRead(client, POLL_KEY);
     return client;
   }
-  /** The forge moves on and the next poll sees it. */
+  /** The forge moves on and the next poll sees it; null rows leave the lookup's
+   *  answers to the test. */
   async function nextPoll(
     client: QueryClient,
-    rows: PrInfo[],
+    rows: PrInfo[] | null,
     poll: PrPollInfo[],
   ) {
-    vi.mocked(forgePrsForBranch).mockResolvedValue(rows);
+    if (rows) vi.mocked(forgePrsForBranch).mockResolvedValue(rows);
     vi.mocked(forgePrPoll).mockResolvedValue(poll);
     await act(() => client.refetchQueries({ queryKey: POLL_KEY }));
+    // react-query notifies on a timer, so the poll's effect runs after the read.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
   }
 
   it("takes the number away once it sees the merge", async () => {
@@ -782,17 +1441,115 @@ describe("the background pull request poll", () => {
     );
   });
 
-  it("re-reads nothing on the priming poll, or when only checks moved", async () => {
+  it.each<[string, Partial<PrPollInfo>]>([
+    ["checks", { checksState: "SUCCESS" }],
+    ["the comment count", { commentCount: 3 }],
+  ])(
+    "re-reads nothing on the priming poll, or when only %s moved",
+    async (_, moved) => {
+      const client = await primed([pr(847)], [polled(847)]);
+      await shownLine();
+      expect(forgePrsForBranch).toHaveBeenCalledTimes(1);
+      await nextPoll(client, [pr(847)], [polled(847, moved)]);
+      expect(client.getQueryState(prsKey("feat"))?.isInvalidated).toBe(false);
+      expect(forgePrsForBranch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  /** Another by-branch lookup in the same repository, kept observed. */
+  function Lookup({ branch }: { branch: string }) {
+    usePrsForBranch(REPO, branch, true, "origin");
+    return null;
+  }
+  const asks = (branch: string) =>
+    vi.mocked(forgePrsForBranch).mock.calls.filter(([, b]) => b === branch)
+      .length;
+  /** `feat`'s lookup and `other`'s, both answered from `rows` and observed. */
+  async function primedBoth(
+    rows: Record<string, PrInfo[]>,
+    poll: PrPollInfo[],
+  ) {
+    vi.mocked(forgePrsForBranch).mockImplementation(
+      async (_repo, branch) => rows[branch] ?? [],
+    );
+    vi.mocked(forgePrPoll).mockResolvedValue(poll);
+    const client = mount(<Lookup branch="other" />);
+    for (const key of [prsKey("feat"), prsKey("other"), POLL_KEY])
+      await settledRead(client, key);
+    expect([asks("feat"), asks("other")]).toEqual([1, 1]);
+    return client;
+  }
+
+  it("re-reads only the lookup of the branch whose request changed", async () => {
+    const other = { headRefName: "other" };
+    const client = await primedBoth({ feat: [pr(847)] }, [
+      polled(847),
+      polled(12, other),
+    ]);
+    await nextPoll(client, null, [
+      polled(847),
+      polled(12, { ...other, state: "MERGED" }),
+    ]);
+    expect([asks("feat"), asks("other")]).toEqual([1, 2]);
+  });
+
+  it("re-reads every lookup when the changed request's head has no name", async () => {
+    const client = await primedBoth({ feat: [pr(847)] }, [
+      polled(12, { headRefName: "" }),
+    ]);
+    await nextPoll(client, null, [
+      polled(12, { headRefName: "", state: "MERGED" }),
+    ]);
+    expect([asks("feat"), asks("other")]).toEqual([2, 2]);
+  });
+
+  it("re-reads the old name's lookup when a request's head was renamed on the forge", async () => {
     const client = await primed([pr(847)], [polled(847)]);
     await shownLine();
-    expect(forgePrsForBranch).toHaveBeenCalledTimes(1);
-    await nextPoll(
-      client,
-      [pr(847)],
-      [polled(847, { checksState: "SUCCESS", commentCount: 3 })],
+    await nextPoll(client, [], [polled(847, { headRefName: "moved" })]);
+    expect(asks("feat")).toBe(2);
+    await waitFor(() => expect(line()).toBeNull());
+  });
+
+  it("re-reads a lookup under another name that holds the changed request", async () => {
+    const old = { headRefName: "old" };
+    const client = await primedBoth({ feat: [pr(847)], other: [pr(12, old)] }, [
+      polled(847),
+      polled(12, old),
+    ]);
+    await nextPoll(client, null, [
+      polled(847),
+      polled(12, { ...old, title: "Renamed" }),
+    ]);
+    expect([asks("feat"), asks("other")]).toEqual([1, 2]);
+  });
+
+  it("a merge seen while the first lookup is pending never lands its older answer, for a caller awaiting it too", async () => {
+    const answers: ((rows: PrInfo[]) => void)[] = [];
+    vi.mocked(forgePrsForBranch).mockImplementation(
+      () => new Promise((resolve) => answers.push(resolve)),
     );
-    expect(client.getQueryState(prsKey("feat"))?.isInvalidated).toBe(false);
+    vi.mocked(forgePrPoll).mockResolvedValue([polled(847)]);
+    let lookup: ReturnType<typeof usePrsForBranch> | undefined;
+    function Caller() {
+      lookup = usePrsForBranch(REPO, "feat", true, "origin");
+      return null;
+    }
+    const client = mount(<Caller />);
+    await waitFor(() => expect(forgePrsForBranch).toHaveBeenCalledTimes(1));
+    await settledRead(client, POLL_KEY);
+    const awaited = lookup?.refetch({ cancelRefetch: false });
     expect(forgePrsForBranch).toHaveBeenCalledTimes(1);
+    await nextPoll(client, null, [polled(847, { state: "MERGED" })]);
+    // The older answer first, then the replacement's, each on its own turn: a
+    // caller let go early reads no rows at all.
+    await act(async () => answers[0]([pr(847)]));
+    await expectPlain();
+    await act(async () => answers[1]?.([]));
+    expect((await awaited)?.data).toEqual([]);
+    expect(client.getQueryData(prsKey("feat"))).toEqual([]);
+    expect(forgePrsForBranch).toHaveBeenCalledTimes(2);
+    await expectPlain();
   });
 
   const silent = async () => {

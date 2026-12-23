@@ -51,6 +51,7 @@ import {
   type ForgeImplemented,
   type ForgeStatus,
   type PrDetails,
+  type PrInfo,
   prDiffTarget,
 } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
@@ -634,6 +635,29 @@ it("the list's Refresh re-reads the branch lookup", async () => {
   fireEvent.click(refresh);
   await waitFor(() => expect(forgePrsForBranch).toHaveBeenCalledTimes(2));
   expect(forgePrsForBranch).toHaveBeenLastCalledWith(REPO, "feat", "origin");
+});
+
+it("the list's Refresh replaces a branch lookup still on its first read, whose older answer never lands", async () => {
+  const lookupKey = ["repo", REPO, "prs", "origin", "feat"];
+  let answerFirst: (rows: PrInfo[]) => void = () => undefined;
+  vi.mocked(forgePrsForBranch).mockReturnValueOnce(
+    new Promise((resolve) => {
+      answerFirst = resolve;
+    }),
+  );
+  const { client, refresh } = await mountPanel({
+    selected: null,
+    extra: <BranchLookup />,
+  });
+  expect(forgePrsForBranch).toHaveBeenCalledTimes(1);
+  fireEvent.click(refresh);
+  await listRefreshed();
+  await sleep(30);
+  await act(async () =>
+    answerFirst([{ ...(listRow(847) as PrInfo), headRefName: "feat" }]),
+  );
+  expect(client.getQueryData(lookupKey)).toEqual([]);
+  expect(forgePrsForBranch).toHaveBeenCalledTimes(2);
 });
 
 describe("the list's Refresh re-reads the open pull request", () => {

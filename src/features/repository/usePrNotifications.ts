@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useEffectEvent, useRef } from "react";
 import { useAutomations } from "@/lib/automations/queries";
 import { maybeCatchUpMissedOpen, maybeFireSync } from "@/lib/automations/sync";
@@ -9,7 +9,7 @@ import {
   useForgeStatus,
   useRepoIdentity,
 } from "@/lib/git/queries";
-import type { PrPollInfo } from "@/lib/git/types";
+import type { PrInfo, PrPollInfo } from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
 import {
   anyChannelOn,
@@ -134,26 +134,48 @@ export function usePrNotifications(repoPath: string): {
     prev.current = snapshot;
     unconfirmedStreaks.current = streaks;
 
-    // The branch lookup behind the header's pull request number re-reads when a
-    // request it could draw changed. One new to the snapshot counts in any state:
-    // GitHub's poll holds only the most recently updated requests, so a merge can
-    // bring back one the last poll didn't hold. Ahead of every notification gate,
-    // since the number must hold whatever the user is notified about.
-    if (
-      before &&
-      [...snapshot.values()].some((pr) => {
+    // Re-read the branch lookups a changed request is in (the header's pull request
+    // number reads one), and no others. One new to the snapshot counts in any
+    // state: GitHub's poll holds only the most recently updated requests, so a merge
+    // can bring back one the last poll didn't hold. Ahead of every notification
+    // gate, since the number must hold whatever the user is notified about.
+    if (before) {
+      const heads = new Set<string>();
+      const numbers = new Set<number>();
+      for (const pr of snapshot.values()) {
         const old = before.get(pr.number);
-        return (
+        if (
           !old ||
           old.state !== pr.state ||
           old.isDraft !== pr.isDraft ||
-          old.title !== pr.title
-        );
-      })
-    )
-      void queryClient.invalidateQueries({
-        queryKey: ["repo", repoPath, "prs", "origin"],
-      });
+          old.title !== pr.title ||
+          old.headRefName !== pr.headRefName
+        ) {
+          heads.add(pr.headRefName);
+          numbers.add(pr.number);
+        }
+      }
+      if (numbers.size > 0) {
+        const lookups = {
+          queryKey: ["repo", repoPath, "prs", "origin"],
+          // By name, or by a cached row: a renamed copy's lookup holds its old
+          // name's requests. A head the provider can't name may be on any branch.
+          predicate: (q: Query) =>
+            heads.has("") ||
+            heads.has(q.queryKey[4] as string) ||
+            ((q.state.data as PrInfo[] | undefined)?.some((pr) =>
+              numbers.has(pr.number),
+            ) ??
+              false),
+        };
+        // Cancel first: an invalidate joins a read that has no data yet, whose
+        // older answer would then land as fresh. Silent and in one tick, so a
+        // caller awaiting that read (Create PR's duplicate check) gets the
+        // replacement's rows while something enabled observes the key.
+        void queryClient.cancelQueries(lookups, { silent: true });
+        void queryClient.invalidateQueries(lookups);
+      }
+    }
 
     // pr-sync: auto re-review open remote PRs whose head advanced — covers PRs whose
     // head branch isn't local (forks / pushed elsewhere). Gated on hasPrSync so
