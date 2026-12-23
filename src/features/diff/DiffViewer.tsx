@@ -104,6 +104,7 @@ import {
   shortenLongLines,
   stagingContentMaxLines,
 } from "./cap-diff";
+import { DiffErrorBoundary } from "./DiffErrorBoundary";
 import { DiffLanguagePicker } from "./DiffLanguagePicker";
 import { DiffPlaceholder } from "./DiffPlaceholder";
 import {
@@ -1638,7 +1639,19 @@ function WorkingTreeDiff({
             />
           </div>
         ) : (
-          <>
+          // Never keyed on the layout: a switch would remount a crashed view
+          // and hide the crash. The hint sits inside, since the fallback has no
+          // line numbers and fills the pane's height.
+          <DiffErrorBoundary
+            resetKey={`${file.staged} ${file.path} ${shownView.text.length}`}
+            landing={focusSink}
+            // The toolbar, its hotkeys and the confirm outlive the rows, so
+            // nothing may be left for them to write that the pane can't show.
+            onError={() => {
+              clearSelection();
+              setDiscard(null);
+            }}
+          >
             {/* The drag-the-line-numbers hint is about the staging gutter, so
                 it stays out of Preview, which has no line numbers at all. */}
             {!whitespaceOff && (settings.data?.showLineStageHint ?? true) && (
@@ -1688,7 +1701,7 @@ function WorkingTreeDiff({
               showFull={showFull}
               onShowFull={() => setShowFull(true)}
             />
-          </>
+          </DiffErrorBoundary>
         )}
       </div>
 

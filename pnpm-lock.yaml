@@ -6,6 +6,7 @@ settings:
 
 patchedDependencies:
   '@git-diff-view/core@0.1.7': 75ef62db50aa8a15e3b2a9171bf9b4af13c9676f39197307ddee5e5fc5e00b3c
+  '@git-diff-view/react@0.1.7': f655c7530f625fe580cb5c26598d1c118ecf91df57ce41b708025bd4323a2ed9
 
 importers:
 
@@ -34,7 +35,7 @@ importers:
         version: 0.1.7(patch_hash=75ef62db50aa8a15e3b2a9171bf9b4af13c9676f39197307ddee5e5fc5e00b3c)
       '@git-diff-view/react':
         specifier: ^0.1.7
-        version: 0.1.7(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        version: 0.1.7(patch_hash=f655c7530f625fe580cb5c26598d1c118ecf91df57ce41b708025bd4323a2ed9)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@openrouter/ai-sdk-provider':
         specifier: ^2.10.0
         version: 2.10.0(ai@6.0.348(zod@4.6.7))(zod@4.6.7)
@@ -5935,7 +5936,7 @@ snapshots:
       highlight.js: 11.12.0
       lowlight: 3.3.0
 
-  '@git-diff-view/react@0.1.7(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@git-diff-view/react@0.1.7(patch_hash=f655c7530f625fe580cb5c26598d1c118ecf91df57ce41b708025bd4323a2ed9)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@git-diff-view/core': 0.1.7(patch_hash=75ef62db50aa8a15e3b2a9171bf9b4af13c9676f39197307ddee5e5fc5e00b3c)
       '@types/hast': 3.0.5

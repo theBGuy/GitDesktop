@@ -586,8 +586,8 @@ export function GitDiffView({
    *  when it's too narrow for split. Omitted = follow the preference. */
   forceUnified?: boolean;
   /** Where focus lands when Show full diff takes its own button away and the
-   *  diff's own group isn't mounted to take it (the host's path-row controls).
-   *  Omitted = a sink rendered beside the diff. */
+   *  diff's own group isn't mounted to take it (the host's path-row controls),
+   *  and when a crash or its Try again does. Omitted = a sink beside the diff. */
   revealLanding?: { readonly current: HTMLElement | null };
   /** The host's scroller, whose top visible line a split/unified switch or a
    *  Show full diff expand keeps. Omitted = no restore. */
@@ -628,7 +628,10 @@ export function GitDiffView({
       {revealLanding === undefined && (
         <span ref={sinkRef} tabIndex={-1} className="sr-only" />
       )}
-      <DiffErrorBoundary resetKey={`${filePath} ${text.length}`}>
+      <DiffErrorBoundary
+        resetKey={`${filePath} ${text.length}`}
+        landing={revealLanding ?? sinkRef}
+      >
         <RenderedDiff
           filePath={filePath}
           oldPath={oldPath}

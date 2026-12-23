@@ -797,7 +797,10 @@ chords).
   narrow-pane gutter rule queries (sized to the file's digits through
   `--gd-diff-digits`), and the host of the hover title for an `@@` row clipped
   by its one-line rule. A new host wraps its view the same way; the same suite
-  pins it.
+  pins it. Every library view also renders under a `DiffErrorBoundary`
+  (`src/features/diff/DiffErrorBoundary.tsx`): `landing` takes the focus a crash
+  or Try again drops, and `onError` clears host state that acts on the rows; the
+  same suite pins its presence.
   One gap remains: the staging viewer's Show full diff doesn't keep the line
   (only a focused press moves focus to the first revealed hunk). The agent
   session column keeps its place across a switch through `useColumnLayoutAnchor`

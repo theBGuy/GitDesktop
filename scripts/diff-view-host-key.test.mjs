@@ -50,7 +50,11 @@
 //      tag) is exactly `diffFile={diffFile}`, and whose closing line (the
 //      first later line at that same indent that starts `</DiffRowsRoot>`)
 //      comes after the host tag's last line; such a wrapper with no closing
-//      line FAILS.
+//      line FAILS;
+//   T7 every file with a `<DiffView` / `<DiffViewWithMultiSelect` open tag
+//      also renders a `<DiffErrorBoundary` tag, so a renderer throw stays in
+//      its pane. Per file, not per host: a host's boundary may sit in another
+//      component of its file.
 // Out of its sight: the library components imported under another name, a
 // `key` arriving through a spread, a `diffFile` that names something other
 // than the retained build, a keeper restored in a file that never names
@@ -62,7 +66,10 @@
 // inside a callback or a hook in its describe (`ctx.skip()`); and a per-caller
 // case registered under a condition (`if (...) it(...)`); the rows wrapper
 // imported under another name, a library view reached through another
-// component, and a wrapper's `diffFile` naming another build.
+// component, and a wrapper's `diffFile` naming another build; where in its
+// file the error boundary sits, so one that holds no host passes, as does a
+// second host outside the file's one boundary, or the boundary's name as a
+// type argument (`useRef<DiffErrorBoundary>`).
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
@@ -135,6 +142,8 @@ const HOST_KEYS = [
 ];
 const ROWS_ROOT = /^<DiffRowsRoot(?![\w$])/;
 const ROWS_ROOT_FILE = "diffFile={diffFile}";
+const BOUNDARY_TAG = /<DiffErrorBoundary(?![\w$])/;
+const NO_BOUNDARY = "draws a library view and no <DiffErrorBoundary>";
 const ROWS_ROOT_CLOSE = /^<\/DiffRowsRoot>/;
 const ANCHOR_CALL = /\buseModeLineAnchor\(/g;
 const ANCHOR_NAME = /\buseModeLineAnchor\b/g;
@@ -261,6 +270,7 @@ function scanCounts(corpus) {
     if (rel === SURFACE) out.push(...heldAsserts(text, masked));
     const lines = masked.split("\n").map((l) => l.replace(/\r$/, ""));
     let snapshotReads = false;
+    const tagsBefore = tags;
     lines.forEach((line, i) => {
       for (const m of line.matchAll(HOST_TAG)) {
         tags++;
@@ -290,6 +300,8 @@ function scanCounts(corpus) {
         if (own.attrs?.some((a) => KEEPER_READ.test(a))) snapshotReads = true;
       }
     });
+    if (tags > tagsBefore && !BOUNDARY_TAG.test(masked))
+      out.push(`T7 ${rel}: ${NO_BOUNDARY}`);
     for (const m of masked.matchAll(ANCHOR_CALL)) {
       const before = masked.slice(Math.max(0, m.index - 300), m.index);
       if (ANCHOR_DEF.test(before)) continue;
@@ -510,7 +522,7 @@ test("T1: a host outside Biome's line form fails closed", () => {
   assert.deepEqual(
     scan(
       withFile(
-        `export const v = (\n  <DiffRowsRoot diffFile={diffFile}>\n    <DiffView a="x" ${KEY} b={c(d)} />\n  </DiffRowsRoot>\n);\n`,
+        `export const v = (\n  <DiffErrorBoundary>\n    <DiffRowsRoot diffFile={diffFile}>\n      <DiffView a="x" ${KEY} b={c(d)} />\n    </DiffRowsRoot>\n  </DiffErrorBoundary>\n);\n`,
       ),
     ),
     [],
@@ -586,6 +598,39 @@ test("T6: a sibling wrapper, a bare host and an unclosed wrapper fail", () => {
     ],
   ])
     assert.deepEqual(t6(withFile(body)), verdict, body);
+});
+
+/** The T7 violations of a corpus. */
+const t7 = (corpus) => scan(corpus).filter((v) => v.startsWith("T7"));
+
+test("T7: each host file's boundary respelled as a div names that file", () => {
+  for (const file of [VIEWER, SURFACE]) {
+    const text = REAL.get(file);
+    const respelled = text.replace(/(<\/?)DiffErrorBoundary\b/g, "$1div");
+    assert.notEqual(respelled, text, file);
+    const corpus = new Map(REAL);
+    corpus.set(file, respelled);
+    assert.deepEqual(scan(corpus), [`T7 ${file}: ${NO_BOUNDARY}`]);
+  }
+});
+
+test("T7: a boundary only named, or under a longer name, doesn't count", () => {
+  const host = `${ROWS_OPEN}\n      <DiffView ${KEY} />\n    </DiffRowsRoot>`;
+  for (const extra of [
+    'import { DiffErrorBoundary } from "./DiffErrorBoundary";\n',
+    "// <DiffErrorBoundary>\n",
+    'const s = "<DiffErrorBoundary>";\n',
+    "const o = <DiffErrorBoundaryLike />;\n",
+  ])
+    assert.deepEqual(
+      t7(
+        withFile(
+          `${extra}export const v = (\n  <div>\n    ${host}\n  </div>\n);\n`,
+        ),
+      ),
+      [`T7 src/extra.tsx: ${NO_BOUNDARY}`],
+      extra,
+    );
 });
 
 test("T2: dropping each caller's mark names it", () => {

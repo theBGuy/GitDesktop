@@ -13,3 +13,6 @@ allowBuilds:
 
 patchedDependencies:
   "@git-diff-view/core@0.1.7": patches/@git-diff-view__core@0.1.7.patch
+  # Its effect cleanup empties the on-screen diff outside development, and
+  # hiding an <Activity> tab runs that cleanup without unmounting the view.
+  "@git-diff-view/react@0.1.7": patches/@git-diff-view__react@0.1.7.patch
