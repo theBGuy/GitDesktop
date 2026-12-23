@@ -770,7 +770,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Clickable system notifications — click one to open the pull request, run or repository it's about (on Windows, while the pop-up is on screen)",
+      "Clickable system notifications — click one to open the pull request, run or repository it's about (on Windows, from Action Center too, even after you quit the app)",
   },
   {
     group: "Repository & workspace",

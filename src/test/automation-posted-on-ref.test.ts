@@ -72,6 +72,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitBranchDiff: async () => DIFF,
   gitCommitDiff: async () => DIFF,
   readRepoInstructions: async () => null,
+  validateRepo: async (path: string) => ({ root: path, name: "r" }),
 }));
 const LOCAL_ID = "local-1";
 vi.mock("@/lib/pulls/local", async (importOriginal) => {

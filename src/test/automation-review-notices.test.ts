@@ -559,6 +559,44 @@ describe("an automated review that sent warnings, then timed out", () => {
       notices: [FIRST, SECOND],
     });
   });
+
+  it("keys a commit's failure row by the partial it opens, so two can't share one", async () => {
+    timeOutAfterWarnings();
+    const failures = () =>
+      vi
+        .mocked(emitNotification)
+        .mock.calls.map(([n]) => n.row)
+        .filter((r) => r.kind === "review-failed");
+    for (const count of [1, 2]) {
+      triggerAutomations({
+        kind: "commit",
+        repoPath: "/r-commit-twice",
+        hash: "abcdef1234567",
+        title: "t",
+        branch: "main",
+      });
+      await vi.waitFor(() => expect(failures()).toHaveLength(count), {
+        timeout: 4000,
+      });
+    }
+    const [first, second] = failures();
+    expect(first.dedupeKey).not.toBe(second.dedupeKey);
+    for (const r of [first, second])
+      expect(r.dedupeKey).toContain(
+        r.target?.type === "automation-result" ? r.target.id : "no result",
+      );
+  });
+
+  it("keys a pull request's failure row by no partial: its panel holds that", async () => {
+    timeOutAfterWarnings();
+    runRemote("/r-partial-key");
+    await failed();
+    await vi.waitFor(() =>
+      expect(postedRow("review-failed")?.dedupeKey).toMatch(
+        /^automation-failed:.r-partial-key:pr-[a-z]+:[0-9]+:general$/,
+      ),
+    );
+  });
 });
 
 describe("an automated review of a forge diff that may be cut at the read limit", () => {
