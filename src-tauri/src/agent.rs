@@ -9858,12 +9858,12 @@ mod child_env_tests {
         let cell = tokio::sync::OnceCell::<u32>::new();
         let (fail, fail_rx) = tokio::sync::oneshot::channel::<()>();
         let (finish, finish_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut owner = Box::pin(init_holding_flag(&cell, &flag, || async {
+        let mut owner = std::pin::pin!(init_holding_flag(&cell, &flag, || async {
             let _ = fail_rx.await;
             None
         }));
         assert!(futures_poll_once(owner.as_mut()).await.is_none());
-        let mut waiter = Box::pin(init_holding_flag(&cell, &flag, || async {
+        let mut waiter = std::pin::pin!(init_holding_flag(&cell, &flag, || async {
             let _ = finish_rx.await;
             Some(2)
         }));
