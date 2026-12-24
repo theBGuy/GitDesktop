@@ -98,12 +98,12 @@ function useRowFocus(rows: Row[]) {
       focused.current = row?.dataset.lastStep ?? null;
     },
     // A row that leaves the page takes its focus along without this event, or with no
-    // place it went to.
+    // place it went to. One that went to another row is that row's now.
     onBlur: (e: React.FocusEvent<HTMLElement>) => {
       const { target } = e;
       queueMicrotask(() => {
-        if (target.isConnected && document.activeElement !== target)
-          focused.current = null;
+        const isInside = listRef.current?.contains(document.activeElement);
+        if (target.isConnected && !isInside) focused.current = null;
       });
     },
   };

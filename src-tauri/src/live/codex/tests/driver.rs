@@ -1536,17 +1536,21 @@ async fn a_close_ends_a_command_codex_left_running() {
     let (mut codex, capabilities) = opened.expect("open returns").unwrap();
     assert!(capabilities.live);
     codex.start_turn(prompt(settings)).await.unwrap();
+    // Taken before the close, which leaves what isn't read yet unread.
+    for kind in ["nativeTurn", "nativeId"] {
+        let event = tokio::time::timeout(HANG_GUARD, events.recv()).await;
+        let event = event.expect("an event").expect("the events end too early");
+        assert_eq!(wire(&event)["kind"], kind);
+    }
     assert!(started_within(&holder, HANG_GUARD).await);
     assert!(holder.alive());
 
     let closed = tokio::time::timeout(HANG_GUARD, codex.close()).await;
     closed.expect("close returns");
     assert!(wait_until(|| !holder.alive(), HANG_GUARD));
-    let mut kinds = Vec::new();
-    while let Ok(Some(event)) = tokio::time::timeout(HANG_GUARD, events.recv()).await {
-        kinds.push(wire(&event)["kind"].clone());
-    }
-    assert_eq!(kinds, ["nativeTurn", "nativeId"], "and no exit");
+    let after = tokio::time::timeout(HANG_GUARD, events.recv()).await;
+    let after = after.expect("the events end");
+    assert!(after.is_none(), "and no exit is reported");
     drop(holder);
     remove_when_free(dir);
 }

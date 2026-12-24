@@ -4435,7 +4435,9 @@ mod tests {
         let (_, other) = kept_by_an_older_version(&base, "c3", "repo2");
         let linked = common.join("worktrees/l");
         std::fs::create_dir_all(&linked).unwrap();
-        std::fs::write(linked.join("gitdir"), format!("{}/.git\n", base.repo("l"))).unwrap();
+        // As git names them: the temp folder can have a second name.
+        let named = |repo: &str| resolved(Path::new(&base.repo(repo)));
+        std::fs::write(linked.join("gitdir"), format!("{}/.git\n", named("l"))).unwrap();
         let session = |repo: &str| {
             [LoggedSession {
                 worktree: wt.clone(),
@@ -4444,7 +4446,7 @@ mod tests {
             }]
         };
         for repo in ["repo", "repo/sub", "l"] {
-            count_known(&session(&base.repo(repo)));
+            count_known(&session(&named(repo)));
             assert!(had_a_container(&common), "{repo}");
             assert!(had_a_container(&linked.join("../..")), "{repo}, from there");
             assert!(!had_a_container(&other), "{repo}, another repository");
@@ -4452,7 +4454,8 @@ mod tests {
             assert!(!had_a_container(&common), "control: {repo}");
         }
         // Its log names no repository, but the repository lists the folder.
-        std::fs::write(linked.join("gitdir"), format!("{wt}/.git\n")).unwrap();
+        let folder = resolved(Path::new(&wt));
+        std::fs::write(linked.join("gitdir"), format!("{folder}/.git\n")).unwrap();
         count_unsaid(&session(""));
         assert!(had_a_container(&common));
         unmark(&wt);

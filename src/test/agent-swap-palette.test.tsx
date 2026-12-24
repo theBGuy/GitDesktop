@@ -11,6 +11,7 @@ import {
   isPalettePick,
   onPaletteOpen,
 } from "@/features/agent/requests/palette";
+import { forgetPressesForTests } from "@/features/agent/requests/presses";
 import { useAgentStore } from "@/features/agent/store";
 import {
   CommandPalette,
@@ -100,6 +101,8 @@ describe("a pick in the command palette", () => {
       await user.click(target as Element);
       await act(flush);
       expect(answers()).toEqual([["a", reply]]);
+      // Right after that answer, another request would take none.
+      forgetPressesForTests();
       await show(approval({ id: "b" }));
       const field = await openPalette();
       await user.type(field, target?.querySelector("span")?.textContent ?? "");

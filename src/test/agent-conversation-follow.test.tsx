@@ -566,10 +566,11 @@ describe("focus", () => {
     );
   });
 
-  it("goes with an edit that folds into several", async () => {
+  it("goes with an edit that folds into several, reached from the one beside it", async () => {
     const edits = ["a", "b"].map((one) => tool(one, "edit", `${one}.ts`));
     draw({ phase: "running", turns: [running("t1", edits)] });
-    screen.getByRole("button", { name: "View diff of a.ts" }).focus();
+    for (const name of ["View diff of b.ts", "View diff of a.ts"])
+      await act(async () => screen.getByRole("button", { name }).focus());
     await send("s", {
       kind: "itemUpserted",
       turnId: "t1",

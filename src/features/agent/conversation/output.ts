@@ -51,8 +51,9 @@ export interface Tail {
 export function outputTail(raw: string): Tail {
   const isLong = raw.length > RAW_CHARS;
   const back = Math.max(raw.length - RAW_CHARS, 0);
-  // From a line's start, so no code is cut in half.
-  const from = isLong ? Math.max(back, raw.indexOf("\n", back) + 1) : 0;
+  // From a line's start, so no code is cut in half, unless one line fills all of it.
+  const next = raw.indexOf("\n", back) + 1;
+  const from = isLong && next < raw.length ? Math.max(back, next) : back;
   const lines = plainOutput(raw.slice(from)).split("\n");
   const text = lines.slice(-TAIL_LINES).join("\n");
   if (text.length > TAIL_CHARS)

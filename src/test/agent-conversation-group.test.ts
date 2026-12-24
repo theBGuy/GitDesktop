@@ -232,10 +232,12 @@ describe("output", () => {
 
   it("keeps the end of lines too long to count", () => {
     for (const long of ["x".repeat(20_000), "y".repeat(100_000)]) {
-      const tail = outputTail(`${long}end`);
-      expect(tail.cut).toBe("size");
-      expect(tail.text).toHaveLength(TAIL_CHARS);
-      expect(tail.text.endsWith("end")).toBe(true);
+      for (const after of ["", "\n", "\r\n"]) {
+        const tail = outputTail(`${long}end${after}`);
+        expect(tail.cut).toBe("size");
+        expect(tail.text).toHaveLength(TAIL_CHARS);
+        expect(tail.text.endsWith("end")).toBe(true);
+      }
     }
   });
 });

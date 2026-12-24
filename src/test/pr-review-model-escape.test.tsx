@@ -1,7 +1,7 @@
 // The model box of the AI review panel: its name, and Escape, which closes the list and keeps
 // the pick.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { PrReviewPanel } from "@/features/pulls/PrReviewPanel";
@@ -108,5 +108,5 @@ it("keeps what was picked over one press and the next", async () => {
     await act(() => user.keyboard("{Escape}"));
     expect(box).toHaveValue("model-b");
   }
-  expect(screen.queryByRole("listbox")).toBeNull();
+  await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
 });

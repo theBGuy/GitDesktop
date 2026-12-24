@@ -85,7 +85,9 @@ fn a_run_starts_where_nothing_of_a_repository_is() {
     std::fs::write(&file, "x").expect("file");
     assert_eq!(text_of(make(&file).unwrap_err()), UNPREPARED);
     // The repository itself, a folder in it, and one that would hold it.
-    let holds_it = world.at("holder");
+    // One that isn't there can't be resolved, so this is the system's own spelling.
+    let root = world.root.path().canonicalize().expect("root");
+    let holds_it = root.join("holder");
     for folder in [repo.clone(), repo.join("below")] {
         assert_eq!(text_of(make(&folder).unwrap_err()), IN_A_REPOSITORY);
     }
@@ -207,8 +209,6 @@ fn no_run_starts_in_the_last_place_when_copilot_trusts_it() {
 #[test]
 fn the_folder_in_the_last_place_is_the_users_alone() {
     let world = World::new();
-    let folder = world.at("two").join("a");
-    empty_folder(&folder, &world.at("repo"), no_git_entry, true).expect("made");
     let show = |folder: &Path| {
         let said = std::process::Command::new("icacls").arg(folder).output();
         let said = String::from_utf8_lossy(&said.expect("icacls").stdout).into_owned();
@@ -218,14 +218,23 @@ fn the_folder_in_the_last_place_is_the_users_alone() {
         let named = |line: &&String| line.contains(":(");
         rights.iter().filter(named).cloned().collect::<Vec<_>>()
     };
-    let only = show(&folder);
-    assert_eq!(only.len(), 1, "one entry: {only:?}");
-    assert!(only[0].ends_with(":(OI)(CI)(F)"), "{only:?}");
-    let file = folder.join("AGENTS.md");
-    std::fs::write(&file, "x").expect("the owner writes");
-    assert_eq!(show(&file).len(), 1, "and so are its files");
-    assert_eq!(std::fs::read_to_string(&file).expect("reads"), "x");
-    std::fs::remove_dir_all(&folder).expect("and removes");
+    let open = world.at("open");
+    create_with(&open, "D:(A;OICI;FA;;;WD)(A;OICI;FA;;;BA)").expect("open to all");
+    std::fs::create_dir(open.join("plain")).expect("plain");
+    let handed = show(&open.join("plain"));
+    assert_eq!(handed.len(), 2, "control: {handed:?}");
+    for above in [world.at("two"), open] {
+        let folder = above.join("a");
+        empty_folder(&folder, &world.at("repo"), no_git_entry, true).expect("made");
+        let only = show(&folder);
+        assert_eq!(only.len(), 1, "one entry: {only:?}");
+        assert!(only[0].ends_with(":(OI)(CI)(F)"), "{only:?}");
+        let file = folder.join("AGENTS.md");
+        std::fs::write(&file, "x").expect("the owner writes");
+        assert_eq!(show(&file).len(), 1, "and so are its files");
+        assert_eq!(std::fs::read_to_string(&file).expect("reads"), "x");
+        std::fs::remove_dir_all(&folder).expect("and removes");
+    }
 }
 
 /// The data folder of a user whose home folder is a repository.

@@ -79,11 +79,20 @@ export async function resetComposer() {
   vi.restoreAllMocks();
 }
 
-/** Lets every promise go on, and what react-query does a task later. */
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Lets every promise go on, and what react-query does a task later. A popup that was
+ *  closed is gone after it: Base UI takes it out of the page a frame later, or more. */
 export async function flush() {
   for (let i = 0; i < 3; i++) {
     await settle();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await pause(0);
+  }
+  // Counted, not timed: a test can hold the clock, or the popup itself.
+  for (let i = 0; i < 100; i++) {
+    if (!document.querySelector("[data-ending-style]")) return;
+    await pause(10);
+    await settle();
   }
 }
 

@@ -39,16 +39,9 @@ fn empty_folder(folder: &Path, repo: &Path, probe: GitEntryProbe, anew: bool) ->
             Ok(()) => return Err(AppError::Command(IN_A_REPOSITORY.into())),
         }
     }
-    match make_private(folder) {
+    match make_private(folder, anew) {
         Err(e) if e.kind() == ErrorKind::AlreadyExists && !anew => {}
         made => made.map_err(unprepared)?,
-    }
-    // Before the look into it: what another account put there meanwhile is found by that.
-    if anew {
-        close_to_others(folder).map_err(|error| {
-            let _ = std::fs::remove_dir(folder);
-            unprepared(error)
-        })?;
     }
     let real = std::fs::symlink_metadata(folder).is_ok_and(|found| found.is_dir());
     let empty = std::fs::read_dir(folder).is_ok_and(|mut found| found.next().is_none());
@@ -63,10 +56,18 @@ fn empty_folder(folder: &Path, repo: &Path, probe: GitEntryProbe, anew: bool) ->
     Ok(())
 }
 
-/// Fails when `folder` is there already.
-fn make_private(folder: &Path) -> std::io::Result<()> {
+/// Fails when `folder` is there already. On Windows a new folder takes over who may use the one
+/// above it: the user alone in our own data folder, and every account where others keep theirs
+/// too (`shared`), so there it gets a list of its own.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn make_private(folder: &Path, shared: bool) -> std::io::Result<()> {
     if let Some(parent) = folder.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(windows)]
+    if shared {
+        // Nothing from above, and all rights for whoever owns the folder and the files in it.
+        return create_with(folder, "D:P(A;OICI;FA;;;OW)");
     }
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
@@ -75,28 +76,43 @@ fn make_private(folder: &Path) -> std::io::Result<()> {
     builder.create(folder)
 }
 
-/// Leaves `folder` to its owner. Where every account can write, a new folder takes over that all
-/// of them read it and add files to it.
+/// Makes `folder` with the access `list`, in Windows's own notation, from its first moment on.
 #[cfg(windows)]
-fn close_to_others(folder: &Path) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    let windows = std::env::var_os("SystemRoot").ok_or(ErrorKind::NotFound)?;
-    let done = std::process::Command::new(Path::new(&windows).join(r"System32\icacls.exe"))
-        .arg(folder)
-        // The well-known id of whoever owns the folder and the files in it.
-        .args(["/inheritance:r", "/grant:r", "*S-1-3-4:(OI)(CI)F"])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output()?;
-    match done.status.success() {
-        true => Ok(()),
-        false => Err(ErrorKind::PermissionDenied.into()),
+fn create_with(folder: &Path, list: &str) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+    let list: Vec<u16> = list.encode_utf16().chain([0]).collect();
+    let folder: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let mut access = std::ptr::null_mut();
+    // SAFETY: both texts end in a zero and outlive the calls; `access` is only used once the
+    // first call has set it, and freed once.
+    unsafe {
+        let read = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            list.as_ptr(),
+            SDDL_REVISION_1,
+            &mut access,
+            std::ptr::null_mut(),
+        );
+        if read == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let with = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: access,
+            bInheritHandle: 0,
+        };
+        let made = match CreateDirectoryW(folder.as_ptr(), &with) {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        };
+        LocalFree(access);
+        made
     }
-}
-
-/// Its mode was set as it was made.
-#[cfg(not(windows))]
-fn close_to_others(_: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// `path` in one spelling for comparing. Letter case never tells two folders apart: where it

@@ -939,7 +939,11 @@ mod container_record_tests {
     /// A log in `dir` for a session folder with this `id`; returns the folder's path.
     fn log(dir: &Path, id: &str, isolation: &str, before: &str, after: &str) -> String {
         let base = base_dir().unwrap();
-        assert!(base.starts_with(std::env::temp_dir()), "{}", base.display());
+        // It can have a second name, and a test's own base goes by the resolved one.
+        let temp = std::env::temp_dir();
+        let resolved = dunce::canonicalize(&temp).unwrap();
+        let is_temp = base.starts_with(&temp) || base.starts_with(resolved);
+        assert!(is_temp, "{}", base.display());
         let folder = base.join("worktrees/00000000005e5510").join(id);
         let folder = folder.to_string_lossy().into_owned();
         let header = serde_json::json!({
