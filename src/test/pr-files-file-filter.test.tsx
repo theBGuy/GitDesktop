@@ -32,6 +32,7 @@ import {
   forgePrView,
   forgeStatus,
   gitFindRemotePrResolve,
+  gitStatus,
 } from "@/lib/git/api";
 import { prContentRevsOptions } from "@/lib/git/queries";
 import type { ForgeStatus, PrDetails, ReviewThreadOut } from "@/lib/git/types";
@@ -125,6 +126,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitMergeRemotePr: mergeRemotePr,
   gitFetch: vi.fn(async () => undefined),
   gitObjectsPresent: vi.fn(async () => false),
+  pathKind: vi.fn(async () => "file"),
   forgePrReactions: vi.fn(async () => ({ body: [], comments: {} })),
   forgeRepoWriteAccess: vi.fn(async () => ({
     canPush: null,
@@ -895,6 +897,99 @@ describe("Pull request Files tab file filter", () => {
       onlineManager.setOnline(true);
     }
   }, 10_000);
+});
+
+describe("Pull request file menus' working-tree items", () => {
+  const onBranch = (name: string) =>
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: { name, detached: false, oid: SHA },
+      entries: [],
+    } as unknown as Awaited<ReturnType<typeof gitStatus>>);
+  const openMenuOn = async (path: string) => {
+    fireEvent.contextMenu(
+      rail().querySelector(`[data-path="${path}"]`) as HTMLElement,
+    );
+    await screen.findByRole("menuitem", {
+      name: "Copy file path",
+      hidden: true,
+    });
+  };
+  const hasGroup = () =>
+    screen.queryByRole("group", {
+      name: "In your working tree",
+      hidden: true,
+    }) !== null;
+  const chip = () => screen.queryByRole("img", { name: /^Checked out/ });
+  afterEach(() => {
+    onBranch("main");
+  });
+
+  it.each([
+    ["the head is checked out", "feat", true],
+    ["another branch is", "main", false],
+  ])(
+    "Files and a commit follow the header's chip: %s",
+    async (_name, branch, shown) => {
+      onBranch(branch);
+      lists[7] = ["src/a.ts"];
+      views[7] = async () =>
+        pr(7, {
+          commits: [
+            {
+              oid: SHA,
+              headline: "the commit",
+              date: "2026-01-01T00:00:00Z",
+              author: "someone",
+              messageBody: "",
+            },
+          ],
+        });
+      wire.answer = (cmd) =>
+        cmd === "forge_pr_commit_diff" ? patch(["src/c.ts"]) : undefined;
+      const user = userEvent.setup();
+      mount();
+      await openFilesTab(user);
+      await expectOpen("src/a.ts");
+      await waitFor(() => expect(chip() !== null).toBe(shown));
+      await openMenuOn("src/a.ts");
+      expect(hasGroup()).toBe(shown);
+      await user.keyboard("{Escape}");
+      await user.click(screen.getByRole("button", { name: /^Commits/ }));
+      await user.click(
+        await screen.findByRole("button", { name: /the commit/ }),
+      );
+      await waitFor(() => expect(rendered()).toEqual(["src/c.ts"]));
+      await openMenuOn("src/c.ts");
+      expect(hasGroup()).toBe(shown);
+    },
+    30_000,
+  );
+
+  it("another pull request's placeholder rows get none, even once the shown one's land", async () => {
+    onBranch("feat");
+    lists[7] = ["src/a.ts"];
+    lists[8] = ["src/b.ts"];
+    const user = userEvent.setup();
+    const { show } = mount();
+    await openFilesTab(user);
+    await expectOpen("src/a.ts");
+    await waitFor(() => expect(chip()).not.toBeNull());
+    onlineManager.setOnline(false);
+    try {
+      show(8);
+      await screen.findAllByText(/offline/i);
+      expect(rendered()).toEqual(["src/a.ts"]);
+      await openMenuOn("src/a.ts");
+      expect(hasGroup()).toBe(false);
+      act(() => onlineManager.setOnline(true));
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await waitFor(() =>
+      expect(document.querySelector('[data-path="src/b.ts"]')).not.toBeNull(),
+    );
+    expect(hasGroup()).toBe(false);
+  }, 30_000);
 });
 
 describe("Pull request Files tab whole-file reads", () => {

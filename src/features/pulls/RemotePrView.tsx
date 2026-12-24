@@ -4770,6 +4770,11 @@ export function RemotePrView({
     headRepositoryOwner: pr.headRepositoryOwner,
   };
   const checkoutTarget = plainCheckoutTarget(prFacts, pr.number, prNoun);
+  // The painted PR's branch against the current one: the header's chip and the
+  // file menus' working-tree items read this one answer.
+  const prCheckedOut = checkedOutNames(prFacts).has(
+    repoStatus.data?.branch?.name ?? "",
+  );
   if (isOpen && canEditLabels) {
     metaCells.push(
       <LabelsPopover
@@ -4967,9 +4972,7 @@ export function RemotePrView({
               pending={checkoutPending}
               detailsStale={detailsStale}
             >
-              {checkedOutNames(prFacts).has(
-                repoStatus.data?.branch?.name ?? "",
-              ) ? (
+              {prCheckedOut ? (
                 // A status, not an action — no button role and no tab stop.
                 // role="img" prunes the icon AND the wording, so the label
                 // states the whole thing on its own. The caret stays beside it.
@@ -5869,6 +5872,7 @@ export function RemotePrView({
                   canCommentCommits={canCommentCommits}
                   remoteLabel={remoteLabel}
                   provider={providerKey}
+                  workingTree={prCheckedOut}
                   lens={lens}
                 />
               );
@@ -5960,6 +5964,7 @@ export function RemotePrView({
               <PrFilesPane
                 filter={fileFilter}
                 binaryPaths={binaryPaths}
+                workingTree={prCheckedOut}
                 onSelectPath={pickPath}
                 fileDiff={fileDiff}
                 isPending={prDiff.isPending}

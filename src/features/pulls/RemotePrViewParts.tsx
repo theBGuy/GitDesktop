@@ -268,6 +268,7 @@ export function PrFilesPane({
   fileDiffLookup,
   mentions,
   blameRev,
+  workingTree,
 }: {
   filter: FileListFilter<PrFile>;
   /** Rows to show as binary (`binaryRowPaths`: 0/0 forge counts over a marker
@@ -311,6 +312,8 @@ export function PrFilesPane({
   lineWidget?: LineWidget;
   /** PR head sha — pins the file-row Blame at the PR's tip. Omit to hide Blame. */
   blameRev?: string;
+  /** The diff's branch is the one checked out here (see `FileRowActions`). */
+  workingTree?: boolean;
 } & DiffThreadWiring) {
   // Markdown preview reads the file at the PR head, so it's offered only once
   // that commit is a local object (after a Check out PR or a fetch).
@@ -417,6 +420,8 @@ export function PrFilesPane({
             <FileRowActions
               repoPath={repoPath}
               blameRev={blameRev}
+              workingTree={workingTree}
+              rowsOf={filter.rail.settled ? diffEntity : undefined}
               onKeyDown={onFilesKeyDown}
             >
               {fileRows}

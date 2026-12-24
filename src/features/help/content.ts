@@ -1227,6 +1227,17 @@ loaded list.
 - **Create a branch** or **create a tag** at a commit, **check out** a commit (it asks
   first and explains the detached HEAD you land in), or copy
   its SHA.
+- **View on GitHub** (or **GitLab**, or **Bitbucket**) opens the commit's page in your
+  browser, one commit at a time. When several remotes have the commit, it opens on the
+  first of these with a web page: the remote your current branch tracks, \`origin\`, then
+  the others; the item names that host. It's held, with the reason on its label, while
+  the remotes are being checked (**checking…**), when that check failed (**couldn't check
+  the remotes**), when none of your remotes had the commit at your last fetch or push
+  (**not on your remotes**), and when GitDesktop can't tell the remote's web address
+  (**no web page for _remote_**). The item is there whenever the ⋮ menu has its own
+  **View on …** item. *View commit on GitHub/GitLab/Bitbucket* in the command palette
+  (palette-only by default; bind a key in Settings) opens the page of the commit you're
+  viewing in **History**, **Compare** or a local pull request, or says why it can't.
 
 The commit detail view stays on screen if a background refresh fails, with a line saying it
 couldn't refresh and a **Retry**. A commit that fails to load says why and offers **Retry**.
@@ -1251,6 +1262,21 @@ check whether the commit is on the remote, it says so and offers **Retry**.
 list (in **History**, or a PR's **Commits** tab), in a PR's **Files** tab, or in a
 **Compare** / local-PR file list. On those historical surfaces **Blame** is pinned at
 that commit or branch — you see the file *as of* that revision, not your working copy.
+
+In a commit, **Compare** or a pull request, the same menu copies the file's path, as
+**Copy file path** (the full path in the folder you have open) or **Copy relative file
+path**. When the diff belongs to the branch you have checked out, the menu also has an
+**In your working tree** group: **Show in Explorer**, **Open in _your editor_** (once
+you've set an external editor in **Settings**) and **Open with default program** (a file
+your system would run instead is refused). These act on the file as it is on disk now,
+not on the version in the diff. The group shows for a commit opened from **History** or
+**Compare** when that commit is in the history you have checked out, for **All changes**
+in **Compare**, and for a pull request, its commits included, while its branch is checked
+out here. If nothing is at that path now, the group reads **Not in your working tree** and
+its items are held. For a folder, such as a submodule, it has only **Show in Explorer**.
+Choosing an item checks the path again first: if the file has gone, a short message says
+so, and if the check fails, nothing opens and the error is shown.
+
 The **Blame file…** command (from the command palette) opens a fuzzy picker of every
 tracked file and blames the one you choose as it is now.
 
@@ -1435,6 +1461,15 @@ the branch has one more open request; the palette action opens the one shown.
   that update offer is withheld, since a promotion branch takes its changes through
   promotions; the reason rides the menu item's label, and its own **Update from
   _origin/…_** is unaffected.
+- **View on GitHub** (or **GitLab**, or **Bitbucket**) in a branch's context menu opens
+  the branch's page in your browser, on the remote it tracks and under the name it has
+  there. A branch in the **Remote** section opens on its own remote. When there's no page
+  to open, the item is held and its label says why: the branch is **not published**, was
+  **deleted on the remote**, or has **no remote branch** because it tracks something else,
+  such as another local branch. As on a commit's menu, it can also say **couldn't check
+  the remotes** or **no web page for _remote_**. *View current branch on
+  GitHub/GitLab/Bitbucket* in the command palette (palette-only by default; bind a key in
+  Settings) opens the page of the branch you're on, or says why it can't.
 - **Change base…** — from the switcher's menu or the command palette — rebases the current
   branch onto a *different* branch, for the "I branched off the wrong one" case: pick the
   branch you meant to base on and the branch you actually did, and only your branch's own
@@ -1664,6 +1699,17 @@ or while the picked branch, or its remote, is gone. **Create local PR…** is of
 against a local branch. On a GitHub fork with no \`upstream\` remote, the **Remote** group
 starts with an **Add upstream remote** row, which adds the remote and fetches it.
 
+The icon button to the right of your branch's name, **Compare on GitHub** (or **GitLab**,
+or **Bitbucket**), opens the same comparison in your browser: what the current branch adds
+to the picked one, with both as they are on the remote, so commits you haven't pushed
+aren't in it. The button is held, with the reason on hover, until you pick a branch and
+the remotes have been checked; when either branch isn't on a remote (never published, or
+deleted there); when the two are on different remotes, or are the same branch on one
+remote; and when GitDesktop can't check the branches or remotes, or can't tell the
+remote's web address. *Compare on GitHub/GitLab/Bitbucket* in the command palette
+(palette-only by default; bind a key in Settings) does the same, and is listed while the
+button can be pressed.
+
 The diff stays on screen if a background refresh fails, with a line saying it couldn't
 refresh and a **Retry**. One that fails to load says why and offers **Retry**.
 
@@ -1671,10 +1717,11 @@ A commit that carries tags shows them as chips beside its subject in the ahead a
 lists: the first two by name, then a **+N** whose hover text names them all.
 
 {{Secondaryclick}} any commit in the ahead or behind list for **Checkout commit**,
-**Cherry-pick commit**, **Create branch from commit…**, **Create tag…**, and **Copy SHA**.
-Commits in the ahead list (the ones on your branch) also offer **Revert changes in
-commit**. On a merge commit, both Revert and Cherry-pick first ask which parent counts
-as the mainline.
+**Cherry-pick commit**, **Create branch from commit…**, **Create tag…**, **Copy SHA**, and
+**View on GitHub** (or **GitLab**, or **Bitbucket**), which opens the commit's page in your
+browser (see *Commit actions* in *History & git operations*). Commits in the ahead list
+(the ones on your branch) also offer **Revert changes in commit**. On a merge commit,
+both Revert and Cherry-pick first ask which parent counts as the mainline.
 
 ## Branch rules
 
@@ -2838,6 +2885,11 @@ with create / edit / delete of your own, on GitHub, GitLab, and Bitbucket. A dra
 a real range on **GitLab**; **GitHub** and **Bitbucket** commit comments anchor to a single
 line, and the composer says so. A line you expanded into view isn't in the commit's diff,
 so it can't take a comment; on **GitLab**, both ends of a range have to be in that diff.
+
+{{Secondaryclick}} a file here or on the **Files** tab to see its history or blame, to copy
+its path and, while the pull request's branch is checked out here, to show the file in
+your file manager or open it in your editor or its default program (see *Exploring a
+file's past* in *History & git operations*).
 
 The detail view keeps the commit's changes on screen if a background refresh fails, with a
 line saying it couldn't refresh and a **Retry**; while you're offline, the line says so

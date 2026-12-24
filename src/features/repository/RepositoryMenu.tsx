@@ -100,7 +100,7 @@ import {
   useSetRepoStar,
 } from "@/lib/git/queries";
 import { isLocalRepoQuery } from "@/lib/git/queries/local-query-filter";
-import { knownProvider, providerLabel } from "@/lib/git/types";
+import { providerLabel } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useJiraLink } from "@/lib/jira/queries";
 import { useRepoNotificationsDialog } from "@/lib/notifications/matrix";
@@ -129,6 +129,7 @@ import {
 } from "./RepositoryFilesDialog";
 import { SubmodulesDialog } from "./SubmodulesDialog";
 import { useRemoveUpstreamRemote } from "./useRemoveUpstreamRemote";
+import { openBranchPage, useViewOnHost } from "./view-on-host";
 import { WorktreesDialog } from "./WorktreesDialog";
 
 // Named so the menu can warm the chunk while the dropdown is up: the warm call
@@ -289,31 +290,10 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
   const isGitLab = provider === "gitlab";
   const isBitbucket = provider === "bitbucket";
   const remoteLabel = providerLabel(provider);
-  // The forge probe ends in a network call, so a repo open leaves the view item
-  // missing for its first seconds; until the probe answers, the recents entry's
-  // last-known provider stands in, narrowed because it is a stored plain string.
-  const persistedProvider = knownProvider(repoEntry.provider);
+  const viewOnHost = useViewOnHost(repoPath);
+  const { present: canViewOnHost, label: viewLabel } = viewOnHost;
   // Star, fork, and create-issue deliberately stay on `canGh` — they need the
   // authenticated probe, and offering them before auth is known would be worse.
-  // View-on-host needs neither for GitLab, Bitbucket, or a `github.com` origin:
-  // `forgeRepoUrl` shells no CLI for those. GitHub Enterprise and a non-canonical
-  // GitHub host (an SSH-config alias, an `insteadOf` rewrite) still round-trip
-  // through `gh repo view` — but neither ever persists a provider
-  // (`provider_tag_for_host` returns `None` for them) and their live probe needs
-  // auth, so the item stays hidden rather than offering a click that would fail.
-  // `Boolean` rather than an undefined check because `provider` is `T | null`,
-  // and a repo with no hosted remote at all settles to `null` too (never widen
-  // this to "any settled probe"). GitLab/Bitbucket's `provider` resolves from the
-  // origin remote regardless of auth, as GitHub's does for a `github.com` origin
-  // signed out (GHE still needs auth). `persistedProvider` covers the window
-  // before the probe answers — `useRepoVisibilityProbe` persists `RecentRepo.provider`
-  // from a PURE LOCAL remote-host parse (`git_repo_owners`/`provider_tag_for_host`,
-  // no CLI) on every repo open, GitHub included, so a signed-out `github.com`
-  // repo shows the item too once it's been opened at least once. Only a
-  // never-before-opened signed-out repo (nothing persisted yet) still waits on
-  // that ambient probe to land.
-  const canViewOnHost = Boolean(provider) || persistedProvider !== undefined;
-  const viewLabel = providerLabel(provider ?? persistedProvider);
   const canStar = canGh && forgeSupports(gh.data, "stars");
   const canCreateHostIssue = canGh && forgeSupports(gh.data, "issues");
   const owner = gh.data?.repo?.split("/")[0];
@@ -655,6 +635,14 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
     branchName
       ? copyText(branchName, "Branch name copied")
       : toast.error("Detached HEAD — no branch to copy"),
+  );
+  useHotkeyAction(
+    "view-branch-on-forge",
+    () => {
+      if (branchName)
+        void openBranchPage(queryClient, repoPath, branchName, viewOnHost);
+    },
+    canViewOnHost && Boolean(branchName),
   );
   useHotkeyAction("copy-head-sha", () =>
     headOid

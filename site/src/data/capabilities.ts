@@ -222,6 +222,16 @@ export const capabilities: Capability[] = [
       "Search all history by message or SHA — paste a full or short hash to find its commit",
   },
   { group: "Branches & history", label: "File history & line blame" },
+  {
+    group: "Branches & history",
+    label:
+      "Open a commit, a branch or a comparison on its GitHub, GitLab or Bitbucket page",
+  },
+  {
+    group: "Branches & history",
+    label:
+      "Copy a file's path from a commit, comparison or pull request, or, with that branch checked out, open the file in your editor or its default program, or show it in Explorer",
+  },
   { group: "Branches & history", label: "Commit-author avatars in history" },
   { group: "Branches & history", label: "Unpushed commits flagged in history" },
 

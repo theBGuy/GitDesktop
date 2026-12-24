@@ -1757,6 +1757,25 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `sameRepoSlug` (`src/features/projects/card-destination.ts`), the folder's
   one case-insensitive slug compare; a new projects surface imports it rather
   than comparing slugs inline.
+- **View on links** — whether a View on item for the open repository shows,
+  and which provider it names, is `useViewOnHost`
+  (`src/features/repository/view-on-host.tsx`), the one presence and label rule
+  (it never fetches the forge status): a panel calls it once and passes the
+  object down. The item is `ViewOnHostItem` over a `LinkState` from the pure
+  functions in `web-link-state.ts` (`commitLinkState`, `branchLinkState`;
+  Compare's `compareLinkState` builds on them). A negative there ("not on
+  your remotes", "no web page") needs a finished read: one still running, a
+  re-read included, says checking, and one that failed says it couldn't check, on
+  the Rust side too (`url_if_set` in forge/web_links.rs: only git's own answer
+  means a remote has no URL).
+- **Diff file menus** — a file list over a diff that isn't the working tree's
+  wraps its rows in `FileRowActions`
+  (`src/features/history/FileRowActions.tsx`). Its **In your working tree**
+  group shows only with both props: `workingTree`, true only while the diff
+  belongs to the branch checked out here, and `rowsOf`, the name of the diff
+  the rows list, undefined while they are still another's (a placeholder). The
+  path comes from someone's commit, so every click checks it on disk again and
+  a failed check opens nothing (`runOpenWorkingFile` with `"refuse"`).
 - **App-level announcements** — a status a screen reader must hear after the
   view that raised it unmounts (a landing that switches repository) goes
   through `announceApp` (`src/lib/app-announce.ts`), read by the one

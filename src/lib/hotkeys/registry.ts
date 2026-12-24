@@ -502,6 +502,24 @@ export const ACTIONS = [
     defaultBinding: "mod+shift+g",
   },
   {
+    id: "view-branch-on-forge",
+    label: "View current branch on GitHub/GitLab/Bitbucket",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "view-commit-on-forge",
+    label: "View commit on GitHub/GitLab/Bitbucket",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "compare-on-forge",
+    label: "Compare on GitHub/GitLab/Bitbucket",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
     id: "star-repository",
     label: "Star or unstar repository",
     category: "Repository",

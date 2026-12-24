@@ -58,6 +58,10 @@ import { useCommitCommentsGate } from "@/features/pulls/CommitComments";
 import { isConflictedEntry } from "@/features/repository/bulk-row-targets";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
 import { refuseWhilePublishing } from "@/features/repository/PublishPendingBanner";
+import {
+  useViewOnHost,
+  ViewCommitItem,
+} from "@/features/repository/view-on-host";
 import { branchNamePlaceholder } from "@/lib/ai/branch-prefixes";
 import { copyText } from "@/lib/clipboard";
 import { suppressContextMenu } from "@/lib/context-menu";
@@ -509,6 +513,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   // deduped by react-query across the History surfaces).
   useCommitAuthorAvatarIndex(repoPath);
   const status = useRepoStatus(repoPath);
+  const viewOnHost = useViewOnHost(repoPath);
   const opState = useOpState(repoPath);
   const undoCommit = useUndoCommit(repoPath);
   const selectedCommitHash = useUiStore((s) => s.selectedCommitHash);
@@ -1916,6 +1921,8 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       // Search results aren't contiguous recent history, so only the shared set.
       return (
         <CommitContextMenuItems
+          repoPath={repoPath}
+          viewOnHost={viewOnHost}
           hash={commit.hash}
           actions={{
             checkout: doCheckoutCommit,
@@ -2180,6 +2187,12 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
         <ContextMenuItem onClick={() => copyText(commit.hash, "SHA copied")}>
           Copy SHA
         </ContextMenuItem>
+        <ViewCommitItem
+          item={ContextMenuItem}
+          repoPath={repoPath}
+          sha={commit.hash}
+          viewOnHost={viewOnHost}
+        />
       </>
     );
   }

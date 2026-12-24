@@ -1,50 +1,93 @@
 use super::*;
 
+fn remote_check_failed(sha: &str, out: &GitOutput) -> AppError {
+    AppError::Command(format!(
+        "couldn't check whether {sha} is on a remote.\n{}",
+        out.full_failure_text()
+    ))
+}
+
 /// Whether a commit is reachable from any remote-tracking ref (`refs/remotes/*`) —
 /// i.e. it has been pushed. Gates the History-tab comment surface and GUI Undo's
 /// no-upstream check, so a failed run is an Err, never a defaulted "not pushed". The
 /// sha is validated (hex) BEFORE spawning git. `--contains` exits 0 while skipping a
 /// ref whose tip object is missing, so an empty answer stands only once a plain
-/// listing exits 0 (nonzero on a missing tip object). Out of reach here (git 2.51.1):
+/// listing exits 0 ([`confirm_remote_tips`]). Out of reach here (git 2.51.1):
 /// both skip an unparseable ref file with only a warning, and a missing ANCESTOR
 /// object makes `--contains` over-report, which errs toward "pushed".
 #[tauri::command]
 pub async fn commit_on_remote(repo_path: String, sha: String) -> AppResult<bool> {
     crate::git::history::validate_hash(&sha)?;
-    let failed = |out: &crate::git::runner::GitOutput| {
-        AppError::Command(format!(
-            "couldn't check whether {sha} is on a remote.\n{}",
-            out.full_failure_text()
-        ))
-    };
+    Ok(!remote_refs_containing(&repo_path, &sha).await?.is_empty())
+}
+
+/// The configured remotes whose remote-tracking refs reach the commit, sorted by name,
+/// each once. A tracking ref of an unconfigured remote is left out, so an empty answer
+/// means no configured remote holds the commit; any failed run is an Err.
+#[tauri::command]
+pub async fn commit_remotes(repo_path: String, sha: String) -> AppResult<Vec<String>> {
+    crate::git::history::validate_hash(&sha)?;
+    let refs = remote_refs_containing(&repo_path, &sha).await?;
+    let configured = crate::git::remote::git_remotes(repo_path.clone()).await?;
+    let mut holders: Vec<String> = refs
+        .iter()
+        .filter_map(|r| r.strip_prefix("refs/remotes/"))
+        .filter_map(|rest| listing::split_remote_tracking(rest, &configured))
+        .map(|(remote, _)| remote.to_string())
+        .filter(|remote| configured.contains(remote))
+        .collect();
+    holders.sort();
+    holders.dedup();
+    // remote_refs_containing checked the tips only if it found no ref at all.
+    if holders.is_empty() && !refs.is_empty() {
+        confirm_remote_tips(&repo_path, &sha).await?;
+    }
+    Ok(holders)
+}
+
+/// The remote-tracking refs that reach `sha`, empty only after [`confirm_remote_tips`].
+async fn remote_refs_containing(repo_path: &str, sha: &str) -> AppResult<Vec<String>> {
     let out = run_git_raw(
-        Some(&repo_path),
+        Some(repo_path),
         &[
             "for-each-ref",
             "refs/remotes",
             "--contains",
-            &sha,
+            sha,
             "--format=%(refname)",
         ],
         DEFAULT_TIMEOUT,
     )
     .await?;
     if out.code != 0 {
-        return Err(failed(&out));
+        return Err(remote_check_failed(sha, &out));
     }
-    if !out.stdout_lossy().trim().is_empty() {
-        return Ok(true);
+    let refs: Vec<String> = out
+        .stdout_lossy()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if refs.is_empty() {
+        confirm_remote_tips(repo_path, sha).await?;
     }
+    Ok(refs)
+}
+
+/// Errs when a remote-tracking ref's tip object is missing: `--contains` skips such a
+/// ref and still exits 0, while a plain listing exits nonzero.
+async fn confirm_remote_tips(repo_path: &str, sha: &str) -> AppResult<()> {
     let tips = run_git_raw(
-        Some(&repo_path),
+        Some(repo_path),
         &["for-each-ref", "refs/remotes", "--format=%(objecttype)"],
         DEFAULT_TIMEOUT,
     )
     .await?;
     if tips.code != 0 {
-        return Err(failed(&tips));
+        return Err(remote_check_failed(sha, &tips));
     }
-    Ok(false)
+    Ok(())
 }
 
 /// What git_unpushed_count counted against.
@@ -292,6 +335,104 @@ mod tests {
             .join("origin");
         std::fs::write(refs.join("HEAD"), "ref: refs/remotes/origin/gone\n").unwrap();
         assert!(!super::commit_on_remote(repo.clone(), local).await.unwrap());
+    }
+
+    /// A repo with these remotes configured and nothing fetched, and its HEAD's id.
+    async fn repo_with_remotes(
+        tag: &str,
+        remotes: &[&str],
+    ) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+        let (guard, base) = temp_base(tag);
+        let repo = base.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        for name in remotes {
+            // Written directly, so a name nested in another's needs no `remote add`.
+            let key = format!("remote.{name}.url");
+            run(&repo, &["config", &key, "../unfetched.git"]).await;
+        }
+        let head = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        (guard, base, repo, head)
+    }
+
+    /// A loose tracking ref naming an object the repo lacks, which update-ref refuses.
+    fn write_missing_tip(base: &std::path::Path, remote: &str) {
+        let refs = base.join(".git").join("refs").join("remotes").join(remote);
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(
+            refs.join("lost"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn commit_remotes_names_each_holder_once_in_order() {
+        let (_guard, _, repo, head) =
+            repo_with_remotes("remotes-two", &["upstream", "origin", "empty"]).await;
+        for r in ["upstream/main", "origin/main", "origin/feature/x"] {
+            let full = format!("refs/remotes/{r}");
+            run(&repo, &["update-ref", &full, "HEAD"]).await;
+        }
+        assert_eq!(
+            super::commit_remotes(repo.clone(), head).await.unwrap(),
+            ["origin", "upstream"]
+        );
+        commit_empty(&repo, "local").await;
+        let local = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        assert!(super::commit_remotes(repo, local).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn commit_remotes_splits_at_the_longest_configured_remote() {
+        let (_guard, _, repo, head) = repo_with_remotes("remotes-nested", &["a", "a/b"]).await;
+        run(&repo, &["update-ref", "refs/remotes/a/b/main", "HEAD"]).await;
+        assert_eq!(super::commit_remotes(repo, head).await.unwrap(), ["a/b"]);
+    }
+
+    #[tokio::test]
+    async fn commit_remotes_leaves_out_an_unconfigured_remote() {
+        let (_guard, base, repo, head) = repo_with_remotes("remotes-stale", &["origin"]).await;
+        run(&repo, &["update-ref", "refs/remotes/old/main", "HEAD"]).await;
+        let got = super::commit_remotes(repo.clone(), head.clone()).await;
+        assert!(got.unwrap().is_empty());
+        // The stale ref answers `--contains`, but origin's own tip can't be read.
+        write_missing_tip(&base, "origin");
+        let result = super::commit_remotes(repo, head).await;
+        assert!(matches!(result, Err(AppError::Command(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn commit_remotes_reads_past_a_dangling_remote_head_symref() {
+        let (_guard, _, repo, head) = repo_with_remotes("remotes-dangling", &["origin"]).await;
+        run(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/gone",
+            ],
+        )
+        .await;
+        assert!(super::commit_remotes(repo, head).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn commit_remotes_errs_on_every_read_it_cannot_make() {
+        let (_guard, base, repo, head) = repo_with_remotes("remotes-errs", &["origin"]).await;
+        let unknown = "0123456789abcdef0123456789abcdef01234567";
+        let result = super::commit_remotes(repo.clone(), unknown.into()).await;
+        assert!(matches!(result, Err(AppError::Command(_))), "{result:?}");
+        let result = super::commit_remotes(repo.clone(), "--all".into()).await;
+        assert!(
+            matches!(result, Err(AppError::InvalidArgument(_))),
+            "{result:?}"
+        );
+        write_missing_tip(&base, "origin");
+        let result = super::commit_remotes(repo.clone(), head.clone()).await;
+        assert!(matches!(result, Err(AppError::Command(_))), "{result:?}");
+        std::fs::rename(base.join(".git"), base.join("git-moved")).unwrap();
+        let result = super::commit_remotes(repo, head).await;
+        assert!(matches!(result, Err(AppError::Command(_))), "{result:?}");
     }
 
     /// Expected `git_unpushed_count` answer: (count, basis, default branch), with the

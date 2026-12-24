@@ -558,8 +558,34 @@ fn has_extension_in(name: &str, list: &[&str]) -> bool {
         .is_some_and(|(_, ext)| list.iter().any(|refused| refused.eq_ignore_ascii_case(ext)))
 }
 
-/// Whether the default action would run this path, by its name alone. On
-/// Windows any `:` in the final name is refused, since an alternate data stream
+/// Whether macOS `open` hands a regular file of this name and mode to Terminal,
+/// which runs it: an execute bit and no extension to pick another program by. A
+/// leading dot starts no extension there. A space, a control or a non-ASCII
+/// character after the dot counts as no extension, so doubt refuses.
+fn runs_without_extension(name: &str, mode: u32) -> bool {
+    let has_extension = name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        stem.contains(|c| c != '.') && !ext.is_empty() && ext.chars().all(|c| c.is_ascii_graphic())
+    });
+    mode & 0o111 != 0 && !has_extension
+}
+
+/// The mode of the regular file at `path`; None for anything else, a link included,
+/// whose own name says nothing about its target.
+#[cfg(unix)]
+fn regular_file_mode(path: &str) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.is_file().then(|| meta.permissions().mode())
+}
+
+/// Windows files carry no execute bit.
+#[cfg(not(unix))]
+fn regular_file_mode(_path: &str) -> Option<u32> {
+    None
+}
+
+/// Whether the default action would run this path, by its name and, on macOS, its
+/// execute bits. On Windows any `:` in the final name is refused, since an alternate data stream
 /// (`x.txt:evil.exe`) opens as the stream's type, and so is a `.{<GUID>}` name,
 /// file or folder; elsewhere both are ordinary names. Both checks precede the
 /// directory arm: a directory's index stream (`dir::$INDEX_ALLOCATION`) reports
@@ -577,7 +603,13 @@ fn default_open_refused(path: &str) -> bool {
     if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
         return is_bundle_dir_name(name);
     }
-    has_extension_in(name, DEFAULT_OPEN_REFUSED)
+    if has_extension_in(name, DEFAULT_OPEN_REFUSED) {
+        return true;
+    }
+    // The untrimmed name: only Win32 drops trailing dots and spaces.
+    let whole_name = path.rsplit('/').next().unwrap_or(path);
+    cfg!(target_os = "macos")
+        && regular_file_mode(path).is_some_and(|mode| runs_without_extension(whole_name, mode))
 }
 
 /// [`default_open_refused`], plus the link's target when the final component is
@@ -609,7 +641,8 @@ pub async fn open_with_default(path: String) -> AppResult<()> {
 
 /// What sits at a repo-relative path, by an lstat of its final component (a
 /// junction reads as a symlink): "missing", "file", "dir" or "symlink". Read-only;
-/// any failure other than NotFound/NotADirectory is an Err, never "missing".
+/// any failure other than NotFound/NotADirectory is an Err, never "missing", and so
+/// is a path under a linked folder, which can lead out of the repository.
 #[tauri::command]
 pub async fn path_kind(repo_path: String, rel_path: String) -> AppResult<&'static str> {
     path_kind_at(&repo_path, &rel_path)
@@ -617,7 +650,7 @@ pub async fn path_kind(repo_path: String, rel_path: String) -> AppResult<&'stati
 
 fn path_kind_at(repo: &str, rel: &str) -> AppResult<&'static str> {
     use crate::git::diff::is_repo_relative;
-    use crate::git::ops::{discard_rel_path, discard_shown};
+    use crate::git::ops::{discard_rel_path, discard_shown, linked_component, DISCARD_LINKED};
 
     if !is_repo_relative(rel) {
         return Err(AppError::InvalidArgument(format!(
@@ -625,10 +658,14 @@ fn path_kind_at(repo: &str, rel: &str) -> AppResult<&'static str> {
             discard_shown(rel)
         )));
     }
-    let rel = discard_rel_path(rel).map_err(|why| {
+    let refusal = |why: &str| {
         AppError::InvalidArgument(format!("Can't check {}: {why}.", discard_shown(rel)))
-    })?;
-    match std::fs::symlink_metadata(Path::new(repo).join(rel)) {
+    };
+    let clean = discard_rel_path(rel).map_err(refusal)?;
+    if linked_component(repo, &clean, false)? {
+        return Err(refusal(DISCARD_LINKED));
+    }
+    match std::fs::symlink_metadata(Path::new(repo).join(clean)) {
         Ok(meta) if meta.file_type().is_symlink() => Ok("symlink"),
         Ok(meta) if meta.is_dir() => Ok("dir"),
         Ok(_) => Ok("file"),
@@ -1884,6 +1921,63 @@ mod tests {
         assert!(!default_open_refusal(plain.to_str().unwrap()).unwrap());
     }
 
+    #[test]
+    fn a_runnable_file_without_an_extension_runs_on_macos() {
+        for name in [
+            "install",
+            "my tool",
+            ".hidden",
+            "..x",
+            "run.",
+            "run.txt.",
+            "v1.2 beta",
+            "x.txt ",
+            "x.txté",
+        ] {
+            for mode in [0o100755, 0o100744, 0o100654, 0o100645] {
+                assert!(runs_without_extension(name, mode), "{name:?} {mode:o}");
+            }
+            assert!(!runs_without_extension(name, 0o100644), "{name:?}");
+        }
+        for name in ["notes.txt", "a.b.md", ".eslintrc.json", "x.py3", "x.c++"] {
+            assert!(!runs_without_extension(name, 0o100755), "{name:?}");
+        }
+    }
+
+    /// Only macOS's opener runs such a file, and a link's own name never decides.
+    #[cfg(unix)]
+    #[test]
+    fn default_open_refusal_reads_execute_bits_on_macos_only() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name).to_str().unwrap().to_string();
+        for (name, mode) in [("tool", 0o755), ("LICENSE", 0o644), ("notes.txt", 0o755)] {
+            std::fs::write(at(name), b"x").unwrap();
+            std::fs::set_permissions(at(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        symlink(at("tool"), at("link.txt")).unwrap();
+        symlink(at("notes.txt"), at("docs")).unwrap();
+        std::fs::create_dir(at("folder")).unwrap();
+        assert_eq!(regular_file_mode(&at("tool")).unwrap() & 0o777, 0o755);
+        for other in ["link.txt", "folder", "absent"] {
+            assert_eq!(regular_file_mode(&at(other)), None, "{other}");
+        }
+        for (name, runs) in [
+            ("tool", true),
+            ("link.txt", true),
+            ("LICENSE", false),
+            ("notes.txt", false),
+            ("docs", false),
+            ("folder", false),
+        ] {
+            assert_eq!(
+                default_open_refusal(&at(name)).unwrap(),
+                runs && cfg!(target_os = "macos"),
+                "{name}"
+            );
+        }
+    }
+
     /// The refusal returns before the opener runs: the file doesn't exist, so a
     /// guard that let it through would surface the opener's own error instead.
     #[tokio::test]
@@ -1923,6 +2017,17 @@ mod tests {
             ("sub/link", "symlink"),
         ] {
             assert_eq!(path_kind_at(repo, rel).unwrap(), kind, "{rel}");
+        }
+        // Under a linked folder: an Err whether or not anything is there.
+        std::fs::write(outside.path().join("config"), b"x").unwrap();
+        for rel in ["sub/link/config", "sub/link/absent"] {
+            match path_kind_at(repo, rel) {
+                Err(AppError::InvalidArgument(m)) => assert_eq!(
+                    m,
+                    format!("Can't check {rel}: it's reached through a symbolic link or junction.")
+                ),
+                other => panic!("{rel}: {other:?}"),
+            }
         }
         for bad in ["../x", "/etc/x", "", ".git/config", "sub/../a.txt"] {
             assert!(

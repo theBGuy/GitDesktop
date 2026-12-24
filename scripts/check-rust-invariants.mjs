@@ -477,6 +477,12 @@ const COMPARE_ENDPOINT_ALLOWLIST = [
     rationale:
       "validates both ends with full_sha at fn entry, so no branch name, brace, `#` or `?` reaches the basehead",
   },
+  {
+    file: "forge/web_links.rs",
+    fn: "compare_path",
+    rationale:
+      "a browser address, not a `gh api` endpoint: forge_web_link passes both names through validate_branch_name before any spawn, and web_link percent-encodes every segment",
+  },
 ];
 
 // Check F. Production reads that keep git's short form on purpose, verified by
@@ -498,6 +504,12 @@ const BARE_REV_ALLOWLIST = [
     fn: "github_compare_path",
     rationale:
       "validates both ends of the compare range with full_sha at fn entry, so no branch name or tag can reach the rev position",
+  },
+  {
+    file: "forge/web_links.rs",
+    fn: "compare_path",
+    rationale:
+      "a browser address the forge resolves, not a git rev; its segments are check E's (validate_branch_name, then percent-encoded)",
   },
   {
     file: "git/compare.rs",

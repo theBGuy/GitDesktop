@@ -4,9 +4,14 @@ import {
   deletedNothingToOpen,
   fileMenuOpens,
   hintSlots,
+  notInWorkingTree,
   type OpenChangedFileAction,
   openChangedFileAction,
+  openWorkingFileAction,
+  revealWorkingPath,
   runOpenChangedFile,
+  runOpenWorkingFile,
+  workingFilePath,
 } from "@/features/repository/open-changed-file";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import {
@@ -826,5 +831,111 @@ describe("submodule rows", () => {
     held.resolve("dir");
     await first;
     expect(openSub).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a path with no status entry", () => {
+  const PATH = "docs/a b/naïve.md";
+  const ABS = "C:\\repo\\docs\\a b\\naïve.md";
+  const open = (via: "editor" | "default", editorPath = EDITOR) =>
+    openWorkingFileAction({
+      relPath: PATH,
+      repoPath: REPO,
+      editorPath,
+      windows: true,
+      via,
+    });
+  const run = (via: "editor" | "default") => () =>
+    runOpenWorkingFile(open(via), REPO, notInWorkingTree, "refuse");
+  const ROUTES: [string, () => Promise<void>][] = [
+    ["editor", run("editor")],
+    ["default", run("default")],
+    [
+      "reveal",
+      () => revealWorkingPath({ relPath: PATH, repoPath: REPO, windows: true }),
+    ],
+  ];
+  const opened = () =>
+    [openWithProgram, openWithDefault, revealInExplorer].flatMap(
+      (fn) => vi.mocked(fn).mock.calls,
+    );
+
+  it("joins with the platform's separator, the relative part included", () => {
+    expect(workingFilePath(REPO, PATH, true)).toBe(ABS);
+    expect(workingFilePath("/repo", PATH, false)).toBe(`/repo/${PATH}`);
+  });
+
+  it("always probes, and the editor route without an editor opens the default", () => {
+    const shared = {
+      relPath: PATH,
+      absolutePath: ABS,
+      probeWorkingFile: true,
+    };
+    expect(open("editor")).toEqual({
+      kind: "editor",
+      program: EDITOR,
+      ...shared,
+    });
+    for (const action of [open("editor", ""), open("default")])
+      expect(action).toEqual({ kind: "default", ...shared });
+  });
+
+  it("a failed probe toasts and opens nothing, on every route", async () => {
+    for (const [route, go] of ROUTES) {
+      vi.clearAllMocks();
+      const refused = new Error("invalid file path");
+      vi.mocked(pathKind).mockRejectedValueOnce(refused);
+      await go();
+      expect(toastError, route).toHaveBeenCalledExactlyOnceWith(refused);
+      expect(opened(), route).toEqual([]);
+    }
+  });
+
+  it("a missing path says so without claiming a deletion, on every route", async () => {
+    for (const [route, go] of ROUTES) {
+      vi.clearAllMocks();
+      vi.mocked(pathKind).mockResolvedValueOnce("missing");
+      await go();
+      expect(toast.info, route).toHaveBeenCalledExactlyOnceWith(
+        `${PATH} isn't in your working tree.`,
+      );
+      expect(opened(), route).toEqual([]);
+    }
+  });
+
+  it("a switch during the probe opens nothing and adds no second toast, failed or not", async () => {
+    for (const [route, go] of ROUTES)
+      for (const fails of [false, true]) {
+        vi.clearAllMocks();
+        if (fails) vi.mocked(pathKind).mockRejectedValueOnce(new Error("gone"));
+        else vi.mocked(pathKind).mockResolvedValueOnce("file");
+        vi.mocked(refuseIfSwitched).mockReturnValueOnce(true);
+        await go();
+        expect(opened(), route).toEqual([]);
+        expect(toastError, route).not.toHaveBeenCalled();
+      }
+  });
+
+  it("a repeat while the probe runs is dropped, on every route", async () => {
+    for (const [route, go] of ROUTES) {
+      vi.clearAllMocks();
+      const answer = deferred<PathKind>();
+      vi.mocked(pathKind).mockReturnValueOnce(answer.promise);
+      const first = go();
+      await go();
+      expect(pathKind, route).toHaveBeenCalledTimes(1);
+      answer.resolve("file");
+      await first;
+      expect(opened(), route).toHaveLength(1);
+    }
+  });
+
+  it("reveals whatever is there", async () => {
+    for (const kind of ["file", "symlink", "dir"] as const) {
+      vi.clearAllMocks();
+      vi.mocked(pathKind).mockResolvedValueOnce(kind);
+      await revealWorkingPath({ relPath: PATH, repoPath: REPO, windows: true });
+      expect(revealInExplorer).toHaveBeenCalledExactlyOnceWith(ABS);
+    }
   });
 });

@@ -2041,6 +2041,7 @@ export function LocalPrView({
             compare={pr.head}
             filterSurface="local-pr-files"
             revealInScrollHost
+            workingTree={headIsCurrent}
           />
         </div>
       )}

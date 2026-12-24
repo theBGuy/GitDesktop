@@ -20,6 +20,7 @@ import { BranchSwitcher } from "@/features/repository/BranchSwitcher";
 import {
   forgeDetectForkPrForBranch,
   forgeStatus,
+  forgeWebRemotes,
   getSecret,
   gitBranchDivergence,
   gitBranches,
@@ -33,7 +34,12 @@ import {
   gitStatus,
   readRepoBranchRules,
 } from "@/lib/git/api";
-import type { Branch, BranchHead, RemoteBranch } from "@/lib/git/types";
+import type {
+  Branch,
+  BranchHead,
+  ForgeStatus,
+  RemoteBranch,
+} from "@/lib/git/types";
 import { listUserWorktrees } from "@/lib/git/worktree";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { loadSettings } from "@/lib/settings/api";
@@ -62,6 +68,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitStashCount: vi.fn(),
   readRepoBranchRules: vi.fn(),
   forgeStatus: vi.fn(),
+  forgeWebRemotes: vi.fn(),
   getSecret: vi.fn(),
   // The publish route's reads.
   gitRemoteUrl: vi.fn(),
@@ -273,6 +280,31 @@ describe("a branch tracking the remote's default branch under another name", () 
       name: "Publish as origin/feat",
     });
     expect(publish.getAttribute("aria-disabled")).not.toBe("true");
+  });
+
+  it("offers its page, and a remote-only row its own", async () => {
+    vi.mocked(forgeStatus).mockResolvedValue({
+      provider: "github",
+      implemented: {},
+    } as ForgeStatus);
+    vi.mocked(forgeWebRemotes).mockResolvedValue([
+      { name: "origin", provider: "github", lookup: false },
+    ]);
+    reads.branches.push(startPointRow());
+    reads.remoteBranches = [
+      { name: "idea", remote: "origin", lastCommitDate: "2026-11-01" },
+    ];
+    const { user } = renderSwitcher();
+    await openList(user);
+    for (const name of ["feat", "idea"]) {
+      const menu = await openRowMenu(user, name);
+      const view = await within(menu).findByRole("menuitem", {
+        name: "View on GitHub",
+      });
+      expect(view.getAttribute("aria-disabled")).not.toBe("true");
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    }
   });
 
   it("asks the publish confirm when the remote lacks the name, then pushes with set-upstream", async () => {

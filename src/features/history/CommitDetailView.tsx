@@ -80,6 +80,11 @@ import {
 import { usePrCapabilities } from "@/features/pulls/usePrCapabilities";
 import { isConflictedEntry } from "@/features/repository/bulk-row-targets";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
+import {
+  openCommitPage,
+  useViewOnHost,
+  ViewCommitItem,
+} from "@/features/repository/view-on-host";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
 import {
@@ -94,6 +99,7 @@ import { type CommitParent, headBranchPin } from "@/lib/git/api";
 import { sameDiffContent } from "@/lib/git/diff-content";
 import { splitUnifiedDiff } from "@/lib/git/diff-split";
 import {
+  commitInHistoryOptions,
   commitParentsOptions,
   opStateOptions,
   repoStatusOptions,
@@ -120,7 +126,7 @@ import {
   type RepoStatus,
 } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/handler-registry";
-import { useAvailableActions } from "@/lib/hotkeys/hotkeys";
+import { useAvailableActions, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useConfirm } from "@/lib/stores/confirm";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
@@ -418,6 +424,19 @@ export function CommitDetailView({
     ...repoStatusOptions(repoPath),
     select: selectHead,
   }).data;
+  // Whether the commit is in HEAD's history, which is what makes today's file at
+  // a listed path this branch's file. Read once the pointer or focus reaches the
+  // file list, so merely showing a commit costs nothing.
+  const [filesIntentHash, setFilesIntentHash] = useState<string | null>(null);
+  const armFiles = () => {
+    if (filesIntentHash !== hash) setFilesIntentHash(hash);
+  };
+  const headOid = head?.oid ?? null;
+  const inHistory = useQuery({
+    ...commitInHistoryOptions(repoPath, hash, headOid ?? ""),
+    enabled: headOid !== null && filesIntentHash === hash,
+  });
+  const queryClient = useQueryClient();
   const { requestAmend, forcePushDialog } = useAmendWithConfirm(repoPath);
   // HEAD's dates change here; any other commit routes through History's
   // palette action, which owns the editable set, and only for the commit
@@ -426,6 +445,13 @@ export function CommitDetailView({
   // The dialog belongs to the repository visit it opened in.
   useRepoVisitReset(repoPath, () => setEditDates(null));
   const visitKey = useRepoVisitKey(repoPath);
+  const viewOnHost = useViewOnHost(repoPath);
+  // A hidden tab's view unregisters, so the entry opens the commit on screen.
+  useHotkeyAction(
+    "view-commit-on-forge",
+    () => void openCommitPage(queryClient, repoPath, hash, viewOnHost),
+    viewOnHost.present,
+  );
   const datesRouteLive = useAvailableActions().has("edit-commit-dates");
   const storeSelectedHash = useUiStore((s) => s.selectedCommitHash);
   // Compare and a local pull request host this view too; there, History's
@@ -460,7 +486,6 @@ export function CommitDetailView({
   const checkoutCommit = useCheckoutCommit(repoPath);
   const revertCommit = useRevertCommit(repoPath);
   const cherryPick = useCherryPick(repoPath);
-  const queryClient = useQueryClient();
   // The live commit and repo, for the merge route's post-read staleness check.
   const liveHash = useLatestRef(hash);
   const liveRepo = useLatestRef(repoPath);
@@ -1054,6 +1079,12 @@ export function CommitDetailView({
                     >
                       Copy SHA
                     </DropdownMenuItem>
+                    <ViewCommitItem
+                      item={DropdownMenuItem}
+                      repoPath={repoPath}
+                      sha={hash}
+                      viewOnHost={viewOnHost}
+                    />
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
@@ -1105,6 +1136,9 @@ export function CommitDetailView({
                 <FileRowActions
                   repoPath={repoPath}
                   blameRev={hash}
+                  workingTree={inHistory.data === true}
+                  rowsOf={files.isPlaceholderData ? undefined : hash}
+                  onIntent={armFiles}
                   onKeyDown={onFilesKeyDown}
                 >
                   <FileTreeRows

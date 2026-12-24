@@ -72,6 +72,7 @@ export function BranchDiffView({
   compare,
   filterSurface,
   revealInScrollHost = false,
+  workingTree,
 }: {
   repoPath: string;
   /** The base as the view shows it. */
@@ -85,6 +86,8 @@ export function BranchDiffView({
   /** Find's reveal moves the scroll hosts above the diff: a host that puts
    *  this view inside a scrolling detail column. */
   revealInScrollHost?: boolean;
+  /** The diff's branch is the one checked out here (see `FileRowActions`). */
+  workingTree?: boolean;
 }) {
   const files = useBranchDiffFiles(repoPath, baseRev, compare);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -341,6 +344,8 @@ export function BranchDiffView({
             <FileRowActions
               repoPath={repoPath}
               blameRev={sides?.compareRev}
+              workingTree={workingTree}
+              rowsOf={files.isPlaceholderData ? undefined : cmpKey}
               onKeyDown={onFilesKeyDown}
             >
               <FileTreeRows
