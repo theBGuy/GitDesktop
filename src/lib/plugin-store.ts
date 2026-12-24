@@ -13,8 +13,6 @@ import { storeName } from "@/lib/test-mode";
 const AUTOSAVE_STORES: ReadonlySet<string> = new Set([
   "analytics.json",
   "notifications.json",
-  "plans.json",
-  "research.json",
 ]);
 
 /**

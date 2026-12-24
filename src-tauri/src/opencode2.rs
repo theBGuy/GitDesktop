@@ -303,7 +303,7 @@ pub(crate) enum Effect {
 }
 
 impl Effect {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Allow => "allow",
             Self::Deny => "deny",
@@ -482,7 +482,7 @@ const LEFT_BRACE_ESCAPE: &str = concat!('\\', "u007b");
 /// pattern ending in a space and `*` also matches the input before that space.
 /// `Insensitive` folds ASCII letters only where JS folds every letter, so this is exact for
 /// ASCII inputs, which is all this module passes (the literal mirrored actions).
-fn wildcard_match(input: &str, pattern: &str, case: MatchCase) -> bool {
+pub(crate) fn wildcard_match(input: &str, pattern: &str, case: MatchCase) -> bool {
     let units = |text: &str| -> Vec<u16> {
         text.encode_utf16()
             .map(|unit| if unit == BACKSLASH { SLASH } else { unit })
@@ -731,7 +731,7 @@ fn agent_id(agent: &Value) -> Option<&str> {
 }
 
 /// An agent entry's `permissions`, `None` unless every element is a well-formed rule.
-fn agent_rules(agent: &Value) -> Option<Vec<Rule>> {
+pub(crate) fn agent_rules(agent: &Value) -> Option<Vec<Rule>> {
     agent
         .get("permissions")?
         .as_array()?

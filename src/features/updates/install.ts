@@ -1,4 +1,10 @@
 import { toast } from "sonner";
+import { shutdownSessions } from "@/features/agent/api";
+import {
+  isAtRest,
+  reopenAgentSessions,
+  useAgentStore,
+} from "@/features/agent/store";
 import {
   closeAllTerminals,
   holdTerminalOpens,
@@ -12,6 +18,20 @@ import { installUpdate, type Update } from "@/lib/updater";
  *  one, and a second press mid-download would download again alongside it. */
 let installing = false;
 
+/** Whether a session of this window works; another window's ends with that window. */
+const sessionsRun = () =>
+  Object.values(useAgentStore.getState().summaries).some(
+    (summary) => !summary.heldElsewhere && !isAtRest(summary),
+  );
+
+/** "" when nothing that ran was stopped. */
+function stoppedSentence(terminals: boolean, sessions: boolean): string {
+  if (terminals && sessions)
+    return " Running tasks, terminals and agent sessions were stopped.";
+  if (terminals) return " Running tasks and terminals were stopped.";
+  return sessions ? " Running agent sessions were stopped." : "";
+}
+
 /**
  * Installs an update behind a live progress toast, then relaunches. Shared by
  * the launch check and the Settings "Check for updates" button so the install
@@ -22,7 +42,9 @@ let installing = false;
  * install, since Windows exits inside it without the backend's exit hook: new
  * opens are held and the ones in flight awaited first, so none lands after the
  * close, and a failed close skips the install (the download is kept) and lifts
- * the hold, as any failed install does.
+ * the hold, as any failed install does. The agent sessions end after them the same
+ * way, whatever "Hide AI" says (they run on under it), and can start again unless
+ * the app is restarting.
  */
 export async function installUpdateWithToast(
   update: Update,
@@ -31,11 +53,13 @@ export async function installUpdateWithToast(
   if (installing) return;
   installing = true;
   const id = toast.loading(`Downloading v${update.version}…`);
-  // Set once a close-all stopped something: a later failure must say so.
+  // Set once something that ran was stopped: a later failure must say so.
   let terminalsClosed = false;
+  let sessionsStopped = false;
+  let sessionsShut = false;
   // Written inside the install hook, so typed by assertion: a plain null
   // initializer would narrow them to null for the reads after it.
-  let closeFailure = null as { error: unknown } | null;
+  let closeFailure = null as { title: string; error: unknown } | null;
   let releaseOpens = null as (() => void) | null;
   let releaseAnnouncements = null as (() => void) | null;
   try {
@@ -68,10 +92,26 @@ export async function installUpdateWithToast(
         const closed = await closeAllTerminals();
         if (!closed.ok) {
           // Windows would exit inside the install with a process still alive.
-          closeFailure = { error: closed.error };
+          closeFailure = {
+            title: `Couldn't stop running tasks and terminals, so v${update.version} wasn't installed.`,
+            error: closed.error,
+          };
           return false;
         }
         terminalsClosed = closed.wasRunning;
+        const wereRunning = sessionsRun();
+        // From the call on: a refused one can have ended some of them.
+        sessionsShut = true;
+        try {
+          await shutdownSessions();
+        } catch (error) {
+          closeFailure = {
+            title: `Couldn't stop running agent sessions, so v${update.version} wasn't installed.${stoppedSentence(terminalsClosed, false)}`,
+            error,
+          };
+          return false;
+        }
+        sessionsStopped = wereRunning;
         onProceed?.();
         return true;
       },
@@ -80,20 +120,21 @@ export async function installUpdateWithToast(
       toast.dismiss(id);
       if (closeFailure) {
         toastComposedError({
-          title: `Couldn't stop running tasks and terminals, so v${update.version} wasn't installed.`,
+          title: closeFailure.title,
           errors: [closeFailure.error],
         });
       }
       return;
     }
+    sessionsShut = false;
     // relaunch() restarts the app, so this rarely shows.
     toast.success("Update installed — restarting…", { id });
   } catch (e) {
     toast.dismiss(id);
-    if (terminalsClosed) {
+    const stopped = stoppedSentence(terminalsClosed, sessionsStopped);
+    if (stopped) {
       toastComposedError({
-        title:
-          "Couldn't install the update. Running tasks and terminals were stopped.",
+        title: `Couldn't install the update.${stopped}`,
         errors: [e],
       });
     } else {
@@ -102,6 +143,13 @@ export async function installUpdateWithToast(
   } finally {
     releaseOpens?.();
     releaseAnnouncements?.();
+    if (sessionsShut)
+      void reopenAgentSessions().catch((error) =>
+        toastComposedError({
+          title: "Agent sessions can't start again until GitDesktop restarts.",
+          errors: [error],
+        }),
+      );
     installing = false;
   }
 }

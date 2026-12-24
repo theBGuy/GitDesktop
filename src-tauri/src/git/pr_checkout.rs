@@ -867,6 +867,56 @@ pub async fn native_pr_checkout_worktree(
     .await
 }
 
+/// A PR's fetched head.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrHead {
+    pub commit: String,
+    /// The head branch's name on the forge.
+    pub branch: String,
+}
+
+/// The fetch half of a checkout: writes no branch and no worktree. No local branch takes
+/// the head's name, so a reserved one is fetched too.
+async fn head_fetch_core(
+    state: &AppState,
+    repo_path: &str,
+    number: u64,
+    forge: &str,
+    src: PrCheckoutSource,
+    cred: &[String],
+) -> AppResult<PrHead> {
+    validate_branch(&src.head)?;
+    let top = checkout_top(repo_path).await?;
+    let (commit, _) = fetch_pr_tip(state, repo_path, &top, number, forge, &src, cred).await?;
+    Ok(PrHead {
+        commit,
+        branch: src.head,
+    })
+}
+
+/// Fetches a PR's head and answers its commit, for work that starts from it. Nothing but
+/// a same-repository head's remote-tracking ref keeps the commit from git's cleanup.
+#[tauri::command]
+pub async fn pr_head_fetch(
+    state: tauri::State<'_, AppState>,
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<PrHead> {
+    let forge = worktree_forge(
+        crate::forge::detect_non_github(&repo_path)
+            .await
+            .map(|(p, _)| p),
+    );
+    let src = checkout_source(&repo_path, number, forge, lens.as_deref()).await?;
+    let cred = fetch_credentials(&repo_path, &src.from).await?;
+    Box::pin(head_fetch_core(
+        &state, &repo_path, number, forge, src, &cred,
+    ))
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,6 +1157,91 @@ mod tests {
     }
 
     const ALL: [Arm; 3] = [Arm::Gl, Arm::Bb, Arm::Bbf];
+
+    /// Every ref, worktree and HEAD of the clone but `refs/remotes/origin/feat`, which a
+    /// same-repository checkout writes too, and whether there is a FETCH_HEAD.
+    async fn all_but_tracking(fx: &Fx) -> (Vec<String>, String, String, bool) {
+        let list = ["for-each-ref", "--format=%(refname) %(objectname)"];
+        let refs = run(&fx.clone, &list).await;
+        let refs = refs
+            .lines()
+            .filter(|r| !r.starts_with("refs/remotes/origin/feat "))
+            .map(str::to_string)
+            .collect();
+        let fetch_head = std::path::Path::new(&fx.clone).join(".git/FETCH_HEAD");
+        (
+            refs,
+            worktrees(&fx.clone).await,
+            head_ref(&fx.clone).await,
+            fetch_head.exists(),
+        )
+    }
+
+    /// Each forge's own ref, a fork's included: the head's commit arrives, and nothing is
+    /// written but what a checkout's fetch writes.
+    #[tokio::test]
+    async fn a_head_fetch_writes_no_branch_and_no_worktree() {
+        for at in 0..7 {
+            let fx = forge_fixture("head").await;
+            let (forge, src, tracked) = match at {
+                0 => ("GitHub", gh("feat", true, false, Some("alice")), false),
+                1 => ("GitHub", gh("feat", true, false, None), false),
+                2 => ("GitHub", gh("feat", false, true, None), true),
+                3 => ("GitLab", gl("feat", true, Some("alice")), false),
+                4 => ("GitLab", gl("feat", false, None), true),
+                5 => ("Bitbucket", arm(&fx, Arm::Bb).0, true),
+                _ => ("Bitbucket", arm(&fx, Arm::Bbf).0, false),
+            };
+            let before = all_but_tracking(&fx).await;
+            let state = AppState::default();
+            let head = head_fetch_core(&state, &fx.clone, 7, forge, src, &[])
+                .await
+                .unwrap();
+            let (commit, branch) = (fx.tip.clone(), "feat".to_string());
+            assert_eq!(head, PrHead { commit, branch }, "row {at}");
+            run(&fx.clone, &["cat-file", "-e", &head.commit]).await;
+            assert_eq!(all_but_tracking(&fx).await, before, "row {at}");
+            let tracking = ["rev-parse", "-q", "--verify", "refs/remotes/origin/feat"];
+            assert_eq!(exit(&fx.clone, &tracking).await == 0, tracked, "row {at}");
+        }
+    }
+
+    /// A head that moved on, or was rewritten, answers its commit of now.
+    #[tokio::test]
+    async fn a_head_fetch_follows_a_head_that_moved() {
+        let fx = forge_fixture("head-moved").await;
+        let state = AppState::default();
+        let fetch = || async {
+            let src = arm(&fx, Arm::Gl).0;
+            head_fetch_core(&state, &fx.clone, 7, "GitLab", src, &[])
+                .await
+                .unwrap()
+                .commit
+        };
+        assert_eq!(fetch().await, fx.tip);
+        let further = advance(&fx, "b.txt").await;
+        assert_eq!(fetch().await, further);
+        run(&fx.seed, &["reset", "-q", "--hard", "main"]).await;
+        let rewritten = advance(&fx, "c.txt").await;
+        assert_eq!(fetch().await, rewritten);
+    }
+
+    /// A kept agent session's branch is a head like any other here, while a checkout
+    /// refuses to make a local branch of that name.
+    #[tokio::test]
+    async fn a_head_fetch_takes_a_session_branch_and_refuses_a_broken_name() {
+        let fx = forge_fixture("head-names").await;
+        let state = AppState::default();
+        let fetch = |head: &'static str| {
+            let src = gh(head, true, false, Some("alice"));
+            head_fetch_core(&state, &fx.clone, 7, "GitHub", src, &[])
+        };
+        assert_eq!(fetch("gd/session/abc").await.unwrap().commit, fx.tip);
+        for broken in ["-x", "a:b"] {
+            let err = fetch(broken).await.unwrap_err();
+            assert!(matches!(err, AppError::InvalidArgument(_)), "{err}");
+        }
+    }
 
     #[test]
     fn pr_local_branch_name_prefixes_only_a_fork_with_an_owner() {
@@ -1475,6 +1610,24 @@ mod tests {
         assert_eq!(config(&fx.clone, "branch.feat.remote").await.0, 1);
 
         worktree_tracking_rows().await;
+    }
+
+    /// The user asked for it, so what is there of it is theirs, as after any `worktree add`.
+    #[tokio::test]
+    async fn a_worktree_checkout_stays_when_a_hook_fails() {
+        let fx = forge_fixture("wt-hook-fails").await;
+        let (src, forge, local) = arm(&fx, Arm::Gl);
+        let hook = std::path::Path::new(&fx.clone).join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        crate::test_exec::write_executable(&hook, "#!/bin/sh\necho no install >&2\nexit 3\n");
+        let path = beside(&fx, "wt");
+        let error = wt(&fx, forge, &src, &path, None).await.unwrap_err();
+        assert!(
+            matches!(&error, AppError::Git { stderr, .. } if stderr.contains("no install")),
+            "{error:?}"
+        );
+        assert_eq!(on_branch(&path).await, local);
+        assert_eq!(rev(&path, "HEAD").await, fx.tip);
     }
 
     /// The same tracking checks over the worktree flavor, per forge arm.

@@ -1,0 +1,293 @@
+[
+ {
+  "id": "build",
+  "name": "Build",
+  "mode": "primary",
+  "hidden": false,
+  "permissions": [
+   {
+    "action": "*",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "read",
+    "resource": "*.env",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.*",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.example",
+    "effect": "allow"
+   },
+   {
+    "action": "question",
+    "resource": "*",
+    "effect": "allow"
+   }
+  ]
+ },
+ {
+  "id": "general",
+  "name": "General",
+  "mode": "subagent",
+  "hidden": false,
+  "permissions": [
+   {
+    "action": "*",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "read",
+    "resource": "*.env",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.*",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.example",
+    "effect": "allow"
+   },
+   {
+    "action": "question",
+    "resource": "*",
+    "effect": "deny"
+   }
+  ]
+ },
+ {
+  "id": "explore",
+  "name": "Explore",
+  "mode": "subagent",
+  "hidden": false,
+  "permissions": [
+   {
+    "action": "*",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "read",
+    "resource": "*.env",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.*",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.example",
+    "effect": "allow"
+   },
+   {
+    "action": "*",
+    "resource": "*",
+    "effect": "deny"
+   },
+   {
+    "action": "shell",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "grep",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "glob",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "webfetch",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "websearch",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "read",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "read",
+    "resource": "*.env",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.*",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.example",
+    "effect": "allow"
+   },
+   {
+    "action": "subagent",
+    "resource": "*",
+    "effect": "deny"
+   },
+   {
+    "action": "external_directory",
+    "resource": "*",
+    "effect": "allow"
+   }
+  ]
+ },
+ {
+  "id": "compaction",
+  "name": "Compaction",
+  "mode": "primary",
+  "hidden": true,
+  "permissions": [
+   {
+    "action": "*",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "read",
+    "resource": "*.env",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.*",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.example",
+    "effect": "allow"
+   }
+  ]
+ },
+ {
+  "id": "title",
+  "name": "Title",
+  "mode": "primary",
+  "hidden": true,
+  "permissions": [
+   {
+    "action": "*",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "read",
+    "resource": "*.env",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.*",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.example",
+    "effect": "allow"
+   },
+   {
+    "action": "*",
+    "resource": "*",
+    "effect": "deny"
+   }
+  ]
+ },
+ {
+  "id": "summary",
+  "name": "Summary",
+  "mode": "primary",
+  "hidden": true,
+  "permissions": [
+   {
+    "action": "*",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "read",
+    "resource": "*.env",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.*",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.example",
+    "effect": "allow"
+   },
+   {
+    "action": "*",
+    "resource": "*",
+    "effect": "deny"
+   }
+  ]
+ },
+ {
+  "id": "plan",
+  "name": "Plan",
+  "mode": "primary",
+  "hidden": false,
+  "permissions": [
+   {
+    "action": "*",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "read",
+    "resource": "*.env",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.*",
+    "effect": "ask"
+   },
+   {
+    "action": "read",
+    "resource": "*.env.example",
+    "effect": "allow"
+   },
+   {
+    "action": "question",
+    "resource": "*",
+    "effect": "allow"
+   },
+   {
+    "action": "edit",
+    "resource": "*",
+    "effect": "deny"
+   },
+   {
+    "action": "edit",
+    "resource": "C:/home/.opencode/plan/*",
+    "effect": "allow"
+   }
+  ]
+ }
+]

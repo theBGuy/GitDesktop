@@ -31,6 +31,7 @@ export type NotificationKind =
   | "pr-review"
   | "pr-comment"
   | "agent-done"
+  | "agent-needs-you"
   | "research-done"
   | "plan-done";
 
@@ -48,6 +49,7 @@ export const AI_NOTIFICATION_KINDS: ReadonlySet<string> =
     "review-posted",
     "review-failed",
     "agent-done",
+    "agent-needs-you",
     "research-done",
     "plan-done",
   ]);
@@ -80,7 +82,12 @@ export type NotificationTarget =
       /** Persisted AutomationRunResult id — opens the app-root result dialog. */
       id: string;
     }
-  | { type: "agent" }
+  | {
+      type: "agent";
+      /** The session to open. Absent on the rows of older versions, which open the tab;
+       *  a hydrated row is untrusted, so a reader checks that it is a string. */
+      sessionId?: string;
+    }
   | {
       type: "repo";
       /** The tab to land on; absent leaves the user's current tab. Narrowed with

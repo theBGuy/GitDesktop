@@ -37,6 +37,8 @@ interface Scope {
   /** The screen's diff pane: it answers when focus sits in no usable pane
    *  and no bar is open. */
   diffPane: boolean;
+  /** A second pane beside the screen's own one. */
+  besideAnother: boolean;
   /** Whether the filter chord pressed in the pane opens find (false: the
    *  chord belongs to the pane's other owner on every arm). */
   filterChord: boolean;
@@ -44,6 +46,9 @@ interface Scope {
   modal: ModalScope | null;
   /** Where a close lands focus in place of the pane; null means the pane. */
   landing: () => HTMLElement | null;
+  /** The part of the screen the pane belongs to, whose focus is its own; null
+   *  means the pane alone. */
+  half: () => HTMLElement | null;
 }
 
 export interface FindSnapshot {
@@ -139,28 +144,37 @@ function ensureScope(id: string): Scope {
       root: null,
       available: false,
       diffPane: false,
+      besideAnother: false,
       filterChord: true,
       modal: null,
-      landing: noLanding,
+      landing: nowhere,
+      half: nowhere,
     };
     scopes.set(id, scope);
   }
   return scope;
 }
 
-const noLanding = () => null;
+const nowhere = () => null;
 
-/** `modal` is fixed for the hook's life (React position); `landing` is read
- *  at close time, so the hook hands a stable reader of its latest option. */
+/** `modal` is fixed for the hook's life (React position); `landing` and
+ *  `half` are read when they are needed, so the hook hands stable readers of
+ *  its latest options. */
 export function registerScope(
   id: string,
   modal: ModalScope | null,
   landing: () => HTMLElement | null,
+  half: () => HTMLElement | null = nowhere,
 ) {
   const scope = ensureScope(id);
   scope.modal = modal;
   scope.landing = landing;
+  scope.half = half;
 }
+
+/** Whether `at` is in the scope's half. */
+export const isInHalf = (id: string, at: Element | null): boolean =>
+  at !== null && (scopes.get(id)?.half()?.contains(at) ?? false);
 
 /** Whether Escape in `from` (the press's bar or pane) is left to an open,
  *  drawn Base UI floating layer: every popup mounts in a `data-base-ui-portal`
@@ -247,6 +261,7 @@ function assertOneUsable(id: string) {
       other !== id &&
       s.modal === scope.modal &&
       s.diffPane === scope.diffPane &&
+      s.besideAnother === scope.besideAnother &&
       usable(s)
     )
       console.error(`find: scopes ${other} and ${id} are both available`);
@@ -258,6 +273,7 @@ export function setScopeOptions(
   revealInScrollHost: boolean,
   diffPane: boolean,
   filterChord: boolean,
+  besideAnother = false,
 ) {
   const scope = scopes.get(id);
   if (!scope) return;
@@ -265,38 +281,39 @@ export function setScopeOptions(
   scope.revealInScrollHost = revealInScrollHost;
   scope.diffPane = diffPane;
   scope.filterChord = filterChord;
+  scope.besideAnother = besideAnother;
   if (import.meta.env.DEV && usable(scope)) assertOneUsable(id);
 }
 
 /**
  * The scope every route that opens find acts on, given where focus is: among
- * the answering scopes, the one whose pane holds focus (the innermost, when
- * panes nest), else the one whose bar is open, else the diff pane (the newest
- * of several), else the newest registered.
+ * the answering scopes, the one whose pane or half holds focus (the innermost,
+ * when they nest), else the one whose bar is open, else the diff pane (the newest
+ * of several), else the newest registered, one beside another pane only when it
+ * is alone.
  */
 export function answeringScope(focus: Element | null): string | null {
-  let focusedPane: HTMLElement | null = null;
+  let focusedArea: HTMLElement | null = null;
   let focusedId: string | null = null;
   let diffPane: string | null = null;
   let last: string | null = null;
+  let beside: string | null = null;
   for (const [id, scope] of scopes) {
     if (!scopeAnswers(id)) continue;
-    last = id;
+    if (scope.besideAnother) beside = id;
+    else last = id;
     if (scope.diffPane) diffPane = id;
-    const pane = scope.pane;
-    if (
-      focus !== null &&
-      pane?.contains(focus) &&
-      (focusedPane === null || focusedPane.contains(pane))
-    ) {
-      focusedPane = pane;
+    if (focus === null) continue;
+    const area = [scope.pane, scope.half()].find((one) => one?.contains(focus));
+    if (area && (focusedArea === null || focusedArea.contains(area))) {
+      focusedArea = area;
       focusedId = id;
     }
   }
   if (focusedId !== null) return focusedId;
   const openOn = snapshot.openOn;
   if (openOn !== null && scopeAnswers(openOn)) return openOn;
-  return diffPane ?? last;
+  return diffPane ?? last ?? beside;
 }
 
 /** Whether the filter chord pressed at `target` is left to its other owner:
@@ -603,6 +620,16 @@ function landInView(
  *  a forced close only takes focus the bar lost. */
 export function close(reason: CloseReason) {
   closeBar(true, reason);
+}
+
+/** Escape in a control of the half that stands outside its pane: closes the bar
+ *  open there and leaves the focus where it is. False = none is open. */
+export function closeBeside(at: Element): boolean {
+  const id = snapshot.openOn;
+  if (id === null || !isInHalf(id, at) || !scopeAnswers(id)) return false;
+  if (floatingLayerOpen(at)) return false;
+  closeBar(false);
+  return true;
 }
 
 /** A forced close for one scope (its key changed or it became unavailable). */

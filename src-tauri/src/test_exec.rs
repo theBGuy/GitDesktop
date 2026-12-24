@@ -212,13 +212,18 @@ mod tests {
         ),
         (
             "git/worktree.rs",
-            2,
-            "the info directory made read-only, then restored",
+            3,
+            "an empty folder and the info directory made read-only, the second one restored",
         ),
         (
             "hooks.rs",
             4,
             "the production hook writers, and two restores of a file a test made unreadable",
+        ),
+        (
+            "live/manager/tests/look.rs",
+            4,
+            "folders made read-only, and two that are opened again",
         ),
         (
             "mcp.rs",

@@ -9,6 +9,7 @@ import {
   EyeIcon,
   GitMergeIcon,
   GitPullRequestIcon,
+  HandPalmIcon,
   LightningIcon,
   ListChecksIcon,
   MagnifyingGlassIcon,
@@ -1498,6 +1499,7 @@ const KIND_GLYPH: Partial<Record<NotificationKind, typeof CheckCircleIcon>> = {
   "pr-review": ChatCircleIcon,
   "review-requested": EyeIcon,
   "agent-done": SparkleIcon,
+  "agent-needs-you": HandPalmIcon,
   "research-done": MagnifyingGlassIcon,
   "plan-done": ListChecksIcon,
 };

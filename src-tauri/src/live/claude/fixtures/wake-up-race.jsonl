@@ -1,0 +1,56 @@
+{"do":"turn","uuid":"uuid_1"}
+{"type":"command_lifecycle","command_uuid":"uuid_1","state":"queued"}
+{"type":"command_lifecycle","command_uuid":"uuid_1","state":"started"}
+{"type":"system","subtype":"init","session_id":"uuid_2","model":"claude-haiku-5-5","permissionMode":"bypassPermissions","tools":["Task","AskUserQuestion","Bash","Edit","Glob","Grep","Monitor","NotebookEdit","PowerShell","Read","Skill","TaskCreate","TaskGet","TaskList","TaskStop","TaskUpdate","ToolSearch","WebSearch","Write"],"user_message_uuids":["uuid_1"],"mcp_servers":[],"capabilities":["interrupt_receipt_v1","interrupt_cancel_queued_v1","msg_lifecycle_v1","ask_user_question_unanswered_v1"]}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_1"]}
+{"type":"user","uuid":"uuid_1","message":{"content":[{"type":"text","text":"Use the Bash tool with run_in_background set to true to run: node -e \"setTimeout(()=>console.log(1),2500)\" . Then reply with exactly: STARTED"}]},"parent_tool_use_id":null,"isReplay":true}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_1","name":"Bash","input":{}}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_3","message":{"id":"msg_1","model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"tool_1","name":"Bash","input":{"command":"node -e \"setTimeout(()=>console.log(1),2500)\"","description":"Run delayed node command in background","run_in_background":true}}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":2,"cache_creation_input_tokens":7924,"cache_read_input_tokens":13825,"output_tokens":123},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798254000,"rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"utilization":0.53,"resetsAt":1798254000,"status":"allowed"}}}}
+{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"task_1","task_type":"local_bash","description":"Run delayed node command in background"}]}
+{"type":"system","subtype":"task_started","task_id":"task_1","tool_use_id":"tool_1","description":"Run delayed node command in background","is_backgrounded":true,"task_type":"local_bash"}
+{"type":"user","uuid":"uuid_4","message":{"content":[{"type":"tool_result","tool_use_id":"tool_1","content":"Command running in background with ID: task_1. Output is being written to: C:\\tasks\\task_1.output. You will be notified when it completes. To check interim output, use Read on that file path.","is_error":false}]},"parent_tool_use_id":null,"tool_use_result":{"stdout":"","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false,"backgroundTaskId":"task_1","backgroundOutputPath":"C:\\tasks\\task_1.output"},"tool_result_meta":[{"id":"tool_1"}]}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_1"]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"STARTED"}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_5","message":{"id":"msg_2","model":"claude-haiku-5-5","content":[{"type":"text","text":"STARTED"}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":2,"cache_creation_input_tokens":286,"cache_read_input_tokens":21749,"output_tokens":6},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"num_turns":2,"terminal_reason":"completed","api_error_status":null,"result":"STARTED","total_cost_usd":0.00206264,"user_message_uuids":["uuid_1"],"usage":{"input_tokens":4,"cache_creation_input_tokens":8210,"cache_read_input_tokens":35574,"output_tokens":129},"modelUsage":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":129,"cacheReadInputTokens":35574,"cacheCreationInputTokens":8210,"costUSD":0.00206264,"contextWindow":1000000,"canonicalModel":"claude-haiku-5-5"}},"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":129,"cacheReadInputTokens":35574,"cacheCreationInputTokens":8210,"costUSD":0.00206264,"contextWindow":1000000,"canonicalModel":"claude-haiku-5-5"}}}
+{"type":"command_lifecycle","command_uuid":"uuid_1","state":"completed"}
+{"type":"system","subtype":"task_updated","task_id":"task_1","patch":{"status":"completed","end_time":1797910041830}}
+{"type":"system","subtype":"task_notification","task_id":"task_1","tool_use_id":"tool_1","status":"completed","output_file":"C:\\tasks\\task_1.output","summary":"Background command \"Run delayed node command in background\" completed (exit code 0)","duration_ms":2666}
+{"type":"system","subtype":"background_tasks_changed","tasks":[]}
+{"type":"system","subtype":"init","session_id":"uuid_2","model":"claude-haiku-5-5","permissionMode":"bypassPermissions","capabilities":["interrupt_receipt_v1","interrupt_cancel_queued_v1","msg_lifecycle_v1","ask_user_question_unanswered_v1"]}
+{"type":"system","subtype":"status","status":"requesting"}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_3","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"The background command"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" finished with exit code 0. Its output is the `1` that the `node -e` script prints after about 2.5 seconds."}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_6","message":{"id":"msg_3","model":"claude-haiku-5-5","content":[{"type":"text","text":"The background command finished with exit code 0. Its output is the `1` that the `node -e` script prints after about 2.5 seconds."}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":4,"cache_creation_input_tokens":386,"cache_read_input_tokens":22035,"output_tokens":43},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"do":"steer","uuid":"uuid_7","item":"steer-1"}
+{"type":"command_lifecycle","command_uuid":"uuid_7","state":"queued"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"terminal_reason":"completed","api_error_status":null,"result":"The background command finished with exit code 0. Its output is the `1` that the `node -e` script prints after about 2.5 seconds.","total_cost_usd":0.00238209,"usage":{"input_tokens":4,"cache_creation_input_tokens":386,"cache_read_input_tokens":22035,"output_tokens":43},"modelUsage":{"claude-haiku-5-5":{"inputTokens":8,"outputTokens":172,"cacheReadInputTokens":57609,"cacheCreationInputTokens":8596,"costUSD":0.00238209,"contextWindow":1000000,"canonicalModel":"claude-haiku-5-5"}},"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":43,"cacheReadInputTokens":22035,"cacheCreationInputTokens":386,"costUSD":0.00031945,"contextWindow":1000000,"canonicalModel":"claude-haiku-5-5"}},"origin":{"kind":"task-notification"}}
+{"type":"command_lifecycle","command_uuid":"uuid_7","state":"started"}
+{"type":"system","subtype":"init","session_id":"uuid_2","model":"claude-haiku-5-5","permissionMode":"bypassPermissions","user_message_uuids":["uuid_7"],"capabilities":["interrupt_receipt_v1","interrupt_cancel_queued_v1","msg_lifecycle_v1","ask_user_question_unanswered_v1"]}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_7"]}
+{"type":"user","uuid":"uuid_7","message":{"content":[{"type":"text","text":"Reply with exactly: MINE"}]},"parent_tool_use_id":null,"isReplay":true}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_4","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"MINE"}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_8","message":{"id":"msg_4","model":"claude-haiku-5-5","content":[{"type":"text","text":"MINE"}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":4,"cache_creation_input_tokens":56,"cache_read_input_tokens":22421,"output_tokens":5},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"terminal_reason":"completed","api_error_status":null,"result":"MINE","total_cost_usd":0.0026203999999999997,"user_message_uuids":["uuid_7"],"usage":{"input_tokens":4,"cache_creation_input_tokens":56,"cache_read_input_tokens":22421,"output_tokens":5},"modelUsage":{"claude-haiku-5-5":{"inputTokens":12,"outputTokens":177,"cacheReadInputTokens":80030,"cacheCreationInputTokens":8652,"costUSD":0.0026203999999999997,"contextWindow":1000000,"canonicalModel":"claude-haiku-5-5"}},"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":5,"cacheReadInputTokens":22421,"cacheCreationInputTokens":56,"costUSD":0.00023831,"contextWindow":1000000,"canonicalModel":"claude-haiku-5-5"}}}
+{"type":"command_lifecycle","command_uuid":"uuid_7","state":"completed"}

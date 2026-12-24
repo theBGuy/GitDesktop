@@ -69,6 +69,13 @@ export interface MentionSource {
   ) => { items: MentionCandidate[]; loading: boolean; isError: boolean };
 }
 
+/** A source over the forge's lists. */
+export interface ForgeMentionSource extends MentionSource {
+  /** The listed issue or pull request a trigger and number name, one that the ranking
+   *  leaves out for that number included. */
+  refAt: (trigger: MentionTrigger, number: number) => RefRow | undefined;
+}
+
 /** No provider resolved yet: the source is inert (no triggers, no queries). */
 const NO_TRIGGERS: readonly MentionTrigger[] = [];
 
@@ -158,13 +165,16 @@ export function useMentionCandidates({
   repoPath,
   lens,
   provider,
+  only,
 }: {
   repoPath: string;
   lens: RemoteLens;
   /** Absent until forge status resolves, and null on a repo with no hosted remote —
    *  the source stays inert (no triggers, no queries) in both cases. */
   provider: ForgeProvider | null | undefined;
-}): MentionSource {
+  /** Lists one kind of reference where a trigger offers both. */
+  only?: "issue" | "pull" | null;
+}): ForgeMentionSource {
   const [active, setActive] = useState(false);
   // Signed out, the status still names a github.com repo: its references keep
   // linkifying, but the candidate lists need the forge, so no trigger opens.
@@ -237,14 +247,30 @@ export function useMentionCandidates({
     );
     // `#`: GitHub merges issue and PR rows into its shared number space;
     // GitLab's `#` addresses issues alone.
-    const rows =
-      provider === "github" ? [...allIssueRows, ...allPrRows()] : allIssueRows;
+    // One kind is picked here, before the ranking cuts the list.
+    const showsPrs = provider === "github" && only !== "issue";
+    const showsIssues = !(provider === "github" && only === "pull");
+    const rows = [
+      ...(showsIssues ? allIssueRows : []),
+      ...(showsPrs ? allPrRows() : []),
+    ];
     return {
       items: refCandidates(rows, text, (r) => `#${r.number}`),
-      loading: issuesLoading || (provider === "github" && prsLoading),
-      isError: issuesError || (provider === "github" && prsError),
+      loading: (showsIssues && issuesLoading) || (showsPrs && prsLoading),
+      isError: (showsIssues && issuesError) || (showsPrs && prsError),
     };
   };
+
+  // GitHub numbers both kinds as one; GitLab's `!` names merge requests alone.
+  const refAt = (trigger: MentionTrigger, number: number) =>
+    [
+      ...(trigger === "#" && only !== "pull"
+        ? [...issueRows(issueData), ...issueRows(closedIssueData)]
+        : []),
+      ...(trigger === "!" || (provider === "github" && only !== "issue")
+        ? [...prRows(prData), ...prRows(closedPrData)]
+        : []),
+    ].find((row) => row.number === number);
 
   return {
     triggers,
@@ -253,5 +279,6 @@ export function useMentionCandidates({
     refs: provider ? { provider, repoPath, lens } : undefined,
     onActive,
     query,
+    refAt,
   };
 }

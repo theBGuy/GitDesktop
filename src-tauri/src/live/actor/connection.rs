@@ -1,0 +1,629 @@
+//! The connection to the agent, and the calls on it: one at a time.
+
+use super::*;
+
+/// How long the call for a steer may take. More than a driver with limits of its own waits in
+/// one, so it ends only the wait for a CLI that no longer reads.
+const STEER_LIMIT: Duration = Duration::from_secs(75);
+
+#[cfg(test)]
+thread_local! {
+    /// In its place, for the actors on this thread.
+    pub(super) static TEST_STEER_LIMIT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn steer_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = TEST_STEER_LIMIT.get() {
+        return limit;
+    }
+    STEER_LIMIT
+}
+
+pub(super) async fn close(connection: Connection) {
+    let _ = tokio::time::timeout(CLOSE_LIMIT, connection.close()).await;
+}
+
+pub(super) async fn ask(
+    mut connection: Connection,
+    ask: Ask,
+    cancelled: oneshot::Receiver<()>,
+) -> Finished {
+    let result = {
+        let call = async {
+            match &ask {
+                Ask::Start { input, .. } => {
+                    connection.start_turn(TurnInput::clone(input)).await?;
+                }
+                Ask::Configure { settings, .. } => {
+                    return connection.configure(settings).await.map(Said::Applied)
+                }
+                Ask::Adjust { settings, .. } => {
+                    if let Some(settings) = settings {
+                        return connection.configure(settings).await.map(Said::Applied);
+                    }
+                }
+                Ask::Steer {
+                    id,
+                    text,
+                    attachments,
+                    ..
+                } => {
+                    let steered = connection.steer(id, text, attachments);
+                    // Without an answer it may have landed. The end of its turn sorts it out.
+                    if let Ok(steered) = tokio::time::timeout(steer_limit(), steered).await {
+                        steered?;
+                    }
+                }
+                Ask::StopItem { native, .. } => connection.stop_item(native).await?,
+                Ask::Fork { after, .. } => {
+                    return connection.fork(Some(after)).await.map(Said::Forked)
+                }
+                Ask::Interrupt => connection.interrupt().await?,
+                Ask::Reply { native, reply, .. } => connection.reply(native, reply).await?,
+            }
+            Ok(Said::Nothing)
+        };
+        // Given up, it is over whatever it has just answered: nobody hears this connection's
+        // events any more, so it must not come back.
+        tokio::select! {
+            biased;
+            _ = cancelled => None,
+            result = call => Some(result),
+        }
+    };
+    match result {
+        Some(result) => Finished::Asked {
+            connection,
+            ask,
+            result,
+        },
+        None => {
+            close(connection).await;
+            Finished::Closed { ask: Some(ask) }
+        }
+    }
+}
+
+impl<H: Host> Actor<H> {
+    pub(super) fn start_call(&mut self) {
+        if self.call.is_some() {
+            return;
+        }
+        while let Some(mut next) = self.asks.pop_front() {
+            if let Ask::Adjust {
+                change, settings, ..
+            } = &mut next
+            {
+                *settings = self.live_settings(change);
+                if settings.is_none() || *settings == self.applied {
+                    let knows = settings.is_some();
+                    adjusted(next, knows);
+                    continue;
+                }
+            }
+            let Some(connection) = self.connection.take() else {
+                self.give_up(next);
+                continue;
+            };
+            if let (Some(turn), Ask::Start { .. }) = (&mut self.turn, &next) {
+                turn.on_its_way = true;
+            }
+            self.steering = match &next {
+                Ask::Steer {
+                    id,
+                    sender: Some(_),
+                    ..
+                } => Some(id.clone()),
+                _ => None,
+            };
+            let (cancel, cancelled) = oneshot::channel();
+            self.call = Some(CallInFlight {
+                cancel: Some(cancel),
+                closing: false,
+                future: Box::pin(ask(connection, next, cancelled)),
+            });
+            return;
+        }
+    }
+
+    pub(super) fn give_up_asks(&mut self) {
+        for ask in std::mem::take(&mut self.asks) {
+            self.give_up(ask);
+        }
+    }
+
+    /// The answer of a call that never reached its driver, or that ended with its connection.
+    fn give_up(&mut self, ask: Ask) {
+        match ask {
+            Ask::Reply {
+                request, answer, ..
+            } => {
+                self.others.take_back(&request);
+                if let Some(answer) = answer {
+                    let _ = answer.send(Ok(Replied::AlreadyClosed));
+                }
+            }
+            Ask::Steer { id, sender, .. } => self.steered(&id, sender, false),
+            // It ends with the connection.
+            Ask::StopItem { answer, .. } => {
+                let _ = answer.send(Ok(()));
+            }
+            Ask::Fork { forked, answer, .. } => {
+                let _ = answer.send(Ok(forked));
+            }
+            ask @ Ask::Adjust { .. } => adjusted(ask, false),
+            _ => {}
+        }
+    }
+
+    /// Ends the connection. What it still has to say is dropped with its receiver.
+    pub(super) fn close_connection(&mut self) {
+        self.events = None;
+        self.kept.clear();
+        self.undecided = None;
+        self.give_up_asks();
+        if let Some(call) = &mut self.call {
+            call.closing = true;
+            if let Some(cancel) = call.cancel.take() {
+                let _ = cancel.send(());
+            }
+        } else if let Some(connection) = self.connection.take() {
+            self.call = Some(CallInFlight {
+                cancel: None,
+                closing: true,
+                future: Box::pin(async move {
+                    close(connection).await;
+                    Finished::Closed { ask: None }
+                }),
+            });
+        }
+    }
+
+    pub(super) fn call_finished(&mut self, finished: Finished) -> AppResult<()> {
+        self.steering = None;
+        match finished {
+            Finished::Closed { ask } => {
+                if let Some(ask) = ask {
+                    self.give_up(ask);
+                }
+                self.closed()
+            }
+            Finished::Opened {
+                settings,
+                kind,
+                result: Ok((connection, capabilities)),
+            } => {
+                self.connection = Some(connection);
+                self.runs_with(&settings.mcp);
+                self.applied = Some(settings);
+                self.set_capabilities(capabilities);
+                self.drain()?;
+                self.opened(kind)
+            }
+            Finished::Opened { result: Err(e), .. } => {
+                self.drain()?;
+                self.events = None;
+                self.forget_launch();
+                self.finish(End::failed(e))
+            }
+            Finished::Asked {
+                connection,
+                ask,
+                result,
+            } => {
+                self.connection = Some(connection);
+                self.drain()?;
+                self.asked(ask, result)
+            }
+        }
+    }
+
+    /// Everything the driver sent before its call returned comes first.
+    pub(super) fn drain(&mut self) -> AppResult<()> {
+        while !self.is_ending() {
+            let kept = match self.undecided {
+                Some(_) => None,
+                None => self.kept.pop_front(),
+            };
+            let next = || self.events.as_mut()?.try_recv().ok();
+            let Some(event) = kept.or_else(next) else {
+                break;
+            };
+            self.driver_event(event)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_capabilities(&mut self, capabilities: Capabilities) {
+        self.capabilities = capabilities;
+        self.show_connection();
+    }
+
+    pub(super) fn show_connection(&mut self) {
+        self.show(SessionEvent::ConnectionChanged {
+            capabilities: self.capabilities.clone(),
+            held_elsewhere: self.elsewhere,
+        });
+    }
+
+    /// What the connection's launch wrote, secrets among it, isn't needed any more.
+    fn forget_launch(&self) {
+        let conversations = &self.session.record.conversations;
+        if let Some(conversation) = conversations.get(&self.agent) {
+            self.host.connection_closed(conversation);
+        }
+    }
+
+    pub(super) fn opened(&mut self, kind: DriverKind) -> AppResult<()> {
+        if self.connection.is_none() {
+            return Ok(());
+        }
+        let running = self
+            .turn
+            .as_ref()
+            .and_then(|turn| self.turn_record(&turn.id));
+        let Some((access, permission)) = running.map(|turn| (turn.access, turn.permission)) else {
+            return Ok(());
+        };
+        let holds = access != Access::Edit || self.capabilities.permissions.contains(&permission);
+        let Some(turn) = &mut self.turn else {
+            return Ok(());
+        };
+        if !self.capabilities.live && kind != DriverKind::OneShot && !turn.one_shot {
+            turn.one_shot = true;
+            // `closed` goes on from here.
+            self.close_connection();
+            return Ok(());
+        }
+        if !holds {
+            let error = not_offered(permission);
+            self.close_connection();
+            return self.finish(End::failed(error));
+        }
+        self.start()
+    }
+
+    pub(super) fn asked(&mut self, ask: Ask, result: AppResult<Said>) -> AppResult<()> {
+        match (ask, result) {
+            (Ask::Start { turn_id, .. }, Ok(_)) => {
+                if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == turn_id) {
+                    (turn.sent, turn.on_its_way) = (true, false);
+                    turn.answer(Sent::Started);
+                } else if self.mustnt_follow_undecided() {
+                    self.close_connection();
+                } else if self.is_undecided(&turn_id) {
+                    self.accepted()?;
+                    self.drain()?;
+                }
+                Ok(())
+            }
+            (Ask::Start { turn_id, .. }, Err(e)) => {
+                if self.is_current(&turn_id) {
+                    return self.finish(End::failed(e));
+                }
+                if self.is_undecided(&turn_id) {
+                    // Its message waits in the queue.
+                    self.undecided = None;
+                    self.drain()?;
+                }
+                Ok(())
+            }
+            (Ask::Configure { turn_id, settings }, result) => {
+                // The CLI's own turn may have taken the place of the one this was for. That one
+                // goes on as it is, and ours says its settings again when it comes up.
+                let is_for_it = self.is_current(&turn_id);
+                match result {
+                    Ok(Said::Applied(Applied::Reopen)) => {
+                        if is_for_it {
+                            self.close_connection();
+                        }
+                        Ok(())
+                    }
+                    Ok(_) => {
+                        self.runs_with(&settings.mcp);
+                        self.applied = Some(settings);
+                        if is_for_it {
+                            return self.start();
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        // It may have taken a part of it.
+                        self.applied = None;
+                        if is_for_it {
+                            return self.finish(End::failed(e));
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            (ask @ Ask::Adjust { .. }, result) => {
+                let Ask::Adjust {
+                    settings, change, ..
+                } = &ask
+                else {
+                    return Ok(());
+                };
+                let now = match result {
+                    Ok(Said::Applied(Applied::Now)) => {
+                        self.others.moved_by(change);
+                        self.applied.clone_from(settings);
+                        true
+                    }
+                    Ok(Said::Applied(Applied::NextTurn)) => {
+                        self.applied.clone_from(settings);
+                        false
+                    }
+                    // The turn goes on as it is; the next one starts on a new connection.
+                    Ok(_) => false,
+                    // It may have taken a part of it, so the next turn says all of it again.
+                    Err(_) => {
+                        self.applied = None;
+                        false
+                    }
+                };
+                adjusted(ask, now);
+                Ok(())
+            }
+            (Ask::Steer { id, sender, .. }, Ok(_)) => {
+                self.steered(&id, sender, true);
+                Ok(())
+            }
+            (Ask::Steer { id, sender, .. }, Err(e)) => match sender {
+                Some(sender) if self.returns_to_sender() => self.return_to(sender, &id, Some(e)),
+                sender => {
+                    let stopping = self.turn.as_ref().is_some_and(|turn| turn.stopping);
+                    self.give_back(vec![id.clone()], !stopping)?;
+                    self.steered(&id, sender, false);
+                    Ok(())
+                }
+            },
+            (Ask::StopItem { answer, .. }, result) => {
+                let _ = answer.send(result.map(|_| ()));
+                Ok(())
+            }
+            (Ask::Fork { forked, answer, .. }, result) => {
+                let id = match result {
+                    Ok(Said::Forked(id)) => id,
+                    _ => None,
+                };
+                let _ = answer.send(Ok(forked.remembered(id, self.agent)));
+                Ok(())
+            }
+            (Ask::Interrupt, Ok(_)) => Ok(()),
+            (Ask::Interrupt, Err(_)) => {
+                self.close_connection();
+                Ok(())
+            }
+            (
+                Ask::Reply {
+                    request,
+                    reply,
+                    answer,
+                    ..
+                },
+                Ok(_),
+            ) => {
+                let Some(answer) = answer else {
+                    return Ok(());
+                };
+                let _ = answer.send(Ok(Replied::Sent));
+                if let Reply::Approve { option_id } = &reply {
+                    let whole = effect(&request, option_id) == Some(ApprovalEffect::AllowSession);
+                    self.allowed.extend(Allowed::of(&request).filter(|_| whole));
+                }
+                if let (Request::Approval(card), false) = (&request, declines(&request, &reply)) {
+                    let paths = card.paths.iter().flatten();
+                    let paths = paths.map(|path| (card.turn_id.clone(), path.clone()));
+                    self.allowed_paths.extend(paths);
+                }
+                self.answered(&request, &reply)
+            }
+            (
+                Ask::Reply {
+                    request,
+                    reply,
+                    during,
+                    answer,
+                    ..
+                },
+                Err(e),
+            ) => {
+                self.others.take_back(&request);
+                if let (Some(turn), true) = (&mut self.turn, declines(&request, &reply)) {
+                    // The agent never heard the user's no.
+                    turn.declined = false;
+                }
+                // An answer after the turn still goes out as a message, but only for a question
+                // that doesn't hold the agent up.
+                let is_over = is_blocking(&request)
+                    && during.is_some_and(|turn_id| {
+                        let of = self.turn.as_ref().filter(|turn| turn.id == turn_id);
+                        of.is_none_or(|turn| turn.end.is_some())
+                    });
+                let is_gone = self
+                    .gone
+                    .contains(native_id(request.id().unwrap_or_default()));
+                if self.connection.is_none() || is_gone || is_over {
+                    if let Some(answer) = answer {
+                        let _ = answer.send(Ok(Replied::AlreadyClosed));
+                    }
+                    return Ok(());
+                }
+                // The CLI still waits, so the user can try again.
+                if let Some(answer) = answer {
+                    let _ = answer.send(Err(e));
+                }
+                self.record(SessionEvent::RequestOpened { request })
+            }
+        }
+    }
+
+    /// The connection is gone, and its processes with it.
+    pub(super) fn closed(&mut self) -> AppResult<()> {
+        self.forget_launch();
+        self.connection = None;
+        self.others.has_no_connection();
+        self.applied = None;
+        self.events = None;
+        self.kept.clear();
+        self.undecided = None;
+        self.seen.clear();
+        self.gone.clear();
+        self.end_of_connection()?;
+        self.show_next_abilities();
+        let Some(turn) = &self.turn else {
+            return Ok(());
+        };
+        if turn.end.is_some() {
+            // It ends by itself once its answer has been read.
+            return Ok(());
+        }
+        if turn.stopping {
+            return self.finish(End::plain(Outcome::Stopped));
+        }
+        if !turn.asked {
+            return self.connect();
+        }
+        self.finish(End::failed("The connection to the agent was closed."))
+    }
+
+    /// Whatever ran or waited on the connection doesn't any more. The running turn's own items
+    /// end with it.
+    pub(super) fn end_of_connection(&mut self) -> AppResult<()> {
+        self.close_requests(ClosedBy::Lost, is_blocking)?;
+        if self.turn.is_none() {
+            self.give_back(self.unread(), true)?;
+        }
+        let mut left = Vec::new();
+        for turn in &self.session.turns {
+            if !self.is_current(&turn.id) {
+                let running = turn.items.iter().filter(|item| is_running(item));
+                left.extend(running.map(|item| (turn.id.clone(), item.clone())));
+            }
+        }
+        for (turn_id, item) in left {
+            let id = item.id().map(str::to_string);
+            self.settle_item(&turn_id, item);
+            self.log_item(&turn_id, id.as_deref())?;
+            self.background_ended();
+        }
+        Ok(())
+    }
+
+    pub(super) fn lost(&mut self, stderr_tail: &str) -> AppResult<()> {
+        self.take_what_ran()?;
+        self.close_connection();
+        self.end_of_connection()?;
+        let is_closing = self.is_closing();
+        let Some(turn) = &mut self.turn else {
+            return Ok(());
+        };
+        if turn.end.is_some() {
+            // It ends by itself once its answer has been read.
+            return Ok(());
+        }
+        if turn.reuses && !turn.asked && is_closing {
+            // It died idle, and `closed` gets this turn a new one.
+            turn.reuses = false;
+            return Ok(());
+        }
+        let tail = stderr_tail.trim();
+        self.finish(End::failed(if tail.is_empty() {
+            "The agent's process ended unexpectedly."
+        } else {
+            tail
+        }))
+    }
+
+    fn is_undecided(&self, turn_id: &str) -> bool {
+        let mut waiting = self.undecided.iter();
+        waiting.any(|undecided| undecided.id == turn_id)
+    }
+
+    pub(super) fn close_requests(
+        &mut self,
+        by: ClosedBy,
+        which: impl Fn(&Request) -> bool,
+    ) -> AppResult<()> {
+        let open = self.session.requests.iter().filter(|r| which(r));
+        let open: Vec<Request> = open.cloned().collect();
+        for request in open {
+            let Some(id) = request.id() else { continue };
+            self.record(closed(id, by, None))?;
+            self.waited_for(&request);
+        }
+        Ok(())
+    }
+
+    /// Its tool stood still until now: that isn't time it took, so its start moves up by it.
+    pub(super) fn waited_for(&mut self, request: &Request) {
+        let (item_id, asked_at) = match request {
+            Request::Approval(ask) => (ask.item_id.as_ref(), ask.at),
+            Request::Question(ask) if ask.blocking => (ask.item_id.as_ref(), ask.at),
+            _ => return,
+        };
+        let (Some(item_id), Some(turn_id)) = (item_id, turn_of(request)) else {
+            return;
+        };
+        let items = self.turn_record(turn_id).map(|turn| turn.items.iter());
+        let item = items
+            .into_iter()
+            .flatten()
+            .find(|item| item.id() == Some(item_id));
+        let Some(mut item) = item.filter(|item| is_running(item)).cloned() else {
+            return;
+        };
+        let Item::Tool {
+            started_at: Some(started_at),
+            ..
+        } = &mut item
+        else {
+            return;
+        };
+        let now = self.host.now_ms();
+        let waited = (now - asked_at.max(*started_at)).max(0);
+        *started_at += waited;
+        *self.waited.entry(item_id.clone()).or_default() += waited;
+        self.unlogged.insert(item_id.clone());
+        let turn_id = turn_id.clone();
+        self.show(SessionEvent::ItemUpserted { turn_id, item });
+    }
+
+    /// The user's answer, as an item of the turn that asked.
+    pub(super) fn answered(&mut self, request: &Request, reply: &Reply) -> AppResult<()> {
+        let (Some(id), Some(turn_id)) = (request.id(), turn_of(request)) else {
+            return Ok(());
+        };
+        let event = SessionEvent::ItemUpserted {
+            turn_id: turn_id.to_string(),
+            item: Item::Answered {
+                id: format!("{turn_id}/answered-{}", native_id(id)),
+                request_id: id.to_string(),
+                summary: summary(request, reply),
+            },
+        };
+        self.record(event)
+    }
+}
+
+/// Says since when a change of settings holds: `now`, or from the next turn on.
+fn adjusted(ask: Ask, now: bool) {
+    if let Ask::Adjust {
+        live,
+        mut told,
+        answer,
+        ..
+    } = ask
+    {
+        let fields = if now {
+            &mut told.now
+        } else {
+            &mut told.next_turn
+        };
+        fields.extend(live);
+        let _ = answer.send(Ok(told));
+    }
+}

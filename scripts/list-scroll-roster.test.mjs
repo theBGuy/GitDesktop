@@ -46,7 +46,7 @@ export const ROSTER = [
   ["insights", "src/features/repository/insights/InsightsPanel.tsx"],
   ["code-todos", "src/features/code-todos/CodeTodosPanel.tsx"],
   ["tasks", "src/features/scripts/TasksPanel.tsx"],
-  ["agent", "src/features/sessions/SessionList.tsx"],
+  ["agent", "src/features/agent/list/AgentSidebar.tsx"],
 ];
 
 /** The members of `export type RepoTab = | "a" | "b";`, one per line; throws

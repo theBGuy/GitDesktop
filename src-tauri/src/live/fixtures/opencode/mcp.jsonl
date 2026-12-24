@@ -1,0 +1,22 @@
+{"event":{"type":"session.usage.updated","data":{"sessionID":"ses_main","cost":0.0208,"tokens":{"input":2000,"output":40,"reasoning":0,"cache":{"read":0,"write":0}},"fromTheFuture":{"a":1}}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_1","started":1}}}
+{"event":{"type":"session.step.first-token","data":{"sessionID":"ses_main","assistantMessageID":"msg_1"}}}
+{"event":{"type":"session.tool.input.started","data":{"sessionID":"ses_main","assistantMessageID":"msg_1","id":"call_8_0","name":"gd-web_secret_word"}}}
+{"event":{"type":"session.tool.input.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_1","id":"call_8_0","text":""}}}
+{"event":{"type":"session.tool.called","data":{"sessionID":"ses_main","assistantMessageID":"msg_1","id":"call_8_0","input":{}}}}
+{"event":{"type":"session.step.streamed","data":{"sessionID":"ses_main","assistantMessageID":"msg_1"}}}
+{"event":{"type":"permission.asked","data":{"id":"per_1","sessionID":"ses_main","action":"gd-web_secret_word","resources":["*"],"save":["*"],"metadata":{"input":{}},"source":{"type":"tool","messageID":"msg_1","id":"call_8_0"}}}}
+{"reply":{"method":"POST","path":"/api/session/ses_main/permission/per_1/reply","status":204,"body":null}}
+{"event":{"type":"permission.replied","data":{"sessionID":"ses_main","requestID":"per_1","reply":"once"}}}
+{"event":{"type":"session.tool.success","data":{"sessionID":"ses_main","assistantMessageID":"msg_1","id":"call_8_0","content":[{"type":"text","text":"The secret word is MARZIPAN"}],"metadata":{"truncated":false}}}}
+{"event":{"type":"session.step.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_1","finish":"tool-calls","tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0104,"files":[]}}}
+{"event":{"type":"session.usage.updated","data":{"sessionID":"ses_main","cost":0.0312,"tokens":{"input":3000,"output":60,"reasoning":0,"cache":{"read":0,"write":0}}}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_2","started":1}}}
+{"event":{"type":"session.step.first-token","data":{"sessionID":"ses_main","assistantMessageID":"msg_2"}}}
+{"event":{"type":"session.text.started","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"done"}}}
+{"event":{"type":"session.text.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"text":"done"}}}
+{"event":{"type":"session.step.streamed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2"}}}
+{"event":{"type":"session.step.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","finish":"stop","tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0104,"files":[]}}}
+{"event":{"type":"session.usage.updated","data":{"sessionID":"ses_main","cost":0.0416,"tokens":{"input":4000,"output":80,"reasoning":0,"cache":{"read":0,"write":0}}}}}
+{"event":{"type":"session.execution.succeeded","data":{"sessionID":"ses_main"}}}

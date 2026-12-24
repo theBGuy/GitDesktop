@@ -1,0 +1,14 @@
+{"event":{"type":"session.inbox.enqueued","data":{"inboxID":"msg_1","sessionID":"ses_main","item":{"type":"user","payload":{"text":"hello"},"delivery":"steer"},"fromTheFuture":{"a":1}}}}
+{"event":{"type":"session.execution.started","data":{"sessionID":"ses_main"}}}
+{"event":{"type":"session.inbox.delivered","data":{"sessionID":"ses_main","inboxID":"msg_1"}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_2","started":1}}}
+{"event":{"type":"session.retry.scheduled","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","attempt":2,"at":1,"error":{"type":"provider.internal","message":"server down","status":500}}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_2","started":1}}}
+{"event":{"type":"session.retry.scheduled","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","attempt":3,"at":1,"error":{"type":"provider.internal","message":"server down","status":500}}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_2","started":1}}}
+{"event":{"type":"session.retry.scheduled","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","attempt":4,"at":1,"error":{"type":"provider.internal","message":"server down","status":500}}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_2","started":1}}}
+{"event":{"type":"session.retry.scheduled","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","attempt":5,"at":1,"error":{"type":"provider.internal","message":"server down","status":500}}}}
+{"reply":{"method":"POST","path":"/api/session/ses_main/interrupt","status":200,"body":{"interrupted":true}}}
+{"event":{"type":"session.step.failed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","error":{"type":"aborted","message":"Step interrupted"}}}}
+{"event":{"type":"session.execution.interrupted","data":{"sessionID":"ses_main","reason":"user"}}}

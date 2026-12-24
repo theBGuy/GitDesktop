@@ -7,6 +7,12 @@
 //! folder. A subcommand joins the table in [`rule_of`] only once it is measured against a
 //! nested repository; any other is refused while the index records one.
 //!
+//! On Windows no call starts while a repository nested in the folder names a place on the
+//! network ([`crate::git::nested_git`]). Every session folder is made by
+//! [`crate::git::worktree::session_worktree_create`] or `resume_session_worktree`, which count
+//! a container's before its files are there. The app's own hidden checkouts, which can hold
+//! the same work, are [`crate::git::hidden_checkout`]'s.
+//!
 //! Every lookup reads the disk, so a session another window or the MCP server started
 //! counts at once. An unreadable record counts as a container's.
 //!
@@ -17,7 +23,8 @@
 //!
 //! What this leaves open:
 //! - A program the user's own Git settings name by a path inside the folder (a filter, a
-//!   diff text converter, a merge driver, a signing program): the agent can edit it.
+//!   diff text converter, a merge driver, a signing program): the agent can edit it. A filter
+//!   named so also starts in the folder's first checkout, from the files of its commit.
 //! - The user's own filter or converter that reads settings from the folder, such as Git
 //!   LFS with `.lfsconfig`.
 //! - `gh`, `glab`, editors and terminals started on the folder run a git of their own.
@@ -25,6 +32,14 @@
 //!   still ignore that file.
 //! - An unforced `worktree remove` runs a status that opens the folder's `.git` again
 //!   after git checked it, so a swap in between would be read.
+//! - While a container runs, its agent can put a `.git` that names a network path in the
+//!   folder between the look and git's own read. Calls that read share a look, so there that
+//!   time is as long as a look counts, half a minute at most.
+//! - What an agent in a container committed is a commit like any other elsewhere: a checkout,
+//!   a merge or a worktree of the user's own at it runs the hook files in it when
+//!   `core.hooksPath` names a folder of the repository, and so does a session on this computer
+//!   that starts from it.
+//! - An agent that reviews in one of the app's hidden checkouts runs a git of its own there.
 //! - A command allowed because the index holds no link can bring one in itself (`merge`,
 //!   `switch`, `stash pop`) and go into a repository already in that place.
 //! - A container's start checks `.git` some time before the engine mounts it, so a test
@@ -39,9 +54,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
+use crate::git::nested_git::{refuse_network, Look};
 use crate::git::runner::{run_git_spawn, GitOutput, DEFAULT_TIMEOUT};
 use crate::git::worktree::{
-    canonical_wt_path, gitlink_names, normalize_wt_path, registered_path, strip_verbatim,
+    canonical_wt_path, gitlink_names, normalize_wt_path, registered_path, repo_hash, same_wt_path,
+    strip_verbatim,
 };
 use crate::store_lock::{lock_store, StoreLock};
 
@@ -54,13 +71,14 @@ const UNPROTECTED: &str = "Nothing was removed: this container session's folder 
      share the repository is on or, if the repository moved, use Repair links in Worktrees. If \
      neither helps, copy the files you need out of the folder, then discard the session.";
 const NESTED: &str = "Git didn't run: this container session's folder holds another repository, \
-     and this command would use that repository's settings. Remove the inner repository's \
-     folder, or run this in the main checkout.";
+     and this command would use that repository's settings. Move the inner repository's folder \
+     out of the session's folder, or run this in the main checkout.";
 const SUBMODULE: &str = "Git didn't run: this container session's branch holds a submodule, and \
      this command could use that submodule's settings. Run it in the main checkout.";
 /// The main checkout can't stage a file of the session's folder.
 const SUBMODULE_ADD: &str = "Git didn't run: this container session's branch holds a submodule, \
-     and this command could use that submodule's settings. Stage all changes instead.";
+     and this command could use that submodule's settings. You don't need to stage anything: the \
+     session's next turn saves these changes.";
 const UNREADABLE_LINKS: &str = "Git didn't run: GitDesktop couldn't check this container \
      session's folder for other repositories inside it.";
 
@@ -83,6 +101,12 @@ thread_local! {
     /// What another process does at a [`Step`], once.
     static MEANWHILE: std::cell::RefCell<Option<Meanwhile>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Gives this test's thread a base of its own; `None` = the shared one again.
+#[cfg(test)]
+pub(crate) fn use_test_base(base: Option<PathBuf>) {
+    TEST_BASE.set(base);
 }
 
 #[cfg(test)]
@@ -152,6 +176,86 @@ fn records_dir(base: &Path) -> PathBuf {
     base.join("container-worktrees")
 }
 
+/// The note for the repository whose git folder is `common`, that a container has worked for it.
+/// Paths that differ in letter case alone share the file, so it names each repository in a line
+/// of its own.
+fn note_of(base: &Path, common: &Path) -> PathBuf {
+    let name = repo_hash(&normalize_wt_path(&resolved(common)));
+    records_dir(base).join("repositories").join(name)
+}
+
+/// Whether the note `text` counts for the repository at `common`; `same` = whether two paths are
+/// one place. A note that names none, from an older version or cut off as it was made, counts
+/// for all that share it, and so does a line that can't be read.
+fn is_noted(text: &[u8], common: &str, same: impl Fn(&str, &str) -> bool) -> bool {
+    let mut lines = text.split(|&b| b == b'\n').filter(|line| !line.is_empty());
+    text.is_empty()
+        || lines.any(|line| {
+            serde_json::from_slice::<String>(line).map_or(true, |noted| same(&noted, common))
+        })
+}
+
+/// Whether a container may have worked for the repository whose git folder is `common`. That
+/// stays true when its sessions are deleted, since their branches can still be there.
+pub(super) fn had_a_container(common: &Path) -> bool {
+    let has_note = |base: PathBuf| match std::fs::read(note_of(&base, common)) {
+        Ok(text) => is_noted(&text, &resolved(common), same_wt_path),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    base_dir().is_none_or(has_note) || is_of_a_known_one(common)
+}
+
+/// `path` for comparing by its text alone, as a system reads it that has Windows's separators
+/// (`windows`) or takes letter cases for the same (`folds_case`).
+fn as_read_by(path: &str, windows: bool, folds_case: bool) -> String {
+    let path = match windows {
+        true => path.replace('\\', "/"),
+        false => path.to_string(),
+    };
+    match folds_case {
+        true => path.to_lowercase(),
+        false => path,
+    }
+}
+
+/// Whether `common` is the repository of a container session that has no note yet. A session's
+/// own repository isn't asked, since it can be on a share that doesn't answer: `common` says
+/// which folders are its own.
+fn is_of_a_known_one(common: &Path) -> bool {
+    let mut unnoted: Vec<Record> = known().values().cloned().collect();
+    unnoted.retain(|record| (record.container || record.guessed) && !record.noted);
+    if unnoted.is_empty() {
+        return false;
+    }
+    let folds_case = cfg!(any(windows, target_os = "macos"));
+    let plain = |path: &str| as_read_by(&strip_verbatim(path), cfg!(windows), folds_case);
+    let text = |path: &Path| plain(&crate::state::lexically_normal(path).to_string_lossy());
+    let mut own = Vec::new();
+    // Read from a worktree it ends in `worktrees/<name>/../..`.
+    let common = &crate::state::lexically_normal(common);
+    let top = common.parent().filter(|_| common.ends_with(".git"));
+    for folder in [Some(common.as_path()), top].into_iter().flatten() {
+        own.extend([text(folder), plain(&resolved(folder))]);
+    }
+    // A worktree can be on such a share too, so only its name is read.
+    let entries = std::fs::read_dir(common.join("worktrees")).into_iter();
+    for entry in entries.flatten().flatten() {
+        own.extend(registered_path(&entry.path()).map(|named| text(Path::new(&named))));
+    }
+    // The app can have opened a folder in it.
+    let is_in_one = |path: &str| {
+        let path = text(Path::new(path));
+        own.iter().any(|folder| {
+            let rest = path.strip_prefix(folder.as_str());
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
+    unnoted.iter().any(|record| {
+        own.contains(&text(Path::new(&record.worktree)))
+            || record.repo.as_deref().is_some_and(is_in_one)
+    })
+}
+
 /// What is known about a session's folder. It holds no word of the folder's own `.git`,
 /// which the agent can write.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -164,6 +268,13 @@ struct Record {
     git_folder: Option<PathBuf>,
     /// Whether a container has used the folder: the one thing that hardens git on it.
     container: bool,
+    /// Counts as a container's because nobody can say what it is. Never on disk, where it would
+    /// stay so for good.
+    #[serde(skip)]
+    guessed: bool,
+    /// Whether its repository has the note that [`had_a_container`] looks for.
+    #[serde(skip)]
+    noted: bool,
 }
 
 /// This process's records: they count even when a write failed.
@@ -178,7 +289,7 @@ fn known() -> std::sync::MutexGuard<'static, HashMap<String, Record>> {
 
 /// `path` with every link, 8.3 name and letter case resolved, as text without a Windows
 /// verbatim prefix. A missing tail (Resume adds the folder back) keeps its own spelling.
-fn resolved(path: &Path) -> String {
+pub(super) fn resolved(path: &Path) -> String {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     for ancestor in absolute.ancestors() {
         if let Ok(found) = dunce::canonicalize(ancestor) {
@@ -195,7 +306,7 @@ fn resolved(path: &Path) -> String {
 }
 
 /// The place of a session's folder: `<base>/worktrees/<16 hex>/<hex id>`, the layout
-/// `git_worktree_create` makes. The app's hidden checkouts there are named `gd-…`.
+/// `session_worktree_create` makes. The app's hidden checkouts there are named `gd-…`.
 struct SessionFolder {
     base: PathBuf,
     key: String,
@@ -265,17 +376,32 @@ impl SessionFolder {
             container: true,
             ..mine.clone().unwrap_or_default()
         });
-        record.container |= mine.is_some_and(|mine| mine.container);
+        if let Some(mine) = mine {
+            record.container |= mine.container;
+            (record.guessed, record.noted) = (mine.guessed, mine.noted);
+        }
         Some(record)
     }
 
     /// The folder's git folder, from the repository's side: the one on record while it
     /// still names the folder, else the one the repository on record lists for it.
     fn git_folder(&self, record: &Record) -> Option<PathBuf> {
+        self.git_folder_past(record, &mut Vec::new())
+    }
+
+    /// [`Self::git_folder`], past the session folders in `asked`: a session made from another
+    /// one's folder asks that one, and damaged records can name each other in a circle.
+    fn git_folder_past(&self, record: &Record, asked: &mut Vec<String>) -> Option<PathBuf> {
         let on_record = record.git_folder.clone();
         on_record
             .filter(|git_folder| names_worktree(git_folder, &self.root))
-            .or_else(|| find_git_folder(Path::new(record.repo.as_deref()?), &self.root))
+            .or_else(|| {
+                if asked.contains(&self.key) {
+                    return None;
+                }
+                asked.push(self.key.clone());
+                find_git_folder_past(Path::new(record.repo.as_deref()?), &self.root, asked)
+            })
     }
 
     /// Held over every read and write that changes the record, because another window or
@@ -297,6 +423,42 @@ impl SessionFolder {
             return Err(AppError::Io(std::io::Error::other(held)));
         }
         crate::fsops::atomic_write(&self.record_path(), &json?)
+    }
+
+    /// Notes that a container has worked for the repository of this folder, whether the folder
+    /// is still there or not. `false` = no container did, or its repository isn't found.
+    fn note_repository(&self, record: &Record) -> std::io::Result<bool> {
+        if !record.container {
+            return Ok(false);
+        }
+        let entry = record.git_folder.as_deref();
+        let common = entry.and_then(|entry| Some(entry.parent()?.parent()?.to_path_buf()));
+        let common = common.or_else(|| {
+            let mut asked = vec![self.key.clone()];
+            common_dir_of(Path::new(record.repo.as_deref()?), &mut asked)
+        });
+        let Some(common) = common else {
+            return Ok(false);
+        };
+        let note = note_of(&self.base, &common);
+        let common = resolved(&common);
+        // An empty one can be another process's, which hasn't written its line yet.
+        let is_there = std::fs::read(&note)
+            .is_ok_and(|text| !text.is_empty() && is_noted(&text, &common, same_wt_path));
+        if !is_there {
+            std::fs::create_dir_all(note.with_file_name(""))?;
+            let line = format!("{}\n", serde_json::Value::from(common));
+            // Another process can add its repository at the same time.
+            let mut file = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(note)?;
+            std::io::Write::write_all(&mut file, line.as_bytes())?;
+        }
+        if let Some(mine) = known().get_mut(&self.key) {
+            mine.noted = true;
+        }
+        Ok(true)
     }
 
     /// Saves what is known, with `repo` when the caller knows it and the git folder that
@@ -342,7 +504,9 @@ impl SessionFolder {
         let on_disk = on_disk.and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok());
         record.container |= on_disk.as_ref().is_some_and(|there| there.container)
             || known().get(&self.key).is_some_and(|mine| mine.container);
-        if on_disk.as_ref() != Some(&record) {
+        record.noted = self.note_repository(&record).unwrap_or(false);
+        let said = |record: &Record| serde_json::to_vec(record).ok();
+        if on_disk.as_ref().and_then(said) != said(&record) {
             let _ = self.save(record, lock);
         }
     }
@@ -407,10 +571,14 @@ impl SessionFolder {
     }
 
     /// Everything [`Self::set_aside`] kept for this session.
-    fn replaced(&self) -> Vec<PathBuf> {
-        let entries = std::fs::read_dir(replaced_dir(&self.base));
-        let entries = entries.into_iter().flatten().flatten();
-        entries
+    fn replaced(&self) -> std::io::Result<Vec<PathBuf>> {
+        let folder = replaced_dir(&self.base);
+        let entries = match std::fs::read_dir(&folder) {
+            Err(_) if is_gone(&folder) => return Ok(Vec::new()),
+            entries => entries?.collect::<std::io::Result<Vec<_>>>()?,
+        };
+        let entries = entries.into_iter();
+        let mine = entries
             .filter(|entry| {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
@@ -422,7 +590,8 @@ impl SessionFolder {
                 })
             })
             .map(|entry| entry.path())
-            .collect()
+            .collect();
+        Ok(mine)
     }
 }
 
@@ -445,9 +614,18 @@ pub(crate) fn is_gone(path: &Path) -> bool {
     kind.is_err_and(|kind| kind == std::io::ErrorKind::NotFound)
 }
 
-/// Whether a small regular file at `path` names a git folder, any git folder.
+/// Whether `path` is a small regular file that names a git folder, any git folder, and says
+/// nothing else.
 fn is_a_pointer(path: &Path) -> bool {
-    read_pointer(path).is_some_and(|text| crate::git::ops::parse_gitdir_pointer(&text).is_some())
+    let text = read_pointer(path).unwrap_or_default();
+    pointed_to(&text).is_some_and(|target| !target.trim().is_empty() && !target.contains('\n'))
+}
+
+/// What a `.git` file names, as git reads it: the file begins with the word, and all the rest
+/// is the path.
+fn pointed_to(text: &str) -> Option<&str> {
+    let target = text.strip_prefix("gitdir: ")?;
+    Some(target.trim_end_matches(['\n', '\r']))
 }
 
 /// Removes a file, a link as a link, or a folder without following a link in it.
@@ -465,19 +643,24 @@ fn remove_whole(path: &Path) -> std::io::Result<()> {
     })
 }
 
-/// The entries of `repo`'s `worktrees` folder, read from disk. A `repo` that is a
-/// container session's folder answers from its record, never its `.git`.
-fn worktree_entries(repo: &Path) -> Option<impl Iterator<Item = PathBuf>> {
-    let common = match container_folder(repo) {
+/// The git folder of the repository `repo`, read from disk. A `repo` that is a container
+/// session's folder answers from its record, never its `.git`. `asked`: see
+/// [`SessionFolder::git_folder_past`].
+fn common_dir_of(repo: &Path, asked: &mut Vec<String>) -> Option<PathBuf> {
+    match container_folder(repo) {
         Some((folder, record)) => {
-            let own = record.git_folder?;
-            names_worktree(&own, &folder.root).then_some(())?;
-            own.parent()?.parent()?.to_path_buf()
+            let own = folder.git_folder_past(&record, asked)?;
+            Some(own.parent()?.parent()?.to_path_buf())
         }
         None => repo
             .ancestors()
-            .find_map(crate::git::history::common_dir_from_disk)?,
-    };
+            .find_map(crate::git::history::common_dir_from_disk),
+    }
+}
+
+/// The entries of `repo`'s `worktrees` folder, read from disk.
+fn worktree_entries(repo: &Path, asked: &mut Vec<String>) -> Option<impl Iterator<Item = PathBuf>> {
+    let common = common_dir_of(repo, asked)?;
     let entries = std::fs::read_dir(common.join("worktrees")).ok()?;
     Some(entries.flatten().map(|entry| entry.path()))
 }
@@ -486,7 +669,11 @@ fn worktree_entries(repo: &Path) -> Option<impl Iterator<Item = PathBuf>> {
 /// names it. `worktree` is only compared. An entry inside the app-data folder is refused,
 /// since an agent can write there.
 fn find_git_folder(repo: &Path, worktree: &str) -> Option<PathBuf> {
-    let entry = worktree_entries(repo)?.find(|entry| names_worktree(entry, worktree))?;
+    find_git_folder_past(repo, worktree, &mut Vec::new())
+}
+
+fn find_git_folder_past(repo: &Path, worktree: &str, asked: &mut Vec<String>) -> Option<PathBuf> {
+    let entry = worktree_entries(repo, asked)?.find(|entry| names_worktree(entry, worktree))?;
     let found = resolved(&entry);
     let base = normalize_wt_path(&resolved(&base_dir()?));
     let inside = normalize_wt_path(&found)
@@ -496,10 +683,12 @@ fn find_git_folder(repo: &Path, worktree: &str) -> Option<PathBuf> {
 }
 
 /// Puts git's own pointer back in each container session's folder that `repo` lists. A
-/// prune drops the entry of one without `.git`, and the app then deletes the session. After
-/// a failed repair git decides: it drops an entry with nothing at `.git` and keeps any other.
+/// prune drops the entry of one without `.git`, and the app then deletes the session; a
+/// `worktree repair` opens whatever the folder's `.git` names. After a failed repair git
+/// decides: it drops an entry with nothing at `.git` and keeps any other.
 fn keep_entries_of_sessions(repo: &Path) {
-    for entry in worktree_entries(repo).into_iter().flatten() {
+    let entries = worktree_entries(repo, &mut Vec::new());
+    for entry in entries.into_iter().flatten() {
         let named = registered_path(&entry);
         let Some((folder, record)) = named.and_then(|named| container_folder(Path::new(&named)))
         else {
@@ -522,13 +711,34 @@ fn keep_entries_of_sessions(repo: &Path) {
 /// The container session's folder `path` is in, if any, with its record.
 fn container_folder(path: &Path) -> Option<(SessionFolder, Record)> {
     let folder = SessionFolder::of(path)?;
-    let record = folder.record().filter(|record| record.container)?;
+    let record = folder.record();
+    let record = record.filter(|record| record.container || record.guessed)?;
     Some((folder, record))
 }
 
 /// Whether `path` is in a session's folder that a container has used.
 pub(crate) fn is_container(path: impl AsRef<Path>) -> bool {
     container_folder(path.as_ref()).is_some()
+}
+
+/// Where git keeps what belongs to the container session's folder `path`, from its record;
+/// the inner `None` = its repository no longer lists it. The outer one = any other folder, whose
+/// own `.git` says it. A repository nested in a session's folder is such a one.
+pub(crate) fn recorded_git_folder(path: &Path) -> Option<Option<PathBuf>> {
+    let (folder, record) = container_folder(path)?;
+    if folder.leaves {
+        return Some(None);
+    }
+    let is_root = canonical_wt_path(&path.to_string_lossy()) == canonical_wt_path(&folder.root);
+    is_root.then(|| {
+        let is_there = Path::new(&folder.root).is_dir();
+        folder.git_folder(&record).filter(|_| is_there)
+    })
+}
+
+/// The repository on record for the session folder at `path`, whatever its `.git` says.
+pub(crate) fn recorded_repository(path: &Path) -> Option<String> {
+    SessionFolder::of(path)?.record()?.repo
 }
 
 /// Records the session folder that git just made at `worktree_path` for `repo`. Blocks for
@@ -542,6 +752,8 @@ pub(crate) fn session_made(worktree_path: &str, repo: &str) {
 /// How [`mark`] left a session folder a container is about to use.
 pub(crate) enum Start {
     Ready,
+    /// It isn't a session's folder; nothing was recorded.
+    NotASession,
     /// No git folder is known for it; nothing was recorded.
     Unlinked,
     /// Its `.git` isn't git's own file and couldn't be put back; nothing was recorded.
@@ -551,12 +763,12 @@ pub(crate) enum Start {
 }
 
 /// Records that a container is about to use the session folder at `worktree_path`, once
-/// its `.git` is git's own file again. Errs for a path outside the session layout.
+/// its `.git` is git's own file again.
 pub(crate) fn mark(worktree_path: &str) -> AppResult<Start> {
     let folder = SessionFolder::of(Path::new(worktree_path)).filter(|f| !f.leaves);
-    let folder = folder.ok_or_else(|| {
-        AppError::InvalidArgument(format!("not a session's folder: {worktree_path}"))
-    })?;
+    let Some(folder) = folder else {
+        return Ok(Start::NotASession);
+    };
     let lock = folder.lock();
     let mut record = folder.record().unwrap_or_default();
     let root = Path::new(&folder.root);
@@ -577,42 +789,136 @@ pub(crate) fn mark(worktree_path: &str) -> AppResult<Start> {
     record.worktree = folder.root.clone();
     record.git_folder = Some(git_folder);
     record.container = true;
+    let noted = folder.note_repository(&record);
+    record.noted = matches!(noted, Ok(true));
     match folder.save(record, &lock) {
-        Ok(()) => Ok(Start::Ready),
+        Ok(()) => Ok(noted.map_or_else(Start::NotRecorded, |_| Start::Ready)),
         Err(AppError::Io(e)) => Ok(Start::NotRecorded(e)),
         Err(e) => Err(e),
     }
 }
 
+/// Every session folder there is, whatever repository it is of.
+pub(crate) fn session_folders() -> Vec<String> {
+    let list = |folder: PathBuf| std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let above = base_dir().map(|base| base.join("worktrees"));
+    let repos = above.into_iter().flat_map(list);
+    repos
+        .flat_map(|repo| list(repo.path()))
+        .filter_map(|one| SessionFolder::of(&one.path()))
+        .filter(|folder| !folder.leaves)
+        .map(|folder| folder.root)
+        .collect()
+}
+
+/// What was set aside for the session folder at `worktree_path`, for the user to look at. Errs
+/// when that can't be told, since a deletion takes it along.
+pub(crate) fn set_aside_for(worktree_path: &str) -> std::io::Result<Vec<PathBuf>> {
+    let folder = SessionFolder::of(Path::new(worktree_path));
+    folder.map_or_else(|| Ok(Vec::new()), |folder| folder.replaced())
+}
+
 /// A session as the app's own log of it tells.
 pub(crate) struct LoggedSession {
     pub(crate) worktree: String,
+    /// "" = the log doesn't say.
     pub(crate) repo: String,
     pub(crate) container: bool,
+}
+
+impl LoggedSession {
+    fn folder(&self) -> Option<SessionFolder> {
+        SessionFolder::of(Path::new(&self.worktree))
+    }
+}
+
+/// Makes the container sessions count in this process at once. Asks no repository, which may be
+/// on a share that doesn't answer: [`mark_known`] does.
+pub(crate) fn count_known(sessions: &[LoggedSession]) {
+    count(sessions, |record| record.container = true);
+}
+
+/// Makes `sessions` count too, whose logs don't say what worked in their folders: in this
+/// process only, whatever is written about them later.
+pub(crate) fn count_unsaid(sessions: &[LoggedSession]) {
+    count(sessions, |record| record.guessed = true);
+}
+
+fn count(sessions: &[LoggedSession], mark: impl Fn(&mut Record)) {
+    for session in sessions.iter().filter(|s| s.container) {
+        if let Some(folder) = session.folder() {
+            let mut record = folder.record().unwrap_or_default();
+            mark(&mut record);
+            record.worktree = folder.root.clone();
+            if !session.repo.is_empty() {
+                record.repo.get_or_insert_with(|| session.repo.clone());
+            }
+            known().insert(folder.key.clone(), record);
+        }
+    }
 }
 
 /// Records the container sessions an older version may have started, and writes a record
 /// that can't be read anew, a host session's too: it would count as a container's for
 /// good. All container sessions count before any git folder is looked for, because one's
-/// repository can be another's folder. One whose folder isn't there costs no look at its
-/// repository, which may be on a share that doesn't answer: Resume looks again.
+/// repository can be another's folder. The repository of one whose folder is gone gets its
+/// note alone: Resume looks for the rest. Of several logs of a session the last one says where
+/// its repository is.
+///
+/// Each repository is asked by itself, so one that doesn't answer holds up no other.
 pub(crate) fn mark_known(sessions: &[LoggedSession]) {
-    let folder = |s: &LoggedSession| SessionFolder::of(Path::new(&s.worktree));
-    for folder in sessions.iter().filter(|s| s.container).filter_map(folder) {
-        let mut record = folder.record().unwrap_or_default();
-        record.container = true;
-        known().insert(folder.key.clone(), record);
-    }
+    count_known(sessions);
+    let mut last: HashMap<String, (SessionFolder, &str, bool)> = HashMap::new();
     for session in sessions {
-        let Some(folder) = folder(session) else {
-            continue;
-        };
-        if !session.container {
-            folder.heal(&session.repo);
-        } else if Path::new(&folder.root).is_dir() {
-            folder.update(Some(&session.repo), true);
+        if let Some(folder) = session.folder() {
+            let before = last.get(&folder.key).is_some_and(|(_, _, before)| *before);
+            let container = session.container || before;
+            last.insert(folder.key.clone(), (folder, &session.repo, container));
         }
     }
+    let mut by_repo: HashMap<&str, Vec<(SessionFolder, bool)>> = HashMap::new();
+    for (folder, repo, container) in last.into_values() {
+        if container || folder.is_unreadable() {
+            by_repo.entry(repo).or_default().push((folder, container));
+        }
+    }
+    let write = |repo: &str, folders: &[(SessionFolder, bool)]| {
+        for (folder, container) in folders {
+            if !container {
+                folder.heal(repo);
+            } else if Path::new(&folder.root).is_dir() {
+                folder.update(Some(repo), true);
+            } else {
+                let record = folder.record().unwrap_or_default();
+                let _ = folder.note_repository(&Record {
+                    repo: Some(repo.to_string()),
+                    git_folder: None,
+                    ..record
+                });
+            }
+        }
+    };
+    #[cfg(test)]
+    let base = TEST_BASE.with_borrow(Clone::clone);
+    #[cfg(test)]
+    let write = |repo: &str, folders: &[(SessionFolder, bool)]| {
+        let before = TEST_BASE.replace(base.clone());
+        write(repo, folders);
+        TEST_BASE.set(before);
+    };
+    let write = &write;
+    std::thread::scope(|scope| {
+        for (repo, folders) in &by_repo {
+            let one = move || write(repo, folders);
+            if by_repo.len() == 1
+                || std::thread::Builder::new()
+                    .spawn_scoped(scope, one)
+                    .is_err()
+            {
+                one();
+            }
+        }
+    });
 }
 
 /// Points the records of `repo`'s session folders at it, once git has repaired its links
@@ -638,9 +944,17 @@ pub(crate) fn unmark(worktree_path: &str) {
         let _lock = folder.lock();
         known().remove(&folder.key);
         let _ = std::fs::remove_file(folder.record_path());
-        for replaced in folder.replaced() {
+        for replaced in folder.replaced().unwrap_or_default() {
             let _ = remove_whole(&replaced);
         }
+    }
+}
+
+/// [`unmark`] for a session that is deleted, if its folder went with it: one that is still
+/// there, or only out of reach, still holds what the agent wrote.
+pub(crate) fn unmark_if_gone(worktree_path: &str) {
+    if is_gone(Path::new(worktree_path)) {
+        unmark(worktree_path);
     }
 }
 
@@ -678,8 +992,8 @@ fn hooks_folder_is_empty(folder: &str) -> AppResult<()> {
     match std::fs::read_dir(folder).map(|mut entries| entries.next().is_some()) {
         Ok(true) => Err(AppError::Command(format!(
             "Git didn't run: GitDesktop keeps this folder empty so that no hook runs on a \
-             container session's work, and it isn't empty. Delete what is in it, then try \
-             again: {folder}"
+             container session's work, and it isn't empty. Move what is in it somewhere else, \
+             then try again: {folder}"
         ))),
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
@@ -699,11 +1013,9 @@ fn has_own_pointer(root: &Path, git_folder: &Path) -> bool {
     let Some(text) = read_pointer(&root.join(".git")) else {
         return false;
     };
-    // As git reads it: the file begins with the word, and all the rest is the path.
-    let Some(target) = text.strip_prefix("gitdir: ") else {
+    let Some(target) = pointed_to(&text) else {
         return false;
     };
-    let target = target.trim_end_matches(['\n', '\r']);
     // `join` keeps an absolute target; `worktree.useRelativePaths` writes a relative one.
     let named = crate::state::lexically_normal(&root.join(target));
     let named = normalize_wt_path(&named.to_string_lossy());
@@ -739,7 +1051,7 @@ fn read_pointer(path: &Path) -> Option<String> {
 
 /// Where the subcommand stands in `args`, past git's global options and the separate
 /// values the valued ones take.
-fn subcommand_index(args: &[&str]) -> Option<usize> {
+pub(super) fn subcommand_index(args: &[&str]) -> Option<usize> {
     const VALUED: [&str; 7] = [
         "-c",
         "-C",
@@ -762,33 +1074,65 @@ fn subcommand_index(args: &[&str]) -> Option<usize> {
     None
 }
 
-/// Whether one of the global options in `lead` aims git at a path inside a container
-/// session's folder, read against `cwd`.
-fn aims_into_a_container(lead: &[&str], cwd: &Path) -> bool {
+/// Whether the global options in `lead` aim git at a path inside a container session's
+/// folder, read against `cwd`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Aim {
+    Elsewhere,
+    Inside,
+    /// At the folder `cwd` as a work tree and at a git folder outside of any session's: the
+    /// caller names the repository itself, for a folder git no longer lists.
+    AsWorkTree,
+}
+
+fn aim_of(lead: &[&str], cwd: &Path) -> Aim {
+    let start = cwd;
     let mut cwd = cwd.to_path_buf();
     let mut rest = lead.iter();
+    let (mut names_git_folder, mut names_root) = (false, false);
     while let Some(arg) = rest.next() {
-        let value = match *arg {
-            "-C" | "--git-dir" | "--work-tree" => rest.next().copied(),
+        let (option, value) = match *arg {
+            "-C" | "--git-dir" | "--work-tree" => (*arg, rest.next().copied()),
             "-c" | "--namespace" | "--config-env" | "--super-prefix" => {
                 rest.next();
-                None
+                continue;
             }
-            _ => arg
-                .strip_prefix("--git-dir=")
-                .or_else(|| arg.strip_prefix("--work-tree=")),
+            _ => match arg.split_once('=') {
+                Some((option @ ("--git-dir" | "--work-tree"), value)) => (option, Some(value)),
+                _ => continue,
+            },
         };
         let Some(value) = value else { continue };
         let named = cwd.join(value);
-        if container_folder(&named).is_some() {
-            return true;
+        match container_folder(&named) {
+            Some((folder, _)) => {
+                let is_root = |path: &Path| {
+                    canonical_wt_path(&path.to_string_lossy()) == canonical_wt_path(&folder.root)
+                };
+                let as_root = option == "--work-tree" && !folder.leaves;
+                if !as_root || !is_root(&named) || !is_root(start) {
+                    return Aim::Inside;
+                }
+                names_root = true;
+            }
+            None => names_git_folder |= option == "--git-dir",
         }
-        if *arg == "-C" {
+        if option == "-C" {
             cwd = named;
         }
     }
-    false
+    match (names_root, names_git_folder) {
+        (false, _) => Aim::Elsewhere,
+        (true, true) => Aim::AsWorkTree,
+        (true, false) => Aim::Inside,
+    }
 }
+
+/// The words of an `add` whose paths come NUL-ended on its input.
+const FROM_INPUT: [&str; 2] = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+
+/// The whole tree, as the first path of such an input.
+const WHOLE_TREE: &[u8] = b":(top)\0";
 
 /// What a hardened call does with its subcommand. Measured on git 2.51.1, the write and
 /// add forms on 2.39.5 and 2.43.0 too, over a worktree whose index records a repository
@@ -802,12 +1146,18 @@ enum Rule {
     Read,
     /// Never goes in.
     Write,
-    /// `add -A`, which goes in unless the links are excluded.
+    /// `add -A`, of the whole tree or of what its input leaves of it, which goes in unless the
+    /// links are excluded.
     AddAll,
     /// `commit` from `-m` alone, which goes in only to print why nothing was committed.
     Commit { allow_empty: bool },
     /// Refused while the index holds a link.
     Unmeasured,
+}
+
+/// Whether a subcommand writes nothing and runs no hook.
+pub(super) fn only_reads(sub: &str, rest: &[&str]) -> bool {
+    rule_of(sub, rest) == Rule::Read
 }
 
 fn rule_of(sub: &str, rest: &[&str]) -> Rule {
@@ -818,8 +1168,13 @@ fn rule_of(sub: &str, rest: &[&str]) -> Rule {
         | "blame" | "diff-tree" | "hash-object" => Rule::Read,
         "symbolic-ref" | "update-ref" | "update-index" | "read-tree" | "write-tree"
         | "commit-tree" => Rule::Write,
-        "reset" if rest.first() == Some(&"--soft") => Rule::Write,
+        "reset" => match rest.iter().find(|word| **word != "-q") {
+            Some(&"--soft" | &"--keep") => Rule::Write,
+            _ => Rule::Unmeasured,
+        },
+        "checkout-index" if rest.starts_with(&["-z", "--stdin"]) => Rule::Write,
         "add" if rest == ["-A"] => Rule::AddAll,
+        "add" if rest.first() == Some(&"-A") && rest[1..] == FROM_INPUT => Rule::AddAll,
         "commit" => {
             let mut words = rest.iter();
             let mut allow_empty = false;
@@ -846,6 +1201,9 @@ pub(super) struct ContainerCall<'a> {
     /// The session folder, where the index's names are relative to; `None` when the call
     /// runs elsewhere and only names one.
     root: Option<String>,
+    git_folder: Option<PathBuf>,
+    /// The session folder whose files git reads.
+    reads: Option<String>,
     rule: Rule,
     no_hooks: String,
 }
@@ -863,11 +1221,12 @@ pub(super) fn container_call<'a>(
     };
     let cwd = Path::new(repo_path.unwrap_or("."));
     let (sub, rest) = (args[at], &args[at + 1..]);
-    if aims_into_a_container(&args[..at], cwd) {
+    let aim = aim_of(&args[..at], cwd);
+    if aim == Aim::Inside {
         return Err(AppError::Command(NESTED.into()));
     }
     let mut words = rest.iter().filter(|word| !word.starts_with('-'));
-    if sub == "worktree" && words.next() == Some(&"prune") {
+    if sub == "worktree" && matches!(words.next(), Some(&"prune" | &"repair")) {
         keep_entries_of_sessions(cwd);
     }
     let call = |base: &Path| ContainerCall {
@@ -876,6 +1235,8 @@ pub(super) fn container_call<'a>(
         at,
         envs: envs.iter().map(|(k, v)| (*k, v.to_string())).collect(),
         root: None,
+        git_folder: None,
+        reads: None,
         rule: rule_of(sub, rest),
         no_hooks: git_text(&no_hooks_dir(base).to_string_lossy()),
     };
@@ -892,8 +1253,11 @@ pub(super) fn container_call<'a>(
         .filter(|_| cwd.is_dir())
         .and_then(|_| container_folder(cwd));
     let Some((folder, record)) = own else {
+        // Without force git looks for changes in the folder it removes.
+        let looks = rest.contains(&"remove") && !rest.iter().any(|w| ["-f", "--force"].contains(w));
         return Ok(named.map(|(folder, _)| ContainerCall {
             rule: Rule::Write,
+            reads: looks.then_some(folder.root),
             ..call(&folder.base)
         }));
     };
@@ -901,6 +1265,7 @@ pub(super) fn container_call<'a>(
     if named.is_some() {
         call.rule = Rule::Write;
     }
+    call.reads = (!folder.leaves).then(|| folder.root.clone());
     let is_root = canonical_wt_path(&cwd.to_string_lossy()) == canonical_wt_path(&folder.root);
     let nested = folder.leaves || (!is_root && cwd.join(".git").symlink_metadata().is_ok());
     if nested && sub == "rev-parse" {
@@ -910,12 +1275,18 @@ pub(super) fn container_call<'a>(
     if folder.leaves {
         return Err(AppError::Command(NESTED.into()));
     }
+    if aim == Aim::AsWorkTree {
+        // Its own options say where, and git takes them over the environment.
+        call.root = Some(folder.root);
+        return Ok(Some(call));
+    }
     let git_folder = folder
         .git_folder(&record)
         .ok_or_else(|| AppError::Command(UNLINKED.into()))?;
     // After the caller's pairs, whose GIT_DIR may read the folder's pointer: the last wins.
-    let git_folder = git_text(&git_folder.to_string_lossy());
-    call.envs.push(("GIT_DIR", git_folder));
+    let git_dir = git_text(&git_folder.to_string_lossy());
+    call.git_folder = Some(git_folder);
+    call.envs.push(("GIT_DIR", git_dir));
     call.envs.push(("GIT_WORK_TREE", git_text(&folder.root)));
     call.root = Some(folder.root);
     Ok(Some(call))
@@ -933,6 +1304,9 @@ fn git_text(path: &str) -> String {
 impl ContainerCall<'_> {
     pub(super) async fn run(self, input: Option<&[u8]>, timeout: Duration) -> AppResult<GitOutput> {
         let tail = &self.args[self.at..];
+        if let (Some(root), Some(look)) = (&self.reads, look_before(self.rule, tail)) {
+            refuse_network(root, look).await?;
+        }
         match self.rule {
             Rule::Compare => {
                 let tail = ignoring_nested_changes(tail);
@@ -950,6 +1324,8 @@ impl ContainerCall<'_> {
                         .spawn(self.root.as_deref(), &[], &staged, None, DEFAULT_TIMEOUT)
                         .await?;
                     match staged.code {
+                        // git commits a merge that changes nothing, too.
+                        0 if self.is_merging() => {}
                         0 => {
                             return Ok(GitOutput {
                                 stdout: b"nothing to commit\n".to_vec(),
@@ -974,15 +1350,33 @@ impl ContainerCall<'_> {
         }
     }
 
+    /// Whether the folder has a merge to commit. A link there counts, as it does to git.
+    fn is_merging(&self) -> bool {
+        let head = self.git_folder.as_ref().map(|at| at.join("MERGE_HEAD"));
+        head.is_some_and(|head| head.exists())
+    }
+
     /// `add -A` with the index's links excluded, then the links' own commits recorded by
     /// `update-index`, which reads a nested repository's HEAD without going in. Leaving
     /// them out for good would list a moved link as changed forever. git refuses to exclude
     /// a path behind a symlink, so a link there leaves the index first, as in any add. A
     /// link that a sparse checkout leaves out stays in the index.
+    ///
+    /// The paths go in on the input, since hundreds of links are more than a Windows command
+    /// line holds.
     async fn add_all(&self, input: Option<&[u8]>, timeout: Duration) -> AppResult<GitOutput> {
         let links = self.links().await?;
+        let tail = &self.args[self.at..];
         if links.is_empty() {
-            return self.write(&self.args[self.at..], input, timeout).await;
+            return self.write(tail, input, timeout).await;
+        }
+        let mut paths = match tail.ends_with(&FROM_INPUT) {
+            true => input.unwrap_or_default().to_vec(),
+            false => WHOLE_TREE.to_vec(),
+        };
+        // Of a part of the tree this would record links that nobody asked for.
+        if !paths.starts_with(WHOLE_TREE) || paths.last() != Some(&0) {
+            return Err(AppError::Command(SUBMODULE_ADD.into()));
         }
         let named_hooks = self.named_hooks_off().await?;
         let (gone, links): (Vec<String>, Vec<String>) = links
@@ -996,17 +1390,15 @@ impl ContainerCall<'_> {
                 return Ok(removed);
             }
         }
-        let excluded: Vec<String> = links
-            .iter()
-            .map(|link| format!(":(top,exclude,literal){link}"))
-            .collect();
-        let mut add = vec!["add", "-A", "--", ":(top)"];
-        add.extend(excluded.iter().map(String::as_str));
+        for link in &links {
+            paths.extend(format!(":(top,exclude,literal){link}\0").into_bytes());
+        }
+        let add = [&["add", "-A"][..], &FROM_INPUT].concat();
         // With this off, a file that can't be added exits 128, never 1.
         let mut pairs = named_hooks.clone();
         pairs.push("add.ignoreErrors=false".into());
         let mut added = self
-            .spawn(self.repo_path, &pairs, &add, input, timeout)
+            .spawn(self.repo_path, &pairs, &add, Some(&paths), timeout)
             .await?;
         if named_only_ignored_paths(&added) {
             added.code = 0;
@@ -1084,20 +1476,10 @@ impl ContainerCall<'_> {
     /// The pairs that turn off each hook the user's settings define by name (git 2.54 and
     /// later), which `core.hooksPath` doesn't reach.
     async fn named_hooks_off(&self) -> AppResult<Vec<String>> {
-        let list = [
-            "config",
-            "--null",
-            "--name-only",
-            "--get-regexp",
-            r"^hook\..*\.(command|event)$",
-        ];
         let listed = self
-            .spawn(self.repo_path, &[], &list, None, DEFAULT_TIMEOUT)
+            .spawn(self.repo_path, &[], &NAMED_HOOKS, None, DEFAULT_TIMEOUT)
             .await?;
-        if listed.code == 1 && listed.stdout.is_empty() {
-            return Ok(Vec::new());
-        }
-        named_hook_pairs(&listed.exit_verdict()?.stdout)
+        named_hook_pairs(&listed, "this container session's folder")
     }
 
     /// Runs `tail` with the hardening pairs directly before it, after the caller's own,
@@ -1139,18 +1521,36 @@ impl ContainerCall<'_> {
     }
 }
 
+/// How to look for nested repositories before a call; `None` = it reads none of the folder's
+/// files.
+fn look_before(rule: Rule, tail: &[&str]) -> Option<Look> {
+    match (rule, tail[0]) {
+        (Rule::Compare, _) => Some(Look::Shared),
+        (Rule::Read, "ls-files") => {
+            let lists_new = tail.iter().any(|w| ["-o", "--others"].contains(w));
+            lists_new.then_some(Look::Shared)
+        }
+        (Rule::Read, _) => None,
+        (_, "symbolic-ref" | "update-ref" | "write-tree" | "commit-tree") => None,
+        _ => Some(Look::Fresh),
+    }
+}
+
 /// `tail`, a [`Rule::Compare`] subcommand and its words, told to leave changes inside
 /// nested repositories alone. The flag outranks an `ignore` the agent's `.gitmodules`
-/// sets, which no setting does; a caller's own flag before `--` is dropped.
+/// sets, which no setting does; a caller's own flag before `--` is dropped, unless it leaves
+/// the links alone altogether.
 fn ignoring_nested_changes<'a>(tail: &[&'a str]) -> Vec<&'a str> {
     let options = tail.iter().position(|w| *w == "--").unwrap_or(tail.len());
     let (options, paths) = tail.split_at(options);
-    let mut out = vec![options[0], "--ignore-submodules=dirty"];
-    out.extend(
-        options[1..]
-            .iter()
-            .filter(|w| **w != "--ignore-submodules" && !w.starts_with("--ignore-submodules=")),
-    );
+    let is_flag = |w: &&&str| **w == "--ignore-submodules" || w.starts_with("--ignore-submodules=");
+    // The last one counts.
+    let flag = match options.iter().rfind(is_flag) {
+        Some(&"--ignore-submodules" | &"--ignore-submodules=all") => "--ignore-submodules=all",
+        _ => "--ignore-submodules=dirty",
+    };
+    let mut out = vec![options[0], flag];
+    out.extend(options[1..].iter().filter(|w| !is_flag(w)));
     out.extend(paths);
     out
 }
@@ -1167,24 +1567,43 @@ fn named_only_ignored_paths(added: &GitOutput) -> bool {
         && !added.stderr.contains("sparse-checkout")
 }
 
-/// One `hook.<name>.enabled=false` per hook in `config --null --name-only` output. A name
-/// holding `=` can't be passed with `-c`, which ends the setting's name at the first one.
-fn named_hook_pairs(listed: &[u8]) -> AppResult<Vec<String>> {
+/// Lists the settings that define a hook by name.
+pub(super) const NAMED_HOOKS: [&str; 5] = [
+    "config",
+    "--null",
+    "--name-only",
+    "--get-regexp",
+    r"^hook\..*\.(command|event)$",
+];
+
+/// One `hook.<name>.enabled=false` per hook that [`NAMED_HOOKS`] listed, for `place`. A name
+/// holding `=` can't be passed with `-c`, which ends the setting's name at the first one, and
+/// neither can one that isn't UTF-8.
+pub(super) fn named_hook_pairs(listed: &GitOutput, place: &str) -> AppResult<Vec<String>> {
+    if !(listed.code == 0 || (listed.code == 1 && listed.stdout.is_empty())) {
+        return Err(AppError::Git {
+            code: listed.code,
+            stderr: listed.full_failure_text(),
+        });
+    }
     let mut pairs: Vec<String> = Vec::new();
-    for setting in listed.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        let name = std::str::from_utf8(setting)
-            .ok()
-            .and_then(|s| s.strip_prefix("hook."))
+    for setting in listed.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let refused = |way_out: &str| {
+            AppError::Command(format!(
+                "Git didn't run: the hook your Git setting \"{}\" defines can't be turned off \
+                 for {place}. {way_out}",
+                String::from_utf8_lossy(setting)
+            ))
+        };
+        let name = std::str::from_utf8(setting).map_err(|_| {
+            refused("Its name holds characters that aren't valid UTF-8. Rename that setting.")
+        })?;
+        let name = name
+            .strip_prefix("hook.")
             .and_then(|s| s.rsplit_once('.'))
             .map(|(name, _)| name)
             .filter(|name| !name.contains('='))
-            .ok_or_else(|| {
-                AppError::Command(format!(
-                    "Git didn't run: the hook your Git setting \"{}\" defines can't be turned off \
-                     for this container session's folder. Rename that setting so its name has no equals sign.",
-                    String::from_utf8_lossy(setting)
-                ))
-            })?;
+            .ok_or_else(|| refused("Rename that setting so its name has no equals sign."))?;
         let pair = format!("hook.{name}.enabled=false");
         if !pairs.contains(&pair) {
             pairs.push(pair);
@@ -1197,12 +1616,14 @@ fn named_hook_pairs(listed: &[u8]) -> AppResult<Vec<String>> {
 mod tests {
     use super::*;
     use crate::agent_sandbox::prepare_workspace;
-    use crate::git::runner::{run_git_raw, run_git_raw_env, GIT_SPAWN_LOG, TEST_GIT_HANG_GUARD};
+    use crate::git::runner::{
+        run_git_raw, run_git_raw_env, run_git_raw_input_env, GIT_SPAWN_LOG, TEST_GIT_HANG_GUARD,
+    };
     use crate::git::worktree::{
         create_session_worktree, git_worktree_list, remove_worktree, repair_worktrees,
-        resume_session_worktree, worktree_commit_all, worktree_remove_refusal, BranchCleanup,
-        WorktreeRemoveOutcome,
+        resume_session_worktree, worktree_remove_refusal, BranchCleanup, WorktreeRemoveOutcome,
     };
+    use crate::live::commit_turn;
     use crate::state::AppState;
     use crate::test_exec::write_executable;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1512,7 +1933,7 @@ mod tests {
             s.ran_nothing(&format!("{args:?}"));
         }
         assert_eq!(ok(&s.wt, &["show", "HEAD:b.txt"]).await, "b2");
-        let turn = worktree_commit_all(&state, &s.wt, "nothing", None).await;
+        let turn = commit_turn(&state, &s.wt, "nothing").await;
         assert_eq!(turn.unwrap(), None, "only a nested file changed");
 
         // A second one, then both move on in one turn.
@@ -1520,18 +1941,14 @@ mod tests {
         let head = move_nested(&nested).await;
         let odd_head = move_nested(&odd).await;
         s.took();
-        let commit = worktree_commit_all(&state, &s.wt, "moved", None)
-            .await
-            .unwrap();
+        let commit = commit_turn(&state, &s.wt, "moved").await.unwrap();
         assert!(commit.is_some());
         s.ran_nothing("a turn whose links moved");
         let recorded = ok(&s.wt, &["rev-parse", "HEAD:vendor/x"]).await;
         assert_eq!(recorded, head);
         let odd_rev = format!("HEAD:{ODD_LINK}");
         assert_eq!(ok(&s.wt, &["rev-parse", &odd_rev]).await, odd_head);
-        let again = worktree_commit_all(&state, &s.wt, "again", None)
-            .await
-            .unwrap();
+        let again = commit_turn(&state, &s.wt, "again").await.unwrap();
         assert_eq!(again, None);
         s.ran_nothing("a turn with nothing to save");
 
@@ -1743,21 +2160,35 @@ mod tests {
 
     #[test]
     fn named_hooks_are_turned_off_by_name() {
+        let pairs = |listed: &[u8], code: i32| {
+            let listed = GitOutput {
+                stdout: listed.to_vec(),
+                stderr: String::new(),
+                code,
+            };
+            named_hook_pairs(&listed, "this container session's folder")
+        };
         let listed = b"hook.My Lint.command\0hook.a.b.event\0hook.My Lint.event\0";
         assert_eq!(
-            named_hook_pairs(listed).unwrap(),
+            pairs(listed, 0).unwrap(),
             ["hook.My Lint.enabled=false", "hook.a.b.enabled=false"]
         );
-        assert!(named_hook_pairs(b"").unwrap().is_empty());
-        for bad in [&b"hook.a=b.command\0"[..], b"hook.\xff.command\0"] {
-            let refused = named_hook_pairs(bad).expect_err("a name -c can't carry");
+        assert!(pairs(b"", 1).unwrap().is_empty(), "none is set");
+        assert!(pairs(b"", 128).is_err(), "nobody knows");
+        let equals = "Rename that setting so its name has no equals sign.";
+        let coded = "Its name holds characters that aren't valid UTF-8. Rename that setting.";
+        for (bad, way_out) in [
+            (&b"hook.a=b.command\0"[..], equals),
+            (b"hook.\xff.command\0", coded),
+            (b"hook.\xff=b.command\0", coded),
+        ] {
+            let refused = pairs(bad, 0).expect_err("a name -c can't carry");
             let setting = String::from_utf8_lossy(&bad[..bad.len() - 1]);
             assert_eq!(
                 refused.to_string(),
                 format!(
                     "Git didn't run: the hook your Git setting \"{setting}\" defines can't be \
-                     turned off for this container session's folder. Rename that setting so its \
-                     name has no equals sign."
+                     turned off for this container session's folder. {way_out}"
                 )
             );
         }
@@ -1811,9 +2242,6 @@ mod tests {
     #[tokio::test]
     async fn a_folder_no_container_used_runs_as_given() {
         let s = Session::new().await;
-        let hidden = Path::new(&s.wt).with_file_name("gd-resolve-1a2b");
-        let hidden = hidden.to_string_lossy().into_owned();
-        ok(&s.repo, &["worktree", "add", "-q", "-b", "r", &hidden]).await;
         s.use_husky();
         let commit = ["commit", "--allow-empty", "-m", "x"];
         let (_, argvs) = spawned(hardened(&s.wt, &commit)).await;
@@ -1823,7 +2251,6 @@ mod tests {
         for (what, folder) in [
             ("an ordinary repository", &s.repo),
             ("a host session", &s.wt),
-            ("a hidden checkout", &hidden),
         ] {
             let (out, argvs) = spawned(hardened(folder, &commit)).await;
             assert_eq!(out.code, 0, "{what}: {}", out.stderr);
@@ -1833,21 +2260,29 @@ mod tests {
     }
 
     /// A base folder of one test's own, for the tests that need no git or damage it.
-    struct OwnBase(tempfile::TempDir);
+    /// The second field is its sessions' repository: this process keeps one record per
+    /// repository and session, so tests with the same one would read each other's marks.
+    struct OwnBase(tempfile::TempDir, String);
 
     impl OwnBase {
         fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let dir = tempfile::Builder::new()
                 .prefix("gd-container-base-")
                 .tempdir()
                 .unwrap();
             TEST_BASE.set(Some(dir.path().join("app")));
-            Self(dir)
+            Self(dir, format!("ab{n:014x}"))
+        }
+
+        fn key(&self, id: &str) -> String {
+            format!("{}-{id}", self.1)
         }
 
         /// `<base>/worktrees/<repo>/<id>`, on disk.
         fn session(&self, id: &str) -> String {
-            let repo = self.0.path().join("app/worktrees/00000000000000ab");
+            let repo = self.0.path().join("app/worktrees").join(&self.1);
             std::fs::create_dir_all(repo.join(id)).unwrap();
             repo.join(id).to_string_lossy().into_owned()
         }
@@ -1895,11 +2330,19 @@ mod tests {
         std::fs::write(Path::new(wt).join(".git"), pointer).unwrap();
     }
 
-    /// `path` through this computer's own network share of its drive.
+    /// `path` through this computer's own network share of its drive; `None` where that share
+    /// doesn't answer, as on a computer without file sharing.
     #[cfg(windows)]
-    fn over_the_network(path: &Path) -> String {
+    fn over_the_network(path: &Path) -> Option<String> {
         let text = git_text(&resolved(path));
-        format!("//localhost/{}$/{}", &text[..1], &text[3..])
+        let drive = format!("//localhost/{}$/", &text[..1]);
+        match std::fs::metadata(&drive) {
+            Ok(_) => Some(format!("{drive}{}", &text[3..])),
+            Err(e) => {
+                println!("skipped over the network, {drive} doesn't answer: {e}");
+                None
+            }
+        }
     }
 
     /// The git folder on record for `wt`, whether a container used it or not.
@@ -1938,8 +2381,13 @@ mod tests {
         assert!(!is_container(Path::new(&wt).parent().unwrap()));
         assert!(!is_container(base.0.path()));
         let hidden = Path::new(&wt).with_file_name("gd-resolve-a1b2");
-        assert!(mark(&hidden.to_string_lossy()).is_err());
-        assert!(mark(&base.0.path().to_string_lossy()).is_err());
+        for other in [&hidden, base.0.path()] {
+            let start = mark(&other.to_string_lossy());
+            assert!(matches!(start, Ok(Start::NotASession)));
+            let refused = prepare_workspace(&other.to_string_lossy()).map(|_| ());
+            let text = refused.unwrap_err().to_string();
+            assert_eq!(text, crate::agent_sandbox::NEEDS_A_WORKTREE);
+        }
 
         // Resume names the folder before it is there again.
         std::fs::remove_dir_all(&wt).unwrap();
@@ -1954,7 +2402,7 @@ mod tests {
         let base = OwnBase::new();
         let wt = base.session("a1");
         assert!(!is_container(&wt), "no record");
-        let record = base.records().join("00000000000000ab-a1.json");
+        let record = base.records().join(base.key("a1") + ".json");
 
         std::fs::create_dir_all(&record).unwrap();
         assert!(is_container(&wt), "a folder in the record's place");
@@ -1989,7 +2437,7 @@ mod tests {
         let status = container_call(Some(&wt), &["status"], &[]).unwrap();
         assert!(status.is_none(), "git runs as for any repository");
 
-        let on_disk = base.records().join("00000000000000ab-a2.json");
+        let on_disk = base.records().join(base.key("a2") + ".json");
         let before = std::fs::read(&on_disk).unwrap();
         assert!(started(&wt));
         assert!(is_container(&wt));
@@ -2000,7 +2448,7 @@ mod tests {
         session_made(&wt, &base.repo("repo"));
         assert!(is_container(&wt), "still, once it is resumed");
         // A second process reads the same from disk.
-        known().remove("00000000000000ab-a2");
+        known().remove(&base.key("a2"));
         assert!(is_container(&wt));
         assert_eq!(recorded(&wt), Some(admin));
         unmark(&wt);
@@ -2037,7 +2485,9 @@ mod tests {
         aim(&own, &first);
         aim(&own.with_file_name("w2"), &second);
         #[cfg(windows)]
-        point(&first, &over_the_network(&own));
+        if let Some(own) = over_the_network(&own) {
+            point(&first, &own);
+        }
         let logged = |worktree: &str, repo: &str| LoggedSession {
             worktree: worktree.into(),
             repo: repo.into(),
@@ -2127,8 +2577,8 @@ mod tests {
         aim(&folder.join("r/.git/worktrees/w"), &wt);
         refused("a repository inside the folder");
         #[cfg(windows)]
-        {
-            point(&wt, &over_the_network(&admin));
+        if let Some(admin) = over_the_network(&admin) {
+            point(&wt, &admin);
             refused("the same folder by its network name");
         }
         std::fs::write(&pointer, &good).unwrap();
@@ -2164,7 +2614,7 @@ mod tests {
         assert!(!base.records().exists(), "control: nothing was written");
 
         assert!(prepare_workspace(&wt).is_ok());
-        let on_disk = base.records().join("00000000000000ab-a9.json");
+        let on_disk = base.records().join(base.key("a9") + ".json");
         let written = std::fs::read(&on_disk).unwrap();
         assert_eq!(recorded(&wt), Some(admin.clone()));
 
@@ -2175,7 +2625,7 @@ mod tests {
         aim(&own, &wt);
         let mut pointers = vec![own.to_string_lossy().into_owned()];
         #[cfg(windows)]
-        pointers.push(over_the_network(&own));
+        pointers.extend(over_the_network(&own));
         pointers.push(base.link("other", &wt).to_string_lossy().into_owned());
         for target in pointers {
             point(&wt, &target);
@@ -2213,7 +2663,7 @@ mod tests {
 
     /// What was set aside for the session at `wt`.
     fn kept_aside(wt: &str) -> Vec<PathBuf> {
-        let mut kept = SessionFolder::of(Path::new(wt)).unwrap().replaced();
+        let mut kept = set_aside_for(wt).unwrap();
         kept.sort();
         kept
     }
@@ -2236,20 +2686,19 @@ mod tests {
         std::fs::write(entry.join("commondir"), "../..\n").unwrap();
         std::fs::write(entry.join("HEAD"), "ref: refs/heads/own\n").unwrap();
         std::fs::write(entry.join("gitdir"), format!("{}/.git\n", git_text(&s.wt))).unwrap();
-        let targets = [
-            entry.to_string_lossy().into_owned(),
-            #[cfg(windows)]
-            over_the_network(&entry),
-        ];
+        #[cfg(unix)]
+        let share = None::<String>;
+        #[cfg(windows)]
+        let share = over_the_network(&entry);
+        let own = entry.to_string_lossy().into_owned();
+        let targets: Vec<String> = std::iter::once(own).chain(share).collect();
         for (n, target) in targets.iter().enumerate() {
             point(&s.wt, target);
             // As at the app's start, for a session an older version made.
             known_container(&s.wt, &s.repo);
             std::fs::write(s.file("b.txt"), format!("b{n}\n")).unwrap();
             let state = AppState::default();
-            let commit = worktree_commit_all(&state, &s.wt, "turn", None)
-                .await
-                .unwrap();
+            let commit = commit_turn(&state, &s.wt, "turn").await.unwrap();
             s.ran_nothing(target);
             assert_eq!(commit, Some(ok(&s.repo, &["rev-parse", "s"]).await));
             // git may take the network form for another owner's, and a computer may not share
@@ -2273,7 +2722,7 @@ mod tests {
         let s = Session::new().await;
         let state = AppState::default();
         let root = base_dir().unwrap().join("worktrees/00000000000c4ea7");
-        let made = create_session_worktree(&state, &root, &s.repo, None)
+        let made = create_session_worktree(&state, &root, &s.repo, None, false)
             .await
             .unwrap();
         let wt = made.path.as_str();
@@ -2292,7 +2741,7 @@ mod tests {
         let elsewhere = s.outer.path().join("w").join(&made.id);
         let elsewhere = elsewhere.to_string_lossy().into_owned();
         ok(&s.repo, &["worktree", "add", "-q", "--detach", &elsewhere]).await;
-        resume_session_worktree(&state, &s.repo, wt, &made.branch)
+        resume_session_worktree(&state, &s.repo, wt, &made.branch, false)
             .await
             .unwrap();
         let second = recorded(wt).expect("recorded by the resume");
@@ -2318,27 +2767,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The folder counts as a container's before git makes it, and this one never was.
+    #[tokio::test]
+    async fn a_container_session_that_doesnt_start_leaves_nothing() {
+        let s = Session::new().await;
+        for (name, value) in [("smudge", "false"), ("required", "true")] {
+            ok(&s.repo, &["config", &format!("filter.bad.{name}"), value]).await;
+        }
+        let info = Path::new(&s.repo).join(".git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("attributes"), "* filter=bad\n").unwrap();
+        let root = base_dir().unwrap().join("worktrees/00000000000c4eaa");
+        let refs = ["for-each-ref"];
+        let before = ok(&s.repo, &refs).await;
+        let made = create_session_worktree(&AppState::default(), &root, &s.repo, None, true).await;
+        made.unwrap_err();
+        assert_eq!(ok(&s.repo, &refs).await, before);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let on_record = |key: &String| key.starts_with("00000000000c4eaa-");
+        assert!(!known().keys().any(on_record));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// A repository the user opened by its network name works as one on a local drive.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_repository_on_a_share_is_found() {
         let s = Session::new().await;
         let state = AppState::default();
-        let repo = over_the_network(Path::new(&s.repo));
+        let Some(repo) = over_the_network(Path::new(&s.repo)) else {
+            return;
+        };
         let asked = plain(&repo, &["rev-parse", "HEAD"]).await;
         if asked.code != 0 {
             println!("skipped: git doesn't read {repo}: {}", asked.stderr);
             return;
         }
         let root = base_dir().unwrap().join("worktrees/00000000000c4ea8");
-        let made = create_session_worktree(&state, &root, &repo, None)
+        let made = create_session_worktree(&state, &root, &repo, None, false)
             .await
             .unwrap();
         let pointer = std::fs::read_to_string(Path::new(&made.path).join(".git")).unwrap();
         println!("a repository on a share, git's own pointer: {pointer}");
         assert!(prepare_workspace(&made.path).is_ok(), "{pointer}");
         std::fs::write(Path::new(&made.path).join("b.txt"), "b2\n").unwrap();
-        let commit = worktree_commit_all(&state, &made.path, "turn", None).await;
+        let commit = commit_turn(&state, &made.path, "turn").await;
         let tip = ok(&s.repo, &["rev-parse", &made.branch]).await;
         assert_eq!(commit.unwrap(), Some(tip));
         remove_worktree(&state, &repo, &made.path, None, true, None)
@@ -2358,8 +2831,8 @@ mod tests {
         "a repository",
         "a link to a folder",
         "a file of another kind",
-        "another pointer",
         "a line before the pointer",
+        "another pointer",
         "nothing",
     ];
 
@@ -2487,6 +2960,11 @@ mod tests {
                         assert_eq!(text, "notes\n", "{case}");
                         1
                     }
+                    "a line before the pointer" => {
+                        let text = std::fs::read_to_string(&aside[0]).unwrap();
+                        assert_eq!(text, format!("\n{good}"), "{case}");
+                        1
+                    }
                     _ => 0,
                 };
                 assert_eq!(aside.len(), count, "{case}: {aside:?}");
@@ -2494,9 +2972,7 @@ mod tests {
                     // The turns the agent committed there reach the branch as files.
                     std::fs::write(s.file("later.txt"), "x\n").unwrap();
                     let state = AppState::default();
-                    let commit = worktree_commit_all(&state, &s.wt, "turn", None)
-                        .await
-                        .unwrap();
+                    let commit = commit_turn(&state, &s.wt, "turn").await.unwrap();
                     assert!(commit.is_some());
                     let files = ok(&s.repo, &["ls-tree", "--name-only", "s"]).await;
                     assert!(files.contains("later.txt"), "{files}");
@@ -2525,7 +3001,7 @@ mod tests {
         let (wt, longer) = (base.session("b1"), base.session("b12"));
         let folder = replaced_dir(&base_dir().unwrap());
         std::fs::create_dir_all(&folder).unwrap();
-        let name = "00000000000000ab-b1";
+        let name = base.key("b1");
         for file in ["", "-2", "-13", "2", "2-2", "-x", "-"] {
             std::fs::write(folder.join(format!("{name}{file}")), "").unwrap();
         }
@@ -2572,7 +3048,7 @@ mod tests {
         let s = Session::new().await;
         let state = AppState::default();
         let root = base_dir().unwrap().join("worktrees/00000000000c4ea9");
-        let bad = create_session_worktree(&state, &root, &s.repo, None)
+        let bad = create_session_worktree(&state, &root, &s.repo, None, false)
             .await
             .unwrap();
         std::fs::remove_file(Path::new(&bad.path).join(".git")).unwrap();
@@ -2601,8 +3077,9 @@ mod tests {
         known_container(&s.wt, &s.repo);
         assert!(is_container(&s.wt), "marked");
         assert_eq!(recorded(&s.wt), None);
-        assert_eq!(known()[&session_key(&s.wt)].repo, None, "never looked for");
-        resume_session_worktree(&state, &s.repo, &s.wt, "s")
+        let on_disk = SessionFolder::of(Path::new(&s.wt)).unwrap().record_path();
+        assert!(!on_disk.exists(), "its repository was never asked");
+        resume_session_worktree(&state, &s.repo, &s.wt, "s", false)
             .await
             .unwrap();
         s.took();
@@ -2684,7 +3161,7 @@ mod tests {
         assert_eq!(on_disk.git_folder, None, "its repository wasn't asked");
         known().remove(&session_key(&s.wt));
         let state = AppState::default();
-        resume_session_worktree(&state, &s.repo, &s.wt, "s")
+        resume_session_worktree(&state, &s.repo, &s.wt, "s", false)
             .await
             .unwrap();
         s.took();
@@ -2712,7 +3189,7 @@ mod tests {
                 1
             } else {
                 damage(&s, what).await;
-                usize::from(DAMAGES[..3].contains(&what))
+                usize::from(DAMAGES[..4].contains(&what))
             };
             assert_eq!(hardened(&s.repo, &prune).await.code, 0);
             assert!(entry.is_dir(), "{what}: the entry stays");
@@ -2946,8 +3423,10 @@ mod tests {
         assert!(!is_container(&host));
         cut_off(&base.records());
         assert!(is_container(&host));
+        assert!(set_aside_for(&host).is_err(), "nobody can tell");
         restore_reach(&base.records());
         assert!(!is_container(&host));
+        assert_eq!(set_aside_for(&host).unwrap(), Vec::<PathBuf>::new());
         unmark(&wt);
     }
 
@@ -2993,9 +3472,7 @@ mod tests {
         assert_eq!(listed.unwrap().stdout_lossy(), "", "control: dropped");
 
         let state = AppState::default();
-        let commit = worktree_commit_all(&state, &s.wt, "turn", None)
-            .await
-            .unwrap();
+        let commit = commit_turn(&state, &s.wt, "turn").await.unwrap();
         assert!(commit.is_some());
         assert_eq!(ok(&s.wt, &["rev-parse", "HEAD:vendor/x"]).await, before);
         assert_eq!(ok(&s.wt, &["show", "HEAD:b.txt"]).await, "b2");
@@ -3027,9 +3504,7 @@ mod tests {
         assert_eq!(refused.code, 1);
         assert!(named_only_ignored_paths(&refused));
         s.took();
-        let commit = worktree_commit_all(&state, &s.wt, "turn", None)
-            .await
-            .unwrap();
+        let commit = commit_turn(&state, &s.wt, "turn").await.unwrap();
         assert!(commit.is_some());
         s.ran_nothing("a save beside an ignored link");
         assert_eq!(ok(&s.wt, &["rev-parse", "HEAD:vendor/x"]).await, head);
@@ -3270,8 +3745,8 @@ mod tests {
             text,
             format!(
                 "Git didn't run: GitDesktop keeps this folder empty so that no hook runs on a \
-                 container session's work, and it isn't empty. Delete what is in it, then try \
-                 again: {folder}"
+                 container session's work, and it isn't empty. Move what is in it somewhere else, \
+                 then try again: {folder}"
             )
         );
         assert!(argvs.iter().all(|argv| argv != &commit), "{argvs:?}");
@@ -3330,9 +3805,7 @@ mod tests {
         assert_eq!(refused.code, 128);
         s.took();
 
-        let commit = worktree_commit_all(&state, &s.wt, "moved", None)
-            .await
-            .unwrap();
+        let commit = commit_turn(&state, &s.wt, "moved").await.unwrap();
         assert!(commit.is_some());
         s.ran_nothing("a save with a link behind a symlink");
         let tree = ok(&s.wt, &["ls-tree", "-r", "HEAD"]).await;
@@ -3346,9 +3819,7 @@ mod tests {
             "{tree}"
         );
         std::fs::write(s.file("b.txt"), "b2\n").unwrap();
-        let next = worktree_commit_all(&state, &s.wt, "next", None)
-            .await
-            .unwrap();
+        let next = commit_turn(&state, &s.wt, "next").await.unwrap();
         assert!(next.is_some(), "the next save works too");
     }
 
@@ -3499,8 +3970,19 @@ mod tests {
             (&["commit", "--allow-empty", "-m", "x"], commit(true)),
             (&["commit", "-m"], Rule::Unmeasured),
             (&["commit", "--amend", "-m", "x"], Rule::Unmeasured),
+            (&["add", "-A", FROM_INPUT[0], FROM_INPUT[1]], Rule::AddAll),
+            (&["add", FROM_INPUT[0], FROM_INPUT[1]], Rule::Unmeasured),
             (&["reset", "--soft", "HEAD"], Rule::Write),
+            (&["reset", "-q", "--soft", "HEAD"], Rule::Write),
+            (&["reset", "-q", "--keep", "HEAD"], Rule::Write),
+            (&["reset", "-q", "HEAD", "--keep"], Rule::Unmeasured),
+            (&["reset", "-q", "--hard"], Rule::Unmeasured),
             (&["reset", "--hard"], Rule::Unmeasured),
+            (
+                &["checkout-index", "-z", "--stdin", "--prefix=x/"],
+                Rule::Write,
+            ),
+            (&["checkout-index", "-u", "-a"], Rule::Unmeasured),
             (&["worktree", "prune"], Rule::Unmeasured),
             (&["submodule", "status"], Rule::Unmeasured),
             (&["diff-files"], Rule::Compare),
@@ -3515,13 +3997,609 @@ mod tests {
     fn the_callers_own_submodule_flag_is_replaced_before_the_paths() {
         let none = "--ignore-submodules=none";
         let tail = ["status", none, "--ignore-submodules", "-z", "--", none];
-        let want = ["status", "--ignore-submodules=dirty", "-z", "--", none];
+        let want = ["status", "--ignore-submodules=all", "-z", "--", none];
         assert_eq!(ignoring_nested_changes(&tail), want);
+        let tail = ["status", "--ignore-submodules=all", none, "-z"];
+        let want = ["status", "--ignore-submodules=dirty", "-z"];
+        assert_eq!(ignoring_nested_changes(&tail), want, "the last one counts");
+    }
+
+    /// The paths of the hunks staging sends never pass beside a link, so the refusal says what
+    /// does save them.
+    #[tokio::test]
+    async fn staging_beside_a_link_says_what_saves_the_changes() {
+        let s = Session::new().await;
+        s.nest("vendor/x").await;
+        std::fs::write(s.file("b.txt"), "b2\n").unwrap();
+        let state = AppState::default();
+        let paths = vec!["b.txt".to_string()];
+        let staged = crate::git::stage::git_stage_core(&state, s.wt.clone(), paths).await;
+        assert_eq!(
+            staged.unwrap_err().to_string(),
+            "Git didn't run: this container session's branch holds a submodule, and this command \
+             could use that submodule's settings. You don't need to stage anything: the \
+             session's next turn saves these changes."
+        );
+        s.ran_nothing("staging");
+        let turn = commit_turn(&state, &s.wt, "turn").await;
+        assert!(turn.unwrap().is_some());
+        assert_eq!(ok(&s.wt, &["show", "HEAD:b.txt"]).await, "b2");
+    }
+
+    /// A merge whose result is what HEAD holds is still one to commit.
+    #[tokio::test]
+    async fn a_merge_that_changes_nothing_is_committed() {
+        let s = Session::new().await;
+        s.nest("vendor/x").await;
+        ok(&s.repo, &["commit", "-q", "--allow-empty", "-m", "theirs"]).await;
+        let merge = [
+            "merge",
+            "-q",
+            "--no-commit",
+            "--no-ff",
+            "-s",
+            "ours",
+            "main",
+        ];
+        ok(&s.wt, &merge).await;
+        s.took();
+        let commit = ["commit", "-m", "merged"];
+        let out = hardened(&s.wt, &commit).await;
+        assert_eq!(out.code, 0, "{} {}", out.stdout_lossy(), out.stderr);
+        s.ran_nothing("the commit of a merge");
+        let parents = ok(&s.wt, &["show", "-s", "--format=%P %s", "HEAD"]).await;
+        assert_eq!(parents.split(' ').count(), 3, "{parents}");
+        let again = hardened(&s.wt, &commit).await;
+        assert_eq!(again.stdout_lossy(), "nothing to commit\n", "control");
+        s.ran_nothing("a commit with nothing to merge");
+    }
+
+    /// Windows starts no program with more than 32,767 characters of arguments.
+    #[tokio::test]
+    async fn a_save_beside_hundreds_of_submodules_works() {
+        let s = Session::new().await;
+        let head = ok(&s.wt, &["rev-parse", "HEAD"]).await;
+        let deep = "a-folder-with-a-long-name/another-folder-with-a-long-name";
+        let names = (0..500).map(|n| format!("{deep}/module-{n:03}"));
+        let entries: String = names
+            .map(|name| format!("160000 {head}\t{name}\0"))
+            .collect();
+        let info = ["update-index", "-z", "--index-info"];
+        let input = Some(entries.as_bytes());
+        let listed = run_git_spawn(Some(&s.wt), &info, input, &[], TEST_GIT_HANG_GUARD).await;
+        assert_eq!(listed.unwrap().code, 0);
+        ok(&s.wt, &["commit", "-q", "-m", "links"]).await;
+        for n in 0..500 {
+            std::fs::create_dir_all(s.file(&format!("{deep}/module-{n:03}"))).unwrap();
+        }
+        std::fs::write(s.file("b.txt"), "b2\n").unwrap();
+        let state = AppState::default();
+        let (turn, argvs) = spawned(commit_turn(&state, &s.wt, "turn")).await;
+        assert!(turn.unwrap().is_some());
+        let longest = argvs.iter().map(|argv| argv.concat().len()).max();
+        assert!(longest < Some(2_000), "{longest:?}");
+        let changed = ok(&s.wt, &["show", "--name-only", "--format=", "HEAD"]).await;
+        assert_eq!(changed, "b.txt");
+    }
+
+    /// What the engine sends beyond a plain `add` and `commit`: going back, a look at what is
+    /// left of a folder, and putting files back.
+    #[tokio::test]
+    async fn the_engines_own_commands_never_go_into_a_link() {
+        let s = Session::new().await;
+        s.setting(RECURSION);
+        s.setting("[submodule \"vendor/x\"]\n\tactive = true\n\turl = ./x\n");
+        let before = ok(&s.wt, &["rev-parse", "HEAD"]).await;
+        let nested = s.nest("vendor/x").await;
+        let linked = ok(&s.wt, &["rev-parse", "HEAD"]).await;
+        move_nested(&nested).await;
+        std::fs::write(s.file("b.txt"), "b2\n").unwrap();
+        s.took();
+
+        let guard = TEST_GIT_HANG_GUARD;
+        let from_input = ["add", "-A", FROM_INPUT[0], FROM_INPUT[1]];
+        for (what, paths) in [
+            ("no paths", ""),
+            ("a part", "b.txt\0"),
+            ("torn", ":(top)\0b"),
+        ] {
+            let added = run_git_raw_input_env(Some(&s.wt), &from_input, Some(paths), &[], guard);
+            assert_eq!(refusal_text(added.await), SUBMODULE_ADD, "{what}");
+        }
+        let paths = ":(top)\0:(top,exclude,literal)a.txt\0";
+        std::fs::write(s.file("a.txt"), "left out\n").unwrap();
+        let added = run_git_raw_input_env(Some(&s.wt), &from_input, Some(paths), &[], guard);
+        assert_eq!(added.await.unwrap().code, 0);
+        s.ran_nothing("add -A with paths on its input");
+        let staged = ok(
+            &s.wt,
+            &["diff", "--cached", "--name-only", "--submodule=short"],
+        )
+        .await;
+        assert_eq!(staged, "b.txt\nvendor/x");
+        ok(&s.wt, &["checkout", "-q", "--", "a.txt"]).await;
+        ok(
+            &s.wt,
+            &["-c", "core.fsmonitor=false", "commit", "-q", "-m", "moved"],
+        )
+        .await;
+        let moved = ok(&s.wt, &["rev-parse", "HEAD"]).await;
+        s.took();
+
+        // Back to where the link stood elsewhere, then to before there was one, and forth.
+        for to in [&linked, &before, &moved, &linked] {
+            let keep = ["reset", "-q", "--keep", to];
+            let out = hardened(&s.wt, &keep).await;
+            assert_eq!(out.code, 0, "{}", out.stderr);
+            s.ran_nothing("reset --keep");
+            assert_eq!(ok(&s.wt, &["rev-parse", "HEAD"]).await, *to);
+        }
+        assert!(Path::new(&nested).join(".git").is_dir(), "it stays");
+        let soft = ["reset", "-q", "--soft", &moved];
+        assert_eq!(hardened(&s.wt, &soft).await.code, 0);
+        s.ran_nothing("reset --soft");
+        assert_eq!(
+            hardened(&s.wt, &["reset", "-q", "--soft", &linked])
+                .await
+                .code,
+            0
+        );
+
+        let aside = s.outer.path().join("aside");
+        let prefix = format!("--prefix={}/", git_text(&aside.to_string_lossy()));
+        let put = ["checkout-index", "-z", "--stdin", &prefix];
+        let names = "a.txt\0vendor/x\0";
+        let made = run_git_raw_input_env(Some(&s.wt), &put, Some(names), &[], guard).await;
+        assert_eq!(made.unwrap().code, 0);
+        s.ran_nothing("checkout-index");
+        assert!(aside.join("a.txt").is_file());
+
+        let differing = ["diff-files", "--name-status", "--ignore-submodules=all"];
+        let out = hardened(&s.wt, &differing).await;
+        assert_eq!((out.code, out.stdout_lossy().as_str()), (0, ""), "no link");
+        s.ran_nothing("diff-files");
+
+        std::fs::write(Path::new(&nested).join("f.txt"), "k\n").unwrap();
+        plain(&s.wt, &["reset", "-q", "--keep", &moved]).await;
+        s.control("reset --keep with submodule.recurse");
+    }
+
+    /// A folder git no longer lists: the caller names the repository, never the folder's `.git`.
+    #[tokio::test]
+    async fn an_unlisted_folder_is_read_through_its_repository() {
+        let s = Session::new().await;
+        s.use_husky();
+        let entry = recorded(&s.wt).unwrap();
+        std::fs::remove_file(s.file(".git")).unwrap();
+        ok(&s.wt, &["init", "-q", "-b", "own"]).await;
+        append(&s.file(".git/config"), &s.programs("q"));
+        std::fs::remove_dir_all(entry).unwrap();
+        std::fs::write(s.file("new.txt"), "n\n").unwrap();
+        s.took();
+
+        let index = s.outer.path().join("index").to_string_lossy().into_owned();
+        let env = [("GIT_INDEX_FILE", index.as_str())];
+        let common = format!("--git-dir={}/.git", git_text(&s.repo));
+        let tree = format!("--work-tree={}", s.wt);
+        let looks = |args: &[&str]| {
+            let args = [&[common.as_str(), &tree][..], args].concat();
+            let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+            let wt = s.wt.clone();
+            async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_git_raw_env(Some(&wt), &args, &env, TEST_GIT_HANG_GUARD).await
+            }
+        };
+        assert_eq!(looks(&["read-tree", "s"]).await.unwrap().code, 0);
+        let refresh = ["update-index", "-q", "--refresh", "--ignore-submodules"];
+        looks(&refresh).await.unwrap();
+        let new = ["ls-files", "--others", "--exclude-standard"];
+        assert_eq!(looks(&new).await.unwrap().stdout_lossy(), "new.txt\n");
+        s.ran_nothing("a look through the repository");
+
+        // Only as the work tree of a git folder that is named too, and only the whole folder.
+        std::fs::create_dir(s.file("deep")).unwrap();
+        let own = format!("--git-dir={}/.git", s.wt);
+        let deep = format!("--work-tree={}/deep", s.wt);
+        for lead in [
+            &[tree.as_str()][..],
+            &[own.as_str(), &tree],
+            &[common.as_str(), &deep],
+            &[common.as_str(), "-C", &s.wt, &tree],
+        ] {
+            let args = [lead, &["status"]].concat();
+            let refused = run_git_raw(Some(&s.wt), &args, TEST_GIT_HANG_GUARD).await;
+            assert_nested(refused, &format!("{args:?}"));
+        }
+        let args = [common.as_str(), &tree, "status"];
+        let refused = run_git_raw(Some(&s.repo), &args, TEST_GIT_HANG_GUARD).await;
+        assert_nested(refused, "from another folder");
+    }
+
+    /// Whoever asks where git keeps a folder's own files hears of the record's place.
+    #[tokio::test]
+    async fn the_folders_own_pointer_names_no_git_folder() {
+        use crate::git::ops::resolve_git_admin_dir;
+        let s = Session::new().await;
+        let entry = recorded(&s.wt).unwrap();
+        let root = Path::new(&s.wt);
+        let nested = s.nest("vendor/x").await;
+        std::fs::remove_file(s.file(".git")).unwrap();
+        assert_eq!(resolve_git_admin_dir(root), Some(entry.clone()), "gone");
+        std::fs::create_dir(s.file(".git")).unwrap();
+        assert_eq!(resolve_git_admin_dir(root), Some(entry.clone()), "a folder");
+        let nested = Path::new(&nested);
+        assert_eq!(resolve_git_admin_dir(nested), Some(nested.join(".git")));
+        std::fs::remove_dir_all(&entry).unwrap();
+        assert_eq!(resolve_git_admin_dir(root), None, "no longer listed");
+        unmark(&s.wt);
+        assert_eq!(resolve_git_admin_dir(root), Some(s.file(".git")), "control");
+    }
+
+    /// git's own repair opens whatever the folder's `.git` names, and gives up on a folder.
+    #[tokio::test]
+    async fn a_repair_gets_every_session_its_own_pointer_first() {
+        let repair = ["worktree", "repair"];
+        for control in [false, true] {
+            let s = Session::new().await;
+            let good = std::fs::read_to_string(s.file(".git")).unwrap();
+            std::fs::remove_file(s.file(".git")).unwrap();
+            std::fs::create_dir(s.file(".git")).unwrap();
+            std::fs::write(s.file(".git/work"), "w\n").unwrap();
+            if control {
+                let out = plain(&s.repo, &repair).await;
+                assert_ne!(out.code, 0, "control: git alone repairs it");
+                continue;
+            }
+            assert_eq!(hardened(&s.repo, &repair).await.code, 0);
+            assert_eq!(std::fs::read_to_string(s.file(".git")).unwrap(), good);
+            assert!(kept_aside(&s.wt)[0].join("work").is_file());
+        }
+    }
+
+    /// Three sessions, each made from the one before, listed the newest first.
+    #[test]
+    fn a_session_in_a_session_in_a_session_is_found() {
+        let base = OwnBase::new();
+        let [one, two, three] = ["e1", "e2", "e3"].map(|id| base.session(id));
+        let first = base.link("repo", &one);
+        let (second, third) = (first.with_file_name("w2"), first.with_file_name("w3"));
+        aim(&second, &two);
+        aim(&third, &three);
+        let logged = |worktree: &str, repo: &str| LoggedSession {
+            worktree: worktree.into(),
+            repo: repo.into(),
+            container: true,
+        };
+        let newest_first = [
+            logged(&three, &two),
+            logged(&two, &one),
+            logged(&one, &base.repo("repo")),
+        ];
+        mark_known(&newest_first);
+        for (wt, entry) in [(&one, &first), (&two, &second), (&three, &third)] {
+            assert_eq!(recorded(wt).as_ref(), Some(entry), "at the first look");
+            assert_eq!(git_dir_of(wt).as_ref(), Ok(entry));
+        }
+        for wt in [&one, &two, &three] {
+            unmark(wt);
+            assert_eq!(recorded(wt), None, "{wt}");
+        }
+
+        // Records that name each other, and one that names itself.
+        mark_known(&[
+            logged(&one, &two),
+            logged(&two, &one),
+            logged(&three, &three),
+        ]);
+        for wt in [&one, &two, &three] {
+            assert_eq!(git_dir_of(wt), Err(UNLINKED.to_string()), "{wt}");
+        }
+        for wt in [&one, &two, &three] {
+            unmark(wt);
+        }
+    }
+
+    /// Only a file that is a pointer and nothing else has nothing in it to keep.
+    #[test]
+    fn a_file_that_says_more_than_a_pointer_is_set_aside() {
+        let base = OwnBase::new();
+        let wt = base.session("e4");
+        base.link("repo", &wt);
+        session_made(&wt, &base.repo("repo"));
+        let pointer = Path::new(&wt).join(".git");
+        for (n, text) in [
+            "gitdir: /x/y\nnotes of mine\n",
+            "\ngitdir: /x/y\n",
+            "notes\ngitdir: /x/y\n",
+            "gitdir: \n",
+            "gitdir:/x/y\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::write(&pointer, text).unwrap();
+            assert!(started(&wt), "{text:?}");
+            let kept = kept_aside(&wt);
+            assert_eq!(kept.len(), n + 1, "{text:?}");
+            let texts = kept.iter().map(|at| std::fs::read_to_string(at).unwrap());
+            assert!(texts.into_iter().any(|kept| kept == text), "{text:?}");
+        }
+        for text in ["gitdir: /x/y\n", "gitdir: /x/y", "gitdir: ../y\r\n"] {
+            std::fs::write(&pointer, text).unwrap();
+            assert!(started(&wt), "{text:?}");
+            assert_eq!(kept_aside(&wt).len(), 5, "{text:?} holds nothing");
+        }
+        unmark(&wt);
+    }
+
+    /// The git folder of a repository that an older version of a session was made from: its
+    /// folder is gone, and so is the entry for it.
+    fn kept_by_an_older_version(base: &OwnBase, id: &str, repo: &str) -> (String, PathBuf) {
+        let wt = base.session(id);
+        let entry = base.link(repo, &wt);
+        let common = entry.parent().unwrap().parent().unwrap().to_path_buf();
+        std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::remove_dir_all(&entry).unwrap();
+        std::fs::remove_dir_all(&wt).unwrap();
+        (wt, common)
+    }
+
+    #[test]
+    fn a_session_whose_folder_is_gone_still_notes_its_repository() {
+        let base = OwnBase::new();
+        let (wt, common) = kept_by_an_older_version(&base, "c1", "repo");
+        assert!(!had_a_container(&common), "control");
+        known_container(&wt, &base.repo("repo"));
+        unmark(&wt);
+        assert!(had_a_container(&common), "on disk, without the session");
+    }
+
+    /// This is Linux's answer and Windows's, wherever the test runs.
+    #[test]
+    fn a_note_counts_for_its_repository_as_the_system_reads_the_path() {
+        use crate::git::worktree::wt_paths_match;
+        let linux = |a: &str, b: &str| wt_paths_match(a, b, false, |_, _| false);
+        let windows = |a: &str, b: &str| wt_paths_match(a, b, true, |_, _| false);
+        let note = b"\"/work/API/.git\"\n".as_slice();
+        assert!(is_noted(note, "/work/API/.git", linux));
+        assert!(!is_noted(note, "/work/api/.git", linux));
+        assert!(is_noted(note, "/work/api/.git", windows));
+        let both = [note, b"\"/work/api/.git\"\n"].concat();
+        assert!(is_noted(&both, "/work/api/.git", linux));
+        assert!(is_noted(b"", "/work/api/.git", linux), "an older version's");
+        let cut = [note, b"\"/work/a"].concat();
+        assert!(is_noted(&cut, "/work/api/.git", linux), "cut off");
+
+        assert_eq!(as_read_by(r"/w/A\b", false, false), r"/w/A\b");
+        assert_eq!(as_read_by(r"C:\w\A", true, true), "c:/w/a");
+    }
+
+    #[test]
+    fn an_older_versions_note_still_counts() {
+        let base = OwnBase::new();
+        let (_, common) = kept_by_an_older_version(&base, "c5", "repo");
+        assert!(!had_a_container(&common), "control");
+        let note = note_of(&base.0.path().join("app"), &common);
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        std::fs::write(&note, "").unwrap();
+        assert!(had_a_container(&common));
+    }
+
+    /// Another process makes the file first and writes its line after that.
+    #[test]
+    fn an_empty_note_gets_this_repositorys_line_too() {
+        let base = OwnBase::new();
+        let (wt, common) = kept_by_an_older_version(&base, "c8", "repo");
+        let note = note_of(&base.0.path().join("app"), &common);
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        std::fs::write(&note, "").unwrap();
+        known_container(&wt, &base.repo("repo"));
+        unmark(&wt);
+        let line = format!("{}\n", serde_json::Value::from(resolved(&common)));
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), line);
+    }
+
+    /// Two clones whose names differ in letter case alone, on a disk that keeps both.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_container_in_one_repository_says_nothing_of_the_one_named_alike() {
+        let base = OwnBase::new();
+        let (wt, common) = kept_by_an_older_version(&base, "c6", "API");
+        let (other_wt, other) = kept_by_an_older_version(&base, "c7", "api");
+        assert_ne!(common, other, "control");
+        // In memory alone first: its repository can't be asked.
+        std::fs::rename(&common, common.with_extension("away")).unwrap();
+        count_known(&[LoggedSession {
+            worktree: wt.clone(),
+            repo: base.repo("API"),
+            container: true,
+        }]);
+        assert!(!had_a_container(&other), "in memory");
+        std::fs::rename(common.with_extension("away"), &common).unwrap();
+        assert!(had_a_container(&common), "control");
+        known_container(&wt, &base.repo("API"));
+        unmark(&wt);
+        assert!(had_a_container(&common));
+        assert!(!had_a_container(&other));
+        known_container(&other_wt, &base.repo("api"));
+        unmark(&other_wt);
+        assert!(had_a_container(&common) && had_a_container(&other), "both");
+    }
+
+    /// No repository was asked yet.
+    #[test]
+    fn a_session_counted_in_memory_counts_for_its_repository() {
+        let base = OwnBase::new();
+        let (wt, common) = kept_by_an_older_version(&base, "c2", "repo");
+        let (_, other) = kept_by_an_older_version(&base, "c3", "repo2");
+        let linked = common.join("worktrees/l");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join("gitdir"), format!("{}/.git\n", base.repo("l"))).unwrap();
+        let session = |repo: &str| {
+            [LoggedSession {
+                worktree: wt.clone(),
+                repo: repo.into(),
+                container: true,
+            }]
+        };
+        for repo in ["repo", "repo/sub", "l"] {
+            count_known(&session(&base.repo(repo)));
+            assert!(had_a_container(&common), "{repo}");
+            assert!(had_a_container(&linked.join("../..")), "{repo}, from there");
+            assert!(!had_a_container(&other), "{repo}, another repository");
+            unmark(&wt);
+            assert!(!had_a_container(&common), "control: {repo}");
+        }
+        // Its log names no repository, but the repository lists the folder.
+        std::fs::write(linked.join("gitdir"), format!("{wt}/.git\n")).unwrap();
+        count_unsaid(&session(""));
+        assert!(had_a_container(&common));
+        unmark(&wt);
+    }
+
+    /// A read of the FIFO waits like one of a share that doesn't answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_repository_that_does_not_answer_holds_up_no_other() {
+        let base = OwnBase::new();
+        let slow = base.repo("slow");
+        let fifo = Path::new(&slow).join(".git/commondir");
+        std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let logged = |worktree: String, repo: String| LoggedSession {
+            worktree,
+            repo,
+            container: true,
+        };
+        let mut sessions = vec![logged(base.session("d0"), slow)];
+        std::fs::remove_dir_all(&sessions[0].worktree).unwrap();
+        let mut commons = Vec::new();
+        for n in 1..=6 {
+            let repo = format!("repo{n}");
+            let (wt, common) = kept_by_an_older_version(&base, &format!("d{n}"), &repo);
+            sessions.push(logged(wt, base.repo(&repo)));
+            commons.push(note_of(&base.0.path().join("app"), &common));
+        }
+        let app = base.0.path().join("app");
+        let asking = std::thread::spawn(move || {
+            use_test_base(Some(app));
+            mark_known(&sessions);
+            sessions
+        });
+        let since = std::time::Instant::now();
+        while !commons.iter().all(|note| note.is_file()) && since.elapsed().as_secs() < 10 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let noted = commons.iter().filter(|note| note.is_file()).count();
+        assert!(!asking.is_finished(), "control: one still waits");
+        // A writer that comes and goes ends the wait.
+        drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+        for session in asking.join().unwrap() {
+            unmark(&session.worktree);
+        }
+        assert_eq!(noted, commons.len());
+    }
+
+    /// The mark of a session that nobody can tell about ends with this process.
+    #[test]
+    fn a_guessed_mark_is_never_written() {
+        let base = OwnBase::new();
+        let wt = base.session("c4");
+        let entry = base.link("repo", &wt);
+        let common = entry.parent().unwrap().parent().unwrap();
+        std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        count_unsaid(&[LoggedSession {
+            worktree: wt.clone(),
+            repo: String::new(),
+            container: true,
+        }]);
+        repository_moved(&base.repo("repo"));
+        session_made(&wt, &base.repo("repo"));
+        assert!(is_container(&wt), "as long as this process runs");
+        assert_eq!(recorded(&wt), Some(entry.clone()), "control: written");
+        known().remove(&session_key(&wt));
+        assert!(!is_container(&wt), "as after a restart");
+        assert!(!had_a_container(common));
+        assert!(started(&wt));
+        known().remove(&session_key(&wt));
+        assert!(is_container(&wt), "control: a container's own mark");
+        unmark(&wt);
+    }
+
+    /// git opens what a nested `.git` names, so it doesn't start while that is on the network.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn no_git_starts_beside_a_nested_repository_on_the_network() {
+        let s = Session::new().await;
+        let nested = s.nest("vendor/x").await;
+        let own = Path::new(&nested).join(".git");
+        std::fs::remove_dir_all(&own).unwrap();
+        std::fs::write(&own, "gitdir: //server.invalid/share/r\n").unwrap();
+        let remove = ["worktree", "remove", s.wt.as_str()];
+        for (cwd, args) in [
+            (&s.wt, &["status", "--porcelain"][..]),
+            (&s.wt, &["diff-files"]),
+            (&s.wt, &["ls-files", "--others"]),
+            (&s.wt, &["add", "-A"]),
+            (&s.wt, &["commit", "-m", "x"]),
+            (&s.wt, &["update-index", "-q", "--refresh"]),
+            (&s.wt, &["merge", "main"]),
+            (&s.repo, &remove),
+        ] {
+            let ran = run_git_raw(Some(cwd), args, TEST_GIT_HANG_GUARD);
+            let (ran, argvs) = spawned(ran).await;
+            let refused = refusal_text(ran);
+            assert!(refused.contains("on the network"), "{args:?}: {refused}");
+            assert!(refused.contains(r"vendor\x in this"), "{args:?}: {refused}");
+            assert_eq!(argvs, Vec::<Vec<String>>::new(), "{args:?}");
+        }
+        for args in [&["rev-parse", "HEAD"][..], &["ls-files"], &["log", "-1"]] {
+            let out = hardened(&s.wt, args).await;
+            assert_eq!(out.code, 0, "{args:?} looks at no file");
+        }
+        let force = ["worktree", "remove", "--force", "--force", s.wt.as_str()];
+        let call = container_call(Some(&s.repo), &force, &[]).unwrap().unwrap();
+        assert_eq!(call.reads, None, "a Discard looks at nothing");
+        std::fs::remove_file(&own).unwrap();
+        assert_eq!(hardened(&s.wt, &["status"]).await.code, 0, "control");
+    }
+
+    /// The same through a share that answers: git goes there without the look.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn git_never_follows_a_nested_repository_to_the_network() {
+        use crate::git::nested_git::has_git_folder;
+        let s = Session::new().await;
+        let nested = s.nest("vendor/x").await;
+        move_nested(&nested).await;
+        let own = Path::new(&nested).join(".git");
+        let away = s.outer.path().join("away");
+        std::fs::rename(&own, &away).unwrap();
+        let Some(share) = over_the_network(&away) else {
+            return;
+        };
+        std::fs::write(&own, format!("gitdir: {share}\n")).unwrap();
+        let status = ["status", "--porcelain", "--ignore-submodules=dirty"];
+        let seen = plain(&s.wt, &status).await.stdout_lossy();
+        assert!(seen.contains("vendor/x"), "control: git went there: {seen}");
+        assert!(!has_git_folder(Path::new(&nested)));
+
+        let ran = run_git_raw(Some(&s.wt), &status, TEST_GIT_HANG_GUARD).await;
+        assert!(refusal_text(ran).contains("on the network"));
+        point(&nested, &away.to_string_lossy());
+        assert!(has_git_folder(Path::new(&nested)));
+        let seen = hardened(&s.wt, &status).await.stdout_lossy();
+        assert!(seen.contains("vendor/x"), "one on this computer: {seen}");
+        point(&nested, &share);
+        let force = ["worktree", "remove", "--force", "--force", s.wt.as_str()];
+        assert_eq!(hardened(&s.repo, &force).await.code, 0);
     }
 
     /// A git child spawned past `git_call` would skip the hardening.
     #[test]
-    fn only_the_runner_and_this_module_spawn_git_directly() {
+    fn only_the_runner_and_the_hardened_forms_spawn_git_directly() {
         fn scan(folder: &Path, found: &mut Vec<String>) {
             for entry in std::fs::read_dir(folder).unwrap() {
                 let path = entry.unwrap().path();
@@ -3540,6 +4618,7 @@ mod tests {
             &mut found,
         );
         found.sort();
-        assert_eq!(found, ["container_worktree.rs", "runner.rs"]);
+        let known = ["container_worktree.rs", "hidden_checkout.rs", "runner.rs"];
+        assert_eq!(found, known);
     }
 }

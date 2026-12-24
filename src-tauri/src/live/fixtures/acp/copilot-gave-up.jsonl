@@ -1,0 +1,9 @@
+{"dir":"out","m":{"id":7,"method":"session/prompt","params":{"sessionId":"00000000-0000-4000-8000-000000000013","prompt":[{"type":"text","text":"Go"}]}}}
+{"dir":"in","m":{"method":"session/update","params":{"sessionId":"00000000-0000-4000-8000-000000000013","update":{"sessionUpdate":"usage_update","used":11908,"size":64000,"newField":{"from":"a later version"}}}}}
+{"dir":"in","m":{"method":"session/update","params":{"sessionId":"00000000-0000-4000-8000-000000000013","update":{"sessionUpdate":"usage_update","used":11908,"size":64000}}}}
+{"dir":"in","m":{"method":"session/update","params":{"sessionId":"00000000-0000-4000-8000-000000000013","update":{"sessionUpdate":"usage_update","used":11908,"size":64000}}}}
+{"dir":"in","m":{"method":"session/update","params":{"sessionId":"00000000-0000-4000-8000-000000000013","update":{"sessionUpdate":"usage_update","used":11908,"size":64000}}}}
+{"dir":"in","m":{"method":"session/update","params":{"sessionId":"00000000-0000-4000-8000-000000000013","update":{"sessionUpdate":"usage_update","used":11908,"size":64000}}}}
+{"dir":"in","m":{"method":"session/update","params":{"sessionId":"00000000-0000-4000-8000-000000000013","update":{"sessionUpdate":"usage_update","used":11908,"size":64000}}}}
+{"dir":"in","m":{"method":"session/update","params":{"sessionId":"00000000-0000-4000-8000-000000000013","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Error: Failed to get response from the AI model; retried 5 times (total retry wait time: 5.57 seconds) Last error: 429 Rate limit reached for requests"}}}}}
+{"dir":"in","m":{"id":7,"result":{"stopReason":"end_turn","usage":{"inputTokens":2000,"outputTokens":40,"totalTokens":2040,"cachedReadTokens":0,"cachedWriteTokens":0}}}}

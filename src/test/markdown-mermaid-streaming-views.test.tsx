@@ -4,11 +4,7 @@ import { create } from "zustand";
 import { MERMAID_SETTLE_MS } from "@/components/markdown/markdown-mermaid";
 import { renderMermaidSvg } from "@/components/markdown/markdown-mermaid-engine";
 import { DebugJobDialog } from "@/features/actions/DebugJobDialog";
-import { PlanView } from "@/features/plan/PlanView";
-import { type PlanRun, usePlanStore } from "@/features/plan/store";
 import { PrReviewPanel } from "@/features/pulls/PrReviewPanel";
-import { ResearchView } from "@/features/research/ResearchView";
-import { type ResearchRun, useResearchStore } from "@/features/research/store";
 import type { RunJob } from "@/lib/github/actions";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -46,18 +42,6 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/queries")>()),
   useForgeStatus: () => ({ data: { provider: "github" } }),
   usePendingRepoWrites: () => [],
-}));
-vi.mock("@/features/plan/persistence", () => ({
-  loadPersistedPlans: vi.fn(async () => []),
-  savePersistedPlans: vi.fn(async () => undefined),
-}));
-vi.mock("@/features/research/persistence", () => ({
-  loadPersistedResearch: vi.fn(async () => []),
-  savePersistedResearch: vi.fn(async () => undefined),
-}));
-vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/features/sessions/persistence")>()),
-  loadPersistedSessions: vi.fn(async () => []),
 }));
 // The review panel's own reads, as find-in-page-review-panel.test.tsx stubs them.
 vi.mock("@/lib/stores/reviews", () => ({
@@ -127,7 +111,7 @@ function growing() {
     if (source === whole) return MERMAID_SVG;
     throw new Error("half-written");
   });
-  return { whole, texts, final: texts[2] };
+  return { whole, texts };
 }
 
 const quietPeriods = () =>
@@ -168,131 +152,6 @@ afterEach(() => {
   cleanup();
   removePalette();
   vi.useRealTimers();
-});
-
-const PLAN: PlanRun = {
-  id: "p1",
-  repoPath: "C:/repo",
-  agent: "claude",
-  model: "",
-  effort: "",
-  sessionId: "sid-p1",
-  nativeSessionId: null,
-  origin: { goal: "Cache the unicorn", issueTitle: null },
-  seed: null,
-  generating: true,
-  stopped: false,
-  text: "",
-  status: "",
-  segments: [],
-  draft: null,
-  costUsd: null,
-  implementedSessionId: null,
-  error: null,
-};
-
-// A live run streams segments; a run with none renders its prose whole.
-const ARMS = [
-  [
-    "segments",
-    (text: string) => ({ text, segments: [{ type: "text", text }] }),
-  ],
-  ["narration", (text: string) => ({ text, segments: [] })],
-] as const;
-
-describe("a plan run", () => {
-  const put = (patch: Partial<PlanRun>) =>
-    usePlanStore.setState((s) => ({
-      runs: s.runs.map((r) => ({ ...r, ...patch })),
-    }));
-
-  it.each(ARMS)(
-    "holds its fences while it generates, then draws (%s)",
-    async (_, shape) => {
-      const { whole, texts, final } = growing();
-      usePlanStore.setState({ runs: [PLAN], activePlanId: PLAN.id });
-      renderWithClient(<PlanView repoPath="C:/repo" />);
-      await streamHeld(texts, (text) => put(shape(text) as Partial<PlanRun>));
-      act(() =>
-        put({ ...(shape(final) as Partial<PlanRun>), generating: false }),
-      );
-      await expectDrawn(whole);
-    },
-  );
-
-  it("ends the hold when the run is stopped", async () => {
-    const { whole, texts } = growing();
-    usePlanStore.setState({ runs: [PLAN], activePlanId: PLAN.id });
-    renderWithClient(<PlanView repoPath="C:/repo" />);
-    await streamHeld(texts.slice(0, 2), (text) =>
-      put(ARMS[0][1](text) as Partial<PlanRun>),
-    );
-    act(() => put({ generating: false, stopped: true }));
-    await expectDrawn(whole);
-  });
-});
-
-const RESEARCH: ResearchRun = {
-  id: "r1",
-  repoPath: "C:/repo",
-  agent: "claude",
-  model: "",
-  effort: "",
-  depth: "deep",
-  sessionId: "sid-r1",
-  nativeSessionId: null,
-  origin: { topic: "Topic", depth: "deep" },
-  seed: null,
-  generating: true,
-  stopped: false,
-  text: "",
-  status: "",
-  segments: [],
-  currentPrompt: "Where does the unicorn live?",
-  report: null,
-  costUsd: null,
-  reportPath: null,
-  error: null,
-};
-
-describe("a research run", () => {
-  const put = (patch: Partial<ResearchRun>) =>
-    useResearchStore.setState((s) => ({
-      runs: s.runs.map((r) => ({ ...r, ...patch })),
-    }));
-
-  it.each(ARMS)(
-    "holds its fences while it generates, then draws (%s)",
-    async (_, shape) => {
-      const { whole, texts, final } = growing();
-      useResearchStore.setState({
-        runs: [RESEARCH],
-        activeResearchId: RESEARCH.id,
-      });
-      renderWithClient(<ResearchView />);
-      await streamHeld(texts, (text) =>
-        put(shape(text) as Partial<ResearchRun>),
-      );
-      act(() =>
-        put({ ...(shape(final) as Partial<ResearchRun>), generating: false }),
-      );
-      await expectDrawn(whole);
-    },
-  );
-
-  it("ends the hold when the run is stopped", async () => {
-    const { whole, texts } = growing();
-    useResearchStore.setState({
-      runs: [RESEARCH],
-      activeResearchId: RESEARCH.id,
-    });
-    renderWithClient(<ResearchView />);
-    await streamHeld(texts.slice(0, 2), (text) =>
-      put(ARMS[0][1](text) as Partial<ResearchRun>),
-    );
-    act(() => put({ generating: false, stopped: true }));
-    await expectDrawn(whole);
-  });
 });
 
 const useLive = create<{ text: string; phase: ReviewPhase }>(() => ({

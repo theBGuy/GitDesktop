@@ -21,10 +21,8 @@ describe("every producer's click passes", () => {
   // new producer fails here until its target joins the rows below.
   const PRODUCERS: Record<string, number> = {
     "features/actions/useRunNotifications.ts": 1,
-    "features/plan/store.ts": 1,
+    "features/agent/store/news.ts": 1,
     "features/repository/usePrNotifications.ts": 2,
-    "features/research/store.ts": 1,
-    "features/sessions/store.ts": 1,
     "lib/automations/runner.ts": 4,
     "lib/notifications/pr-create-failed.ts": 1,
     "lib/stores/reviews.ts": 1,
@@ -52,9 +50,14 @@ describe("every producer's click passes", () => {
       "useRunNotifications",
       { kind: "ci-run", target: { type: "run", runId: 48_170_978_875 } },
     ],
-    ["plan", { kind: "plan-done", target: { type: "agent" } }],
-    ["research", { kind: "research-done", target: { type: "agent" } }],
-    ["sessions", { kind: "agent-done", target: { type: "agent" } }],
+    [
+      "news, a turn that ended",
+      { kind: "agent-done", target: { type: "agent", sessionId: UUID } },
+    ],
+    [
+      "news, a session that asks",
+      { kind: "agent-needs-you", target: { type: "agent", sessionId: UUID } },
+    ],
     [
       "usePrNotifications",
       {

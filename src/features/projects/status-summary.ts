@@ -21,13 +21,26 @@ const RULE = /^\s*(?:[-*_]\s*){3,}$/;
  *  then at most one heading marker, which holds no blocks of its own. */
 const BLOCK_PREFIX =
   /^(?:\s*(?:>\s*|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+))*\s*(?:#{1,6}\s+)?/;
+/** The same for a line that stands alone: its leading number counts nothing. */
+const LONE_PREFIX =
+  /^(?:\s*(?:>\s*|[-*+]\s+(?:\[[ xX]\]\s+)?))*\s*(?:#{1,6}\s+)?/;
 const IMAGE = /!\[([^\]]*)\]\([^)]*\)/g;
 const LINK = /\[([^\]]*)\]\([^)]*\)/g;
 /** URI and email autolinks, which read as their own text. */
 const AUTOLINK =
   /<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*|[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)>/g;
 /** A tag needs a letter after `<` (or `</`), so "p95 < 200ms, p99 > 1s" isn't one. */
-const HTML_TAG = /<\/?[A-Za-z][^<>]*>/g;
+const HTML_TAG = /<\/?([A-Za-z][A-Za-z0-9-]*)(?:[\s/][^<>]*)?>/g;
+/** What Markdown on a forge keeps as HTML, as people write it. Any other name in angle
+ *  brackets, such as `<TOKEN>`, stands for something the reader fills in. */
+const HTML_NAMES = new Set(
+  (
+    "a abbr b blockquote br center cite code dd del details dfn div dl dt em " +
+    "figcaption figure font h1 h2 h3 h4 h5 h6 hr i img ins kbd li mark ol p picture " +
+    "pre q rp rt ruby s samp small source span strike strong sub summary sup table " +
+    "tbody td tfoot th thead tr tt u ul var video wbr"
+  ).split(" "),
+);
 // Emphasis is stripped only as a PAIR of delimiters around non-space text, which
 // keeps a lone `*` ("2 * 3 builds left") as the character it is. Each pattern
 // matches the pair alone; whether its surroundings let it open and close is
@@ -118,7 +131,7 @@ function plainInline(line: string): string {
     .replace(IMAGE, (_m, alt: string) => alt)
     .replace(LINK, (_m, label: string) => label)
     .replace(AUTOLINK, (_m, target: string) => target)
-    .replace(HTML_TAG, "")
+    .replace(HTML_TAG, (tag, name: string) => (HTML_NAMES.has(name) ? "" : tag))
     .replace(STRONG_STAR, (_m, inner: string) => inner)
     // Underscores can't open or close inside a word (CommonMark), so
     // `snake__case__name` stays. The triple pair goes first: the double alone
@@ -137,8 +150,9 @@ function plainInline(line: string): string {
 
 /** The body's first line of PROSE with content, as plain text. Fenced code is
  *  passed over — a snippet of it reads as the update's point when it rarely is —
- *  unless the body holds nothing else, when its first code line is all there is. */
-export function plainFirstLine(body: string | null): string {
+ *  unless the body holds nothing else, when its first code line is all there is.
+ *  `isLone` = the body is one line out of a text, so a number it begins with is no list. */
+export function plainFirstLine(body: string | null, isLone = false): string {
   if (body === null) return "";
   // The open fence's marker run: a close needs the same character, at least as
   // many of it, which is the CommonMark rule.
@@ -158,7 +172,8 @@ export function plainFirstLine(body: string | null): string {
       continue;
     }
     if (raw.trim() === "" || RULE.test(raw)) continue;
-    const line = plainInline(raw.replace(BLOCK_PREFIX, ""));
+    const prefix = isLone ? LONE_PREFIX : BLOCK_PREFIX;
+    const line = plainInline(raw.replace(prefix, ""));
     if (line !== "") return line;
   }
   return firstCode;

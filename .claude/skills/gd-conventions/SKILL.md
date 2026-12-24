@@ -799,15 +799,7 @@ chords).
   by its one-line rule. A new host wraps its view the same way; the same suite
   pins it.
   One gap remains: the staging viewer's Show full diff doesn't keep the line
-  (only a focused press moves focus to the first revealed hunk). The agent
-  session column keeps its place across a switch through `useColumnLayoutAnchor`
-  (`src/features/sessions/use-column-layout-anchor.ts`), which anchors on the
-  open step diffs (`data-transcript-diff`) around the column's top edge. It keeps
-  no anchor between switches: each step box renders a `ColumnLayoutMark` (context
-  from the hook) whose `getSnapshotBeforeUpdate` reads the column in the commit
-  that changes the box's drawn layout (`drawnLayout`,
-  `src/features/diff/drawn-layout.ts`, shared with DiffSurface), and the
-  column's layout cleanup reads it at hide time; a restore places only that read.
+  (only a focused press moves focus to the first revealed hunk).
 - A file rail's filter rides `DetailRail`'s `filter` prop
   (`src/components/detail-rail.tsx`), built by `useFileListFilter`
   (`src/components/use-file-list-filter.ts`), or by `useFileListTree` over that
@@ -835,7 +827,8 @@ chords).
   by a microtask; only while focus fell to `<body>`); a host that swaps views of
   different types lands the rest with `useRetryFocusRescue`, one instance per
   view on a keyed `contents` wrapper, so focus moves only when it was inside the
-  view that left (`SessionChanges` in `src/features/sessions/SessionView.tsx`).
+  view that left (`armRef` on the keyed arms of
+  `src/features/compare/ComparePanel.tsx`).
   In a row under 512px an open rail stacks above the diff: the row turns into a
   column and gives every child that is not the rail's `<aside>` `min-h-0`, so a
   new host keeps the rail first and its diff in one sibling. Its scroll reveal
@@ -1532,15 +1525,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   is stamped in a handler or compared across renders (HistoryPanel's search
   debounce and CTA stamp, ActionsPanel's focus landing, `useLoadMoreGuard`'s
   Retry). A panel never detects a repository switch by comparing a `repoPath`
-  it rendered and holds no `key={repoPath}`, outside two recorded exceptions
+  it rendered and holds no `key={repoPath}`, outside one recorded exception
   where a return to the same repository must not count as a new visit
-  (`useAiStream`'s cancel and `SessionActivation`'s submit guard): one hidden
-  under `<Activity>` may never render a switch away and back. The
-  `rendered-repo-switch` guard in `pnpm run checks` fails a `useState` holding
-  `repoPath` and a bare `key={repoPath}` under `src/features` and `src/lib`;
-  chrome outside every tab panel, or a recorded exception (InsightsBoard's
-  error memory, SessionActivation's submit guard), takes an allowlist entry
-  with its reason.
+  (`useAiStream`'s cancel): one hidden under `<Activity>` may never render a
+  switch away and back. The `rendered-repo-switch` guard in `pnpm run checks`
+  fails a `useState` holding `repoPath` and a bare `key={repoPath}` under
+  `src/features` and `src/lib`; chrome outside every tab panel, or a recorded
+  exception (InsightsBoard's error memory), takes an allowlist entry with its
+  reason.
 - **Repo-identity keying** — per-repo state keys on the repo IDENTITY
   (`useRepoIdentity` / the shared `--git-common-dir` resolver), never a raw
   checkout path; a raw-path key diverges across worktrees of one repo.
@@ -1660,20 +1652,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   stops nothing, releases and holds nothing, and shows git's own refusal
   (for a submodule, the backend's own) as the route shows a real one, its
   Force offer included, so a wrong prediction costs a needless prompt,
-  never a deletion while something runs inside. A session's Keep has refusals
-  of its own ahead of git's: a stopped run that hasn't settled, an unstaged or
-  untracked edit in the worktree, and a worktree off the session's own branch,
-  squash or not (the squash itself also refuses there, under its lock). The last
-  two are read again after the release, and once more between a squash and the
-  removal. A folder git already unregistered (`leftover` in the refusal read)
-  counts as gone only when it holds no file at any depth (a link counts as one);
-  otherwise Keep stops and names the folder. A Discard nobody confirmed asks
-  `sessionHasWork` again after its release, isn't forced and is pinned to the
-  session's base. Both pass `spareFiles`, which holds the backend to the same
-  line once it has the lock. Promote and Clean up branches don't, since their one
-  retry has to finish the folder their own first attempt unregistered, and neither
-  does the Worktrees dialog, where the user confirmed that folder. Every unforced
-  removal in `git/worktree.rs`, and the refusal read, runs git with
+  never a deletion while something runs inside. An agent session's Keep, Discard
+  and Resume release through `withFolderReleased`
+  (`src/features/agent/store/actions.ts`), and the rest is the engine's
+  (`src-tauri/src/live/manager/life.rs`): Keep refuses whatever would lose work
+  (`nothing_is_lost`), and looks again under the lock right before git deletes
+  (`remove_worktree_after`). Before the folder goes the log says so
+  (`removingBy`), so a removal that was cut off is known as one, and what is left
+  of the folder is deleted only when nothing in it is anybody's. The user's
+  Discard always asks first, and then removes by force. Every unforced removal in
+  `git/worktree.rs`, and the refusal read, runs git with
   `status.showUntrackedFiles=normal`, since git would otherwise delete a new file
   the user's config hides.
   `certainRemoveRefusal` in
@@ -2609,14 +2597,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `useListedBranchTips` (`queries/branches.ts`) does: the first successful read
   wins, names that appear later are read when they appear, and the action holds
   while a read is pending or failed, so it never acts on a value re-read since.
-- **Agent stream notices** — a store that consumes `runAgentSession` passes
-  each `notice` event to `noticeEffect` (`src/lib/ai/agent.ts`) and applies
-  its result: a `note` transcript segment in the turn it arrived in, and on
-  `replaceNativeSession` a run-local flag that lets the next `nativeSession`
-  of that run replace the stored id under the store's ownership gate, while
-  the notice alone never drops the id. The conversation-id token is opaque and
-  never parsed. A review run takes notices through `onNotice`, the panel's
-  through `streamAi` and an automated review's through `runCliStream`
+- **Agent stream notices** — a `notice` event of a review run goes through
+  `noticeEffect` (`src/lib/ai/agent.ts`), whose `note` is the text to show, or
+  null (an agent session gets its notes from the engine, as `note` items). A
+  review run takes notices through `onNotice`, the panel's through
+  `streamAi` and an automated review's through `runCliStream`
   (`src/lib/automations/runner.ts`); either forwards only a notice whose
   `noticeEffect` note is non-null. The `agent_review` command also returns the
   run's notices beside its terminal, and `runAgentReview` passes them to the
@@ -2645,9 +2630,40 @@ one grep away on the named symbol. Grows via Conventions-sync.
   its own. Text that is unwrapped or parsed afterwards is cleaned again after
   the parse, since a parser can drop a fence the cleaner read as code. Output
   that is file content or data (a merged file, a script, JSON) passes
-  `verbatim`. A stored transcript keeps its raw `segments`, so a view that shows
-  them passes `AgentTranscript` its `hideFolders` (Plan and Research do);
-  agent-session transcripts are raw on purpose.
+  `verbatim`. An agent session keeps its raw text: its plans and reports are
+  cleaned where they are shown (`useCardText`,
+  `src/features/agent/conversation/own-text.ts`) and where they leave the app
+  (`conversation/artifact.ts`), and the rest of the conversation is raw on
+  purpose.
+- **Agent sessions** — Rust owns a session (`src-tauri/src/live/`): its process,
+  queue, log, commits and list. The page (`src/features/agent/`) shows what the
+  engine reports and sends commands, and keeps only drafts and what is selected.
+  `live/contract.rs` and `src/features/agent/contract.ts` change together, and
+  so do the log's fold in `live/log.rs` and `reducer.ts`;
+  `live/fixtures/` holds the events both are tested with. What one CLI does
+  differently belongs in its driver (`live/{claude,codex,acp,opencode}`), which
+  answers through its `Capabilities`; the page reads those, never the agent's
+  name. A CLI that can't be live goes through `live/one_shot.rs`. The words of a
+  contract value live in `src/features/agent/words/`. The old stores and screens
+  of Delegate, Plan and Research are gone: `live/import.rs` reads their files,
+  and never writes them.
+- **Ways into the Agent tab** — everything outside `src/features/agent` enters
+  through `src/features/agent/store/entry.ts`: `openNewSession(repoPath, seed)`
+  shows the new-session box (a seed joins what the user typed there and starts
+  nothing; `openOnIssue` is the issue buttons' seed), and `openSession(id, …)`
+  shows one session in its own repository, waits for the list and the import,
+  yields to a newer move of the user's, and says itself why it can't. Never
+  `setRepoTab("agent")` plus a selection of your own. Files dropped on the window
+  are claimed the same way: a new drop consumer asks `claimFileDrop(at)`
+  (`store/drop.ts`) first, as `useRepoDrop` does, since a non-null answer means
+  that the Agent screen takes them.
+- **Two conversations on one screen** — a session and its side chat can both
+  show, each half with its own timeline, cards and message box. Code that looks
+  one of them up goes through `src/features/agent/conversation/boxes.ts`
+  (`sessionBox`, `boxBeside`, `timelineBeside`, `halfOf`), never a bare
+  `querySelector`, and the second pane passes `besideAnother` to `useFindScope`,
+  so find stays with the session unless focus is in that pane (`answeringScope`,
+  `find-store.ts`).
 - **Review reads the repository** — review preparation and the head
   requirement read the effective repository access, `cliReadsRepo`
   (`src/lib/ai/stream.ts`: the user's `cliRepoAware` or the agent's
@@ -3149,8 +3165,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   runs, the opencode 2.x captured commands (agent.rs `capture_tree`: the lock
   read-back, the model listing and catalog, the sign-in export, and the
   container probe and import clients), the Antigravity model listing (also
-  `capture_tree`), and the login-shell probes, which arm their `setsid` child
-  and never call `prepare`. Unarmed on purpose:
+  `capture_tree`), the login-shell probes, which arm their `setsid` child
+  and never call `prepare`, and the live agent processes (live/process.rs
+  `LineProcess`), which never disarm, so their tree ends on a clean exit too.
+  Unarmed on purpose:
   the gh/glab sign-in child in forge/session.rs, the two console launchers, and
   the PTY children (pty.rs `start_kill`): a teardown kills only the live tree,
   reached before the root's kill (Windows: a waited `taskkill /T`; macOS and
@@ -3264,6 +3282,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   repository, with submodule recursion on in the settings, before it joins
   that module's table (`rule_of`). The same module puts a session's `.git` back
   before every `worktree prune`, which would otherwise drop the session's entry.
+  On Windows `git/nested_git.rs` looks through the folder first and refuses the
+  call while a repository nested there names a network path. The app's own
+  checkouts out of sight are `git/hidden_checkout.rs`'s: a review's
+  (`gd-review-*`) runs no hook at all, and a merge's or an update's
+  (`gd-resolve-*`, `gd-pr-resolve-*`, `gd-update-*`) none once a container has
+  worked for that repository. A new hidden checkout takes its name from that
+  module's list.
 - Test-side update-marker holders under the process-wide root override use
   branch names no other test uses (guard: check-rust-invariants check I for
   `UpdateMarker::create_for` calls in test modules, following one level of

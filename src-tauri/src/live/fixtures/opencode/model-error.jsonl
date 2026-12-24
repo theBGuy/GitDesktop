@@ -1,0 +1,6 @@
+{"event":{"type":"session.inbox.enqueued","data":{"inboxID":"msg_1","sessionID":"ses_main","item":{"type":"user","payload":{"text":"hello"},"delivery":"steer"},"fromTheFuture":{"a":1}}}}
+{"event":{"type":"session.execution.started","data":{"sessionID":"ses_main"}}}
+{"event":{"type":"session.inbox.delivered","data":{"sessionID":"ses_main","inboxID":"msg_1"}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_2","started":1}}}
+{"event":{"type":"session.step.failed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","error":{"type":"provider.invalid-request","message":"bad things","status":400},"files":[]}}}
+{"event":{"type":"session.execution.failed","data":{"sessionID":"ses_main","error":{"type":"provider.invalid-request","message":"bad things","status":400}}}}

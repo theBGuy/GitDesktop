@@ -57,7 +57,7 @@ const REVIEWED = {
   "src/features/actions/RunContextMenu.tsx": `${SETTLED_ONLY} (ActionsPanel rows render past the pending skeleton and ForgeNotReady)`,
   "src/features/mywork/MyWorkScreen.tsx":
     "every provider is a non-null ForgeProvider; a null LegError takes the length-1 branches",
-  "src/features/plan/PlanView.tsx": `${SETTLED_ONLY} (inside ghReady = forgeFeatureReady issueCreate)`,
+  "src/features/agent/conversation/use-end-actions.ts": `${SETTLED_ONLY} (inside forgeFeatureReady issueCreate)`,
   "src/features/issues/CreateIssueDialog.tsx": `${SETTLED_ONLY} (IssuesPanel openers gate on issueCreate; the sub-issue opener never reads the label)`,
   "src/features/issues/PromoteLocalIssueDialog.tsx": `${SETTLED_ONLY} (every use needs canPublishForge = issueCreate)`,
   "src/features/issues/LocalIssueView.tsx": `${SETTLED_ONLY}, outside the fence (forge arm needs canPublishForge)`,

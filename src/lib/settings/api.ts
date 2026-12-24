@@ -14,6 +14,7 @@ import type { SidebarTabPosition, SidebarTabs } from "@/lib/sidebar-tabs";
 import type { ThemeSetting } from "@/lib/theme";
 import {
   type AGENT_ISOLATIONS,
+  type AGENT_TIDY_DAYS,
   type AUTO_FETCH_INTERVALS,
   type AUTOMATION_KIND_FILTERS,
   type CHANGES_VIEW_MODES,
@@ -35,6 +36,7 @@ import {
 // for its installless test; every importer keeps reading them from here.
 export {
   AGENT_ISOLATIONS,
+  AGENT_TIDY_DAYS,
   AUTO_FETCH_INTERVALS,
   AUTOMATION_KIND_FILTERS,
   CHANGES_VIEW_MODES,
@@ -275,17 +277,24 @@ export interface AppSettings {
   /** Hide the app to the system tray on window close (so background work keeps
    *  running) instead of quitting. */
   closeToTray: boolean;
-  /** Which agent CLI a new Session, Plan, or Research run starts on. Not in
-   *  DEFAULT_SETTINGS — its absence is the meaningful "Auto" state: follow the
-   *  main AI provider when that's an agent CLI, else Claude. Keyed to the local
-   *  DEFAULT_AGENT_IDS rather than lib/ai's `AgentKind` (the sessions store does the
-   *  same) because `lib/ai/agent.ts` imports this module — see that list. */
+  /** Which agent CLI a new session starts on. Not in DEFAULT_SETTINGS — its absence
+   *  is the meaningful "Auto" state: follow the main AI provider when that's an agent
+   *  CLI, else Claude. Keyed to the local DEFAULT_AGENT_IDS rather than lib/ai's
+   *  `AgentKind` because `lib/ai/agent.ts` imports this module — see that list. */
   defaultAgent?: (typeof DEFAULT_AGENT_IDS)[number];
-  /** How write-capable agent sessions are isolated. "worktree" = the throwaway
-   *  git worktree only (host, full-auto); "container" = also run inside an
-   *  ephemeral Docker/Podman container for kernel-enforced filesystem
-   *  confinement (opt-in; needs Docker/Podman installed). */
+  /** Where a new session that edits runs unless the user picks: "worktree" = on
+   *  this computer; "container" = in a Docker/Podman container of its own, which
+   *  confines its writes (opt-in; needs Docker/Podman installed). */
   agentIsolation: (typeof AGENT_ISOLATIONS)[number];
+  /** Whether a session cut off mid-turn goes on at the next start. The backend reads
+   *  this key itself: absent or null is on, anything but a boolean is off. */
+  agentContinueAfterRestart: boolean;
+  /** Whether a session's agent may ask another agent for a second opinion. The backend reads
+   *  this key itself, by the same rule. */
+  letAgentsAskAgents: boolean;
+  /** Days without news after which the list shows a finished session under "Earlier";
+   *  0 = never. Only the page reads it. */
+  agentTidyAfterDays: (typeof AGENT_TIDY_DAYS)[number];
   /** Node base-image major version for the agent container image (digits, e.g.
    *  "24"). */
   agentImageNodeVersion: (typeof NODE_VERSIONS)[number];

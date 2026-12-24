@@ -1,0 +1,8 @@
+{"id":"uuid_2","kind":"nativeId","replaces":false}
+{"item":{"final":false,"id":"msg_1:1","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_1:1","kind":"delta","text":"#"}
+{"field":"text","itemId":"msg_1:1","kind":"delta","text":" The Keepers of the Light\n\nEvery l"}
+{"item":{"final":true,"id":"msg_1:1","text":"# The Keepers of the Light\n\nEvery l","type":"text"},"kind":"item"}
+{"kind":"nativeTurn","nativeId":"uuid_5"}
+{"context":{"used":21712,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"costUsd":0.00044476,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"stopped","usage":{"cacheRead":21706,"cacheWrite":0,"input":2,"output":455}}

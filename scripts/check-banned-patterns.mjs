@@ -221,7 +221,7 @@ const SET_QUERY_DATA_RE =
 // An inline clip-measured tooltip: a `.title` ASSIGNMENT within PAIR_GAP of an
 // overflow measure, in either order. Anchoring on the write — never a bare
 // `.title` read — is what keeps data reads (`draft.title` near a
-// scroll-to-bottom, measured on PlanView) from pairing; the idiom's direct
+// scroll-to-bottom, measured on a real view) from pairing; the idiom's direct
 // spellings all write `.title` in range of their measure, while setAttribute,
 // a hoisted measure, or a JSX `title={…}` prop would evade — a tripwire, not
 // a boundary. `(?!=)` keeps `==`/`===` comparisons out.
@@ -692,14 +692,21 @@ function cookLiteral(raw) {
 }
 
 /** Arbitrary properties that set or reset `clip-path`. */
-const CLIP_DEFEATING_PROPERTIES = new Set(["clip-path", "-webkit-clip-path", "all"]);
+const CLIP_DEFEATING_PROPERTIES = new Set([
+  "clip-path",
+  "-webkit-clip-path",
+  "all",
+]);
 /** Whether a utility is an arbitrary property that sets or resets
  *  `clip-path`. The property name is lowercased first: CSS names are
  *  case-insensitive, and Tailwind emits `[cLIP-PATH:none]` (a name starting
  *  `-` or a-z) as a working rule. */
 function clipDefeating(utility) {
   const property = /^\[([^:\]]+):/.exec(utility);
-  return property !== null && CLIP_DEFEATING_PROPERTIES.has(property[1].toLowerCase());
+  return (
+    property !== null &&
+    CLIP_DEFEATING_PROPERTIES.has(property[1].toLowerCase())
+  );
 }
 /** Whether a plain class string's only clip-path token is the bare clip: no
  *  variant, the `!` marker at one end at most, an arbitrary value's
@@ -762,7 +769,9 @@ function decodeJsxEntities(raw) {
     (whole, ref) => {
       if (ref[0] === "#") {
         const hex = ref[1] === "x" || ref[1] === "X";
-        const code = hex ? Number.parseInt(ref.slice(2), 16) : Number(ref.slice(1));
+        const code = hex
+          ? Number.parseInt(ref.slice(2), 16)
+          : Number(ref.slice(1));
         if (code <= 0x10ffff) return String.fromCodePoint(code);
       } else if (Object.hasOwn(XML_ENTITIES, ref)) return XML_ENTITIES[ref];
       unknown = true;
@@ -819,7 +828,9 @@ function isSlotHide(raw, srOnly = true) {
   if (utility === "sr-only") return srOnly;
   if (SLOT_HIDE_EXACT.has(utility)) return true;
   if (/^opacity-\(.*\)$/.test(utility)) return true;
-  const property = /^\[(?:content-)?(?:visibility|display):(.*)\]$/.exec(utility);
+  const property = /^\[(?:content-)?(?:visibility|display):(.*)\]$/.exec(
+    utility,
+  );
   if (property && !/^[a-z-]+$/.test(property[1])) return true;
   const scale = /^opacity-(\d+)$/.exec(utility);
   if (scale) return Number(scale[1]) < 100;
@@ -963,7 +974,12 @@ function lexSlotTokens(source, masked, jsx) {
         i = ws(i + 1);
         if (masked[i] === '"' || masked[i] === "'") {
           const end = quotedEnd(i);
-          attr.value = { t: "str", s: i, e: end + 1, v: source.slice(i + 1, end) };
+          attr.value = {
+            t: "str",
+            s: i,
+            e: end + 1,
+            v: source.slice(i + 1, end),
+          };
           i = end + 1;
         } else if (masked[i] === "{") {
           const inner = code(i + 1, true);
@@ -1077,14 +1093,18 @@ function bracketMatches(toks) {
     else if (t.v === ")" || t.v === "]" || t.v === "}") {
       const open = stack.pop();
       if (open === undefined || CLOSERS[toks[open].v] !== t.v)
-        throw Object.assign(new ScanError(`unbalanced \`${t.v}\``), { at: t.s });
+        throw Object.assign(new ScanError(`unbalanced \`${t.v}\``), {
+          at: t.s,
+        });
       m.set(open, i);
       m.set(i, open);
     }
   }
   if (stack.length > 0) {
     const open = toks[stack[0]];
-    throw Object.assign(new ScanError(`unclosed \`${open.v}\``), { at: open.s });
+    throw Object.assign(new ScanError(`unclosed \`${open.v}\``), {
+      at: open.s,
+    });
   }
   bracketCache.set(toks, m);
   return m;
@@ -1155,7 +1175,14 @@ const TYPE_PREFIXES = new Set([
 ]);
 const UNARY_KEYWORDS = new Set(["typeof", "void", "delete", "await"]);
 /** Import-clause words that bind nothing. */
-const IMPORT_WORDS = new Set(["type", "typeof", "as", "from", "with", "assert"]);
+const IMPORT_WORDS = new Set([
+  "type",
+  "typeof",
+  "as",
+  "from",
+  "with",
+  "assert",
+]);
 /** Statement kinds: each child is its own mention extent. */
 const SLOT_STATEMENTS = new Set([
   "block",
@@ -1566,7 +1593,8 @@ class SlotParser {
       )
         q.p++;
       if (q.is("...")) q.p++;
-      if (q.is("{") || q.is("[") || q.isId()) defaults.push(...q.bindingTarget());
+      if (q.is("{") || q.is("[") || q.isId())
+        defaults.push(...q.bindingTarget());
       else {
         q.p++;
         continue;
@@ -1677,8 +1705,13 @@ class SlotParser {
         this.p++;
         continue;
       }
-      while (this.is("@")) members.push({ kind: "junk", value: this.decorator() });
-      while (this.isId() && MEMBER_MODIFIERS.has(this.peek().v) && this.keyAhead(1))
+      while (this.is("@"))
+        members.push({ kind: "junk", value: this.decorator() });
+      while (
+        this.isId() &&
+        MEMBER_MODIFIERS.has(this.peek().v) &&
+        this.keyAhead(1)
+      )
         this.p++;
       if (this.isId("static") && this.is("{", 1)) {
         this.p++;
@@ -1697,7 +1730,8 @@ class SlotParser {
       }
       const member = this.member(true);
       if (member) members.push(member);
-      if (this.p === before) members.push({ kind: "junk", value: this.skipOne() });
+      if (this.p === before)
+        members.push({ kind: "junk", value: this.skipOne() });
     }
     return members;
   }
@@ -1763,7 +1797,8 @@ class SlotParser {
       const before = this.p;
       const member = this.member(false);
       if (member) members.push(member);
-      if (this.p === before) members.push({ kind: "junk", value: this.skipOne() });
+      if (this.p === before)
+        members.push({ kind: "junk", value: this.skipOne() });
       else if (!this.is(",") && this.p < this.end)
         members.push({ kind: "junk", value: this.skipOne() });
     }
@@ -1844,7 +1879,12 @@ class SlotParser {
     const node = q.expression();
     if (q.p >= to) return node;
     const children = node ? [node, ...q.statements()] : q.statements();
-    return { k: "opaque", s: this.toks[from].s, e: this.toks[to - 1].e, children };
+    return {
+      k: "opaque",
+      s: this.toks[from].s,
+      e: this.toks[to - 1].e,
+      children,
+    };
   }
   /** A comma-separated range (arguments, array elements); holes skipped. */
   listIn(from, to) {
@@ -1933,7 +1973,8 @@ class SlotParser {
     const start = this.peek();
     if (!start) return null;
     let i = this.p;
-    if (this.isId("async") && !this.peek(1)?.nl && this.arrowAt(i + 1) !== -1) i++;
+    if (this.isId("async") && !this.peek(1)?.nl && this.arrowAt(i + 1) !== -1)
+      i++;
     const arrowIdx = this.arrowAt(i);
     if (arrowIdx === -1) return null;
     let defaults = [];
@@ -1965,7 +2006,9 @@ class SlotParser {
     if (t.v !== ">") return [t.v, 1];
     const adjacent = (k) => {
       const next = this.peek(k);
-      return next?.t === "punct" && next.s === this.peek(k - 1).e ? next.v : null;
+      return next?.t === "punct" && next.s === this.peek(k - 1).e
+        ? next.v
+        : null;
     };
     let op = ">";
     while (op.length < 3 && adjacent(op.length) === ">") op += ">";
@@ -2026,7 +2069,13 @@ class SlotParser {
       if (t === null) break;
       if (t.t === "tpl") {
         this.p++;
-        e = { k: "call", callee: e, args: [this.templateNode(t)], s: e.s, e: t.e };
+        e = {
+          k: "call",
+          callee: e,
+          args: [this.templateNode(t)],
+          s: e.s,
+          e: t.e,
+        };
         continue;
       }
       if (t.t !== "punct") break;
@@ -2052,8 +2101,7 @@ class SlotParser {
       } else if ((t.v === "++" || t.v === "--") && !t.nl) {
         this.p++;
         e = { k: "unary", op: t.v, arg: e, s: e.s, e: t.e };
-      }
-      else if (t.v === "<") {
+      } else if (t.v === "<") {
         const j = this.typeArgsEnd(this.p);
         const n = this.toks[j];
         if (j === -1 || j >= this.end) break;
@@ -2150,8 +2198,7 @@ class SlotParser {
         const cls = a.name === "className" || a.name === "class";
         const badEntity = unknown && cls;
         value = { k: "str", v: a.value.v, text, badEntity, s, e };
-      }
-      else if (a.value?.t === "jsx") value = this.jsxNode(a.value);
+      } else if (a.value?.t === "jsx") value = this.jsxNode(a.value);
       else if (a.value) value = this.nested(a.value.toks);
       return { name: a.name, value };
     });
@@ -2190,7 +2237,9 @@ class SlotParser {
       else if (t.v === "<") depth++;
       else if (t.v === ">") {
         if (--depth === 0) return j + 1;
-      } else if (![",", ".", "|", "&", "=>", "?", ":", "...", "-"].includes(t.v))
+      } else if (
+        ![",", ".", "|", "&", "=>", "?", ":", "...", "-"].includes(t.v)
+      )
         return -1;
     }
     return -1;
@@ -2311,11 +2360,7 @@ function slotChildren(n) {
       return [...n.defaults, n.body];
     case "class":
     case "obj":
-      return (n.members ?? []).flatMap((m) => [
-        m.key?.node,
-        m.value,
-        m.body,
-      ]);
+      return (n.members ?? []).flatMap((m) => [m.key?.node, m.value, m.body]);
     case "opaque":
       return n.children;
     case "tpl":
@@ -2497,7 +2542,9 @@ function roleSets(node, resolve, seen, candidates) {
     const init = resolve(n.name);
     if (init === null) {
       const held = candidates(n.name).some((c) => inner(c).atoms.length > 0);
-      return held ? { ...UNKNOWN_ROLES, atoms: [n], broken: [n] } : UNKNOWN_ROLES;
+      return held
+        ? { ...UNKNOWN_ROLES, atoms: [n], broken: [n] }
+        : UNKNOWN_ROLES;
     }
     const alias = inner(init);
     if (alias.atoms.length > 0) return { ...alias, atoms: [n] };
@@ -2557,7 +2604,8 @@ function readPreparingSlots(source, file) {
     return readSlotsUnguarded(source, file);
   } catch (e) {
     if (e instanceof ScanError) {
-      const where = e.at === undefined ? "" : ` at line ${lineOf(source, e.at)}`;
+      const where =
+        e.at === undefined ? "" : ` at line ${lineOf(source, e.at)}`;
       throw new Error(
         `preparing-slot-hide: cannot lex ${name}: ${e.message}${where}`,
       );
@@ -2810,7 +2858,9 @@ function readSlotsUnguarded(source, file) {
     const keyed =
       globalCall(node.callee, "Object", ["defineProperty"]) ||
       globalCall(node.callee, "Reflect", ["set", "defineProperty"]);
-    return keyed && node.args.length > 1 && preparingKey(node.args[0], node.args[1]);
+    return (
+      keyed && node.args.length > 1 && preparingKey(node.args[0], node.args[1])
+    );
   }
   if (hostFile) {
     const writes = (node) => {
@@ -2875,7 +2925,12 @@ function readSlotsUnguarded(source, file) {
   const consumed = new Set();
   const mentions = [];
   const addSite = (kind, span, index) => {
-    const s = { index, kind, value: source.slice(span.s, span.e), failed: false };
+    const s = {
+      index,
+      kind,
+      value: source.slice(span.s, span.e),
+      failed: false,
+    };
     sites.push(s);
     return s;
   };
@@ -2908,7 +2963,9 @@ function readSlotsUnguarded(source, file) {
     for (const [at, text] of literals) {
       for (const cls of classTokens(text)) {
         const { variants, utility } = splitClassToken(cls);
-        const named = variants.some((v) => v.toLowerCase().includes("preparing"));
+        const named = variants.some((v) =>
+          v.toLowerCase().includes("preparing"),
+        );
         if (named && isSlotHide(utility))
           sites.push({ index: at, kind: "variant", value: cls, failed: true });
       }
@@ -3047,7 +3104,15 @@ function readSlotsUnguarded(source, file) {
     if (!node) return [];
     if (node.k === "return") return node.arg ? [node.arg] : [];
     if (node.k === "func" || node.k === "class") return [];
-    const statements = ["block", "if", "switch", "loop", "opaque", "try", "labeled"];
+    const statements = [
+      "block",
+      "if",
+      "switch",
+      "loop",
+      "opaque",
+      "try",
+      "labeled",
+    ];
     if (!statements.includes(node.k)) return [];
     return slotChildren(node).flatMap(returnsOf);
   }
@@ -3121,12 +3186,14 @@ function readSlotsUnguarded(source, file) {
     // `default` applies where all case conditions can be false.
     let unmatched = ALL_ROLES;
     if (truthSwitch)
-      for (const c of n.cases) if (c.test !== null) unmatched &= roles(c.test).not;
+      for (const c of n.cases)
+        if (c.test !== null) unmatched &= roles(c.test).not;
     let remaining = ALL_ROLES;
     let pending = 0;
     for (const c of n.cases) {
       let set;
-      if (c.test === null) set = truthSwitch ? unmatched : ALL_ROLES & ~labelled;
+      if (c.test === null)
+        set = truthSwitch ? unmatched : ALL_ROLES & ~labelled;
       else if (truthSwitch) {
         const r = roles(c.test);
         if (r.atoms.length > 0) consume(r.atoms);
@@ -3338,7 +3405,8 @@ function readSlotsUnguarded(source, file) {
             if (plain) allowLiterals(plain.target);
           }
           const plainValue = (x) =>
-            (x.kind === "init" || x.kind === "shorthand") && clippedEntry(x.value);
+            (x.kind === "init" || x.kind === "shorthand") &&
+            clippedEntry(x.value);
           return entries.every(plainValue) ? [] : [m.s];
         }
         if (!m.key) return [];
@@ -3398,11 +3466,13 @@ function readSlotsUnguarded(source, file) {
  *  consumed, valued by the extent it climbs to). Slot context only: a slot
  *  host file, or a slot-shaped object. */
 export function preparingSlotSites(source, file) {
-  return readPreparingSlots(source, file).sites.map(({ index, kind, value }) => ({
-    index,
-    kind,
-    value,
-  }));
+  return readPreparingSlots(source, file).sites.map(
+    ({ index, kind, value }) => ({
+      index,
+      kind,
+      value,
+    }),
+  );
 }
 
 /** Whether the host check treats `source` as a two-slot host. */
@@ -6339,7 +6409,7 @@ export const CHECKS = [
     allowlist: [],
     expectScanned: { atLeast: 500, hint: "every .ts/.tsx under src/" },
     message:
-      "clipboard access goes through writeClipboard / copyText (src/lib/clipboard.ts), which writes through the native plugin on Windows inside Tauri because WebView2's web clipboard turns each LF into CRLF, and through the web API everywhere else — a direct navigator.clipboard read or write, an execCommand call other than \"insertText\" / \"delete\", clipboardData.setData, or the clipboard-manager plugin reached by import or raw invoke bypasses that rule (CRs come back on Windows, or the plugin runs where it shouldn't); the helper only writes, so a navigator.clipboard read, or any other site it genuinely can't serve, needs an allowlist entry with rationale",
+      'clipboard access goes through writeClipboard / copyText (src/lib/clipboard.ts), which writes through the native plugin on Windows inside Tauri because WebView2\'s web clipboard turns each LF into CRLF, and through the web API everywhere else — a direct navigator.clipboard read or write, an execCommand call other than "insertText" / "delete", clipboardData.setData, or the clipboard-manager plugin reached by import or raw invoke bypasses that rule (CRs come back on Windows, or the plugin runs where it shouldn\'t); the helper only writes, so a navigator.clipboard read, or any other site it genuinely can\'t serve, needs an allowlist entry with rationale',
   },
   {
     name: "raw-opener-import",
@@ -6424,7 +6494,7 @@ export const CHECKS = [
     allowlist: [],
     expectScanned: { atLeast: 500, hint: "every .ts/.tsx under src/" },
     message:
-      "a two-slot host's preparing slot hides only by a full clip (`[clip-path:inset(50%)]`) plus `inert`, set as the `preparing` entry of the host's role-keyed class map (gd-conventions, 'The preparing-slot rule'). A visibility hide (`invisible`, `collapse`, `[visibility:hidden]`, `[visibility:collapse]`) makes every vendored Button inside paint a frame late when the slot shows, since its `transition-all` transitions the inherited visibility; an opacity below full (`opacity-<n>` under 100, `opacity-[v]` or `[opacity:v]` under 1 or 100%, and any opacity the scan cannot read, such as `opacity-[var(…)]` or Tailwind v4's `opacity-(--x)`) fades the slot in instead of showing it at once; and `hidden`, `[display:none]`, `[content-visibility:hidden]` or `sr-only` (a 1px box) skips the full-size layout the slot prepares. A `[visibility:…]` or `[display:…]` value that is not a plain keyword (`var(…)`, `calc(…)`) is unreadable and counts as a hide. Each counts after its variant prefixes, its `!` marker and an arbitrary value's `!important`, descendant variants included (`[&_svg]:invisible`, `*:hidden`): they hide the slot's content the same way. Scope: only slot context is analysed, meaning a slot-host file (its code names `EntitySlotRole`, `EntityHoldSlot`, `SlotPhase` or `entityHoldSlots`) or, anywhere, a slot-shaped object literal or class body (a `preparing` key beside a `held` or `shown` member whose value is a class value: a string or template, a combiner call, or a conditional or array of those) with everything nested in it; outside it nothing is reported, since \"preparing\" is also a merge status and `isPreparing` a common loading flag. Sites: (S1) an object or class entry keyed by the preparing role (bare, quoted, computed or `as const` keys, methods and getters; interface, type-alias and annotation literals are types and are skipped); (S2) a class arm of `&&`, `||` or `?:`, or a clsx-object key in a cn/clsx/cx/classNames/twMerge call, whose condition reads a role atom (a `==`/`===`/`!=`/`!==` comparison with a role literal, read cooked, on either side, a `preparing`/`isPreparing` flag read through a name, member or literal element access, or a const holding such a condition) and can apply to the preparing slot, worked out over the held, preparing and shown roles through `!`, `&&`, `||` and every enclosing role guard, entry or branch (an arm is class code in a className or combiner argument, or when it holds a literal, JSX, an array or a combiner call); a guard naming a role-condition const the scan cannot resolve, because another binding shares its name, fails closed; (S3) a `switch` clause labelled `\"preparing\"` (`default` when no clause names it), a `switch (true)` clause whose condition can be true for the slot (`default` when every case condition can be false for it, wherever `default` sits), or an `if`/`else` arm that applies to the slot, where every literal counts; a clause's roles carry into the next clause unless its last statement ends it (`return`, `throw`, a `break` or `continue` that is unlabelled or names a label outside the clause, a block whose last statement ends it, or an `if`/`else` whose two arms both do; a `try` never ends a clause); (S4) inside slot context, any class token whose variant names the role, in any letter case (`data-[role=preparing]:invisible`); and (S5) a host shape rule: in a slot-host file a slot map is any object literal or class body with a `preparing`-role key (a spread of a same-file const object counts as its keys) beside a `held` or `shown` key (whatever its value), any spread, or a computed key the scan cannot read whose value is a class string; or, without one, two computed keys the scan cannot read whose values are class strings, or one beside a role key. Its keys read cooked, and a same-file const key resolves. A spread of a same-file const object holding a `preparing` key is held to the entry rule below. Every slot map's `preparing` entry must be a plain class string (a string literal, a template literal with no interpolation, a `+` chain of those, or a same-file const of one) with no spread after the key; its text, cooked as JS reads it (escapes decoded, line continuations dropped) and split on ASCII whitespace, must hold exactly one clip-path token (an arbitrary `[clip-path:…]` or `[-webkit-clip-path:…]` property, `sr-only`, `not-sr-only`, or an `[all:…]` reset, with the property name read case-insensitively since Tailwind emits `[cLIP-PATH:none]`), and that token must be the bare `[clip-path:inset(50%)]` (no variant of any kind, descendant variants included; the `!` marker at one end at most, an arbitrary value's `!important` stripped); a computed key in a slot map that does not resolve to a literal fails as a key the scan cannot read; the remedy is to write the preparing entry as a plain class string. Beyond the maps, in a slot-host file: no arbitrary clip-path or `[all:…]` token may sit anywhere but a slot map's `preparing` entry or the const it resolves to (`sr-only` and `not-sr-only` excluded); and no write may set a member that may be the preparing entry: an assignment or update (`++`, `--`, compound forms) of `X.preparing` or `X[P]` (with `P` a same-file const), a destructuring assignment target, `Object.assign` with a source carrying a `preparing` key (directly, through a same-file const, or through a spread in it), `Object.defineProperties` with such a descriptors argument, `Object.defineProperty`, `Reflect.set` or `Reflect.defineProperty` naming it; a key or source the scan cannot read fails when the target is a slot map. A JSX attribute string takes no backslash escapes but decodes numeric and the five XML character references before it is read; in a `className` or `class` attribute in slot context any other named reference (`&nbsp;`) fails (\"write the class without character references\"). A map that is not a slot map is exempt, and a slot-host file that renders classes (`className`, `cn(`, `clsx(`) with no slot map fails on its first vocabulary line. Hides are read from every literal's cooked text. Inside an S1 or S2 class expression, class code the scan cannot read fails: only literals, `undefined`/`null`/booleans, conditionals, arrays, concatenation, `||` and `??`, combiner calls and identifiers naming a readable same-file `const` are read, so an import, a `let`, a parameter, a member read, a spread of any of those, or any other call fails; in a slot-host file, a read of a slot map's entry is readable when keyed by the preparing role (`D.preparing`, `D[\"preparing\"]`, or a same-file const of it) or by the role variable (an identifier the scan cannot resolve, `D[r]`; a member chain of `.name` reads, `D[slot.role]`; or a same-file const of either), and not when keyed by another role (`D.held`) or any other expression (`D[flag ? \"held\" : \"shown\"]`, `D[pick(role)]`, `D[roles[i]]`, or a const of one). The left operand of `||` and `??` is a class value too, unless it is boolean by syntax (a comparison, a `!`, a boolean literal, `&&`/`||` of those, or a const holding one); a flag-named read there is a value like any other. A const is readable only when nothing else in the file binds its name (an import, a destructured or catch binding, a function or class name, a parameter, a `let`/`var` or a second const). A role condition anywhere in the arguments of a helper call in class code (`className={slotClass({ hide: role === \"preparing\" })}`) fails: the scan cannot read the helper. Any other `\"preparing\"` literal, or a flag read inside a condition the guard grammar did not read (`Boolean(isPreparing)`, `isPreparing(slot)`), fails when a hide sits in a literal of the expression it climbs to, stopping at an entry value, a JSX attribute, a statement or a combiner argument. A file ts-mask cannot lex fails with \"cannot lex\", and one the reader cannot read (a nesting deep enough to exhaust the stack) with \"cannot read\"; an allowlist entry does not rescue either, since the scan runs before the allowlist is consulted, so rewrite the shape ts-mask refuses (its documented ambiguities: a postfix `x++ / y`, a `<const T,>` arrow, a generic function type in .tsx) or extend ts-mask. Not handled (ordinary code the scan does not read yet): a preparing entry outside a slot-host file that is not in a role-keyed map; slot code outside a slot-host file that is not a role-keyed map (for example a frame component branching on a `preparing` prop); outside a slot-host file, a slot map whose sibling values are not class literals (`{ shown: SHOWN_CLS, preparing: HIDE }`); a class variant naming the role, outside slot context; a helper's result hoisted out of the class position (`const cls = slotClass(role === \"preparing\")`, then `className={cls}`); cva `compoundVariants` keyed `role: \"preparing\"`; JSX props named for the role (`role=\"preparing\"`, `preparing=…`, `preparingClassName=…`); enum or member roles in a comparison (`SlotRole.Preparing`; a same-file const key does resolve); a render-site arm that replaces the map entry for the preparing slot without a hide (`r === \"preparing\" ? \"absolute inset-0\" : D[r]`), a statement-level branch that renders the slot without a className, and an inline `style={{ clipPath: \"none\" }}`; `sr-only` set on the preparing slot from a statement-level branch or an element an arm renders, where it reads as screen-reader text; control-flow narrowing (an early `return` under `role !== \"preparing\"`); an `inert:` variant; style objects (`style={{ visibility: \"hidden\" }}`); collapsed-size hides (`size-0`, `h-0`/`w-0` with an overflow clip, `scale-0`, `max-h-0`), left out because they are common layout idioms; a flag tested only in a loop condition; a `delete` of a preparing member; a map-entry key the scan cannot pin to one value, which is taken as the role in force (a parameter, including one with a default or one the guard does not test, as in `role === \"preparing\" && D[prev]`; a destructured binding; a `let`; an import; a name bound more than once; a member chain of `.name` reads, whose root is never resolved, as in `const x = { role: \"held\" }; D[x.role]`); a key spelled with an identifier escape (a bare `\\u0070reparing` key, where the identifier lexer stops at the backslash); outside a slot-host file, a file whose only `preparing` spelling is escaped (the parse prefilter reads raw source); a spread the scan cannot read after a spread of a slot map (`{ ...D, ...makeOverride() }`); and stylesheets (selectors and `@apply`, which the guard never reads). Fails closed (false positives): a label or prose string reading a hide utility inside a site; a map that is not a slot but keys `preparing` beside a class-valued `held` or `shown`; a role-literal comparison on a value that is not a slot role in a slot-host file (`plan.kind === \"held\"`); an unrelated hide in the extent a role mention climbs to (`isRole(r, \"preparing\")` beside `\"hidden\"` in one statement); a JSX spread in a preparing class arm; a map-entry read in a preparing class arm or entry keyed by a const of a call (`const role = useRole();` with `role === \"preparing\" && D[role]`), which the scan cannot read (read the role from a prop or a destructured binding instead); `Object.assign` copying a slot map into another object (`Object.assign({}, D)`); a const whose name is bound anywhere else in the file; in a slot-host file, any role-keyed map or state object (text, counts, icons, reducer state, such as `{ held: \"Previous file\", shown: \"Current file\", preparing: \"Loading\" }`), which is a slot map there (use keys other than the slot roles, or keep it outside the host file); in a slot-host file, a clip-path animation on an element that is not the slot, and a clipped render-site arm (move the element out of the host file, or put the clip in the map entry); and a slot-host file's merge-status class map keyed `preparing` (`{ preparing: \"opacity-60 animate-pulse\", clean: \"…\" }`), read as a preparing entry. Remedy: a non-host file may take an allowlist entry with rationale; a host writes the slot's classes as the plain clipped `preparing` entry of a slot map and reads that entry wherever it renders the slot",
+      'a two-slot host\'s preparing slot hides only by a full clip (`[clip-path:inset(50%)]`) plus `inert`, set as the `preparing` entry of the host\'s role-keyed class map (gd-conventions, \'The preparing-slot rule\'). A visibility hide (`invisible`, `collapse`, `[visibility:hidden]`, `[visibility:collapse]`) makes every vendored Button inside paint a frame late when the slot shows, since its `transition-all` transitions the inherited visibility; an opacity below full (`opacity-<n>` under 100, `opacity-[v]` or `[opacity:v]` under 1 or 100%, and any opacity the scan cannot read, such as `opacity-[var(…)]` or Tailwind v4\'s `opacity-(--x)`) fades the slot in instead of showing it at once; and `hidden`, `[display:none]`, `[content-visibility:hidden]` or `sr-only` (a 1px box) skips the full-size layout the slot prepares. A `[visibility:…]` or `[display:…]` value that is not a plain keyword (`var(…)`, `calc(…)`) is unreadable and counts as a hide. Each counts after its variant prefixes, its `!` marker and an arbitrary value\'s `!important`, descendant variants included (`[&_svg]:invisible`, `*:hidden`): they hide the slot\'s content the same way. Scope: only slot context is analysed, meaning a slot-host file (its code names `EntitySlotRole`, `EntityHoldSlot`, `SlotPhase` or `entityHoldSlots`) or, anywhere, a slot-shaped object literal or class body (a `preparing` key beside a `held` or `shown` member whose value is a class value: a string or template, a combiner call, or a conditional or array of those) with everything nested in it; outside it nothing is reported, since "preparing" is also a merge status and `isPreparing` a common loading flag. Sites: (S1) an object or class entry keyed by the preparing role (bare, quoted, computed or `as const` keys, methods and getters; interface, type-alias and annotation literals are types and are skipped); (S2) a class arm of `&&`, `||` or `?:`, or a clsx-object key in a cn/clsx/cx/classNames/twMerge call, whose condition reads a role atom (a `==`/`===`/`!=`/`!==` comparison with a role literal, read cooked, on either side, a `preparing`/`isPreparing` flag read through a name, member or literal element access, or a const holding such a condition) and can apply to the preparing slot, worked out over the held, preparing and shown roles through `!`, `&&`, `||` and every enclosing role guard, entry or branch (an arm is class code in a className or combiner argument, or when it holds a literal, JSX, an array or a combiner call); a guard naming a role-condition const the scan cannot resolve, because another binding shares its name, fails closed; (S3) a `switch` clause labelled `"preparing"` (`default` when no clause names it), a `switch (true)` clause whose condition can be true for the slot (`default` when every case condition can be false for it, wherever `default` sits), or an `if`/`else` arm that applies to the slot, where every literal counts; a clause\'s roles carry into the next clause unless its last statement ends it (`return`, `throw`, a `break` or `continue` that is unlabelled or names a label outside the clause, a block whose last statement ends it, or an `if`/`else` whose two arms both do; a `try` never ends a clause); (S4) inside slot context, any class token whose variant names the role, in any letter case (`data-[role=preparing]:invisible`); and (S5) a host shape rule: in a slot-host file a slot map is any object literal or class body with a `preparing`-role key (a spread of a same-file const object counts as its keys) beside a `held` or `shown` key (whatever its value), any spread, or a computed key the scan cannot read whose value is a class string; or, without one, two computed keys the scan cannot read whose values are class strings, or one beside a role key. Its keys read cooked, and a same-file const key resolves. A spread of a same-file const object holding a `preparing` key is held to the entry rule below. Every slot map\'s `preparing` entry must be a plain class string (a string literal, a template literal with no interpolation, a `+` chain of those, or a same-file const of one) with no spread after the key; its text, cooked as JS reads it (escapes decoded, line continuations dropped) and split on ASCII whitespace, must hold exactly one clip-path token (an arbitrary `[clip-path:…]` or `[-webkit-clip-path:…]` property, `sr-only`, `not-sr-only`, or an `[all:…]` reset, with the property name read case-insensitively since Tailwind emits `[cLIP-PATH:none]`), and that token must be the bare `[clip-path:inset(50%)]` (no variant of any kind, descendant variants included; the `!` marker at one end at most, an arbitrary value\'s `!important` stripped); a computed key in a slot map that does not resolve to a literal fails as a key the scan cannot read; the remedy is to write the preparing entry as a plain class string. Beyond the maps, in a slot-host file: no arbitrary clip-path or `[all:…]` token may sit anywhere but a slot map\'s `preparing` entry or the const it resolves to (`sr-only` and `not-sr-only` excluded); and no write may set a member that may be the preparing entry: an assignment or update (`++`, `--`, compound forms) of `X.preparing` or `X[P]` (with `P` a same-file const), a destructuring assignment target, `Object.assign` with a source carrying a `preparing` key (directly, through a same-file const, or through a spread in it), `Object.defineProperties` with such a descriptors argument, `Object.defineProperty`, `Reflect.set` or `Reflect.defineProperty` naming it; a key or source the scan cannot read fails when the target is a slot map. A JSX attribute string takes no backslash escapes but decodes numeric and the five XML character references before it is read; in a `className` or `class` attribute in slot context any other named reference (`&nbsp;`) fails ("write the class without character references"). A map that is not a slot map is exempt, and a slot-host file that renders classes (`className`, `cn(`, `clsx(`) with no slot map fails on its first vocabulary line. Hides are read from every literal\'s cooked text. Inside an S1 or S2 class expression, class code the scan cannot read fails: only literals, `undefined`/`null`/booleans, conditionals, arrays, concatenation, `||` and `??`, combiner calls and identifiers naming a readable same-file `const` are read, so an import, a `let`, a parameter, a member read, a spread of any of those, or any other call fails; in a slot-host file, a read of a slot map\'s entry is readable when keyed by the preparing role (`D.preparing`, `D["preparing"]`, or a same-file const of it) or by the role variable (an identifier the scan cannot resolve, `D[r]`; a member chain of `.name` reads, `D[slot.role]`; or a same-file const of either), and not when keyed by another role (`D.held`) or any other expression (`D[flag ? "held" : "shown"]`, `D[pick(role)]`, `D[roles[i]]`, or a const of one). The left operand of `||` and `??` is a class value too, unless it is boolean by syntax (a comparison, a `!`, a boolean literal, `&&`/`||` of those, or a const holding one); a flag-named read there is a value like any other. A const is readable only when nothing else in the file binds its name (an import, a destructured or catch binding, a function or class name, a parameter, a `let`/`var` or a second const). A role condition anywhere in the arguments of a helper call in class code (`className={slotClass({ hide: role === "preparing" })}`) fails: the scan cannot read the helper. Any other `"preparing"` literal, or a flag read inside a condition the guard grammar did not read (`Boolean(isPreparing)`, `isPreparing(slot)`), fails when a hide sits in a literal of the expression it climbs to, stopping at an entry value, a JSX attribute, a statement or a combiner argument. A file ts-mask cannot lex fails with "cannot lex", and one the reader cannot read (a nesting deep enough to exhaust the stack) with "cannot read"; an allowlist entry does not rescue either, since the scan runs before the allowlist is consulted, so rewrite the shape ts-mask refuses (its documented ambiguities: a postfix `x++ / y`, a `<const T,>` arrow, a generic function type in .tsx) or extend ts-mask. Not handled (ordinary code the scan does not read yet): a preparing entry outside a slot-host file that is not in a role-keyed map; slot code outside a slot-host file that is not a role-keyed map (for example a frame component branching on a `preparing` prop); outside a slot-host file, a slot map whose sibling values are not class literals (`{ shown: SHOWN_CLS, preparing: HIDE }`); a class variant naming the role, outside slot context; a helper\'s result hoisted out of the class position (`const cls = slotClass(role === "preparing")`, then `className={cls}`); cva `compoundVariants` keyed `role: "preparing"`; JSX props named for the role (`role="preparing"`, `preparing=…`, `preparingClassName=…`); enum or member roles in a comparison (`SlotRole.Preparing`; a same-file const key does resolve); a render-site arm that replaces the map entry for the preparing slot without a hide (`r === "preparing" ? "absolute inset-0" : D[r]`), a statement-level branch that renders the slot without a className, and an inline `style={{ clipPath: "none" }}`; `sr-only` set on the preparing slot from a statement-level branch or an element an arm renders, where it reads as screen-reader text; control-flow narrowing (an early `return` under `role !== "preparing"`); an `inert:` variant; style objects (`style={{ visibility: "hidden" }}`); collapsed-size hides (`size-0`, `h-0`/`w-0` with an overflow clip, `scale-0`, `max-h-0`), left out because they are common layout idioms; a flag tested only in a loop condition; a `delete` of a preparing member; a map-entry key the scan cannot pin to one value, which is taken as the role in force (a parameter, including one with a default or one the guard does not test, as in `role === "preparing" && D[prev]`; a destructured binding; a `let`; an import; a name bound more than once; a member chain of `.name` reads, whose root is never resolved, as in `const x = { role: "held" }; D[x.role]`); a key spelled with an identifier escape (a bare `\\u0070reparing` key, where the identifier lexer stops at the backslash); outside a slot-host file, a file whose only `preparing` spelling is escaped (the parse prefilter reads raw source); a spread the scan cannot read after a spread of a slot map (`{ ...D, ...makeOverride() }`); and stylesheets (selectors and `@apply`, which the guard never reads). Fails closed (false positives): a label or prose string reading a hide utility inside a site; a map that is not a slot but keys `preparing` beside a class-valued `held` or `shown`; a role-literal comparison on a value that is not a slot role in a slot-host file (`plan.kind === "held"`); an unrelated hide in the extent a role mention climbs to (`isRole(r, "preparing")` beside `"hidden"` in one statement); a JSX spread in a preparing class arm; a map-entry read in a preparing class arm or entry keyed by a const of a call (`const role = useRole();` with `role === "preparing" && D[role]`), which the scan cannot read (read the role from a prop or a destructured binding instead); `Object.assign` copying a slot map into another object (`Object.assign({}, D)`); a const whose name is bound anywhere else in the file; in a slot-host file, any role-keyed map or state object (text, counts, icons, reducer state, such as `{ held: "Previous file", shown: "Current file", preparing: "Loading" }`), which is a slot map there (use keys other than the slot roles, or keep it outside the host file); in a slot-host file, a clip-path animation on an element that is not the slot, and a clipped render-site arm (move the element out of the host file, or put the clip in the map entry); and a slot-host file\'s merge-status class map keyed `preparing` (`{ preparing: "opacity-60 animate-pulse", clean: "…" }`), read as a preparing entry. Remedy: a non-host file may take an allowlist entry with rationale; a host writes the slot\'s classes as the plain clipped `preparing` entry of a slot map and reads that entry wherever it renders the slot',
   },
   {
     name: "bare-group-label",
@@ -6791,10 +6861,9 @@ export const CHECKS = [
   {
     name: "rendered-repo-switch",
     // Tab-panel code detects a repository switch by the store's visit, never by
-    // the path it renders, except the allowlisted recorded exceptions
-    // (InsightsBoard's error memory, SessionActivation's submit guard): a panel
-    // hidden under <Activity> renders no away-and-back. Chrome outside every
-    // tab panel renders each switch.
+    // the path it renders, except the allowlisted recorded exception
+    // (InsightsBoard's error memory): a panel hidden under <Activity> renders no
+    // away-and-back. Chrome outside every tab panel renders each switch.
     appliesTo: (file) =>
       file.startsWith("src/features/") || file.startsWith("src/lib/"),
     scan: perFile(
@@ -6821,16 +6890,13 @@ export const CHECKS = [
       // `retryRepo` picks which repositories' card errors are kept, a memory
       // keyed by repository that stays valid across visits.
       "src/features/repository/insights/InsightsBoard.tsx",
-      // Guards a submit into another repository, which a return to the same
-      // one cannot cause; a visit compare would wipe a typed draft.
-      "src/features/sessions/SessionActivation.tsx",
     ],
     expectScanned: {
       atLeast: 500,
       hint: "every .ts/.tsx under src/features and src/lib",
     },
     message:
-      "a panel detects a repository switch through useRepoVisitKey / useRepoVisitReset (src/lib/stores/repo-visit.ts), never a useState holding repoPath or a bare key={repoPath}: a panel hidden under <Activity> never renders an away-and-back, so a compare against the rendered path misses it and the earlier visit's dialogs, menus and selections survive into the next. Key a remount on useRepoVisitKey(repoPath) and clear per-visit state with useRepoVisitReset(repoPath, reset); chrome outside every tab panel (which renders each switch) or a recorded exception (InsightsBoard's error memory, SessionActivation's submit guard) takes an allowlist entry with its reason. Not seen: a key built in a template (key={`x:${repoPath}`}), a holder of another name (useState(repo), useState(path)), an object holder (useState({ repoPath })), a useRef holder (useRef(repoPath), also the settle-time ref idiom), a type argument holding angle brackets, an initializer with a block body, an initializer or key expression around repoPath (useState(repoPath ?? fallback), key={repoPath ?? fallback}, useState((repoPath))), the tab-panel files on the file-level allowlist (RepositoryView.tsx, whose RunSlots key goes unguarded; InsightsBoard.tsx; SessionActivation.tsx), and files outside src/features and src/lib",
+      "a panel detects a repository switch through useRepoVisitKey / useRepoVisitReset (src/lib/stores/repo-visit.ts), never a useState holding repoPath or a bare key={repoPath}: a panel hidden under <Activity> never renders an away-and-back, so a compare against the rendered path misses it and the earlier visit's dialogs, menus and selections survive into the next. Key a remount on useRepoVisitKey(repoPath) and clear per-visit state with useRepoVisitReset(repoPath, reset); chrome outside every tab panel (which renders each switch) or a recorded exception (InsightsBoard's error memory) takes an allowlist entry with its reason. Not seen: a key built in a template (key={`x:${repoPath}`}), a holder of another name (useState(repo), useState(path)), an object holder (useState({ repoPath })), a useRef holder (useRef(repoPath), also the settle-time ref idiom), a type argument holding angle brackets, an initializer with a block body, an initializer or key expression around repoPath (useState(repoPath ?? fallback), key={repoPath ?? fallback}, useState((repoPath))), the tab-panel files on the file-level allowlist (RepositoryView.tsx, whose RunSlots key goes unguarded; InsightsBoard.tsx), and files outside src/features and src/lib",
   },
 ];
 

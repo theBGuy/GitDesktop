@@ -9,6 +9,8 @@ import {
 } from "react";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { Separator } from "@/components/ui/separator";
+import { NeedsYouBadge } from "@/features/agent/list/NeedsYouBadge";
+import { needsYouLabel } from "@/features/agent/words/copy";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
 import {
   bindingToAriaKeyshortcuts,
@@ -108,6 +110,7 @@ export function SidebarTabBar({
   names,
   beside,
   taskRunning,
+  needsYou,
   bindings,
   onSelectTab,
   onCustomize,
@@ -125,6 +128,8 @@ export function SidebarTabBar({
   beside: boolean;
   /** A task runs in the open folder and the open tab isn't Tasks. */
   taskRunning: boolean;
+  /** The agent sessions of the repository that wait for the user. */
+  needsYou: number;
   bindings: ReadonlyMap<ActionId, string | null>;
   /** A press, Enter or Space on a tab; the arrows only move focus. */
   onSelectTab: (tab: RepoTab) => void;
@@ -218,6 +223,8 @@ export function SidebarTabBar({
   function tabButton(tab: RepoTab) {
     const Icon = SIDEBAR_TAB_ICON[tab];
     const { label, action } = sidebarTabDef(tab);
+    const asking = tab === "agent" ? needsYou : 0;
+    const name = asking > 0 ? needsYouLabel(asking) : label;
     const binding = bindings.get(action) ?? null;
     const running = taskRunning && tab === "tasks";
     const active = tab === repoTab;
@@ -235,11 +242,11 @@ export function SidebarTabBar({
         data-rail-tab={tab}
         tabIndex={tab === stop ? 0 : -1}
         aria-current={active ? "page" : undefined}
-        aria-label={label}
+        aria-label={name}
         aria-keyshortcuts={
           binding === null ? undefined : bindingToAriaKeyshortcuts(binding)
         }
-        title={tabTitle(label, binding, running)}
+        title={tabTitle(name, binding, running)}
         onFocus={() => {
           setFocusedTab(tab);
           lastFocused.current = tab;
@@ -267,6 +274,21 @@ export function SidebarTabBar({
           </span>
         )}
         {running && TASK_DOT}
+        {asking > 0 && (
+          <span
+            className={cn(
+              "absolute top-1 left-7 flex ring-2 ring-background",
+              names && ICONS_ONLY_CLASS,
+            )}
+          >
+            <NeedsYouBadge count={asking} />
+          </span>
+        )}
+        {asking > 0 && names && (
+          <span className={cn(NAMES_ONLY_CLASS, "ml-auto leading-none")}>
+            <NeedsYouBadge count={asking} />
+          </span>
+        )}
       </button>
     );
   }

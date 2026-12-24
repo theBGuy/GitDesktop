@@ -30,24 +30,27 @@ const providers = [
 ];
 
 const agentAbilities = [
-  "Delegate a task to a Claude, Codex, Copilot, opencode, or Antigravity agent (Antigravity on Windows) — it starts in a separate worktree on its own branch",
-  "Follow every file it reads and edits; expand any edit to its diff inline",
-  "Keep the result as a branch, open a local PR from it, or discard it",
-  "Best-of-N — fan one task across 2–5 arms, each with its own agent, model & effort, and keep the winner (with an upfront cost estimate)",
-  "Sandbox writes in a Docker/Podman container (every agent but Antigravity), and add per-repo tools (e.g. Playwright) via a committed agent Dockerfile",
-  "An integrated terminal in every session — a real shell in the worktree or inside the container",
-  "Research (Brainstorm & Deep research, web-enabled, cited) upstream of Plan; Plan drafts an agent-ready issue; Implement hands it to a write-capable session",
-  "Sessions organized into Active & Kept tabs, searchable, with a completion alert — drive each turn with slash commands, skills, and @file mentions",
+  "One session with Claude, Codex, Copilot, opencode or Antigravity (Antigravity on Windows) that researches with sources, agrees on a plan with you, then edits",
+  "You choose what it may do without asking, from every change to nothing at all, and answer its requests and questions in the app",
+  "Steer it while it works, queue messages for later, or ask a side question while it goes on (Copilot reads new messages after its turn)",
+  "Its changes per turn or for the whole session beside the conversation; comment on lines and send the comments with your next message",
+  "Go back to an earlier message or fork the session from there, and change the agent or model along the way",
+  "Keep the result as a branch, open a local PR from it, or discard it; or let it edit your current checkout and commit yourself",
+  "Send the same task to two to five agents, each with its own model & effort, and keep the best (with a cost estimate from past sessions)",
+  "Set a goal it works toward turn after turn, or schedule sessions for while GitDesktop is open",
+  "Run it in a Docker/Podman container (every agent but Antigravity), and add per-repo tools (e.g. Playwright) via a committed agent Dockerfile",
+  "An integrated terminal in every session: a real shell in its folder or inside the container",
+  "Sessions sorted by what needs you, with search, an alert when one finishes or needs you, slash commands, skills, and @file mentions",
 ];
 ---
 
 <SiteLayout
   active="ai"
   title="AI you control — commits, review, agents & MCP | GitDesktop"
-  description="Generated commits, code and security review, delegated agents, and an MCP server — bring your own model, keep your keys, and hide it all whenever you want."
+  description="Generated commits, code and security review, coding agents, and an MCP server — bring your own model, keep your keys, and hide it all whenever you want."
   breadcrumbs={[{ name: "AI", path: "/ai/" }]}
   ogTitle="GitDesktop AI — you bring the model, you keep the keys"
-  ogDescription="Generated commits and reviews, delegated agents, and an MCP server — on your own models (Anthropic, OpenAI, Google AI Studio, OpenRouter, Ollama, or a keyless CLI). Fully hideable."
+  ogDescription="Generated commits and reviews, coding agents, and an MCP server — on your own models (Anthropic, OpenAI, Google AI Studio, OpenRouter, Ollama, or a keyless CLI). Fully hideable."
 >
   <!-- Hero -->
   <section class="border-b border-line">
@@ -167,10 +170,11 @@ const agentAbilities = [
   <section class="border-b border-line">
     <div class="mx-auto max-w-6xl px-5 py-16 md:py-20">
       <div data-reveal class="max-w-2xl">
-        <h2 class="text-2xl tracking-[-0.02em] sm:text-3xl">Hand off whole tasks.</h2>
+        <h2 class="text-2xl tracking-[-0.02em] sm:text-3xl">Work through whole tasks with an agent.</h2>
         <p class="mt-6 leading-relaxed text-body">
-          Beyond generation, GitDesktop drives full coding agents (the CLI you already
-          have, no extra subscription) and keeps every run inspectable and reversible.
+          Beyond generation, GitDesktop drives full coding agents through the CLI you
+          already have, with no extra subscription. You see each step it takes, and by
+          default its work stays on a branch of its own until you decide.
         </p>
       </div>
       <ul data-reveal style="transition-delay:80ms" class="mt-10 grid gap-x-12 gap-y-3.5 md:grid-cols-2">
@@ -186,7 +190,7 @@ const agentAbilities = [
       <figure data-reveal style="transition-delay:120ms" class="window mt-12">
         <Image
           src={appAgentSession}
-          alt="An agent session in GitDesktop, ready to review in its gd/session worktree: the Changes tab shows a two-file diff (+12 -1) that adds a No commands found row to the command palette, with Open, Discard, and Keep controls"
+          alt="An agent session in an earlier version of GitDesktop, ready to review in its gd/session worktree: the Changes tab shows a two-file diff (+12 -1) that adds a No commands found row to the command palette, with Open, Discard, and Keep controls"
           widths={[720, 1080, 1440]}
           sizes="(min-width: 1024px) 1100px, 94vw"
           format="webp"
@@ -214,9 +218,8 @@ const agentAbilities = [
         <p class="mt-4 max-w-[52ch] leading-relaxed text-muted">
           It also hands a connected agent GitDesktop's own generation recipes (the fully
           assembled commit-message, PR-description, and branch-name prompts) as tools and
-          as MCP prompts. And you can bring your own MCP servers into a session (Codex in
-          container sessions only, not Antigravity), or browse the official registry to
-          add new ones.
+          as MCP prompts. And you can bring your own MCP servers into a session (local servers
+          only with Codex), or browse the official registry to add new ones.
         </p>
       </div>
 

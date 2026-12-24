@@ -37,6 +37,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import {
+  PlanIssueButton,
+  SolveIssueButton,
+} from "@/features/agent/entry/IssueButtons";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
 import { ConversationScrollArea } from "@/features/conversations/ConversationScrollArea";
 import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialog";
@@ -77,8 +81,6 @@ import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
-import { PlanIssueButton } from "../plan/PlanIssueButton";
-import { SolveIssueButton } from "../sessions/SolveIssueButton";
 import { PromoteLocalIssueDialog } from "./PromoteLocalIssueDialog";
 
 export function LocalIssueView({
@@ -304,6 +306,12 @@ export function LocalIssueView({
     if (archived && stillShowing(issueId)) selectIssue(null);
   }
 
+  const forAgent = {
+    title: issue.title,
+    body: issue.body,
+    // The store keeps no name with them.
+    comments: issue.comments.map(({ body }) => ({ author: "Comment", body })),
+  };
   return (
     <div
       ref={(node) => {
@@ -318,14 +326,8 @@ export function LocalIssueView({
       <div ref={detailColumnRef} className={DETAIL_SCROLL_CLASS}>
         <header className="space-y-2 border-b px-4 py-3">
           <DetailTitleRow heading={issue.title}>
-            <PlanIssueButton title={issue.title} body={issue.body} />
-            {isOpen && (
-              <SolveIssueButton
-                repoPath={repoPath}
-                title={issue.title}
-                body={issue.body}
-              />
-            )}
+            <PlanIssueButton {...forAgent} />
+            {isOpen && <SolveIssueButton {...forAgent} />}
             {isOpen && (
               <Button
                 variant="outline"

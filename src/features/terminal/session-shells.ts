@@ -1,5 +1,4 @@
 import { create } from "zustand";
-import type { AgentSession } from "@/features/sessions/store";
 import { stopTestContainer } from "@/lib/ai/sandbox";
 import {
   type ActiveRun,
@@ -12,7 +11,6 @@ import {
 import { errorMessage } from "@/lib/tauri/invoke";
 import { toastError } from "@/lib/toast";
 import {
-  cancelTerminalFocus,
   closeLeftoverTerminals,
   disposeTerminalSession,
   holdFolderStarts,
@@ -25,20 +23,22 @@ import {
 
 /**
  * Agent session shells, kept outside React for as long as their session lives:
- * the launch, the dock's open flag and the process survive a session switch, a
- * tab hide, a takeover and a repository switch. A shell starts only from the
- * launch, restart and toggle actions below, never from a mount.
+ * the launch and the process survive a session switch, a tab hide, a takeover
+ * and a repository switch. A shell starts only from the launch and restart
+ * actions below, never from a mount.
  */
 
-type ShellSession = Pick<AgentSession, "id" | "worktreePath" | "isolation">;
+interface ShellSession {
+  id: string;
+  worktreePath: string;
+  isolation: "container" | "worktree";
+}
 
-/** What the dock renders: container ports and the token in the PTY id. */
-export type TerminalLaunch = { ports: string[]; token: number };
+/** What the terminal pane renders: container ports and the token in the PTY id. */
+type TerminalLaunch = { ports: string[]; token: number };
 
 export interface SessionShell {
   launch: TerminalLaunch;
-  /** The dock's visibility. */
-  open: boolean;
   /** The session's worktree when the shell launched: the folder releases match on. */
   cwd: string;
 }
@@ -52,8 +52,8 @@ export const useSessionShellsStore = create<{
 // tearing down, and an id the registry remembers is never started again.
 let nextToken = 0;
 
-// Sessions whose next commit with the dock open should take focus. Set only by
-// a gesture, so a mount, a re-key or an `<Activity>` show finds nothing.
+// Sessions whose next commit with the pane showing should take focus. Set only
+// by a gesture, so a mount, a re-key or an `<Activity>` show finds nothing.
 const focusMarks = new Set<string>();
 
 export function shellPtyId(sessionId: string, token: number): string {
@@ -97,21 +97,17 @@ function startShell(
   return started ? { ports, token } : null;
 }
 
-/** One shell per session: a launch over an existing record only opens its dock. */
+/** One shell per session: a launch over an existing record starts nothing. */
 export function launchSessionShell(
   session: ShellSession,
   ports: string[],
 ): void {
-  if (shellOf(session.id)) {
-    setSessionShellOpen(session.id, true);
-    return;
-  }
+  if (shellOf(session.id)) return;
   if (refuseHeldStart(session.worktreePath, SHELL_LABEL, "open")) return;
-  // The record lands in the same step as the start, so a second press finds
-  // it and only opens the dock.
+  // The record lands in the same step as the start, so a second press finds it.
   const launch = startShell(session, ports);
   if (!launch) return;
-  putShell(session.id, { launch, open: true, cwd: session.worktreePath });
+  putShell(session.id, { launch, cwd: session.worktreePath });
   focusMarks.add(session.id);
 }
 
@@ -124,7 +120,7 @@ export function restartSessionShell(session: ShellSession): void {
   const launch = startShell(session, shell.launch.ports);
   if (!launch) return;
   void disposeTerminalSession(shellPtyId(session.id, shell.launch.token));
-  putShell(session.id, { ...shell, launch, cwd: session.worktreePath });
+  putShell(session.id, { launch, cwd: session.worktreePath });
   focusMarks.add(session.id);
 }
 
@@ -137,35 +133,12 @@ export function stopSessionShell(session: ShellSession): void {
   void disposeTerminalSession(shellPtyId(session.id, shell.launch.token));
 }
 
-/** A container session without a record is left alone: its first launch goes
- *  through the port popover (useSessionTerminal), which picks its ports. */
-export function toggleSessionShell(session: ShellSession): void {
-  const shell = shellOf(session.id);
-  if (shell) setSessionShellOpen(session.id, !shell.open);
-  else if (session.isolation !== "container") launchSessionShell(session, []);
-}
-
-/** Only a closed-to-open change asks for focus, so opening an open dock never
- *  takes focus back. Closing drops any request armed by then, wherever it
- *  waits; one armed later (a Retry whose load finishes after the collapse) can
- *  still focus the hidden terminal. */
-export function setSessionShellOpen(sessionId: string, open: boolean): void {
-  const shell = shellOf(sessionId);
-  if (!shell || shell.open === open) return;
-  if (open) focusMarks.add(sessionId);
-  else {
-    focusMarks.delete(sessionId);
-    cancelTerminalFocus(shellPtyId(sessionId, shell.launch.token));
-  }
-  putShell(sessionId, { ...shell, open });
-}
-
 /** One-shot: only the first read after a gesture answers true. */
 export function consumeShellFocusRequest(sessionId: string): boolean {
   return focusMarks.delete(sessionId);
 }
 
-/** The record goes before the first await, so the dock stops rendering a shell
+/** The record goes before the first await, so the pane stops rendering a shell
  *  that is closing. The call that dropped it resolves once its process is
  *  gone; an overlapping call finds no record and returns at once. A failed
  *  close gives the record back (unless a newer shell took its place) and

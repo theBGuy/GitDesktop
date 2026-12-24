@@ -366,6 +366,20 @@ export function useAgentModels(
   });
 }
 
+/** Whether a model box was about to be emptied by Escape, which it refuses. Base UI clears a
+ *  combobox on that key while its list is closed, and keeps the key from the popover around
+ *  it: here Escape only closes, and the user empties the box by deleting. */
+export function refusesEscape(details: {
+  reason: string;
+  cancel: () => void;
+  allowPropagation: () => void;
+}): boolean {
+  if (details.reason !== "escape-key") return false;
+  details.cancel();
+  details.allowPropagation();
+  return true;
+}
+
 /** Empty-state copy for the model-picker comboboxes. Both hooks above keep
  *  placeholder suggestions present, so a picker's empty state renders only under
  *  a typed filter that matches nothing — which may just be the catalog still

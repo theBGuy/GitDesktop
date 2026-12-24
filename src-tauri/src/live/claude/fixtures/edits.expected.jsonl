@@ -1,0 +1,22 @@
+{"id":"uuid_2","kind":"nativeId","replaces":false}
+{"item":{"id":"tool_1","startedAt":1000,"status":"running","stoppable":false,"title":"Write","tool":"write","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_1","startedAt":1000,"status":"running","stoppable":false,"target":"C:\\work\\a.txt","title":"Write","tool":"write","type":"tool"},"kind":"item"}
+{"kind":"request","request":{"action":"edit","at":1000,"changes":[{"patch":"+hi","path":"C:\\work\\a.txt"}],"id":"uuid_5","itemId":"tool_1","options":[{"effect":"allowOnce","id":"allowOnce"},{"effect":"allowSession","id":"allowSession","label":"Allow writing in this session's folder for this session"},{"effect":"decline","id":"decline"}],"paths":["C:\\work\\a.txt"],"takesFeedback":true,"title":"Change a.txt?","turnId":"","type":"approval","why":""}}
+{"context":null,"costUsd":null,"kind":"meter","limits":[{"label":"Weekly limit","resetsAt":1798254000000,"usedPercent":53.0}]}
+{"item":{"endedAt":1000,"files":[{"additions":1,"change":"add","deletions":0,"path":"C:\\work\\a.txt"}],"id":"tool_1","output":{"droppedBytes":0,"text":"File created successfully at: C:\\work\\a.txt (file state is current in your context — no need to Read it back)"},"startedAt":1000,"status":"done","stoppable":false,"target":"C:\\work\\a.txt","title":"Write","tool":"write","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_2","startedAt":1000,"status":"running","stoppable":false,"title":"Write","tool":"write","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_2","startedAt":1000,"status":"running","stoppable":false,"target":"C:\\work\\b.txt","title":"Write","tool":"write","type":"tool"},"kind":"item"}
+{"item":{"endedAt":1000,"files":[{"additions":1,"change":"add","deletions":0,"path":"C:\\work\\b.txt"}],"id":"tool_2","output":{"droppedBytes":0,"text":"File created successfully at: C:\\work\\b.txt (file state is current in your context — no need to Read it back)"},"startedAt":1000,"status":"done","stoppable":false,"target":"C:\\work\\b.txt","title":"Write","tool":"write","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_3","startedAt":1000,"status":"running","stoppable":false,"title":"Read","tool":"read","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_3","startedAt":1000,"status":"running","stoppable":false,"target":"C:\\work\\note.txt","title":"Read","tool":"read","type":"tool"},"kind":"item"}
+{"item":{"endedAt":1000,"id":"tool_3","output":{"droppedBytes":0,"text":"1\talpha\n2\t"},"startedAt":1000,"status":"done","stoppable":false,"target":"C:\\work\\note.txt","title":"Read","tool":"read","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_4","startedAt":1000,"status":"running","stoppable":false,"title":"Edit","tool":"edit","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_4","startedAt":1000,"status":"running","stoppable":false,"target":"C:\\work\\note.txt","title":"Edit","tool":"edit","type":"tool"},"kind":"item"}
+{"item":{"endedAt":1000,"files":[{"additions":1,"change":"edit","deletions":1,"path":"C:\\work\\note.txt"}],"id":"tool_4","output":{"droppedBytes":0,"text":"The file C:\\work\\note.txt has been updated successfully. (file state is current in your context — no need to Read it back)"},"startedAt":1000,"status":"done","stoppable":false,"target":"C:\\work\\note.txt","title":"Edit","tool":"edit","type":"tool"},"kind":"item"}
+{"item":{"final":false,"id":"msg_5:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_5:0","kind":"delta","text":"All three steps are done in"}
+{"field":"text","itemId":"msg_5:0","kind":"delta","text":" `C:\\work`:\n\n1. Created `a.txt` containing `hi`.\n2. Created `b.txt` containing `ho`, after `a.txt` succeeded.\n3. Read `note.txt` (it contained `alpha`) and edited it to `beta`."}
+{"item":{"final":true,"id":"msg_5:0","text":"All three steps are done in `C:\\work`:\n\n1. Created `a.txt` containing `hi`.\n2. Created `b.txt` containing `ho`, after `a.txt` succeeded.\n3. Read `note.txt` (it contained `alpha`) and edited it to `beta`.","type":"text"},"kind":"item"}
+{"kind":"nativeTurn","nativeId":"uuid_13"}
+{"context":{"used":22735,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"costUsd":0.00312027,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":102347,"cacheWrite":8789,"input":10,"output":676}}

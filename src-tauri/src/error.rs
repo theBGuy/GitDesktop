@@ -175,6 +175,67 @@ pub enum AppError {
         remote: String,
         cause: PushMultiRefCause,
     },
+    /// A live agent session refused a request; `code` is what the page branches on, and
+    /// `message` the whole sentence it shows.
+    #[error("{message}")]
+    AgentSession {
+        code: AgentSessionRefusal,
+        message: String,
+    },
+}
+
+/// Why a live agent session refused; serialized as `code`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSessionRefusal {
+    /// Another GitDesktop window or process drives the session.
+    HeldElsewhere,
+    /// A turn, or background work, is running.
+    Running,
+    /// Another session already edits in the folder.
+    FolderBusy,
+    /// The session's folder no longer exists.
+    FolderGone,
+    /// The agent can't hold to the permission asked for.
+    PermissionNotOffered,
+    /// Editing needs a workspace first, which `agent_session_start_editing` makes.
+    UseStartEditing,
+    /// The item can't be stopped by itself.
+    NotStoppable,
+    /// The session was kept, so it takes no more messages.
+    Kept,
+    /// No session has that id.
+    UnknownSession,
+    /// The attachment is over the size limit.
+    AttachmentTooLarge,
+    /// Going back can't restore this session's files.
+    NoFileRestore,
+    /// The commit a new worktree should start from is gone.
+    CommitGone,
+    /// The session had another turn since the question that the user answered.
+    ChangedSince,
+    /// Files that git ignores are there which that question didn't name.
+    IgnoredLeft,
+}
+
+impl AgentSessionRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentSessionRefusal::HeldElsewhere => "heldElsewhere",
+            AgentSessionRefusal::Running => "running",
+            AgentSessionRefusal::FolderBusy => "folderBusy",
+            AgentSessionRefusal::FolderGone => "folderGone",
+            AgentSessionRefusal::PermissionNotOffered => "permissionNotOffered",
+            AgentSessionRefusal::UseStartEditing => "useStartEditing",
+            AgentSessionRefusal::NotStoppable => "notStoppable",
+            AgentSessionRefusal::Kept => "kept",
+            AgentSessionRefusal::UnknownSession => "unknownSession",
+            AgentSessionRefusal::AttachmentTooLarge => "attachmentTooLarge",
+            AgentSessionRefusal::NoFileRestore => "noFileRestore",
+            AgentSessionRefusal::CommitGone => "commitGone",
+            AgentSessionRefusal::ChangedSince => "changedSince",
+            AgentSessionRefusal::IgnoredLeft => "ignoredLeft",
+        }
+    }
 }
 
 /// Why a bare push would send more than one ref; serialized as `cause`.
@@ -318,6 +379,7 @@ impl Serialize for AppError {
             AppError::PushHeadMoved { .. } => "pushHeadMoved",
             AppError::PushTipMoved { .. } => "pushTipMoved",
             AppError::PushForceMultiRef { .. } => "pushForceMultiRef",
+            AppError::AgentSession { .. } => "agentSession",
         };
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("kind", kind)?;
@@ -459,6 +521,9 @@ impl Serialize for AppError {
                 map.serialize_entry("branch", branch)?;
                 map.serialize_entry("remote", remote)?;
                 map.serialize_entry("cause", cause.as_str())?;
+            }
+            AppError::AgentSession { code, .. } => {
+                map.serialize_entry("code", code.as_str())?;
             }
             _ => {}
         }
@@ -872,6 +937,44 @@ mod tests {
             serde_json::to_string(&refspecs).unwrap(),
             r#"{"kind":"pushForceMultiRef","message":"fork has push refspecs of its own, so a force push could rewrite other branches too. Nothing was pushed. Force-push feat from a terminal, naming the branch.","branch":"feat","remote":"fork","cause":"refspecs"}"#
         );
+    }
+
+    /// The page branches on `code`; `AgentSessionRefusal` in src/lib/tauri/invoke.ts lists
+    /// the same literals.
+    #[test]
+    fn agent_session_serializes_to_the_pinned_wire_shape() {
+        use super::AgentSessionRefusal;
+        for (code, literal) in [
+            (AgentSessionRefusal::HeldElsewhere, "heldElsewhere"),
+            (AgentSessionRefusal::Running, "running"),
+            (AgentSessionRefusal::FolderBusy, "folderBusy"),
+            (AgentSessionRefusal::FolderGone, "folderGone"),
+            (
+                AgentSessionRefusal::PermissionNotOffered,
+                "permissionNotOffered",
+            ),
+            (AgentSessionRefusal::UseStartEditing, "useStartEditing"),
+            (AgentSessionRefusal::NotStoppable, "notStoppable"),
+            (AgentSessionRefusal::Kept, "kept"),
+            (AgentSessionRefusal::UnknownSession, "unknownSession"),
+            (
+                AgentSessionRefusal::AttachmentTooLarge,
+                "attachmentTooLarge",
+            ),
+            (AgentSessionRefusal::NoFileRestore, "noFileRestore"),
+            (AgentSessionRefusal::CommitGone, "commitGone"),
+            (AgentSessionRefusal::ChangedSince, "changedSince"),
+            (AgentSessionRefusal::IgnoredLeft, "ignoredLeft"),
+        ] {
+            let err = AppError::AgentSession {
+                code,
+                message: "No.".to_string(),
+            };
+            assert_eq!(
+                serde_json::to_string(&err).unwrap(),
+                format!(r#"{{"kind":"agentSession","message":"No.","code":"{literal}"}}"#)
+            );
+        }
     }
 
     /// `DISPLAY_LEADS` (src/lib/error-summary.ts) matches these leads byte-for-byte

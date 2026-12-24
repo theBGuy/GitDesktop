@@ -1,0 +1,68 @@
+[
+ {
+  "id": "deepseek-v4.1-flash-free",
+  "modelID": "deepseek-v4.1-flash-free",
+  "providerID": "opencode",
+  "name": "DeepSeek V4.1 Flash 1214 Free",
+  "variants": [
+   {
+    "id": "low"
+   },
+   {
+    "id": "high"
+   },
+   {
+    "id": "max"
+   }
+  ],
+  "status": "active",
+  "enabled": true,
+  "limit": {
+   "context": 200000,
+   "output": 32000
+  }
+ },
+ {
+  "id": "fake",
+  "modelID": "fake",
+  "providerID": "fake",
+  "name": "Fake",
+  "variants": [
+   {
+    "id": "low"
+   },
+   {
+    "id": "high"
+   }
+  ],
+  "status": "active",
+  "enabled": true,
+  "limit": {
+   "context": 100000,
+   "output": 4000
+  }
+ },
+ {
+  "id": "fake2",
+  "modelID": "fake2",
+  "providerID": "fake",
+  "name": "Fake 2",
+  "variants": [
+   {
+    "id": "low"
+   },
+   {
+    "id": "medium"
+   },
+   {
+    "id": "high"
+   }
+  ],
+  "status": "active",
+  "enabled": true,
+  "limit": {
+   "context": 50000,
+   "output": 4000
+  }
+ }
+]

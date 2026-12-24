@@ -219,8 +219,10 @@ md.use({
  *  mermaid included, never reaches it. */
 const purify = DOMPurify(window);
 
-/** What DOMPurify's SANITIZE_NAMED_PROPS puts before a body's `id` and `name`,
- *  one that already carries it excepted. GitHub writes the same. */
+/** What every `id` and `name` of a body gets in front, as on GitHub. DOMPurify's
+ *  SANITIZE_NAMED_PROPS leaves one that already carries it alone, which would
+ *  give `usage` and `user-content-usage` in one body the same id, so the hook
+ *  below prefixes those. */
 const BODY_ID_PREFIX = "user-content-";
 
 /**
@@ -239,9 +241,15 @@ purify.addHook("beforeSanitizeAttributes", (node) => {
     node.remove();
     return;
   }
-  for (const name of names)
+  for (const name of names) {
     if (name === "class" || name.startsWith("data-"))
       node.removeAttribute(name);
+    if (name !== "id" && name !== "name") continue;
+    // DOMPurify looks at the trimmed value.
+    const value = (node.getAttribute(name) ?? "").trim();
+    if (value.startsWith(BODY_ID_PREFIX))
+      node.setAttribute(name, BODY_ID_PREFIX + value);
+  }
 });
 
 /**
@@ -1869,10 +1877,14 @@ export function Markdown({
     const raw = target.href.slice(1);
     if (!root || !raw) return null;
     // Only the prefixed form, which only a body's element carries.
+    const prefixed = (id: string) =>
+      root.querySelector<HTMLElement>(`#${CSS.escape(BODY_ID_PREFIX + id)}`);
+    // A link copied from GitHub names the prefixed id itself.
     const byId = (id: string) =>
-      root.querySelector<HTMLElement>(
-        `#${CSS.escape(id.startsWith(BODY_ID_PREFIX) ? id : BODY_ID_PREFIX + id)}`,
-      );
+      prefixed(id) ??
+      (id.startsWith(BODY_ID_PREFIX)
+        ? prefixed(id.slice(BODY_ID_PREFIX.length))
+        : null);
     // Native fragment navigation tries the id exactly as written FIRST, then
     // percent-decoded (measured against a real browser, both ids present and
     // each alone) — so `#caf%C3%A9` finds `id="caf%C3%A9"` before `id="café"`.

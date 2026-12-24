@@ -388,26 +388,36 @@ fn c_quote_triggers(b: u8) -> bool {
 /// frontend splitter (src/lib/git/diff-split.ts) decodes these tokens back to
 /// section keys, and a raw TAB, CR or LF in a name truncates a key or forges a line.
 pub(crate) fn c_quote_body(path: &str) -> Option<String> {
-    if !path.bytes().any(c_quote_triggers) {
+    c_quote_bytes(path, c_quote_triggers)
+}
+
+/// [`c_quote_body`] under `core.quotePath=false`, which the git runner sets on every call:
+/// what isn't ASCII stays as it is, in quotes too.
+pub(crate) fn c_quote_body_raw(path: &str) -> Option<String> {
+    c_quote_bytes(path, |b| b.is_ascii() && c_quote_triggers(b))
+}
+
+fn c_quote_bytes(path: &str, triggers: fn(u8) -> bool) -> Option<String> {
+    if !path.bytes().any(triggers) {
         return None;
     }
-    let mut out = String::with_capacity(path.len() + 8);
+    let mut out = Vec::with_capacity(path.len() + 8);
     for b in path.bytes() {
         match b {
-            0x07 => out.push_str("\\a"),
-            0x08 => out.push_str("\\b"),
-            b'\t' => out.push_str("\\t"),
-            b'\n' => out.push_str("\\n"),
-            0x0b => out.push_str("\\v"),
-            0x0c => out.push_str("\\f"),
-            b'\r' => out.push_str("\\r"),
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b if c_quote_triggers(b) => out.push_str(&format!("\\{b:03o}")),
-            b => out.push(b as char),
+            0x07 => out.extend(b"\\a"),
+            0x08 => out.extend(b"\\b"),
+            b'\t' => out.extend(b"\\t"),
+            b'\n' => out.extend(b"\\n"),
+            0x0b => out.extend(b"\\v"),
+            0x0c => out.extend(b"\\f"),
+            b'\r' => out.extend(b"\\r"),
+            b'"' => out.extend(b"\\\""),
+            b'\\' => out.extend(b"\\\\"),
+            b if triggers(b) => out.extend(format!("\\{b:03o}").bytes()),
+            b => out.push(b),
         }
     }
-    Some(out)
+    String::from_utf8(out).ok()
 }
 
 /// A name as git writes it on a `rename`/`copy from`/`to` line: quoted when

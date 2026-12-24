@@ -434,7 +434,9 @@ describe("useRepoDrop image hint", () => {
 
   async function dropPath(path: string) {
     render(wrap(<Host />));
-    await drop.handler?.({ payload: { type: "drop", paths: [path] } });
+    await drop.handler?.({
+      payload: { type: "drop", paths: [path], position: { x: 1, y: 1 } },
+    });
   }
 
   it.each(["C:/shots/photo.png", "C:/shots/PHOTO.PNG", "/x/a.webp"])(
@@ -508,7 +510,9 @@ describe("useRepoDrop image hint", () => {
       const drops = new Map(
         ["C:/repos/a.png", "C:/repos/b.png"].map((path) => [
           path,
-          drop.handler?.({ payload: { type: "drop", paths: [path] } }),
+          drop.handler?.({
+            payload: { type: "drop", paths: [path], position: { x: 1, y: 1 } },
+          }),
         ]),
       );
       for (const path of order) {
@@ -533,11 +537,19 @@ describe("useRepoDrop image hint", () => {
     );
     render(wrap(<Host />));
     const folder = drop.handler?.({
-      payload: { type: "drop", paths: ["C:/repos/project"] },
+      payload: {
+        type: "drop",
+        paths: ["C:/repos/project"],
+        position: { x: 1, y: 1 },
+      },
     });
     drop.validate.mockRejectedValueOnce(NOT_A_REPO);
     await drop.handler?.({
-      payload: { type: "drop", paths: ["C:/shots/photo.png"] },
+      payload: {
+        type: "drop",
+        paths: ["C:/shots/photo.png"],
+        position: { x: 1, y: 1 },
+      },
     });
     expect(drop.toast).toHaveBeenCalledWith(
       "To add an image to a comment, paste it or use Attach image.",

@@ -10,13 +10,12 @@ import {
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ActionsPanel } from "@/features/actions/ActionsPanel";
+import { AgentSidebar } from "@/features/agent/list/AgentSidebar";
 import { ComparePanel } from "@/features/compare/ComparePanel";
 import { DiscussionsPanel } from "@/features/discussions/DiscussionsPanel";
 import { InsightsPanel } from "@/features/repository/insights/InsightsPanel";
 import { TasksPanel } from "@/features/scripts/TasksPanel";
 import { FindingsPanel } from "@/features/security-findings/FindingsPanel";
-import { SessionList } from "@/features/sessions/SessionList";
-import { type AgentSession, useSessionsStore } from "@/features/sessions/store";
 import {
   forgeStatus,
   ghDiscussionCategories,
@@ -41,6 +40,8 @@ import { __resetRepoPlacesForTests } from "@/lib/stores/repo-place";
 import { type ListScrollKey, useUiStore } from "@/lib/stores/ui";
 import { invoke } from "@/lib/tauri/invoke";
 
+import { emit } from "./fixtures/agent/store-harness";
+import { summary } from "./fixtures/agent/summaries";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -55,15 +56,14 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ghDiscussionList: vi.fn(),
   ghTokenScopes: vi.fn(),
 }));
+vi.mock(
+  "@/features/agent/api",
+  async () => (await import("./fixtures/agent/store-harness")).fakeApi,
+);
 // The findings reads call the backend directly; each case serves them by command.
 vi.mock("@/lib/tauri/invoke", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/tauri/invoke")>()),
-  // A session-store hydrate can start before any case sets an answer.
-  invoke: vi.fn(async (cmd: string) =>
-    cmd === "transcript_load_all"
-      ? []
-      : Promise.reject(new Error(`unmocked command: ${cmd}`)),
-  ),
+  invoke: vi.fn(),
 }));
 
 // Insights' scans answer per repository from `insightsArm`: "content" draws the
@@ -258,12 +258,6 @@ function unmocked(cmd: string): never {
   throw new Error(`unmocked command: ${cmd}`);
 }
 
-/** The backend every case shares: no persisted agent sessions. */
-async function backend(cmd: string): Promise<unknown> {
-  if (cmd === "transcript_load_all") return [];
-  return unmocked(cmd);
-}
-
 let restoreShims: () => void = () => undefined;
 beforeEach(() => {
   vi.clearAllMocks();
@@ -278,7 +272,7 @@ beforeEach(() => {
     listFilters: useUiStore.getInitialState().listFilters,
     listScroll: useUiStore.getInitialState().listScroll,
   });
-  vi.mocked(invoke).mockImplementation(async (cmd) => backend(cmd));
+  vi.mocked(invoke).mockImplementation(async (cmd) => unmocked(cmd));
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(forgeStatus).mockResolvedValue(status());
   vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
@@ -295,8 +289,6 @@ afterEach(() => {
   tabbed.clear();
   __resetRepoPlacesForTests();
   useUiStore.setState(useUiStore.getInitialState(), true);
-  // A session-store hydrate can still be in flight.
-  vi.mocked(invoke).mockImplementation(async (cmd) => backend(cmd));
 });
 
 /** Scrolls A's list to 300, visits B (whose visit starts the shared node at the
@@ -391,7 +383,7 @@ describe("the Findings list keeps its scroll per tab", () => {
         case "gh_repo_advisories":
           return { ...OFF, advisories: [] };
         default:
-          return backend(cmd);
+          return unmocked(cmd);
       }
     });
   });
@@ -515,7 +507,7 @@ describe("the Actions list keeps its scroll per tab", () => {
         case "gh_workflow_list":
           return [];
         default:
-          return backend(cmd);
+          return unmocked(cmd);
       }
     });
   });
@@ -594,7 +586,7 @@ describe("the Compare list keeps its scroll per tab", () => {
     vi.mocked(invoke).mockImplementation(async (cmd) => {
       if (cmd === "git_remote_branches") return [];
       if (cmd === "git_branches") return [branch("main"), branch("feature")];
-      return backend(cmd);
+      return unmocked(cmd);
     });
     for (const repo of [A, B])
       comparisons.set(repo, {
@@ -726,49 +718,30 @@ describe("the Tasks list keeps its scroll per tab", () => {
 });
 
 describe("the agent session list keeps its scroll per tab", () => {
-  const session = (id: string, repoPath: string) =>
-    ({
-      id,
-      repoPath,
-      worktreePath: `${repoPath}/.wt/${id}`,
-      branch: `gd/session/${id}`,
-      base: "base0",
-      headHash: "head0",
-      claudeSessionId: id,
-      model: "",
-      effort: "",
-      isolation: "worktree",
-      agent: "claude",
-      kept: false,
-      turns: [],
-    }) as unknown as AgentSession;
-  beforeEach(() =>
-    useSessionsStore.setState({
-      sessions: [
-        ...Array.from({ length: 12 }, (_, i) => session(`a${i + 1}`, A)),
-        ...Array.from({ length: 3 }, (_, i) => session(`b${i + 1}`, B)),
-      ],
-    }),
-  );
-  afterEach(() => useSessionsStore.setState({ sessions: [] }));
-
-  const listbox = async (repo: string) => {
-    const box = await screen.findByRole("listbox", {
-      name: "Agent research, plans, and sessions",
-    });
-    const count = repo === A ? 12 : 3;
-    await waitFor(() =>
-      expect(box.querySelectorAll('[role="option"]')).toHaveLength(count),
+  const rowsOf = (repo: string, count: number) =>
+    Array.from({ length: count }, (_, i) =>
+      summary(`${repo}-${i + 1}`, { repoPath: repo }),
     );
-    return box;
+
+  const list = async (repo: string) => {
+    const group = await screen.findByRole("group", { name: "Sessions" });
+    await waitFor(() =>
+      expect(group.querySelectorAll("[data-row]")).toHaveLength(
+        repo === A ? 12 : 3,
+      ),
+    );
+    return group;
   };
 
-  it("a return lands A's offset on the listbox", async () => {
-    renderLive((repo) => <SessionList repoPath={repo} />);
-    const { atA } = await scrollAwayAndBack("agent", listbox);
-    const box = await listbox(A);
-    expect(box).toBe(atA);
-    await waitFor(() => expect(box.scrollTop).toBe(300));
+  it("a return lands A's offset on the list", async () => {
+    renderLive((repo) => <AgentSidebar repoPath={repo} />);
+    act(() =>
+      emit({ kind: "all", summaries: [...rowsOf(A, 12), ...rowsOf(B, 3)] }),
+    );
+    const { atA } = await scrollAwayAndBack("agent", list);
+    const group = await list(A);
+    expect(group).toBe(atA);
+    await waitFor(() => expect(group.scrollTop).toBe(300));
     expect(st().listScroll.agent).toBe(300);
   });
 });

@@ -100,6 +100,7 @@ winreg = "0.56"
 # terminal launcher's handle flags and foreground right (terminal_launcher.rs).
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_System_Diagnostics_Debug",
   "Win32_System_Environment",
   "Win32_System_JobObjects",
   "Win32_System_Threading",

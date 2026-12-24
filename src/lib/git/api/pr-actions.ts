@@ -353,6 +353,18 @@ export const nativePrCheckoutWorktree = (
     expectedHead: expectedHead ?? null,
   });
 
+/** Fetches a PR's head without checking it out: no branch and no worktree is made. */
+export const fetchPrHead = (
+  repoPath: string,
+  number: number,
+  lens: RemoteLens,
+) =>
+  invoke<{ commit: string; branch: string }>("pr_head_fetch", {
+    repoPath,
+    number,
+    lens,
+  });
+
 /** One commit a worktree reset would discard. */
 export interface WorktreeDivergedCommit {
   sha: string;

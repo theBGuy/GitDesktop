@@ -287,15 +287,17 @@ describe("what a body's own HTML loses", () => {
 });
 
 describe("names and links", () => {
-  it("keeps a body's label and hidden mark, and prefixes its ids and names once", () => {
+  it("keeps a body's label and hidden mark, and prefixes every id and name", () => {
     const root = body(
       '<p id="field">a</p><a name="top">b</a><p id="user-content-c">c</p>' +
+        '<a name=" user-content-d ">d</a>' +
         '<a href="https://example.com" aria-label="Docs"><i aria-hidden="true">d</i></a>',
     );
     expect(attrsIn(root, /^(id|name|aria-.*)$/)).toEqual([
       "p[id=user-content-field]",
       "a[name=user-content-top]",
-      "p[id=user-content-c]",
+      "p[id=user-content-user-content-c]",
+      "a[name=user-content-user-content-d]",
       "a[aria-label=Docs]",
       "i[aria-hidden=true]",
     ]);
@@ -320,6 +322,24 @@ describe("names and links", () => {
     fireEvent.click(link);
     expect(scrolled).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(target);
+  });
+
+  it("keeps an id apart from the same one with GitHub's prefix", () => {
+    const root = body(
+      '<a href="#usage">one</a> <a href="#user-content-usage">two</a>\n\n' +
+        '<h2 id="user-content-usage">Two</h2><h2 id="usage">One</h2>',
+    );
+    const [two, one] = Array.from(root.querySelectorAll<HTMLElement>("h2"));
+    expect(two.id).not.toBe(one.id);
+    const [toOne, toTwo] = Array.from(root.querySelectorAll("a"));
+    for (const [link, target] of [
+      [toOne, one],
+      [toTwo, two],
+    ] as const) {
+      target.scrollIntoView = vi.fn();
+      fireEvent.click(link);
+      expect(document.activeElement).toBe(target);
+    }
   });
 
   it("a link never goes to an element of the app", () => {

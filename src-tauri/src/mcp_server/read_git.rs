@@ -545,9 +545,7 @@ async fn commit_diff_text(
                 "--format=",
                 sha,
             ];
-            crate::git::diff::diff_with_rename_pairing(repo, path, &content, &probe)
-                .await?
-                .stdout
+            crate::git::diff::diff_with_rename_pairing_all(repo, path, &content, &probe).await?
         }
         None => {
             let commit_args = [&content[..], &["--"]].concat();
@@ -591,9 +589,7 @@ async fn working_diff_text(
                 "-z",
                 against,
             ];
-            crate::git::diff::diff_with_rename_pairing(repo, path, &content, &probe)
-                .await?
-                .stdout
+            crate::git::diff::diff_with_rename_pairing_all(repo, path, &content, &probe).await?
         }
         None => {
             let working_args = [&content[..], &["--"]].concat();
@@ -684,6 +680,53 @@ mod tests {
                 "staged={staged}: {text}"
             );
             assert!(!text.contains("new file mode"), "staged={staged}: {text}");
+        }
+    }
+
+    /// `g`, a tracked file, replaced by the folder `g/` and staged.
+    async fn file_became_folder_repo() -> (tempfile::TempDir, String) {
+        let (tmp, repo, _) = renamed_repo().await;
+        std::fs::write(tmp.path().join("g"), "g\n").unwrap();
+        git(&repo, &["add", "-A"]).await;
+        git(&repo, &["commit", "-qm", "file"]).await;
+        git(&repo, &["rm", "-q", "g"]).await;
+        std::fs::create_dir(tmp.path().join("g")).unwrap();
+        std::fs::write(tmp.path().join("g/x"), "new x\n").unwrap();
+        std::fs::write(tmp.path().join("g/y"), "new y\n").unwrap();
+        git(&repo, &["add", "-A"]).await;
+        (tmp, repo)
+    }
+
+    fn section_headers(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|line| line.starts_with("diff --git "))
+            .collect()
+    }
+
+    const FILE_AND_FOLDER: [&str; 3] = [
+        "diff --git a/g b/g",
+        "diff --git a/g/x b/g/x",
+        "diff --git a/g/y b/g/y",
+    ];
+
+    #[tokio::test]
+    async fn commit_diff_keeps_a_deleted_file_and_the_folder_at_its_path() {
+        let (_tmp, repo) = file_became_folder_repo().await;
+        git(&repo, &["commit", "-qm", "folder"]).await;
+        let text = commit_diff_text(&repo, "HEAD", Some("g")).await.unwrap();
+        assert_eq!(section_headers(&text), FILE_AND_FOLDER, "{text}");
+    }
+
+    #[tokio::test]
+    async fn working_diff_keeps_a_deleted_file_and_the_folder_at_its_path() {
+        let (_tmp, repo) = file_became_folder_repo().await;
+        for staged in [true, false] {
+            let text = working_diff_text(&repo, staged, Some("g")).await.unwrap();
+            assert_eq!(
+                section_headers(&text),
+                FILE_AND_FOLDER,
+                "staged={staged}: {text}"
+            );
         }
     }
 

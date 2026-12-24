@@ -725,9 +725,10 @@ const MUTANTS = {
       "      stillValid,\n      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
       "      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
     ),
+    // The session arm above has the same first lines in its own check.
     "stillValid without the generation": once(
-      "      gen === clickGen &&\n",
-      "",
+      `      gen === clickGen &&\n${NOTIFICATION_VALID}`,
+      NOTIFICATION_VALID,
     ),
     "stillValid without the epoch": once(
       NOTIFICATION_VALID,
