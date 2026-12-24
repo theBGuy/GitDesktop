@@ -7,6 +7,7 @@ import {
 import { forgeFileRows } from "@/lib/git/forge-file-rows";
 import type { ContextPack } from "./agent";
 import { branchPrefixSection } from "./branch-prefixes";
+import { fencedBlock } from "./code-fence";
 import { distillReadme } from "./readme";
 import {
   budgetDiff,
@@ -1437,7 +1438,7 @@ export function buildDebugPrompt(input: DebugPromptInput): {
       `Failed steps:\n${input.failedSteps.map((s) => `- ${s}`).join("\n")}`,
     );
   }
-  parts.push(`## Logs\n\`\`\`\n${input.logs}\n\`\`\``);
+  parts.push(`## Logs\n${fencedBlock(input.logs)}`);
   parts.push("Diagnose this failure and explain how to fix it.");
   return { system: DEBUG_SYSTEM, prompt: parts.join("\n\n") };
 }
