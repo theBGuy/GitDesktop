@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   act,
   cleanup,
@@ -21,6 +22,7 @@ import {
 } from "vitest";
 import { BranchSwitcher } from "@/features/repository/BranchSwitcher";
 import { RepositoryMenu } from "@/features/repository/RepositoryMenu";
+import { openBranchPage } from "@/features/repository/view-on-host";
 import {
   forgeStatus,
   forgeWebLink,
@@ -32,15 +34,15 @@ import {
   gitStatus,
   type WebRemote,
 } from "@/lib/git/api";
+import { forgeStatusOptions } from "@/lib/git/queries";
 import type { Branch, ForgeStatus, RepoStatus } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
-import { openExternalUrl } from "@/lib/open-external-url";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 
-vi.mock("@/lib/open-external-url", () => ({
-  openExternalUrl: vi.fn(async () => true),
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -110,6 +112,14 @@ const current = (over: Partial<Branch> = {}): Branch => ({
   upstreamIsRemoteDefault: false,
   ...over,
 });
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
 
 const NEVER = new Promise<never>(() => undefined);
 let info: ReturnType<typeof vi.spyOn>;
@@ -210,7 +220,7 @@ describe("a branch row's View on item", () => {
       .map((el) => el.textContent);
     expect(names[names.indexOf("Copy branch name") + 1]).toBe("View on GitLab");
     await user.click(item);
-    await waitFor(() => expect(openExternalUrl).toHaveBeenCalledWith(PAGE));
+    await waitFor(() => expect(openUrl).toHaveBeenCalledWith(PAGE));
     expect(forgeWebLink).toHaveBeenCalledExactlyOnceWith(REPO, "mirror", {
       kind: "branch",
       name: "feature/y",
@@ -247,7 +257,7 @@ describe("a branch row's View on item", () => {
     const menu = await openRow(user, "fix");
     await user.click(await viewItem(menu));
     act(() => document.querySelector<HTMLElement>('[data-row="fix"]')?.click());
-    await waitFor(() => expect(openExternalUrl).toHaveBeenCalled());
+    await waitFor(() => expect(openUrl).toHaveBeenCalled());
     expect(gitCheckoutBranch).not.toHaveBeenCalled();
     expect(screen.getByPlaceholderText("Filter branches")).toBeInTheDocument();
   });
@@ -308,6 +318,30 @@ describe("a branch row's View on item", () => {
   });
 });
 
+it("the item waits for the next opening when the host is unknown as the menu opens", async () => {
+  const probe = deferred<ForgeStatus>();
+  vi.mocked(forgeStatus).mockReturnValue(probe.promise);
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <BranchSwitcher repoPath={REPO} />
+    </QueryClientProvider>,
+  );
+  await screen.findByRole("button", { name: /^work/ });
+  const menu = await openRow(user, "work");
+  const names = () =>
+    within(menu)
+      .getAllByRole("menuitem")
+      .map((el) => el.textContent);
+  const before = names();
+  await act(async () => probe.resolve(GITHUB));
+  await act(() => new Promise((r) => setTimeout(r, 20)));
+  expect(names()).toEqual(before);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  expect(await viewItem(await openRow(user, "work"))).toBeInTheDocument();
+});
+
 describe("the menu and the palette entry agree on the current branch", () => {
   it.each([
     [
@@ -360,12 +394,46 @@ describe("the menu and the palette entry agree on the current branch", () => {
     ]);
     await renderBoth();
     await runEntry();
-    await waitFor(() => expect(openExternalUrl).toHaveBeenCalledWith(PAGE));
+    await waitFor(() => expect(openUrl).toHaveBeenCalledWith(PAGE));
     expect(forgeWebLink).toHaveBeenCalledExactlyOnceWith(REPO, "origin", {
       kind: "branch",
       name: "other",
     });
     expect(info).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["without a commit", null, "work isn't published yet."],
+    ["the list doesn't hold", "abcdef0123".repeat(4), "Couldn't check work."],
+  ])("the entry on a branch %s", async (_name, oid, sentence) => {
+    vi.mocked(gitBranches).mockResolvedValue([]);
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: { name: "work", detached: false, oid, upstream: null },
+      entries: [],
+    } as unknown as RepoStatus);
+    await renderBoth();
+    await runEntry();
+    await waitFor(() => expect(info).toHaveBeenCalledExactlyOnceWith(sentence));
+  });
+
+  it("the entry uses a forge status that lands while its reads run", async () => {
+    vi.mocked(forgeWebRemotes).mockResolvedValue([
+      { name: "origin", provider: null, lookup: true },
+    ]);
+    const list = deferred<Branch[]>();
+    vi.mocked(gitBranches).mockReturnValue(list.promise);
+    const client = new QueryClient();
+    const pressed = openBranchPage(
+      client,
+      REPO,
+      { name: "work", unborn: false },
+      { present: true, provider: "github", label: "GitHub", forge: "pending" },
+    );
+    client.setQueryData(forgeStatusOptions(REPO).queryKey, GITHUB);
+    list.resolve([current()]);
+    await pressed;
+    expect(openUrl).toHaveBeenCalledWith(PAGE);
+    expect(forgeStatus).not.toHaveBeenCalled();
   });
 
   it("the entry says a failed read failed", async () => {

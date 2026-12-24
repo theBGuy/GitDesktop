@@ -343,7 +343,8 @@ export function BranchDiffView({
           <ScrollArea className="min-h-0 flex-1 overflow-hidden">
             <FileRowActions
               repoPath={repoPath}
-              blameRev={sides?.compareRev}
+              // The fork point can answer before the files do.
+              blameRev={files.isPlaceholderData ? undefined : sides?.compareRev}
               workingTree={workingTree}
               rowsOf={files.isPlaceholderData ? undefined : cmpKey}
               onKeyDown={onFilesKeyDown}

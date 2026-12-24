@@ -49,6 +49,7 @@ import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitMergeBase: vi.fn(async () => ({ mergeBase: "", compareRev: "" })),
   commitRemotes: vi.fn(async () => ["origin"]),
   forgeWebRemotes: vi.fn(async () => []),
   commitOnRemote: vi.fn(),

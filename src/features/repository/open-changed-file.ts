@@ -1,9 +1,12 @@
-// What opening a Changes row does: the one decision the row's double-click, the
-// palette's "Open changed file" and the file menu's Open items share, plus the
-// executor that carries it out.
+// What opening a working file does. A Changes row: the one decision its
+// double-click, the palette's "Open changed file" and the file menu's Open items
+// share, plus the executor that carries it out. A path from someone's commit or
+// pull request: the open and reveal its file menu runs.
 
 import { toast } from "sonner";
 import {
+  committedPathKind,
+  openNearestFolder,
   openWithDefault,
   openWithProgram,
   type PathKind,
@@ -21,9 +24,9 @@ import { claimRepoOpenOrder } from "./useOpenRepoByPath";
 /** The file-menu Open item a double-click runs, which carries its hint. */
 export type OpenHintTarget = "editor" | "default" | "submodule";
 
-/** `probeWorkingFile`: the working file may or may not exist (a conflict, or a
- *  staged deletion that "Untrack file (keep on disk)" left in place), so every
- *  open checks it on disk first. */
+/** `probeWorkingFile`: the working file may or may not exist (a conflict, a
+ *  staged deletion that "Untrack file (keep on disk)" left in place, or a path
+ *  from someone's commit), so every open checks it on disk first. */
 export type FileOpenAction =
   | {
       kind: "editor";
@@ -216,9 +219,10 @@ function launch(action: FileOpenAction): void {
   else void openWithDefault(action.absolutePath).catch(toastError);
 }
 
-/** What an open does when its probe fails: a path from the working-tree status
- *  still opens, while one from someone's commit or pull request may name a place
- *  outside the repository, so it opens nothing. */
+/** Which check an open runs, and what it does when that fails. `"open"`: a path
+ *  from the working-tree status, which still opens. `"refuse"`: one from someone's
+ *  commit or pull request, whose author picked it, so it takes the stricter check, a
+ *  failure opens nothing and a link is never followed. */
 export type UnknownKind = "open" | "refuse";
 
 /** What is at the row's path, "unknown" when the probe failed under `"open"`, or
@@ -235,8 +239,9 @@ async function probeKind(
   probing.add(key);
   let kind: PathKind | "unknown" = "unknown";
   let failure: unknown;
+  const check = unknown === "refuse" ? committedPathKind : pathKind;
   try {
-    kind = await pathKind(repoPath, relPath);
+    kind = await check(repoPath, relPath);
   } catch (e) {
     failure = e;
   } finally {
@@ -257,8 +262,13 @@ async function probeKind(
   return kind;
 }
 
+/** Shows a link's folder. `revealInExplorer` would follow the link first. */
+const showLinkFolder = (repoPath: string, relPath: string) =>
+  void openNearestFolder(repoPath, relPath).catch(toastError);
+
 /** Opens a working file in its program. A probed open names a missing file with
- *  the caller's sentence and reveals a folder instead of launching it. */
+ *  the caller's sentence, reveals a folder instead of launching it, and under
+ *  `"refuse"` shows a link's folder. */
 export async function runOpenWorkingFile(
   action: FileOpenAction,
   repoPath: string,
@@ -280,8 +290,11 @@ export async function runOpenWorkingFile(
     case "dir":
       void revealInExplorer(action.absolutePath).catch(toastError);
       return;
-    case "file":
     case "symlink":
+      if (unknown === "refuse") showLinkFolder(repoPath, action.relPath);
+      else launch(action);
+      return;
+    case "file":
     case "unknown":
       launch(action);
       return;
@@ -302,6 +315,10 @@ export async function revealWorkingPath(input: {
   if (kind === null) return;
   if (kind === "missing") {
     toast.info(notInWorkingTree(relPath));
+    return;
+  }
+  if (kind === "symlink") {
+    showLinkFolder(repoPath, relPath);
     return;
   }
   void revealInExplorer(workingFilePath(repoPath, relPath, windows)).catch(

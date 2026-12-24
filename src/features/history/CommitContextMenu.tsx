@@ -66,6 +66,7 @@ export function CommitContextMenuItems({
         Copy SHA
       </ContextMenuItem>
       <ViewCommitItem
+        key={hash}
         item={ContextMenuItem}
         repoPath={repoPath}
         sha={hash}

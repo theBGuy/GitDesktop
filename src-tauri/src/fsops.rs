@@ -559,9 +559,10 @@ fn has_extension_in(name: &str, list: &[&str]) -> bool {
 }
 
 /// Whether macOS `open` hands a regular file of this name and mode to Terminal,
-/// which runs it: an execute bit and no extension to pick another program by. A
-/// leading dot starts no extension there. A space, a control or a non-ASCII
-/// character after the dot counts as no extension, so doubt refuses.
+/// which runs it: an execute bit and no extension to pick another program by (one no
+/// app claims opens nothing). A leading dot starts no extension there. A space, a
+/// control or a non-ASCII character after the dot counts as no extension, so doubt
+/// refuses.
 fn runs_without_extension(name: &str, mode: u32) -> bool {
     let has_extension = name.rsplit_once('.').is_some_and(|(stem, ext)| {
         stem.contains(|c| c != '.') && !ext.is_empty() && ext.chars().all(|c| c.is_ascii_graphic())
@@ -585,13 +586,13 @@ fn regular_file_mode(_path: &str) -> Option<u32> {
 }
 
 /// Whether the default action would run this path, by its name and, on macOS, its
-/// execute bits. On Windows any `:` in the final name is refused, since an alternate data stream
-/// (`x.txt:evil.exe`) opens as the stream's type, and so is a `.{<GUID>}` name,
-/// file or folder; elsewhere both are ordinary names. Both checks precede the
-/// directory arm: a directory's index stream (`dir::$INDEX_ALLOCATION`) reports
-/// the directory's attributes. A directory otherwise passes unless it is a
-/// macOS bundle. A leading-dot name's extension is the text after its dot, as
-/// Windows reads it (`.bat` runs).
+/// execute bits. On Windows any `:` in the final name is refused, since an
+/// alternate data stream (`x.txt:evil.exe`) opens as the stream's type, and so is
+/// a `.{<GUID>}` name, file or folder; elsewhere both are ordinary names. Both
+/// checks precede the directory arm: a directory's index stream
+/// (`dir::$INDEX_ALLOCATION`) reports the directory's attributes. A directory
+/// otherwise passes unless it is a macOS bundle. A leading-dot name's extension is
+/// the text after its dot, as Windows reads it (`.bat` runs).
 fn default_open_refused(path: &str) -> bool {
     let name = final_name(path);
     // `C:` alone is a drive, not a stream.
@@ -641,8 +642,7 @@ pub async fn open_with_default(path: String) -> AppResult<()> {
 
 /// What sits at a repo-relative path, by an lstat of its final component (a
 /// junction reads as a symlink): "missing", "file", "dir" or "symlink". Read-only;
-/// any failure other than NotFound/NotADirectory is an Err, never "missing", and so
-/// is a path under a linked folder, which can lead out of the repository.
+/// any failure other than NotFound/NotADirectory is an Err, never "missing".
 #[tauri::command]
 pub async fn path_kind(repo_path: String, rel_path: String) -> AppResult<&'static str> {
     path_kind_at(&repo_path, &rel_path)
@@ -650,7 +650,7 @@ pub async fn path_kind(repo_path: String, rel_path: String) -> AppResult<&'stati
 
 fn path_kind_at(repo: &str, rel: &str) -> AppResult<&'static str> {
     use crate::git::diff::is_repo_relative;
-    use crate::git::ops::{discard_rel_path, discard_shown, linked_component, DISCARD_LINKED};
+    use crate::git::ops::{discard_rel_path, discard_shown};
 
     if !is_repo_relative(rel) {
         return Err(AppError::InvalidArgument(format!(
@@ -658,14 +658,10 @@ fn path_kind_at(repo: &str, rel: &str) -> AppResult<&'static str> {
             discard_shown(rel)
         )));
     }
-    let refusal = |why: &str| {
+    let rel = discard_rel_path(rel).map_err(|why| {
         AppError::InvalidArgument(format!("Can't check {}: {why}.", discard_shown(rel)))
-    };
-    let clean = discard_rel_path(rel).map_err(refusal)?;
-    if linked_component(repo, &clean, false)? {
-        return Err(refusal(DISCARD_LINKED));
-    }
-    match std::fs::symlink_metadata(Path::new(repo).join(clean)) {
+    })?;
+    match std::fs::symlink_metadata(Path::new(repo).join(rel)) {
         Ok(meta) if meta.file_type().is_symlink() => Ok("symlink"),
         Ok(meta) if meta.is_dir() => Ok("dir"),
         Ok(_) => Ok("file"),
@@ -679,6 +675,87 @@ fn path_kind_at(repo: &str, rel: &str) -> AppResult<&'static str> {
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// What sits at a path taken from a commit, comparison or pull request: "missing",
+/// "file", "dir" or, for a link of any kind, "symlink". An Err is a place nothing may
+/// be opened from: something reached through a linked folder, the repository's own
+/// `.git`, a pipe or a device, or an unread path.
+#[tauri::command]
+pub async fn committed_path_kind(repo_path: String, rel_path: String) -> AppResult<&'static str> {
+    committed_path_kind_at(&repo_path, &rel_path)
+}
+
+/// No link is followed or read: that would reach whatever machine or folder the
+/// commit's author picked.
+fn committed_path_kind_at(repo: &str, rel: &str) -> AppResult<&'static str> {
+    use crate::git::diff::is_repo_relative;
+    use crate::git::ops::{discard_rel_path, discard_shown, linked_component, DISCARD_LINKED};
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
+    if !is_repo_relative(rel) {
+        return Err(AppError::InvalidArgument(format!(
+            "invalid file path: {}",
+            discard_shown(rel)
+        )));
+    }
+    let refusal = |why: &str| {
+        AppError::InvalidArgument(format!("Can't check {}: {why}.", discard_shown(rel)))
+    };
+    let clean = discard_rel_path(rel).map_err(refusal)?;
+    // A trailing slash would make lstat follow a final link.
+    let clean = clean.strip_suffix('/').unwrap_or(&clean);
+    #[cfg(windows)]
+    if path_has_reserved_component(Path::new(clean)) {
+        return Err(refusal("Windows reserves that name for a device"));
+    }
+    if linked_component(repo, clean, false)? {
+        return Err(refusal(DISCARD_LINKED));
+    }
+    let path = Path::new(repo).join(clean);
+    let kind = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta.file_type(),
+        Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {
+            // Windows reports an unplugged drive or a lost share as not found too.
+            require_repo_dir(repo)?;
+            return Ok("missing");
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // A Windows short name, or another case where the volume ignores it, can spell
+    // `.git` past the check above, so the name on disk is checked too. Only a link at
+    // the end can still be one here, and it is left unresolved.
+    let real = if kind.is_symlink() {
+        let (parent, name) = clean.rsplit_once('/').unwrap_or(("", clean));
+        std::fs::canonicalize(Path::new(repo).join(parent))?.join(name)
+    } else {
+        std::fs::canonicalize(&path)?
+    };
+    let on_disk = real
+        .strip_prefix(std::fs::canonicalize(repo)?)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(|| refusal("it isn't inside this repository's working tree"))?;
+    discard_rel_path(on_disk).map_err(refusal)?;
+    if kind.is_symlink() {
+        return Ok("symlink");
+    }
+    if kind.is_dir() {
+        return Ok("dir");
+    }
+    if kind.is_file() {
+        return Ok("file");
+    }
+    Err(refusal("it isn't a file or a folder"))
+}
+
+fn require_repo_dir(repo: &str) -> AppResult<()> {
+    if std::fs::metadata(repo)?.is_dir() {
+        return Ok(());
+    }
+    Err(AppError::InvalidArgument(format!(
+        "not a directory: {repo}"
+    )))
 }
 
 /// Only ancestors are opened, so platform restrictions never apply to the leaf.
@@ -1922,7 +1999,7 @@ mod tests {
     }
 
     #[test]
-    fn a_runnable_file_without_an_extension_runs_on_macos() {
+    fn an_execute_bit_runs_a_name_without_an_extension() {
         for name in [
             "install",
             "my tool",
@@ -1939,7 +2016,16 @@ mod tests {
             }
             assert!(!runs_without_extension(name, 0o100644), "{name:?}");
         }
-        for name in ["notes.txt", "a.b.md", ".eslintrc.json", "x.py3", "x.c++"] {
+        for name in [
+            "notes.txt",
+            "a.b.md",
+            ".eslintrc.json",
+            "x.py3",
+            "x.c++",
+            "python3.11",
+            "install.v2",
+            "tool.xyz",
+        ] {
             assert!(!runs_without_extension(name, 0o100755), "{name:?}");
         }
     }
@@ -2018,17 +2104,6 @@ mod tests {
         ] {
             assert_eq!(path_kind_at(repo, rel).unwrap(), kind, "{rel}");
         }
-        // Under a linked folder: an Err whether or not anything is there.
-        std::fs::write(outside.path().join("config"), b"x").unwrap();
-        for rel in ["sub/link/config", "sub/link/absent"] {
-            match path_kind_at(repo, rel) {
-                Err(AppError::InvalidArgument(m)) => assert_eq!(
-                    m,
-                    format!("Can't check {rel}: it's reached through a symbolic link or junction.")
-                ),
-                other => panic!("{rel}: {other:?}"),
-            }
-        }
         for bad in ["../x", "/etc/x", "", ".git/config", "sub/../a.txt"] {
             assert!(
                 matches!(path_kind_at(repo, bad), Err(AppError::InvalidArgument(_))),
@@ -2037,6 +2112,207 @@ mod tests {
         }
         // A drive shape only escapes on Windows; elsewhere `C:` is a folder name.
         assert_eq!(path_kind_at(repo, "C:/x").is_err(), cfg!(windows));
+    }
+
+    /// Repo-relative paths over a real tree; `sub/link` leads outside. The links are
+    /// junctions on Windows, which need no privilege.
+    #[test]
+    fn committed_path_kind_answers_for_what_a_commit_path_reaches() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let repo = root.path().to_str().unwrap();
+        let link = |rel: &str, target: &Path| {
+            #[cfg(windows)]
+            crate::test_junction::make_junction(&root.path().join(rel), target);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, root.path().join(rel)).unwrap();
+        };
+        std::fs::write(root.path().join("a.txt"), b"x").unwrap();
+        std::fs::create_dir_all(root.path().join("sub/inner")).unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        std::fs::write(outside.path().join("config"), b"x").unwrap();
+        let gone = root.path().join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        link("sub/link", outside.path());
+        link("inside", &root.path().join("sub"));
+        link("twice", &root.path().join("inside"));
+        link("below", &root.path().join("inside").join("inner"));
+        link("self", root.path());
+        link("git", &root.path().join(".git"));
+        link("dangling", &gone);
+        std::fs::remove_dir(&gone).unwrap();
+
+        for (rel, kind) in [
+            ("nope.txt", "missing"),
+            ("nope/below", "missing"),
+            ("a.txt/below", "missing"),
+            ("a.txt", "file"),
+            ("sub", "dir"),
+            ("sub/inner", "dir"),
+            ("inside", "symlink"),
+            ("inside/", "symlink"),
+            ("twice", "symlink"),
+            ("below", "symlink"),
+            ("self", "symlink"),
+            ("git", "symlink"),
+            ("sub/link", "symlink"),
+            ("dangling", "symlink"),
+        ] {
+            assert_eq!(committed_path_kind_at(repo, rel).unwrap(), kind, "{rel}");
+        }
+        let linked = "it's reached through a symbolic link or junction";
+        for rel in [
+            "sub/link/config",
+            "sub/link/absent",
+            "inside/inner",
+            "dangling/below",
+            "git/config",
+        ] {
+            assert_refused(repo, rel, linked);
+        }
+        for bad in ["../x", "/etc/x", "", ".git/config", "sub/../a.txt"] {
+            assert!(
+                matches!(
+                    committed_path_kind_at(repo, bad),
+                    Err(AppError::InvalidArgument(_))
+                ),
+                "{bad}"
+            );
+        }
+        assert_eq!(committed_path_kind_at(repo, "C:/x").is_err(), cfg!(windows));
+        for device in ["aux.c", "sub/nul.txt", "con/x"] {
+            if cfg!(windows) {
+                assert_refused(repo, device, "Windows reserves that name for a device");
+            } else {
+                assert_eq!(committed_path_kind_at(repo, device).unwrap(), "missing");
+            }
+        }
+    }
+
+    #[track_caller]
+    fn assert_refused(repo: &str, rel: &str, why: &str) {
+        match committed_path_kind_at(repo, rel) {
+            Err(AppError::InvalidArgument(m)) => {
+                assert_eq!(m, format!("Can't check {rel}: {why}."))
+            }
+            other => panic!("{rel}: {other:?}"),
+        }
+    }
+
+    /// Makes a file link, or answers false where Windows withholds the privilege.
+    fn file_link(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(target, link) {
+            // ERROR_PRIVILEGE_NOT_HELD
+            assert_eq!(e.raw_os_error(), Some(1314), "{e}");
+            eprintln!("skipped: no privilege to make a file link");
+            return false;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        true
+    }
+
+    /// Where a file link leads is never asked. The share's host is under `.invalid`, so
+    /// a check that did ask would answer in other words.
+    #[test]
+    fn committed_path_kind_says_link_wherever_a_file_link_leads() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().to_str().unwrap();
+        let native =
+            |target: &str| PathBuf::from(target.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::write(root.path().join("a.txt"), b"x").unwrap();
+        for (name, target) in [
+            ("in.txt", native("a.txt")),
+            ("me", native("me")),
+            ("dangling", native("gone.txt")),
+            ("climb", native("../b.txt")),
+            ("share", native("//gd-no-such-host.invalid/share/x.txt")),
+        ] {
+            if !file_link(&target, &root.path().join(name)) {
+                return;
+            }
+            assert_eq!(
+                committed_path_kind_at(repo, name).unwrap(),
+                "symlink",
+                "{name}"
+            );
+        }
+    }
+
+    /// The names the volume itself accepts for `.git` beside its own.
+    #[test]
+    fn committed_path_kind_refuses_the_git_folder_under_another_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().to_str().unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        std::fs::write(root.path().join(".git/config"), b"x").unwrap();
+        let mut spellings = vec![".GIT".to_string()];
+        #[cfg(windows)]
+        {
+            let read = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "for %I in (.git) do @echo %~snxI"])
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            spellings.push(String::from_utf8(read.stdout).unwrap().trim().to_string());
+        }
+        for name in spellings {
+            if name == ".git" || !root.path().join(&name).exists() {
+                eprintln!("skipped: this volume has no other name {name:?} for .git");
+                continue;
+            }
+            for rel in [name.clone(), format!("{name}/config")] {
+                assert_refused(repo, &rel, "it's inside the repository's .git folder");
+            }
+        }
+    }
+
+    #[test]
+    fn committed_path_kind_reads_a_repository_opened_through_a_link() {
+        let base = tempfile::tempdir().unwrap();
+        let real = base.path().join("real");
+        let given = base.path().join("given");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::write(real.join("sub/a.txt"), b"x").unwrap();
+        #[cfg(windows)]
+        crate::test_junction::make_junction(&given, &real);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &given).unwrap();
+        let read = |rel: &str| committed_path_kind_at(given.to_str().unwrap(), rel).unwrap();
+        assert_eq!(read("sub"), "dir");
+        assert_eq!(read("sub/a.txt"), "file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn committed_path_kind_refuses_what_is_neither_a_file_nor_a_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().to_str().unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(root.path().join("pipe"))
+            .status();
+        assert!(made.is_ok_and(|status| status.success()), "mkfifo");
+        std::os::unix::fs::symlink("pipe", root.path().join("to-pipe")).unwrap();
+        assert_refused(repo, "pipe", "it isn't a file or a folder");
+        assert_eq!(committed_path_kind_at(repo, "to-pipe").unwrap(), "symlink");
+    }
+
+    /// The repository folder itself is gone, as on an unplugged drive, or a file has
+    /// taken its place.
+    #[test]
+    fn committed_path_kind_errs_when_the_repository_does_not_answer() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("lost");
+        let read = || committed_path_kind_at(repo.to_str().unwrap(), "a.txt");
+        let got = read();
+        assert!(matches!(got, Err(AppError::Io(_))), "{got:?}");
+        std::fs::write(&repo, b"x").unwrap();
+        let got = read();
+        assert!(
+            matches!(&got, Err(AppError::InvalidArgument(m)) if m.starts_with("not a directory")),
+            "{got:?}"
+        );
     }
 
     #[test]

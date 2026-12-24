@@ -46,7 +46,7 @@ import { settingsKeys } from "@/lib/settings/queries";
 import { stubCanvas } from "./canvas-stub";
 
 // Cards on rows the real diff holds for an open editor act on the slot's live
-// state: Apply reads the branch checked out now, a held card shows the
+// state: Apply shows the hold its host hands it now, a held card shows the
 // thread's newest replies, and a thread resolved elsewhere keeps an open edit.
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
@@ -102,9 +102,8 @@ const thread = (
   diffHunk,
   comments,
 });
-const apply = (currentBranch: string): SuggestionApply => ({
-  headRefName: "feature",
-  currentBranch,
+const apply = (branchHold: string | null = null): SuggestionApply => ({
+  branchHold,
   onApply: vi.fn(async () => ({ staged: true, hadLocalChanges: false })),
 });
 const CHECK_OUT = "Check out feature to apply.";
@@ -230,13 +229,13 @@ describe("Apply on rows held for an open Reply", () => {
     ),
   ];
 
-  it("reads the branch checked out now, and keeps the Reply's text", async () => {
+  it("shows the hold its host hands it now, and keeps the Reply's text", async () => {
     const user = userEvent.setup();
     const view = mount({
       path: "a.ts",
       text: P1,
       threads,
-      apply: apply("feature"),
+      apply: apply(),
     });
     await waitFor(() => expect(applyButton()).toBeEnabled(), {
       timeout: 10_000,
@@ -253,7 +252,7 @@ describe("Apply on rows held for an open Reply", () => {
       path: "a.ts",
       text: P2,
       threads,
-      apply: apply("feature"),
+      apply: apply(),
     });
     await settle();
     expect(document.body.textContent).not.toContain("L3x");
@@ -262,7 +261,7 @@ describe("Apply on rows held for an open Reply", () => {
       path: "a.ts",
       text: P2,
       threads,
-      apply: apply("main"),
+      apply: apply(CHECK_OUT),
     });
     await waitFor(() =>
       expect(applyButton()).toHaveAccessibleDescription(CHECK_OUT),
@@ -280,7 +279,7 @@ describe("Apply on rows held for an open Reply", () => {
       path: "a.ts",
       text: P1,
       threads,
-      apply: apply("feature"),
+      apply: apply(),
     });
     await waitFor(() => expect(applyButton()).toBeEnabled(), {
       timeout: 10_000,
@@ -298,7 +297,7 @@ describe("Apply on rows held for an open Reply", () => {
       path: "a.ts",
       text: P1,
       threads: [threads[0], { ...threads[1], isOutdated: true }],
-      apply: apply("feature"),
+      apply: apply(),
     });
     await waitFor(() =>
       expect(applyButton()).toHaveAccessibleDescription(OUTDATED),
@@ -310,9 +309,9 @@ describe("Apply on rows held for an open Reply", () => {
     ).toHaveValue("kept reply");
   }, 30_000);
 
-  it("reads the branch checked out now under an older head's patch with no editor open", async () => {
+  it("shows the hold its host hands it now under an older head's patch with no editor open", async () => {
     const user = userEvent.setup();
-    const first = apply("feature");
+    const first = apply();
     const view = mount({ path: "a.ts", text: P1, threads, apply: first });
     await waitFor(() => expect(applyButton()).toBeEnabled(), {
       timeout: 10_000,
@@ -320,7 +319,7 @@ describe("Apply on rows held for an open Reply", () => {
     expect(applyButton()).not.toHaveAttribute("aria-disabled", "true");
     // The same pull request's older head serves as the placeholder, and
     // another branch is checked out meanwhile.
-    const moved = apply("main");
+    const moved = apply(CHECK_OUT);
     await view.update({
       path: "a.ts",
       text: P1,
@@ -357,7 +356,7 @@ describe("a thread resolved elsewhere while its comment edit is open", () => {
       path: "a.ts",
       text: P1,
       threads: [open],
-      apply: apply("feature"),
+      apply: apply(),
     });
     await waitFor(() => expect(header("T_E")).toBeTruthy(), {
       timeout: 10_000,
@@ -369,7 +368,7 @@ describe("a thread resolved elsewhere while its comment edit is open", () => {
         path: "a.ts",
         text,
         threads: [open],
-        apply: apply("feature"),
+        apply: apply(),
       });
       await settle();
       await waitFor(() => expect(document.body.textContent).toContain("L5"));
@@ -382,7 +381,7 @@ describe("a thread resolved elsewhere while its comment edit is open", () => {
       path: "a.ts",
       text,
       threads: [resolved],
-      apply: apply("feature"),
+      apply: apply(),
     });
     await settle();
     expect(within(card("T_E")).getByText("Resolved")).toBeTruthy();
@@ -485,12 +484,12 @@ describe("Apply on an arm held for an open composer", () => {
     thread("T_S", "link", 1, comments, "@@ -0,0 +1 @@\n+target-A");
   const first = [comment("C_S", "```suggestion\ntarget-Z\n```")];
 
-  it("reads the branch checked out now and shows a reply that lands while held", async () => {
+  it("shows the hold its host hands it now and a reply that lands while held", async () => {
     const view = mount({
       path: "link",
       text: TEXT_LINK,
       threads: [suggestion(first)],
-      apply: apply("feature"),
+      apply: apply(),
       lineWidget,
     });
     await waitFor(() => expect(applyButton()).toBeEnabled(), {
@@ -515,7 +514,7 @@ describe("Apply on an arm held for an open composer", () => {
       text: BINARY_TO_LINK,
       binary: true,
       threads: [suggestion(first)],
-      apply: apply("feature"),
+      apply: apply(),
       lineWidget,
     });
     await settle();
@@ -527,7 +526,7 @@ describe("Apply on an arm held for an open composer", () => {
       text: BINARY_TO_LINK,
       binary: true,
       threads: [suggestion([...first, comment("C_S2", "A late reply")])],
-      apply: apply("main"),
+      apply: apply(CHECK_OUT),
       lineWidget,
     });
     await waitFor(() =>
@@ -545,7 +544,7 @@ describe("Apply on an arm held for an open composer", () => {
       path: "link",
       text: TEXT_LINK,
       threads: [mine],
-      apply: apply("feature"),
+      apply: apply(),
     });
     await waitFor(() => expect(header("T_E")).toBeTruthy(), {
       timeout: 10_000,
@@ -557,7 +556,7 @@ describe("Apply on an arm held for an open composer", () => {
       text: BINARY_TO_LINK,
       binary: true,
       threads: [mine],
-      apply: apply("feature"),
+      apply: apply(),
     });
     await settle();
     expect(box.isConnected).toBe(true);
@@ -567,7 +566,7 @@ describe("Apply on an arm held for an open composer", () => {
       text: BINARY_TO_LINK,
       binary: true,
       threads: [{ ...mine, isResolved: true }],
-      apply: apply("feature"),
+      apply: apply(),
     });
     await settle();
     expect(within(card("T_E")).getByText("Resolved")).toBeTruthy();

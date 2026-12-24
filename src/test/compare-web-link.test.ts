@@ -56,8 +56,9 @@ const input = {
   present: true,
   provider: "github",
   remotes: answered(REMOTES),
-  forge: { provider: "github", lensGate: true },
+  forge: { provider: "github", lensGate: true, waits: null },
   current: "feat",
+  unborn: false,
   picked: local("main"),
   branches: answered([
     row("feat", "origin", "feat"),
@@ -237,6 +238,207 @@ describe("compareLinkState", () => {
     ],
   ])("holds on %s", (_name, over, reason) => {
     expect(state(over)).toEqual({ kind: "held", provider: "github", reason });
+  });
+
+  const rereading = <T>(data: T) => ({ ...answered(data), fetching: true });
+  const failedAfter = <T>(data: T) => ({ ...answered(data), failed: true });
+  const headOn = (remote: string) =>
+    withHead({ upstreamRemote: remote }).branches.data;
+
+  // Each "no" with the read it rests on, once re-read and once failed.
+  it.each([
+    [
+      "a remote that is gone",
+      (as: typeof rereading) => ({
+        picked: pick("away", "old", {
+          gone: "remote-gone",
+          remoteNames: as([]),
+        }),
+      }),
+      "Couldn't check the remotes.",
+    ],
+    [
+      "a pick deleted by its own fetch",
+      (as: typeof rereading) => ({
+        picked: pick("origin", "old", {
+          gone: "pruned",
+          remoteBranches: as([]),
+        }),
+      }),
+      "Couldn't check origin/old.",
+    ],
+    [
+      "a pick missing from the list",
+      (as: typeof rereading) => ({
+        picked: pick("origin", "old", {
+          gone: "missing",
+          remoteBranches: as([]),
+        }),
+      }),
+      "Couldn't check origin/old.",
+    ],
+    [
+      "two remotes",
+      (as: typeof rereading) => ({
+        picked: pick("mirror", "main"),
+        branches: as(input.branches.data),
+      }),
+      "Couldn't check feat.",
+    ],
+    [
+      "one branch on both sides",
+      (as: typeof rereading) => ({
+        picked: pick("origin", "feat"),
+        branches: as(input.branches.data),
+      }),
+      "Couldn't check feat.",
+    ],
+    [
+      "a remote with no page",
+      (as: typeof rereading) => ({
+        picked: pick("backup", "main"),
+        branches: as(headOn("backup")),
+      }),
+      "Couldn't check feat.",
+    ],
+  ])("%s waits for its own read", (_name, over, failed) => {
+    expect(state(over(rereading))).toMatchObject({
+      kind: "held",
+      reason: "Checking the remotes…",
+    });
+    expect(state(over(failedAfter))).toMatchObject({
+      kind: "held",
+      reason: failed,
+    });
+  });
+
+  it.each([
+    ["two remotes", { remote: "mirror", name: "main" }, {}],
+    ["one branch on both sides", { remote: "origin", name: "feat" }, {}],
+    [
+      "a remote with no page",
+      { remote: "backup", name: "main" },
+      withHead({ upstreamRemote: "backup" }),
+    ],
+    ["a deleted pick", { remote: "origin", name: "old", gone: "pruned" }, {}],
+    ["a missing pick", { remote: "origin", name: "old", gone: "missing" }, {}],
+  ] as const)(
+    "%s, for a remote pick, waits for the remote names too",
+    (_name, { remote, name, ...over }, rest) => {
+      const on = (remoteNames: LinkRead<unknown>) =>
+        state({
+          ...rest,
+          picked: pick(remote, name, { ...over, remoteNames }),
+        });
+      expect(on(rereading([]))).toMatchObject({
+        kind: "held",
+        reason: "Checking the remotes…",
+      });
+      expect(on(failedAfter([]))).toMatchObject({
+        kind: "held",
+        reason: "Couldn't check the remotes.",
+      });
+    },
+  );
+
+  const busyBranches = { branches: rereading(input.branches.data) };
+  it.each([
+    [
+      "the branches, over failed remote names",
+      {
+        picked: pick("mirror", "main", { remoteNames: failedAfter([]) }),
+        ...busyBranches,
+      },
+    ],
+    [
+      "the remote names, over failed branches",
+      {
+        picked: pick("mirror", "main", { remoteNames: rereading([]) }),
+        branches: failedAfter(input.branches.data),
+      },
+    ],
+    [
+      "a missing pick's list, over failed remote names",
+      {
+        picked: pick("origin", "old", {
+          gone: "missing",
+          remoteNames: failedAfter([]),
+          remoteBranches: rereading([]),
+        }),
+      },
+    ],
+    [
+      "the remote names, over a list that never loaded",
+      {
+        picked: pick("origin", "x", {
+          remoteNames: rereading([]),
+          remoteBranches: FAILED,
+        }),
+      },
+    ],
+    [
+      "the branches, over failed web remotes",
+      { remotes: FAILED, ...busyBranches },
+    ],
+  ])("a running read comes first: %s", (_name, over) => {
+    expect(state(over)).toMatchObject({ reason: "Checking the remotes…" });
+  });
+
+  it("a re-read of a list a no doesn't rest on never delays it", () => {
+    const busy = rereading([]);
+    expect(
+      state({
+        picked: pick("away", "old", {
+          gone: "remote-gone",
+          remoteBranches: busy,
+        }),
+        remotes: rereading(REMOTES),
+      }),
+    ).toMatchObject({ reason: "away is no longer a remote." });
+    expect(
+      state({
+        picked: pick("origin", "old", { gone: "missing" }),
+        branches: rereading(input.branches.data),
+        remotes: rereading(REMOTES),
+      }),
+    ).toMatchObject({
+      reason: "origin/old is no longer in your remote branches.",
+    });
+    expect(
+      state({
+        picked: pick("mirror", "main", { remoteBranches: busy }),
+        remotes: rereading(REMOTES),
+      }),
+    ).toMatchObject({
+      reason: "feat and mirror/main are on different remotes.",
+    });
+  });
+
+  it("stays live while every list is re-read", () => {
+    expect(
+      state({
+        picked: pick("origin", "main", {
+          remoteNames: rereading([]),
+          remoteBranches: rereading([]),
+        }),
+        branches: rereading(input.branches.data),
+        remotes: rereading(REMOTES),
+      }),
+    ).toEqual(live("origin", "github", "main", "feat"));
+  });
+
+  it("an unborn current branch isn't published", () => {
+    const branches = answered([row("main", "origin", "main")]);
+    expect(state({ branches, unborn: true })).toMatchObject({
+      reason: "feat isn't published yet.",
+    });
+    // Only the current branch is the status's to speak for.
+    expect(
+      state({
+        branches: answered([row("feat", "origin", "feat")]),
+        unborn: true,
+      }),
+    ).toMatchObject({ reason: "Couldn't check main." });
   });
 
   it("is absent where the repository has no page", () => {

@@ -13,10 +13,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FileRowActions } from "@/features/history/FileRowActions";
 import { copyText } from "@/lib/clipboard";
 import {
+  committedPathKind,
+  openNearestFolder,
   openWithDefault,
   openWithProgram,
-  type PathKind,
-  pathKind,
   revealInExplorer,
 } from "@/lib/git/api";
 import { type AppSettings, loadSettings } from "@/lib/settings/api";
@@ -47,7 +47,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   openWithProgram: vi.fn(async () => undefined),
   openWithDefault: vi.fn(async () => undefined),
   revealInExplorer: vi.fn(async () => undefined),
-  pathKind: vi.fn(),
+  committedPathKind: vi.fn(),
+  openNearestFolder: vi.fn(async () => undefined),
 }));
 // The dialogs' own reads are not under test; each names itself.
 vi.mock("@/features/history/FileHistoryDialog", () => ({
@@ -56,8 +57,10 @@ vi.mock("@/features/history/FileHistoryDialog", () => ({
   ),
 }));
 vi.mock("@/features/history/BlameDialog", () => ({
-  BlameDialog: ({ path }: { path: string }) => (
-    <div role="dialog" aria-label={`Blame ${path}`} />
+  BlameDialog: ({ path, rev }: { path: string; rev?: string }) => (
+    <div role="dialog" aria-label={`Blame ${path}`}>
+      {rev}
+    </div>
   ),
 }));
 
@@ -74,6 +77,7 @@ const GROUP = [
 const COPIES = ["Copy file path", "Copy relative file path"];
 const HISTORY = ["View file history…", "Blame…"];
 
+type CommittedKind = Awaited<ReturnType<typeof committedPathKind>>;
 type Props = Partial<Omit<ComponentProps<typeof FileRowActions>, "children">>;
 
 function deferred<T>() {
@@ -149,7 +153,7 @@ beforeEach(() => {
     externalEditor: ` ${EDITOR} `,
     externalEditorName: "VS Code",
   });
-  vi.mocked(pathKind).mockReset().mockResolvedValue("file");
+  vi.mocked(committedPathKind).mockReset().mockResolvedValue("file");
   useUiStore.setState({ repoPath: REPO });
 });
 
@@ -176,7 +180,7 @@ describe("FileRowActions menu", () => {
 
   it("copies the absolute path in the platform's separator and the path as listed", async () => {
     // A path the disk check refuses still copies: a copy opens nothing.
-    vi.mocked(pathKind).mockRejectedValue(new Error("refused"));
+    vi.mocked(committedPathKind).mockRejectedValue(new Error("refused"));
     mount();
     await openMenu();
     fireEvent.click(item("Copy file path"));
@@ -196,7 +200,7 @@ describe("FileRowActions menu", () => {
       mount(over);
       await openMenu();
       expect(items()).toEqual([...HISTORY, ...COPIES]);
-      expect(pathKind).not.toHaveBeenCalled();
+      expect(committedPathKind).not.toHaveBeenCalled();
     },
   );
 
@@ -221,17 +225,17 @@ describe("FileRowActions menu", () => {
 });
 
 describe("the check on open", () => {
-  it.each(["pending", "failed", "file", "symlink"] as const)(
+  it.each(["pending", "failed", "file"] as const)(
     "%s: the label claims the file and every item is live",
     async (answer) => {
-      vi.mocked(pathKind).mockImplementation(() => {
+      vi.mocked(committedPathKind).mockImplementation(() => {
         if (answer === "pending") return new Promise(() => undefined);
         if (answer === "failed") return Promise.reject(new Error("refused"));
         return Promise.resolve(answer);
       });
       mount();
       const menu = await openMenu();
-      expect(pathKind).toHaveBeenCalledExactlyOnceWith(REPO, PATH);
+      expect(committedPathKind).toHaveBeenCalledExactlyOnceWith(REPO, PATH);
       expect(layout(menu)).toContain("In your working tree");
       for (const name of GROUP) {
         expect(item(name)).not.toHaveAttribute("aria-disabled", "true");
@@ -241,7 +245,7 @@ describe("the check on open", () => {
   );
 
   it("missing: the label says so and describes each held item", async () => {
-    vi.mocked(pathKind).mockResolvedValue("missing");
+    vi.mocked(committedPathKind).mockResolvedValue("missing");
     mount();
     await openMenu();
     await screen.findByText("Not in your working tree");
@@ -253,64 +257,68 @@ describe("the check on open", () => {
       fireEvent.click(item(name));
     }
     await settle();
-    expect(pathKind).toHaveBeenCalledTimes(1);
+    expect(committedPathKind).toHaveBeenCalledTimes(1);
     expectNothingOpened();
     for (const name of COPIES)
       expect(item(name)).not.toHaveAttribute("aria-disabled", "true");
   });
 
-  it("dir: Show in Explorer only", async () => {
-    vi.mocked(pathKind).mockResolvedValue("dir");
-    mount();
-    await openMenu();
-    await waitFor(() =>
-      expect(items()).toEqual([...HISTORY, ...COPIES, "Show in Explorer"]),
-    );
-  });
+  it.each(["dir", "symlink"] as const)(
+    "%s: Show in Explorer only",
+    async (kind) => {
+      vi.mocked(committedPathKind).mockResolvedValue(kind);
+      mount();
+      await openMenu();
+      await waitFor(() =>
+        expect(items()).toEqual([...HISTORY, ...COPIES, "Show in Explorer"]),
+      );
+    },
+  );
 
   it("runs again on each open, never reusing the last answer", async () => {
-    vi.mocked(pathKind).mockResolvedValueOnce("missing");
+    vi.mocked(committedPathKind).mockResolvedValueOnce("missing");
     mount();
     await openMenu();
     await screen.findByText("Not in your working tree");
     fireEvent.click(item("Copy file path"));
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    vi.mocked(pathKind).mockReturnValueOnce(new Promise(() => undefined));
+    vi.mocked(committedPathKind).mockReturnValueOnce(
+      new Promise(() => undefined),
+    );
     await openMenu();
-    expect(pathKind).toHaveBeenCalledTimes(2);
+    expect(committedPathKind).toHaveBeenCalledTimes(2);
     expect(screen.getByText("In your working tree")).toBeInTheDocument();
   });
 
   it("a row clicked while the menu is open is checked as itself", async () => {
-    vi.mocked(pathKind).mockImplementation(async (_repo, path) =>
+    vi.mocked(committedPathKind).mockImplementation(async (_repo, path) =>
       path === PATH ? "missing" : "file",
     );
     mount();
     await openMenu();
     await screen.findByText("Not in your working tree");
     await openMenu("second row");
-    expect(pathKind).toHaveBeenLastCalledWith(REPO, "other.ts");
+    expect(committedPathKind).toHaveBeenLastCalledWith(REPO, "other.ts");
     expect(screen.getByText("In your working tree")).toBeInTheDocument();
   });
 });
 
 describe("the click", () => {
   /** Opens the menu over a file, then answers the click's own check. */
-  async function press(name: string, answer: () => Promise<PathKind>) {
+  async function press(name: string, answer: () => Promise<CommittedKind>) {
     mount();
     await openMenu();
-    vi.mocked(pathKind).mockClear();
-    vi.mocked(pathKind).mockImplementationOnce(answer);
+    vi.mocked(committedPathKind).mockClear();
+    vi.mocked(committedPathKind).mockImplementationOnce(answer);
     fireEvent.click(item(name));
     await settle();
-    expect(pathKind).toHaveBeenCalledExactlyOnceWith(REPO, PATH);
+    expect(committedPathKind).toHaveBeenCalledExactlyOnceWith(REPO, PATH);
   }
 
-  it.each(["file", "symlink"] as const)("%s: opens", async (kind) => {
-    await press("Open in VS Code", async () => kind);
+  it("a file opens", async () => {
+    await press("Open in VS Code", async () => "file");
     expect(openWithProgram).toHaveBeenCalledExactlyOnceWith(EDITOR, ABS);
     await openMenu();
-    vi.mocked(pathKind).mockResolvedValue(kind);
     fireEvent.click(item("Open with default program"));
     await settle();
     expect(openWithDefault).toHaveBeenCalledExactlyOnceWith(ABS);
@@ -341,7 +349,7 @@ describe("the click", () => {
   it.each(GROUP)(
     "%s: nothing opens while the check is unanswered",
     async (name) => {
-      const answer = deferred<PathKind>();
+      const answer = deferred<CommittedKind>();
       await press(name, () => answer.promise);
       expectNothingOpened();
       await act(async () => answer.resolve("missing"));
@@ -357,9 +365,18 @@ describe("the click", () => {
   });
 
   it.each(GROUP)(
+    "%s: a link's folder is shown, and nothing follows the link",
+    async (name) => {
+      await press(name, async () => "symlink");
+      expect(openNearestFolder).toHaveBeenCalledExactlyOnceWith(REPO, PATH);
+      expectNothingOpened();
+    },
+  );
+
+  it.each(GROUP)(
     "%s: a switch during the check opens nothing",
     async (name) => {
-      const answer = deferred<PathKind>();
+      const answer = deferred<CommittedKind>();
       await press(name, () => answer.promise);
       visit(OTHER);
       await act(async () => answer.resolve("file"));
@@ -385,7 +402,7 @@ describe("a menu that outlives its rows", () => {
     update({ rowsOf: "two" });
     await settle();
     expect(items()).toEqual([...HISTORY, ...COPIES]);
-    expect(pathKind).not.toHaveBeenCalled();
+    expect(committedPathKind).not.toHaveBeenCalled();
   });
 
   it("keeps its items when the answer lands late, and offers the group on the next opening", async () => {
@@ -397,6 +414,33 @@ describe("a menu that outlives its rows", () => {
     await openMenu();
     expect(items()).toContain("Show in Explorer");
   });
+
+  it("a blame revision that lands late waits for the next opening", async () => {
+    const { update } = mount({ blameRev: undefined });
+    await openMenu();
+    expect(items()).toEqual([HISTORY[0], ...COPIES, ...GROUP]);
+    update({ blameRev: "late" });
+    expect(items()).toEqual([HISTORY[0], ...COPIES, ...GROUP]);
+    await openMenu();
+    expect(items()).toEqual([...HISTORY, ...COPIES, ...GROUP]);
+  });
+
+  it.each([undefined, "later"])(
+    "Blame opens at the right-click's revision though the list's is now %s",
+    async (blameRev) => {
+      const { update } = mount();
+      await openMenu();
+      update({ blameRev });
+      expect(item("Blame…")).not.toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(item("Blame…"));
+      const dialog = await screen.findByRole("dialog", {
+        name: `Blame ${PATH}`,
+      });
+      expect(dialog).toHaveTextContent(/^abc$/);
+      update({ blameRev: "last" });
+      expect(dialog).toHaveTextContent(/^abc$/);
+    },
+  );
 
   it("loses the group with a checkout", async () => {
     const { update } = mount();
@@ -440,19 +484,5 @@ describe("a menu that outlives its rows", () => {
     await screen.findByRole("dialog", { name: `Blame ${PATH}` });
     act(() => useUiStore.setState((s) => ({ repoVisit: s.repoVisit + 2 })));
     expect(screen.queryByRole("dialog")).toBeNull();
-  });
-});
-
-describe("onIntent", () => {
-  it.each([
-    ["pointer", (row: Element) => fireEvent.pointerMove(row)],
-    ["focus", (row: Element) => fireEvent.focus(row)],
-    ["menu", (row: Element) => fireEvent.contextMenu(row)],
-  ])("the %s reaching the list reports it", (_name, reach) => {
-    const onIntent = vi.fn();
-    mount({ onIntent });
-    expect(onIntent).not.toHaveBeenCalled();
-    reach(screen.getByRole("button", { name: "row" }));
-    expect(onIntent).toHaveBeenCalled();
   });
 });

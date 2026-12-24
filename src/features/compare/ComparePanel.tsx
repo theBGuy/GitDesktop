@@ -641,6 +641,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
     remotes: linkRead(webRemotes),
     branches: linkRead(branches),
     current: currentName ?? "",
+    unborn: status.data?.branch?.oid === null,
     picked,
   });
   function openComparePage() {
@@ -1363,7 +1364,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
             </ScrollArea>
           )}
         </ContextMenuTrigger>
-        <ContextMenuContent className="min-w-60">
+        <ContextMenuContent className="max-w-(--available-width) min-w-60">
           {menuTarget && (
             <CommitContextMenuItems
               repoPath={repoPath}

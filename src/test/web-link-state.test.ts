@@ -33,9 +33,11 @@ const UPSTREAM_GH = remote("upstream", null, true);
 /** An `upstream` on another host than origin: the backend refuses the lookup. */
 const UPSTREAM_CROSS_HOST = remote("upstream", null);
 
-const GITHUB: ForgeFacts = { provider: "github", lensGate: true };
-const GITHUB_NO_GATE: ForgeFacts = { provider: "github", lensGate: false };
-const NO_HOST: ForgeFacts = { provider: null, lensGate: false };
+const forgeOf = (provider: "github" | null, lensGate: boolean) =>
+  ({ provider, lensGate, waits: null }) satisfies ForgeFacts;
+const GITHUB = forgeOf("github", true);
+const GITHUB_NO_GATE = forgeOf("github", false);
+const NO_HOST = forgeOf(null, false);
 
 describe("linkProvider", () => {
   it.each([
@@ -61,7 +63,7 @@ describe("commitLinkState", () => {
     holders: answered(["origin"]),
     remotes: answered([ORIGIN, MIRROR, BARE]),
     forge: GITHUB,
-    upstreamRemote: null,
+    upstreamRemote: answered(null),
   } satisfies Parameters<typeof commitLinkState>[0];
   const state = (over: Partial<Parameters<typeof commitLinkState>[0]>) =>
     commitLinkState({ ...base, ...over });
@@ -99,9 +101,14 @@ describe("commitLinkState", () => {
       "check-failed",
     ],
     [
-      "no remote holds it and the remotes read is pending",
+      "no remote holds it, whatever the remotes read does",
       { holders: answered([]), remotes: PENDING },
-      "checking",
+      "not-on-remotes",
+    ],
+    [
+      "no remote holds it, over a failed remotes read",
+      { holders: answered([]), remotes: FAILED },
+      "not-on-remotes",
     ],
   ] as const)("%s", (_name, over, hold) => {
     expect(state(over)).toEqual(held(hold));
@@ -126,9 +133,36 @@ describe("commitLinkState", () => {
     expect(
       state({
         holders: answered(["backup", "mirror", "origin"]),
-        upstreamRemote,
+        upstreamRemote: answered(upstreamRemote),
       }),
     ).toEqual(want);
+  });
+
+  it.each([
+    ["one holder never waits for the status", ["origin"], PENDING, "origin"],
+    ["one holder opens over a failed status", ["origin"], FAILED, "origin"],
+    [
+      "several wait for one that is unread",
+      ["mirror", "origin"],
+      PENDING,
+      null,
+    ],
+    [
+      "several rank none over a failed one",
+      ["mirror", "origin"],
+      FAILED,
+      "origin",
+    ],
+    [
+      "an answered status decides through its re-read",
+      ["mirror", "origin"],
+      { ...answered("mirror"), fetching: true },
+      "mirror",
+    ],
+  ])("the head's upstream: %s", (_name, holders, upstreamRemote, opens) => {
+    expect(state({ holders: answered(holders), upstreamRemote })).toMatchObject(
+      opens === null ? { hold: "checking" } : { kind: "live", remote: opens },
+    );
   });
 
   it("falls to the first other holder with a page", () => {
@@ -138,8 +172,127 @@ describe("commitLinkState", () => {
   });
 
   it("names the first holder when none has a page", () => {
-    expect(state({ holders: answered(["backup"]) })).toEqual(
-      held("no-web-page", "backup"),
+    const remotes = answered([BARE, remote("attic", null)]);
+    for (const names of [
+      ["backup", "attic"],
+      ["attic", "backup"],
+    ])
+      expect(state({ holders: answered(names), remotes })).toEqual(
+        held("no-web-page", names[0]),
+      );
+  });
+
+  it("stays on origin past a remote with no page through the list's re-reads", () => {
+    const over = {
+      holders: answered(["backup", "origin"]),
+      upstreamRemote: answered("backup"),
+    };
+    const list = base.remotes;
+    for (const remotes of [
+      list,
+      { ...list, fetching: true },
+      { ...list, failed: true },
+      { ...list, failed: true, fetching: true },
+      list,
+    ])
+      expect(state({ ...over, remotes })).toEqual(live("origin", "github"));
+  });
+
+  it("stays on origin past an upstream gh can't open while the forge is re-read", () => {
+    const over = {
+      holders: answered(["origin", "upstream"]),
+      upstreamRemote: answered("upstream"),
+      remotes: answered([ORIGIN, UPSTREAM_GH]),
+    };
+    for (const waits of [null, "checking", "check-failed"] as const)
+      expect(state({ ...over, forge: { ...GITHUB_NO_GATE, waits } })).toEqual(
+        live("origin", "github"),
+      );
+  });
+
+  it("an earlier holder the cached answers can't speak for holds the item", () => {
+    const over = {
+      holders: answered(["mirror", "origin"]),
+      upstreamRemote: answered("mirror"),
+    };
+    const unlisted = answered([ORIGIN]);
+    expect(state({ ...over, remotes: unlisted })).toEqual(
+      live("origin", "github"),
+    );
+    expect(
+      state({ ...over, remotes: { ...unlisted, fetching: true } }),
+    ).toEqual(held("checking"));
+    expect(state({ ...over, remotes: { ...unlisted, failed: true } })).toEqual(
+      held("check-failed"),
+    );
+    const lookup = {
+      holders: answered(["origin", "upstream"]),
+      upstreamRemote: answered("upstream"),
+      remotes: answered([ORIGIN, UPSTREAM_GH]),
+    };
+    expect(state({ ...lookup, forge: "pending" })).toEqual(held("checking"));
+    expect(state({ ...lookup, forge: "failed" })).toEqual(held("check-failed"));
+  });
+
+  it("a no that needed the forge status waits for it, and no other answer does", () => {
+    const busy = { ...GITHUB_NO_GATE, waits: "checking" } as const;
+    const stale = { ...GITHUB_NO_GATE, waits: "check-failed" } as const;
+    const upstream = {
+      holders: answered(["upstream"]),
+      remotes: answered([ORIGIN_GH, UPSTREAM_GH]),
+    };
+    expect(state({ ...upstream, forge: busy })).toEqual(held("checking"));
+    expect(state({ ...upstream, forge: stale })).toEqual(held("check-failed"));
+    for (const forge of [busy, stale]) {
+      // A cached yes, a provider the URL names, and a remote gh is never asked for.
+      expect(state({ remotes: upstream.remotes, forge })).toEqual(
+        live("origin", "github"),
+      );
+      expect(state({ holders: answered(["mirror"]), forge })).toEqual(
+        live("mirror", "gitlab"),
+      );
+      expect(state({ holders: answered(["backup"]), forge })).toEqual(
+        held("no-web-page", "backup"),
+      );
+    }
+  });
+
+  it("one read still going outranks one that failed", () => {
+    expect(
+      state({
+        holders: { ...answered(["backup"]), failed: true },
+        remotes: { ...base.remotes, fetching: true },
+      }),
+    ).toEqual(held("checking"));
+  });
+
+  it("a running read outranks an earlier holder's failed check", () => {
+    const over = {
+      holders: answered(["upstream", "mirror"]),
+      remotes: answered([UPSTREAM_GH, MIRROR]),
+      upstreamRemote: answered("upstream"),
+      forge: "failed",
+    } as const;
+    expect(state(over)).toEqual(held("check-failed"));
+    for (const running of [
+      { holders: { ...over.holders, fetching: true } },
+      { remotes: { ...over.remotes, fetching: true } },
+    ])
+      expect(state({ ...over, ...running })).toEqual(held("checking"));
+    // The same with no remotes list at all.
+    expect(state({ remotes: FAILED })).toEqual(held("check-failed"));
+    expect(
+      state({ remotes: FAILED, holders: { ...base.holders, fetching: true } }),
+    ).toEqual(held("checking"));
+  });
+
+  it("claims no page only from a finished holders read", () => {
+    const holders = answered(["backup"]);
+    expect(state({ holders: { ...holders, fetching: true } })).toEqual(
+      held("checking"),
+    );
+    expect(state({ holders: { ...holders, failed: true } })).toEqual(
+      held("check-failed"),
     );
   });
 
@@ -205,6 +358,7 @@ describe("branchLinkState", () => {
         ...over,
       },
       list: answered([]),
+      unborn: false,
     }) as const;
   const live = (name: string, provider: string, branch: string) => ({
     kind: "live",
@@ -257,6 +411,7 @@ describe("branchLinkState", () => {
     ["gone upstream", { upstreamGone: true }],
     ["a local upstream", { upstreamRemote: "." }],
     ["a tracking read that failed", { upstreamRemote: null }],
+    ["a remote with no page", { upstreamRemote: "backup" }],
   ])("%s waits for the branch list's own answer", (_name, over) => {
     const state = (list: LinkRead<unknown>) =>
       branchLinkState({ ...input, row: { ...local(over), list } });
@@ -268,6 +423,31 @@ describe("branchLinkState", () => {
     });
   });
 
+  it("a no that needed the forge status waits for it", () => {
+    const row = local({ upstreamRemote: "upstream" });
+    const remotes = answered([ORIGIN, UPSTREAM_GH]);
+    const hold = (waits: "checking" | "check-failed" | null) =>
+      branchLinkState({
+        ...input,
+        remotes,
+        row,
+        forge: { ...GITHUB_NO_GATE, waits },
+      });
+    expect(hold(null)).toMatchObject({ hold: "no-web-page" });
+    expect(hold("checking")).toMatchObject({ hold: "checking" });
+    expect(hold("check-failed")).toMatchObject({ hold: "check-failed" });
+  });
+
+  it("a running read outranks a failed forge status", () => {
+    const on = (remotes: LinkRead<WebRemote[]>) =>
+      branchLinkState({ ...input, remotes, forge: "failed", row: local() });
+    const remotes = answered([ORIGIN_GH]);
+    expect(on(remotes)).toMatchObject({ hold: "check-failed" });
+    expect(on({ ...remotes, fetching: true })).toMatchObject({
+      hold: "checking",
+    });
+  });
+
   it("a branch the list doesn't hold says it couldn't check", () => {
     const row = { ...local(), branch: undefined };
     expect(branchLinkState({ ...input, row })).toMatchObject({
@@ -276,6 +456,25 @@ describe("branchLinkState", () => {
     expect(
       branchLinkState({ ...input, row: { ...row, list: PENDING } }),
     ).toMatchObject({ hold: "checking" });
+  });
+
+  it("an unborn branch, which no list holds, isn't published", () => {
+    const row = { ...local(), branch: undefined, unborn: true };
+    const hold = (list: LinkRead<unknown>) =>
+      branchLinkState({ ...input, row: { ...row, list } });
+    expect(hold(answered([]))).toMatchObject({ hold: "not-published" });
+    expect(hold({ ...answered([]), fetching: true })).toMatchObject({
+      hold: "checking",
+    });
+    expect(hold(FAILED)).toMatchObject({ hold: "check-failed" });
+  });
+
+  it("a live row stays live through a re-read of either list", () => {
+    const again = { ...input.remotes, fetching: true };
+    const row = { ...local(), list: { ...answered([]), fetching: true } };
+    expect(branchLinkState({ ...input, remotes: again, row })).toEqual(
+      live("origin", "github", "feature/x"),
+    );
   });
 
   it("a remote-only row opens its own remote", () => {

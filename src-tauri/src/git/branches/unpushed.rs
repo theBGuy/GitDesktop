@@ -22,8 +22,10 @@ pub async fn commit_on_remote(repo_path: String, sha: String) -> AppResult<bool>
 }
 
 /// The configured remotes whose remote-tracking refs reach the commit, sorted by name,
-/// each once. A tracking ref of an unconfigured remote is left out, so an empty answer
-/// means no configured remote holds the commit; any failed run is an Err.
+/// each once; a tracking ref of an unconfigured remote is left out. An empty answer
+/// means none reaches it as far as local history goes (a shallow clone's ends early).
+/// Any failed run is an Err, while a remote whose tip object is missing is reported
+/// only when no other holds the commit.
 #[tauri::command]
 pub async fn commit_remotes(repo_path: String, sha: String) -> AppResult<Vec<String>> {
     crate::git::history::validate_hash(&sha)?;
@@ -414,6 +416,26 @@ mod tests {
         )
         .await;
         assert!(super::commit_remotes(repo, head).await.unwrap().is_empty());
+    }
+
+    /// A key without a value stops `git remote` and leaves `for-each-ref` working, so
+    /// the refs alone would name a holder.
+    #[tokio::test]
+    async fn commit_remotes_errs_when_only_the_remotes_cannot_be_read() {
+        let (_guard, base, repo, head) = repo_with_remotes("remotes-config", &["origin"]).await;
+        run(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]).await;
+        let config = base.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[remote \"x\"]\n\turl\n");
+        std::fs::write(&config, text).unwrap();
+        assert!(super::commit_on_remote(repo.clone(), head.clone())
+            .await
+            .unwrap());
+        let result = super::commit_remotes(repo, head).await;
+        assert!(
+            matches!(result, Err(AppError::Git { code: 128, .. })),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]

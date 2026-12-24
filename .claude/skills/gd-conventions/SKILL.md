@@ -1758,24 +1758,43 @@ one grep away on the named symbol. Grows via Conventions-sync.
   one case-insensitive slug compare; a new projects surface imports it rather
   than comparing slugs inline.
 - **View on links** — whether a View on item for the open repository shows,
-  and which provider it names, is `useViewOnHost`
-  (`src/features/repository/view-on-host.tsx`), the one presence and label rule
-  (it never fetches the forge status): a panel calls it once and passes the
-  object down. The item is `ViewOnHostItem` over a `LinkState` from the pure
-  functions in `web-link-state.ts` (`commitLinkState`, `branchLinkState`;
-  Compare's `compareLinkState` builds on them). A negative there ("not on
-  your remotes", "no web page") needs a finished read: one still running, a
-  re-read included, says checking, and one that failed says it couldn't check, on
-  the Rust side too (`url_if_set` in forge/web_links.rs: only git's own answer
-  means a remote has no URL).
-- **Diff file menus** — a file list over a diff that isn't the working tree's
+  and which provider a HELD one names, is `useViewOnHost`
+  (`src/features/repository/view-on-host.tsx`; it never fetches the forge
+  status); a live one names the provider of the remote it opens. A panel calls
+  it once and passes the object down. The item is `ViewOnHostItem`, rendered
+  inside the menu's content (its mount decides whether it shows, so an open menu
+  gains it only when another row is right-clicked), over a `LinkState` from the
+  pure functions in `web-link-state.ts` (`commitLinkState`, `branchLinkState`;
+  Compare's `compareLinkState` builds on them). Every negative there ("not on
+  your remotes", "no web page", "on different remotes") needs a finished run of
+  every read it rests on, the forge status included where a remote needed it
+  (`ForgeFacts.waits`): one still running, a re-read included, says checking, and
+  one that failed says it couldn't check, a running one first (`firstWait`). A
+  live item stays live, unless a holder that ranks first turns up and isn't
+  checked yet. A re-read of a list a negative doesn't rest on never delays it
+  (one that never loaded can), and a holder known to have no page never holds a
+  link a later one opens.
+  The Rust side holds the same line (`url_if_set` in forge/web_links.rs: a remote
+  has no URL only when git exits 2, no such remote, or prints the remote's own
+  name; any other failure is an Err).
+- **Diff file menus** — a commit's, a comparison's or a pull request's file list
   wraps its rows in `FileRowActions`
   (`src/features/history/FileRowActions.tsx`). Its **In your working tree**
   group shows only with both props: `workingTree`, true only while the diff
-  belongs to the branch checked out here, and `rowsOf`, the name of the diff
-  the rows list, undefined while they are still another's (a placeholder). The
-  path comes from someone's commit, so every click checks it on disk again and
-  a failed check opens nothing (`runOpenWorkingFile` with `"refuse"`).
+  belongs to the branch checked out here (for a pull request `prIsCheckedOut` in
+  `src/lib/git/checkout-route.ts`, never a bare name compare: the user's own
+  branch can share a fork head's name), and `rowsOf`, the name of the diff
+  the rows list, undefined while they are still another's (a placeholder). A
+  commit and a comparison leave `blameRev` undefined then too; a pull request
+  always passes it, since its rows and head come from one read. The path comes
+  from someone's commit, so every click checks it on disk again with
+  `committed_path_kind` (fsops.rs; it follows no link, and errs for a place
+  reached through a linked folder), and a failed check opens nothing: both
+  routes, `runOpenWorkingFile` with `"refuse"` and `revealWorkingPath`, go
+  through it. For a folder, such as a submodule, or a link, the group has only
+  **Show in Explorer**; a link's opens the folder it is in (`openNearestFolder`),
+  since `revealInExplorer` follows links.
+  The Changes list keeps `path_kind`, whose failure still opens.
 - **App-level announcements** — a status a screen reader must hear after the
   view that raised it unmounts (a landing that switches repository) goes
   through `announceApp` (`src/lib/app-announce.ts`), read by the one

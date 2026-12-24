@@ -640,7 +640,12 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
     "view-branch-on-forge",
     () => {
       if (branchName)
-        void openBranchPage(queryClient, repoPath, branchName, viewOnHost);
+        void openBranchPage(
+          queryClient,
+          repoPath,
+          { name: branchName, unborn: headOid === null },
+          viewOnHost,
+        );
     },
     canViewOnHost && Boolean(branchName),
   );

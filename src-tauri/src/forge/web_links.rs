@@ -11,7 +11,7 @@ use crate::forge::{
 };
 use crate::git::branches::validate_branch_name;
 use crate::git::history::validate_hash;
-use crate::git::remote::{git_remote_url, git_remotes};
+use crate::git::remote::{git_remote_url, git_remotes, invalidate_remote_url_cache};
 
 /// One configured remote, as the link surfaces need it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -22,8 +22,9 @@ pub struct WebRemote {
     /// its URL alone AND `web_repo_url` builds its address; `None` otherwise.
     pub provider: Option<&'static str>,
     /// `provider` is `None` and `gh` may be asked for this remote's address on a click:
-    /// `origin`, or an `upstream` on origin's own host. `gh` always runs against
-    /// ORIGIN's host, so any other remote would open another repository's page.
+    /// `origin`, or an `upstream` on origin's own host. `gh` is only ever pinned to
+    /// ORIGIN's host, and only with a stored login there, so any other remote could open
+    /// another repository's page.
     pub lookup: bool,
 }
 
@@ -128,19 +129,26 @@ fn validate_target(target: &WebLinkTarget) -> AppResult<()> {
 /// Git processes the remotes listing runs at once.
 const REMOTE_URL_CONCURRENCY: usize = 8;
 
-/// A remote's URL read, with git's own refusal as "it has none". Every other failure
-/// stays an error: a read that never finished must not read as a remote without a page.
-fn url_if_set(read: AppResult<String>) -> AppResult<Option<String>> {
+/// `name`'s URL read, with git's two ways to say "it has none" (git 2.51.1): exit 2
+/// for a name that isn't a remote, and the remote's own name for one without a URL.
+/// Every other failure stays an error, exit 128 (a broken config) included: a read that
+/// never answered must not pass for a remote without a page.
+fn url_if_set(name: &str, read: AppResult<String>) -> AppResult<Option<String>> {
     match read {
-        Ok(url) => Ok(Some(url)),
-        Err(AppError::Git { .. }) => Ok(None),
+        Ok(url) => Ok(Some(url).filter(|url| url != name)),
+        Err(AppError::Git { code: 2, .. }) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
+/// The lens `gh` is asked under for a looked-up remote: none for `origin`.
+fn lookup_lens(remote: &str) -> Option<String> {
+    (remote == "upstream").then(|| remote.to_string())
+}
+
 /// Every configured remote with what its link would need, in `git remote`'s order. Reads
-/// local state only: no `gh` or `glab` process and no network. A remote git names no URL
-/// for is listed with no provider and no lookup.
+/// local state only: no `gh` or `glab` process and no network. A remote without a URL,
+/// `origin` included, is listed with no provider and no lookup.
 #[tauri::command]
 pub async fn forge_web_remotes(repo_path: String) -> AppResult<Vec<WebRemote>> {
     let names = git_remotes(repo_path.clone()).await?;
@@ -150,7 +158,7 @@ pub async fn forge_web_remotes(repo_path: String) -> AppResult<Vec<WebRemote>> {
             .iter()
             .map(|name| git_remote_url(repo_path.clone(), name.clone()));
         for (name, read) in batch.iter().zip(futures_join_all(reads).await) {
-            if let Some(url) = url_if_set(read)? {
+            if let Some(url) = url_if_set(name, read)? {
                 urls.insert(name.clone(), url);
             }
         }
@@ -176,7 +184,8 @@ pub async fn forge_web_remotes(repo_path: String) -> AppResult<Vec<WebRemote>> {
 
 /// The browser address of `target` on `remote`. The target is refused before any spawn,
 /// and whether `gh` may name the address is decided again here, never taken from the
-/// caller.
+/// caller. Every URL is read past the cache, so one just changed in a terminal never
+/// opens the old page.
 #[tauri::command]
 pub async fn forge_web_link(
     repo_path: String,
@@ -184,28 +193,30 @@ pub async fn forge_web_link(
     target: WebLinkTarget,
 ) -> AppResult<String> {
     validate_target(&target)?;
-    let url = git_remote_url(repo_path.clone(), remote.clone()).await?;
+    let no_page =
+        || AppError::InvalidArgument(format!("{remote} has no web page GitDesktop can open"));
+    invalidate_remote_url_cache(&repo_path, &remote);
+    let read = git_remote_url(repo_path.clone(), remote.clone()).await;
+    let url = url_if_set(&remote, read)?.ok_or_else(no_page)?;
     let glab_hosts = if needs_glab_hosts(&url) {
         glab::known_hosts().await
     } else {
         Vec::new()
     };
     let origin_host = if remote == "upstream" {
-        url_if_set(git_remote_url(repo_path.clone(), "origin".to_string()).await)?
-            .and_then(|url| remote_host(&url))
+        invalidate_remote_url_cache(&repo_path, "origin");
+        let read = git_remote_url(repo_path.clone(), "origin".to_string()).await;
+        url_if_set("origin", read)?.and_then(|url| remote_host(&url))
     } else {
         None
     };
-    let no_page =
-        || AppError::InvalidArgument(format!("{remote} has no web page GitDesktop can open"));
     let resolved = web_remote(&remote, &url, origin_host.as_deref(), &glab_hosts);
     let provider = match resolved.provider {
         Some("github") => Provider::GitHub,
         Some("gitlab") => Provider::GitLab,
         Some("bitbucket") => Provider::Bitbucket,
         _ if resolved.lookup => {
-            let lens = (remote == "upstream").then(|| remote.clone());
-            let base = crate::forge::github::repo_url(&repo_path, lens).await?;
+            let base = crate::forge::github::repo_url(&repo_path, lookup_lens(&remote)).await?;
             return Ok(web_link(Provider::GitHub, &base, &target));
         }
         _ => return Err(no_page()),
@@ -479,7 +490,8 @@ mod tests {
         assert!(!look("Upstream", ghe, Some("ghe.acme.com")));
     }
 
-    /// A repository with these remotes. No test host is one glab could be signed in to.
+    /// A repository with these remotes. The only test hosts that reach glab's host list
+    /// are under `.invalid`, where glab can't be signed in.
     async fn repo_with(remotes: &[(&str, &str)]) -> (tempfile::TempDir, String) {
         let dir = tempfile::Builder::new()
             .prefix("gd-web-links-")
@@ -558,17 +570,59 @@ mod tests {
         assert!(link("absent", commit()).await.is_err());
     }
 
-    /// A remote with no URL still gets its row, in `git remote`'s order.
+    /// Each URL is cached right before it changes. The last row's host is one only `gh`
+    /// could address, so its refusal shows that origin's was read again too.
     #[tokio::test]
-    async fn forge_web_remotes_lists_a_remote_without_a_url() {
+    async fn forge_web_link_reads_a_url_changed_a_moment_ago() {
+        let (_dir, repo) = repo_with(&[
+            ("origin", "https://git.example.invalid/me/r.git"),
+            ("upstream", "https://github.com/them/r.git"),
+        ])
+        .await;
+        let set_url = async |name: &str, url: &str| {
+            let argv = ["remote", "set-url", name, url];
+            run_git(Some(&repo), &argv, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+        };
+        let link = || forge_web_link(repo.clone(), "upstream".into(), branch("main"));
+        assert_eq!(link().await.unwrap(), "https://github.com/them/r/tree/main");
+        set_url("upstream", "https://gitlab.com/moved/r.git").await;
+        assert_eq!(
+            link().await.unwrap(),
+            "https://gitlab.com/moved/r/-/tree/main"
+        );
+        set_url("upstream", "https://git.example.invalid/them/r.git").await;
+        forge_web_remotes(repo.clone()).await.unwrap();
+        set_url("origin", "https://github.com/me/r.git").await;
+        match link().await {
+            Err(AppError::InvalidArgument(m)) => {
+                assert_eq!(m, "upstream has no web page GitDesktop can open")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A remote with no URL still gets its row, in `git remote`'s order, and an
+    /// `origin` without one is never handed to `gh`.
+    #[tokio::test]
+    async fn a_remote_without_a_url_is_listed_and_has_no_page() {
         let (_dir, repo) = repo_with(&[("zed", "https://bitbucket.org/ws/r.git")]).await;
-        run_git(
-            Some(&repo),
-            &["config", "remote.bare.prune", "true"],
-            TEST_GIT_HANG_GUARD,
-        )
-        .await
-        .unwrap();
+        for name in ["bare", "origin"] {
+            run_git(
+                Some(&repo),
+                &["config", &format!("remote.{name}.prune"), "true"],
+                TEST_GIT_HANG_GUARD,
+            )
+            .await
+            .unwrap();
+        }
+        let got = forge_web_link(repo.clone(), "origin".into(), commit()).await;
+        assert!(
+            matches!(&got, Err(AppError::InvalidArgument(m))
+                if m == "origin has no web page GitDesktop can open"),
+            "{got:?}"
+        );
         let listed = forge_web_remotes(repo).await.unwrap();
         let rows: Vec<_> = listed
             .iter()
@@ -576,25 +630,39 @@ mod tests {
             .collect();
         assert_eq!(
             rows,
-            [("bare", None, false), ("zed", Some("bitbucket"), false)]
+            [
+                ("bare", None, false),
+                ("origin", None, false),
+                ("zed", Some("bitbucket"), false)
+            ]
         );
     }
 
     #[test]
     fn only_gits_own_answer_means_no_url() {
-        let git = AppError::Git {
-            code: 2,
-            stderr: "error: No such remote 'bare'".into(),
+        let git = |code, stderr: &str| AppError::Git {
+            code,
+            stderr: stderr.into(),
         };
-        assert_eq!(url_if_set(Ok("u".into())).unwrap().as_deref(), Some("u"));
-        assert_eq!(url_if_set(Err(git)).unwrap(), None);
+        let read = |answer: AppResult<String>| url_if_set("bare", answer);
+        assert_eq!(read(Ok("u".into())).unwrap().as_deref(), Some("u"));
+        assert_eq!(read(Ok("bare".into())).unwrap(), None);
+        let none = read(Err(git(2, "error: No such remote 'bare'")));
+        assert_eq!(none.unwrap(), None);
         for failed in [
+            git(128, "fatal: bad config line 9 in file .git/config"),
             AppError::Timeout(30),
             AppError::GitNotFound,
             AppError::Io(std::io::Error::other("spawn")),
         ] {
-            assert!(url_if_set(Err(failed)).is_err());
+            assert!(read(Err(failed)).is_err());
         }
+    }
+
+    #[test]
+    fn only_upstream_is_looked_up_under_a_lens() {
+        assert_eq!(lookup_lens("origin"), None);
+        assert_eq!(lookup_lens("upstream").as_deref(), Some("upstream"));
     }
 
     /// More remotes than one batch pins the order across batches. The read of a name git

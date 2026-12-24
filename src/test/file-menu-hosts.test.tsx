@@ -21,6 +21,7 @@ import {
   gitMergeBase,
   gitStatus,
 } from "@/lib/git/api";
+import { commitInHistoryOptions } from "@/lib/git/queries";
 import type { DiffStatEntry, FileDiff, RepoStatus } from "@/lib/git/types";
 import type { LocalPr } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
@@ -57,14 +58,28 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
     diffOf(path),
   ),
   gitCommitFiles: vi.fn(),
-  gitCompareBranches: vi.fn(async () => ({ ahead: [], behind: [] })),
+  gitCompareBranches: vi.fn(async () => ({
+    ahead: [
+      {
+        hash: A,
+        subject: "the local commit",
+        author: "Ada",
+        authorEmail: "ada@example.com",
+        date: "2026-11-01T10:00:00Z",
+        committerDate: "2026-11-01T10:00:00Z",
+        tags: [],
+        isMerge: false,
+      },
+    ],
+    behind: [],
+  })),
   gitConflictPreview: vi.fn(async () => ({ status: "clean", conflicts: [] })),
   gitDefaultBranch: vi.fn(async () => "main"),
   gitLog: vi.fn(async () => []),
   gitMergeBase: vi.fn(),
   gitObjectsPresent: vi.fn(async () => false),
   gitStatus: vi.fn(),
-  pathKind: vi.fn(async () => "file"),
+  committedPathKind: vi.fn(async () => "file"),
   readRepoBranchRules: vi.fn(async () => null),
 }));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -146,10 +161,11 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function mount(ui: ReactNode) {
+function mount(ui: ReactNode, seed?: (client: QueryClient) => void) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  seed?.(client);
   const wrap = (node: ReactNode) => (
     <QueryClientProvider client={client}>{node}</QueryClientProvider>
   );
@@ -171,6 +187,9 @@ async function openMenuOn(path: string) {
 }
 const hasGroup = () =>
   screen.queryByRole("group", { name: "In your working tree" }) !== null;
+
+const hasBlame = () =>
+  screen.queryByRole("menuitem", { name: "Blame…" }) !== null;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -213,10 +232,17 @@ describe("a branch comparison", () => {
       base === "two" ? next.promise : Promise.resolve([entry(`${base}.ts`)]),
     );
     const { show } = mount(compare("one", true));
-    await row("one.ts");
+    await openMenuOn("one.ts");
+    expect(hasBlame()).toBe(true);
     show(compare("two", true));
+    // The fork point has answered; only the files are still the last ones.
+    await waitFor(() =>
+      expect(vi.mocked(gitMergeBase).mock.calls.at(-1)?.[1]).toContain("two"),
+    );
+    await settle();
     await openMenuOn("one.ts");
     expect(hasGroup()).toBe(false);
+    expect(hasBlame()).toBe(false);
     await act(async () => next.resolve([entry("two.ts")]));
     await row("two.ts");
     expect(hasGroup()).toBe(false);
@@ -229,23 +255,24 @@ describe("a commit", () => {
   const commit = (hash: string) => (
     <CommitDetailView repoPath={REPO} hash={hash} />
   );
-  /** Reaches the list with the pointer, as a right-click does first. */
-  const reach = async (path: string) => {
-    fireEvent.pointerMove(await row(path));
-    await settle();
-  };
   beforeEach(() => {
     vi.mocked(gitCommitFiles).mockImplementation(async (_r, hash) => [
       entry(`${hash.slice(0, 1)}.ts`),
     ]);
   });
 
-  it("reads nothing until the list is reached, then shows the group for one in HEAD's history", async () => {
+  it("asks once its files are listed, so the first right-click has the group", async () => {
+    const files = deferred<DiffStatEntry[]>();
+    vi.mocked(gitCommitFiles).mockReturnValue(files.promise);
     mount(commit(A));
-    await row("a.ts");
+    await waitFor(() => expect(gitCommitFiles).toHaveBeenCalled());
+    // HEAD is known, so only the files can be what it waits for.
+    await waitFor(() => expect(gitStatus).toHaveBeenCalled());
     await settle();
     expect(gitMergeBase).not.toHaveBeenCalled();
-    await reach("a.ts");
+    await act(async () => files.resolve([entry("a.ts")]));
+    await row("a.ts");
+    await settle();
     expect(gitMergeBase).toHaveBeenCalledExactlyOnceWith(
       REPO,
       `${A}^{commit}`,
@@ -253,6 +280,16 @@ describe("a commit", () => {
     );
     await openMenuOn("a.ts");
     expect(hasGroup()).toBe(true);
+  });
+
+  it("HEAD's own commit needs no read", async () => {
+    vi.mocked(gitCommitFiles).mockResolvedValue([entry("d.ts")]);
+    mount(commit(HEAD));
+    await row("d.ts");
+    await settle();
+    await openMenuOn("d.ts");
+    expect(hasGroup()).toBe(true);
+    expect(gitMergeBase).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -265,7 +302,8 @@ describe("a commit", () => {
   ])("leaves it out for one %s", async (_name, answer) => {
     vi.mocked(gitMergeBase).mockImplementation(answer);
     mount(commit(A));
-    await reach("a.ts");
+    await row("a.ts");
+    await settle();
     await openMenuOn("a.ts");
     expect(gitMergeBase).toHaveBeenCalled();
     expect(hasGroup()).toBe(false);
@@ -282,34 +320,76 @@ describe("a commit", () => {
       hash === B ? next.promise : Promise.resolve([entry("a.ts")]),
     );
     const { show } = mount(commit(A));
-    await reach("a.ts");
+    await row("a.ts");
+    await settle();
+    expect(gitMergeBase).toHaveBeenCalledTimes(1);
     show(commit(B));
-    await reach("a.ts");
-    expect(gitMergeBase).toHaveBeenCalledTimes(2);
     await openMenuOn("a.ts");
     expect(hasGroup()).toBe(false);
+    expect(hasBlame()).toBe(false);
+    expect(gitMergeBase).toHaveBeenCalledTimes(1);
     await act(async () => next.resolve([entry("b.ts")]));
     await row("b.ts");
     await settle();
+    expect(gitMergeBase).toHaveBeenCalledTimes(2);
     expect(hasGroup()).toBe(false);
+    expect(hasBlame()).toBe(false);
     await openMenuOn("b.ts");
     expect(hasGroup()).toBe(true);
+    expect(hasBlame()).toBe(true);
   });
 });
 
-describe("a local pull request's Files", () => {
-  it.each([
+describe("a local pull request", () => {
+  const CASES = [
     ["its head is checked out", "feature", true],
     ["another branch is checked out", "main", false],
     ["no branch is checked out", null, false],
-  ])("follow the checkout: %s", async (_name, branch, shown) => {
-    vi.mocked(gitStatus).mockResolvedValue(statusOn(branch));
-    vi.mocked(gitBranchDiffFiles).mockResolvedValue([entry("l.ts")]);
-    mount(<LocalPrView repoPath={REPO} id="a" />);
-    fireEvent.click(await screen.findByRole("button", { name: /^Files/ }));
-    await openMenuOn("l.ts");
-    expect(hasGroup()).toBe(shown);
-  });
+  ] as const;
+
+  it.each(CASES)(
+    "its Files follow the checkout: %s",
+    async (_name, branch, shown) => {
+      vi.mocked(gitStatus).mockResolvedValue(statusOn(branch));
+      vi.mocked(gitBranchDiffFiles).mockResolvedValue([entry("l.ts")]);
+      mount(<LocalPrView repoPath={REPO} id="a" />);
+      fireEvent.click(await screen.findByRole("button", { name: /^Files/ }));
+      await openMenuOn("l.ts");
+      expect(hasGroup()).toBe(shown);
+    },
+  );
+
+  // Every branch here points at one commit. With `known`, its history is already
+  // known to hold the listed one, so only the pull request's own branch can leave
+  // the group out; without, a branch that isn't checked out must not ask.
+  it.each(
+    CASES.flatMap((c) => [[...c, true] as const, [...c, false] as const]),
+  )(
+    "its commits follow the checkout: %s (%s, shown %s, known %s)",
+    async (_name, branch, shown, known) => {
+      vi.mocked(gitStatus).mockResolvedValue(statusOn(branch));
+      vi.mocked(gitCommitFiles).mockResolvedValue([entry("a.ts")]);
+      mount(<LocalPrView repoPath={REPO} id="a" />, (client) => {
+        if (known)
+          client.setQueryData(
+            commitInHistoryOptions(REPO, A, HEAD).queryKey,
+            true,
+          );
+      });
+      fireEvent.click(await screen.findByRole("button", { name: /^Commits/ }));
+      fireEvent.click(
+        await screen.findByRole("button", { name: /the local commit/ }),
+      );
+      await row("a.ts");
+      await settle();
+      await openMenuOn("a.ts");
+      expect(hasGroup()).toBe(shown);
+      const asked = vi
+        .mocked(gitMergeBase)
+        .mock.calls.some(([, base]) => base === `${A}^{commit}`);
+      expect(asked).toBe(shown && !known);
+    },
+  );
 });
 
 describe("a pull request commit", () => {

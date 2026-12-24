@@ -10,12 +10,22 @@ export interface LinkRead<T> {
   fetching: boolean;
 }
 
-/** What the app knows of origin's forge, for the remotes only `gh` can address.
- *  `lensGate` is the forge half of the upstream lens gate. */
-export type ForgeFacts =
-  "pending" | "failed" | { provider: ForgeProvider | null; lensGate: boolean };
+/** Why a read can't back a "no" yet. */
+export type ReadWait = "checking" | "check-failed";
 
-export type RemoteHold = "checking" | "check-failed" | "no-web-page";
+/** What the app knows of origin's forge, for the remotes only `gh` can address.
+ *  `lensGate` is the forge half of the upstream lens gate. `waits` is set while
+ *  the facts are older than a run still going or one that failed. */
+export type ForgeFacts =
+  | "pending"
+  | "failed"
+  | {
+      provider: ForgeProvider | null;
+      lensGate: boolean;
+      waits: ReadWait | null;
+    };
+
+export type RemoteHold = ReadWait | "no-web-page";
 export type CommitLinkHold = RemoteHold | "not-on-remotes";
 /** Why a branch has no known place on a remote. */
 export type BranchPlaceHold =
@@ -59,6 +69,7 @@ export const BRANCH_PLACE_SENTENCE: Record<
   BranchPlaceHold,
   (branch: string) => string
 > = {
+  // One read or several can be running, so this row names no branch.
   checking: () => REMOTE_HOLD_SENTENCE.checking(""),
   "check-failed": (branch) => `Couldn't check ${branch}.`,
   "not-published": (branch) => `${branch} isn't published yet.`,
@@ -87,34 +98,53 @@ export function linkProvider(
   return remote.name === "origin" || lensGate ? "github" : null;
 }
 
-/** Whether `name` has a page. A remote only `gh` can address waits for the forge
- *  status, and a "no" waits for a remotes list that is neither being re-read nor
- *  left over from before a failure. */
+/** Whether `name` has a page, as the cached answers have it: its provider, why they
+ *  can't say yet, or a "no" with what the forge status behind it still waits for.
+ *  The caller asks whether the lists back a "no" before it shows one. */
 function pageOn(
   name: string,
   remotes: LinkRead<readonly WebRemote[]>,
   forge: ForgeFacts,
-): { provider: ForgeProvider } | { hold: RemoteHold } {
-  if (remotes.data === undefined)
-    return { hold: remotes.failed ? "check-failed" : "checking" };
-  const remote = remotes.data.find((r) => r.name === name);
-  if (remote?.lookup && forge === "pending") return { hold: "checking" };
-  if (remote?.lookup && forge === "failed") return { hold: "check-failed" };
+):
+  | { provider: ForgeProvider }
+  | { unknown: ReadWait }
+  | { provider: null; forge: ReadWait | null } {
+  const remote = remotes.data?.find((r) => r.name === name);
+  if (remote === undefined) {
+    const unknown =
+      remotes.data === undefined ? unread(remotes) : unsettled(remotes);
+    return unknown === null ? { provider: null, forge: null } : { unknown };
+  }
+  if (remote.lookup && forge === "pending") return { unknown: "checking" };
+  if (remote.lookup && forge === "failed") return { unknown: "check-failed" };
   const known = typeof forge === "string" ? null : forge;
-  const provider =
-    remote === undefined
-      ? null
-      : linkProvider(remote, known?.provider, known?.lensGate ?? false);
+  const provider = linkProvider(
+    remote,
+    known?.provider,
+    known?.lensGate ?? false,
+  );
   if (provider !== null) return { provider };
-  return { hold: unsettled(remotes) ?? "no-web-page" };
+  return { provider, forge: remote.lookup ? (known?.waits ?? null) : null };
+}
+
+/** What a read without data waits for. */
+function unread(read: LinkRead<unknown>): ReadWait {
+  return read.failed ? "check-failed" : "checking";
 }
 
 /** Why a read cannot back a negative yet, or null when its latest run answered. */
-function unsettled(
-  read: LinkRead<unknown>,
-): "checking" | "check-failed" | null {
+export function unsettled(read: LinkRead<unknown>): ReadWait | null {
   if (read.fetching) return "checking";
   return read.failed ? "check-failed" : null;
+}
+
+/** One wait for a "no" that rests on several reads: a running one comes first,
+ *  since its answer may still change what the item says. */
+export function firstWait(
+  waits: readonly (ReadWait | null)[],
+): ReadWait | null {
+  if (waits.includes("checking")) return "checking";
+  return waits.includes("check-failed") ? "check-failed" : null;
 }
 
 export interface LinkInput {
@@ -127,13 +157,18 @@ export interface LinkInput {
 
 /** Whether `sha` can be opened, and on which remote: the current branch's
  *  upstream remote, then `origin`, then the first other holder with a page. An
- *  earlier remote that hasn't answered holds the item, so the pick never moves. */
+ *  earlier holder the cached answers can't speak for holds the item, so a later one
+ *  is never opened in its place; one they know has no page is passed over, whatever
+ *  is being re-read. "Not on your remotes" rests on the holders alone, "no web page"
+ *  on the holders, the remotes and, where one needed it, the forge status. */
 export function commitLinkState(
   input: LinkInput & {
     sha: string;
     /** The read keyed on `sha`, never another commit's. */
     holders: LinkRead<readonly string[]>;
-    upstreamRemote: string | null;
+    /** The current branch's upstream remote, null for none. It only ranks several
+     *  holders, so one holder never waits for it, and a failed read ranks none. */
+    upstreamRemote: LinkRead<string | null>;
   },
 ): LinkState<CommitLinkHold> {
   const { present, sha, holders, remotes, forge, upstreamRemote } = input;
@@ -145,35 +180,43 @@ export function commitLinkState(
       hold,
       remote,
     }) as const;
-  const unread = [holders, remotes].filter((read) => read.data === undefined);
-  if (unread.some((read) => !read.failed)) return held("checking");
-  if (holders.data === undefined || unread.length > 0)
-    return held("check-failed");
-  if (holders.data.length === 0)
-    return held(unsettled(holders) ?? "not-on-remotes");
   const names = holders.data;
-  const preferred = [upstreamRemote, "origin"].filter(
-    (name): name is string => name !== null && names.includes(name),
+  if (names === undefined) return held(unread(holders));
+  if (names.length === 0) return held(unsettled(holders) ?? "not-on-remotes");
+  const waits = [unsettled(holders), unsettled(remotes)];
+  const waiting = (own: ReadWait) => held(firstWait([...waits, own]) ?? own);
+  if (remotes.data === undefined) return waiting(unread(remotes));
+  if (
+    names.length > 1 &&
+    upstreamRemote.data === undefined &&
+    !upstreamRemote.failed
+  )
+    return held("checking");
+  const preferred = [upstreamRemote.data, "origin"].filter(
+    (name): name is string => typeof name === "string" && names.includes(name),
   );
   for (const remote of new Set([...preferred, ...names])) {
     const page = pageOn(remote, remotes, forge);
-    if ("provider" in page)
+    if ("unknown" in page) return waiting(page.unknown);
+    if (page.provider !== null)
       return {
         kind: "live",
         provider: page.provider,
         remote,
         target: { kind: "commit", sha },
       };
-    if (page.hold !== "no-web-page") return held(page.hold);
+    waits.push(page.forge);
   }
-  return held("no-web-page", names[0]);
+  const wait = firstWait(waits);
+  return wait === null ? held("no-web-page", names[0]) : held(wait);
 }
 
 const BRANCH_REF = "refs/heads/";
 
 /** A branch to link: a local one through its upstream, a remote-only one by its
  *  own remote. `list` is the read the local row came from, and an undefined
- *  `branch` is one that read doesn't hold. */
+ *  `branch` is one that read doesn't hold: a branch the status names without a
+ *  commit (`unborn`) never has a row there. */
 export type LinkBranch =
   | {
       kind: "local";
@@ -184,19 +227,21 @@ export type LinkBranch =
           >
         | undefined;
       list: LinkRead<unknown>;
+      unborn: boolean;
     }
   | { kind: "remote"; branch: Pick<RemoteBranch, "remote" | "name"> };
 
 /** Where a branch lives as pushed, or why it has no such place; a "no" waits
  *  for a branch list that is neither being re-read nor left over from before a
- *  failure. A null remote beside a set upstream is a tracking read that failed,
- *  never a local upstream (git spells that `.`). */
+ *  failure. A null remote beside a set upstream is one git didn't name, never a
+ *  local upstream, which reads `.`. */
 export function pushedPlace(
   row: LinkBranch,
 ): { remote: string; name: string } | { hold: BranchPlaceHold } {
   if (row.kind === "remote") return row.branch;
   const no = (hold: BranchPlaceHold) => ({ hold: unsettled(row.list) ?? hold });
-  if (row.branch === undefined) return no("check-failed");
+  if (row.branch === undefined)
+    return no(row.unborn ? "not-published" : "check-failed");
   const { upstream, upstreamGone, upstreamRemote, upstreamRemoteRef } =
     row.branch;
   if (!upstream) return no("not-published");
@@ -224,8 +269,15 @@ export function branchLinkState(
   if ("hold" in place) return { kind: "held", provider, hold: place.hold };
   const { remote, name } = place;
   const page = pageOn(remote, input.remotes, input.forge);
-  if ("hold" in page)
-    return { kind: "held", provider, hold: page.hold, remote };
+  if ("unknown" in page || page.provider === null) {
+    const wait = firstWait([
+      unsettled(input.remotes),
+      "unknown" in page ? page.unknown : page.forge,
+      // A local row's remote is the branch list's word, so that list backs the "no".
+      input.row.kind === "local" ? unsettled(input.row.list) : null,
+    ]);
+    return { kind: "held", provider, hold: wait ?? "no-web-page", remote };
+  }
   return {
     kind: "live",
     provider: page.provider,

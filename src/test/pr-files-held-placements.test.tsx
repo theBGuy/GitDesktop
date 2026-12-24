@@ -86,7 +86,7 @@ vi.mock("@/features/pulls/ReviewThreads", async (importOriginal) => ({
     apply?: SuggestionApply;
   }) => (
     <p>
-      {`Thread ${thread.id}${thread.isOutdated ? " outdated" : ""}, ${thread.comments.length} comments, on ${apply?.currentBranch ?? "none"}`}
+      {`Thread ${thread.id}${thread.isOutdated ? " outdated" : ""}, ${thread.comments.length} comments, held: ${apply?.branchHold ?? "none"}`}
     </p>
   ),
 }));
@@ -139,10 +139,9 @@ const thread = (
   }) as unknown as ReviewThreadOut;
 const draft = (id: string, line: number): ReviewDraft =>
   ({ id, path: PATH, line, side: "new", body: "draft" }) as ReviewDraft;
-const apply = (currentBranch: string) =>
+const apply = (branchHold: string | null) =>
   ({
-    headRefName: "feature",
-    currentBranch,
+    branchHold,
     onApply: async () => undefined,
   }) as unknown as SuggestionApply;
 
@@ -267,9 +266,9 @@ describe("PR Files anchors held by the diff", () => {
       number: 7,
       text: OLDER,
       threads: [t1],
-      apply: apply("feature"),
+      apply: apply(null),
     });
-    await screen.findByText("Thread t1, 1 comments, on feature");
+    await screen.findByText("Thread t1, 1 comments, held: none");
     // A reply lands and the branch moves while the rows are held.
     view.update({
       number: 7,
@@ -279,10 +278,10 @@ describe("PR Files anchors held by the diff", () => {
           comments: [{ id: "c1" }, { id: "c2" }],
         } as Partial<ReviewThreadOut>),
       ],
-      apply: apply("other"),
+      apply: apply("another branch"),
     });
     expect(
-      await screen.findByText("Thread t1, 2 comments, on other"),
+      await screen.findByText("Thread t1, 2 comments, held: another branch"),
     ).toBeTruthy();
   });
 

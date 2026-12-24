@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   act,
   cleanup,
@@ -8,7 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import {
   afterAll,
@@ -30,7 +31,11 @@ import { CommitContextMenuItems } from "@/features/history/CommitContextMenu";
 import { CommitDetailView } from "@/features/history/CommitDetailView";
 import { HistoryPanel } from "@/features/history/HistoryPanel";
 import { TabPanel } from "@/features/repository/TabPanel";
-import { openWebLink, useViewOnHost } from "@/features/repository/view-on-host";
+import {
+  openCommitPage,
+  openWebLink,
+  useViewOnHost,
+} from "@/features/repository/view-on-host";
 import {
   commitOnRemote,
   commitRemotes,
@@ -51,18 +56,18 @@ import {
   commitRemotesOptions,
   forgeStatusOptions,
   repoStatusOptions,
+  webRemotesOptions,
 } from "@/lib/git/queries";
 import type { Branch, CommitSummary, ForgeStatus } from "@/lib/git/types";
 import { dispatchAction, useAvailableActions } from "@/lib/hotkeys/hotkeys";
-import { openExternalUrl } from "@/lib/open-external-url";
 import { type AppSettings, loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { unmockedCommands } from "./setup";
 
-vi.mock("@/lib/open-external-url", () => ({
-  openExternalUrl: vi.fn(async () => true),
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
@@ -95,6 +100,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitDefaultBranch: vi.fn(async () => "main"),
   gitFindCommitsByPrefix: vi.fn(async () => []),
   gitLog: vi.fn(),
+  gitMergeBase: vi.fn(async () => ({ mergeBase: "", compareRev: "" })),
   gitOpState: vi.fn(async () => ({
     merging: false,
     rebasing: false,
@@ -141,6 +147,9 @@ const GITHUB = {
 const ORIGIN = { name: "origin", provider: "github", lookup: false } as const;
 const MIRROR = { name: "mirror", provider: "gitlab", lookup: false } as const;
 const BACKUP = { name: "backup", provider: null, lookup: false } as const;
+/** GitHub Enterprise or an SSH alias: only `gh` can name the address. */
+const ORIGIN_GH = { name: "origin", provider: null, lookup: true } as const;
+const UPSTREAM_GH = { name: "upstream", provider: null, lookup: true } as const;
 
 const summary = (hash: string, subject: string): CommitSummary => ({
   hash,
@@ -287,7 +296,7 @@ describe("the shared commit menu", () => {
     const items = screen.getAllByRole("menuitem").map((i) => i.textContent);
     expect(items.slice(-2)).toEqual(["Copy SHA", "View on GitHub"]);
     fireEvent.click(await viewItem());
-    await waitFor(() => expect(openExternalUrl).toHaveBeenCalledWith(PAGE));
+    await waitFor(() => expect(openUrl).toHaveBeenCalledWith(PAGE));
     expect(vi.mocked(forgeWebLink).mock.calls).toEqual([
       [REPO, "origin", { kind: "commit", sha: FIRST }],
     ]);
@@ -330,6 +339,166 @@ describe("the shared commit menu", () => {
     const item = await viewItem();
     expect(item.textContent).toBe("View on GitHub");
     expect(item).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  const saveProvider = (provider: string) =>
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...structuredClone(DEFAULT_SETTINGS),
+      recentRepos: [{ path: REPO, name: "repo", lastOpenedAt: "", provider }],
+    } as AppSettings);
+  const failForge = () =>
+    client
+      .fetchQuery({
+        queryKey: forgeStatusOptions(REPO).queryKey,
+        queryFn: () => Promise.reject(new Error("no probe")),
+      })
+      .catch(() => undefined);
+  const NO_GATE = { ...GITHUB, authenticated: false } as ForgeStatus;
+
+  // The saved provider makes the item present before the forge answers.
+  it.each([
+    ["is pending", ORIGIN_GH, null, "View on GitHub (checking…)"],
+    [
+      "failed",
+      ORIGIN_GH,
+      "failed",
+      "View on GitHub (couldn't check the remotes)",
+    ],
+    ["answered GitHub", ORIGIN_GH, GITHUB, "View on GitHub"],
+    ["answered GitHub", UPSTREAM_GH, GITHUB, "View on GitHub"],
+    [
+      "leaves the lens gate off",
+      UPSTREAM_GH,
+      NO_GATE,
+      "View on GitHub (no web page for upstream)",
+    ],
+  ] as const)(
+    "a remote only gh can address, while the forge status %s: %o",
+    async (_name, holder, forge, label) => {
+      saveProvider("github");
+      vi.mocked(commitRemotes).mockResolvedValue([holder.name]);
+      vi.mocked(forgeWebRemotes).mockResolvedValue([ORIGIN_GH, UPSTREAM_GH]);
+      if (forge === "failed") await failForge();
+      mount(typeof forge === "string" ? null : forge);
+      await settle();
+      open();
+      await waitFor(async () =>
+        expect((await viewItem()).textContent).toBe(label),
+      );
+      await settle();
+      const item = await viewItem();
+      expect(item.textContent).toBe(label);
+      expect(item.getAttribute("aria-disabled") === "true").toBe(
+        label !== "View on GitHub",
+      );
+      expect(forgeStatus).not.toHaveBeenCalled();
+    },
+  );
+
+  it("claims no page for a remote gh was asked about only from a settled forge status", async () => {
+    vi.mocked(commitRemotes).mockResolvedValue(["upstream"]);
+    vi.mocked(forgeWebRemotes).mockResolvedValue([ORIGIN_GH, UPSTREAM_GH]);
+    mount(NO_GATE);
+    open();
+    await labelled("View on GitHub (no web page for upstream)");
+    const again = deferred<ForgeStatus>();
+    const run = client
+      .fetchQuery({
+        queryKey: forgeStatusOptions(REPO).queryKey,
+        queryFn: () => again.promise,
+      })
+      .catch(() => undefined);
+    await labelled("View on GitHub (checking…)");
+    await act(async () => {
+      again.reject(new Error("no probe"));
+      await run;
+    });
+    await labelled("View on GitHub (couldn't check the remotes)");
+    expect(forgeStatus).not.toHaveBeenCalled();
+  });
+
+  it("an item absent as the menu opens waits for the next opening", async () => {
+    mount(null);
+    open();
+    await screen.findByRole("menuitem", { name: "Copy SHA" });
+    act(() => {
+      client.setQueryData(forgeStatusOptions(REPO).queryKey, GITHUB);
+    });
+    await settle();
+    expect(screen.queryByRole("menuitem", { name: /^View on/ })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    open();
+    await labelled("View on GitHub");
+  });
+
+  it("carries the class that lets a long remote name break", async () => {
+    vi.mocked(commitRemotes).mockResolvedValue(["backup"]);
+    mount();
+    open();
+    await labelled("no web page for backup");
+    expect(await viewItem()).toHaveClass("wrap-anywhere");
+  });
+
+  it("a row clicked while the menu is open decides afresh whether the item shows", async () => {
+    function Rows() {
+      const viewOnHost = useViewOnHost(REPO);
+      const [hash, setHash] = useState(FIRST);
+      return (
+        <ContextMenu>
+          <ContextMenuTrigger>
+            {[FIRST, SECOND].map((h) => (
+              <span key={h} onContextMenu={() => setHash(h)}>
+                {h}
+              </span>
+            ))}
+          </ContextMenuTrigger>
+          <ContextMenuContent>
+            <CommitContextMenuItems
+              repoPath={REPO}
+              viewOnHost={viewOnHost}
+              hash={hash}
+              actions={actions}
+            />
+          </ContextMenuContent>
+        </ContextMenu>
+      );
+    }
+    render(wrap(<Rows />));
+    fireEvent.contextMenu(screen.getByText(FIRST));
+    const menu = await screen.findByRole("menu");
+    act(() => {
+      client.setQueryData(forgeStatusOptions(REPO).queryKey, GITHUB);
+    });
+    await settle();
+    expect(screen.queryByRole("menuitem", { name: /^View on/ })).toBeNull();
+    fireEvent.contextMenu(screen.getByText(SECOND));
+    await labelled("View on GitHub");
+    // The same popup throughout, so nothing but the item's key made it decide.
+    expect(menu).toBeInTheDocument();
+  });
+
+  it("with two holders, waits for the status that ranks them", async () => {
+    vi.mocked(commitRemotes).mockResolvedValue(["mirror", "origin"]);
+    client.setQueryData(forgeStatusOptions(REPO).queryKey, GITHUB);
+    render(wrap(<Host hash={FIRST} />));
+    open();
+    await settle();
+    expect((await viewItem()).textContent).toBe("View on GitHub (checking…)");
+    act(() => {
+      client.setQueryData(repoStatusOptions(REPO).queryKey, statusOn("mirror"));
+    });
+    await labelled("View on GitLab");
+  });
+
+  it("re-reads a cached remotes list as it opens, live meanwhile", async () => {
+    client.setQueryData(webRemotesOptions(REPO).queryKey, [ORIGIN]);
+    vi.mocked(forgeWebRemotes).mockReturnValue(new Promise(() => undefined));
+    mount();
+    open();
+    await waitFor(() => expect(forgeWebRemotes).toHaveBeenCalledTimes(1));
+    await settle();
+    expect((await viewItem()).textContent).toBe("View on GitHub");
   });
 
   it("names the host of the current branch's own remote", async () => {
@@ -434,9 +603,9 @@ describe("openWebLink", () => {
     vi.mocked(forgeWebLink).mockRejectedValueOnce(failure);
     await openWebLink(REPO, "origin", target);
     expect(toastError).toHaveBeenCalledWith(failure);
-    expect(openExternalUrl).not.toHaveBeenCalled();
+    expect(openUrl).not.toHaveBeenCalled();
     await openWebLink(REPO, "origin", target);
-    expect(openExternalUrl).toHaveBeenCalledWith(PAGE);
+    expect(openUrl).toHaveBeenCalledWith(PAGE);
   });
 });
 
@@ -461,7 +630,7 @@ describe("the commit view", () => {
       expect(screen.getByTestId("palette")).toHaveTextContent("true"),
     );
 
-  it("costs no read by showing commits, and one per opened menu", async () => {
+  it("asks no remote about the commits it shows, and once per opened menu", async () => {
     const { rerender } = render(view(FIRST));
     await listed();
     rerender(view(SECOND));
@@ -513,7 +682,7 @@ describe("the commit view", () => {
       dispatchAction("view-commit-on-forge");
     });
     await act(async () => holders.resolve(["origin"]));
-    await waitFor(() => expect(openExternalUrl).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(openUrl).toHaveBeenCalledTimes(1));
     expect(vi.mocked(forgeWebLink).mock.calls).toEqual([
       [REPO, "origin", { kind: "commit", sha: FIRST }],
     ]);
@@ -565,29 +734,152 @@ describe("the commit view", () => {
     },
   );
 
-  it("the palette entry opens the commit of the tab on screen", async () => {
-    const tabs = (tab: "history" | "compare") =>
-      wrap(
-        <>
-          <TabPanel active={tab === "history"}>
-            <CommitDetailView repoPath={REPO} hash={FIRST} />
-          </TabPanel>
-          <TabPanel active={tab === "compare"}>
-            <CommitDetailView repoPath={REPO} hash={SECOND} />
-          </TabPanel>
-          <Palette />
-        </>,
-      );
-    const { rerender } = render(tabs("compare"));
-    await listed();
-    rerender(tabs("history"));
+  it("the palette entry prefers the remote the current branch tracks", async () => {
+    vi.mocked(gitStatus).mockResolvedValue(statusOn("mirror"));
+    vi.mocked(commitRemotes).mockResolvedValue(["mirror", "origin"]);
+    render(view(FIRST));
     await listed();
     act(() => void dispatchAction("view-commit-on-forge"));
-    await waitFor(() => expect(forgeWebLink).toHaveBeenCalledTimes(1));
-    expect(forgeWebLink).toHaveBeenCalledWith(REPO, "origin", {
-      kind: "commit",
-      sha: FIRST,
+    await waitFor(() => expect(openUrl).toHaveBeenCalledWith(PAGE));
+    expect(vi.mocked(forgeWebLink).mock.calls).toEqual([
+      [REPO, "mirror", { kind: "commit", sha: FIRST }],
+    ]);
+  });
+
+  it("the palette entry reads the remotes list again though one is cached", async () => {
+    client.setQueryData(webRemotesOptions(REPO).queryKey, [BACKUP]);
+    render(view(FIRST));
+    await listed();
+    expect(forgeWebRemotes).not.toHaveBeenCalled();
+    act(() => void dispatchAction("view-commit-on-forge"));
+    await waitFor(() => expect(openUrl).toHaveBeenCalledWith(PAGE));
+    expect(forgeWebRemotes).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [FIRST, "history", "compare"],
+    [SECOND, "compare", "history"],
+  ] as const)(
+    "the palette entry opens %s of the %s tab once on screen",
+    async (sha, shown, before) => {
+      const tabs = (tab: "history" | "compare") =>
+        wrap(
+          <>
+            <TabPanel active={tab === "history"}>
+              <CommitDetailView repoPath={REPO} hash={FIRST} />
+            </TabPanel>
+            <TabPanel active={tab === "compare"}>
+              <CommitDetailView repoPath={REPO} hash={SECOND} />
+            </TabPanel>
+            <Palette />
+          </>,
+        );
+      const { rerender } = render(tabs(before));
+      await listed();
+      rerender(tabs(shown));
+      await listed();
+      act(() => void dispatchAction("view-commit-on-forge"));
+      await waitFor(() => expect(forgeWebLink).toHaveBeenCalledTimes(1));
+      expect(forgeWebLink).toHaveBeenCalledWith(REPO, "origin", {
+        kind: "commit",
+        sha,
+      });
+    },
+  );
+});
+
+describe("openCommitPage", () => {
+  const PRESSED = {
+    present: true,
+    provider: "github",
+    label: "GitHub",
+    forge: "pending",
+  } as const;
+  const press = () => openCommitPage(client, REPO, FIRST, PRESSED);
+  const forgeKey = forgeStatusOptions(REPO).queryKey;
+
+  it("uses a forge status that lands while its reads run", async () => {
+    vi.mocked(forgeWebRemotes).mockResolvedValue([ORIGIN_GH]);
+    const holders = deferred<string[]>();
+    vi.mocked(commitRemotes).mockReturnValueOnce(holders.promise);
+    const pressed = press();
+    client.setQueryData(forgeKey, GITHUB);
+    holders.resolve(["origin"]);
+    await pressed;
+    expect(openUrl).toHaveBeenCalledWith(PAGE);
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(forgeStatus).not.toHaveBeenCalled();
+  });
+
+  it("starts no probe for a status that never came, and says it couldn't check", async () => {
+    vi.mocked(forgeWebRemotes).mockResolvedValue([ORIGIN_GH]);
+    await press();
+    expect(toast.info).toHaveBeenCalledExactlyOnceWith(
+      "Couldn't check the remotes.",
+    );
+    expect(forgeStatus).not.toHaveBeenCalled();
+  });
+
+  it("claims no page for a remote gh was asked about only from a settled status", async () => {
+    vi.mocked(commitRemotes).mockResolvedValue(["upstream"]);
+    vi.mocked(forgeWebRemotes).mockResolvedValue([ORIGIN_GH, UPSTREAM_GH]);
+    client.setQueryData(forgeKey, {
+      ...GITHUB,
+      authenticated: false,
+    } as ForgeStatus);
+    await press();
+    expect(toast.info).toHaveBeenLastCalledWith(
+      "upstream has no web page GitDesktop can open.",
+    );
+    void client.fetchQuery({
+      queryKey: forgeKey,
+      queryFn: () => new Promise<ForgeStatus>(() => undefined),
     });
+    await press();
+    expect(toast.info).toHaveBeenLastCalledWith("Couldn't check the remotes.");
+    expect(forgeStatus).not.toHaveBeenCalled();
+  });
+
+  it("takes the status of the press, and reads one only when none is cached", async () => {
+    vi.mocked(commitRemotes).mockResolvedValue(["mirror", "origin"]);
+    vi.mocked(gitStatus).mockResolvedValue(statusOn("mirror"));
+    await press();
+    expect(gitStatus).toHaveBeenCalledTimes(1);
+    expect(forgeWebLink).toHaveBeenLastCalledWith(
+      REPO,
+      "mirror",
+      expect.anything(),
+    );
+
+    const holders = deferred<string[]>();
+    vi.mocked(commitRemotes).mockReturnValueOnce(holders.promise);
+    const second = press();
+    client.setQueryData(repoStatusOptions(REPO).queryKey, statusOn("origin"));
+    holders.resolve(["mirror", "origin"]);
+    await second;
+    expect(gitStatus).toHaveBeenCalledTimes(1);
+    expect(forgeWebLink).toHaveBeenLastCalledWith(
+      REPO,
+      "mirror",
+      expect.anything(),
+    );
+  });
+
+  it("one holder never waits for the status", async () => {
+    vi.mocked(gitStatus).mockReturnValue(new Promise(() => undefined));
+    await press();
+    expect(openUrl).toHaveBeenCalledWith(PAGE);
+  });
+
+  it("a failed status leaves the choice to origin", async () => {
+    vi.mocked(commitRemotes).mockResolvedValue(["mirror", "origin"]);
+    vi.mocked(gitStatus).mockRejectedValue(new Error("no git"));
+    await press();
+    expect(forgeWebLink).toHaveBeenCalledExactlyOnceWith(
+      REPO,
+      "origin",
+      expect.anything(),
+    );
   });
 });
 
@@ -621,6 +913,22 @@ describe("the lists", () => {
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     fireEvent.contextMenu(first);
     await labelled("View on GitHub (not on your remotes)");
+  });
+
+  it("History's row menu decides afresh for a row clicked while it is open, capped to the window", async () => {
+    const forge = deferred<ForgeStatus>();
+    vi.mocked(forgeStatus).mockReturnValue(forge.promise);
+    const { container } = render(wrap(<HistoryPanel repoPath={REPO} />));
+    fireEvent.contextMenu(await historyRow(container, FIRST));
+    const menu = await screen.findByRole("menu");
+    // A held item's long remote name can't push the menu past the window.
+    expect(menu).toHaveClass("max-w-(--available-width)");
+    await act(async () => forge.resolve(GITHUB));
+    await settle();
+    expect(screen.queryByRole("menuitem", { name: /^View on/ })).toBeNull();
+    fireEvent.contextMenu(await historyRow(container, SECOND));
+    await labelled("View on GitHub");
+    expect(menu).toBeInTheDocument();
   });
 
   it("a multi-selection has none", async () => {

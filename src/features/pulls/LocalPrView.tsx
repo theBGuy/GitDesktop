@@ -2010,6 +2010,7 @@ export function LocalPrView({
                 hash={selectedCommitHash}
                 filterSurface="local-pr-commits"
                 landsOnMount
+                headIsCurrent={headIsCurrent}
               />
             </div>
           </div>

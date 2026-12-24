@@ -4426,8 +4426,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   };
 
   // A row's page on its remote: a local branch's upstream, or the remote branch.
-  const viewOnHostItem = (row: LinkBranch) => (
+  const viewOnHostItem = (row: LinkBranch, rowKey: string) => (
     <ViewOnHostItem
+      // Another row's menu decides afresh whether the item shows.
+      key={rowKey}
       item={ContextMenuItem}
       repoPath={repoPath}
       state={branchLinkState({
@@ -4894,11 +4896,15 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         >
           Copy branch name
         </ContextMenuItem>
-        {viewOnHostItem({
-          kind: "local",
-          branch,
-          list: linkRead(branches),
-        })}
+        {viewOnHostItem(
+          {
+            kind: "local",
+            branch,
+            list: linkRead(branches),
+            unborn: false,
+          },
+          `local ${branch.name}`,
+        )}
         <ContextMenuItem
           className={MENU_HELD_ROW_CLASS}
           disabled={archiveBlockedReason !== null}
@@ -5104,7 +5110,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         >
           Copy branch name
         </ContextMenuItem>
-        {viewOnHostItem({ kind: "remote", branch })}
+        {viewOnHostItem(
+          { kind: "remote", branch },
+          `remote ${branch.remote} ${branch.name}`,
+        )}
         <ContextMenuSeparator />
         {/* The Remote section dedupes a name across remotes to one row, so
             this targets THIS row's remote; after invalidation a same-name row
@@ -5485,7 +5494,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
                   </div>
                 )}
                 <ContextMenuContent
-                  className="min-w-48"
+                  className="max-w-(--available-width) min-w-48"
                   // Back to the targeted row, kept mounted while the menu is
                   // open: the shared trigger around the list takes no focus.
                   // Only while focus is still in the menu or nowhere, never

@@ -252,6 +252,7 @@ export function CommitDetailView({
   hash,
   filterSurface = "history",
   landsOnMount = false,
+  headIsCurrent = true,
 }: {
   repoPath: string;
   hash: string;
@@ -259,6 +260,10 @@ export function CommitDetailView({
   filterSurface?: FileFilterSurface;
   /** A drill-in that replaced a list: a mount with focus lost lands it here. */
   landsOnMount?: boolean;
+  /** False where the commit is listed for a branch that isn't checked out here,
+   *  which leaves out the file menus' working-tree items even for a commit the
+   *  checked-out history holds. */
+  headIsCurrent?: boolean;
 }) {
   const details = useCommitDetails(repoPath, hash);
   const files = useCommitFiles(repoPath, hash);
@@ -424,17 +429,17 @@ export function CommitDetailView({
     ...repoStatusOptions(repoPath),
     select: selectHead,
   }).data;
+  // The commit the file rows belong to; undefined while they are the previous one's.
+  const rowsOf =
+    files.data !== undefined && !files.isPlaceholderData ? hash : undefined;
   // Whether the commit is in HEAD's history, which is what makes today's file at
-  // a listed path this branch's file. Read once the pointer or focus reaches the
-  // file list, so merely showing a commit costs nothing.
-  const [filesIntentHash, setFilesIntentHash] = useState<string | null>(null);
-  const armFiles = () => {
-    if (filesIntentHash !== hash) setFilesIntentHash(hash);
-  };
+  // a listed path this branch's file. Read once its own files are listed, so the
+  // answer is usually there by the first right-click, and a commit passed over
+  // before then costs nothing.
   const headOid = head?.oid ?? null;
   const inHistory = useQuery({
     ...commitInHistoryOptions(repoPath, hash, headOid ?? ""),
-    enabled: headOid !== null && filesIntentHash === hash,
+    enabled: headIsCurrent && headOid !== null && rowsOf !== undefined,
   });
   const queryClient = useQueryClient();
   const { requestAmend, forcePushDialog } = useAmendWithConfirm(repoPath);
@@ -1135,10 +1140,9 @@ export function CommitDetailView({
               <ScrollArea className="min-h-0 flex-1 overflow-hidden">
                 <FileRowActions
                   repoPath={repoPath}
-                  blameRev={hash}
-                  workingTree={inHistory.data === true}
-                  rowsOf={files.isPlaceholderData ? undefined : hash}
-                  onIntent={armFiles}
+                  blameRev={rowsOf}
+                  workingTree={headIsCurrent && inHistory.data === true}
+                  rowsOf={rowsOf}
                   onKeyDown={onFilesKeyDown}
                 >
                   <FileTreeRows

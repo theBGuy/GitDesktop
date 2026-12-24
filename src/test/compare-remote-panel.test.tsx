@@ -3,6 +3,7 @@ import {
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
@@ -31,7 +32,6 @@ import type {
   RepoStatus,
 } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
-import { openExternalUrl } from "@/lib/open-external-url";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { usePrCreateStore } from "@/lib/stores/pr-create";
@@ -64,8 +64,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitRemoteUrl: vi.fn(() => new Promise(() => undefined)),
   forgeRepoLabels: vi.fn(() => new Promise(() => undefined)),
 }));
-vi.mock("@/lib/open-external-url", () => ({
-  openExternalUrl: vi.fn(async () => true),
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/ai/ignore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/ignore")>()),
@@ -564,9 +564,7 @@ describe("Compare's web link", () => {
     expect(forgeWebLink).not.toHaveBeenCalled();
     await user.click(button);
     await waitFor(() =>
-      expect(openExternalUrl).toHaveBeenCalledWith(
-        "https://github.com/x/compare",
-      ),
+      expect(openUrl).toHaveBeenCalledWith("https://github.com/x/compare"),
     );
     expect(forgeWebLink).toHaveBeenCalledExactlyOnceWith(REPO, "origin", {
       kind: "compare",
@@ -586,6 +584,35 @@ describe("Compare's web link", () => {
         head: "feature/y",
       }),
     );
+    await waitFor(() =>
+      expect(openUrl).toHaveBeenCalledExactlyOnceWith(
+        "https://github.com/x/compare",
+      ),
+    );
+  });
+
+  it("hands a Bitbucket address over as it was encoded", async () => {
+    const page =
+      "https://bitbucket.org/ws/r/branches/compare/feature/y%0Dtrunk";
+    vi.mocked(forgeWebLink).mockResolvedValue(page);
+    storedPick("main");
+    renderPanel();
+    await waitFor(() => expect(dispatchAction("compare-on-forge")).toBe(true));
+    await waitFor(() => expect(openUrl).toHaveBeenCalledExactlyOnceWith(page));
+  });
+
+  it("says a current branch without a commit isn't published", async () => {
+    const status = await gitStatus(REPO);
+    vi.mocked(gitStatus).mockResolvedValue({
+      ...status,
+      branch: { ...status.branch, oid: null },
+    });
+    vi.mocked(gitBranches).mockResolvedValue([
+      tracking("main", "origin", "trunk"),
+    ]);
+    storedPick("main");
+    renderPanel();
+    await reason("feat isn't published yet.");
   });
 
   it("holds with the reason, as title and description", async () => {

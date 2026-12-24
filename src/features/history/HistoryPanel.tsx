@@ -75,6 +75,7 @@ import {
   opStateOptions,
   refuseWhilePinnedBranchPushes,
   remoteBranchesOptions,
+  remotesOptions,
   repoKeys,
   repoStatusOptions,
   useBranches,
@@ -438,11 +439,13 @@ export function StatusLogSync({ repoPath }: { repoPath: string }) {
       if (actions.has("refresh-ref-set")) {
         // The reads that follow refs/heads or refs/remotes other than through
         // HEAD: branches, rewrite status, remote branches, the unpushed count,
-        // compare, divergence, merge previews, local-PR merge states and each
-        // commit's on-remote verdict. Each is re-read unless it landed after the
-        // stamp reading that saw the move (an in-app fetch's refresh settling
-        // after it) or is fetching now (one the head set just started). The
-        // prefixes are hand-spelled as headMoveAftermathKeys spells them.
+        // compare, divergence, merge previews, local-PR merge states, each
+        // commit's on-remote verdict and the remotes that hold it, the web
+        // remotes those holders are looked up in, and the remote names that
+        // split Compare's pick. Each is re-read unless it landed after the stamp
+        // reading that saw the move (an in-app fetch's refresh settling after it)
+        // or is fetching now (one the head set just started). The prefixes are
+        // hand-spelled as headMoveAftermathKeys spells them.
         const refStale = (q: Query) =>
           preMoveStale({
             fetchStatus: q.state.fetchStatus,
@@ -464,11 +467,24 @@ export function StatusLogSync({ repoPath }: { repoPath: string }) {
             predicate: refStale,
           });
         }
-        // commitOnRemoteOptions keys the verdict under its sha, beside commit
-        // reads no ref move changes.
+        // commitOnRemoteOptions and commitRemotesOptions key theirs under the
+        // sha, beside commit reads no ref move changes.
         void queryClient.invalidateQueries({
           queryKey: ["repo", repoPath, "commit"],
           predicate: (q) => q.queryKey[4] === "on-remote" && refStale(q),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["repo", repoPath, "commit"],
+          predicate: (q) => q.queryKey[4] === "remotes" && refStale(q),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["repo", repoPath, "web-remotes"],
+          predicate: refStale,
+        });
+        void queryClient.invalidateQueries({
+          queryKey: remotesOptions(repoPath).queryKey,
+          exact: true,
+          predicate: refStale,
         });
       }
       if (actions.has("refresh-op-state")) {
@@ -2188,6 +2204,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           Copy SHA
         </ContextMenuItem>
         <ViewCommitItem
+          key={commit.hash}
           item={ContextMenuItem}
           repoPath={repoPath}
           sha={commit.hash}
@@ -2464,7 +2481,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
             </>
           )}
         </ContextMenuTrigger>
-        <ContextMenuContent className="min-w-60">
+        <ContextMenuContent className="max-w-(--available-width) min-w-60">
           {renderCommitMenu()}
         </ContextMenuContent>
       </ContextMenu>

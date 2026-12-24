@@ -63,7 +63,7 @@ const REVIEWED = {
   "src/features/issues/LocalIssueView.tsx": `${SETTLED_ONLY}, outside the fence (forge arm needs canPublishForge)`,
   "src/features/tags/CreateReleaseDialog.tsx": `${SETTLED_ONLY} (TagsPanel item and request effect gate on releaseCreate, TagDetailView's button on ghReady, the palette on releaseCreate; a repo switch closes it via useFinishAndSurface, and its View reopen needs the same repo)`,
   "src/features/repository/RepositoryMenu.tsx":
-    "no pending window: its labels render under settled gates",
+    "its own labels render under settled gates; View on takes its label from useViewOnHost and can render before the probe settles",
   "src/features/repository/view-on-host.tsx":
     "no pending window: the label reads the saved provider, and a held item takes it",
   "src/features/repository/RepoList.tsx":

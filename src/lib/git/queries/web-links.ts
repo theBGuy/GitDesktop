@@ -2,12 +2,14 @@ import { queryOptions, useQuery } from "@tanstack/react-query";
 import * as api from "../api";
 import { commitRev } from "../ref-name";
 
-/** Every configured remote with the provider its URL names. Local reads only. */
+/** Every configured remote with the provider its URL names. Local reads only.
+ *  Stale at once, as {@link commitRemotesOptions} is: a remote added in a terminal
+ *  must be listed by the time a commit is found on it. */
 export const webRemotesOptions = (repo: string) =>
   queryOptions({
     queryKey: ["repo", repo, "web-remotes"] as const,
     queryFn: () => api.forgeWebRemotes(repo),
-    staleTime: 30_000,
+    staleTime: 0,
     networkMode: "always",
   });
 
@@ -18,7 +20,8 @@ export function useWebRemotes(repo: string, enabled: boolean) {
 }
 
 /** The configured remotes whose tracking refs reach `sha`. Stale at once: a push
- *  from a terminal flips the answer, and nothing in the app sees it. */
+ *  from a terminal flips the answer, and a menu can open before the refs stamp has
+ *  polled and re-read it. */
 export const commitRemotesOptions = (repo: string, sha: string) =>
   queryOptions({
     queryKey: ["repo", repo, "commit", sha, "remotes"] as const,
@@ -34,7 +37,8 @@ export function useCommitRemotes(repo: string, sha: string, enabled: boolean) {
 }
 
 /** Whether `sha` is in the history of the commit HEAD names. Both are full
- *  commit ids, so the answer never goes stale. */
+ *  commit ids, so the answer holds until a shallow clone is deepened, which can
+ *  turn a no into a yes. */
 export const commitInHistoryOptions = (
   repo: string,
   sha: string,
@@ -43,6 +47,7 @@ export const commitInHistoryOptions = (
   queryOptions({
     queryKey: ["repo", repo, "commit", sha, "in-history", headOid] as const,
     queryFn: async () => {
+      if (sha.toLowerCase() === headOid.toLowerCase()) return true;
       const { mergeBase } = await api.gitMergeBase(
         repo,
         commitRev(sha),
@@ -54,12 +59,12 @@ export const commitInHistoryOptions = (
     networkMode: "always",
   });
 
-/** What sits at a working-tree path now. Nothing is cached past the reader, so
- *  each menu that opens reads the disk again. */
+/** What sits now at a path from a commit's or pull request's file list. Nothing is
+ *  cached past the reader, so each menu that opens reads the disk again. */
 export const workingPathKindOptions = (repo: string, relPath: string) =>
   queryOptions({
     queryKey: ["repo", repo, "path-kind", relPath] as const,
-    queryFn: () => api.pathKind(repo, relPath),
+    queryFn: () => api.committedPathKind(repo, relPath),
     staleTime: 0,
     gcTime: 0,
     retry: false,

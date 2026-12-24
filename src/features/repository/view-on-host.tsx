@@ -3,7 +3,7 @@ import {
   type UseQueryResult,
   useQuery,
 } from "@tanstack/react-query";
-import type { ComponentType, ReactNode } from "react";
+import { type ComponentType, type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { forgeWebLink, type WebLinkTarget } from "@/lib/git/api";
@@ -28,6 +28,7 @@ import { openExternalUrl } from "@/lib/open-external-url";
 import { lensFromReads } from "@/lib/repo-lens/queries";
 import { useSettings } from "@/lib/settings/queries";
 import { toastError } from "@/lib/toast";
+import { cn } from "@/lib/utils";
 import {
   BRANCH_PLACE_SENTENCE,
   branchLinkState,
@@ -39,6 +40,7 @@ import {
   type LinkState,
   pushedPlace,
   REMOTE_HOLD_SENTENCE,
+  unsettled,
 } from "./web-link-state";
 
 /** Whether this repository has a page on a host, and what the link surfaces need
@@ -51,16 +53,14 @@ export interface ViewOnHost {
 }
 
 /** The gate's remotes half is the asker's: only a listed `upstream` reads it. */
-function forgeFacts(
-  data: ForgeStatus | undefined,
-  failed: boolean,
-): ForgeFacts {
-  if (data !== undefined)
-    return {
-      provider: data.provider,
-      lensGate: lensFromReads(data, ["upstream"], undefined).gate,
-    };
-  return failed ? "failed" : "pending";
+function forgeFacts(read: LinkRead<ForgeStatus>): ForgeFacts {
+  const { data } = read;
+  if (data === undefined) return read.failed ? "failed" : "pending";
+  return {
+    provider: data.provider,
+    lensGate: lensFromReads(data, ["upstream"], undefined).gate,
+    waits: unsettled(read),
+  };
 }
 
 /**
@@ -68,10 +68,11 @@ function forgeFacts(
  * The forge status is read from the cache and never fetched here: the
  * repository's own observers run it, and a menu must not start a network probe.
  *
- * Until it answers, the recents entry's provider stands in, which a local parse
- * of origin's host saves on every open. A host only `gh` can name (GitHub
- * Enterprise, an SSH alias) saves none, so its items wait for a signed-in answer
- * rather than offer a click that would fail.
+ * While the status names no provider, the recents entry's stands in, which a local
+ * parse of origin's host saves on every open. A host only `gh` can name (GitHub
+ * Enterprise, an SSH alias) saves none, so its items wait for a signed-in answer.
+ * The label is for the repository menu and for held items: a live one is named
+ * after the remote it opens.
  */
 export function useViewOnHost(repoPath: string): ViewOnHost {
   const forge = useQuery({ ...forgeStatusOptions(repoPath), enabled: false });
@@ -82,8 +83,24 @@ export function useViewOnHost(repoPath: string): ViewOnHost {
     present: provider !== undefined,
     provider,
     label: providerLabel(provider),
-    forge: forgeFacts(forge.data, forge.isError),
+    forge: forgeFacts(linkRead(forge)),
   };
+}
+
+/** The forge status as the cache holds it once a press's own reads have finished:
+ *  one that landed meanwhile counts, and none is ever started. */
+function cachedForgeFacts(
+  queryClient: QueryClient,
+  repoPath: string,
+): ForgeFacts {
+  const state = queryClient.getQueryState<ForgeStatus>(
+    forgeStatusOptions(repoPath).queryKey,
+  );
+  return forgeFacts({
+    data: state?.data,
+    failed: state?.status === "error",
+    fetching: state?.fetchStatus === "fetching",
+  });
 }
 
 /** A query as {@link LinkRead}. */
@@ -149,7 +166,9 @@ type MenuItem = ComponentType<{
   children?: ReactNode;
 }>;
 
-/** One View on item, for either menu family. */
+/** One View on item, for either menu family. Render it inside the menu's content:
+ *  whether it shows is decided at that mount, since an item added to an open menu
+ *  would move the ones under the pointer. */
 export function ViewOnHostItem({
   item: Item,
   repoPath,
@@ -162,10 +181,12 @@ export function ViewOnHostItem({
   /** Runs first on a live press, for what the menu's host does on a pick. */
   onPress?: () => void;
 }) {
-  if (state.kind === "absent") return null;
+  const [offered] = useState(state.kind !== "absent");
+  if (!offered || state.kind === "absent") return null;
   return (
     <Item
-      className={MENU_HELD_ROW_CLASS}
+      // A remote's name can be one long word, and the menu clips its overflow.
+      className={cn(MENU_HELD_ROW_CLASS, "wrap-anywhere")}
       disabled={state.kind !== "live"}
       onClick={() => {
         if (state.kind !== "live") return;
@@ -201,7 +222,7 @@ export function ViewCommitItem({
     ...repoStatusOptions(repoPath),
     select: selectUpstreamRemote,
     enabled: false,
-  }).data;
+  });
   const state = commitLinkState({
     present,
     provider,
@@ -209,13 +230,13 @@ export function ViewCommitItem({
     sha,
     holders: linkRead(holders),
     remotes: linkRead(remotes),
-    upstreamRemote: upstreamRemote ?? null,
+    upstreamRemote: linkRead(upstreamRemote),
   });
   return <ViewOnHostItem item={item} repoPath={repoPath} state={state} />;
 }
 
 /** Why the palette entry opened nothing. Its reads have finished by then, so
- *  "checking" is a forge status that hasn't answered. */
+ *  "checking" is a forge status still being read. */
 const COMMIT_HOLD_TOAST: Record<
   CommitLinkHold,
   (sha: string, remote: string) => string
@@ -237,34 +258,37 @@ async function settledRead<T>(run: Promise<T>): Promise<LinkRead<T>> {
 }
 
 /** The palette's route to a commit's page: reads both answers now, then opens
- *  the page or says why not. Pinned to the pressed repository and commit. */
+ *  the page or says why not. Pinned to the pressed repository and commit. The
+ *  status is the press's too, read only when the cache has none and waited for
+ *  only when several remotes hold the commit. */
 export function openCommitPage(
   queryClient: QueryClient,
   repoPath: string,
   sha: string,
-  { present, provider, forge }: ViewOnHost,
+  { present, provider }: ViewOnHost,
 ): Promise<void> {
   return once(JSON.stringify([repoPath, "commit-page", sha]), async () => {
+    const upstream = settledRead(
+      queryClient
+        .ensureQueryData(repoStatusOptions(repoPath))
+        .then(selectUpstreamRemote),
+    );
     const [holders, remotes] = await Promise.all([
       settledRead(queryClient.fetchQuery(commitRemotesOptions(repoPath, sha))),
-      settledRead(
-        queryClient.fetchQuery({
-          ...webRemotesOptions(repoPath),
-          staleTime: 0,
-        }),
-      ),
+      settledRead(queryClient.fetchQuery(webRemotesOptions(repoPath))),
     ]);
-    const status = queryClient.getQueryData<RepoStatus>(
-      repoStatusOptions(repoPath).queryKey,
-    );
+    const upstreamRemote =
+      (holders.data?.length ?? 0) > 1
+        ? await upstream
+        : { data: null, failed: false, fetching: false };
     const state = commitLinkState({
       present,
       provider,
-      forge,
+      forge: cachedForgeFacts(queryClient, repoPath),
       sha,
       holders,
       remotes,
-      upstreamRemote: status ? selectUpstreamRemote(status) : null,
+      upstreamRemote,
     });
     if (state.kind === "live")
       await openWebLink(repoPath, state.remote, state.target);
@@ -275,30 +299,28 @@ export function openCommitPage(
 
 /** The palette's route to a branch's page: reads the branch's own row and the
  *  remotes now, then opens the page or says why not. Pinned to the pressed
- *  repository and branch. The row, never the status head, which spells a local
- *  upstream and a failed tracking read the same way. */
+ *  repository and branch. The place comes from the row, never the status head,
+ *  which spells a local upstream and a failed tracking read the same way. */
 export function openBranchPage(
   queryClient: QueryClient,
   repoPath: string,
-  branch: string,
-  { present, provider, forge }: ViewOnHost,
+  /** The status's current branch, and whether it has no commit yet. */
+  { name: branch, unborn }: { name: string; unborn: boolean },
+  { present, provider }: ViewOnHost,
 ): Promise<void> {
   return once(JSON.stringify([repoPath, "branch-page", branch]), async () => {
     const [list, remotes] = await Promise.all([
       settledRead(
         queryClient.fetchQuery({ ...branchesOptions(repoPath), staleTime: 0 }),
       ),
-      settledRead(
-        queryClient.fetchQuery({
-          ...webRemotesOptions(repoPath),
-          staleTime: 0,
-        }),
-      ),
+      settledRead(queryClient.fetchQuery(webRemotesOptions(repoPath))),
     ]);
+    const forge = cachedForgeFacts(queryClient, repoPath);
     const row = {
       kind: "local",
       branch: list.data?.find((b) => b.name === branch),
       list,
+      unborn,
     } as const;
     const state = branchLinkState({ present, provider, forge, remotes, row });
     if (state.kind === "absent") return;
@@ -311,8 +333,8 @@ export function openBranchPage(
       toast.info(BRANCH_PLACE_SENTENCE[place.hold](branch));
       return;
     }
-    // The reads have finished, so a page still being checked waits on a forge
-    // status that hasn't answered.
+    // The press's reads have finished, so a page still being checked waits on a
+    // forge status that is being read.
     const hold = state.hold === "no-web-page" ? state.hold : "check-failed";
     toast.info(REMOTE_HOLD_SENTENCE[hold](place.remote));
   });
