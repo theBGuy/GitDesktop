@@ -4,6 +4,7 @@
 //! working directory, like the PR commands.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,8 @@ use crate::error::{AppError, AppResult};
 use crate::github::gh_unreadable;
 use crate::github::runner::{
     gh_auth_epoch, gh_host_for_repo, gh_output_ok, run_gh, run_gh_cached_get,
-    run_gh_cached_get_raw_on_host, run_gh_input, run_gh_on_host, run_gh_raw, GH_NETWORK_TIMEOUT,
+    run_gh_cached_get_raw_on_host, run_gh_input, run_gh_on_host, run_gh_raw, GhOutput,
+    GH_NETWORK_TIMEOUT,
 };
 use crate::github::workflow_inputs::{parse_workflow_dispatch_inputs, WorkflowInput};
 
@@ -1119,7 +1121,7 @@ pub async fn gh_run_cancel(repo_path: String, run_id: u64) -> AppResult<()> {
 /// gh's refusal while the run (or job) hasn't completed. It arrives on stderr with
 /// a non-zero exit, yet is a pending state, not a failure: the frontend matches it
 /// to show "being archived" and poll.
-const GH_LOG_IN_PROGRESS: &str = "is still in progress; logs will be available";
+const GH_LOG_IN_PROGRESS: &str = "is still in progress; logs will be available when it is complete";
 
 /// The verdict on a `gh run view --log`/`--log-failed` read. Per gh 2.94.0's
 /// `pkg/cmd/run/view/view.go`, log text goes only to stdout and exits 0 whatever
@@ -1132,10 +1134,10 @@ fn log_output_verdict(code: i32, stdout: String, stderr: &str) -> AppResult<Stri
     if code == 0 {
         return Ok(stdout);
     }
-    let msg = stderr.trim();
-    if msg.contains(GH_LOG_IN_PROGRESS) {
-        return Ok(msg.to_string());
+    if let Some(pending) = stderr.lines().find(|l| l.contains(GH_LOG_IN_PROGRESS)) {
+        return Ok(pending.trim().to_string());
     }
+    let msg = stderr.trim();
     Err(AppError::Gh(if msg.is_empty() {
         format!("gh exited with code {code}")
     } else {
@@ -1143,9 +1145,368 @@ fn log_output_verdict(code: i32, stdout: String, stderr: &str) -> AppResult<Stri
     }))
 }
 
-/// Logs of only the failed steps (`gh run view --log-failed`), tail-capped.
-/// Read raw so [`log_output_verdict`] can tell gh's in-progress refusal from a
-/// real failure.
+/// Whether a log read covers one job or a whole run. Only a run's log gets job
+/// headings, since it lists its jobs one after another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogScope {
+    Job,
+    Run,
+}
+
+const JOB_HEADING_OPEN: &str = "===== Job: ";
+const JOB_HEADING_CLOSE: &str = " =====";
+
+/// The heading a cleaned log ended with, when no other line followed it.
+#[derive(PartialEq, Eq)]
+enum LastHeading {
+    None,
+    /// A step's name, from gh's prefix or a composite action's marker.
+    Step(String),
+    /// A `##[group]` line of the log itself.
+    Group(String),
+}
+
+/// A cleaned log being written. A step heading is held until the next line or
+/// heading, so one that repeats the last heading, or whose step is skipped with
+/// nothing under it, is not printed.
+struct CleanLog {
+    out: String,
+    scope: LogScope,
+    /// The held heading and its marker's id (`None` for a step gh named).
+    held: Option<(String, Option<String>)>,
+    last: LastHeading,
+    /// The composite action steps still open, outermost first: marker id and name.
+    open: Vec<(String, String)>,
+    /// Whether any message text was printed. Headings, blank lines and a step's
+    /// result line are not message text.
+    has_text: bool,
+}
+
+impl CleanLog {
+    fn hold(&mut self, title: &str, id: Option<&str>) {
+        self.print_held();
+        if !title.trim().is_empty() {
+            self.held = Some((title.to_string(), id.map(str::to_string)));
+        }
+    }
+
+    fn print_held(&mut self) {
+        let Some((title, _)) = self.held.take() else {
+            return;
+        };
+        let repeated = match &self.last {
+            LastHeading::Step(last) | LastHeading::Group(last) => *last == title,
+            LastHeading::None => false,
+        };
+        if !repeated {
+            self.out.push_str(&format!("--- {title} ---\n"));
+            self.last = LastHeading::Step(title);
+        }
+    }
+
+    fn drop_skipped(&mut self, id: &str) {
+        let held = self.held.as_ref().and_then(|(_, id)| id.as_deref());
+        if held == Some(id) {
+            self.held = None;
+        }
+    }
+
+    fn start_step(&mut self, id: &str, name: &str) {
+        self.hold(name, Some(id));
+        self.open.push((id.to_string(), name.to_string()));
+    }
+
+    fn end_step(&mut self, id: &str, result: StepResult, newline: &str) {
+        let at = self.open.iter().rposition(|(open, _)| open == id);
+        let name = at.and_then(|at| self.open.drain(at..).next());
+        let result = match result {
+            StepResult::Succeeded => return,
+            // A skipped step's heading goes only while nothing is printed under it.
+            StepResult::Skipped => {
+                if name.is_some() {
+                    self.drop_skipped(id);
+                }
+                return;
+            }
+            StepResult::Unsuccessful(result) => result,
+        };
+        self.print_held();
+        self.out.push_str(result);
+        if let Some((_, name)) = name.filter(|(_, name)| !name.trim().is_empty()) {
+            self.out.push_str(&format!(": {name}"));
+        }
+        self.out.push_str(newline);
+        self.last = LastHeading::None;
+    }
+
+    fn job(&mut self, name: &str) {
+        self.print_held();
+        if !self.out.is_empty() {
+            self.out.push('\n');
+        }
+        self.out
+            .push_str(&format!("{JOB_HEADING_OPEN}{name}{JOB_HEADING_CLOSE}\n"));
+        self.last = LastHeading::None;
+    }
+
+    fn group(&mut self, title: &str, newline: &str) {
+        if self.held.as_ref().is_some_and(|(held, _)| held == title) {
+            self.held = None;
+        }
+        self.print_held();
+        if !matches!(&self.last, LastHeading::Step(last) if last == title) {
+            self.out.push_str(&format!("--- {title} ---{newline}"));
+        }
+        self.last = LastHeading::Group(title.to_string());
+    }
+
+    fn line(&mut self, label: &str, text: &str, newline: &str) {
+        self.print_held();
+        self.has_text |= !label.is_empty() || !text.trim().is_empty();
+        // `cap_run_log` finds a run's jobs by their headings, so output spelled like
+        // one gets a space in front.
+        if self.scope == LogScope::Run && label.is_empty() && job_heading_at(text).is_some() {
+            self.out.push(' ');
+        }
+        for part in [label, text, newline] {
+            self.out.push_str(part);
+        }
+        self.last = LastHeading::None;
+    }
+}
+
+/// gh's `--log` text as GitHub's own log page reads it. gh puts `<job>TAB<step>TAB`
+/// before each line, the step being `UNKNOWN STEP` when it can't name one. The
+/// runner stamps a message once, on its first line, and only a stamped line can hold
+/// one of its markers: a later line loses just the prefix and its color codes. A
+/// line without the prefix loses only its color codes, and a marker that can't be
+/// read stays as text. In a run's log, a line spelled like a job heading gets a space
+/// in front.
+fn clean_log(raw: &str, scope: LogScope) -> String {
+    write_clean_log(raw, scope).out
+}
+
+/// [`clean_log`]'s text, with whether it holds any message.
+fn write_clean_log(raw: &str, scope: LogScope) -> CleanLog {
+    let mut log = CleanLog {
+        out: String::with_capacity(raw.len()),
+        scope,
+        held: None,
+        last: LastHeading::None,
+        open: Vec::new(),
+        has_text: false,
+    };
+    let mut prefix: Option<LogPrefix> = None;
+    for piece in raw.split_inclusive('\n') {
+        let (line, newline) = match piece.strip_suffix('\n') {
+            Some(line) => (line, "\n"),
+            None => (piece, ""),
+        };
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let split = split_log_prefix(line);
+        if let Some((found, _)) = split {
+            let new_job = prefix.is_none_or(|p| p.job != found.job);
+            if new_job && scope == LogScope::Run {
+                log.job(found.job);
+            }
+            if new_job || prefix.is_none_or(|p| p.step != found.step) {
+                let named = found.step != GH_UNKNOWN_STEP;
+                log.hold(if named { found.step } else { "" }, None);
+                // Composite steps never outlive the step gh names.
+                log.open.clear();
+            }
+            prefix = Some(found);
+        }
+        let Some(text) = split.and_then(|(_, stamped)| stamped) else {
+            let own = prefix.and_then(|p| line.strip_prefix(p.whole));
+            log.line("", &strip_color_codes(own.unwrap_or(line)), newline);
+            continue;
+        };
+        let text = strip_color_codes(text);
+        if text == "##[endgroup]" {
+            continue;
+        }
+        if let Some((id, display)) = start_marker(&text) {
+            let name = unescape_marker(display);
+            log.start_step(id, name.split(['\r', '\n']).next().unwrap_or_default());
+        } else if let Some((id, result)) = end_marker(&text) {
+            log.end_step(id, result, newline);
+        } else if let Some(title) = text.strip_prefix("##[group]") {
+            log.group(title, newline);
+        } else if let Some(rest) = text.strip_prefix("##[error]") {
+            log.line("Error: ", rest, newline);
+        } else if let Some(rest) = text.strip_prefix("##[warning]") {
+            log.line("Warning: ", rest, newline);
+        } else if let Some(rest) = text.strip_prefix("##[notice]") {
+            log.line("Notice: ", rest, newline);
+        } else {
+            let command = text
+                .strip_prefix("[command]")
+                .or_else(|| text.strip_prefix("##[command]"));
+            log.line("", command.unwrap_or(&text), newline);
+        }
+    }
+    log.print_held();
+    log
+}
+
+/// How a composite action's step ended, from its end marker.
+enum StepResult {
+    Succeeded,
+    Skipped,
+    /// The words its result line opens with.
+    Unsuccessful(&'static str),
+}
+
+/// A readable start marker's id and its display name, still escaped.
+fn start_marker(text: &str) -> Option<(&str, &str)> {
+    let fields = marker_fields(text, "##[start-action ")?;
+    Some((marker_id(fields)?, marker_field(fields, "display")?))
+}
+
+/// A readable end marker's id and result. `outcome` is the step's own result and
+/// `conclusion` the one after `continue-on-error`.
+fn end_marker(text: &str) -> Option<(&str, StepResult)> {
+    let fields = marker_fields(text, "##[end-action ")?;
+    let result = match marker_field(fields, "outcome")? {
+        "success" => StepResult::Succeeded,
+        "skipped" => StepResult::Skipped,
+        "cancelled" => StepResult::Unsuccessful("Step cancelled"),
+        "failure" if marker_field(fields, "conclusion") == Some("success") => {
+            StepResult::Unsuccessful("Step failed (continue-on-error)")
+        }
+        "failure" => StepResult::Unsuccessful("Step failed"),
+        _ => return None,
+    };
+    Some((marker_id(fields)?, result))
+}
+
+/// The `key=value;…` inside a `##[start-action …]` or `##[end-action …]` marker. The
+/// runner escapes `]` in a value, so a line with one before its end isn't a marker.
+fn marker_fields<'a>(text: &'a str, open: &str) -> Option<&'a str> {
+    let fields = text.strip_prefix(open)?.strip_suffix(']')?;
+    let whole = !fields.contains(']') && fields.split(';').all(|field| field.contains('='));
+    whole.then_some(fields)
+}
+
+/// The runner never writes an empty id.
+fn marker_id(fields: &str) -> Option<&str> {
+    marker_field(fields, "id").filter(|id| !id.is_empty())
+}
+
+fn marker_field<'a>(fields: &'a str, key: &str) -> Option<&'a str> {
+    fields
+        .split(';')
+        .filter_map(|field| field.split_once('='))
+        .find_map(|(name, value)| (name == key).then_some(value))
+}
+
+/// Undo the runner's escaping of a marker's value. `%25` goes last, so an escaped
+/// percent sign can't form another escape.
+fn unescape_marker(value: &str) -> String {
+    value
+        .replace("%3B", ";")
+        .replace("%0D", "\r")
+        .replace("%0A", "\n")
+        .replace("%5D", "]")
+        .replace("%25", "%")
+}
+
+const GH_UNKNOWN_STEP: &str = "UNKNOWN STEP";
+
+/// gh's `<job>TAB<step>TAB` in front of a log line.
+#[derive(Clone, Copy)]
+struct LogPrefix<'a> {
+    whole: &'a str,
+    job: &'a str,
+    step: &'a str,
+}
+
+/// gh's prefix and, on a stamped line, the text after the timestamp. Two tabs alone
+/// don't make a prefix (tool output can hold them), so a timestamp or gh's
+/// placeholder step must confirm it.
+fn split_log_prefix(line: &str) -> Option<(LogPrefix<'_>, Option<&str>)> {
+    let mut parts = line.splitn(3, '\t');
+    let (job, step, rest) = (parts.next()?, parts.next()?, parts.next()?);
+    let prefix = LogPrefix {
+        whole: &line[..line.len() - rest.len()],
+        job,
+        step,
+    };
+    let rest = rest.strip_prefix('\u{feff}').unwrap_or(rest);
+    let stamped = strip_timestamp(rest);
+    (stamped.is_some() || step == GH_UNKNOWN_STEP).then_some((prefix, stamped))
+}
+
+/// The text after a leading `YYYY-MM-DDTHH:MM:SS[.fraction]Z` and its space. The
+/// runner always writes the space, so a time with other text behind it is a
+/// message's own.
+fn strip_timestamp(s: &str) -> Option<&str> {
+    const SHAPE: &[u8] = b"dddd-dd-ddTdd:dd:dd";
+    let head = s.as_bytes().get(..SHAPE.len())?;
+    let shaped = SHAPE.iter().zip(head).all(|(&want, &got)| match want {
+        b'd' => got.is_ascii_digit(),
+        _ => got == want,
+    });
+    if !shaped {
+        return None;
+    }
+    let mut tail = &s[SHAPE.len()..];
+    if let Some(fraction) = tail.strip_prefix('.') {
+        tail = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    let tail = tail.strip_prefix('Z')?;
+    if tail.is_empty() {
+        return Some(tail);
+    }
+    tail.strip_prefix(' ')
+}
+
+/// Drop real ANSI escapes, and color codes in gh's caret spelling (`^[[36;1m`) with
+/// the one `^[[K` that GCC and grep write right behind them. Other caret text stays:
+/// a log may print it itself.
+fn strip_color_codes(line: &str) -> String {
+    let line = crate::forge::strip_ansi_escapes(line);
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line.as_str();
+    while let Some(at) = rest.find("^[[") {
+        out.push_str(&rest[..at]);
+        let params = &rest[at + 3..];
+        match params
+            .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ';' | ':'))
+            .strip_prefix('m')
+        {
+            Some(after) => rest = after.strip_prefix("^[[K").unwrap_or(after),
+            None => {
+                out.push('^');
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A log read's text: [`log_output_verdict`]'s answer, cleaned only when it is log
+/// text (the in-progress sentence passes as gh wrote it).
+fn log_read_text(code: i32, stdout: String, stderr: &str, scope: LogScope) -> AppResult<String> {
+    let text = log_output_verdict(code, stdout, stderr)?;
+    Ok(if code == 0 {
+        clean_log(&text, scope)
+    } else {
+        text
+    })
+}
+
+/// A run's log read, cleaned and then capped, so the cap counts what the reader gets.
+fn run_log_outcome(code: i32, stdout: String, stderr: &str, cap: usize) -> AppResult<String> {
+    let text = log_read_text(code, stdout, stderr, LogScope::Run)?;
+    Ok(cap_run_log(text, cap, LOG_CUT_MARK))
+}
+
+/// Logs of only the failed steps (`gh run view --log-failed`), cleaned and
+/// tail-capped. Read raw so [`log_output_verdict`] can tell gh's in-progress
+/// refusal from a real failure.
 pub async fn gh_run_failed_logs(repo_path: String, run_id: u64) -> AppResult<String> {
     let id = run_id.to_string();
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
@@ -1155,54 +1516,124 @@ pub async fn gh_run_failed_logs(repo_path: String, run_id: u64) -> AppResult<Str
         GH_NETWORK_TIMEOUT,
     )
     .await?;
-    let text = log_output_verdict(out.code, out.stdout_lossy(), &out.stderr)?;
-    Ok(tail_capped(text, RUN_LOG_CAP))
+    run_log_outcome(out.code, out.stdout_lossy(), &out.stderr, RUN_LOG_CAP)
 }
 
+const LOG_CUT_MARK: &str = "…(earlier output truncated)\n";
+
 /// `text` whole when it fits in `cap` bytes; otherwise its tail behind a truncation
-/// marker, the cut moved forward to a char boundary so the tail never exceeds `cap`.
+/// marker.
 fn tail_capped(text: String, cap: usize) -> String {
     if text.len() <= cap {
         return text;
     }
-    let mut start = text.len() - cap;
+    format!("{LOG_CUT_MARK}{}", &text[tail_start(&text, cap)..])
+}
+
+/// Where the last `cap` bytes of `text` begin, moved forward to a char boundary so
+/// the tail never exceeds `cap`.
+fn tail_start(text: &str, cap: usize) -> usize {
+    let mut start = text.len().saturating_sub(cap);
     while !text.is_char_boundary(start) {
         start += 1;
     }
-    format!("…(earlier output truncated)\n{}", &text[start..])
+    start
 }
 
-/// Logs for one job, for AI debugging. Prefers the failed-step logs (highest
-/// signal); falls back to the full job log when gh returns nothing for
-/// `--log-failed`. Tighter cap than the run-level logs since this is fed to a
-/// model. Read raw so [`log_output_verdict`] can tell gh's in-progress refusal
-/// from a real failure.
+/// Cap a run's cleaned log to its tail behind `cut_mark`. A tail that starts inside
+/// a job's log leads with that job's heading, which counts toward `cap`; when making
+/// room for it would reach the next job, the tail starts at that job instead. A log
+/// without [`clean_log`]'s job headings, or a `cap` with no room for the heading,
+/// gets a plain tail. The MCP server cuts the same text again, at a smaller cap.
+pub(crate) fn cap_run_log(text: String, cap: usize, cut_mark: &str) -> String {
+    if text.len() <= cap {
+        return text;
+    }
+    let start = tail_start(&text, cap);
+    let led = job_heading_before(&text, start).and_then(|(at, heading)| {
+        let room = cap.checked_sub(heading.len() + 1)?;
+        let heading_end = (at + heading.len() + 1).min(text.len());
+        Some((heading, heading_end.max(tail_start(&text, room))))
+    });
+    let Some((heading, from)) = led else {
+        return format!("{cut_mark}{}", &text[start..]);
+    };
+    // Blank lines before the next job's heading are nothing for this one to introduce.
+    let reach = text.len() - text[from..].trim_start_matches('\n').len();
+    match first_job_heading_in(&text, start..=reach) {
+        Some(next_job) => format!("{cut_mark}{}", &text[next_job..]),
+        None => format!("{cut_mark}{heading}\n{}", &text[from..]),
+    }
+}
+
+/// Where the first job heading that starts within `range` begins. Only a line start
+/// of `text` counts, so the rest of a cut line is never read as a heading.
+fn first_job_heading_in(text: &str, mut range: RangeInclusive<usize>) -> Option<usize> {
+    range.find(|&at| {
+        let line_start = at == 0 || text.as_bytes()[at - 1] == b'\n';
+        line_start && job_heading_at(&text[at..]).is_some()
+    })
+}
+
+/// `text`'s first line when it is a job heading.
+fn job_heading_at(text: &str) -> Option<&str> {
+    let line = text.split('\n').next()?;
+    line.strip_prefix(JOB_HEADING_OPEN)?
+        .ends_with(JOB_HEADING_CLOSE)
+        .then_some(line)
+}
+
+/// The last job heading that starts before `end`, with its offset.
+fn job_heading_before(text: &str, end: usize) -> Option<(usize, &str)> {
+    let mut line_end = end;
+    loop {
+        let at = text[..line_end].rfind('\n').map_or(0, |i| i + 1);
+        if at < end {
+            if let Some(heading) = job_heading_at(&text[at..]) {
+                return Some((at, heading));
+            }
+        }
+        line_end = at.checked_sub(1)?;
+    }
+}
+
 const JOB_LOG_CAP: usize = 60_000;
 
+/// Logs for one job, for AI debugging. Prefers the failed-step logs (highest
+/// signal); falls back to the full job log when those hold no message text.
+/// Tighter cap than the run-level logs since this is fed to a model. Read raw so
+/// [`log_output_verdict`] can tell gh's in-progress refusal from a real failure.
 pub async fn gh_job_logs(repo_path: String, job_id: u64) -> AppResult<String> {
     let id = job_id.to_string();
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    let failed = run_gh_raw(
-        Some(&repo_path),
-        &["run", "view", "-R", &slug, "--job", &id, "--log-failed"],
-        GH_NETWORK_TIMEOUT,
-    )
+    let (repo, slug, id) = (repo_path.as_str(), slug.as_str(), id.as_str());
+    let text = job_log_text(|which| async move {
+        let args = ["run", "view", "-R", slug, "--job", id, which];
+        run_gh_raw(Some(repo), &args, GH_NETWORK_TIMEOUT).await
+    })
     .await?;
-    let failed_text = failed.stdout_lossy();
-    // Fall back to the full log only on a SUCCESSFUL empty answer: a refusal or
-    // failure would only repeat on the second read.
-    let text = if failed.code == 0 && failed_text.trim().is_empty() {
-        let full = run_gh_raw(
-            Some(&repo_path),
-            &["run", "view", "-R", &slug, "--job", &id, "--log"],
-            GH_NETWORK_TIMEOUT,
-        )
-        .await?;
-        log_output_verdict(full.code, full.stdout_lossy(), &full.stderr)?
-    } else {
-        log_output_verdict(failed.code, failed_text, &failed.stderr)?
-    };
     Ok(tail_capped(text, JOB_LOG_CAP))
+}
+
+/// One job's cleaned log through `read`, given gh's log flag.
+async fn job_log_text<F, Fut>(mut read: F) -> AppResult<String>
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: std::future::Future<Output = AppResult<GhOutput>>,
+{
+    let failed = read("--log-failed").await?;
+    let text = log_output_verdict(failed.code, failed.stdout_lossy(), &failed.stderr)?;
+    // Fall back to the full log only when a SUCCESSFUL read says nothing: a refusal
+    // or failure would only repeat on the second read.
+    if failed.code != 0 {
+        return Ok(text);
+    }
+    let log = write_clean_log(&text, LogScope::Job);
+    if log.has_text {
+        return Ok(log.out);
+    }
+    let full = read("--log").await?;
+    log_read_text(full.code, full.stdout_lossy(), &full.stderr, LogScope::Job)
 }
 
 /// `-L 100` because gh's own default stops at 50 (measured, gh 2.94), and this list is
@@ -4037,6 +4468,22 @@ mod tests {
             log_output_verdict(1, String::new(), pending).unwrap(),
             pending.trim()
         );
+        // Only gh's sentence, since the frontend matches the whole text.
+        assert_eq!(
+            log_output_verdict(
+                1,
+                String::new(),
+                &format!("warning: slow request\n{pending}")
+            )
+            .unwrap(),
+            pending.trim()
+        );
+
+        let reworded = "run 42 is still in progress; logs will be available soon";
+        assert!(matches!(
+            log_output_verdict(1, String::new(), reworded),
+            Err(AppError::Gh(msg)) if msg == reworded
+        ));
 
         // Exit 0 is the answer, empty included (no failed steps).
         assert_eq!(log_output_verdict(0, String::new(), "").unwrap(), "");
@@ -4044,5 +4491,781 @@ mod tests {
             log_output_verdict(0, "build\tStep\tok\n".to_string(), "").unwrap(),
             "build\tStep\tok\n"
         );
+    }
+
+    #[test]
+    fn clean_log_reads_like_githubs_page() {
+        let raw = concat!(
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t\u{feff}2026-12-23T07:20:27.3462095Z Current runner version: '2.338.2'\n",
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t2026-12-23T07:20:27.3495114Z ##[group]Operating System\n",
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t2026-12-23T07:20:27.3495753Z Microsoft Windows Server 2025\n",
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t2026-12-23T07:20:27.3496332Z 10.0.26100\n",
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t2026-12-23T07:20:27.3496821Z Datacenter\n",
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t2026-12-23T07:20:27.3497291Z ##[endgroup]\n",
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t2026-12-23T07:20:29.4138276Z [command]\"C:\\Program Files\\Git\\bin\\git.exe\" version\n",
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t2026-12-23T07:25:20.1330077Z ^[[1m^[[91merror[E0432]^[[0m^[[1m^[[97m: unresolved import `windows_sys::Win32::System::JobObjects::CreateJobObjectW`^[[0m\n",
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t2026-12-23T07:25:20.1331257Z    ^[[1m^[[96m--> ^[[0msrc\\proc_tree.rs:126:39\n",
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t2026-12-23T07:25:20.1331648Z     ^[[1m^[[96m|^[[0m\n",
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t2026-12-23T07:25:20.1332250Z ^[[1m^[[96m126^[[0m ^[[1m^[[96m|^[[0m             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,\n",
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t2026-12-23T07:27:50.9422240Z ##[error]Process completed with exit code 1.\n",
+        );
+        let want = concat!(
+            "Current runner version: '2.338.2'\n",
+            "--- Operating System ---\n",
+            "Microsoft Windows Server 2025\n",
+            "10.0.26100\n",
+            "Datacenter\n",
+            "\"C:\\Program Files\\Git\\bin\\git.exe\" version\n",
+            "error[E0432]: unresolved import `windows_sys::Win32::System::JobObjects::CreateJobObjectW`\n",
+            "   --> src\\proc_tree.rs:126:39\n",
+            "    |\n",
+            "126 |             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,\n",
+            "Error: Process completed with exit code 1.\n",
+        );
+        assert_eq!(clean_log(raw, LogScope::Job), want);
+    }
+
+    #[test]
+    fn clean_log_heads_each_job_of_a_run() {
+        let raw = concat!(
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t\u{feff}2026-12-23T07:20:27.3462095Z Current runner version: '2.338.2'\n",
+            "test (windows-2025 1/2)\tUNKNOWN STEP\t2026-12-23T07:27:53.1406552Z Cleaning up orphan processes\n",
+            "test (windows-2025 2/2)\tUNKNOWN STEP\t\u{feff}2026-12-23T07:20:27.3675203Z Current runner version: '2.338.2'\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Run),
+            concat!(
+                "===== Job: test (windows-2025 1/2) =====\n",
+                "Current runner version: '2.338.2'\n",
+                "Cleaning up orphan processes\n",
+                "\n",
+                "===== Job: test (windows-2025 2/2) =====\n",
+                "Current runner version: '2.338.2'\n",
+            )
+        );
+    }
+
+    #[test]
+    fn clean_log_gives_a_single_job_no_heading() {
+        let raw = "build\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z ok\n";
+        assert_eq!(clean_log(raw, LogScope::Job), "ok\n");
+    }
+
+    #[test]
+    fn clean_log_heads_a_named_step_where_it_changes() {
+        let raw = concat!(
+            "build\tCheckout\t2026-12-23T07:20:27.1Z one\n",
+            "build\tCheckout\t2026-12-23T07:20:27.2Z two\n",
+            "build\tTest\t2026-12-23T07:20:27.3Z three\n",
+            "lint\tTest\t2026-12-23T07:20:27.4Z four\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Job),
+            "--- Checkout ---\none\ntwo\n--- Test ---\nthree\n--- Test ---\nfour\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_keeps_tabs_and_leading_spaces_in_the_text() {
+        let raw = "b\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z   a\tb\tc\n";
+        assert_eq!(clean_log(raw, LogScope::Job), "  a\tb\tc\n");
+    }
+
+    #[test]
+    fn clean_log_keeps_a_line_without_the_prefix() {
+        let raw = "plain ##[error]text\n[command]x";
+        assert_eq!(clean_log(raw, LogScope::Run), raw);
+        let colored = "plain ^[[31mred^[[0m\n";
+        assert_eq!(clean_log(colored, LogScope::Run), "plain red\n");
+    }
+
+    #[test]
+    fn clean_log_keeps_a_tsv_line_whole() {
+        let raw = "name\tqty\tprice 2026-12-23T07:20:27Z\n";
+        assert_eq!(clean_log(raw, LogScope::Run), raw);
+    }
+
+    #[test]
+    fn clean_log_of_an_empty_answer_is_empty() {
+        assert_eq!(clean_log("", LogScope::Job), "");
+        assert_eq!(clean_log("", LogScope::Run), "");
+    }
+
+    #[test]
+    fn clean_log_keeps_an_empty_line() {
+        let raw =
+            "b\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z \r\nb\tUNKNOWN STEP\t2026-12-23T07:20:27.2Z\n";
+        assert_eq!(clean_log(raw, LogScope::Job), "\n\n");
+    }
+
+    #[test]
+    fn clean_log_reads_a_timestamp_without_a_fraction() {
+        let raw = "b\tTest\t2026-12-23T07:20:27Z ok\n";
+        assert_eq!(clean_log(raw, LogScope::Job), "--- Test ---\nok\n");
+    }
+
+    #[test]
+    fn clean_log_strips_real_escapes_and_only_color_caret_codes() {
+        let raw =
+            "b\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z \u{1b}[31;1mred\u{1b}[0m ^[[2K ^^[[0m^ ^[[\n";
+        assert_eq!(clean_log(raw, LogScope::Job), "red ^[[2K ^^ ^[[\n");
+    }
+
+    #[test]
+    fn strip_color_codes_drops_the_erase_a_color_code_brings() {
+        assert_eq!(
+            strip_color_codes("^[[01m^[[Ka.c:1:24:^[[m^[[K ^[[01;31m^[[Kerror: ^[[m^[[Kbad"),
+            "a.c:1:24: error: bad"
+        );
+        for kept in ["a ^[[K b", "a ^[[2K b"] {
+            assert_eq!(strip_color_codes(kept), kept);
+        }
+        assert_eq!(strip_color_codes("^[[0m^[[K^[[K"), "^[[K");
+    }
+
+    #[test]
+    fn strip_color_codes_reads_the_colon_form() {
+        assert_eq!(strip_color_codes("^[[38:2::255:0:0mred^[[0m"), "red");
+        assert_eq!(strip_color_codes("^[[:space:]]"), "^[[:space:]]");
+    }
+
+    #[test]
+    fn clean_log_translates_the_markers_and_keeps_others() {
+        let raw = concat!(
+            "b\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z ##[warning]careful\n",
+            "b\tUNKNOWN STEP\t2026-12-23T07:20:27.2Z ##[notice]note\n",
+            "b\tUNKNOWN STEP\t2026-12-23T07:20:27.3Z ##[debug]detail\n",
+            "b\tUNKNOWN STEP\t2026-12-23T07:20:27.4Z said ##[error]mid line\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Job),
+            "Warning: careful\nNotice: note\n##[debug]detail\nsaid ##[error]mid line\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_reads_a_messages_later_lines() {
+        let raw = concat!(
+            "build\tRun make\t2026-12-23T07:20:27.1Z ##[error]one\n",
+            "build\tRun make\t  ^[[31mtwo^[[0m\n",
+            "build\tRun make\t\n",
+            "name\tqty\tprice\n",
+            "build\tRun make\tthree\n",
+            "build\tRun test\tnot this message's\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Job),
+            concat!(
+                "--- Run make ---\n",
+                "Error: one\n",
+                "  two\n",
+                "\n",
+                "name\tqty\tprice\n",
+                "three\n",
+                "build\tRun test\tnot this message's\n",
+            )
+        );
+    }
+
+    #[test]
+    fn clean_log_keeps_a_messages_later_lines_as_its_own_text() {
+        let raw = concat!(
+            "b\tRun make\t2026-12-23T07:20:27.1Z ##[error]Service failed\n",
+            "b\tRun make\t2026-12-22T12:00:00Z: connection refused\n",
+            "b\tRun make\t##[endgroup]expected here\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Job),
+            concat!(
+                "--- Run make ---\n",
+                "Error: Service failed\n",
+                "2026-12-22T12:00:00Z: connection refused\n",
+                "##[endgroup]expected here\n",
+            )
+        );
+        let unnamed = concat!(
+            "b\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z ##[error]one\n",
+            "b\tUNKNOWN STEP\t##[error]^[[31mtwo^[[0m\n",
+        );
+        assert_eq!(
+            clean_log(unnamed, LogScope::Job),
+            "Error: one\n##[error]two\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_reads_an_unnamed_steps_first_line_without_a_timestamp() {
+        let raw = "b\tUNKNOWN STEP\tno stamp\n";
+        assert_eq!(clean_log(raw, LogScope::Job), "no stamp\n");
+    }
+
+    /// Lines as gh prints them for a job whose steps it can't name.
+    fn unnamed_step_log(texts: &[&str]) -> String {
+        texts
+            .iter()
+            .map(|text| format!("b\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z {text}\n"))
+            .collect()
+    }
+
+    fn clean_unnamed(texts: &[&str]) -> String {
+        clean_log(&unnamed_step_log(texts), LogScope::Job)
+    }
+
+    #[test]
+    fn clean_log_reads_both_command_spellings() {
+        assert_eq!(
+            clean_unnamed(&["[command]git version", "##[command]/usr/bin/docker build"]),
+            "git version\n/usr/bin/docker build\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_heads_a_composite_actions_steps() {
+        assert_eq!(
+            clean_unnamed(&[
+                "^[[36m##[start-action display=Set up;id=o.a]^[[0m",
+                "ready",
+                "##[end-action id=o.a;outcome=success;conclusion=success;duration_ms=1]",
+                "##[start-action display=Quiet;id=o.b]",
+                "##[end-action id=o.b;outcome=success;conclusion=success;duration_ms=1]",
+                "##[start-action display=;id=o.c]",
+                "unnamed",
+                "##[start-action display=Last;id=o.d]",
+            ]),
+            "--- Set up ---\nready\n--- Quiet ---\nunnamed\n--- Last ---\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_prints_a_held_heading_before_a_group() {
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Install;id=a]",
+                "##[group]Run npm ci",
+                "ok",
+            ]),
+            "--- Install ---\n--- Run npm ci ---\nok\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_unescapes_a_composite_steps_name() {
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Run a=100%25%3B echo [x%5D %253B;id=o.a]",
+                "one",
+                "##[start-action display=Run first%0D%0Asecond;id=o.b]",
+                "two",
+            ]),
+            "--- Run a=100%; echo [x] %3B ---\none\n--- Run first ---\ntwo\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_drops_the_heading_of_a_skipped_step() {
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Skipped;id=o.a]",
+                "##[end-action id=o.a;outcome=skipped;conclusion=skipped;duration_ms=0]",
+                "##[start-action display=Outer;id=o.b]",
+                "##[end-action id=o.x;outcome=skipped;conclusion=skipped;duration_ms=0]",
+                "text",
+            ]),
+            "--- Outer ---\ntext\n"
+        );
+        // Only the end that closes the step takes its heading.
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Quiet;id=x]",
+                "##[end-action id=x;outcome=success;conclusion=success;duration_ms=1]",
+                "##[end-action id=x;outcome=skipped;conclusion=skipped;duration_ms=0]",
+            ]),
+            "--- Quiet ---\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_keeps_a_marker_it_cannot_read() {
+        let texts = [
+            "##[start-action display=Open;id=o.a",
+            "##[end-action id=o.a;outcome=skipped",
+            r"##[\start-action display=user;id=x]",
+            "##[custom]x",
+            "##[endgroup]expected here",
+            "##[start-action invalid]",
+            "##[start-action display=x]",
+            "##[start-action id=o.a]",
+            "##[end-action invalid]",
+            "##[end-action id=o.a]",
+            "##[end-action outcome=skipped]",
+            "##[end-action outcome=failure]",
+            "##[end-action id=o.a;outcome=odd]",
+            "##[end-action id=x;outcome=success;conclusion=success;duration_ms=1] unexpected token [E42]",
+            "##[start-action display=Set up;id=x] of [E42]",
+            "##[end-action id=x;outcome=success;stray]",
+            "##[start-action display=Set up;stray;id=x]",
+            "##[start-action display=Set up;id=]",
+            "##[end-action id=;outcome=success]",
+        ];
+        assert_eq!(clean_unnamed(&texts), texts.join("\n") + "\n");
+        // A skipped end marker without an id takes no heading with it.
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Outer;id=o.a]",
+                "##[end-action outcome=skipped]",
+            ]),
+            "--- Outer ---\n##[end-action outcome=skipped]\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_says_when_a_step_did_not_succeed() {
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Build;id=o.a]",
+                "##[error]Process completed with exit code 1.",
+                "^[[31m##[end-action id=o.a;outcome=failure;conclusion=failure;duration_ms=1]^[[0m",
+                "##[start-action display=Lint;id=o.b]",
+                "bad style",
+                "##[end-action id=o.b;outcome=failure;conclusion=success;duration_ms=1]",
+                "##[start-action display=Test;id=o.c]",
+                "running",
+                "##[end-action id=o.c;outcome=cancelled;conclusion=cancelled;duration_ms=1]",
+                "##[start-action display=Deploy;id=o.d]",
+                "##[end-action id=o.d;outcome=failure;conclusion=failure;duration_ms=1]",
+                "##[start-action display=Deploy;id=o.e]",
+                "##[end-action id=o.e;outcome=success;conclusion=success;duration_ms=1]",
+            ]),
+            concat!(
+                "--- Build ---\n",
+                "Error: Process completed with exit code 1.\n",
+                "Step failed: Build\n",
+                "--- Lint ---\n",
+                "bad style\n",
+                "Step failed (continue-on-error): Lint\n",
+                "--- Test ---\n",
+                "running\n",
+                "Step cancelled: Test\n",
+                "--- Deploy ---\n",
+                "Step failed: Deploy\n",
+                "--- Deploy ---\n",
+            )
+        );
+    }
+
+    #[test]
+    fn clean_log_names_each_nested_step_that_failed() {
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Outer;id=o]",
+                "##[start-action display=First;id=o.a]",
+                "one",
+                "##[end-action id=o.a;outcome=success;conclusion=success;duration_ms=1]",
+                "##[start-action display=Inner;id=o.b]",
+                "two",
+                "##[end-action id=o.b;outcome=failure;conclusion=failure;duration_ms=1]",
+                "##[end-action id=o;outcome=failure;conclusion=failure;duration_ms=2]",
+                "##[end-action id=o;outcome=failure;conclusion=failure;duration_ms=2]",
+            ]),
+            concat!(
+                "--- Outer ---\n",
+                "--- First ---\n",
+                "one\n",
+                "--- Inner ---\n",
+                "two\n",
+                "Step failed: Inner\n",
+                "Step failed: Outer\n",
+                "Step failed\n",
+            )
+        );
+        // An outer step's end closes what is still open inside it, and a reused id
+        // names the innermost step.
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Outer;id=x]",
+                "##[start-action display=Inner;id=x]",
+                "##[start-action display=Deep;id=y]",
+                "##[end-action id=x;outcome=failure]",
+                "##[end-action id=y;outcome=failure]",
+                "##[end-action id=x;outcome=failure]",
+            ]),
+            concat!(
+                "--- Outer ---\n",
+                "--- Inner ---\n",
+                "--- Deep ---\n",
+                "Step failed: Inner\n",
+                "Step failed\n",
+                "Step failed: Outer\n",
+            )
+        );
+        for ended in ["success", "skipped"] {
+            assert_eq!(
+                clean_unnamed(&[
+                    "##[start-action display=Build;id=x]",
+                    "one",
+                    &format!(
+                        "##[end-action id=x;outcome={ended};conclusion={ended};duration_ms=1]"
+                    ),
+                    "##[end-action id=x;outcome=failure;conclusion=failure;duration_ms=1]",
+                ]),
+                "--- Build ---\none\nStep failed\n",
+                "ended as {ended}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_log_names_a_failed_step_as_its_heading_does() {
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Run [x%5D%0Asecond;id=o.a]",
+                "##[end-action id=o.a;outcome=failure;conclusion=failure;duration_ms=1]",
+                "##[start-action display= ;id=o.b]",
+                "##[end-action id=o.b;outcome=cancelled;conclusion=cancelled;duration_ms=1]",
+                "##[end-action id=o.x;outcome=failure;conclusion=success;duration_ms=1]",
+            ]),
+            concat!(
+                "--- Run [x] ---\n",
+                "Step failed: Run [x]\n",
+                "Step cancelled\n",
+                "Step failed (continue-on-error)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn clean_log_forgets_a_jobs_open_steps_at_the_next_job() {
+        let raw = concat!(
+            "a\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z ##[start-action display=Setup;id=o.a]\n",
+            "b\tUNKNOWN STEP\t2026-12-23T07:20:27.2Z ##[end-action id=o.a;outcome=failure;conclusion=failure]\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Run),
+            concat!(
+                "===== Job: a =====\n",
+                "--- Setup ---\n",
+                "\n",
+                "===== Job: b =====\n",
+                "Step failed\n",
+            )
+        );
+    }
+
+    #[test]
+    fn clean_log_forgets_open_steps_where_gh_names_a_new_step() {
+        let raw = concat!(
+            "b\tBuild\t2026-12-23T07:20:27.1Z ##[start-action display=Install;id=x]\n",
+            "b\tTest\t2026-12-23T07:20:27.2Z ##[end-action id=x;outcome=failure;conclusion=failure;duration_ms=1]\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Job),
+            "--- Build ---\n--- Install ---\n--- Test ---\nStep failed\n"
+        );
+    }
+
+    #[test]
+    fn only_the_cleaner_writes_a_runs_job_headings() {
+        let line = |text: &str| format!("build\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z {text}\n");
+        let fake = "===== Job: cache =====";
+        let tail = "text\n".repeat(20);
+        let printed = [
+            (line(fake), String::new()),
+            (line(&format!("[command]{fake}")), String::new()),
+            (
+                format!("{}build\tUNKNOWN STEP\t{fake}\n", line("one")),
+                "one\n".to_string(),
+            ),
+        ];
+        for (start, before) in printed {
+            let raw = start + &line("text").repeat(20);
+            let run = clean_log(&raw, LogScope::Run);
+            assert_eq!(
+                run,
+                format!("===== Job: build =====\n{before} {fake}\n{tail}")
+            );
+            assert_eq!(
+                cap_run_log(run, 50, LOG_CUT_MARK),
+                format!(
+                    "{LOG_CUT_MARK}===== Job: build =====\n{}",
+                    &tail[tail.len() - 27..]
+                )
+            );
+            assert_eq!(
+                clean_log(&raw, LogScope::Job),
+                format!("{before}{fake}\n{tail}")
+            );
+        }
+        assert_eq!(
+            clean_log(&line("##[error]===== Job: q ====="), LogScope::Run),
+            "===== Job: build =====\nError: ===== Job: q =====\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_prints_a_held_heading_before_the_step_or_job_changes() {
+        let raw = concat!(
+            "build\tUse it\t2026-12-23T07:20:27.1Z ##[start-action display=Inner;id=o.a]\n",
+            "build\tTest\t2026-12-23T07:20:27.2Z ##[start-action display=Deep;id=o.b]\n",
+            "lint\tTest\t2026-12-23T07:20:27.3Z ok\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Run),
+            concat!(
+                "===== Job: build =====\n",
+                "--- Use it ---\n",
+                "--- Inner ---\n",
+                "--- Test ---\n",
+                "--- Deep ---\n",
+                "\n",
+                "===== Job: lint =====\n",
+                "--- Test ---\n",
+                "ok\n",
+            )
+        );
+    }
+
+    #[test]
+    fn clean_log_heads_a_same_named_step_in_each_job() {
+        let raw = concat!(
+            "a\tTest\t2026-12-23T07:20:27.1Z ##[endgroup]\n",
+            "b\tTest\t2026-12-23T07:20:27.2Z ok\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Run),
+            concat!(
+                "===== Job: a =====\n",
+                "--- Test ---\n",
+                "\n",
+                "===== Job: b =====\n",
+                "--- Test ---\n",
+                "ok\n",
+            )
+        );
+    }
+
+    #[test]
+    fn clean_log_prints_no_heading_twice_in_a_row() {
+        let step = concat!(
+            "b\tRun make\t2026-12-23T07:20:27.1Z ##[group]Run make\n",
+            "b\tRun make\t2026-12-23T07:20:27.2Z ok\n",
+        );
+        assert_eq!(clean_log(step, LogScope::Job), "--- Run make ---\nok\n");
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Run a;id=o.a]",
+                "##[group]Run a",
+                "##[endgroup]",
+                "##[start-action display=Run a;id=o.b]",
+                "one",
+                "##[group]Run a",
+                "two",
+            ]),
+            "--- Run a ---\none\n--- Run a ---\ntwo\n"
+        );
+        let inner = concat!(
+            "b\tRun x\t2026-12-23T07:20:27.1Z ##[start-action display=Run x;id=o.a]\n",
+            "b\tRun x\t2026-12-23T07:20:27.2Z ok\n",
+        );
+        assert_eq!(clean_log(inner, LogScope::Job), "--- Run x ---\nok\n");
+        // The step's heading survives a same-named inner step that was skipped.
+        let skipped = concat!(
+            "b\tRun a\t2026-12-23T07:20:27.1Z ##[start-action display=Run a;id=o.a]\n",
+            "b\tRun a\t2026-12-23T07:20:27.2Z ##[end-action id=o.a;outcome=skipped]\n",
+            "b\tRun a\t2026-12-23T07:20:27.3Z ok\n",
+        );
+        assert_eq!(clean_log(skipped, LogScope::Job), "--- Run a ---\nok\n");
+    }
+
+    #[test]
+    fn clean_log_keeps_each_group_of_the_log_itself() {
+        assert_eq!(
+            clean_unnamed(&["##[group]x", "##[endgroup]", "##[group]x", "##[endgroup]"]),
+            "--- x ---\n--- x ---\n"
+        );
+    }
+
+    #[test]
+    fn log_read_text_cleans_only_log_text() {
+        // The color code would be stripped if the refusal were cleaned.
+        let pending =
+            "run 42 is still in progress; logs will be available when it is complete ^[[0m\n";
+        assert_eq!(
+            log_read_text(1, String::new(), pending, LogScope::Run).unwrap(),
+            pending.trim()
+        );
+        assert!(matches!(
+            log_read_text(1, String::new(), "Bad Gateway", LogScope::Job),
+            Err(AppError::Gh(msg)) if msg == "Bad Gateway"
+        ));
+    }
+
+    #[test]
+    fn run_log_outcome_caps_the_cleaned_text() {
+        let raw = "b\tUNKNOWN STEP\t2026-12-23T07:20:27.1234567Z ok\n".repeat(10);
+        let cleaned = format!("===== Job: b =====\n{}", "ok\n".repeat(10));
+        assert!(raw.len() > cleaned.len());
+        assert_eq!(run_log_outcome(0, raw, "", cleaned.len()).unwrap(), cleaned);
+    }
+
+    #[test]
+    fn a_cut_run_log_names_the_job_it_starts_in() {
+        let line =
+            |job: &str, text: &str| format!("{job}\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z {text}\n");
+        let raw = [
+            line("a", "a1"),
+            line("a", "a2"),
+            line("b", "b1"),
+            line("b", "b2"),
+            line("b", "b3"),
+        ]
+        .concat();
+        let cut = |cap| run_log_outcome(0, raw.clone(), "", cap).unwrap();
+        let (a, b) = ("===== Job: a =====\n", "===== Job: b =====\n");
+        assert_eq!(cut(500), format!("{a}a1\na2\n\n{b}b1\nb2\nb3\n"));
+        let marked = |tail: String| format!("{LOG_CUT_MARK}{tail}");
+        // The heading counts toward the cap.
+        assert_eq!(cut(b.len() + 6), marked(format!("{b}b2\nb3\n")));
+        assert_eq!(cut(b.len() + 5), marked(format!("{b}2\nb3\n")));
+        // A cut inside a heading prints that heading whole.
+        assert_eq!(cut(b.len() + 8), marked(format!("{b}1\nb2\nb3\n")));
+        // Making room for `a` moves the cut onto `b`, so `a` is not named over it.
+        assert_eq!(cut(b.len() + 9 + 4), marked(format!("{b}b1\nb2\nb3\n")));
+        assert_eq!(
+            cut(a.len() + 4 + b.len() + 9),
+            marked(format!("{a}a2\n\n{b}b1\nb2\nb3\n"))
+        );
+        // No room for a heading: the plain tail.
+        assert_eq!(cut(4), marked("\nb3\n".to_string()));
+        assert_eq!(cut(0), LOG_CUT_MARK);
+    }
+
+    #[test]
+    fn cap_run_log_keeps_the_next_job_whole_when_it_fits() {
+        let a = "===== Job: a much longer name =====\n";
+        let b = "===== Job: b =====\nb1\nb2\nb3\nb4\nb5\nb6\nb7\nb8\n";
+        let text = format!("{a}a1\na2\n\n{b}");
+        // Every cut before `b` whose room for `a`'s heading reaches past `b1`.
+        for before in 1..=7 {
+            assert_eq!(
+                cap_run_log(text.clone(), b.len() + before, LOG_CUT_MARK),
+                format!("{LOG_CUT_MARK}{b}"),
+                "{before} bytes before the heading"
+            );
+        }
+        // Room for `a`'s heading and only the blank line, or the line end before it.
+        for blank in 1..=2 {
+            assert_eq!(
+                cap_run_log(text.clone(), a.len() + blank + b.len(), LOG_CUT_MARK),
+                format!("{LOG_CUT_MARK}{b}"),
+                "{blank} line ends left"
+            );
+        }
+        assert_eq!(
+            cap_run_log(text, a.len() + 3 + b.len(), LOG_CUT_MARK),
+            format!("{LOG_CUT_MARK}{a}2\n\n{b}")
+        );
+    }
+
+    #[test]
+    fn cap_run_log_reads_no_heading_in_the_rest_of_a_cut_line() {
+        let a = "===== Job: a =====\n";
+        let quoted = "===== Job: c =====\n";
+        let text = format!("{a}saw {quoted}{}", "tail\n".repeat(8));
+        // The cut lands right on the quoted heading, in the middle of its line.
+        assert_eq!(
+            cap_run_log(text, quoted.len() + 40, LOG_CUT_MARK),
+            format!("{LOG_CUT_MARK}{a}{}", "tail\n".repeat(8))
+        );
+    }
+
+    #[test]
+    fn cap_run_log_leaves_a_log_without_job_headings_a_plain_tail() {
+        let text = "===== build =====\none\n===== FAILURES =====\ntwo\n";
+        assert_eq!(
+            cap_run_log(text.to_string(), 24, LOG_CUT_MARK),
+            tail_capped(text.to_string(), 24)
+        );
+    }
+
+    fn gh_answer(code: i32, stdout: &str, stderr: &str) -> GhOutput {
+        GhOutput {
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.to_string(),
+            code,
+        }
+    }
+
+    #[tokio::test]
+    async fn job_log_text_falls_back_when_the_failed_steps_say_nothing() {
+        let full = unnamed_step_log(&["whole log"]);
+        let only_markers = unnamed_step_log(&[
+            "##[endgroup]",
+            "##[end-action id=o.a;outcome=success;conclusion=success;duration_ms=1]",
+        ]);
+        let only_headings = "b\tBuild\t2026-12-23T07:20:27.1Z ##[endgroup]\n";
+        let only_spaces = unnamed_step_log(&["   "]);
+        let only_groups = unnamed_step_log(&["##[group]Run make", "", "##[endgroup]"]);
+        let only_a_result = unnamed_step_log(&[
+            "##[start-action display=Deploy;id=o.a]",
+            "##[end-action id=o.a;outcome=failure;conclusion=failure;duration_ms=1]",
+        ]);
+        for silent in [
+            "",
+            "\n",
+            &only_markers,
+            only_headings,
+            &only_spaces,
+            &only_groups,
+            &only_a_result,
+        ] {
+            let mut flags = Vec::new();
+            let text = job_log_text(|flag| {
+                flags.push(flag);
+                let answer = if flag == "--log" {
+                    full.as_str()
+                } else {
+                    silent
+                };
+                std::future::ready(Ok(gh_answer(0, answer, "")))
+            })
+            .await
+            .unwrap();
+            assert_eq!(text, "whole log\n", "failed-step read: {silent:?}");
+            assert_eq!(flags, ["--log-failed", "--log"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn job_log_text_reads_once_when_the_failed_steps_answer() {
+        // The color code would be stripped if the refusal were cleaned.
+        let pending =
+            "job 7 is still in progress; logs will be available when it is complete ^[[0m";
+        let failed = unnamed_step_log(&["##[error]boom"]);
+        let bare_error = unnamed_step_log(&["##[error]"]);
+        let like_a_heading = unnamed_step_log(&["--- deployment failed ---"]);
+        for (answer, want) in [
+            (gh_answer(0, &failed, ""), Some("Error: boom\n")),
+            (gh_answer(0, &bare_error, ""), Some("Error: \n")),
+            (
+                gh_answer(0, &like_a_heading, ""),
+                Some("--- deployment failed ---\n"),
+            ),
+            (gh_answer(1, "", pending), Some(pending)),
+            (gh_answer(1, "", ""), None),
+        ] {
+            let mut answers = vec![answer];
+            let text =
+                job_log_text(|_| std::future::ready(Ok(answers.pop().expect("a second gh read"))))
+                    .await;
+            assert_eq!(text.ok().as_deref(), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn job_log_text_reports_a_full_read_that_fails() {
+        let mut answers = vec![gh_answer(1, "", "Bad Gateway"), gh_answer(0, "", "")];
+        let text = job_log_text(|_| std::future::ready(Ok(answers.pop().unwrap()))).await;
+        assert!(matches!(text, Err(AppError::Gh(msg)) if msg == "Bad Gateway"));
+        assert!(answers.is_empty());
     }
 }
