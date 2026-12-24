@@ -2592,13 +2592,10 @@ function RenderedDiff({
     // show runs this again over the same ones, which still draw it.
     const was = selectionRowsRef.current;
     selectionRowsRef.current = { diffFile, shownRecord, drawn };
-    const otherRecord = was.shownRecord !== shownRecord;
-    const otherRows = was.diffFile !== diffFile || otherRecord;
+    const otherRows =
+      was.diffFile !== diffFile || was.shownRecord !== shownRecord;
     if (otherRows) selectionRef.current = null;
     if (otherRows || was.drawn !== drawn) dropQuestion();
-    // Two records can share a build and its view, and a gesture still held
-    // over the first would complete into the second's selection.
-    if (otherRecord) multiSelectRef.current?.clearSelection();
     const root = diffLandingRef.current;
     if (
       focusLeft &&
@@ -2610,8 +2607,10 @@ function RenderedDiff({
     )
       root.focus({ preventScroll: true });
     return () => {
-      // The library takes its dragging class off through a ref that a tab hide
-      // detaches before the manager goes, so a drag under way ends here.
+      // A drag under way ends here: the next record can share this build and
+      // its view, and the drag would complete into that record's selection. On
+      // a tab hide the library would leave its dragging class on: it takes it
+      // off through a ref the hide has detached by then.
       const api = multiSelectRef.current;
       if (api?.getSelectionState().isSelecting) api.clearSelection();
       keep.rowsLeaving();

@@ -63,6 +63,7 @@ import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { bodies, renderBody } from "./anchor-bodies";
 import { stubCanvas } from "./canvas-stub";
+import { dropFocus } from "./drop-focus";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -2173,15 +2174,6 @@ describe("focus in a diff row as its tab hides", () => {
   async function hide(rerender: Rerender, props: Partial<ViewProps> = {}) {
     await act(async () => rerender(at({ ...props, active: false })));
     await settle();
-  }
-
-  // A browser drops focus from an element it hides. jsdom keeps it there and
-  // ignores a blur, so it goes with a control that leaves the page.
-  function dropFocus() {
-    const leaving = document.body.appendChild(document.createElement("input"));
-    leaving.focus();
-    leaving.remove();
-    expect(document.body).toHaveFocus();
   }
 
   async function show(rerender: Rerender, props: Partial<ViewProps> = {}) {

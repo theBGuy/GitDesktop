@@ -38,6 +38,7 @@ import { settingsKeys } from "@/lib/settings/queries";
 import { CONFIRM_POPUP_ATTR, useConfirm } from "@/lib/stores/confirm";
 import { toastError } from "@/lib/toast";
 import { stubCanvas } from "./canvas-stub";
+import { dropFocus } from "./drop-focus";
 import { holdExitAnimations } from "./hold-exit-animations";
 import { watchedNodes } from "./watched-nodes";
 
@@ -891,14 +892,6 @@ describe("a composer after its tab is hidden and shown again", () => {
   });
 });
 
-/** Leaves focus on the page's body, as a browser does with an element it hides;
- *  jsdom keeps it there, so it goes with one that leaves the page. */
-function dropFocus() {
-  const leaving = document.body.appendChild(document.createElement("input"));
-  leaving.focus();
-  leaving.remove();
-  expect(document.body).toHaveFocus();
-}
 describe.each<Layout>(["unified", "split"])(
   "%s: focus in a composer a layout switch redrew, as its tab hides and shows",
   (layout) => {
@@ -937,20 +930,34 @@ describe.each<Layout>(["unified", "split"])(
       expect(box().selectionStart).toBe(5);
     });
 
-    it.each(
-      [
-        { before: "a hide and show", active: false },
-        { before: "a layout switch", active: true },
-      ].flatMap((start) => [
-        { ...start, on: "its field", from: () => box() },
-        { ...start, on: "Cancel", from: () => button("Cancel") },
-        {
-          ...start,
-          on: "a labelled control",
-          from: () => screen.getByRole("button", { name: /^Bold/ }),
-        },
-      ]),
-    )(
+    const closings = [
+      { before: "a hide and show", active: false },
+      { before: "a layout switch", active: true },
+    ].flatMap((start) => [
+      { ...start, on: "its field", from: () => box() },
+      { ...start, on: "Cancel", from: () => button("Cancel") },
+      {
+        ...start,
+        on: "a labelled control",
+        from: () => screen.getByRole("button", { name: /^Bold/ }),
+      },
+    ]);
+    /** Cancels the box with focus on `from`, then hides and shows the tab:
+     *  focus stays on the page's body. */
+    async function expectNothingLeft(show: Show, from: () => HTMLElement) {
+      act(() => from().focus());
+      expect(from()).toHaveFocus();
+      fireEvent.click(button("Cancel"));
+      await flush();
+      expect(composers()).toEqual([]);
+      dropFocus();
+      await show({ layout, active: false });
+      await show({ layout });
+      await flush();
+      expect(document.body).toHaveFocus();
+    }
+
+    it.each(closings)(
       "closed on its own after $before with focus on $on, it leaves nothing for a later show to focus",
       async ({ active, from }) => {
         const other = layout === "split" ? "unified" : "split";
@@ -958,16 +965,23 @@ describe.each<Layout>(["unified", "split"])(
         if (!active) await show({ layout, active });
         await show({ layout });
         await press(5);
-        act(() => from().focus());
-        expect(from()).toHaveFocus();
-        fireEvent.click(button("Cancel"));
-        await flush();
-        expect(composers()).toEqual([]);
-        dropFocus();
-        await show({ layout, active: false });
+        await expectNothingLeft(show, from);
+      },
+    );
+
+    it.each(closings)(
+      "open through $before, then closed with focus on $on, it leaves nothing for a later show to focus",
+      async ({ active, from }) => {
+        const other = layout === "split" ? "unified" : "split";
+        const show = await mount({ layout: active ? other : layout });
+        await press(5);
+        const opened = box();
+        if (!active) await show({ layout, active });
         await show({ layout });
-        await flush();
-        expect(document.body).toHaveFocus();
+        // The box that came back, not one the layout switch never took away.
+        if (active) await waitFor(() => expect(box()).not.toBe(opened));
+        await expectComposers("Line 5");
+        await expectNothingLeft(show, from);
       },
     );
   },
