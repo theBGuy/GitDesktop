@@ -407,6 +407,13 @@ const HELD_DIFF_REASON: Record<HeldDiffCause, string> = {
  *  version once anything is staged and the last commit otherwise. */
 type DiscardRestores = "remove" | "unknown" | "staged" | "commit";
 
+/** What a Discard confirm shows, made as it is asked: its copy can't change
+ *  while it's up or fading out. */
+interface DiscardCopy {
+  label: string;
+  restores: DiscardRestores;
+}
+
 const DISCARD_BODY: Record<
   DiscardRestores,
   (label: string, path: string) => string
@@ -605,11 +612,8 @@ function WorkingTreeDiff({
     ? "unified"
     : (settings.data?.diffViewMode ?? "unified");
   const [discard, setDiscard] = useState<{
-    label: string;
+    copy: DiscardCopy;
     run: () => void;
-    // Captured at open, like `run`: the close effect below drops the confirm
-    // once the text moves, so its copy can't change while it's up.
-    restores: DiscardRestores;
     // The diff text the confirm's `run` was built against — see the close
     // effect below.
     forText: string;
@@ -624,12 +628,16 @@ function WorkingTreeDiff({
       : liveEntry.staged != null
         ? "staged"
         : "commit";
-  // Declared with the hooks above the fallback's early return below.
-  const shownDiscard = useRetained(discard);
+  // Declared with the hooks above the fallback's early return below. Only the
+  // copy is retained: `run` holds the pressed button, and through a hunk's
+  // button its rows.
+  const shownDiscard = useRetained(discard?.copy ?? null);
   // The last confirm asked before a renderer crash, open or already closing,
   // since its opener went with the rows. By identity, so it never marks a later
   // one.
-  const [crashedDiscard, setCrashedDiscard] = useState<typeof discard>(null);
+  const [crashedDiscard, setCrashedDiscard] = useState<DiscardCopy | null>(
+    null,
+  );
   const confirmPopupRef = useRef<HTMLDivElement>(null);
   // The drag-selected lines to stage/unstage/discard — file-wide, since the
   // single whole-file view lets a selection span multiple hunks.
@@ -1139,8 +1147,10 @@ function WorkingTreeDiff({
     }
     if (kind === "discard") {
       setDiscard({
-        label: `the hunk at ${hunkRangeText(hunk)}`,
-        restores: discardRestores,
+        copy: {
+          label: `the hunk at ${hunkRangeText(hunk)}`,
+          restores: discardRestores,
+        },
         forText,
         run: untracked
           ? () => discardLines(hunkAddedLines(hunk), focus)
@@ -1492,8 +1502,10 @@ function WorkingTreeDiff({
                           )
                         : null;
                       setDiscard({
-                        label: `${selection.length} selected ${selection.length === 1 ? "line" : "lines"}`,
-                        restores: discardRestores,
+                        copy: {
+                          label: `${selection.length} selected ${selection.length === 1 ? "line" : "lines"}`,
+                          restores: discardRestores,
+                        },
                         forText: diff.data?.text ?? "",
                         run: untracked
                           ? () => discardLines(lines, null, press)

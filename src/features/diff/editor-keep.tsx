@@ -248,6 +248,13 @@ function rides(r: KeptRecord, row: KeptRowValue): boolean {
   );
 }
 
+/** Focus that was in a row as it left. `alone` once a microtask queued as it
+ *  left finds the other rows still shown: the row went by itself, so only a
+ *  later commit of the shown rows answers it, never a tab show. */
+interface LeftFocus {
+  alone: boolean;
+}
+
 export type EditorKeep = ReturnType<typeof createEditorKeep>;
 
 /**
@@ -260,26 +267,38 @@ export function createEditorKeep() {
   const rowFocus = new Map<string, FocusMark>();
   const pendingFocus = new Map<string, FocusMark>();
   // A labelled control other than a text field that held focus as its row
-  // unmounted.
-  const rowControl = new Map<string, FocusMark>();
+  // left.
+  const rowControl = new Map<string, { mark: FocusMark; left: LeftFocus }>();
   const listeners = new Set<() => void>();
   let version = 0;
   let mountedFile: DiffFile | null = null;
   let mountedRecord: string | null = null;
   let generation = 0;
   let sweepQueued = false;
-  let focusLeft = false;
+  let focusLeft: LeftFocus | null = null;
+  // Where the rows are: leaving until their commit ends (a replacement is back
+  // to shown within it), then hidden with their tab until its show.
+  let rows: "shown" | "leaving" | "hidden" = "shown";
   const notify = () => {
     version++;
     for (const l of listeners) l();
   };
+  /** Whether `file` and `record` are another record's than the last rows'. */
+  const otherRecord = (file: DiffFile | null, record: string | null) =>
+    file === null ||
+    record !== mountedRecord ||
+    (file !== mountedFile && record === null);
   // A release no rows replacement claimed by the end of its commit is an
-  // editor that went away by itself, and a text field's mark went with it.
+  // editor that went away by itself, and the focus marks went with it. That
+  // focus was in a row stays noted, for a replacement a commit later. Rows that
+  // all left with their tab release every editor too: the marks then wait for
+  // the show.
   const sweep = () => {
     sweepQueued = false;
-    focusLeft = false;
-    rowFocus.clear();
-    rowControl.clear();
+    if (rows === "shown") {
+      rowFocus.clear();
+      rowControl.clear();
+    }
     let dropped = false;
     for (const [key, r] of records)
       if (r.state === "released") {
@@ -376,54 +395,81 @@ export function createEditorKeep() {
       notify();
       return true;
     },
-    /** A row unmounting with focus in it: the focused text field's mark
-     *  (label, keep id, place) goes to the editors it releases next, and a
-     *  focused control's to the row's next mount, to refocus it on a restore.
-     *  An element without an `aria-label` is not recorded. Focus a discard
-     *  prompt holds counts as on the element it would hand it back to. */
+    /** A row leaving with focus in it: the focused text field's mark (label,
+     *  keep id, place) goes to the editors it releases next, or waits for the
+     *  show of a hidden tab, and a focused control's waits for the row's next
+     *  mount, or for the show when the row left with its tab. An element without
+     *  an `aria-label` is not recorded. Focus a discard prompt holds counts as
+     *  on the element it would hand it back to. */
     noteRowLeaving(rowKey: string, node: HTMLElement | null) {
       const active = discardPromptReturnsTo() ?? document.activeElement;
       if (node === null || active === null || !node.contains(active)) return;
-      focusLeft = true;
+      const left: LeftFocus = { alone: false };
+      focusLeft = left;
+      queueMicrotask(() => {
+        if (rows === "shown") left.alone = true;
+      });
       const label = active.getAttribute("aria-label");
       if (label === null || !(active instanceof HTMLElement)) return;
       const mark = markOf(node, active, label);
       if (active instanceof HTMLTextAreaElement) {
         rowFocus.set(rowKey, mark);
         // An editor that forgot its record releases nothing, which would leave
-        // the mark to the next one here. A control's mark waits for the row: a
-        // tab hide leaves it to the show.
+        // the mark to the next one here. A control's mark waits for the row,
+        // which can come back in a later commit.
         queueSweep();
-      } else rowControl.set(rowKey, mark);
+      } else rowControl.set(rowKey, { mark, left });
     },
     takePendingFocus(rowKey: string): FocusMark | null {
       const mark = pendingFocus.get(rowKey) ?? null;
       pendingFocus.delete(rowKey);
       return mark;
     },
-    /** The control that held focus as this row's earlier mount went, in the
-     *  commit that remounts it. */
-    takeLeftControl(rowKey: string): FocusMark | null {
-      const control = rowControl.get(rowKey) ?? null;
+    /** What held focus as this row left, in the commit that brings it back: a
+     *  control, or after a tab hide a text field too (a remounted one's mark
+     *  rides its record instead). Nothing when, on that show, the row belongs
+     *  to another record than the rows that left. */
+    takeLeftFocus(
+      rowKey: string,
+      file: DiffFile,
+      record: string | null,
+    ): { control: FocusMark | null; field: FocusMark | null } {
+      const control = rowControl.get(rowKey)?.mark ?? null;
       rowControl.delete(rowKey);
-      return control;
+      if (rows !== "hidden") return { control, field: null };
+      const field = rowFocus.get(rowKey) ?? null;
+      rowFocus.delete(rowKey);
+      return otherRecord(file, record)
+        ? { control: null, field: null }
+        : { control, field };
     },
-    /** Called in the layout phase of every commit that replaced the rows or
-     *  moved their record: another record (another path or keep scope, even
-     *  over the same build, or any new build where it has none) clears every
-     *  record; a remount of the same record keeps this commit's releases for
-     *  re-claiming. Answers whether focus was in a row this commit took away. */
+    /** Called as the rows on screen leave as one: for a replacement, where
+     *  `rowsReplaced` follows in the same commit, or for a tab hide, where
+     *  `rowsReplaced` follows on the show. The microtask that finds the rows
+     *  hidden drops what was noted `alone` before. */
+    rowsLeaving() {
+      rows = "leaving";
+      queueMicrotask(() => {
+        if (rows !== "leaving") return;
+        rows = "hidden";
+        if (focusLeft?.alone) focusLeft = null;
+        for (const [key, { left }] of rowControl)
+          if (left.alone) rowControl.delete(key);
+      });
+    },
+    /** Called in the layout phase of every commit that replaced the rows, moved
+     *  their record or showed them again: another record (another path or keep
+     *  scope, even over the same build, or any new build where it has none)
+     *  clears every record; a remount of the same record keeps this commit's
+     *  releases for re-claiming. Answers whether focus was in a row this commit,
+     *  or the hide before a show, took away. */
     rowsReplaced(
       file: DiffFile | null,
       _layout: "split" | "unified",
       record: string | null,
     ): boolean {
       generation++;
-      if (
-        file === null ||
-        record !== mountedRecord ||
-        (file !== mountedFile && record === null)
-      ) {
+      if (otherRecord(file, record)) {
         records.clear();
         pendingFocus.clear();
       } else {
@@ -436,9 +482,11 @@ export function createEditorKeep() {
       }
       mountedFile = file;
       mountedRecord = record;
+      rows = "shown";
+      rowFocus.clear();
       rowControl.clear();
-      const hadFocus = focusLeft;
-      focusLeft = false;
+      const hadFocus = focusLeft !== null;
+      focusLeft = null;
       notify();
       return hadFocus;
     },
@@ -536,11 +584,18 @@ export function createEditorKeep() {
 
 const KeptRowContext = createContext<KeptRowValue | null>(null);
 
+/** Provided by the diff around the library's view: the record its rows are
+ *  shown for. The library hands a row new data only after a commit's layout
+ *  phase, so on a tab show a row can still name an earlier record. */
+export const ShownRecordContext = createContext<string | null | undefined>(
+  undefined,
+);
+
 /**
  * One diff row that can host an editor (an anchor row, or the line widget),
  * for the editors under it to key their kept text by. Its hidden span finds
- * the row's element, so focus in it is noted as the row unmounts and given
- * back to the same field when a restore remounts it.
+ * the row's element, so focus in it is noted as the row leaves and given back
+ * to the same field or control when a restore or a tab show brings it back.
  */
 export function KeptRow({
   keep,
@@ -555,6 +610,11 @@ export function KeptRow({
   const probe = useRef<HTMLSpanElement>(null);
   const interactive = useLatestRef(useDiffPaneHold().interactive);
   const row = { keep, kind, side, line, file, record, span };
+  const shownRecord = use(ShownRecordContext);
+  const build = useLatestRef({
+    file,
+    record: shownRecord === undefined ? record : shownRecord,
+  });
   useLayoutEffect(() => {
     const node = probe.current?.parentElement ?? null;
     const rowKey = rowKeyOf(kind, side, line);
@@ -566,17 +626,19 @@ export function KeptRow({
         field.setSelectionRange(field.value.length, field.value.length);
       }
     }
-    // A control focused in the rows a rebuild replaced (a closed editor's
-    // actions trigger) lands on its twin in the same row, before the diff's
-    // own rescue sends lost focus to the diff group.
-    const control = keep.takeLeftControl(rowKey);
+    // What was focused as the row left lands on its twin here, before the
+    // diff's own rescue sends lost focus to the diff group. A tab show has the
+    // same elements, so a text field's caret is still where it was.
+    const { file, record } = build.current;
+    const { control, field } = keep.takeLeftFocus(rowKey, file, record);
+    const left = control ?? field;
     if (
       node !== null &&
-      control !== null &&
+      left !== null &&
       interactive.current &&
       (focusIsLost() || discardPromptReturnsTo()?.isConnected === false)
     )
-      findMark(node, control, false)?.focus({ preventScroll: true });
+      findMark(node, left, left === field)?.focus({ preventScroll: true });
     return () => keep.noteRowLeaving(rowKey, node);
   }, [keep, kind, side, line]);
   return (

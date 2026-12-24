@@ -230,6 +230,9 @@ const anchorAt = (line: number): DiffLineAnchor[] =>
   ]);
 const ANCHORS = anchorAt(3);
 
+// The native `autoFocus` acts at mount alone. The app's editor also focuses
+// itself on a tab show, unless its rows were restored, so on a show this one
+// stands for a restored box, never a freshly opened one.
 function TestComposer({
   line,
   rowsBehind = false,
@@ -2146,39 +2149,311 @@ describe("round zero: held builds, record moves, hidden tabs and refocus", () =>
   });
 });
 
-describe("a control of an anchor row focused as its tab hides, no editor open", () => {
-  it.each([
-    {
-      control: "a labelled one",
-      name: "Comment actions",
-      lands: () => screen.getByRole("button", { name: "Comment actions" }),
-      on: "it",
-    },
-    {
-      control: "an unlabelled one",
-      name: "Reply…",
-      lands: () => screen.getByRole("group", { name: `Diff of ${PATH}` }),
-      on: "the diff's group",
-    },
-  ])("$control: the show puts focus on $on", async ({ name, lands }) => {
-    const { rerender } = render(view({ narrow: true, scope: SCOPE }));
-    const control = await screen.findByRole("button", { name });
-    control.focus();
-    expect(control).toHaveFocus();
-    await act(async () =>
-      rerender(view({ narrow: true, scope: SCOPE, active: false })),
-    );
+describe("focus in a diff row as its tab hides", () => {
+  const at = (props: Partial<ViewProps> = {}) =>
+    view({ narrow: true, scope: SCOPE, ...props });
+  const button = (name: string) => () => screen.getByRole("button", { name });
+  const group = () => screen.getByRole("group", { name: `Diff of ${PATH}` });
+  const replyBox = () =>
+    screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Reply" });
+  const lineBox = () =>
+    screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Comment on 4" });
+  const WORDS = "typed words";
+
+  async function open(editor: "none" | "line box" | "Reply box") {
+    if (editor === "none") return;
+    if (editor === "line box") await openComposer(4);
+    else fireEvent.click(await screen.findByText("Reply…"));
+    const box = editor === "line box" ? lineBox() : replyBox();
+    fireEvent.change(box, { target: { value: WORDS } });
+  }
+
+  type Rerender = ReturnType<typeof render>["rerender"];
+
+  async function hide(rerender: Rerender, props: Partial<ViewProps> = {}) {
+    await act(async () => rerender(at({ ...props, active: false })));
     await settle();
-    // A browser drops focus from an element it hides. jsdom keeps it there and
-    // ignores a blur, so it goes with a control that leaves the page.
+  }
+
+  // A browser drops focus from an element it hides. jsdom keeps it there and
+  // ignores a blur, so it goes with a control that leaves the page.
+  function dropFocus() {
     const leaving = document.body.appendChild(document.createElement("input"));
     leaving.focus();
     leaving.remove();
     expect(document.body).toHaveFocus();
-    await act(async () => rerender(view({ narrow: true, scope: SCOPE })));
+  }
+
+  async function show(rerender: Rerender, props: Partial<ViewProps> = {}) {
+    await act(async () => rerender(at(props)));
     await settle();
-    expect(lands()).toHaveFocus();
+  }
+
+  it.each([
+    {
+      editor: "none" as const,
+      control: "a labelled control",
+      from: button("Comment actions"),
+      on: "it",
+      lands: button("Comment actions"),
+    },
+    {
+      editor: "none" as const,
+      control: "an unlabelled control",
+      from: button("Reply…"),
+      on: "the diff's group",
+      lands: group,
+    },
+    {
+      editor: "line box" as const,
+      control: "a labelled control",
+      from: button("Comment actions"),
+      on: "it",
+      lands: button("Comment actions"),
+    },
+    {
+      editor: "line box" as const,
+      control: "an unlabelled control",
+      from: button("Reply…"),
+      on: "the diff's group",
+      lands: group,
+    },
+    {
+      editor: "line box" as const,
+      control: "an unlabelled control of the box",
+      from: button("Idle"),
+      on: "the diff's group",
+      lands: group,
+    },
+    {
+      editor: "Reply box" as const,
+      control: "a labelled control",
+      from: button("Comment actions"),
+      on: "it",
+      lands: button("Comment actions"),
+    },
+    {
+      editor: "Reply box" as const,
+      control: "an unlabelled control",
+      from: button("Close reply"),
+      on: "the diff's group",
+      lands: group,
+    },
+  ])(
+    "$control, editor open: $editor: the show puts focus on $on",
+    async ({ editor, from, lands }) => {
+      const { rerender } = render(at());
+      await screen.findByRole("button", { name: "Comment actions" });
+      await open(editor);
+      act(() => from().focus());
+      expect(from()).toHaveFocus();
+      await hide(rerender);
+      dropFocus();
+      await show(rerender);
+      expect(lands()).toHaveFocus();
+      if (editor === "line box") expect(lineBox()).toHaveValue(WORDS);
+      if (editor === "Reply box") expect(replyBox()).toHaveValue(WORDS);
+    },
+  );
+
+  it.each([
+    { editor: "line box" as const, box: lineBox },
+    { editor: "Reply box" as const, box: replyBox },
+  ])(
+    "the $editor's own field: the show puts focus on it, its caret where it was",
+    async ({ editor, box }) => {
+      const { rerender } = render(at());
+      await screen.findByRole("button", { name: "Comment actions" });
+      await open(editor);
+      act(() => box().focus());
+      box().setSelectionRange(5, 5);
+      await hide(rerender);
+      dropFocus();
+      await show(rerender);
+      expect(box()).toHaveFocus();
+      expect(box()).toHaveValue(WORDS);
+      expect(box().selectionStart).toBe(5);
+      expect(box().selectionEnd).toBe(5);
+    },
+  );
+
+  it.each([
+    { editor: "line box" as const, from: button("Comment actions") },
+    { editor: "line box" as const, from: lineBox },
+    { editor: "Reply box" as const, from: button("Comment actions") },
+    { editor: "Reply box" as const, from: replyBox },
+  ])(
+    "focus elsewhere by the show stays there, editor open: $editor",
+    async ({ editor, from }) => {
+      const { rerender } = render(at());
+      await screen.findByRole("button", { name: "Comment actions" });
+      await open(editor);
+      act(() => from().focus());
+      await hide(rerender);
+      act(() => button("outside")().focus());
+      await show(rerender);
+      expect(button("outside")()).toHaveFocus();
+    },
+  );
+
+  it.each([
+    ...[
+      { rows: "of other text", text: diffOf("two") },
+      { rows: "of the same text", text: TEXT },
+    ].flatMap((other) => [
+      ...(["none", "line box", "Reply box"] as const).map((editor) => ({
+        ...other,
+        editor,
+        control: "a labelled control",
+        from: button("Comment actions"),
+      })),
+      ...(["line box", "Reply box"] as const).map((editor) => ({
+        ...other,
+        editor,
+        control: "the box's own field",
+        from: editor === "line box" ? lineBox : replyBox,
+      })),
+    ]),
+  ])(
+    "$control, editor open: $editor: another record's rows $rows arrive while hidden, and focus lands on the diff's group",
+    async ({ editor, text, from }) => {
+      const { rerender } = render(at());
+      await screen.findByRole("button", { name: "Comment actions" });
+      await open(editor);
+      act(() => from().focus());
+      await hide(rerender);
+      dropFocus();
+      const other = { scope: "pr-2", text };
+      await hide(rerender, other);
+      await show(rerender, other);
+      expect(button("Comment actions")()).toBeVisible();
+      expect(group()).toHaveFocus();
+    },
+  );
+
+  it("a control of a row whose comments go and come back a commit later, the tab shown throughout, takes focus back", async () => {
+    const { rerender } = render(at());
+    const control = await screen.findByRole("button", {
+      name: "Comment actions",
+    });
+    control.focus();
+    await show(rerender, { anchors: [] });
+    expect(control.isConnected).toBe(false);
+    expect(document.body).toHaveFocus();
+    await show(rerender);
+    expect(button("Comment actions")()).toHaveFocus();
   });
+
+  it("a control of a row whose comments went before the hide and came back during it takes no focus on the show", async () => {
+    const { rerender } = render(at());
+    const control = await screen.findByRole("button", {
+      name: "Comment actions",
+    });
+    control.focus();
+    await show(rerender, { anchors: [] });
+    expect(document.body).toHaveFocus();
+    await hide(rerender, { anchors: [] });
+    // A new build's rows mount with their comments, ahead of the show.
+    const back = { text: diffOf("two") };
+    await hide(rerender, back);
+    await show(rerender, back);
+    expect(button("Comment actions")()).toBeVisible();
+    expect(document.body).toHaveFocus();
+  });
+
+  it("a text field no editor of the diff's stands for: another record's rows of the same text keep its element, and focus lands on the diff's group", async () => {
+    const anchors = bodies([
+      {
+        side: "new",
+        line: 3,
+        ids: [],
+        render: () => <textarea aria-label="Note" />,
+      },
+    ]);
+    const { rerender } = render(at({ anchors }));
+    const note = await screen.findByRole("textbox", { name: "Note" });
+    act(() => note.focus());
+    await hide(rerender, { anchors });
+    dropFocus();
+    const other = { anchors, scope: "pr-2" };
+    await hide(rerender, other);
+    await show(rerender, other);
+    expect(screen.getByRole("textbox", { name: "Note" })).toBe(note);
+    expect(group()).toHaveFocus();
+  });
+
+  it("a line box closed by its own Cancel, a Reply box open beside it, leaves nothing for a later show to focus", async () => {
+    const beside = { lineWidget: commitWidgetFor(TEXT) };
+    const { rerender } = render(at(beside));
+    await screen.findByRole("button", { name: "Comment actions" });
+    await open("Reply box");
+    await openComposer(2, COMMIT_BOX);
+    act(() => button("Cancel")().focus());
+    expect(button("Cancel")()).toHaveFocus();
+    fireEvent.click(button("Cancel")());
+    await settle();
+    expect(commitBox()).toBeNull();
+    dropFocus();
+    await hide(rerender, beside);
+    await show(rerender, beside);
+    expect(replyBox()).toHaveValue(WORDS);
+    expect(document.body).toHaveFocus();
+  });
+
+  // The tab that hides keeps `document.activeElement` on its control in the
+  // commit that shows the diff.
+  it.each([
+    {
+      editor: "none" as const,
+      control: "an unlabelled control",
+      from: button("Reply…"),
+      lands: group,
+    },
+    ...(["line box", "Reply box"] as const).flatMap((editor) => [
+      {
+        editor,
+        control: "a labelled control",
+        from: button("Comment actions"),
+        lands: button("Comment actions"),
+      },
+      {
+        editor,
+        control: "an unlabelled control",
+        from: button(editor === "line box" ? "Idle" : "Close reply"),
+        lands: group,
+      },
+      {
+        editor,
+        control: "the box's own field",
+        from: editor === "line box" ? lineBox : replyBox,
+        lands: editor === "line box" ? lineBox : replyBox,
+      },
+    ]),
+  ])(
+    "$control, editor open: $editor: shown as the tab holding focus hides, the diff takes it",
+    async ({ editor, from, lands }) => {
+      const tabs = (active: boolean) => (
+        <>
+          {at({ active })}
+          <TabPanel active={!active}>
+            <button type="button">other tab</button>
+          </TabPanel>
+        </>
+      );
+      const { rerender } = render(tabs(true));
+      await screen.findByRole("button", { name: "Comment actions" });
+      await open(editor);
+      act(() => from().focus());
+      expect(from()).toHaveFocus();
+      await act(async () => rerender(tabs(false)));
+      await settle();
+      act(() => button("other tab")().focus());
+      expect(button("other tab")()).toHaveFocus();
+      await act(async () => rerender(tabs(true)));
+      await settle();
+      expect(lands()).toHaveFocus();
+    },
+  );
 });
 
 describe("B5: rows a rebuild's whole-file reads are still building", () => {

@@ -891,6 +891,142 @@ describe("a composer after its tab is hidden and shown again", () => {
   });
 });
 
+/** Leaves focus on the page's body, as a browser does with an element it hides;
+ *  jsdom keeps it there, so it goes with one that leaves the page. */
+function dropFocus() {
+  const leaving = document.body.appendChild(document.createElement("input"));
+  leaving.focus();
+  leaving.remove();
+  expect(document.body).toHaveFocus();
+}
+describe.each<Layout>(["unified", "split"])(
+  "%s: focus in a composer a layout switch redrew, as its tab hides and shows",
+  (layout) => {
+    it.each([
+      { what: "its field", from: () => box(), lands: () => box() },
+      {
+        what: "a labelled control",
+        from: () => screen.getByRole("button", { name: /^Bold/ }),
+        lands: () => screen.getByRole("button", { name: /^Bold/ }),
+      },
+      {
+        what: "an unlabelled control",
+        from: () => button("Cancel"),
+        lands: () => screen.getByRole("group", { name: `Diff of ${PATH}` }),
+      },
+    ])("$what", async ({ from, lands }) => {
+      const show = await mount({
+        layout: layout === "split" ? "unified" : "split",
+      });
+      await press(5);
+      fireEvent.change(box(), { target: { value: "typed words" } });
+      const opened = box();
+      // A box this restores takes no focus of its own on a show; a fresh one does.
+      await show({ layout });
+      await waitFor(() => expect(box()).not.toBe(opened));
+      act(() => from().focus());
+      box().setSelectionRange(5, 5);
+      act(() => from().focus());
+      expect(from()).toHaveFocus();
+      await show({ layout, active: false });
+      dropFocus();
+      await show({ layout });
+      await flush();
+      expect(lands()).toHaveFocus();
+      expect(box()).toHaveValue("typed words");
+      expect(box().selectionStart).toBe(5);
+    });
+
+    it.each(
+      [
+        { before: "a hide and show", active: false },
+        { before: "a layout switch", active: true },
+      ].flatMap((start) => [
+        { ...start, on: "its field", from: () => box() },
+        { ...start, on: "Cancel", from: () => button("Cancel") },
+        {
+          ...start,
+          on: "a labelled control",
+          from: () => screen.getByRole("button", { name: /^Bold/ }),
+        },
+      ]),
+    )(
+      "closed on its own after $before with focus on $on, it leaves nothing for a later show to focus",
+      async ({ active, from }) => {
+        const other = layout === "split" ? "unified" : "split";
+        const show = await mount({ layout: active ? other : layout });
+        if (!active) await show({ layout, active });
+        await show({ layout });
+        await press(5);
+        act(() => from().focus());
+        expect(from()).toHaveFocus();
+        fireEvent.click(button("Cancel"));
+        await flush();
+        expect(composers()).toEqual([]);
+        dropFocus();
+        await show({ layout, active: false });
+        await show({ layout });
+        await flush();
+        expect(document.body).toHaveFocus();
+      },
+    );
+  },
+);
+
+it.each([
+  { on: "Cancel", from: () => button("Cancel") },
+  { on: "field", from: () => box() },
+])(
+  "a layout switch a running add held lands focus from the closed box's $on on the diff's group",
+  async ({ from }) => {
+    const show = await mount();
+    await press(5);
+    fireEvent.change(box(), { target: { value: "typed words" } });
+    const { land } = await addHeld();
+    act(() => from().focus());
+    expect(from()).toHaveFocus();
+    await show({ layout: "split" });
+    await expectComposers("Line 5");
+    expect(
+      document.querySelector(".unified-diff-table-wrapper"),
+    ).not.toBeNull();
+    await land();
+    await expectComposers();
+    await waitFor(() =>
+      expect(document.querySelector(".unified-diff-table-wrapper")).toBeNull(),
+    );
+    expect(
+      screen.getByRole("group", { name: `Diff of ${PATH}` }),
+    ).toHaveFocus();
+  },
+);
+
+it.each<Layout>(["unified", "split"])(
+  "%s: a drag under way as the tab hides ends there, and a new one works once shown",
+  async (layout) => {
+    const show = await mount({ layout });
+    const dragging = () =>
+      document.querySelector(`.${multiSelectClassNames.selecting}`);
+    fireEvent.mouseDown(gutter(2));
+    fireEvent.mouseOver(gutter(4));
+    expect(dragging()).not.toBeNull();
+    await show({ layout, active: false });
+    await show({ layout });
+    expect(dragging()).toBeNull();
+    fireEvent.mouseUp(document);
+    await flush();
+    expect(marked()).toEqual([]);
+    await press(3);
+    await expectComposers("Line 3");
+    await cancel();
+    await drag(2, 4);
+    expect(dragging()).toBeNull();
+    expect(marked()).toEqual([2, 3, 4]);
+    await press(3);
+    await expectComposers("Lines 2–4");
+  },
+);
+
 it("a composer that left with its rows holds no later text, and its rows are let go", async () => {
   const watched = watchedNodes();
   const show = await mount();

@@ -156,6 +156,7 @@ import {
   type EditorKeep,
   KeptRow,
   type KeptToken,
+  ShownRecordContext,
   useEditorKeepVersion,
 } from "./editor-keep";
 import {
@@ -2155,9 +2156,11 @@ function RenderedDiff({
   const drawHighlight = useCallback(() => {
     const api = multiSelectRef.current;
     if (!api) return;
-    // The library also draws its last gesture's lines; one still under way is
-    // the user's.
-    if (!api.getSelectionState().isSelecting) api.clearSelection();
+    // The library also draws its last gesture's lines, so a finished selection
+    // it still holds goes; one under way is the user's. Clearing walks every
+    // row, so not without one.
+    const { isSelecting, currentRange } = api.getSelectionState();
+    if (!isSelecting && currentRange !== null) api.clearSelection();
     const lit = selectionRef.current ?? rangeOf(openRef.current);
     // Only a side with lines is named, as the library's own drag names it: it
     // reads an empty list as an infinite range.
@@ -2578,8 +2581,9 @@ function RenderedDiff({
     if (releasesSamePath) keepLine();
     setHeldFor(null);
   }, [releasing, releasesSamePath, keepLine]);
-  // A commit that replaced the rows: the keep judges its releases, and focus
-  // that was in a row it took away lands on the diff's own group.
+  // A commit that replaced the rows, or a tab show: the keep judges its
+  // releases, and focus that was in a row that left lands on the diff's own
+  // group, unless its row took it back or it has moved elsewhere since.
   const landInteractive = useLatestRef(interactive);
   const selectionRowsRef = useRef({ diffFile, shownRecord, drawn });
   useLayoutEffect(() => {
@@ -2596,18 +2600,22 @@ function RenderedDiff({
     // over the first would complete into the second's selection.
     if (otherRecord) multiSelectRef.current?.clearSelection();
     const root = diffLandingRef.current;
-    const active = document.activeElement;
     if (
       focusLeft &&
       root !== null &&
       landInteractive.current &&
-      (active === null ||
-        active === document.body ||
-        !active.isConnected ||
+      (focusIsLost() ||
         // Still in a discard prompt, whose return target went with the rows.
         discardPromptReturnsTo()?.isConnected === false)
     )
       root.focus({ preventScroll: true });
+    return () => {
+      // The library takes its dragging class off through a ref that a tab hide
+      // detaches before the manager goes, so a drag under way ends here.
+      const api = multiSelectRef.current;
+      if (api?.getSelectionState().isSelecting) api.clearSelection();
+      keep.rowsLeaving();
+    };
   }, [keep, diffFile, drawn, shownRecord]);
 
   // A generated/minified file (one enormous line) would freeze the renderer:
@@ -2654,17 +2662,45 @@ function RenderedDiff({
           holds open never carries to another record's rows of the same text. */}
       <DiffRowsRoot diffFile={diffFile}>
         <DiffRowsHeldContext value={rowsHeld}>
-          <AnchorRenderContext value={renderAnchor ?? null}>
-            {lineWidget?.enabled ? (
-              // Line-comment mode: the multi-select variant adds clickable line numbers
-              // and drag-to-select, for the composer a "+" opens. Opt-in only.
-              <PaintedRowsBehindContext value={rowsBehind}>
-                <DiffViewWithMultiSelect<AnchorRowData>
+          <ShownRecordContext value={shownRecord}>
+            <AnchorRenderContext value={renderAnchor ?? null}>
+              {lineWidget?.enabled ? (
+                // Line-comment mode: the multi-select variant adds clickable line numbers
+                // and drag-to-select, for the composer a "+" opens. Opt-in only.
+                <PaintedRowsBehindContext value={rowsBehind}>
+                  <DiffViewWithMultiSelect<AnchorRowData>
+                    key={viewKey(viewGen, diffFile)}
+                    ref={multiSelectRef}
+                    diffFile={diffFile}
+                    // Worker ASTs land as a highlighter PROP, not a rebuild: the view's
+                    // effect applies them to its own clone, so expansion state survives.
+                    registerHighlighter={shownHighlighter}
+                    diffViewMode={diffViewMode}
+                    diffViewTheme={isDark ? "dark" : "light"}
+                    diffViewHighlight
+                    diffViewWrap
+                    diffViewFontSize={12}
+                    extendData={extendData}
+                    renderExtendLine={renderExtendLine}
+                    // Draws the "+" of the diff's own lines, none on an expanded one
+                    // (flows through to the inner DiffView): it opens the widget slot.
+                    diffViewAddWidget
+                    enableMultiSelect
+                    onMultiSelectComplete={onMultiSelectComplete}
+                    onMultiSelectChange={onMultiSelectChange}
+                    onAddWidgetClick={onAddWidgetClick}
+                    renderWidgetLine={renderWidgetLine}
+                    onCreateUseWidgetHook={onCreateUseWidgetHook}
+                  />
+                  <AfterRows
+                    key={`${viewKey(viewGen, diffFile)} ${drawn} ${shownRecord}`}
+                    onShown={drawHighlight}
+                  />
+                </PaintedRowsBehindContext>
+              ) : (
+                <DiffView<AnchorRowData>
                   key={viewKey(viewGen, diffFile)}
-                  ref={multiSelectRef}
                   diffFile={diffFile}
-                  // Worker ASTs land as a highlighter PROP, not a rebuild: the view's
-                  // effect applies them to its own clone, so expansion state survives.
                   registerHighlighter={shownHighlighter}
                   diffViewMode={diffViewMode}
                   diffViewTheme={isDark ? "dark" : "light"}
@@ -2673,37 +2709,11 @@ function RenderedDiff({
                   diffViewFontSize={12}
                   extendData={extendData}
                   renderExtendLine={renderExtendLine}
-                  // Draws the "+" of the diff's own lines, none on an expanded one
-                  // (flows through to the inner DiffView): it opens the widget slot.
-                  diffViewAddWidget
-                  enableMultiSelect
-                  onMultiSelectComplete={onMultiSelectComplete}
-                  onMultiSelectChange={onMultiSelectChange}
-                  onAddWidgetClick={onAddWidgetClick}
-                  renderWidgetLine={renderWidgetLine}
                   onCreateUseWidgetHook={onCreateUseWidgetHook}
                 />
-                <AfterRows
-                  key={`${viewKey(viewGen, diffFile)} ${drawn} ${shownRecord}`}
-                  onShown={drawHighlight}
-                />
-              </PaintedRowsBehindContext>
-            ) : (
-              <DiffView<AnchorRowData>
-                key={viewKey(viewGen, diffFile)}
-                diffFile={diffFile}
-                registerHighlighter={shownHighlighter}
-                diffViewMode={diffViewMode}
-                diffViewTheme={isDark ? "dark" : "light"}
-                diffViewHighlight
-                diffViewWrap
-                diffViewFontSize={12}
-                extendData={extendData}
-                renderExtendLine={renderExtendLine}
-                onCreateUseWidgetHook={onCreateUseWidgetHook}
-              />
-            )}
-          </AnchorRenderContext>
+              )}
+            </AnchorRenderContext>
+          </ShownRecordContext>
         </DiffRowsHeldContext>
       </DiffRowsRoot>
       <DiffCapFooter
@@ -3457,7 +3467,7 @@ export function DiffContent({
     if (was || !showsToolbar) return;
     const owned = armHeldFocus.current;
     armHeldFocus.current = false;
-    if (owned && document.activeElement === document.body)
+    if (owned && focusIsLost())
       controlsRef.current?.focus({ preventScroll: true });
   }, [showsToolbar, controlsRef]);
   // False only inside a held or preparing diff-pane slot, which `inert` can't

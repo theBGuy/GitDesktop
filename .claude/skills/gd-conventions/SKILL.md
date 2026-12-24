@@ -2759,7 +2759,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   by its `aria-label`, so each of these carries one. Focus a guard's discard
   prompt holds counts as on the element the prompt hands it back to
   (`discardPromptReturnsTo`), so a rebuild under the prompt refocuses the same
-  way. While an editor holds rows or an arm, the pane draws one held paint, data
+  way. A tab hide follows the same rule whether or not an editor is open: on the
+  show, if focus is lost (`focusIsLost`), the labelled field or control that had
+  it gets it back. Anything else in a row, and another record's rows that
+  arrived meanwhile, leave it to the diff's own group. A line box, a comment
+  edit or a draft edit not redrawn since it opened takes focus itself on every
+  show, whatever had it: the line box through `MarkdownEditor`'s autofocus
+  effect, which a show runs again (in Write mode only), the edits through
+  `CommentEditor`'s, a frame later.
+  While an editor holds rows or an arm, the pane draws one held paint, data
   only (the comment above DiffContent's `armHeld`): a `DiffLineAnchor` is a
   placement (side, line, `items`, editor `ids`, compared by value), and its body
   comes from the host's `renderAnchor`, passed straight through and read live by
