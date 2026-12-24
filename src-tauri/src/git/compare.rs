@@ -1389,26 +1389,30 @@ pub(crate) fn sweep_stale_persistent_review_worktrees() {
     let _ = sweep_stale_persistent_reviews_in(&roots, now_ms);
 }
 
-/// Whether the sidecar at `lock_path` shows NO live claim. SHARED like
-/// `update_marker::probe_lock`, so two concurrent probes never read each other as a
-/// holder. Every doubt — an unreadable file, a lock error — answers `false`: this
-/// verdict authorizes a delete, so it fails toward leaving bytes on disk.
-fn persistent_review_lock_is_free(lock_path: &std::path::Path) -> bool {
-    match std::fs::File::open(lock_path) {
-        // The probe's own shared hold is released when `file` closes at end of scope,
-        // which also has to happen before any caller unlinks it on Windows.
-        Ok(file) => matches!(file.try_lock_shared(), Ok(())),
-        // No sidecar at all: nothing can be holding a claim.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-    }
+#[cfg(test)]
+type ReviewSweepHook = Box<dyn Fn(&std::path::Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called with a checkout the sweep is deleting, before the deletion and after it, so a
+    /// test can ask for its claim at both ends.
+    static REVIEW_SWEEP_HOOK: std::cell::RefCell<Option<ReviewSweepHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn review_sweep_deleting(dir: &std::path::Path) {
+    REVIEW_SWEEP_HOOK.with_borrow(|hook| {
+        if let Some(hook) = hook {
+            hook(dir);
+        }
+    });
 }
 
 /// The testable core of [`sweep_stale_persistent_review_worktrees`], over an explicit
 /// worktrees root so a test never scans real app data. Only `<hash>/gd-review-persistent`
 /// is ever considered — the exact basename, one level down — and only when its git
-/// activity is older than [`PERSISTENT_REVIEW_MAX_IDLE_MS`] AND its sidecar carries no
-/// live claim.
+/// activity is older than [`PERSISTENT_REVIEW_MAX_IDLE_MS`] AND the sweep gets its claim.
 ///
 /// Age comes from git activity, falling back to the `.git` pointer file's mtime and
 /// finally to the directory's own. Each fallback covers a shape that would otherwise
@@ -1440,16 +1444,20 @@ fn sweep_stale_persistent_reviews_in(
         if now_ms.saturating_sub(last_ms) < PERSISTENT_REVIEW_MAX_IDLE_MS {
             continue;
         }
-        let Some(lock_path) = persistent_review_lock_path(&dir) else {
-            continue;
-        };
-        if !persistent_review_lock_is_free(&lock_path) {
+        // Held over the deletion, so no review is handed a checkout that is going away. The
+        // sidecar stays: were it deleted, a process that had just opened it could lock the
+        // deleted file while another locks a new one, and both would own the checkout.
+        if !matches!(try_claim_review_worktree(&dir), ReviewClaim::Taken) {
             continue;
         }
+        #[cfg(test)]
+        review_sweep_deleting(&dir);
         if std::fs::remove_dir_all(&dir).is_ok() {
-            let _ = std::fs::remove_file(&lock_path);
             removed += 1;
         }
+        #[cfg(test)]
+        review_sweep_deleting(&dir);
+        release_review_worktree(&dir.to_string_lossy());
     }
     Ok(removed)
 }
@@ -3211,7 +3219,7 @@ mod tests {
     }
 
     /// The idle sweep reclaims only what it can prove is idle AND unclaimed: a
-    /// week-old unclaimed checkout goes, sidecar included, and so does one whose
+    /// week-old unclaimed checkout goes, its sidecar left, and so does one whose
     /// source repo was deleted (its age comes from the dangling `.git` pointer). A
     /// fresh checkout, one a live review still holds, and a differently-named sibling
     /// in the SAME hash dir all survive.
@@ -3270,7 +3278,7 @@ mod tests {
             .open(&locked_sidecar)
             .unwrap();
         claim.try_lock().expect("the fixture takes the claim");
-        // The aged one gets an UNCLAIMED sidecar, which the sweep must delete with it.
+        // The aged one gets an UNCLAIMED sidecar, which the sweep must take and leave.
         let aged_sidecar = persistent_review_lock_path(aged).unwrap();
         std::fs::write(&aged_sidecar, b"").unwrap();
 
@@ -3284,7 +3292,10 @@ mod tests {
             !aged.exists(),
             "a week-idle unclaimed review worktree is reclaimed"
         );
-        assert!(!aged_sidecar.exists(), "its sidecar goes with it");
+        assert!(
+            aged_sidecar.exists(),
+            "its sidecar stays for the next claim"
+        );
         assert!(
             !dangling.exists(),
             "a checkout whose source repo is gone still ages out"
@@ -3317,6 +3328,64 @@ mod tests {
             "a `.git`-less wreck still ages out on the directory's own mtime"
         );
         assert!(!bare.exists());
+    }
+
+    /// The sweep takes the review claim first: one held here, or through another handle as
+    /// another process would, keeps the checkout; while it deletes, a review of this process
+    /// is refused the checkout; and it leaves the sidecar, with no claim on it.
+    #[test]
+    fn stale_review_worktree_sweep_holds_the_claim_while_it_deletes() {
+        let base = tempfile::Builder::new()
+            .prefix("gd-claim-sweep-test-")
+            .tempdir()
+            .unwrap();
+        // A root of its own for each part: on Unix a sidecar just let go can still read as
+        // taken while another test starts a program, and the sweep asks once.
+        let checkout = |root: &str| {
+            let dir = base
+                .path()
+                .join(root)
+                .join("hash")
+                .join(PERSISTENT_REVIEW_DIR);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let sweep = |root: &str| {
+            let later_ms = now_epoch_ms() + PERSISTENT_REVIEW_MAX_IDLE_MS + 1;
+            sweep_stale_persistent_reviews_in(&base.path().join(root), later_ms).unwrap()
+        };
+        let claim =
+            |dir: &std::path::Path| matches!(try_claim_review_worktree(dir), ReviewClaim::Taken);
+
+        let here = checkout("here");
+        assert!(claim(&here));
+        assert_eq!(sweep("here"), 0, "claimed here");
+        assert!(here.exists());
+        assert!(release_review_worktree(&here.to_string_lossy()));
+
+        let elsewhere = checkout("elsewhere");
+        let foreign = foreign_review_hold(elsewhere.parent().unwrap());
+        assert_eq!(sweep("elsewhere"), 0, "claimed elsewhere");
+        assert!(elsewhere.exists());
+        drop(foreign);
+
+        let dir = checkout("idle");
+        let sidecar = persistent_review_lock_path(&dir).unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let hook: ReviewSweepHook = Box::new(move |dir| {
+            let on_disk = (dir.exists(), sidecar.exists());
+            let refused = matches!(try_claim_review_worktree(dir), ReviewClaim::Refused);
+            sink.borrow_mut().push((refused, on_disk));
+        });
+        REVIEW_SWEEP_HOOK.set(Some(hook));
+        assert_eq!(sweep("idle"), 1);
+        REVIEW_SWEEP_HOOK.set(None);
+        let steps = [(true, (true, true)), (true, (false, true))];
+        assert_eq!(*seen.borrow(), steps, "(refused, (checkout, sidecar))");
+
+        let released = release_review_worktree(&dir.to_string_lossy());
+        assert!(!released, "no claim is left behind");
     }
 
     /// The removal gate admits only `gd-review-*` dirs directly under the OS temp dir,

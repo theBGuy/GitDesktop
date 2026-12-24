@@ -30,7 +30,8 @@ pub(crate) const TEST_GIT_HANG_GUARD: Duration = Duration::from_secs(120);
 /// (measured, 2.51.1). The `GIT_CONFIG_COUNT` triple lets submodule fixtures clone from a
 /// local path, which git refuses by default (`fatal: transport 'file' not allowed`): the
 /// refusal lives in the child git, which no repository config reaches, while git hands
-/// these variables on to every git it starts. Production code must never add the setting.
+/// these variables on to the clones a submodule command starts (it drops the count for the
+/// far side of a local transport; measured). Production code must never add the setting.
 /// No test sets a `GIT_CONFIG_*` variable on the process, since that changes the config
 /// other running tests read mid-operation. The runner then removes
 /// [`TEST_GIT_ENV_REMOVED`]: `GIT_CONFIG` has no neutral value (an empty one fails every
@@ -942,7 +943,13 @@ async fn config_write_lock(repo_path: &str) -> Arc<tokio::sync::Mutex<()>> {
     let identity = crate::git::repo::repo_identity(repo_path)
         .await
         .unwrap_or_else(|_| repo_path.to_string());
-    let key = crate::git::worktree::normalize_wt_path(&identity);
+    config_mutex(&identity)
+}
+
+/// The config-write mutex of the repository whose `repo_identity` is `identity`: no git
+/// and no wait, for a caller that must have it in hand before it takes another lock.
+pub(crate) fn config_mutex(identity: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let key = crate::git::worktree::normalize_wt_path(identity);
     let mut locks = CONFIG_WRITE_LOCKS
         .get_or_init(Default::default)
         .lock()
@@ -983,17 +990,18 @@ where
     out
 }
 
-/// Runs `body` holding `repo_path`'s config-write mutex if it is free right now, else
-/// `None` without waiting: for skippable work that must not queue behind a checkout while
-/// it keeps the domain locks. The same mutex as [`with_config_write_lock`]; `body` gets
-/// no [`ConfigWriteHeld`], so it writes no config.
-pub(crate) async fn try_with_config_write_lock<F, Fut, T>(repo_path: &str, body: F) -> Option<T>
+/// Runs `body` holding `mutex`, a [`config_mutex`], if it is free right now, else `None`
+/// without waiting: for skippable work that must not queue behind a checkout while it keeps
+/// the domain locks. `body` gets no [`ConfigWriteHeld`], so it writes no config.
+pub(crate) async fn try_with_config_write_lock<F, Fut, T>(
+    mutex: &tokio::sync::Mutex<()>,
+    body: F,
+) -> Option<T>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    let lock = config_write_lock(repo_path).await;
-    let _held = lock.try_lock().ok()?;
+    let _held = mutex.try_lock().ok()?;
     Some(body().await)
 }
 
@@ -1164,20 +1172,6 @@ mod lock_tests {
         acquire_repo_lock(&domain, Duration::ZERO, "a commit")
             .await
             .expect("the released lock is taken immediately");
-    }
-
-    /// The try form takes the mutex the waiting form holds, never waits for it, and leaves
-    /// it free again.
-    #[tokio::test]
-    async fn the_config_write_try_form_runs_only_while_the_mutex_is_free() {
-        let repo = "C:/repos/config-try";
-        let body = || async { 1 };
-        let inside = with_config_write_lock(repo, |_held| async move {
-            try_with_config_write_lock(repo, body).await
-        });
-        assert_eq!(inside.await, None);
-        assert_eq!(try_with_config_write_lock(repo, body).await, Some(1));
-        assert_eq!(try_with_config_write_lock(repo, body).await, Some(1));
     }
 
     /// An unlabeled holder still has to produce a sentence, so the waiter never
@@ -2293,6 +2287,29 @@ mod config_write_lock_tests {
         let main = config_write_lock(&repo).await;
         assert!(Arc::ptr_eq(&main, &config_write_lock(&wt).await));
         assert!(!Arc::ptr_eq(&main, &config_write_lock(&other).await));
+    }
+
+    /// The try form, over the mutex of the app's cached identity, runs only while no waiting
+    /// form of the repository does, whichever checkout each names, and leaves it free again.
+    #[tokio::test]
+    async fn the_config_write_try_form_runs_only_while_the_mutex_is_free() {
+        let (dir, repo) = seeded_repo("cfg-mutex-try").await;
+        let wt = dir.path().join("wt").to_string_lossy().into_owned();
+        git(&repo, &["worktree", "add", "-q", "-b", "side", &wt, "HEAD"]).await;
+        let state = AppState::default();
+        for (waits, tries) in [(&repo, &repo), (&repo, &wt), (&wt, &repo)] {
+            let mutex = &config_mutex(&state.repo_identity_cached(tries).await.unwrap());
+            let inside = with_config_write_lock(waits, |_held| async move {
+                try_with_config_write_lock(mutex, || async { 1 }).await
+            });
+            assert_eq!(inside.await, None, "{waits} {tries}");
+            let waiting = &config_write_lock(waits).await;
+            let free = || async { waiting.try_lock().is_ok() };
+            for _ in 0..2 {
+                assert_eq!(try_with_config_write_lock(mutex, free).await, Some(false));
+            }
+            assert!(free().await);
+        }
     }
 
     /// A config-only writer takes the mutex alone: a held working-tree domain never

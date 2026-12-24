@@ -433,19 +433,29 @@ fn linked_admin_dirs(common: &std::path::Path) -> AppResult<Vec<std::path::PathB
     Ok(admins)
 }
 
-/// Every linked worktree's admin dir, then the main one, which is `common` itself.
+/// Every linked worktree's admin dir, then the main one, which is `common` itself. A
+/// `common` that is no directory is the `Err`: git's output is decoded lossily, and a path
+/// that lost bytes that way would read as a repository with no marker and no lock.
 fn admin_dirs(common: &std::path::Path) -> AppResult<Vec<std::path::PathBuf>> {
+    if !common.is_dir() {
+        return Err(AppError::Command(format!(
+            "Couldn't read this repository's git directory at {}.",
+            common.display()
+        )));
+    }
     let mut admins = linked_admin_dirs(common)?;
     admins.push(common.to_path_buf());
     Ok(admins)
 }
 
 /// The age from which an `index.lock` counts as left behind by a git that was killed:
-/// longer than a checkout takes, and short of the days an unused worktree stays around.
-pub(super) const STALE_INDEX_LOCK: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// longer than a checkout that downloads large files holds it, at the cost of one day
+/// without fast-forwards after a crash.
+pub(super) const STALE_INDEX_LOCK: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
 
-/// Whether git is writing any checkout's index right now, as a switch does while it
-/// rewrites the files. A lock whose age can't be read, or lies in the future, counts.
+/// Whether any checkout has an `index.lock` younger than [`STALE_INDEX_LOCK`], as while a
+/// switch rewrites the files. A lock whose age can't be read, or lies in the future, counts.
 pub(super) fn is_an_index_locked(dirs: &GitDirs) -> AppResult<bool> {
     let is_locked =
         |admin: &std::path::PathBuf| match std::fs::symlink_metadata(admin.join("index.lock")) {
@@ -541,8 +551,9 @@ fn admin_operation(
 /// branch `HEAD` names, since `worktree list` leaves out a worktree whose `gitdir` file is
 /// missing while its checkout still works. A bare main's own (`main_is_bare`) counts only
 /// with an `index` there, which a use with a working tree leaves. Names come back as
-/// recorded, a symbolic ref's own name included. A file that exists and can't be read is the
-/// `Err`, and so is an unlisted checkout whose `HEAD` file names no real branch.
+/// recorded, a symbolic ref's own name included. A marker or `HEAD` that exists and can't be
+/// read is the `Err`, and so is an unlisted checkout whose `HEAD` holds reftable's
+/// placeholder; an unreadable `gitdir` counts as unlisted.
 pub(super) fn operation_branch_names(dirs: &GitDirs, main_is_bare: bool) -> AppResult<Vec<String>> {
     let (mut full_refs, mut names) = (Vec::new(), Vec::new());
     for admin in admin_dirs(&dirs.common)? {
@@ -1486,6 +1497,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A git directory that isn't there is an error of both scans, never "nothing found".
+    #[test]
+    fn a_git_dir_that_is_no_directory_fails_the_scans() {
+        let (_g, base) = temp_base("no-git-dir");
+        let file = base.join("file");
+        std::fs::write(&file, "").unwrap();
+        let dirs = |common: &std::path::Path| super::GitDirs {
+            common: common.to_path_buf(),
+            own_admin: String::new(),
+        };
+        for common in [base.join("lost"), file] {
+            let dirs = dirs(&common);
+            assert!(super::operation_branch_names(&dirs, false).is_err());
+            assert!(super::is_an_index_locked(&dirs).is_err());
+        }
+        let empty = dirs(&base);
+        let names = super::operation_branch_names(&empty, false).unwrap();
+        assert_eq!(names, [""; 0]);
+        assert!(!super::is_an_index_locked(&empty).unwrap());
     }
 
     /// A marker keeps the name's own whitespace, so `tr\u{a0}` (or a bisect's leading

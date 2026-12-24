@@ -366,6 +366,54 @@ pub fn list(repo: &str) -> AppResult<Vec<Value>> {
     }
 }
 
+/// The branch names the local PRs filed under any of `repos` depend on: an open, approved
+/// one's `head`, whose approval names no commit, and the `head` and `base` of an open one
+/// whose update is paused and of any whose merge is, since that merge can be finished
+/// whatever the status says. `repos` holds the identity and each checkout path, since the
+/// interface still reads records under an old path key. Read-only, and it folds no keys.
+pub(crate) async fn held_branches(repos: Vec<String>) -> AppResult<Vec<String>> {
+    crate::store_lock::locked_store_task(move || {
+        collect_held_branches(&read_store(&store_path()?)?, &repos)
+    })
+    .await
+}
+
+/// [`held_branches`] over a store already read. Nobody validates the records, so an odd
+/// value holds its branch, and one that leaves a needed name unknown is the `Err`.
+fn collect_held_branches(store: &Map<String, Value>, repos: &[String]) -> AppResult<Vec<String>> {
+    let odd = || AppError::Command("the local-prs store holds an unreadable entry".to_string());
+    let mut names = Vec::new();
+    for (key, prs) in store {
+        if !repos.iter().any(|repo| same_repo(key, repo)) {
+            continue;
+        }
+        for pr in prs.as_array().ok_or_else(odd)? {
+            let pr = pr.as_object().ok_or_else(odd)?;
+            let status = pr.get("status").and_then(Value::as_str);
+            let is_open = !matches!(status, Some("merged" | "closed"));
+            let set = |field: &str| pr.get(field).filter(|value| !value.is_null());
+            let approved = is_open && set("approved").is_some_and(|v| *v != Value::Bool(false));
+            let updating = set("pendingUpdate").filter(|_| is_open);
+            let paused: Vec<&Value> = set("pendingMerge").into_iter().chain(updating).collect();
+            let needed: &[&str] = match (paused.is_empty(), approved) {
+                (false, _) => &["head", "base"],
+                (true, true) => &["head"],
+                (true, false) => &[],
+            };
+            for field in needed {
+                let name = pr.get(*field).and_then(Value::as_str).ok_or_else(odd)?;
+                names.push(name.to_string());
+                // A paused operation keeps the names it started with beside the PR's own.
+                let started = paused
+                    .iter()
+                    .filter_map(|pending| pending.get(*field)?.as_str());
+                names.extend(started.map(str::to_string));
+            }
+        }
+    }
+    Ok(names)
+}
+
 /// Return the single local-PR record with `id` under `repo`, or an error naming the id
 /// when none matches. Read-only.
 pub fn get(repo: &str, id: &str) -> AppResult<Value> {
@@ -1258,6 +1306,76 @@ pub(crate) mod tests {
         assert!(existing_key(&store, r"C:\repo\two").is_none());
         // (The public read fns aren't called here; `list_and_get_read_records_tolerantly`
         // exercises the same read logic over a temp store file.)
+    }
+
+    /// Only what plainly holds nothing lets a branch go; an odd value holds it, and a name
+    /// that is needed and missing, or an entry of another shape, is the error.
+    #[test]
+    fn held_branches_reads_every_doubt_as_a_hold() {
+        let held = |store: Value| {
+            let repos = ["C:/r/.git".to_string(), "C:/r".to_string()];
+            collect_held_branches(store.as_object().unwrap(), &repos).ok()
+        };
+        let one = |pr: Value| held(json!({ "C:/r/.git": [pr] }));
+        let with = |extra: Value| {
+            let mut pr = json!({ "status": "open", "head": "h", "base": "b" });
+            pr.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            one(pr)
+        };
+        let names = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect());
+
+        assert_eq!(held(json!({})), names(&[]));
+        for free in [
+            json!({}),
+            json!({ "approved": false }),
+            json!({ "approved": null, "pendingMerge": null, "pendingUpdate": null }),
+            json!({ "approved": false, "head": 7 }),
+            json!({ "status": "merged", "approved": true, "pendingUpdate": {} }),
+            json!({ "status": "closed", "approved": true, "pendingUpdate": {} }),
+            json!({ "status": "closed", "approved": true, "pendingMerge": null }),
+        ] {
+            assert_eq!(with(free.clone()), names(&[]), "{free}");
+        }
+        for approved in [
+            json!({ "approved": true }),
+            json!({ "approved": "false" }),
+            json!({ "approved": 0 }),
+            json!({ "approved": true, "status": "draft" }),
+            json!({ "approved": true, "status": null }),
+            json!({ "approved": true, "status": 1 }),
+            json!({ "approved": true, "base": 7 }),
+        ] {
+            assert_eq!(with(approved.clone()), names(&["h"]), "{approved}");
+        }
+        for field in ["pendingMerge", "pendingUpdate"] {
+            for odd in [json!({}), json!(false), json!("x"), json!({ "head": 1 })] {
+                assert_eq!(with(json!({ field: odd })), names(&["h", "b"]), "{field}");
+            }
+            let old_names = json!({ "head": "old-h", "base": "old-b" });
+            let both = names(&["h", "old-h", "b", "old-b"]);
+            assert_eq!(with(json!({ field: old_names })), both, "{field}");
+            assert_eq!(with(json!({ field: {}, "base": 7 })), None, "{field}");
+            assert_eq!(with(json!({ field: {}, "head": null })), None, "{field}");
+        }
+        for status in ["merged", "closed"] {
+            let paused = json!({ "status": status, "pendingMerge": {} });
+            assert_eq!(with(paused), names(&["h", "b"]), "{status}");
+        }
+        assert_eq!(with(json!({ "approved": true, "head": 7 })), None);
+        assert_eq!(one(json!("pr")), None);
+        assert_eq!(held(json!({ "C:/r": {} })), None);
+
+        let pr = |head: &str| json!([{ "head": head, "approved": true }]);
+        let keyed = json!({ "c:\\r": pr("path"), "C:/r/.git": pr("id"), "C:/r2": 7 });
+        let mut found = held(keyed).unwrap();
+        found.sort();
+        assert_eq!(
+            found,
+            ["id", "path"],
+            "another repository's entry isn't read"
+        );
     }
 
     #[test]

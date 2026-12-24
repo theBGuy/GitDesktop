@@ -3,9 +3,9 @@ import { invoke } from "@/lib/tauri/invoke";
 import type { RebasePin } from "../types";
 
 /** With `fastForwardBehind` on, moves each local branch that is only behind the
- *  remote branch of its own name up to it. Always resolves: it follows a fetch or
- *  pull that already succeeded, and a failure here must not make that one read as
- *  failed. */
+ *  remote branch of its own name that it tracks up to it. Always resolves: it
+ *  follows a fetch or pull that already succeeded, and a failure here must not
+ *  make that one read as failed. */
 export const gitFastForwardBehind = async (repoPath: string): Promise<void> => {
   try {
     const { fastForwardBehind } = await loadSettings();
@@ -22,10 +22,10 @@ export const gitFetch = async (repoPath: string) => {
 };
 
 /** Fetch a single named remote (`git fetch --prune --no-prune-tags <remote>`),
- *  unlike {@link gitFetch}, which only touches the default remote. Used to
- *  sync a fork's `upstream`, which a bare fetch never reaches. It moves no
- *  local branch: some callers are reads that invalidate nothing afterwards, so
- *  one that wants the move calls {@link gitFastForwardBehind} itself. */
+ *  unlike {@link gitFetch}, which reads the remote of the branch you're on.
+ *  Used to sync a fork's `upstream` from any branch. It moves no local branch:
+ *  some callers are reads that invalidate nothing afterwards, so one that wants
+ *  the move calls {@link gitFastForwardBehind} itself. */
 export const gitFetchRemote = (repoPath: string, remote: string) =>
   invoke<void>("git_fetch_remote", { repoPath, remote });
 

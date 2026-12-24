@@ -347,9 +347,10 @@ export interface AppSettings {
   autoFetch: boolean;
   /** How often the background fetch runs, in minutes. */
   autoFetchInterval: AutoFetchInterval;
-  /** After a fetch or pull the app ran, move each local branch that is only
-   *  behind the remote branch of its own name up to it. Off by default; never
-   *  moves a branch checked out in any worktree. */
+  /** After a fetch of the default remote, a pull that succeeds, or Update from
+   *  upstream's fetch, move each local branch that is only behind the remote
+   *  branch of its own name that it tracks up to it. Off by default; skips a
+   *  branch it finds checked out in any worktree. */
   fastForwardBehind: boolean;
   /** Run the automated first review when a draft PR is created. Off by default — the review
    *  then waits until the draft is marked ready for review. */

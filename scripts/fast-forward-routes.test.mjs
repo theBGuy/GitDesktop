@@ -4,8 +4,11 @@
 // command is listed in RAW with a reason. A new fetch or pull command that does
 // neither fails here.
 //
-// Out of its sight: a command name built at run time, and an invoke outside
-// src/lib/git/api/. When the move is skipped (the setting off, a failed pull) is
+// Out of its sight: a command name built at run time, an invoke outside
+// src/lib/git/api/, a command that fetches under another name
+// (`git_submodule_fetch`, the pull request checkouts), a new wrapper of a
+// command already listed as raw, and a wrapper that fetches one repository and
+// moves another's. When the move is skipped (the setting off, a failed pull) is
 // behaviour, tested in src/test/fast-forward-after-sync.test.ts.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -32,12 +35,27 @@ const RAW = {
 const COMMAND_RE = /^git_(?:fetch|pull)(?:_\w+)?$/;
 const MOVE_RE = /\bawait gitFastForwardBehind\(repoPath\)/;
 
-/** [start, end) of each top-level statement: a declaration opening at column 0. */
+/** [start, end) of the text ahead of the first declaration, then of each declaration
+ *  opening at column 0 with whatever follows it. */
 function statements(masked) {
-  const starts = [
+  const declared = [
     ...masked.matchAll(/^(?:export|const|let|async|function|class)\b/gm),
   ].map((m) => m.index);
+  const starts = [...new Set([0, ...declared])];
   return starts.map((start, i) => [start, starts[i + 1] ?? masked.length]);
+}
+
+/** Where the string literal `value` closes in [start, end), found by its masked
+ *  quotes, so a comment naming it never counts. */
+function literalEnd(text, masked, value, start, end) {
+  for (let at = start; ; at++) {
+    at = text.indexOf(value, at);
+    const close = at + value.length;
+    if (at < 0 || close >= end)
+      throw new Error(`no string literal ${value} to place`);
+    if (/["'`]/.test(masked[at - 1]) && masked[close] === masked[at - 1])
+      return close;
+  }
 }
 
 /** Each fetch or pull command the corpus names, with whether the move follows it. */
@@ -48,7 +66,7 @@ function routes(corpus) {
     for (const [start, end] of statements(masked)) {
       for (const command of literalStrings(text, masked, start, end)) {
         if (!COMMAND_RE.test(command)) continue;
-        const at = text.indexOf(command, start);
+        const at = literalEnd(text, masked, command, start, end);
         found.push({
           file,
           command,
@@ -120,10 +138,12 @@ test("a wrapper that loses its move is named", () => {
       ),
       [`${command} (${SYNC}) is not followed by the move`],
     );
-  // A move for another folder, one ahead of the command, and a commented one.
+  // A move for another folder, one ahead of the command, that one behind comments
+  // naming the command, and a commented one.
   for (const body of [
     `${FETCH}  await gitFastForwardBehind(other);\n`,
     `await gitFastForwardBehind(repoPath);\n  ${FETCH}`,
+    `// Runs git_fetch, "git_fetch".\n  await gitFastForwardBehind(repoPath);\n  ${FETCH}`,
     `${FETCH}  // await gitFastForwardBehind(repoPath);\n`,
   ])
     assert.deepEqual(
@@ -139,9 +159,15 @@ test("an unlisted command, a stale raw row and an empty scan each fail", () => {
     `${API_DIR}extra.ts`,
     'export const gitFetchAll = (repoPath: string) =>\n  invoke<void>("git_fetch_all", { repoPath });\n',
   );
-  assert.deepEqual(violations(added), [
-    `git_fetch_all (${API_DIR}extra.ts) is not followed by the move`,
-  ]);
+  // The same call as a bare expression, with no declaration ahead of it.
+  const bare = new Map(corpus).set(
+    `${API_DIR}extra.ts`,
+    'void invoke<void>("git_fetch_all", { repoPath: "." });\nexport const x = 1;\n',
+  );
+  for (const mutant of [added, bare])
+    assert.deepEqual(violations(mutant), [
+      `git_fetch_all (${API_DIR}extra.ts) is not followed by the move`,
+    ]);
   assert.deepEqual(
     violations(mutated('"git_fetch_remote"', '"git_sync_remote"')),
     ["git_fetch_remote is listed as raw but nothing invokes it"],

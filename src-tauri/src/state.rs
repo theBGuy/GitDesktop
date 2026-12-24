@@ -300,11 +300,11 @@ impl AppState {
     /// and WORKING-TREE while holding ADMIN (`pr_checkout::hold_linked` excludes a
     /// concurrent removal from a linked worktree's mutations,
     /// `git_delete_branch_core` a worktree add of the branch it deletes, and
-    /// `fast_forward_behind`, by try-acquire, one of a branch it moves) — never
-    /// either reverse as a blocking wait (try-acquires are exempt), and no task takes
-    /// two locks of one domain except the submodule accept, which takes the parent
-    /// checkout's WORKING-TREE lock and then the submodule's own (never child first).
-    /// The config-write mutex is the leaf under all of them.
+    /// `fast_forward_behind`, by try-acquire and with NETWORK last, one of a branch it
+    /// moves) — never either reverse as a blocking wait (try-acquires are exempt), and
+    /// no task takes two locks of one domain except the submodule accept, which takes
+    /// the parent checkout's WORKING-TREE lock and then the submodule's own (never child
+    /// first). The config-write mutex is the leaf under all of them.
     pub(crate) async fn working_tree_lock(&self, repo_path: &str) -> LockDomain {
         let key = self.resolve_lock_keys(repo_path).await.checkout;
         self.checkout_domains
@@ -334,7 +334,8 @@ impl AppState {
     /// so a user pull's fetch can't race the background auto-fetch at the ref level.
     /// Merges that resolve a ref into a checkout (Merge, its stash-and-reapply form,
     /// the in-place branch update) hold it too, with no transfer, so a remote fetch
-    /// can't move that ref between the ignored-file check and the merge that reads it.
+    /// can't move that ref between the ignored-file check and the merge that reads it;
+    /// `fast_forward_behind` holds it so its own moves can't either.
     /// May be taken while holding the working-tree lock, never the reverse (see
     /// [`working_tree_lock`](Self::working_tree_lock)).
     ///

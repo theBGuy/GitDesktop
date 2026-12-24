@@ -27,8 +27,8 @@ export function useLastFetchedAt(repo: string): number | undefined {
  * Periodic background `git fetch` for the open repo. Quiet (no toasts) — it
  * keeps the behind-count and incoming commits current without the user pressing
  * Fetch. The fetch only updates remote-tracking refs and never touches the
- * working tree; with `fastForwardBehind` on, the api layer then moves branches
- * that are only behind, never a checked-out one. Pulling and pushing stay manual.
+ * working tree; with `fastForwardBehind` on, the api layer then moves other
+ * branches that are only behind. Pulling and pushing stay manual.
  *
  * Cadence: an interval tick that fires only while the window is focused (so we
  * don't poll the network for an app sitting in the background — matching the

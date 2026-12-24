@@ -258,7 +258,7 @@ describe("Settings → General", () => {
     expect(box).not.toBeChecked();
     expect(
       screen.getByText(
-        "Branches that are only behind the remote branch of the same name move up to it. Branches checked out in any worktree, branches with commits of their own, and agent session branches stay where they are.",
+        "Branches that track a remote branch of the same name and are only behind it move up to it. Branches checked out in any worktree, branches with commits of their own, and agent session branches stay where they are.",
       ),
     ).toBeInTheDocument();
 

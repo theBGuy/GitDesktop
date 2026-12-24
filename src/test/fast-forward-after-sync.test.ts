@@ -12,6 +12,7 @@ import {
   gitPullRebaseDecided,
   gitPullRebaseDecidedAutostash,
   type PullDecisionShas,
+  type PullMode,
 } from "@/lib/git/api";
 import { useUpdateFromUpstream } from "@/lib/git/queries";
 import { loadSettings } from "@/lib/settings/api";
@@ -39,20 +40,32 @@ const DECIDED: PullDecisionShas = {
 };
 const REAPPLIED: AutostashOutcome = { kind: "reapplied" };
 
-/** Each wrapper the move follows: its command, its call, and the value the
- *  command answers with. */
+/** Undefined leaves a wrapper its default. */
+const PULL_MODES: (PullMode | undefined)[] = [undefined, "merge", "rebase"];
+
+/** Each wrapper the move follows, a pull once per mode: its command, its call, and
+ *  the value the command answers with. */
 const ROUTES: {
   command: string;
+  mode?: PullMode;
   run: () => Promise<unknown>;
   value: AutostashOutcome | undefined;
 }[] = [
   { command: "git_fetch", run: () => gitFetch(REPO), value: undefined },
-  { command: "git_pull", run: () => gitPull(REPO, "merge"), value: undefined },
-  {
-    command: "git_pull_autostash",
-    run: () => gitPullAutostash(REPO, "merge"),
-    value: REAPPLIED,
-  },
+  ...PULL_MODES.flatMap((mode) => [
+    {
+      command: "git_pull",
+      mode,
+      run: () => gitPull(REPO, mode),
+      value: undefined,
+    },
+    {
+      command: "git_pull_autostash",
+      mode,
+      run: () => gitPullAutostash(REPO, mode),
+      value: REAPPLIED,
+    },
+  ]),
   {
     command: "git_pull_rebase_decided",
     run: () => gitPullRebaseDecided(REPO, DECIDED),
@@ -88,7 +101,7 @@ beforeEach(() => {
   vi.mocked(loadSettings).mockReset();
 });
 
-describe.each(ROUTES)("$command", ({ command, run, value }) => {
+describe.each(ROUTES)("$command $mode", ({ command, run, value }) => {
   beforeEach(() => {
     answers[command] = value;
     answers[MOVE] = 3;
@@ -161,7 +174,7 @@ describe.each(ROUTES)("$command", ({ command, run, value }) => {
   });
 });
 
-describe.each(AUTOSTASH_ROUTES)("$command outcomes", ({ command, run }) => {
+describe.each(AUTOSTASH_ROUTES)("$command $mode result", ({ command, run }) => {
   const OUTCOMES: [AutostashOutcome, boolean][] = [
     [{ kind: "opFailedRestored", stderr: "e" }, false],
     [{ kind: "opFailedStashKept", stderr: "e", inProgress: true }, false],
