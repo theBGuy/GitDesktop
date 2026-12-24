@@ -174,6 +174,12 @@ const REFSPEC_ALLOWLIST = [
       "Bitbucket REST path, not a git refspec — every segment is encode_query_value'd",
   },
   {
+    file: "git/branches/fast_forward.rs",
+    fn: "local_ref",
+    rationale:
+      "#[cfg(test)] fixture — builds update-ref, reflog and marker-file refs from test literals, never a refspec",
+  },
+  {
     file: "git/branches/refs.rs",
     fn: "branch_full_ref",
     rationale:

@@ -759,6 +759,11 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      "Keep other branches current — an opt-in setting fast-forwards branches that are only behind after a fetch or pull",
+  },
+  {
+    group: "Repository & workspace",
+    label:
       "Activity & notifications inbox — never miss a finished review or check",
     highlight: true,
   },

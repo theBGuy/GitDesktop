@@ -213,7 +213,7 @@ describe("a prefilled opening", () => {
   it("rests its focus on the popup, where Enter starts nothing", async () => {
     await openPrefilled(HTTPS);
     const popup = screen.getByRole("dialog");
-    expect(popup).toHaveFocus();
+    await waitFor(() => expect(popup).toHaveFocus());
     // The popup sits outside the form, so nothing is prevented here: the check
     // is that neither key reaches a clone.
     for (const repeat of [true, false])
@@ -290,7 +290,7 @@ describe("an opening made by hand", () => {
     const view = render(tree(false, null));
     view.rerender(tree(true, null));
     await flush();
-    expect(filter()).toHaveFocus();
+    await waitFor(() => expect(filter()).toHaveFocus());
   });
 });
 

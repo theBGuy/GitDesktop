@@ -4183,13 +4183,17 @@ mod tests {
                     continue;
                 }
                 if autostash {
-                    crate::git::autostash::git_pull_autostash_core(
+                    let outcome = crate::git::autostash::git_pull_autostash_core(
                         &state,
                         f.repo.clone(),
                         mode.into(),
                     )
                     .await
                     .unwrap();
+                    assert!(
+                        matches!(outcome, crate::git::autostash::AutostashOutcome::Reapplied),
+                        "{outcome:?}"
+                    );
                 } else {
                     super::git_pull_core(&state, f.repo.clone(), mode.into())
                         .await

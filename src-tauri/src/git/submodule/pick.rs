@@ -1842,11 +1842,11 @@ mod tests {
     use super::*;
     use crate::git::runner::{run_git_raw_env, TEST_GIT_HANG_GUARD};
     use crate::git::submodule::tests::{
-        abs_git_path, allow_file_submodules, assert_invalid, child_at, commit_hook, commit_in,
-        conflict_at, detach_in, ghost_remote_ref, git, git_path, gitlink_fixture, head_of,
-        host_with_submodule, index_entries, nested_fixture, outcome_blocked, pick, pick_read,
-        plan_blocked, pointer_row, ready, rewrite_hook, row_at, seed_repo, set_at, stage_gitlink,
-        sub_dir, temp, write_hook, GitlinkFixture,
+        abs_git_path, assert_invalid, child_at, commit_hook, commit_in, conflict_at, detach_in,
+        ghost_remote_ref, git, git_path, gitlink_fixture, head_of, host_with_submodule,
+        index_entries, nested_fixture, outcome_blocked, pick, pick_read, plan_blocked, pointer_row,
+        ready, rewrite_hook, row_at, seed_repo, set_at, stage_gitlink, sub_dir, temp, write_hook,
+        GitlinkFixture,
     };
 
     #[tokio::test]
@@ -5145,7 +5145,6 @@ mod tests {
 
     #[tokio::test]
     async fn picker_reads_never_fetch_in_a_partial_clone() {
-        allow_file_submodules();
         let dir = temp("pick-partial");
         let src = seed_repo(dir.path(), "src").await;
         let old = commit_in(&src, "f.txt", "v1").await;

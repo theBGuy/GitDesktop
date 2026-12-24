@@ -278,6 +278,7 @@ pub fn run() {
             git::branches::git_set_branch_archived,
             git::branches::git_set_branch_keep_local,
             git::branches::git_update_branch_from,
+            git::branches::git_fast_forward_behind,
             git::branches::commit_on_remote,
             git::branches::git_unpushed_count,
             git::diff::git_diff_file,

@@ -113,12 +113,13 @@ import {
   statusLabel,
 } from "./status";
 
-/** `gh` writes a short "still in progress" line to the log when a job's archive
- *  isn't ready yet (it briefly races a just-finished job). Detect it so we show
- *  a clean note instead of the raw line. Real logs are far longer. */
+/** gh gives no log, a finished job's included, until the whole run has ended (gh
+ *  2.103.3, `pkg/cmd/run/view/view.go`). Matched whole, since a real log can hold the
+ *  same words. The GitLab and Bitbucket reads send no pending text. */
 function isLogPending(log: string): boolean {
-  const t = log.trim();
-  return t.length < 300 && /still in progress|will be available/i.test(t);
+  return /^(?:run|job) \d+ is still in progress; logs will be available when it is complete$/.test(
+    log.trim(),
+  );
 }
 
 /** How long a started re-run or play waits before re-reading this run. The
@@ -232,7 +233,8 @@ function JobRow({
     wasActive.current = jobActive;
   }, [jobActive, open]);
 
-  // The archive briefly races a just-finished job; poll until it's ready.
+  // gh gives no log until the whole run has ended, so read it again a
+  // little later.
   const pendingLog =
     !jobActive && showLogs && !!logs.data && isLogPending(logs.data);
   const refetchLogs = logs.refetch;

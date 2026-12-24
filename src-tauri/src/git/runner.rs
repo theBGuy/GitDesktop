@@ -27,8 +27,13 @@ pub(crate) const TEST_GIT_HANG_GUARD: Duration = Duration::from_secs(120);
 /// file per call; the runner refuses a `config --global` write without one. Git for
 /// Windows reads `/dev/null` there as an empty file and fails a write with "could not
 /// lock config file", creating nothing, when the drive has no `\dev` folder
-/// (measured, 2.51.1). Never `GIT_CONFIG_COUNT` here: the submodule tests set it
-/// process-wide, and a pair here would override theirs. The runner then removes
+/// (measured, 2.51.1). The `GIT_CONFIG_COUNT` triple lets submodule fixtures clone from a
+/// local path, which git refuses by default (`fatal: transport 'file' not allowed`): the
+/// refusal lives in the child git, which no repository config reaches, while git hands
+/// these variables on to the clones a submodule command starts (it drops the count for the
+/// far side of a local transport; measured). Production code must never add the setting.
+/// No test sets a `GIT_CONFIG_*` variable on the process, since that changes the config
+/// other running tests read mid-operation. The runner then removes
 /// [`TEST_GIT_ENV_REMOVED`]: `GIT_CONFIG` has no neutral value (an empty one fails every
 /// `git config` read) and `GIT_CONFIG_PARAMETERS` would inject a parent `git -c`'s keys.
 /// The repository variables (git(1) ENVIRONMENT "The Git Repository", plus the
@@ -36,18 +41,21 @@ pub(crate) const TEST_GIT_HANG_GUARD: Duration = Duration::from_secs(120);
 /// at another repository. Both lists stay private so every test git takes them through
 /// [`TestGitEnv`].
 #[cfg(test)]
-const TEST_GIT_ENV: [(&str, &str); 4] = [
+const TEST_GIT_ENV: [(&str, &str); 7] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_ATTR_NOSYSTEM", "1"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
     ("XDG_CONFIG_HOME", "/dev/null"),
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "protocol.file.allow"),
+    ("GIT_CONFIG_VALUE_0", "always"),
 ];
 /// Inherited config and repository redirects removed from every test-build git spawned
 /// through the runner or [`TestGitEnv`], after [`TEST_GIT_ENV`] and before the caller's
 /// pairs. Bound: git's `local_repo_env` at v2.51.1 minus `GIT_CONFIG_COUNT`, plus
-/// `GIT_TEMPLATE_DIR` and the names below it. `GIT_CONFIG_COUNT` stays because the
-/// submodule tests set it process-wide; `GIT_CEILING_DIRECTORIES` stays because it only
-/// narrows discovery and a site sets it before `.test_git_env()`.
+/// `GIT_TEMPLATE_DIR` and the names below it. `GIT_CONFIG_COUNT` is absent because
+/// [`TEST_GIT_ENV`] sets it; `GIT_CEILING_DIRECTORIES` stays because it only narrows
+/// discovery and a site sets it before `.test_git_env()`.
 #[cfg(test)]
 const TEST_GIT_ENV_REMOVED: [&str; 21] = [
     "GIT_IMPLICIT_WORK_TREE",
@@ -924,8 +932,9 @@ type ConfigWriteLocks = std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<
 /// add/update/deinit, `worktree add -b`, whose case-twin check takes its own short hold
 /// before the add); across the checkout of tracking switches and of checked-out creates;
 /// and across the app's plain switches onto an existing branch for their HEAD move, so
-/// none lands inside a branch delete's guarded window. PR checkout's two switches skip it
-/// and are excluded by the worktree-admin hold every delete caller takes. The long
+/// none lands inside the guarded window of a branch delete or of a branch fast-forward,
+/// which holds it for its reads and ref writes. PR checkout's two switches skip it and are
+/// excluded by the worktree-admin hold that both of those take. The long
 /// commands' unheld first runs, and other processes, can still collide, which the retry
 /// and repairs cover. A LEAF lock: taken after any domain lock, never before one.
 static CONFIG_WRITE_LOCKS: OnceLock<ConfigWriteLocks> = OnceLock::new();
@@ -939,7 +948,13 @@ async fn config_write_lock(repo_path: &str) -> Arc<tokio::sync::Mutex<()>> {
     let identity = crate::git::repo::repo_identity(repo_path)
         .await
         .unwrap_or_else(|_| repo_path.to_string());
-    let key = crate::git::worktree::normalize_wt_path(&identity);
+    config_mutex(&identity)
+}
+
+/// The config-write mutex of the repository whose `repo_identity` is `identity`: no git
+/// and no wait, for a caller that must have it in hand before it takes another lock.
+pub(crate) fn config_mutex(identity: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let key = crate::git::worktree::normalize_wt_path(identity);
     let mut locks = CONFIG_WRITE_LOCKS
         .get_or_init(Default::default)
         .lock()
@@ -957,10 +972,11 @@ pub(crate) struct ConfigWriteHeld(());
 /// Runs `body` holding `repo_path`'s config-write mutex. The wait is unbounded and a
 /// hold lasts as long as its git work: a tracking switch, a plain switch onto an existing
 /// branch, or any checked-out create keeps it across the whole checkout (filters, hooks)
-/// plus its repairs. A waiter keeps the domains it holds meanwhile, among them any
-/// create's, rename's, switch's or plain delete's working-tree domain, and the
-/// worktree-admin domain of a branch delete or a new-branch worktree add, so commands in
-/// those domains can report Busy.
+/// plus its repairs, and a branch fast-forward, through [`try_with_config_write_lock`],
+/// across its reads and its transactions' hooks. A waiter keeps the domains it holds
+/// meanwhile, among them any create's, rename's, switch's or plain delete's working-tree
+/// domain, and the worktree-admin domain of a branch delete or a new-branch worktree add,
+/// so commands in those domains can report Busy.
 pub(crate) async fn with_config_write_lock<F, Fut, T>(repo_path: &str, body: F) -> T
 where
     F: FnOnce(ConfigWriteHeld) -> Fut,
@@ -977,6 +993,21 @@ where
     #[cfg(test)]
     let _ = CONFIG_WRITE_LOCK_EVENTS.try_with(|event| event("freed"));
     out
+}
+
+/// Runs `body` holding `mutex`, a [`config_mutex`], if it is free right now, else `None`
+/// without waiting: for skippable work that must not queue behind a checkout while it keeps
+/// the domain locks. `body` gets no [`ConfigWriteHeld`], so it writes no config.
+pub(crate) async fn try_with_config_write_lock<F, Fut, T>(
+    mutex: &tokio::sync::Mutex<()>,
+    body: F,
+) -> Option<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let _held = mutex.try_lock().ok()?;
+    Some(body().await)
 }
 
 #[cfg(test)]
@@ -2127,8 +2158,8 @@ mod config_tests {
     ];
 
     /// Every repository-local name git itself clears is removed, except
-    /// `GIT_CONFIG_COUNT` (the submodule tests set it process-wide), and so is the
-    /// template dir.
+    /// `GIT_CONFIG_COUNT` (`TEST_GIT_ENV` sets it, so an inherited count never holds), and
+    /// so is the template dir.
     #[test]
     fn removed_env_covers_gits_local_repo_env() {
         for name in GIT_LOCAL_REPO_ENV
@@ -2142,7 +2173,77 @@ mod config_tests {
             );
         }
         assert!(!TEST_GIT_ENV_REMOVED.contains(&"GIT_CONFIG_COUNT"));
+        assert!(TEST_GIT_ENV
+            .iter()
+            .any(|(name, _)| *name == "GIT_CONFIG_COUNT"));
         assert!(!TEST_GIT_ENV_REMOVED.contains(&"GIT_CEILING_DIRECTORIES"));
+    }
+
+    /// Each `set_var` in `sources` that isn't a call with a literal name outside
+    /// `GIT_CONFIG_*`, as `file: code`; a name it can't read counts. An aliased import
+    /// (`use std::env::set_var as x`) is out of its sight.
+    fn process_git_config_writes(sources: &[(String, String)]) -> Vec<String> {
+        let mut found = Vec::new();
+        for (file, text) in sources.iter().filter(|(_, text)| text.contains("set_var")) {
+            let scan = crate::source_scan::Scan::file(file, text);
+            for path in scan.paths("set_var").iter() {
+                let call = path.parent().filter(|_| path.is_callee());
+                let name = call.and_then(|call| call.arg(0)).and_then(|a| a.value());
+                if name.is_none_or(|n| n.to_ascii_uppercase().starts_with("GIT_CONFIG")) {
+                    found.push(format!("{file}: {}", call.unwrap_or(path).src()));
+                }
+            }
+        }
+        found
+    }
+
+    /// Every runner git allows the file transport from its start, so no test needs to
+    /// switch it on for the process: a config that changes between two reads makes the
+    /// stash compound refuse another test's pull. A caller's own count still wins.
+    #[tokio::test]
+    async fn the_file_transport_is_allowed_per_child_and_never_by_the_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let read = ["config", "--get", "protocol.file.allow"];
+        for (envs, answer) in [
+            (&[][..], (0, "always")),
+            (&[("GIT_CONFIG_COUNT", "0")][..], (1, "")),
+        ] {
+            let out = run_git_raw_env(Some(&cwd), &read, envs, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+            assert_eq!((out.code, out.stdout_lossy().trim()), answer, "{envs:?}");
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut sources = Vec::new();
+        crate::github::repo_meta::tests::rust_sources(&root, &mut sources);
+        for needed in ["/agent.rs", "/git/runner.rs", "/git/submodule/mod.rs"] {
+            assert!(
+                sources.iter().any(|(file, _)| file.ends_with(needed)),
+                "{needed} was not read"
+            );
+        }
+        assert_eq!(process_git_config_writes(&sources), Vec::<String>::new());
+
+        let planted = r#"
+            mod tests {
+                fn f(name: &str) {
+                    std::env::set_var("GD_OTHER", "1");
+                    std::env::set_var("GIT_CONFIG_COUNT", "1");
+                    std::env::set_var(name, "1");
+                    let set = std::env::set_var;
+                }
+            }
+        "#;
+        assert_eq!(
+            process_git_config_writes(&[("x.rs".into(), planted.into())]),
+            [
+                r#"x.rs: std::env::set_var("GIT_CONFIG_COUNT", "1")"#,
+                r#"x.rs: std::env::set_var(name, "1")"#,
+                "x.rs: std::env::set_var",
+            ]
+        );
     }
 }
 
@@ -2191,6 +2292,29 @@ mod config_write_lock_tests {
         let main = config_write_lock(&repo).await;
         assert!(Arc::ptr_eq(&main, &config_write_lock(&wt).await));
         assert!(!Arc::ptr_eq(&main, &config_write_lock(&other).await));
+    }
+
+    /// The try form, over the mutex of the app's cached identity, runs only while no waiting
+    /// form of the repository does, whichever checkout each names, and leaves it free again.
+    #[tokio::test]
+    async fn the_config_write_try_form_runs_only_while_the_mutex_is_free() {
+        let (dir, repo) = seeded_repo("cfg-mutex-try").await;
+        let wt = dir.path().join("wt").to_string_lossy().into_owned();
+        git(&repo, &["worktree", "add", "-q", "-b", "side", &wt, "HEAD"]).await;
+        let state = AppState::default();
+        for (waits, tries) in [(&repo, &repo), (&repo, &wt), (&wt, &repo)] {
+            let mutex = &config_mutex(&state.repo_identity_cached(tries).await.unwrap());
+            let inside = with_config_write_lock(waits, |_held| async move {
+                try_with_config_write_lock(mutex, || async { 1 }).await
+            });
+            assert_eq!(inside.await, None, "{waits} {tries}");
+            let waiting = &config_write_lock(waits).await;
+            let free = || async { waiting.try_lock().is_ok() };
+            for _ in 0..2 {
+                assert_eq!(try_with_config_write_lock(mutex, free).await, Some(false));
+            }
+            assert!(free().await);
+        }
     }
 
     /// A config-only writer takes the mutex alone: a held working-tree domain never

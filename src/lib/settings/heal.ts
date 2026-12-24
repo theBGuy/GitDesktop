@@ -200,6 +200,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoCheckUpdates: true,
   autoFetch: true,
   autoFetchInterval: "10",
+  fastForwardBehind: false,
   reviewDraftPrs: false,
   createPrsAsDraft: false,
   fetchLinkPreviews: true,
@@ -456,6 +457,9 @@ function healEnumerated(settings: AppSettings): AppSettings {
       AUTO_FETCH_INTERVALS,
       DEFAULT_SETTINGS.autoFetchInterval,
     ),
+    // Only a real `true` counts: a truthy junk value would move branches for a
+    // user who never turned it on.
+    fastForwardBehind: settings.fastForwardBehind === true,
     theme: pick(settings.theme, THEMES, DEFAULT_SETTINGS.theme),
     zoom: healZoom(settings.zoom),
     sidebarTabs: healSidebarTabs(settings.sidebarTabs),
